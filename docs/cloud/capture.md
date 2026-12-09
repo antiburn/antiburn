@@ -251,9 +251,11 @@ hash the full source. The library owns no global cache or background metadata se
 `ProjectSelection::new` accepts up to 100 explicitly approved project folders.
 `matches` includes the selected path and descendants by path component:
 `/work/app` includes `/work/app/src`, but not `/work/app-other`. Paths must be
-existing absolute directories without lexical aliases or symlink components.
-Unavailable or aliased paths fail closed. A separate worktree outside the
-selected tree needs its own folder selection.
+existing absolute directories. On Windows, the library normalizes ordinary
+drive syntax and checks the opened ancestor's file identity before admitting
+a case variant. It rejects device paths and reparse points. On Unix, it
+rejects lexical aliases and symlinks. Unavailable paths fail closed. A separate
+worktree outside the selected tree needs its own folder selection.
 
 `ProjectSelection::admit` returns an independent candidate when any proved owned
 CWD matches an approved folder tree. It freezes the approved root policy, not one
@@ -827,9 +829,11 @@ select an HTTP API or enable a service endpoint.
 ### Failure and operator recovery
 
 `UnsupportedSource` means that the native database schema or ownership rules are
-unsupported or unsafe. Capture does not silently omit that source, switch
-formats, or expose raw SQL errors. This is separate from a saved wire format
-that the current build cannot read.
+unsupported or unsafe. Capture fails if it cannot export source covered by
+the provider's selection rules. It does not switch formats or expose raw SQL
+errors. The [OpenCode selection rules](opencode.md#structural-v2-support)
+exclude unrecognized tables, even when they link to a selected session.
+This is separate from a saved wire format that the current build cannot read.
 
 The spool leaves records with a different wire format in place and excludes them
 from `entries`. Direct access returns `UnsupportedFormat`. The spool does not

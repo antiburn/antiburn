@@ -265,7 +265,7 @@ fn progress_with_access(
 }
 
 /// Current upload state and coverage for the account and saved folder choices.
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UploadStatus {
     sequence: u64,
@@ -300,6 +300,14 @@ pub(crate) async fn cloud_folder_sync_status(
     let host = &controller.folder_sync;
     let sequence = host.status_sequence.fetch_add(1, Ordering::AcqRel) + 1;
     let account = account_access(&app, binding).await?;
+    if !cfg!(unix) {
+        return Ok(UploadStatus {
+            sequence,
+            // A grant update cannot enable capture on this platform.
+            device_access: true,
+            ..UploadStatus::default()
+        });
+    }
     let editor_access = host.editor_access().cached(&account);
     let generation = account.generation;
     let handle = app.clone();
@@ -404,6 +412,9 @@ pub(crate) async fn cloud_folder_sync_set_paused(
     paused: bool,
 ) -> Result<(), String> {
     let account = account_access(&app, binding).await?;
+    if !cfg!(unix) {
+        return Err("Cloud sync is unavailable.".into());
+    }
     let host = &app.state::<super::Controller>().folder_sync;
     let admission = lock_reviewed_account(&app, &account).await?;
     let admission = host

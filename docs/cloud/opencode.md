@@ -9,8 +9,9 @@ attachment files, or download URLs. See [desktop capture](capture.md) for consen
 private spooling, fixed chunks, and saved retries, and
 [SQLite native format](sqlite-native.md) for the row stream.
 
-The explicit non-default `cloud` feature enables this library path. Capture is
-Unix-only. The library has no network client and does not enable desktop uploads.
+The explicit non-default `cloud` feature enables this library path on Unix and
+Windows. The library has no network client. Windows Desktop capture remains
+unavailable.
 
 ## Source selection
 
@@ -82,7 +83,9 @@ Discovery and capture skip unrecognized tables within the schema limits.
 They do not read or export rows from those tables, even when a column or
 foreign key links to the selected session. Capture logs one warning per process
 without table names, paths, or row values. Supported tables still require valid
-schema and ownership proof.
+schema and ownership proof. A capture can publish the supported rows while
+unrecognized tables remain local. The capture does not claim a complete copy
+of the database or identify excluded tables in the uploaded metadata.
 
 Schedules, the verified `automation` layout, and retained V1 `session`,
 `message`, and `part` tables are explicit exclusions. Capture never falls back

@@ -325,10 +325,12 @@ signed out. Desktop rejects an unknown version and keeps its contents intact.
 Desktop binds the versioned credential to the profile, issuer and resource.
 Windows checks the old Credential Manager entry only when the protected file is
 absent and that profile has not closed legacy lookup. Under the profile lock,
-Desktop saves a marker that closes legacy lookup and deletes the old entry
-before it saves or uses that proof. If the new save fails, sign in again.
-On sign-out, Windows keeps the marker and removes the old entry before deleting
-the protected file.
+Desktop saves the protected copy, closes legacy lookup, then removes the old
+entry. It records completed cleanup before it can use the proof. A failed
+protected save keeps the old entry available. If cleanup is interrupted, the
+next read of the protected file retries it. Legacy lookup stays closed even
+when the protected file is later absent. Sign-out completes any pending legacy
+cleanup before deleting the protected file.
 Only the credential for the committed active generation can restore access.
 If Desktop stops after saving the first credential but before committing active
 state, restart closes that pending generation and cleans up its proof.

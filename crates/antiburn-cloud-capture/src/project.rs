@@ -88,7 +88,7 @@ impl ProjectEvidence {
 
     /// Build evidence from a provider's proved recorded directory.
     pub(crate) fn recorded(path: &str) -> Self {
-        let initial_path = valid_project_path(path).then(|| PathBuf::from(path));
+        let initial_path = recorded_project_path(path);
         Self {
             paths: initial_path.iter().cloned().collect(),
             initial_path,
@@ -237,14 +237,20 @@ impl ProjectSelection {
         Ok(Some(candidate))
     }
 
+    #[cfg(windows)]
     fn matches_path(&self, path: &Path) -> Result<bool> {
         for folder in &self.folders {
-            #[cfg(windows)]
-            let within = crate::windows::normalized_drive_path(path)?
-                .starts_with(crate::windows::normalized_drive_path(folder)?);
-            #[cfg(not(windows))]
-            let within = path.starts_with(folder);
-            if within {
+            if crate::windows::project_directory_matches(path, folder)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[cfg(not(windows))]
+    fn matches_path(&self, path: &Path) -> Result<bool> {
+        for folder in &self.folders {
+            if path.starts_with(folder) {
                 verify_project_directory(folder)?;
                 match verify_project_directory(path) {
                     Err(Error::Io(std::io::ErrorKind::NotFound)) => continue,
@@ -324,32 +330,42 @@ impl Candidate {
     }
 }
 
-/// Reject ambiguous lexical paths before any filesystem probe.
-pub(crate) fn valid_project_path(value: &str) -> bool {
+/// Reject ambiguous lexical paths and normalize ordinary Windows drive syntax.
+fn recorded_project_path(value: &str) -> Option<PathBuf> {
     let path = Path::new(value);
     if value.is_empty()
         || value.len() > MAX_PATH_BYTES
         || value.chars().any(char::is_control)
         || !path.is_absolute()
     {
-        return false;
+        return None;
     }
     #[cfg(windows)]
-    return crate::windows::normalized_drive_path(path).is_ok();
+    {
+        use std::path::{Component, Prefix};
+        if !matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+        ) {
+            return None;
+        }
+        crate::windows::normalized_drive_path(path).ok()
+    }
 
     #[cfg(not(windows))]
     {
         let normalized: PathBuf = path.components().collect();
-        normalized.as_os_str() == path.as_os_str()
+        (normalized.as_os_str() == path.as_os_str()
             && path
                 .components()
-                .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+                .all(|part| matches!(part, Component::RootDir | Component::Normal(_))))
+        .then_some(normalized)
     }
 }
 
 /// Check path structure and each directory component without reading contents.
 pub(crate) fn verify_project_directory(path: &Path) -> Result<()> {
-    if !path.to_str().is_some_and(valid_project_path) {
+    if path.to_str().and_then(recorded_project_path).is_none() {
         return Err(Error::InvalidSource);
     }
     #[cfg(unix)]
@@ -469,15 +485,14 @@ impl ClaudeProjectScan {
             return Ok(());
         }
         if let Some(cwd) = record.cwd {
-            if !valid_project_path(&cwd) {
-                self.invalid = true;
-            } else {
-                let path = PathBuf::from(cwd);
+            if let Some(path) = recorded_project_path(&cwd) {
                 self.initial_path.get_or_insert_with(|| path.clone());
                 self.paths.insert(path);
                 if self.paths.len() > MAX_PROJECT_PATHS {
                     return Err(Error::Limit);
                 }
+            } else {
+                self.invalid = true;
             }
         }
         Ok(())
@@ -553,5 +568,48 @@ impl<'de> Deserialize<'de> for CwdRecord {
             }
         }
         deserializer.deserialize_map(RecordVisitor)
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_recorded_paths_share_one_drive_spelling() {
+    let expected = Path::new(r"C:\work\repo");
+    for path in [r"c:\work\repo", r"C:/work/repo/", r"C:\work\\repo"] {
+        let evidence = ProjectEvidence::recorded(path);
+        assert_eq!(evidence.initial_project_path(), Some(expected));
+    }
+    for path in [
+        r"\\?\C:\work\repo",
+        r"\\host\share\repo",
+        r"C:\work\..\repo",
+    ] {
+        assert!(ProjectEvidence::recorded(path).project_paths().is_empty());
+    }
+    let mut scan = ClaudeProjectScan::new("selected", None);
+    scan.feed(b"{\"sessionId\":\"selected\",\"cwd\":\"c:/work/repo/\"}\n")
+        .unwrap();
+    scan.feed(b"{\"sessionId\":\"selected\",\"cwd\":\"C:\\\\work\\\\repo\"}\n")
+        .unwrap();
+    assert_eq!(scan.evidence().project_paths(), &[expected.to_owned()]);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_project_selection_matches_case_variants_and_checks_descendants() {
+    let root = tempfile::tempdir().unwrap();
+    let approved = root.path().join("Repo");
+    std::fs::create_dir_all(approved.join("Child")).unwrap();
+    std::fs::create_dir(root.path().join("Repo-other")).unwrap();
+    let selection = ProjectSelection::new(vec![approved]).unwrap();
+    for (path, matches) in [
+        (r"repo", true),
+        (r"repo\child", true),
+        (r"repo\missing", false),
+        (r"repo-other", false),
+    ] {
+        let path = root.path().join(path);
+        let evidence = ProjectEvidence::recorded(path.to_str().unwrap());
+        assert_eq!(selection.matches(&evidence).unwrap(), matches, "{path:?}");
     }
 }

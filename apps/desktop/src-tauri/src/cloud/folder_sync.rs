@@ -735,8 +735,13 @@ async fn snapshot(
     let controller = app.state::<Controller>();
     let host = &controller.folder_sync;
     ensure_current(&controller, account)?;
-    let queue = host.queue().await?;
-    let (policy, saved) = load(queue, &account.owner).await?;
+    // Platforms without a worker can show the catalog without opening the
+    // shared queue or creating upload policy.
+    let (policy, saved) = if cfg!(unix) {
+        load(host.queue().await?, &account.owner).await?
+    } else {
+        (PolicySnapshot::default(), SavedEditor::default())
+    };
     let mut state = host.catalog.lock().await;
     ensure_current(&controller, account)?;
     state.bind_account(account);
@@ -787,12 +792,13 @@ async fn snapshot(
     let account = latest_access.as_ref().unwrap_or(account);
     let workspaces = workspace_rows(account, &policy);
     ensure_current(&controller, account)?;
-    let availability =
-        if account.availability == Availability::Ready && !host.ready.load(Ordering::Acquire) {
-            Availability::CaptureUnavailable
-        } else {
-            account.availability
-        };
+    let availability = if !cfg!(unix)
+        || (account.availability == Availability::Ready && !host.ready.load(Ordering::Acquire))
+    {
+        Availability::CaptureUnavailable
+    } else {
+        account.availability
+    };
     let needs_approval_ids = policy
         .choices
         .values()
@@ -1013,6 +1019,12 @@ async fn save_confirmed(
     confirmation: selection::Confirmation,
 ) -> Result<SaveResult, String> {
     use super::repository_checkout::lookup_checkout_origin;
+
+    if !cfg!(unix) {
+        return Ok(SaveResult::Blocked {
+            reason: "capture-unavailable",
+        });
+    }
 
     let (expected, _) = confirmation
         .expected_revision

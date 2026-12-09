@@ -26,6 +26,7 @@ pub(super) struct WindowsVault {
     name: String,
     temporary: String,
     legacy_marker: String,
+    legacy_retired_marker: String,
 }
 
 impl WindowsVault {
@@ -44,6 +45,7 @@ impl WindowsVault {
             name: format!("{name}.dpapi"),
             temporary: format!("{name}.next"),
             legacy_marker: format!("{name}.legacy-disabled"),
+            legacy_retired_marker: format!("{name}.legacy-retired"),
         }
     }
 
@@ -51,24 +53,23 @@ impl WindowsVault {
     /// sign-out, even if the encrypted credential file is missing.
     pub(super) fn legacy_allowed(&self) -> Result<bool, Failure> {
         let directory = self.state.lock()?.credentials()?;
-        match directory.file(&self.legacy_marker, false) {
-            Ok(_) => Ok(false),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-            Err(error) => Err(storage_failure(error)),
-        }
+        Ok(!marker_exists(&directory, &self.legacy_marker)?
+            && !marker_exists(&directory, &self.legacy_retired_marker)?)
     }
 
-    /// Save the marker before deleting or returning a legacy proof.
-    pub(super) fn disable_legacy(&self) -> Result<(), Failure> {
+    /// Close lookup before cleanup. The old marker cannot prove cleanup
+    /// finished, so only the new marker permits skipping the keyring.
+    pub(super) fn retire_legacy(
+        &self,
+        delete_keyring_entry: impl FnOnce() -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
         let directory = self.state.lock()?.credentials()?;
-        match directory.file(&self.legacy_marker, true) {
-            Ok(file) => file.sync_all().map_err(storage_failure),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => directory
-                .file(&self.legacy_marker, false)
-                .map(|_| ())
-                .map_err(storage_failure),
-            Err(error) => Err(storage_failure(error)),
+        if !marker_exists(&directory, &self.legacy_retired_marker)? {
+            save_marker(&directory, &self.legacy_marker)?;
+            delete_keyring_entry()?;
+            save_marker(&directory, &self.legacy_retired_marker)?;
         }
+        Ok(())
     }
 
     /// Missing proof permits legacy lookup. Failed ACL or decryption checks do not.
@@ -156,6 +157,25 @@ impl WindowsVault {
         }
         // SAFETY: DPAPI returned size bytes in its allocation.
         Ok(unsafe { std::slice::from_raw_parts(output.0.pbData, size) }.to_vec())
+    }
+}
+
+fn marker_exists(directory: &PrivateDirectory, name: &str) -> Result<bool, Failure> {
+    match directory.file(name, false) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(storage_failure(error)),
+    }
+}
+
+fn save_marker(directory: &PrivateDirectory, name: &str) -> Result<(), Failure> {
+    match directory.file(name, true) {
+        Ok(file) => file.sync_all().map_err(storage_failure),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => directory
+            .file(name, false)
+            .map(|_| ())
+            .map_err(storage_failure),
+        Err(error) => Err(storage_failure(error)),
     }
 }
 

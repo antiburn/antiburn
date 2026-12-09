@@ -703,10 +703,7 @@ impl Vault for KeyringVault {
         #[cfg(windows)]
         let (data, legacy) = match self.windows.read()? {
             Some(data) => {
-                if self.windows.legacy_allowed()? {
-                    self.windows.disable_legacy()?;
-                    self.write_keyring(None)?;
-                }
+                self.windows.retire_legacy(|| self.write_keyring(None))?;
                 (Some(data), false)
             }
             // A readable or damaged DPAPI file never falls back to an older proof.
@@ -729,12 +726,10 @@ impl Vault for KeyringVault {
         }
         #[cfg(windows)]
         if legacy {
-            // The shared profile owner lock stays held. Retire the old proof
-            // before storing or returning it so a later missing file cannot
-            // revive it after refresh. A failed save requires sign-in again.
-            self.windows.disable_legacy()?;
-            self.write_keyring(None)?;
+            // Keep the legacy proof until DPAPI has a durable copy. Do not
+            // return the proof for refresh until legacy lookup is closed.
             self.windows.write(Some(&data))?;
+            self.windows.retire_legacy(|| self.write_keyring(None))?;
         }
         Ok(Some(credential))
     }
@@ -746,8 +741,7 @@ impl Vault for KeyringVault {
             .map_err(|_| Failure::CredentialFailed)?;
         #[cfg(windows)]
         {
-            self.windows.disable_legacy()?;
-            self.write_keyring(None)?;
+            self.windows.retire_legacy(|| self.write_keyring(None))?;
             self.windows.write(value.as_deref().map(str::as_bytes))
         }
         #[cfg(not(windows))]

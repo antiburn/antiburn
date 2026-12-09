@@ -30,6 +30,7 @@ use windows_sys::Win32::{
         GENERIC_READ, GENERIC_WRITE, HANDLE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
         UNICODE_STRING,
     },
+    Globalization::{CSTR_EQUAL, CompareStringOrdinal},
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
@@ -130,6 +131,35 @@ pub(crate) fn normalized_drive_path(path: &Path) -> io::Result<PathBuf> {
         root.push(OsString::from_wide(&name));
     }
     Ok(root)
+}
+
+/// Recheck the approved directory and recorded path, then match their file IDs.
+/// A case-insensitive name comparison only limits which paths we open.
+pub(crate) fn project_directory_matches(path: &Path, folder: &Path) -> io::Result<bool> {
+    let folder = normalized_drive_path(folder)?;
+    let depth = folder.ancestors().count() - 1;
+    let Some(relative_depth) = path.ancestors().count().checked_sub(depth + 1) else {
+        return Ok(false);
+    };
+    let ancestor = path
+        .ancestors()
+        .nth(relative_depth)
+        .ok_or_else(invalid_path)?;
+    let candidate = wide(ancestor);
+    let approved = wide(&folder);
+    // SAFETY: both buffers contain a terminating zero and stay live for the call.
+    if unsafe { CompareStringOrdinal(candidate.as_ptr(), -1, approved.as_ptr(), -1, 1) }
+        != CSTR_EQUAL
+    {
+        return Ok(false);
+    }
+    let approved = open_source(&folder, true)?;
+    let directories = match source_directories(path, true) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    open_source(path, true)?;
+    same_file(&directories[depth].1, &approved)
 }
 
 /// Open each directory on a fixed drive. Snapshot pins deny delete sharing

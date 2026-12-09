@@ -111,6 +111,22 @@ fn migrated_legacy_proof_cannot_restore_a_deleted_dpapi_file() {
         },
     });
     vault.write_keyring(Some(&legacy.to_string())).unwrap();
+
+    let directory = vault.windows.state.lock().unwrap().credentials().unwrap();
+    let blocked = directory.private_child(&vault.windows.temporary).unwrap();
+    assert!(matches!(vault.read(), Err(Failure::CredentialFailed)));
+    assert!(vault.windows.legacy_allowed().unwrap());
+    assert!(vault.read_keyring().unwrap().is_some());
+    drop(blocked);
+    drop(directory);
+    fs::remove_dir(
+        profile
+            .path()
+            .join("cloud/auth/credentials")
+            .join(&vault.windows.temporary),
+    )
+    .unwrap();
+
     let migrated = vault.read().unwrap().unwrap();
     assert_eq!(migrated.refresh_token, "synthetic-refresh-proof");
     assert!(vault.read_keyring().unwrap().is_none());
@@ -118,4 +134,32 @@ fn migrated_legacy_proof_cannot_restore_a_deleted_dpapi_file() {
     vault.windows.write(None).unwrap();
     vault.write_keyring(Some(&legacy.to_string())).unwrap();
     assert!(vault.read().unwrap().is_none());
+}
+
+#[test]
+fn old_marker_retries_cleanup_until_retirement_succeeds() {
+    let profile = profile();
+    let state = StateStore::new(profile.path());
+    let vault = WindowsVault::new(state.clone(), "desktop-test", "same-account");
+    let directory = state.lock().unwrap().credentials().unwrap();
+    save_marker(&directory, &vault.legacy_marker).unwrap();
+    assert!(!vault.legacy_allowed().unwrap());
+
+    assert!(matches!(
+        vault.retire_legacy(|| Err(Failure::CredentialFailed)),
+        Err(Failure::CredentialFailed)
+    ));
+    assert!(!marker_exists(&directory, &vault.legacy_retired_marker).unwrap());
+    let mut deleted = false;
+    vault
+        .retire_legacy(|| {
+            deleted = true;
+            Ok(())
+        })
+        .unwrap();
+    assert!(deleted);
+    let reopened = WindowsVault::new(state, "desktop-test", "same-account");
+    reopened
+        .retire_legacy(|| panic!("retired entry must not access the keyring"))
+        .unwrap();
 }

@@ -33,6 +33,7 @@ libc = { version = "0.2", optional = true }
 windows-sys = { version = "0.61", optional = true, features = [
   "Wdk_Foundation",
   "Wdk_Storage_FileSystem",
+  "Win32_Globalization",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
   "Win32_System_IO",

@@ -585,7 +585,7 @@ impl WorkspaceUri {
         #[cfg(windows)]
         {
             let fs_path = crate::windows::normalized_drive_path(Path::new(&self.fs_path));
-            let uri_path = windows_uri_path(&self.path);
+            let uri_path = windows_decoded_uri_path(&self.path);
             folder_uri_path(&self.external).is_ok_and(|value| value == path)
                 && fs_path.is_ok_and(|value| value.as_os_str() == path)
                 && uri_path.is_ok_and(|value| value == path)
@@ -620,7 +620,6 @@ fn folder_uri_path(uri: &str) -> Result<String> {
 
 #[cfg(windows)]
 fn windows_uri_path(path: &str) -> Result<String> {
-    let path = path.strip_prefix('/').ok_or(Error::UnsupportedSource)?;
     let mut decoded = Vec::with_capacity(path.len());
     let mut bytes = path.bytes();
     while let Some(byte) = bytes.next() {
@@ -638,13 +637,41 @@ fn windows_uri_path(path: &str) -> Result<String> {
         } else {
             byte
         };
-        decoded.push(if byte == b'/' { b'\\' } else { byte });
+        decoded.push(byte);
     }
     let decoded = String::from_utf8(decoded).map_err(|_| Error::UnsupportedSource)?;
+    windows_decoded_uri_path(&decoded)
+}
+
+/// Convert the decoded VS Code URI path to a local drive path.
+#[cfg(windows)]
+fn windows_decoded_uri_path(path: &str) -> Result<String> {
+    let path = path
+        .strip_prefix('/')
+        .filter(|path| !path.contains('\\'))
+        .ok_or(Error::UnsupportedSource)?;
+    let decoded = path.replace('/', "\\");
     crate::windows::normalized_drive_path(Path::new(&decoded))?
         .into_os_string()
         .into_string()
         .map_err(|_| Error::UnsupportedSource)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_workspace_uri_does_not_decode_the_json_path_twice() {
+    for (name, encoded) in [("100%", "100%25"), ("50%20off", "50%2520off")] {
+        let path = format!(r"C:\{name}");
+        let mut uri = WorkspaceUri {
+            scheme: "file".into(),
+            fs_path: path.clone(),
+            path: format!("/c:/{name}"),
+            external: format!("file:///c%3A/{encoded}"),
+        };
+        assert!(uri.matches_folder(&path));
+        uri.path = format!("/c:/{encoded}");
+        assert!(!uri.matches_folder(&path));
+    }
 }
 
 #[cfg(all(test, windows))]
