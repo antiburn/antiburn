@@ -1584,7 +1584,7 @@ impl Store {
         evidence_agents: &[&str],
     ) -> Result<SessionUpsertResult> {
         let mut connection = self.lock();
-        upsert_sessions_locked(&mut connection, records, evidence_agents, false, None)
+        upsert_sessions_locked(&mut connection, records, evidence_agents, false, None, None)
     }
 
     /// Sessions whose activity falls at or after `since_epoch`, newest first.

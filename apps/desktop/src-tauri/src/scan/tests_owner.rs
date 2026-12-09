@@ -115,7 +115,7 @@ async fn missing_file_is_requeued_only_after_verified_return() {
         );
         assert!(
             admission
-                .commit_with_incarnation(&guard, &record, false, Some(&log.source))
+                .commit_with_incarnation(&guard, &record, false, Some(&log.source), None)
                 .await
                 .is_some()
         );
@@ -134,7 +134,7 @@ async fn missing_file_is_requeued_only_after_verified_return() {
         );
         assert!(
             admission
-                .commit_with_incarnation(&guard, &record, false, Some(&log.source))
+                .commit_with_incarnation(&guard, &record, false, Some(&log.source), None)
                 .await
                 .is_some()
         );
@@ -208,7 +208,7 @@ async fn missing_inline_source_stays_failed_across_scans() {
         );
         assert!(
             admission
-                .commit_with_incarnation(&guard, &record, false, Some(&inline))
+                .commit_with_incarnation(&guard, &record, false, Some(&inline), None)
                 .await
                 .is_some()
         );

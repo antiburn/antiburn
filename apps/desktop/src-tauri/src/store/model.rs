@@ -285,6 +285,17 @@ pub struct SessionRecord {
     pub source_fingerprint: Option<String>,
 }
 
+/// A current checkout observed when the scanner first admits a session.
+/// This record is local history and supplies no authority to reopen the checkout.
+#[derive(Debug)]
+pub(crate) struct CheckoutObservation {
+    pub(crate) checkout_root: String,
+    pub(crate) checkout_identity: String,
+    pub(crate) main_root: Option<String>,
+    pub(crate) fetch_origin: Option<String>,
+    pub(crate) observed_at_epoch: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceVersionState {
     pub source_fingerprint: Option<String>,

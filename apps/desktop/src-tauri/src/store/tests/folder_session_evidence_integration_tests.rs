@@ -127,6 +127,7 @@ fn a_snapshot_deduplicates_scoped_sessions_and_expires_at_the_inclusive_cutoff()
                 directories: vec![parent.clone()],
                 complete: true,
             }),
+            None,
         )
         .unwrap();
     assert_eq!(

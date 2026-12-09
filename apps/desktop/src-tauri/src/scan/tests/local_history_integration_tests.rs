@@ -147,6 +147,17 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
         &main,
         &["worktree", "add", "--detach", worktree.to_str().unwrap()],
     );
+    let origin = "https://example.invalid/team/original.git";
+    git(&main, &["remote", "add", "origin", origin]);
+    git(
+        &main,
+        &[
+            "remote",
+            "add",
+            "backup",
+            "https://example.invalid/team/backup.git",
+        ],
+    );
     std::fs::create_dir(&cwd).unwrap();
 
     let data_dir = home.join("store");
@@ -174,6 +185,23 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
     assert_eq!(row.updated_at_epoch, Some(boundary));
     assert_eq!(row.activity_source, "event");
     assert_eq!(store.apply_session_retention(now).unwrap().0, 0);
+    let observe = |store: &Store, id: &str| {
+        use rusqlite::OptionalExtension;
+        store.lock().query_row(
+            "SELECT checkout_root, checkout_identity, main_root, fetch_origin, observed_at_epoch
+               FROM session_checkout_observation WHERE agent = 'pi' AND session_id = ?1",
+            [id], |row| Ok((
+                row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, i64>(4)?,
+            )),
+        ).optional().unwrap()
+    };
+    let saved_checkout = observe(&store, observed).unwrap();
+    assert_eq!(saved_checkout.0, worktree.to_str().unwrap());
+    assert!(!saved_checkout.1.is_empty());
+    assert_eq!(saved_checkout.2, main.to_str().unwrap());
+    assert_eq!(saved_checkout.3, origin);
+    assert!(saved_checkout.4 >= now);
 
     let cold_path = pi_session(&home, cold, &cwd, now, now);
     let cold_bytes = std::fs::read(&cold_path).unwrap();
@@ -196,6 +224,7 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
     let cold_row = fresh_store.session(&key(cold)).unwrap().unwrap();
     assert_eq!(cold_row.recorded_cwd.as_deref(), cwd.to_str());
     assert!(cold_row.project_root.is_none());
+    assert!(observe(&fresh_store, cold).is_none());
     drop(fresh_store);
 
     drop(store);
@@ -208,6 +237,8 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
     assert_eq!(row.cwd.as_deref(), cwd.to_str());
     assert!(row.project_root.is_none());
     assert!(store.session(&key(expired)).unwrap().is_none());
+    assert_eq!(observe(&store, observed), Some(saved_checkout.clone()));
+    assert!(observe(&store, cold).is_none());
     assert_eq!(std::fs::read(&observed_path).unwrap(), observed_bytes);
     assert_eq!(std::fs::read(&cold_path).unwrap(), cold_bytes);
 
@@ -234,6 +265,29 @@ async fn pi_history_preserves_verified_grouping_after_worktree_removal_and_expir
     assert!(rows.iter().any(|row| {
         !row.is_repository && row.repo_root.as_deref() == cwd.to_str() && row.session_count == 1
     }));
+
+    std::fs::create_dir_all(&cwd).unwrap();
+    git(&worktree, &["init", "-q"]);
+    git(
+        &worktree,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/team/replacement.git",
+        ],
+    );
+    index(&store, &home, discover_pi(now).await, now).await;
+    assert_eq!(observe(&store, observed), Some(saved_checkout));
+    assert!(observe(&store, cold).is_none());
+    assert!(
+        store
+            .session(&key(cold))
+            .unwrap()
+            .unwrap()
+            .project_root
+            .is_none()
+    );
 
     assert_eq!(store.apply_session_retention(now + 1).unwrap().0, 1);
     assert!(store.session(&key(observed)).unwrap().is_none());

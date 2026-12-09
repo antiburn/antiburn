@@ -36,7 +36,7 @@ fn early_local_history_schemas_keep_saved_session_groups() {
             .unwrap();
 
         let store = Store::from_connection(connection, directory.path().into()).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 101);
+        assert_eq!(store.schema_version().unwrap(), MIGRATIONS.len() as i64);
         let connection = store.lock();
         let root: String = connection
             .query_row("SELECT project_root FROM session", [], |row| row.get(0))
@@ -56,5 +56,13 @@ fn early_local_history_schemas_keep_saved_session_groups() {
             )
             .unwrap();
         assert_eq!(scoped_keys, 0);
+        let checkout_observations: u64 = connection
+            .query_row(
+                "SELECT count(*) FROM session_checkout_observation",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(checkout_observations, 0);
     }
 }

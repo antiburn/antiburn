@@ -67,6 +67,12 @@ keeps its exact recorded transcript path. Desktop does not transfer that key
 to a different file in the same store. Store keys use the configured path.
 They do not prove that the physical store at that path is unchanged.
 
+When Desktop first indexes a native Pi session, it can record the checkout at
+its original working directory, its filesystem identity, the verified main
+root, a supported configured fetch origin, and the observation time. This
+records what the scanner saw then. It does not infer the origin of a checkout
+that was already missing or assign a replacement checkout to an old session.
+
 OpenCode's native SQLite batch reader pages by activity and native ID within
 each database. Desktop keeps separate rows for the same native ID in different
 databases. A read uses the database path and file identity recorded at
