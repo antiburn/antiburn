@@ -53,10 +53,21 @@ impl Store {
         key: &SessionKey,
         source_version: &str,
     ) -> rusqlite::Result<bool> {
+        Ok(self
+            .folder_session_activity_for_version(key, source_version)?
+            .is_some())
+    }
+
+    /// Read a checked version, including a version with no proved activity date.
+    pub(crate) fn folder_session_activity_for_version(
+        &self,
+        key: &SessionKey,
+        source_version: &str,
+    ) -> rusqlite::Result<Option<Option<i64>>> {
         let connection = self.lock();
-        Ok(connection
+        connection
             .query_row(
-                "SELECT 1 FROM folder_session_evidence
+                "SELECT activity_epoch FROM folder_session_evidence
                  WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
                    AND source_version = ?4",
                 params![
@@ -65,10 +76,9 @@ impl Store {
                     key.session_id,
                     source_version
                 ],
-                |_| Ok(()),
+                |row| row.get(0),
             )
-            .optional()?
-            .is_some())
+            .optional()
     }
 }
 

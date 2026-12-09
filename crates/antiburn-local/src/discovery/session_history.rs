@@ -40,6 +40,7 @@ pub async fn read_file_history(
     agent: AgentKind,
     session_id: String,
     expected: SourceStat,
+    observed_at: i64,
 ) -> Option<FileHistory> {
     let permit = HISTORY_READERS.acquire().await.ok()?;
     tokio::task::spawn_blocking(move || {
@@ -49,7 +50,7 @@ pub async fn read_file_history(
             return None;
         }
         let mut reader = BufReader::new((&file).take(MAX_READ_BYTES));
-        let mut history = parse_history(&mut reader, agent, &session_id).ok()?;
+        let mut history = parse_history(&mut reader, agent, &session_id, observed_at).ok()?;
         history.complete &= expected.size < MAX_READ_BYTES;
         if SourceStat::from_open_std_file(&source_fs::open(&path).ok()?)? != expected {
             return None;
@@ -61,10 +62,33 @@ pub async fn read_file_history(
     .flatten()
 }
 
+/// Prove activity from a bounded metadata preview without trusting a file date.
+pub fn verified_codex_activity(preview: &str, session_id: &str, observed_at: i64) -> Option<i64> {
+    parse_history(
+        preview.as_bytes(),
+        AgentKind::Codex,
+        session_id,
+        observed_at,
+    )
+    .ok()?
+    .activity_epoch
+}
+
+/// Return Pi activity only when the caller supplied the complete, owned file.
+pub fn verified_pi_activity(content: &str, session_id: &str, observed_at: i64) -> Option<i64> {
+    let parsed = parse_history(content.as_bytes(), AgentKind::Pi, session_id, observed_at).ok()?;
+    if parsed.complete {
+        parsed.activity_epoch
+    } else {
+        None
+    }
+}
+
 fn parse_history(
     mut reader: impl BufRead,
     agent: AgentKind,
     session_id: &str,
+    observed_at: i64,
 ) -> std::io::Result<FileHistory> {
     let mut history = FileHistory {
         complete: true,
@@ -92,7 +116,7 @@ fn parse_history(
         };
         let payload = &record["payload"];
         let explicitly_owned = match agent {
-            AgentKind::Claude => record["sessionId"] == session_id,
+            AgentKind::Claude => record["sessionId"] == session_id && record["isSidechain"] != true,
             AgentKind::Pi => {
                 records == 0 && record["type"] == "session" && record["id"] == session_id
             }
@@ -132,32 +156,39 @@ fn parse_history(
                     .as_str()
                     .is_none_or(|id| id == session_id));
         if owned && let Ok(text) = std::str::from_utf8(&line) {
-            history.activity_epoch = history
-                .activity_epoch
-                .max(scanner::max_activity_event_epoch(text, agent));
-        }
-        if agent == AgentKind::Codex
-            && owned
-            && history.directories.is_empty()
-            && record["type"] == "turn_context"
-            && let Some(cwd) = payload["cwd"].as_str().and_then(local_absolute_path)
-        {
-            history.directories.insert(cwd);
+            history.activity_epoch = history.activity_epoch.max(
+                scanner::max_activity_event_epoch(text, agent).filter(|&at| at <= observed_at),
+            );
         }
         if let Some(changes) = &mut thread {
-            changes.observe(&record, session_id, records);
+            changes.observe(&record, session_id, records, observed_at);
         }
         records += 1;
     }
     if let Some(changes) = thread {
         history.complete &= changes.complete;
         if !changes.discard {
+            if history.directories.is_empty()
+                && let Some(cwd) = changes
+                    .first_turn
+                    .as_ref()
+                    .and_then(|turn| changes.cwd_by_turn.get(turn))
+                    .and_then(Option::as_ref)
+            {
+                history.directories.insert(cwd.clone());
+            }
             for change in changes.operations.into_values().flatten() {
-                if !change.directories.is_empty() {
+                let cwd = changes
+                    .cwd_by_turn
+                    .get(&change.turn)
+                    .and_then(|cwd| cwd.as_deref());
+                for path in change.paths {
+                    let Some(directory) = change_parent(&path, cwd) else {
+                        history.complete = false;
+                        continue;
+                    };
                     history.activity_epoch =
                         history.activity_epoch.max(Some(change.activity_epoch));
-                }
-                for directory in change.directories {
                     if history.directories.len() == MAX_DIRECTORIES {
                         history.complete = false;
                         break;
@@ -172,7 +203,9 @@ fn parse_history(
 }
 
 struct CodexChanges {
-    turn: Option<(String, Option<PathBuf>)>,
+    current_turn: Option<String>,
+    first_turn: Option<String>,
+    cwd_by_turn: BTreeMap<String, Option<PathBuf>>,
     operations: BTreeMap<String, Option<CodexChange>>,
     complete: bool,
     discard: bool,
@@ -181,7 +214,8 @@ struct CodexChanges {
 #[derive(PartialEq, Eq)]
 struct CodexChange {
     activity_epoch: i64,
-    directories: BTreeSet<PathBuf>,
+    turn: String,
+    paths: Vec<String>,
 }
 
 impl CodexChanges {
@@ -193,14 +227,16 @@ impl CodexChanges {
                 .iter()
                 .all(|key| payload[*key].is_null()))
         .then(|| Self {
-            turn: None,
+            current_turn: None,
+            first_turn: None,
+            cwd_by_turn: BTreeMap::new(),
             operations: BTreeMap::new(),
             complete: true,
             discard: false,
         })
     }
 
-    fn observe(&mut self, record: &Value, session_id: &str, ordinal: u64) {
+    fn observe(&mut self, record: &Value, session_id: &str, ordinal: u64, observed_at: i64) {
         let payload = &record["payload"];
         if record["ordinal"].as_u64() != Some(ordinal)
             || matches!(record["type"].as_str(), Some("compacted" | "history_base"))
@@ -213,15 +249,36 @@ impl CodexChanges {
             return;
         }
         if record["type"] == "turn_context" {
-            self.turn = payload["turn_id"].as_str().map(|id| {
-                (
-                    id.to_owned(),
-                    payload["cwd"].as_str().and_then(local_absolute_path),
-                )
-            });
+            self.current_turn = payload["turn_id"]
+                .as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 1024)
+                .filter(|_| {
+                    payload["thread_id"]
+                        .as_str()
+                        .is_none_or(|id| id == session_id)
+                })
+                .map(str::to_owned);
+            if let Some(turn) = &self.current_turn {
+                if self.cwd_by_turn.len() >= MAX_CHANGES && !self.cwd_by_turn.contains_key(turn) {
+                    self.complete = false;
+                    self.current_turn = None;
+                    return;
+                }
+                self.first_turn.get_or_insert_with(|| turn.clone());
+                let cwd = payload["cwd"].as_str().and_then(local_absolute_path);
+                self.cwd_by_turn
+                    .entry(turn.clone())
+                    .and_modify(|previous| {
+                        if *previous != cwd {
+                            *previous = None;
+                            self.complete = false;
+                        }
+                    })
+                    .or_insert(cwd);
+            }
         }
         if payload["type"] == "task_complete" {
-            self.turn = None;
+            self.current_turn = None;
         }
         let item = &payload["item"];
         if record["type"] != "event_msg"
@@ -231,7 +288,7 @@ impl CodexChanges {
         {
             return;
         }
-        let Some((turn, cwd)) = &self.turn else {
+        let Some(turn) = &self.current_turn else {
             self.complete = false;
             return;
         };
@@ -254,12 +311,13 @@ impl CodexChanges {
             })
             .map(time::OffsetDateTime::unix_timestamp);
         let change = timestamp
-            .filter(|_| item["status"] == "completed")
+            .filter(|&at| at <= observed_at && item["status"] == "completed")
             .and_then(|activity_epoch| {
-                let directories = completed_directories(item, cwd.as_deref(), &mut self.complete)?;
+                let paths = completed_paths(item, &mut self.complete)?;
                 Some(CodexChange {
                     activity_epoch,
-                    directories,
+                    turn: turn.clone(),
+                    paths,
                 })
             });
         self.operations
@@ -274,11 +332,7 @@ impl CodexChanges {
     }
 }
 
-fn completed_directories(
-    item: &Value,
-    cwd: Option<&Path>,
-    complete: &mut bool,
-) -> Option<BTreeSet<PathBuf>> {
+fn completed_paths(item: &Value, complete: &mut bool) -> Option<Vec<String>> {
     let Some(changes) = item["changes"]
         .as_object()
         .filter(|changes| changes.len() <= 256)
@@ -286,7 +340,7 @@ fn completed_directories(
         *complete = false;
         return None;
     };
-    let mut directories = BTreeSet::new();
+    let mut paths = Vec::new();
     for (path, change) in changes {
         let rename = match change["type"].as_str() {
             Some("add") if change["content"].is_string() => None,
@@ -308,15 +362,13 @@ fn completed_directories(
             *complete = false;
             continue;
         }
-        for path in std::iter::once(path.as_str()).chain(rename) {
-            if let Some(directory) = change_parent(path, cwd) {
-                directories.insert(directory);
-            } else {
-                *complete = false;
-            }
-        }
+        paths.extend(
+            std::iter::once(path.as_str())
+                .chain(rename)
+                .map(str::to_owned),
+        );
     }
-    Some(directories)
+    Some(paths)
 }
 
 fn change_parent(path: &str, cwd: Option<&Path>) -> Option<PathBuf> {

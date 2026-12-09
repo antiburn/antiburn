@@ -117,6 +117,8 @@ use crate::store::{
     SessionActivityKey, SessionCommitOutcome, SessionKey, SessionRecord, SessionWriteGuard, Store,
 };
 
+mod cold_pi;
+mod file_session_key;
 mod fingerprint;
 mod folder_evidence;
 pub mod live_poll;
@@ -2041,7 +2043,7 @@ struct DescriptionLog {
 /// Use a distinct activity label for every indexed database session.
 /// The provider locator and raw ID stay on the discovery record.
 fn indexed_source_label(log: &SessionLog, key: &SessionKey) -> String {
-    if key.provider_session_id() == key.session_id {
+    if key.agent != "opencode" || key.provider_session_id() == key.session_id {
         return log.source_label();
     }
     if crate::analysis::source_format(log.agent_type, &log.source)
@@ -2083,7 +2085,7 @@ async fn prepare_description_logs(
         let id = match &log.source {
             SessionSource::File(_) => {
                 if let Some(record) = reuse_unchanged_record(&log, previous, None).await {
-                    Some(record.key.session_id)
+                    Some(record.key.provider_session_id().to_owned())
                 } else {
                     read = session_log_read(&log).await;
                     read.as_ref()
@@ -2956,13 +2958,20 @@ async fn describe_candidate_with_read(
         queue_wait_ms = queued_at.elapsed().as_millis() as u64,
     );
     let result = if read.is_none()
+        && previous.as_ref().is_some_and(|record| record.key == key)
+        && activity.as_ref().is_none_or(|activity| {
+            activity.activity_source != "event"
+                || previous.as_ref().is_some_and(|record| {
+                    record.activity_source == "event"
+                        && record.updated_at_epoch == activity.updated_at_epoch
+                })
+        })
         && let Some(reused) =
             reuse_unchanged_record(&log, previous.as_ref(), indexed_title.as_ref()).await
     {
         let changed = previous.as_ref().is_some_and(|stored| stored != &reused);
         (DescribeOutcome::Session(Box::new(reused)), changed)
     } else {
-        let database_admission = admission_revision.map(|revision| (key, revision));
         let outcome = describe_one_with_activity(
             log,
             &home,
@@ -2970,7 +2979,7 @@ async fn describe_candidate_with_read(
             previous,
             activity,
             read,
-            database_admission,
+            Some((key, admission_revision)),
         )
         .await;
         (outcome, true)
@@ -3194,10 +3203,10 @@ async fn describe_one_with_activity(
     previous: Option<SessionRecord>,
     precomputed_activity: Option<CandidateActivity>,
     read: Option<antiburn_local::discovery::SourceRead>,
-    database_admission: Option<(SessionKey, String)>,
+    source_admission: Option<(SessionKey, Option<String>)>,
 ) -> DescribeOutcome {
-    let (database_key, bounded_revision) = if let Some((key, revision)) = database_admission {
-        (Some(key), Some(revision))
+    let (indexed_key, bounded_revision) = if let Some((key, revision)) = source_admission {
+        (Some(key), revision)
     } else if fingerprint::uses_bounded_admission(&log) {
         let Some(revision) = fingerprint::admission_revision(&log).await else {
             return DescribeOutcome::Skip;
@@ -3228,13 +3237,13 @@ async fn describe_one_with_activity(
         return DescribeOutcome::Skip;
     }
 
-    if database_key
+    if indexed_key
         .as_ref()
         .is_some_and(|key| key.provider_session_id() != session_id)
     {
         return DescribeOutcome::Skip;
     }
-    let key = database_key.unwrap_or_else(|| {
+    let key = indexed_key.unwrap_or_else(|| {
         SessionKey::new(
             log.environment.key(),
             log.agent_type.slug(),

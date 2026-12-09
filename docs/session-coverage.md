@@ -56,6 +56,16 @@ Both readers send bounded locator batches to the local scanner without
 collecting all matching files first. File dates help order the reads.
 A failed store or entry read leaves enumeration incomplete. Native Claude
 Code also pages parent transcripts and checks each parent's child activity.
+The local scanner can skip a previously checked, expired Pi file if its file
+identity, size, and filesystem change times still match. Codex parent activity
+can change when a separate child file changes, so this skip does not apply.
+
+Native Pi and Codex records in configured stores use a store-scoped local ID
+when the default store's raw ID does not apply. The header must match the native
+ID before a new scoped row enters the index. An existing raw row or exclusion
+keeps its exact recorded transcript path. Desktop does not transfer that key
+to a different file in the same store. Store keys use the configured path.
+They do not prove that the physical store at that path is unchanged.
 
 OpenCode's native SQLite batch reader pages by activity and native ID within
 each database. Desktop keeps separate rows for the same native ID in different

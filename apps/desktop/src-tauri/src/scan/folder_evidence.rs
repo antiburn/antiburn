@@ -3,12 +3,16 @@
 use antiburn_local::{
     analysis::SourceFormat,
     discovery::{
-        SessionSource, open_native_companion_database, scanner::AgentKind, session_history,
+        SessionSource, SourceStat, open_native_companion_database, scanner::AgentKind,
+        session_history,
     },
 };
+use std::path::Path;
 
 use crate::store::{
-    Store, folder_session_evidence::FolderSessionEvidence, model::SessionRecord,
+    Store,
+    folder_session_evidence::FolderSessionEvidence,
+    model::{SessionKey, SessionRecord},
     selected_source::OpenCodeDatabaseBinding,
 };
 
@@ -51,9 +55,7 @@ pub(super) async fn read(
         return Ok(None);
     };
     let stat = session_history::file_history_stat(path).await;
-    let version = stat.as_ref().map_or_else(String::new, |stat| {
-        format!("file-history-v1:{path:?}:{stat:?}")
-    });
+    let version = file_version(path, stat.as_ref());
     if !version.is_empty() {
         let store = store.clone();
         let key = record.key.clone();
@@ -73,6 +75,7 @@ pub(super) async fn read(
                 agent,
                 record.key.provider_session_id().to_owned(),
                 stat,
+                now,
             )
             .await
         }
@@ -81,13 +84,91 @@ pub(super) async fn read(
     let evidence = match history {
         Some(history) => FolderSessionEvidence {
             source_version: version,
-            activity_epoch: history.activity_epoch.filter(|&at| at <= now),
+            activity_epoch: history.activity_epoch,
             directories: history.directories.into_iter().collect(),
             complete: history.complete && history.activity_epoch.is_some(),
         },
         None => unavailable(),
     };
     Ok(Some(evidence))
+}
+
+fn file_version(path: &Path, stat: Option<&SourceStat>) -> String {
+    stat.map_or_else(String::new, |stat| {
+        format!("file-history-v2:{path:?}:{stat:?}")
+    })
+}
+
+/// Check completed Codex changes before applying the local retention cutoff.
+/// Use the metadata preview or the checked source version after an unchanged read.
+pub(super) async fn codex_window_activity(
+    store: &Store,
+    description: &super::DescriptionLog,
+    observed_at: i64,
+) -> Option<i64> {
+    let log = &description.log;
+    if log.agent_type != AgentKind::Codex || !log.environment.is_native() {
+        return None;
+    }
+    let SessionSource::File(path) = &log.source else {
+        return None;
+    };
+    let raw_id = description.key.provider_session_id().to_owned();
+    if let Some(content) = description
+        .read
+        .as_ref()
+        .and_then(|read| read.content.clone())
+    {
+        return tokio::task::spawn_blocking(move || {
+            session_history::verified_codex_activity(&content, &raw_id, observed_at)
+        })
+        .await
+        .ok()
+        .flatten();
+    }
+    let stat = session_history::file_history_stat(path).await?;
+    let version = file_version(path, Some(&stat));
+    let stored = super::store_task(store, {
+        let key = description.key.clone();
+        move |store| Ok(store.folder_session_activity_for_version(&key, &version)?)
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(stored) = stored {
+        return stored.filter(|&at| at <= observed_at);
+    }
+    session_history::read_file_history(path.clone(), AgentKind::Codex, raw_id, stat, observed_at)
+        .await?
+        .activity_epoch
+}
+
+/// An outside-window file must not keep the count from its previous bytes.
+pub(super) async fn discard_outside_window(
+    store: &Store,
+    log: &super::SessionLog,
+    key: &SessionKey,
+    guard: std::sync::Arc<crate::store::SessionWriteGuard>,
+) -> anyhow::Result<bool> {
+    let SessionSource::File(path) = &log.source else {
+        return Ok(false);
+    };
+    if !log.environment.is_native()
+        || !matches!(
+            log.agent_type,
+            AgentKind::Claude | AgentKind::Codex | AgentKind::Pi
+        )
+        || guard.stored_incarnation().is_none()
+        || key.environment_key != "native"
+    {
+        return Ok(false);
+    }
+    let stat = session_history::file_history_stat(path).await;
+    let version = file_version(path, stat.as_ref());
+    super::store_task(store, move |store| {
+        store.discard_stale_folder_evidence(&guard, &version)
+    })
+    .await
 }
 
 /// Use the reviewed session's own header clock. The scanner's display date
