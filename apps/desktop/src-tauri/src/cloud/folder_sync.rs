@@ -39,6 +39,7 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Listener, Manager};
+use tauri_plugin_dialog::{DialogExt, FilePath};
 use tokio::sync::{Mutex, Notify, OnceCell};
 
 const EVENT_CHANGED: &str = "cloud:folder-sync-changed";
@@ -135,7 +136,7 @@ impl Host {
 
     async fn roots(&self, app: &AppHandle) -> &FolderRoots {
         self.roots
-            .get_or_init(|| async { FolderRoots::from_desktop(app).await.unwrap_or_default() })
+            .get_or_init(|| FolderRoots::from_desktop(app))
             .await
     }
 }
@@ -165,7 +166,7 @@ pub(crate) fn preload(app: &AppHandle) {
 async fn crawl_folders(app: AppHandle) {
     let controller = app.state::<Controller>();
     let host = &controller.folder_sync;
-    let roots = host.roots(&app).await;
+    let mut roots = host.roots(&app).await.clone();
     let mut previous = None;
     loop {
         let store = app.state::<crate::store::Store>().inner().clone();
@@ -210,6 +211,13 @@ async fn crawl_folders(app: AppHandle) {
         } else {
             tokio::time::sleep(Duration::from_millis(300)).await;
             let _ = app.emit(EVENT_CHANGED, ());
+        }
+        if roots.retry_config {
+            let retry = FolderRoots::from_desktop(&app).await;
+            if !retry.retry_config {
+                roots = retry;
+                previous = None;
+            }
         }
     }
 }
@@ -776,27 +784,49 @@ pub(crate) struct PickedFolder {
     snapshot: Snapshot,
 }
 
-/// Inspect a picker result without granting Cloud consent.
+/// Keep the OS picker result in Rust. A renderer path cannot authorize a read.
 #[tauri::command]
 pub(crate) async fn cloud_folder_sync_inspect(
     app: AppHandle,
     caller: tauri::WebviewWindow,
     binding: Binding,
-    path: PathBuf,
-) -> Result<PickedFolder, String> {
+) -> Result<Option<PickedFolder>, String> {
     let account = editor_access(&app, binding).await?;
     let controller = app.state::<Controller>();
     let request = begin_folder_access(&controller, &account, caller.label()).await?;
-    let folder = foreground_folder_pick(&app, &caller, &path).await?;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let picker = app.clone();
+    let parent = caller.clone();
+    app.run_on_main_thread(move || {
+        picker
+            .dialog()
+            .file()
+            .set_title("Choose a folder")
+            .set_parent(&parent)
+            .pick_folder(move |result| {
+                let _ = send.send(result);
+            });
+    })
+    .map_err(|_| "Could not open the folder picker.")?;
+    let Some(selected) = receive
+        .await
+        .map_err(|_| "Could not open the folder picker.")?
+    else {
+        return Ok(None);
+    };
+    let FilePath::Path(path) = selected else {
+        return Err("Choose a local folder.".into());
+    };
+    let folder = foreground_folder_pick(&app, &caller, &account, request, &path).await?;
     let mut state = controller.folder_sync.catalog.lock().await;
     check_folder_access(&controller, &account, &state, caller.label(), request)?;
     let id = state.catalog.remember_pick(folder)?;
     drop(state);
     let snapshot = snapshot(&app, &account, false, Some(&id)).await?;
-    Ok(PickedFolder {
+    Ok(Some(PickedFolder {
         folder_id: id,
         snapshot,
-    })
+    }))
 }
 
 /// Recheck access for the exact saved or picked row. The caller stays in
@@ -822,7 +852,7 @@ pub(crate) async fn cloud_folder_sync_request_access(
             .path
             .clone()
     };
-    let checked = foreground_folder_pick(&app, &caller, &path).await?;
+    let checked = foreground_folder_pick(&app, &caller, &account, request, &path).await?;
     {
         let mut state = controller.folder_sync.catalog.lock().await;
         check_folder_access(&controller, &account, &state, caller.label(), request)?;
@@ -834,10 +864,16 @@ pub(crate) async fn cloud_folder_sync_request_access(
 async fn foreground_folder_pick(
     app: &AppHandle,
     caller: &tauri::WebviewWindow,
+    account: &Access,
+    request: (u64, Option<i64>),
     path: &Path,
 ) -> Result<super::folder_catalog::FolderPick, String> {
     let controller = app.state::<Controller>();
     let roots = controller.folder_sync.roots(app).await;
+    {
+        let state = controller.folder_sync.catalog.lock().await;
+        check_folder_access(&controller, account, &state, caller.label(), request)?;
+    }
     caller
         .set_focus()
         .map_err(|_| "Could not focus the folder editor.")?;

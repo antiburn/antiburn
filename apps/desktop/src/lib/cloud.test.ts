@@ -121,7 +121,7 @@ it("uses the exact folder commands and passes the grant binding to every operati
   await folderSync.read(binding, true)
   await folderSync.refreshWorkspaces(binding)
   await folderSync.readStatus(binding)
-  await folderSync.inspect(binding, "/Example/Studio")
+  await folderSync.pick(binding)
   await folderSync.requestAccess(binding, "studio")
   await folderSync.save(binding, confirmation)
   await folderSync.setPaused(binding, 1, true)
@@ -137,7 +137,7 @@ it("uses the exact folder commands and passes the grant binding to every operati
     ["cloud_folder_sync_read", { binding, refresh: true }],
     ["cloud_folder_sync_refresh_workspaces", { binding }],
     ["cloud_folder_sync_status", { binding }],
-    ["cloud_folder_sync_inspect", { binding, path: "/Example/Studio" }],
+    ["cloud_folder_sync_inspect", { binding }],
     ["cloud_folder_sync_request_access", { binding, folderId: "studio" }],
     ["cloud_folder_sync_save", { binding, confirmation }],
     ["cloud_folder_sync_set_paused", { binding, revision: 1, paused: true }],

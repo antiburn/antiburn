@@ -153,6 +153,8 @@ impl AccessPolicy {
     /// open protected paths to find out whether the OS would display a prompt.
     pub(super) fn check(&self, path: &Path) -> Result<(), FolderAccess> {
         self.lexical_check(path)?;
+        #[cfg(target_os = "macos")]
+        unix_paths::check_mount_boundary(path).map_err(access_error)?;
         #[cfg(windows)]
         check_windows_components(path)?;
         Ok(())

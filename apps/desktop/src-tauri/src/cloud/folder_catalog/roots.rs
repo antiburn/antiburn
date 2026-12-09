@@ -18,6 +18,8 @@ pub struct FolderRoots {
     pub projects: Option<PathBuf>,
     pub ghq_roots: Vec<PathBuf>,
     pub ghq_incomplete: bool,
+    /// A timed out config read can be retried without losing OS locations.
+    pub retry_config: bool,
     pub protected: Vec<(&'static str, PathBuf)>,
 }
 
@@ -36,41 +38,34 @@ impl FolderRoots {
     /// Resolve OS locations and bounded local configuration without running
     /// Git or opening the directories named in configuration.
     /// Skip Git includes and symlinked configs, and report an incomplete scan.
-    pub async fn from_desktop<R: Runtime>(
-        app: &AppHandle<R>,
-    ) -> Result<Self, tokio::task::JoinError> {
+    pub async fn from_desktop<R: Runtime>(app: &AppHandle<R>) -> Self {
+        let path = app.path();
+        let fallback = Self {
+            home: path.home_dir().ok(),
+            protected: protected_locations().to_vec(),
+            ghq_incomplete: true,
+            retry_config: true,
+            ..Self::default()
+        };
         let app = app.clone();
         let deadline = tokio::time::Instant::now() + STALL_TIME;
         let Ok(permit) = tokio::time::timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {
-            return Ok(Self::incomplete());
+            return fallback;
         };
         let permit = permit.expect("catalog slots stay open");
+        let mut roots = fallback.clone();
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let path = app.path();
-            let mut roots = Self {
-                home: path.home_dir().ok(),
-                documents: if cfg!(windows) {
-                    path.document_dir().ok()
-                } else {
-                    None
-                },
-                protected: protected_locations().to_vec(),
-                ..Self::default()
-            };
+            if cfg!(windows) {
+                roots.documents = app.path().document_dir().ok();
+            }
+            roots.retry_config = false;
             roots.load_config();
             roots
         });
         match tokio::time::timeout_at(deadline, task).await {
-            Ok(roots) => roots,
-            Err(_) => Ok(Self::incomplete()),
-        }
-    }
-
-    fn incomplete() -> Self {
-        Self {
-            ghq_incomplete: true,
-            ..Self::default()
+            Ok(Ok(roots)) => roots,
+            Ok(Err(_)) | Err(_) => fallback,
         }
     }
 

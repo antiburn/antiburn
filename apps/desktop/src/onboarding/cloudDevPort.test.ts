@@ -38,14 +38,14 @@ describe("Cloud Dev simulation", () => {
   })
   it("simulates auth, progress, cancellation and recovery without persistence", async () => {
     vi.useFakeTimers()
-    const port = createCloudDevPort("walkthrough")
+    const port = createCloudDevPort("walkthrough", async () => "/Example/Studio")
     const stop = await port.watch(() => {})
     await port.begin()
     await vi.advanceTimersByTimeAsync(1800)
     expect((await port.read()).identity?.login).toBe("example")
     const binding = cloudFolderSyncBinding(await port.read())!
     const editor = port.folderSync!
-    const checked = await editor.inspect(binding, "/Example/Studio")
+    const checked = (await editor.pick(binding))!
     const assignment = { folderId: checked.folderId, workspaceId: binding.destinationId }
     const saved = await editor.save(binding, {
       mode: "onboarding",

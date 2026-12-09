@@ -25,6 +25,8 @@ pub(in crate::cloud) fn open_file(path: &Path) -> io::Result<File> {
 }
 
 fn open_path(path: &Path, flags: libc::c_int) -> io::Result<File> {
+    #[cfg(target_os = "macos")]
+    check_mount_boundary(path)?;
     let path = expand_system_alias(path)?;
     let mut parts = path.components();
     if parts.next() != Some(Component::RootDir) {
@@ -61,6 +63,79 @@ fn open_path(path: &Path, flags: libc::c_int) -> io::Result<File> {
         }
     }
     Ok(directory)
+}
+
+/// Use the kernel mount table before any path probe. `MNT_NOWAIT` does not
+/// ask mounted file systems for current data. A custom mount can sit under
+/// any local folder, not only under `/Volumes`.
+#[cfg(target_os = "macos")]
+pub(super) fn check_mount_boundary(path: &Path) -> io::Result<()> {
+    use std::{cell::RefCell, mem::MaybeUninit};
+
+    const MAX_MOUNTS: usize = 256;
+    thread_local! {
+        static MOUNTS: RefCell<Vec<MaybeUninit<libc::statfs>>> =
+            RefCell::new(vec![MaybeUninit::uninit(); MAX_MOUNTS]);
+    }
+    MOUNTS.with_borrow_mut(|mounts| {
+        let byte_len = (MAX_MOUNTS * size_of::<libc::statfs>()) as libc::c_int;
+        // SAFETY: The buffer holds MAX_MOUNTS statfs records and the call
+        // gets its exact size. The kernel writes only to this buffer.
+        let count =
+            unsafe { libc::getfsstat(mounts.as_mut_ptr().cast(), byte_len, libc::MNT_NOWAIT) };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if count as usize >= MAX_MOUNTS {
+            return Err(io::Error::other(
+                "Mount table exceeded the folder access limit",
+            ));
+        }
+        for mount in &mounts[..count as usize] {
+            // SAFETY: getfsstat initialized every record in this slice.
+            let mount = unsafe { mount.assume_init_ref() };
+            let name: Vec<_> = mount.f_mntonname.iter().map(|byte| *byte as u8).collect();
+            let name = CStr::from_bytes_until_nul(&name).map_err(io::Error::other)?;
+            let name = Path::new(OsStr::from_bytes(name.to_bytes()));
+            if crosses_mount(path, name) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn crosses_mount(path: &Path, mount: &Path) -> bool {
+    fn local_spelling(path: &Path) -> PathBuf {
+        let mut path = PathBuf::from(path.to_string_lossy().to_lowercase());
+        if let Ok(suffix) = path.strip_prefix("/system/volumes/data") {
+            // Finder uses the root spelling for locations on the Data volume.
+            path = Path::new("/").join(suffix);
+        }
+        for alias in ["/var", "/tmp", "/etc"] {
+            if let Ok(suffix) = path.strip_prefix(alias) {
+                return Path::new("/private").join(&alias[1..]).join(suffix);
+            }
+        }
+        path
+    }
+    let mount = local_spelling(mount);
+    if mount == Path::new("/") {
+        return false;
+    }
+    let path = local_spelling(path);
+    if path.components().count() < mount.components().count() {
+        return false;
+    }
+    path.components()
+        .zip(mount.components())
+        .all(|(part, root)| {
+            let part = part.as_os_str().as_bytes();
+            let root = root.as_os_str().as_bytes();
+            // Treat a possible Unicode spelling of the mount as uncertain.
+            part == root || !part.is_ascii() || !root.is_ascii()
+        })
 }
 
 fn expand_system_alias(path: &Path) -> io::Result<PathBuf> {
@@ -176,3 +251,33 @@ impl Drop for DirectoryStream {
 use libc::__errno_location as errno;
 #[cfg(target_os = "macos")]
 use libc::__error as errno;
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_custom_mounts_before_probing_their_paths() {
+        let mount = Path::new("/System/Volumes/Data/Users/example/dev/shared");
+        for path in [
+            "/Users/example/dev/shared",
+            "/users/EXAMPLE/dev/SHARED/repo",
+            "/System/Volumes/Data/Users/example/dev/shared/repo/.git",
+        ] {
+            assert!(crosses_mount(Path::new(path), mount));
+        }
+        assert!(!crosses_mount(
+            Path::new("/Users/example/dev/shared-other"),
+            mount
+        ));
+        assert!(!crosses_mount(Path::new("/Users/example/dev"), mount));
+        assert!(!crosses_mount(
+            Path::new("/Users/example"),
+            Path::new("/System/Volumes/Data")
+        ));
+        assert!(crosses_mount(
+            Path::new("/var/synthetic/repo"),
+            Path::new("/private/var/synthetic")
+        ));
+    }
+}

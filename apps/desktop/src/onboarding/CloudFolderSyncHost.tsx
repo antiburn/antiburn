@@ -7,7 +7,6 @@ import {
 } from "react"
 import { PushButton } from "../components/ui/PushButton"
 import {
-  chooseCloudFolder,
   savedFolderRevision,
   type CloudFolderSyncBinding,
   type CloudFolderSyncPort,
@@ -531,10 +530,9 @@ export function CloudFolderSyncHost({
       actions={{
         pickFolder: async () => {
           const current = reader.folderActionIsCurrent()
-          const path = await chooseCloudFolder()
-          if (!current() || typeof path !== "string") return { kind: "cancelled" }
-          const result = await port.inspect(binding, path)
+          const result = await port.pick(binding)
           if (
+            !result ||
             !current() ||
             result.snapshot.revision !== reader.getSnapshot().snapshot?.revision
           )

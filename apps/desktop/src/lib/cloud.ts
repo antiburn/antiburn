@@ -156,8 +156,7 @@ export const desktopCloudPort: CloudPort = {
       (await cloudBuildEnabled())
         ? listen("cloud:folder-sync-status-changed", onChange)
         : () => {},
-    inspect: (binding, path) =>
-      folderSyncCommand("cloud_folder_sync_inspect", { binding, path }),
+    pick: (binding) => folderSyncCommand("cloud_folder_sync_inspect", { binding }),
     requestAccess: (binding, folderId) =>
       folderSyncCommand("cloud_folder_sync_request_access", { binding, folderId }),
     save: (binding, confirmation) =>

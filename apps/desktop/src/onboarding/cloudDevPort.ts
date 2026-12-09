@@ -1,4 +1,5 @@
 /** Simulated Cloud onboarding. This port never reads credentials or local source files. */
+import { open } from "@tauri-apps/plugin-dialog"
 import avatar from "../assets/cloud-dev-avatar.jpg"
 import {
   emptyCloudSnapshot,
@@ -40,7 +41,10 @@ export function isCloudDevScenario(value: unknown): value is CloudDevScenario {
 }
 
 /** Use isolated synthetic account and folder state for each preview. */
-export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
+export function createCloudDevPort(
+  scenario: CloudDevScenario,
+  pickFolder = () => open({ title: "Choose a folder", directory: true, multiple: false }),
+): CloudPort {
   const completion = scenario.startsWith("complete-")
   const signedIn =
     completion || ["identity", "folders", "empty", "unavailable"].includes(scenario)
@@ -137,7 +141,9 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
           statusListeners.delete(listener)
         }
       },
-      inspect: async (_binding, path) => {
+      pick: async () => {
+        const path = await pickFolder()
+        if (typeof path !== "string") return null
         const picked = await inspectPreviewFolder(folders.inputs.folders, path)
         if (picked.folders)
           updateFolders({ inputs: { ...folders.inputs, folders: picked.folders } })

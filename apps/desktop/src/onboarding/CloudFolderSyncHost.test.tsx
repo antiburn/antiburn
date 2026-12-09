@@ -12,9 +12,6 @@ import { CloudOnboarding } from "./CloudOnboarding"
 import { CloudSession, cloudSettingsSessionOptions } from "./CloudSession"
 import { cloudAccountFixture } from "./__tests__/cloudAccountFixture"
 
-const pick = vi.hoisted(() => vi.fn<() => Promise<string | null>>())
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: pick }))
-
 beforeAll(() => {
   HTMLDialogElement.prototype.showModal = function () {
     this.setAttribute("open", "")
@@ -100,7 +97,7 @@ function fixture() {
       onStatusChange = listener
       return () => {}
     }),
-    inspect: vi.fn(async () => ({
+    pick: vi.fn(async () => ({
       folderId: emptyFolder.id,
       snapshot: set({ inputs: { ...snapshot.inputs, folders: [emptyFolder] } }),
     })),
@@ -198,7 +195,6 @@ it.each(["succeeds", "fails"])(
 it("keeps an onboarding draft through Back and save failure, then completes after one durable Start", async () => {
   const { port, folderSync } = fixture()
   const done = vi.fn()
-  pick.mockResolvedValue(emptyFolder.displayPath)
   folderSync.save.mockRejectedValueOnce(new Error("database failed"))
   render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)
   const add = await screen.findByRole("button", { name: "Add folder" })
@@ -207,7 +203,7 @@ it("keeps an onboarding draft through Back and save failure, then completes afte
     await screen.findByRole("button", { name: "Workspace for Empty folder, Personal" }),
   ).toBeEnabled()
   expect(screen.queryByText("0 sessions")).toBeNull()
-  expect(folderSync.inspect).toHaveBeenCalledExactlyOnceWith(binding, emptyFolder.displayPath)
+  expect(folderSync.pick).toHaveBeenCalledExactlyOnceWith(binding)
   expect(folderSync.save).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole("button", { name: "Back" }))
   const enter = await screen.findByRole("button", { name: "Continue to folders" })
@@ -252,7 +248,6 @@ it("restores confirmation after a lost Start reply and ignores stale folders und
   const { port, folderSync, emit } = fixture()
   const commit = folderSync.save.getMockImplementation()!
   const done = vi.fn()
-  pick.mockResolvedValue(emptyFolder.displayPath)
   folderSync.save.mockImplementationOnce(async (...args) => {
     await commit(...args)
     throw new Error("reply lost after commit")
@@ -276,7 +271,6 @@ it("restores confirmation after a lost Start reply and ignores stale folders und
 
 it("saves a Settings change only on confirmation and publishes one durable status line", async () => {
   const { port, folderSync, publishStatus } = fixture()
-  pick.mockResolvedValue(emptyFolder.displayPath)
   folderSync.save.mockRejectedValueOnce(new Error("database failed"))
   const session = new CloudSession(port, cloudSettingsSessionOptions)
   const container = document.createElement("div")
@@ -379,7 +373,6 @@ it("pauses during a requested check and keeps upload progress when workspace ref
 it("allows capture recovery with the same draft and never grants consent on local completion", async () => {
   const { port, folderSync, publish } = fixture()
   const done = vi.fn()
-  pick.mockResolvedValue(emptyFolder.displayPath)
   publish({ availability: "capture-unavailable" })
   render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)
   fireEvent.click(await screen.findByRole("button", { name: "Add folder" }))
@@ -398,7 +391,6 @@ it("allows capture recovery with the same draft and never grants consent on loca
 
 it("keeps committed folder choices if the status refresh fails and an older read finishes", async () => {
   const { port, folderSync, publish } = fixture()
-  pick.mockResolvedValue(emptyFolder.displayPath)
   render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
   fireEvent.click(await screen.findByRole("button", { name: "Add folder" }))
   const dialog = await screen.findByRole("dialog", { name: "Add Empty folder?" })
@@ -460,7 +452,6 @@ it("refreshes workspace access without changing saved folders or losing focus", 
 
 it("requires review after a stale Settings revision and reloads the confirmed choice", async () => {
   const { port, folderSync, publish } = fixture()
-  pick.mockResolvedValue(emptyFolder.displayPath)
   folderSync.save.mockResolvedValueOnce({ outcome: "conflict" })
   const session = new CloudSession(port, cloudSettingsSessionOptions)
   render(<SettingsCloud session={session} />)

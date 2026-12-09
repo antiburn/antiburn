@@ -1,4 +1,3 @@
-import { open } from "@tauri-apps/plugin-dialog"
 import type {
   FolderSyncInputs,
   FolderSyncSeed,
@@ -99,10 +98,9 @@ export interface CloudFolderSyncPort {
   refreshWorkspaces(binding: CloudFolderSyncBinding): Promise<void>
   readStatus(binding: CloudFolderSyncBinding): Promise<CloudFolderSyncStatus>
   watchStatus(onChange: () => void): Promise<() => void>
-  inspect(
+  pick(
     binding: CloudFolderSyncBinding,
-    path: string,
-  ): Promise<{ folderId: string; snapshot: CloudFolderSyncSnapshot }>
+  ): Promise<{ folderId: string; snapshot: CloudFolderSyncSnapshot } | null>
   requestAccess(
     binding: CloudFolderSyncBinding,
     folderId: string,
@@ -113,9 +111,4 @@ export interface CloudFolderSyncPort {
   ): Promise<CloudFolderSyncSaveResult>
   setPaused(binding: CloudFolderSyncBinding, revision: number, paused: boolean): Promise<void>
   syncNow(binding: CloudFolderSyncBinding, revision: number): Promise<number>
-}
-
-/** Only the raw OS picker result goes to the desktop for canonical identity and access checks. */
-export function chooseCloudFolder() {
-  return open({ title: "Choose a folder", directory: true, multiple: false })
 }
