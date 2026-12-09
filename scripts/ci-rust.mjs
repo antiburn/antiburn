@@ -68,6 +68,7 @@ function workspaceCommands({ id, doctests }, { fmt, noAnalyticsCheck }) {
       break;
     case "cloud-capture":
     case "cloud-sync":
+    case "cloud-sync":
       commands.push({
         step: "check (default features)",
         args: ["check", "--lib", "--locked"],

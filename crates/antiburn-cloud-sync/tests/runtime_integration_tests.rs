@@ -1,4 +1,4 @@
-#![cfg(all(unix, feature = "cloud", debug_assertions))]
+#![cfg(all(any(unix, windows), feature = "cloud", debug_assertions))]
 
 use antiburn_cloud_capture::{
     BuiltinProvider, Candidate, CaptureIdentity, CaptureProvider, CaptureSourceKind,
@@ -28,6 +28,7 @@ use tokio::{
 mod fixtures;
 #[path = "support/loopback.rs"]
 mod loopback;
+#[cfg(unix)]
 #[path = "support/policy_runtime.rs"]
 mod policy_runtime;
 #[path = "support/upload_recovery.rs"]
@@ -50,8 +51,12 @@ impl Tree {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let root = PathBuf::from(root.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
         let project = root.join("project");
         fs::create_dir(&project).unwrap();
+        #[cfg(windows)]
+        antiburn_cloud_capture::windows::PrivateDirectory::open(&root.join("queue")).unwrap();
         Self {
             _temp: temp,
             root,
@@ -69,7 +74,11 @@ impl Tree {
     }
 
     fn db_path(&self) -> PathBuf {
-        self.root.join("cloud.sqlite")
+        #[cfg(windows)]
+        let directory = self.root.join("queue");
+        #[cfg(not(windows))]
+        let directory = &self.root;
+        directory.join("cloud.sqlite")
     }
 
     fn spool(&self) -> PathBuf {
@@ -932,60 +941,73 @@ impl CaptureProvider for CountProvider {
 
 #[tokio::test]
 async fn all_source_setups_reach_exact_workspace_receipts() {
+    use CaptureSourceKind::*;
+    use antiburn_cloud_capture::activity::ActivityEvidence;
+    use antiburn_cloud_sync::{
+        policy::{
+            Activity, Coverage, FolderChoice, FolderDecision, FolderEvidence, FolderRoutes,
+            PolicyOwner, RouteEvidence, SaveAuthority, SourceEvidence, Workspace,
+        },
+        queue::{SourceObservation, SourcePage},
+    };
+
+    const APPROVED_AT: i64 = 1_767_225_600_000;
+    const READ_AT: i64 = APPROVED_AT + 10_000;
+    let tree = Tree::new();
     let server = Loopback::start().await;
-    let service = server.service.clone();
-    let (tree, deliveries) = tokio::task::spawn_blocking(move || all_source_deliveries(&service))
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let scopes = [
+        "claude",
+        "codex",
+        "pi",
+        "opencode",
+        "cursor-ide",
+        "cursor-desktop",
+        "cursor-cli",
+    ];
+    let owner = PolicyOwner {
+        issuer: server.service.issuer.clone(),
+        resource: server.service.resource.clone(),
+        account_id: "synthetic-account".into(),
+    };
+    let workspace = Workspace {
+        owner: owner.clone(),
+        id: "synthetic-personal".into(),
+        membership_generation: None,
+    };
+    let folder = "synthetic-project";
+    let policy = queue
+        .save_policy(
+            &owner,
+            0,
+            [(
+                folder.into(),
+                FolderChoice {
+                    id: folder.into(),
+                    parent: None,
+                    decision: FolderDecision::Approved {
+                        workspace: workspace.clone(),
+                        source_scopes: scopes.into_iter().map(str::to_owned).collect(),
+                        inherited: false,
+                        routes: FolderRoutes::Full { origin: None },
+                    },
+                },
+            )]
+            .into(),
+            SaveAuthority {
+                workspaces: [workspace.clone()].into(),
+                folder_scopes: scopes
+                    .into_iter()
+                    .map(|scope| (folder.into(), scope.into()))
+                    .collect(),
+                ..SaveAuthority::default()
+            },
+            APPROVED_AT,
+        )
         .await
         .unwrap();
-    let queue = Queue::open(tree.db_path()).await.unwrap();
-    queue.enqueue(deliveries.clone()).await.unwrap();
-    let mut providers = providers();
-    let synthetic_calls = Arc::new(AtomicUsize::new(0));
-    providers.insert(
-        CaptureSourceKind::PiJsonl,
-        Arc::new(CountProvider {
-            calls: synthetic_calls.clone(),
-        }),
-    );
-    let (stop, worker) = start(
-        tree.open(queue.clone(), &server.service, providers, true)
-            .await,
-    );
-    for delivery in &deliveries {
-        let id = &delivery.identity.capture_id;
-        until_checked(&server, async || released(&queue, id).await).await;
-        let receipt = queue.status(id).await.unwrap().unwrap().receipt.unwrap();
-        assert_eq!(receipt.status.identity, delivery.identity);
-        assert!(receipt.status.integrity_accepted);
-    }
-    stop.send(true).unwrap();
-    worker.await.unwrap().unwrap();
-    assert_eq!(synthetic_calls.load(Ordering::Relaxed), 1);
-    let state = server.state.lock().unwrap();
-    assert_eq!(state.reserves.len(), 8);
-    for (request, _) in &state.reserves {
-        let selected = deliveries
-            .iter()
-            .find(|delivery| delivery.identity == request.identity)
-            .unwrap();
-        assert_eq!(
-            request.source_format,
-            selected.locator.format.upload_names().1
-        );
-        assert_eq!(
-            request.native_session_id,
-            selected.locator.native_session_id
-        );
-        assert_eq!(
-            request.membership_generation,
-            selected.membership_generation
-        );
-    }
-}
+    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
 
-fn all_source_deliveries(service: &Service) -> (Tree, Vec<Delivery>) {
-    use CaptureSourceKind::*;
-    let tree = Tree::new();
     let claude = tree.materialize("claude", ClaudeJsonl);
     let claude_root = locator(ClaudeJsonl, claude, "synthetic-main-session", "claude");
     let mut claude_child = claude_root.clone();
@@ -996,60 +1018,197 @@ fn all_source_deliveries(service: &Service) -> (Tree, Vec<Delivery>) {
     let cursor_desktop =
         fixtures::materialize_cursor_desktop(Path::new(PACKAGE), &tree.root, &tree.project);
     let cases = [
-        ("claude", claude_root),
-        ("claude-child", claude_child),
-        (
+        claude_root,
+        claude_child,
+        locator(
+            CodexJsonl,
+            codex,
+            "019b76da-a801-7000-8000-000000000002",
             "codex",
-            locator(
-                CodexJsonl,
-                codex,
-                "019b76da-a801-7000-8000-000000000002",
-                "codex",
-            ),
         ),
-        (
+        locator(
+            OpenCodeSqliteV2,
+            tree.materialize("opencode", OpenCodeSqliteV2),
+            "synthetic-opencode-session",
             "opencode",
-            locator(
-                OpenCodeSqliteV2,
-                tree.materialize("opencode", OpenCodeSqliteV2),
-                "synthetic-opencode-session",
-                "opencode",
-            ),
         ),
-        (
+        locator(
+            CursorIdeComposer,
+            tree.materialize("cursor-ide", CursorIdeComposer),
+            "synthetic-ide-composer",
             "cursor-ide",
-            locator(
-                CursorIdeComposer,
-                tree.materialize("cursor-ide", CursorIdeComposer),
-                "synthetic-ide-composer",
-                "cursor-ide",
-            ),
         ),
-        (
+        locator(
+            CursorIdeComposer,
+            cursor_desktop,
+            fixtures::CURSOR_DESKTOP_SESSION_ID,
             "cursor-desktop",
-            locator(
-                CursorIdeComposer,
-                cursor_desktop,
-                fixtures::CURSOR_DESKTOP_SESSION_ID,
-                "cursor-desktop",
-            ),
         ),
-        (
+        locator(
+            CursorCliAgentJsonl,
+            tree.materialize("cursor-cli", CursorCliAgentJsonl),
+            fixtures::CURSOR_CLI_SESSION_ID,
             "cursor-cli",
-            locator(
-                CursorCliAgentJsonl,
-                tree.materialize("cursor-cli", CursorCliAgentJsonl),
-                fixtures::CURSOR_CLI_SESSION_ID,
-                "cursor-cli",
-            ),
         ),
     ];
-    let mut deliveries = vec![tree.pi(service, "pi", 1)];
-    deliveries.extend(
-        cases
-            .into_iter()
-            .enumerate()
-            .map(|(index, (id, locator))| tree.delivery(service, id, index as i64 + 2, locator)),
+    let limits = Limits::default();
+    let pi = tree.pi(&server.service, "pi", 1);
+    let mut scopes = std::collections::BTreeMap::<String, Vec<_>>::new();
+    for locator in cases.into_iter().chain([pi.locator]) {
+        let mut candidate = ProjectSelection::new(vec![tree.project.clone()])
+            .unwrap()
+            .admit(&provider(locator.format).reopen(&locator, &limits).unwrap())
+            .unwrap()
+            .unwrap();
+        let source_id = candidate.source_id().to_owned();
+        let ActivityEvidence::Verified {
+            latest_unix_millis,
+            fingerprint,
+        } = candidate.activity_evidence(&limits).unwrap()
+        else {
+            panic!(
+                "expected owned activity for {} in {}",
+                locator.native_session_id, locator.source_scope_id
+            );
+        };
+        assert!((APPROVED_AT..=READ_AT).contains(&latest_unix_millis));
+        let source_scope = locator.source_scope_id.clone();
+        scopes
+            .entry(source_scope.clone())
+            .or_default()
+            .push(SourceObservation {
+                fence: queue
+                    .begin_observation(&owner, &source_id)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                source_id,
+                locator,
+                source_version: candidate.capture_version(&limits).unwrap(),
+                evidence: SourceEvidence {
+                    source_scope,
+                    read_at_ms: READ_AT,
+                    activity: Some(Activity {
+                        id: fingerprint,
+                        unix_millis: latest_unix_millis,
+                        first_read_at_ms: READ_AT,
+                    }),
+                    routes: vec![RouteEvidence::OwnedCwd(FolderEvidence {
+                        folders: vec![folder.into()],
+                        checkout_origin: None,
+                    })],
+                    routes_complete: true,
+                },
+                capture_folders: vec![tree.project.clone()],
+                folder_proofs: Default::default(),
+                pi_origin_cwd: None,
+            });
+    }
+    let mut expected: std::collections::BTreeMap<_, _> = scopes
+        .values()
+        .flatten()
+        .map(|source| (source.source_id.clone(), source.locator.clone()))
+        .collect();
+    for (root, observations) in scopes {
+        let expected_deliveries = observations.len();
+        let result = queue
+            .submit_source_page(SourcePage {
+                owner: owner.clone(),
+                revision: policy.revision,
+                root,
+                expected_sequence: 0,
+                next_cursor: None,
+                coverage: Coverage {
+                    discovering: false,
+                    gaps: Default::default(),
+                },
+                observations,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.new_deliveries, expected_deliveries);
+    }
+    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 8);
+    let mut providers = providers();
+    let synthetic_calls = Arc::new(AtomicUsize::new(0));
+    providers.insert(
+        PiJsonl,
+        Arc::new(CountProvider {
+            calls: synthetic_calls.clone(),
+        }),
     );
-    (tree, deliveries)
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers, true)
+            .await,
+    );
+    until_checked(&server, async || {
+        queue.policy_progress(&owner).await.unwrap().uploads_left == 0
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(synthetic_calls.load(Ordering::Relaxed), 1);
+    let reservations = server.state.lock().unwrap().reserves.clone();
+    assert_eq!(reservations.len(), 8);
+    for (request, _) in reservations {
+        let locator = expected.remove(&request.identity.source_id).unwrap();
+        assert_eq!(request.identity.destination_id, workspace.id);
+        assert_eq!(
+            request.membership_generation,
+            workspace.membership_generation
+        );
+        assert_eq!(request.source_format, locator.format.upload_names().1);
+        assert_eq!(request.native_session_id, locator.native_session_id);
+        let id = &request.identity.capture_id;
+        let receipt = queue.status(id).await.unwrap().unwrap().receipt.unwrap();
+        assert_eq!(receipt.status.identity, request.identity);
+        assert!(receipt.status.integrity_accepted);
+    }
+    assert!(expected.is_empty());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_queue_rejects_linked_database_and_sidecar_before_migration() {
+    let tree = Tree::new();
+    let database = tree.db_path();
+    let original = tree.root.join("do-not-open.sqlite");
+    fs::write(&original, b"synthetic untouched database").unwrap();
+    fs::hard_link(&original, &database).unwrap();
+    assert!(Queue::open(database.clone()).await.is_err());
+    assert_eq!(
+        fs::read(&original).unwrap(),
+        b"synthetic untouched database"
+    );
+    fs::remove_file(&database).unwrap();
+
+    let sidecar = database.with_file_name("cloud.sqlite-wal");
+    fs::hard_link(&original, &sidecar).unwrap();
+    assert!(Queue::open(database.clone()).await.is_err());
+    assert!(!database.exists());
+    assert_eq!(
+        fs::read(&original).unwrap(),
+        b"synthetic untouched database"
+    );
+    fs::remove_file(sidecar).unwrap();
+
+    let queue = Queue::open(database).await.unwrap();
+    let server = Loopback::start().await;
+    let worker = tree
+        .open(queue.clone(), &server.service, providers(), true)
+        .await;
+    let second = Runtime::open(
+        queue,
+        tree.spool(),
+        Limits::default(),
+        providers(),
+        HttpTransportFactory::new(
+            server.service.clone(),
+            Arc::new(TestAuthority { online: true }),
+        )
+        .unwrap(),
+    )
+    .await;
+    assert!(matches!(second, Err(RuntimeError::Queue(_))));
+    drop(worker);
 }

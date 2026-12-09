@@ -343,6 +343,78 @@ pub fn same_file(first: &File, second: &File) -> io::Result<bool> {
     Ok(file_identity(first.as_raw_handle())? == file_identity(second.as_raw_handle())?)
 }
 
+/// Encode the volume and full file ID in the queue's two-word identity format.
+/// Callers must open the file or directory through the checked path APIs.
+pub fn queue_file_identity(file: &File) -> io::Result<(u64, u64)> {
+    use sha2::{Digest, Sha256};
+
+    let (volume, id) = file_identity(file.as_raw_handle())?;
+    if file.metadata()?.is_file() && file_links(file.as_raw_handle())? != 1 {
+        return Err(invalid_path());
+    }
+    let mut digest = Sha256::new();
+    digest.update(volume.to_le_bytes());
+    digest.update(id);
+    let digest = digest.finalize();
+    let first = u64::from_le_bytes(digest[..8].try_into().expect("SHA-256 has 32 bytes"));
+    let second = u64::from_le_bytes(digest[8..16].try_into().expect("SHA-256 has 32 bytes"));
+    Ok((first, second))
+}
+
+/// Keep a private queue database and its parent names stable while SQLite uses
+/// them. The parent must already have a protected current-user ACL. SQLite
+/// creates and removes its own sidecars under that ACL.
+pub struct QueueDatabaseAccess {
+    _parents: Vec<(PathBuf, File)>,
+    _database: File,
+}
+
+impl QueueDatabaseAccess {
+    /// Reject aliases and existing linked sidecars before SQLite can write.
+    /// The caller must close SQLite before releasing these pins.
+    pub fn pin(path: &Path) -> io::Result<Self> {
+        let parent = path.parent().ok_or_else(invalid_path)?;
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(invalid_path)?;
+        let parents = source_directories(parent, true)?;
+        let directory = walk_path(parent, true, GENERIC_READ | READ_CONTROL)?;
+        if !same_file(&directory, &parents.last().ok_or_else(invalid_path)?.1)? {
+            return Err(invalid_path());
+        }
+        security::PrivatePolicy::new(true)?.verify(&directory, false)?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            match private_open(
+                &directory,
+                OsStr::new(&format!("{name}{suffix}")),
+                false,
+                0,
+                FILE_OPEN,
+                true,
+                SHARE_ALL,
+            ) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let database = private_open(
+            &directory,
+            OsStr::new(name),
+            false,
+            0,
+            FILE_OPEN_IF,
+            true,
+            SHARE_READ_WRITE,
+        )?;
+        Ok(Self {
+            _parents: parents,
+            _database: database,
+        })
+    }
+}
+
 pub(crate) fn file_identity(handle: RawHandle) -> io::Result<(u64, [u8; 16])> {
     let mut info = MaybeUninit::<FILE_ID_INFO>::uninit();
     // SAFETY: the file owns the handle and the buffer matches FileIdInfo.

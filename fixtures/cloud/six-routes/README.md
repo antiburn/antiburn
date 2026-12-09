@@ -55,17 +55,25 @@ The catalog-only hash does not select a row from `blob`.
 
 ## Run the checks
 
-Run these commands from the repository root on macOS or Linux:
+Run these commands from the repository root on macOS, Linux, or Windows:
 
 ```sh
 cargo nextest run --manifest-path crates/antiburn-cloud-capture/Cargo.toml --locked --features cloud --test six_capture_routes_integration_tests
+cargo nextest run --manifest-path crates/antiburn-cloud-sync/Cargo.toml --locked --features cloud --no-tests=fail --test runtime_integration_tests -E 'test(=all_source_setups_reach_exact_workspace_receipts)'
+```
+
+The capture tests check the native streams. The standalone worker test saves a
+dated folder policy and submits eight observations with provider-owned activity.
+
+On macOS and Linux, also run the Desktop backend test:
+
+```sh
 cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --features cloud --lib --no-tests=fail -E 'test(=cloud::folder_sync::receipts::reviewed_desktop_folder_reaches_eight_provider_receipts)'
 ```
 
-The capture tests check the native streams. On macOS and Linux, the Desktop
-backend test saves a reviewed folder with Desktop's approval code. It requires
-eight integrity receipts in one workspace and checks that a restart owes no
-duplicate uploads. Claude's root and child each have a receipt. Cursor IDE and
-Cursor Desktop each have a separate composer receipt. Codex, Pi, OpenCode, and
-Cursor CLI each have one receipt. The test uses a local HTTP service and does
-not exercise the native folder picker or contact hosted Cloud.
+This test saves a reviewed folder with Desktop's approval code. Both worker
+tests require eight integrity receipts in one workspace. Claude's root and
+child each have a receipt. Cursor IDE and Cursor Desktop each have a separate
+composer receipt. Codex, Pi, OpenCode, and Cursor CLI each have one receipt.
+The tests use a local HTTP service. They do not exercise the native folder
+picker or contact hosted Cloud.

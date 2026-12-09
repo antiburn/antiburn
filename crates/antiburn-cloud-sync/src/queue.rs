@@ -458,6 +458,7 @@ impl Work {
 impl Queue {
     /// Open a new or existing standalone Cloud database. It needs no Desktop
     /// tables. The host supplies a path in its private application data directory.
+    /// On Windows, the existing parent must use a protected current-user ACL.
     pub async fn open(path: PathBuf) -> Result<Self> {
         let queue = Self {
             path: Arc::new(path),
@@ -569,7 +570,7 @@ impl Queue {
                     return Err(QueueError::InvalidState);
                 }
                 if let Some(id) = physical_id {
-                    let (device, inode) = owner::named_identity(&path)?;
+                    let (device, inode) = owner::named_identity(&path, true)?;
                     if id != format!("{device}:{inode}") {
                         return Err(QueueError::InvalidState);
                     }
@@ -1256,13 +1257,46 @@ impl Queue {
     }
 }
 
-fn open(path: &Path) -> Result<Connection> {
+#[cfg(not(windows))]
+type QueueConnection = Connection;
+
+#[cfg(windows)]
+struct QueueConnection {
+    connection: Connection,
+    _access: antiburn_cloud_capture::windows::QueueDatabaseAccess,
+}
+
+#[cfg(windows)]
+impl std::ops::Deref for QueueConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.connection
+    }
+}
+
+#[cfg(windows)]
+impl std::ops::DerefMut for QueueConnection {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.connection
+    }
+}
+
+fn open(path: &Path) -> Result<QueueConnection> {
     #[cfg(test)]
     DATABASE_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    let access = antiburn_cloud_capture::windows::QueueDatabaseAccess::pin(path)
+        .map_err(|_| QueueError::Unavailable)?;
     let connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(5))?;
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.pragma_update(None, "cache_size", -512)?;
+    #[cfg(windows)]
+    let connection = QueueConnection {
+        connection,
+        _access: access,
+    };
     Ok(connection)
 }
 

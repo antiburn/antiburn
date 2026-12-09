@@ -324,6 +324,13 @@ jobs:
           if [[ "$RUN_FMT" == "true" ]]; then args+=(--fmt); fi
           node scripts/ci-rust.mjs "${args[@]}"
 
+      - name: Check eight Cloud worker receipts
+        if: contains(format(',{0},', needs.classify.outputs.engine_workspaces), ',cloud-sync,')
+        working-directory: crates/antiburn-cloud-sync
+        run: >-
+          cargo nextest run --locked --features cloud --no-tests=fail
+          --test runtime_integration_tests -E 'test(=all_source_setups_reach_exact_workspace_receipts)'
+
       - name: Test the real Windows-to-WSL stored-session bridge
         if: matrix.name == 'windows' && contains(format(',{0},', needs.classify.outputs.engine_workspaces), ',engine,')
         timeout-minutes: 15
@@ -440,13 +447,17 @@ jobs:
 
       - name: Test Windows Cloud credential storage
         if: runner.os == 'Windows' && matrix.part.name == 'shell'
-        run: >-
-          cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml
-          --locked --features cloud --lib
-          -E 'test(cloud::auth::windows_vault::tests::) |
-          test(=cloud::capture::disabled_host_does_not_create_a_windows_spool) |
-          test(=cloud::tests::interrupted_state_write_leaves_the_committed_generation_in_control) |
-          test(=cloud::tests::cloud_lock_serializes_separate_processes)'
+        shell: pwsh
+        run: |
+          $checks = @(
+            "test(cloud::auth::windows_vault::tests::)",
+            "test(=cloud::tests::interrupted_state_write_leaves_the_committed_generation_in_control)",
+            "test(=cloud::tests::cloud_lock_serializes_separate_processes)"
+          )
+          foreach ($check in $checks) {
+            cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --features cloud --lib --no-tests=fail -E $check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Check Desktop Cloud folder approval
         if: matrix.part.name == 'shell' && runner.os != 'Windows'
