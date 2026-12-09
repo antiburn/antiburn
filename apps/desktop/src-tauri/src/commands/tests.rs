@@ -578,6 +578,7 @@ fn session_record(source_kind: &str, source_label: &str) -> SessionRecord {
         title_source: None,
         cwd: None,
         recorded_cwd: Some(String::new()),
+        project_root: None,
         surface: "cli".into(),
         updated_at_epoch: None,
         activity_cursor: String::new(),
@@ -1092,20 +1093,6 @@ fn session_hygiene_marks_an_accepted_prefix_as_still_growing() {
 }
 
 #[test]
-fn the_default_scan_roots_are_absolute_and_under_the_home_directory() {
-    let Some(home) = antiburn_local::paths::home_dir() else {
-        return;
-    };
-    for root in default_scan_roots() {
-        assert!(
-            Path::new(&root).starts_with(&home),
-            "{root} should sit under {}",
-            home.display()
-        );
-    }
-}
-
-#[test]
 fn a_presence_request_is_bounded_by_the_list_row_limit() {
     let session_ref = |index: usize| crate::session_lifecycle::SessionRef {
         environment_key: "native".to_owned(),
@@ -1196,6 +1183,7 @@ mod session_limit_allocations_tests {
             title_source: None,
             cwd: None,
             recorded_cwd: Some(String::new()),
+            project_root: None,
             surface: "unknown".to_string(),
             updated_at_epoch: Some(updated_at_epoch),
             activity_cursor: "synthetic".to_string(),

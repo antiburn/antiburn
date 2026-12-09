@@ -199,7 +199,7 @@ pub fn refresh_session_counts(store: &Store) -> anyhow::Result<()> {
             .map(|root| {
                 sessions
                     .iter()
-                    .filter(|session| session.cwd.as_deref().is_some_and(|cwd| under(cwd, root)))
+                    .filter(|session| session_belongs_to_repository(session, root))
                     .count() as u32
             })
             .unwrap_or(0);
@@ -368,7 +368,9 @@ pub fn list(store: &Store) -> anyhow::Result<Vec<RepositoryItem>> {
 
 struct SessionFolderListing {
     rows: Vec<RepositoryItem>,
+    #[cfg(test)]
     enabled_worktrees: Vec<String>,
+    #[cfg(test)]
     worktrees_complete: bool,
 }
 
@@ -393,21 +395,17 @@ async fn session_folder_listing(
                     .chain(&row.suspected_path)
                     .all(|path| !locations.is_managed(Path::new(path)))
         });
-        let standalone = if store.settings_snapshot().include_non_repo_folders {
-            let codex = home_dir().map(|home| home.join(".codex"));
-            store
-                .indexed_session_folders()?
-                .into_iter()
-                .filter(|(path, _, enabled)| {
-                    let folder = Path::new(path);
-                    !locations.is_managed(folder)
-                        && (!enabled || !SessionFolderPaths::is_hidden(folder))
-                        && !codex.as_ref().is_some_and(|root| folder.starts_with(root))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let codex = home_dir().map(|home| home.join(".codex"));
+        let standalone: Vec<_> = store
+            .indexed_session_folders()?
+            .into_iter()
+            .filter(|(path, _, enabled)| {
+                let folder = Path::new(path);
+                !locations.is_managed(folder)
+                    && (!enabled || !SessionFolderPaths::is_hidden(folder))
+                    && !codex.as_ref().is_some_and(|root| folder.starts_with(root))
+            })
+            .collect();
         Ok::<_, anyhow::Error>((rows, standalone, grants))
     })
     .await??;
@@ -538,7 +536,9 @@ async fn session_folder_listing(
     });
     Ok(SessionFolderListing {
         rows,
+        #[cfg(test)]
         enabled_worktrees,
+        #[cfg(test)]
         worktrees_complete,
     })
 }
@@ -626,21 +626,25 @@ fn collect_worktree_paths(
     true
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct ScanFolderPolicyError(pub(crate) String);
 
+#[cfg(test)]
 impl std::fmt::Display for ScanFolderPolicyError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.0)
     }
 }
 
+#[cfg(test)]
 impl std::error::Error for ScanFolderPolicyError {}
 
 /// Include or ignore one repository.
 ///
 /// The Store owns the policy. The ignored-path file mirrors it for scan readers.
 /// Repeat the request to retry a failed file update or session purge.
+#[cfg(test)]
 pub async fn set_enabled(store: &Store, key: &str, enabled: bool) -> anyhow::Result<bool> {
     let store = store.clone();
     let key = key.to_owned();
@@ -654,6 +658,7 @@ pub async fn set_enabled(store: &Store, key: &str, enabled: bool) -> anyhow::Res
     .await?
 }
 
+#[cfg(test)]
 async fn update_repository_policy(store: &Store, key: &str, enabled: bool) -> anyhow::Result<bool> {
     if let Some(path) = key.strip_prefix("session-folder:") {
         let owned_store = store.clone();
@@ -748,6 +753,7 @@ async fn update_repository_policy(store: &Store, key: &str, enabled: bool) -> an
 /// Remove every stored session whose working directory the reader has opted
 /// out of, using the same containment test the scan gate applies on the way
 /// in. Returns how many rows were removed.
+#[cfg(test)]
 pub fn purge_ignored_sessions(store: &Store) -> anyhow::Result<usize> {
     store.purge_ignored_sessions()
 }
@@ -925,16 +931,20 @@ fn count_sessions(
             let root = repo.repo_root.to_string_lossy().to_string();
             repo.session_count = sessions
                 .iter()
-                .filter(|session| {
-                    session
-                        .cwd
-                        .as_deref()
-                        .is_some_and(|cwd| under(cwd, root.as_str()))
-                })
+                .filter(|session| session_belongs_to_repository(session, &root))
                 .count() as u32;
             (repo, root)
         })
         .collect()
+}
+
+/// Count verified groups by repository root. Old sessions fall back to the CWD.
+fn session_belongs_to_repository(session: &crate::store::SessionRecord, root: &str) -> bool {
+    if let Some(project_root) = &session.project_root {
+        repo_root_identity(Path::new(project_root)) == repo_root_identity(Path::new(root))
+    } else {
+        session.cwd.as_deref().is_some_and(|cwd| under(cwd, root))
+    }
 }
 
 /// The owners worth running the forward scan for, busiest first.
@@ -1022,12 +1032,7 @@ fn to_record(
     } else {
         sessions
             .iter()
-            .filter(|session| {
-                session
-                    .cwd
-                    .as_deref()
-                    .is_some_and(|cwd| under(cwd, root.as_str()))
-            })
+            .filter(|session| session_belongs_to_repository(session, &root))
             .count() as u32
     };
 
@@ -1162,6 +1167,7 @@ mod tests {
             title_source: None,
             cwd: Some(cwd.into()),
             recorded_cwd: Some(String::new()),
+            project_root: None,
             surface: "cli".into(),
             updated_at_epoch: Some(epoch),
             activity_cursor: String::new(),
@@ -1350,6 +1356,7 @@ mod tests {
             title_source: None,
             cwd: Some(cwd.to_string()),
             recorded_cwd: Some(String::new()),
+            project_root: None,
             surface: "cli".to_string(),
             updated_at_epoch: Some(1_800_000_000),
             activity_cursor: String::new(),
@@ -1436,9 +1443,6 @@ mod tests {
             .unwrap();
         let base = dir.path().canonicalize().unwrap();
         let store = Store::open_in_memory(dir.path()).unwrap();
-        let mut settings = store.settings_snapshot();
-        settings.include_non_repo_folders = true;
-        store.save_settings(&settings).unwrap();
 
         for (id, path) in [
             ("claude", base.join(".claude")),
@@ -1467,9 +1471,6 @@ mod tests {
     async fn a_covered_standalone_exclusion_remains_visible_and_can_be_cleared_by_key() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory(dir.path()).unwrap();
-        let mut settings = store.settings_snapshot();
-        settings.include_non_repo_folders = true;
-        store.save_settings(&settings).unwrap();
 
         let parent = dir.path().join("project");
         let child = parent.join("notes");
@@ -1484,8 +1485,6 @@ mod tests {
         let rows = list_session_folders(&store).await.unwrap();
         assert!(rows.iter().any(|row| row.key == key && !row.enabled));
 
-        settings.include_non_repo_folders = false;
-        store.save_settings(&settings).unwrap();
         assert!(set_enabled(&store, &key, true).await.unwrap());
         assert!(store.excluded_session_folders().unwrap().is_empty());
     }
@@ -1578,6 +1577,7 @@ mod tests {
             title_source: None,
             cwd: Some("/home/avery/code/widgets".into()),
             recorded_cwd: Some(String::new()),
+            project_root: None,
             surface: "cli".into(),
             updated_at_epoch: Some(1),
             activity_cursor: String::new(),
@@ -1781,6 +1781,7 @@ mod tests {
             title_source: None,
             cwd: Some(cwd.to_string()),
             recorded_cwd: Some(String::new()),
+            project_root: None,
             surface: "cli".into(),
             updated_at_epoch: Some(1),
             activity_cursor: String::new(),

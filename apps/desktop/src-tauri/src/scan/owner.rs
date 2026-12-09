@@ -53,7 +53,6 @@ struct OwnerPolicy {
     home: PathBuf,
     repository_policy: RepositoryPolicySnapshot,
     cutoff: Option<i64>,
-    include_non_repo_folders: bool,
     progress: bool,
     refresh_repositories: bool,
     preparation_profile: PreparationProfile,
@@ -93,7 +92,6 @@ pub(super) struct PassInputs {
     pub progress: bool,
     pub home: PathBuf,
     pub repository_policy: RepositoryPolicySnapshot,
-    pub include_non_repo_folders: bool,
     pub refresh_repositories: bool,
     pub preparation_profile: PreparationProfile,
     pub source_refresh: Option<Arc<HashSet<SessionKey>>>,
@@ -165,7 +163,6 @@ pub(super) async fn refresh_titles(
         home: home_dir().unwrap_or_default(),
         repository_policy,
         cutoff: None,
-        include_non_repo_folders: store.settings_snapshot().include_non_repo_folders,
         progress: false,
         refresh_repositories: false,
         preparation_profile: PreparationProfile::Standard,
@@ -196,7 +193,6 @@ pub(super) async fn discover_and_run(
         progress,
         home,
         repository_policy,
-        include_non_repo_folders,
         refresh_repositories,
         preparation_profile,
         source_refresh,
@@ -233,7 +229,6 @@ pub(super) async fn discover_and_run(
         home,
         repository_policy,
         cutoff: Some(current_window_cutoff(now)),
-        include_non_repo_folders,
         progress,
         refresh_repositories,
         preparation_profile,
@@ -259,7 +254,6 @@ pub(super) async fn refresh_logs(
         home: home_dir().unwrap_or_default(),
         repository_policy: store_task(&store, |store| store.repository_policy_snapshot()).await?,
         cutoff: Some(current_window_cutoff(now)),
-        include_non_repo_folders: store.settings_snapshot().include_non_repo_folders,
         progress: false,
         refresh_repositories: false,
         preparation_profile: PreparationProfile::Standard,
@@ -884,7 +878,6 @@ async fn run_with_titles(
                             .as_ref()
                             .filter(|_| owner.origin == WorkOrigin::Pass && !owner.live)
                             .cloned();
-                        let include = policy.include_non_repo_folders;
                         let key = description.key.clone();
                         owner.session_key = Some(key.clone());
                         #[cfg(test)]
@@ -893,7 +886,6 @@ async fn run_with_titles(
                             let policy = PreparationPolicy {
                                 store: &store,
                                 repository: &repository_policy,
-                                include_non_repo_folders: include,
                                 non_repository_cwds: non_repository_cwds.as_deref(),
                             };
                             PreparedTask::Ready(prepare_description_with_read(description, home, previous, cutoff, policy,
@@ -932,11 +924,8 @@ async fn run_with_titles(
                             writer.fail(anyhow::anyhow!("Session identity changed during preparation"));
                         } else {
                             if owner.origin == WorkOrigin::Pass {
-                                gate.missing_cwd += prepared.gate.missing_cwd;
                                 gate.ignored += prepared.gate.ignored;
                                 gate.subagent += prepared.gate.subagent;
-                                gate.no_repo += prepared.gate.no_repo;
-                                gate.folder += prepared.gate.folder;
                             }
                             match outcome {
                                 PreparationOutcome::Accepted { record, changed } => {
@@ -953,7 +942,6 @@ async fn run_with_titles(
                                         activity_age_secs = record.updated_at_epoch.map(|at| unix_now().saturating_sub(at).max(0)));
                                 }
                                 PreparationOutcome::Rejected(key) => { writer.delete_rejected(&guard, &key).await; }
-                                PreparationOutcome::Deferred(error) => writer.fail(anyhow::anyhow!(error)),
                                 PreparationOutcome::ProjectDeferred { .. } => unreachable!(),
                                 PreparationOutcome::OutsideWindow | PreparationOutcome::Skipped => {
                                     if owner.origin == WorkOrigin::Pass { writer.outcomes.remove(&key); }
@@ -1151,13 +1139,8 @@ fn spawn_live_hints(
                     continue;
                 };
                 let path = PathBuf::from(record.source_label);
-                if watch::source_path_allowed(&path) {
-                    logs.push(SessionLog {
-                        agent_type: agent,
-                        source: SessionSource::File(path),
-                        updated_at: record.updated_at_epoch,
-                        environment: DiscoveryEnvironment::Native,
-                    });
+                if let Some(log) = scoped::live_file_log(agent, path) {
+                    logs.push(log);
                 }
             }
             logs.extend(scoped::direct_live_logs(

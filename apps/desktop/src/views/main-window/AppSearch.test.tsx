@@ -194,13 +194,12 @@ describe("app search palette", () => {
   it("opens a step setting as an ordinary Settings control", async () => {
     const choose = vi.fn().mockResolvedValue(undefined)
     const input = open(choose)
-    fireEvent.change(input, { target: { value: "scan folders" } })
-    expect(screen.getAllByRole("option")).toHaveLength(1)
+    fireEvent.change(input, { target: { value: "session retention" } })
     fireEvent.keyDown(input, { key: "ArrowDown" })
     await act(async () => fireEvent.keyDown(input, { key: "Enter" }))
     expect(choose.mock.calls[0]![0].target).toEqual({
       kind: "setting",
-      control: "sessionFolders",
+      control: "retention",
     })
   })
   it("suppresses concurrent activations", async () => {

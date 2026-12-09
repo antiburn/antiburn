@@ -3,26 +3,30 @@ use std::{collections::HashSet, sync::atomic::Ordering};
 use anyhow::Result;
 use rusqlite::params;
 
+#[cfg(test)]
 use crate::repositories::{
     ScanFolderPolicyError, is_project_descendant, project_path_identity, project_path_is_ignored,
 };
 
 use super::{
-    ProjectDeferrals, RepositoryDeferral, RepositoryPolicyPublishOutcome, RepositoryRecord,
-    SessionKey, Store, bump_repository_policy_generation_in, delete_session_in,
-    ignored_repository_paths_in, now_rfc3339, read_repository_policy_generation,
-    reconcile_project_deferrals,
+    ProjectDeferrals, RepositoryDeferral, RepositoryPolicyPublishOutcome, RepositoryRecord, Store,
+    bump_repository_policy_generation_in, ignored_repository_paths_in, now_rfc3339,
+    read_repository_policy_generation,
 };
+#[cfg(test)]
+use super::{SessionKey, delete_session_in, reconcile_project_deferrals};
 
 impl Store {
     /// Remove excluded sessions in one transaction. A failed purge can be retried.
+    #[cfg(test)]
     pub fn purge_ignored_sessions(&self) -> Result<usize> {
         let mut connection = self.lock();
         let tx = connection.transaction()?;
         let ignored = ignored_repository_paths_in(&tx)?;
         let keys = {
             let mut statement = tx.prepare(
-                "SELECT environment_key, agent, session_id, cwd FROM session WHERE cwd IS NOT NULL",
+                "SELECT environment_key, agent, session_id, cwd, project_root FROM session
+                  WHERE cwd IS NOT NULL OR project_root IS NOT NULL",
             )?;
             let rows = statement.query_map([], |row| {
                 Ok((
@@ -31,16 +35,19 @@ impl Store {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                     ),
-                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             })?;
             let mut keys = Vec::new();
             for row in rows {
-                let (key, cwd) = row?;
+                let (key, cwd, project_root) = row?;
                 if key.remote_host_id().is_none()
-                    && (antiburn_local::paths::ignored_paths::set_contains(&ignored, &cwd)
-                        || (key.environment_key == "native"
-                            && project_path_is_ignored(&ignored, &cwd)))
+                    && cwd.iter().chain(&project_root).any(|path| {
+                        antiburn_local::paths::ignored_paths::set_contains(&ignored, path)
+                            || (key.environment_key == "native"
+                                && project_path_is_ignored(&ignored, path))
+                    })
                 {
                     keys.push(key);
                 }
@@ -142,6 +149,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
     }
 
+    #[cfg(test)]
     pub fn set_session_folder_enabled(
         &self,
         path: &str,
@@ -198,6 +206,7 @@ impl Store {
     }
 
     /// Include or ignore one repository.
+    #[cfg(test)]
     pub fn set_repository_enabled(&self, key: &str, enabled: bool) -> Result<bool> {
         let mut connection = self.lock();
         let tx = connection.transaction()?;
@@ -275,6 +284,7 @@ fn replace_repositories_in(
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_standalone_exclusion(
     tx: &rusqlite::Transaction<'_>,
     path: &str,
@@ -346,6 +356,7 @@ fn validate_standalone_exclusion(
     Ok(())
 }
 
+#[cfg(test)]
 fn canonical_project_path_identity(_path: &std::path::Path) -> Option<String> {
     #[cfg(windows)]
     return std::fs::canonicalize(_path)

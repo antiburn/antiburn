@@ -1083,10 +1083,8 @@ Notes for what isn't expressible as a token:
   before completing search focus. When Model usage has no visible content, its
   search result focuses the Model-based checks group without selecting a control.
   Keep the standard separation between groups.
-- **Cloud folder settings**: Show a matching local scan control on the Cloud
-  folder row. Keep local-only folders and explicit search locations in the
-  session folder list while Cloud loads or is unavailable. Local scan controls
-  do not grant upload consent.
+- **Cloud folder settings**: Show sync destinations and saved choices on the
+  folder row. Local discovery has its own monitoring control in Sessions settings.
   Keep the primary action in a compact footer. Use the
   space beside it for status and recovery actions. Align a single line of status
   or error text with the button. Align the alert icon with the first line when

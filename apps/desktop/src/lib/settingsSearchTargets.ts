@@ -61,34 +61,11 @@ export const SETTINGS_SEARCH_TARGETS = {
       "extensions",
     ],
   },
-  sourceFolders: {
-    legacy: true,
-    pane: "sessions",
-    label: "Scan folders",
-    aliases: ["directories", "folder access", "paths"],
-  },
   sessionFolders: {
     pane: "sessions",
-    label: "Session folders",
-    aliases: [
-      "Cloud folders",
-      "Cloud sources",
-      "scan folders",
-      "repositories",
-      "projects",
-      "folder access",
-    ],
-  },
-  sourceRepositories: {
-    legacy: true,
-    pane: "sessions",
-    label: "Repositories",
-    aliases: ["projects", "repo", "enabled repositories"],
-  },
-  sourceNonRepoFolders: {
-    pane: "sessions",
-    label: "Include folders without Git",
-    aliases: ["non-repo folders", "missing sessions", "not a repository"],
+    label: "Cloud folders",
+    aliases: ["Cloud sources", "session folders", "sync folders"],
+    feature: "cloud",
   },
   recentDays: {
     pane: "sessions",

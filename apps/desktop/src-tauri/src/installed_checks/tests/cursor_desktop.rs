@@ -31,6 +31,7 @@ fn publish_cursor(fixture: &Fixture, count: usize) {
                 title_source: Some("explicit".into()),
                 cwd: Some(cwd.to_string_lossy().into_owned()),
                 recorded_cwd: Some(String::new()),
+                project_root: None,
                 surface: "desktop".into(),
                 updated_at_epoch: Some(time::OffsetDateTime::now_utc().unix_timestamp()),
                 activity_cursor: String::new(),

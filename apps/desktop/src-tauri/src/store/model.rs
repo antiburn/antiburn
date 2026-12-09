@@ -259,6 +259,9 @@ pub struct SessionRecord {
     pub title: Option<String>,
     pub title_source: Option<String>,
     pub cwd: Option<String>,
+    /// Last verified local repository root for this session's CWD. Use it for
+    /// display and exclusions only. It does not grant project access.
+    pub project_root: Option<String>,
     /// Source-recorded path for Cloud discovery. Empty means checked without a
     /// recorded path. NULL marks metadata that still needs a source read.
     pub recorded_cwd: Option<String>,
@@ -1043,10 +1046,6 @@ pub struct AppSettings {
     /// Paused stops the *scheduler* only: an explicit rescan still runs, and
     /// everything already indexed stays browsable. See [`crate::scan`].
     pub discovery_paused: bool,
-    /// Whether the scan keeps a session whose working directory is not in a
-    /// Git repository. Off keeps the repository-only scan gate.
-    #[serde(default)]
-    pub include_non_repo_folders: bool,
     /// Stores Cloud intent without enabling network uploads.
     #[serde(default)]
     pub cloud_upload_enabled: bool,
@@ -1150,7 +1149,6 @@ impl Default for AppSettings {
             dock_icon_visible: true,
             auto_update: true,
             discovery_paused: false,
-            include_non_repo_folders: true,
             cloud_upload_enabled: false,
             // On by default, and the per-kind switches with them: each kind
             // is about something the reader would want to act on, and none

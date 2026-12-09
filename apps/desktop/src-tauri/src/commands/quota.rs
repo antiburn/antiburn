@@ -767,6 +767,7 @@ mod tests {
                     title_source: None,
                     cwd: None,
                     recorded_cwd: Some(String::new()),
+                    project_root: None,
                     surface: "unknown".to_string(),
                     updated_at_epoch: Some(1),
                     activity_cursor: "synthetic".to_string(),

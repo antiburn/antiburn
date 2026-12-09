@@ -219,9 +219,7 @@ fn stale_discovery_does_not_supersede_a_current_dispatch() {
     let store = store();
     let record = session("stale-discovery", 1000);
     let epoch = store.capture_destructive_write_epoch();
-    store
-        .update_settings(|settings| settings.include_non_repo_folders = false)
-        .unwrap();
+    store.grant_dir("Documents").unwrap();
     let current = source_guard(&store, &record, "file:/current");
     let stale = store
         .begin_session_write_for_source_at(epoch, &record.key, &record.source_label, "file:/old")
@@ -233,70 +231,6 @@ fn stale_discovery_does_not_supersede_a_current_dispatch() {
             .unwrap(),
         SessionCommitOutcome::Upserted(_)
     ));
-}
-
-#[test]
-fn every_settings_transaction_path_fences_discovery_only_after_commit() {
-    for path in 0..6 {
-        let store = store();
-        let record = session("settings-transaction", 1000);
-        let epoch = store.capture_destructive_write_epoch();
-        let guard = source_guard(&store, &record, "file:/session");
-        let mut settings = store.settings().unwrap();
-        settings.include_non_repo_folders = false;
-        match path {
-            0 => {
-                store.replace_settings(&settings).unwrap();
-            }
-            1 => {
-                store
-                    .replace_settings_with(&settings, |_, _| Ok(()))
-                    .unwrap();
-            }
-            2 => {
-                store
-                    .replace_settings_with_transition(&settings, |_, _, _| Ok(()))
-                    .unwrap();
-            }
-            3 => {
-                store
-                    .replace_settings_preserving_interface_scale(&settings, |_, _, _| Ok(()))
-                    .unwrap();
-            }
-            4 => {
-                store
-                    .update_settings(|saved| saved.include_non_repo_folders = false)
-                    .unwrap();
-            }
-            _ => {
-                store
-                    .update_settings_with(|saved| {
-                        saved.include_non_repo_folders = false;
-                        Ok(())
-                    })
-                    .unwrap();
-            }
-        }
-        assert_ne!(
-            store.capture_destructive_write_epoch(),
-            epoch,
-            "path {path}"
-        );
-        assert!(!store.accept_session_if_current(&guard).unwrap());
-        assert_eq!(
-            store
-                .upsert_session_if_current(&guard, &record, &[])
-                .unwrap(),
-            SessionCommitOutcome::Rejected(SessionCommitRejection::GlobalFenceChanged)
-        );
-        let epoch = store.capture_destructive_write_epoch();
-        settings.include_non_repo_folders = true;
-        let failed = store
-            .replace_settings_with_transition::<()>(&settings, |_, _, _| anyhow::bail!("rollback"));
-        assert!(failed.is_err());
-        assert_eq!(store.capture_destructive_write_epoch(), epoch);
-        assert!(!store.settings_snapshot().include_non_repo_folders);
-    }
 }
 
 #[test]

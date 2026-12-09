@@ -1785,22 +1785,16 @@ Execution success, failure, or interruption releases unfinished V2 steps and
 calls, including retry steps without a step terminal. This cleanup creates no
 tool result and keeps accepted evidence.
 
-Before a production session enters the local index, its CWD must resolve to a
-Git repository. When a file transcript's CWD is a parent folder of
-repositories, the scan reads the first 2 MB of the transcript, probes at most
-eight folders below that CWD, and uses the repository that holds the most
-distinct touched folders as the session CWD. The count is folders, not edits.
-The scan maps linked worktrees to the canonical main root and rejects missing
-or unresolved CWDs. The Sources setting "Include folders without git"
-(`includeNonRepoFolders`, off by default) keeps a session whose CWD resolves to
-no repository under its recorded CWD, with no repository root. The inference
-and this setting apply only when Git reports that the CWD is not in a
-repository; any other Git failure rejects the session. The ignored-path
-set still applies to that CWD. A disabled repository is rejected when either its CWD or
-its canonical root is in the existing ignored-path set. A scan pass that
-rejects a session, or keeps one as a folder, writes a `scan_repo_gate` debug
-event with the count for each reason.
-Newly discovered repositories remain enabled by default.
+The desktop scan indexes eligible sessions within the 30-day retention window,
+including sessions without Git or a working directory. The scan keeps the
+working directory separate from its optional repository grouping. For a session
+started above a checkout, the bounded transcript lookup may identify the
+repository that holds the most distinct touched folders. For a linked worktree,
+the scan uses Git to identify the main root. When a checkout disappears, the
+same session can keep its previously verified grouping. A session first seen
+after the checkout disappears has no verified grouping. The saved grouping
+does not give access to files or authorize edits. Explicit local path exclusions
+still apply to the working directory and to the associated repository.
 
 Before it runs Git, antiburn checks up to 4,096 entries in each `refs` or
 `worktrees` metadata tree. Directories count toward the limit. If entries

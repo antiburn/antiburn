@@ -82,6 +82,7 @@ fn source_fixture(format: SourceFormat) -> (Store, SessionKey) {
                 title_source: None,
                 cwd: Some("/synthetic/repo".into()),
                 recorded_cwd: Some(String::new()),
+                project_root: None,
                 surface: "cli".into(),
                 updated_at_epoch: Some(1000),
                 activity_cursor: String::new(),

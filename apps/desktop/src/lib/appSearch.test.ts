@@ -274,7 +274,6 @@ describe("static app search", () => {
   it("opens the Agents, Sessions, and Checks controls in their Settings panes", () => {
     for (const [control, pane] of [
       ["sourceAgents", "agents"],
-      ["sessionFolders", "sessions"],
       ["recentDays", "sessions"],
       ["typeSafeApiKey", "checks"],
     ] as const) {
@@ -286,7 +285,7 @@ describe("static app search", () => {
         expect.objectContaining({ id: `settings:${pane}:${control}` }),
       )
     }
-    const groups = groupAppResults("scan folders", "macos")
+    const groups = groupAppResults("session retention", "macos")
     expect(groups.map((group) => group.label)).toEqual(["Best match"])
     expect(groups[0]!.results[0]!.detail).toBe("Settings · Sessions")
   })
@@ -308,7 +307,8 @@ it("excludes Cloud search controls unless the native feature is enabled", () => 
   expect(searchApp("Antiburn Cloud", "macos", true, [], true)).toContainEqual(
     expect.objectContaining({ id: "settings:sessions:cloudUpload" }),
   )
-  expect(searchApp("Cloud sources")).toContainEqual(
+  expect(searchApp("Cloud sources")).toEqual([])
+  expect(searchApp("Cloud sources", "macos", true, [], true)).toContainEqual(
     expect.objectContaining({ id: "settings:sessions:sessionFolders" }),
   )
 })

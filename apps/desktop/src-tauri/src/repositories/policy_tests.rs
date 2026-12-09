@@ -31,6 +31,7 @@ fn repository_policy_fixture() -> (tempfile::TempDir, Store) {
                 title_source: None,
                 cwd: Some(format!("{REPOSITORY_ROOT}/src")),
                 recorded_cwd: Some(String::new()),
+                project_root: None,
                 surface: "cli".into(),
                 updated_at_epoch: Some(1),
                 activity_cursor: String::new(),

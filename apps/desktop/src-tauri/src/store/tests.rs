@@ -37,6 +37,7 @@ fn session(session_id: &str, updated_at: i64) -> SessionRecord {
         title_source: Some("explicit".into()),
         cwd: Some("/home/avery/code/widgets".into()),
         recorded_cwd: Some(String::new()),
+        project_root: None,
         surface: "cli".into(),
         updated_at_epoch: Some(updated_at),
         activity_cursor: String::new(),
@@ -760,6 +761,7 @@ fn the_session_table_shape_is_stable() {
             "fingerprint_in_flight",
             "source_format",
             "recorded_cwd",
+            "project_root",
         ]
     );
 }
@@ -2520,9 +2522,6 @@ async fn exclusions_name_the_nested_folder_when_settings_cannot_show_it() {
         .tempdir()
         .unwrap();
     let store = Store::open_in_memory(dir.path()).unwrap();
-    let mut settings = store.settings_snapshot();
-    settings.include_non_repo_folders = true;
-    store.save_settings(&settings).unwrap();
 
     let parent = dir.path().to_str().unwrap();
     let child = dir.path().join("CloudStorage").to_str().unwrap().to_owned();
@@ -2614,9 +2613,6 @@ async fn excluding_a_folder_preserves_an_enabled_linked_worktree_without_session
     let root = git(&["rev-parse", "--show-toplevel"]).trim().to_owned();
 
     let store = Store::open_in_memory(dir.path()).unwrap();
-    let mut settings = store.settings_snapshot();
-    settings.include_non_repo_folders = true;
-    store.save_settings(&settings).unwrap();
     let path = folder.to_str().unwrap();
     let mut item = session("standalone", 2_000);
     item.cwd = Some(path.into());
