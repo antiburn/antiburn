@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     path::Path,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -183,6 +183,7 @@ pub(crate) struct Controller {
     folder_sync: folder_sync::Host,
     attempt_generation: AtomicU64,
     account_generation: AtomicU64,
+    account_admission: Arc<tokio::sync::Mutex<()>>,
     recorded_status: Mutex<AuthStatus>,
 }
 
@@ -348,6 +349,7 @@ pub fn initialize(
         )),
         attempt_generation: AtomicU64::new(0),
         account_generation: AtomicU64::new(0),
+        account_admission: Arc::default(),
         recorded_status: Mutex::new(AuthStatus::Idle),
     });
     #[cfg(unix)]
@@ -523,11 +525,7 @@ pub async fn cloud_begin(
         let account_generation = if attempt.upgrade.is_some() {
             account_generation
         } else {
-            if !advance_account_generation(
-                &controller.account_generation,
-                &mut engine,
-                account_generation,
-            ) {
+            if !advance_account_generation(&controller, &mut engine, account_generation) {
                 return Ok(snapshot(&app, &engine));
             }
             engine.generation
@@ -599,11 +597,7 @@ pub async fn cloud_begin(
                         false
                     };
                     if (replaced
-                        && advance_account_generation(
-                            &controller.account_generation,
-                            &mut engine,
-                            account_generation,
-                        ))
+                        && advance_account_generation(&controller, &mut engine, account_generation))
                         || (!replaced && current())
                     {
                         publish(&callback_app, &engine);
@@ -649,12 +643,10 @@ fn claim_browser_attempt(
     Ok(generation)
 }
 
-fn advance_account_generation(
-    account_generation: &AtomicU64,
-    engine: &mut Engine,
-    current: u64,
-) -> bool {
-    if account_generation
+fn advance_account_generation(controller: &Controller, engine: &mut Engine, current: u64) -> bool {
+    let _admission = controller.account_admission.blocking_lock();
+    if controller
+        .account_generation
         .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
@@ -774,12 +766,12 @@ pub async fn cloud_cancel(app: tauri::AppHandle) -> Result<Snapshot, String> {
 #[tauri::command]
 pub async fn cloud_sign_out(app: tauri::AppHandle) -> Result<Snapshot, String> {
     invalidate_pending(&app);
-    let generation = app
-        .state::<Controller>()
-        .account_generation
-        .fetch_add(1, Ordering::AcqRel)
-        + 1;
-    let work = app.state::<Controller>().auth_changes.clone();
+    let controller = app.state::<Controller>();
+    let generation = {
+        let _admission = controller.account_admission.lock().await;
+        controller.account_generation.fetch_add(1, Ordering::AcqRel) + 1
+    };
+    let work = controller.auth_changes.clone();
     work.run(move || {
         let controller = app.state::<Controller>();
         let mut engine = controller

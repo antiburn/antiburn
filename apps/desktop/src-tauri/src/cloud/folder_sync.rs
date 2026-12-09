@@ -420,7 +420,14 @@ async fn snapshot(
         Status::Idle
     } else if paused {
         Status::Paused
-    } else if account.availability != Availability::Ready {
+    } else if account.availability != Availability::Ready
+        || policy.approvals.iter().any(|approval| {
+            !account.workspaces.iter().any(|entry| {
+                entry.workspace.id == approval.workspace.id
+                    && entry.membership_generation == approval.workspace.membership_generation
+            })
+        })
+    {
         Status::Incomplete {
             reason: "workspace-access",
         }
@@ -461,9 +468,15 @@ async fn snapshot(
     let needs_approval_ids = policy
         .choices
         .values()
-        .filter_map(|choice| {
-            matches!(choice.decision, FolderDecision::Blocked { .. }).then(|| choice.id.clone())
+        .filter(|choice| match &choice.decision {
+            FolderDecision::Blocked { .. } => true,
+            FolderDecision::Approved { workspace, .. } => account.workspaces.iter().any(|entry| {
+                entry.workspace.id == workspace.id
+                    && entry.membership_generation != workspace.membership_generation
+            }),
+            _ => false,
         })
+        .map(|choice| choice.id.clone())
         .collect();
     Ok(Snapshot {
         sequence: host.sequence.fetch_add(1, Ordering::AcqRel) + 1,
@@ -698,24 +711,14 @@ async fn save_confirmed(
         .map(|id| (id.clone(), state.catalog.saved_folder(id)))
         .collect();
     let proposed = confirmation.selection;
-    ensure_current(&controller, account)?;
+    let admission = lock_reviewed_account(app, account).await?;
     let owner = account.owner.clone();
-    let worker_app = app.clone();
-    let generation = account.generation;
-    let saved = queue
+    let (saved, admission) = queue
         .write(move |transaction| {
             let mut saved = read_saved(transaction, &owner)?;
             if saved.revision != expected {
-                return Ok(None);
+                return Ok((None, admission));
             }
-            anyhow::ensure!(
-                worker_app
-                    .state::<Controller>()
-                    .account_generation
-                    .load(Ordering::Acquire)
-                    == generation,
-                "Cloud account changed."
-            );
             let milliseconds = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
             Queue::save_policy_in(
                 transaction,
@@ -732,10 +735,11 @@ async fn save_confirmed(
             saved.selection = proposed;
             saved.folders = folders;
             write_saved(transaction, &owner, &saved)?;
-            Ok::<_, anyhow::Error>(Some(saved))
+            Ok::<_, anyhow::Error>((Some(saved), admission))
         })
         .await
         .map_err(|_| "Could not save the folder choices.".to_owned())?;
+    drop(admission);
     drop(state);
     let Some(saved) = saved else {
         return Ok(SaveResult::Conflict);
@@ -759,23 +763,15 @@ pub(crate) async fn cloud_folder_sync_set_paused(
     let host = &controller.folder_sync;
     let queue = host.queue().await?;
     let owner = account.owner.clone();
-    let worker_app = app.clone();
-    let generation = account.generation;
-    queue
+    let admission = lock_reviewed_account(&app, &account).await?;
+    let admission = queue
         .write(move |transaction| {
-            anyhow::ensure!(
-                worker_app
-                    .state::<Controller>()
-                    .account_generation
-                    .load(Ordering::Acquire)
-                    == generation,
-                "Cloud account changed."
-            );
             Queue::set_paused_in(transaction, &owner, paused)?;
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(admission)
         })
         .await
         .map_err(|_| "Could not save the device upload setting.")?;
+    drop(admission);
     host.changed(&app);
     snapshot(&app, &account, false, None).await
 }
@@ -850,4 +846,34 @@ fn ensure_current(controller: &Controller, access: &Access) -> Result<(), String
         return Err("Cloud account changed.".into());
     }
     Ok(())
+}
+
+/// Hold the reviewed account through the SQLite commit, even if the renderer
+/// disconnects during the save. Take the engine lock before the admission lock.
+async fn lock_reviewed_account(
+    app: &AppHandle,
+    access: &Access,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+    let app = app.clone();
+    let generation = access.generation;
+    let grant = access.grant.clone();
+    let reads = app.state::<Controller>().reads.clone();
+    reads
+        .run(move || {
+            let controller = app.state::<Controller>();
+            let engine = controller
+                .engine
+                .lock()
+                .map_err(|_| "Cloud is unavailable.")?;
+            let admission = controller.account_admission.clone().blocking_lock_owned();
+            if controller.account_generation.load(Ordering::Acquire) != generation
+                || !engine
+                    .session()
+                    .is_some_and(|session| grant.matches(session))
+            {
+                return Err("Cloud account changed.".into());
+            }
+            Ok(admission)
+        })
+        .await
 }
