@@ -8,15 +8,15 @@
 //! conversation records with their bound chat metadata. Its sidecar and
 //! transcript do not share an atomic snapshot.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod files;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod timestamp;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::discovery::CandidateSource;
 use crate::{Candidate, Limits, Result};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use sha2::{Digest, Sha256};
 
 /// Whether the inspected source proves a time for its recorded activity.
@@ -47,7 +47,7 @@ impl Candidate {
     /// generation. SQLite reads use the selected session's committed snapshot.
     /// A failed or limited read returns an error instead of partial evidence.
     pub fn activity_evidence(&self, limits: &Limits) -> Result<ActivityEvidence> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             limits.validate()?;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -61,7 +61,7 @@ impl Candidate {
                 CandidateSource::Cursor(source) => source.activity_evidence(limits, deadline),
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = limits;
             Err(crate::Error::UnsupportedPlatform)
@@ -69,13 +69,13 @@ impl Candidate {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use files::{inspect_cursor_cli, scan_file};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use timestamp::{parse_timestamp, unix_millis};
 
 /// Hash length-delimited logical events without retaining the source.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) struct ActivityScan {
     latest: Option<i64>,
     has_events: bool,
@@ -83,7 +83,7 @@ pub(crate) struct ActivityScan {
     fingerprint: Sha256,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl ActivityScan {
     /// Keep event fingerprints for different provider contracts distinct.
     pub(crate) fn new(format: &str) -> Self {
@@ -136,7 +136,7 @@ impl ActivityScan {
 
 /// Encode the selected JSON fields in a fixed order. Fields outside the
 /// provider's event contract do not contribute to the fingerprint.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn event_fields(value: &serde_json::Value, fields: &[&str]) -> Result<Vec<u8>> {
     let value = value.as_object().ok_or(crate::Error::InvalidSource)?;
     let fields: Vec<_> = fields.iter().map(|field| value.get(*field)).collect();

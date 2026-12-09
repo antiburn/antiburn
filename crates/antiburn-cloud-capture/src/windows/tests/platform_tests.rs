@@ -72,6 +72,38 @@ fn drive_aliases_open_the_same_object_and_replacement_changes_identity() {
 }
 
 #[test]
+fn named_root_verification_rejects_a_replacement_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("spool");
+    fs::create_dir(&path).unwrap();
+    let pinned = Directory::source(&path).unwrap();
+    let identity = pinned.physical_identity().unwrap();
+    pinned.verify_path(&path).unwrap();
+    assert_eq!(
+        identity,
+        Directory::source(&path)
+            .unwrap()
+            .physical_identity()
+            .unwrap()
+    );
+
+    fs::rename(&path, temp.path().join("original")).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(matches!(
+        pinned.verify_path(&path),
+        Err(Error::SourceChanged)
+    ));
+    assert_ne!(
+        identity,
+        Directory::source(&path)
+            .unwrap()
+            .physical_identity()
+            .unwrap()
+    );
+    assert_eq!(identity, pinned.physical_identity().unwrap());
+}
+
+#[test]
 fn source_open_reports_acl_denial_and_recovers_after_access_returns() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("blocked.jsonl");

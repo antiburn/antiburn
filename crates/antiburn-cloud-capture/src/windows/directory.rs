@@ -3,6 +3,7 @@
 use super::*;
 use crate::directory::{EntryKind, SourceDirectoryEntry};
 use crate::{Error, Result};
+use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::mem::offset_of;
 use windows_sys::Win32::{
@@ -32,6 +33,23 @@ impl Directory {
             return Err(Error::SourceChanged);
         }
         Ok(())
+    }
+
+    /// Reopen the named root without following reparse points and compare its full file ID.
+    pub(crate) fn verify_path(&self, path: &Path) -> Result<()> {
+        self.verify_identity(&open_source(path, true)?)
+    }
+
+    /// Hash the full volume and file IDs into the queue's existing two-word binding.
+    pub(crate) fn physical_identity(&self) -> Result<(u64, u64)> {
+        let (volume, file_id) = file_identity(self.handle().as_raw_handle())?;
+        let mut digest = Sha256::new();
+        digest.update(volume.to_le_bytes());
+        digest.update(file_id);
+        let digest = digest.finalize();
+        let first = u64::from_le_bytes(digest[..8].try_into().expect("SHA-256 has 32 bytes"));
+        let second = u64::from_le_bytes(digest[8..16].try_into().expect("SHA-256 has 32 bytes"));
+        Ok((first, second))
     }
 
     /// Open a child without following reparses.

@@ -11,7 +11,7 @@ use super::sqlite::{
 use super::{SOURCE_TIME, safe_id};
 use crate::directory::Directory;
 use crate::filesystem::FileGeneration;
-use crate::opencode::{AdmittedDatabase, check_deadline, sql_error};
+use crate::opencode::{AdmittedDatabase, Snapshot, check_deadline, sql_error};
 use crate::sqlite_native::SqliteNativeWriter;
 use crate::{Error, Limits, ProjectEvidence, ProjectSelection, Result};
 use rusqlite::{Connection, params};
@@ -542,8 +542,8 @@ impl IdeSource {
     /// Recheck the paired workspace after using the selected global snapshot.
     fn verify_workspace(
         &self,
-        workspace: Connection,
-        global: &Connection,
+        workspace: Snapshot,
+        global: &Snapshot,
         identity: &ComposerIdentity,
         evidence: &ProjectEvidence,
         limits: &Limits,

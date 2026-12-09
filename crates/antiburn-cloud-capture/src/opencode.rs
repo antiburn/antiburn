@@ -14,7 +14,7 @@ mod selection;
 #[cfg(windows)]
 mod windows_database;
 #[cfg(windows)]
-pub(crate) use windows_database::AdmittedDatabase;
+pub(crate) use windows_database::{AdmittedDatabase, Snapshot};
 
 use crate::{Error, Limits, ProjectEvidence, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -42,6 +42,10 @@ pub(super) const MAX_REFERENCES: usize = 16_384;
 pub(super) const MAX_SCHEMA_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_ID_BYTES: usize = 128;
 const EXPORT_TIME: Duration = Duration::from_secs(30);
+
+/// Own the SQLite read transaction and any pins it needs on the current OS.
+#[cfg(unix)]
+pub(crate) type Snapshot = Connection;
 
 /// An admitted identity, not a saved source snapshot or continuing authorization.
 ///
@@ -384,7 +388,7 @@ impl AdmittedDatabase {
 
     /// Open a read-only transaction with the current SQLite sidecars and a deadline.
     /// Allow temporary sorts to spill to a private file on large sources.
-    pub(crate) fn connect(&self, deadline: Instant) -> Result<Connection> {
+    pub(crate) fn connect(&self, deadline: Instant) -> Result<Snapshot> {
         check_deadline(deadline)?;
         self.verify(None)?;
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -417,7 +421,7 @@ impl AdmittedDatabase {
     }
 
     /// Check current directory entries and, when available, SQLite's open file.
-    pub(crate) fn verify(&self, connection: Option<&Connection>) -> Result<()> {
+    pub(crate) fn verify(&self, connection: Option<&Snapshot>) -> Result<()> {
         let (root_path, root) = self.ancestors.last().ok_or(Error::InvalidSource)?;
         let current = std::fs::symlink_metadata(root_path).map_err(|_| Error::SourceChanged)?;
         if !current.is_dir()
