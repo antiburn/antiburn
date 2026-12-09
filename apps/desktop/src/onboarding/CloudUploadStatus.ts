@@ -140,11 +140,10 @@ export function cloudSyncCheckMessage(status: CloudFolderSyncStatus, requestId: 
   const { coverageGaps, coveragePending, uploadsLeft } = check.result
   const notice =
     coverageBlocker(coverageGaps) ?? deferredCoverage(coverageGaps, coveragePending)
-  if (notice) {
-    const outcome =
-      uploadsLeft > 0 ? `At least ${uploads(uploadsLeft)} left` : "No uploads ready"
-    return `${outcome} after the check. ${notice}`
-  }
+  if (notice)
+    return uploadsLeft > 0
+      ? `At least ${uploads(uploadsLeft)} left after the check. ${notice}`
+      : notice
   return uploadsLeft > 0
     ? `${uploads(uploadsLeft)} left after the check.`
     : "No uploads left after the check."
@@ -205,7 +204,7 @@ export function cloudUploadMessage(
     }
   if (complete) return { phase: "Up to date" }
   if (blocker) return { phase: blocker }
-  if (status.coverageGaps.length > 0) return { phase: "No uploads ready. Retrying soon." }
+  if (status.coverageGaps.length > 0) return { phase: "Retrying soon." }
   return {
     phase:
       status.coveragePending && lastCheckedAt !== null

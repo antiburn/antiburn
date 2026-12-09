@@ -371,7 +371,7 @@ it("saves a Settings change only on confirmation and publishes one durable statu
     lastCheckedAt: 1,
   })
   expect(
-    await screen.findByText("No uploads ready. Retrying soon.", {
+    await screen.findByText("Retrying soon.", {
       selector: "span:not(.sr-only)",
     }),
   ).toBeVisible()

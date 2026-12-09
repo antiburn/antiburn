@@ -38,12 +38,12 @@ it("distinguishes more work to check from a verified empty upload list", () => {
 })
 
 it.each([
-  ["SourceAccess", "No uploads ready. Retrying soon."],
-  ["UnsupportedSource", "No uploads ready. Retrying soon."],
-  ["IncompleteEvidence", "No uploads ready. Retrying soon."],
-  ["UnknownActivity", "No uploads ready. Retrying soon."],
+  ["SourceAccess", "Retrying soon."],
+  ["UnsupportedSource", "Retrying soon."],
+  ["IncompleteEvidence", "Retrying soon."],
+  ["UnknownActivity", "Retrying soon."],
   ["WorkspaceAccess", "Some workspaces need access before uploads can sync."],
-  ["StorageUnavailable", "No uploads ready. Retrying soon."],
+  ["StorageUnavailable", "Retrying soon."],
 ] as const)("explains the %s gap without claiming the queue is complete", (gap, phase) => {
   expect(
     cloudUploadMessage({ ...initial, lastCheckedAt: 100, coverageGaps: [gap] }, false).phase,
@@ -87,6 +87,18 @@ it("reports the matching request's partial result even after the queue changes",
   expect(cloudSyncCheckMessage(status, 2)).toBe(
     "At least 2 uploads left after the check. Some sessions don't have a verified activity date.",
   )
+  expect(
+    cloudSyncCheckMessage(
+      {
+        ...status,
+        check: {
+          ...check,
+          result: { coveragePending: true, coverageGaps: ["SourceAccess"], uploadsLeft: 0 },
+        },
+      },
+      2,
+    ),
+  ).toBe("Retrying soon.")
   expect(cloudUploadMessage(status, false).phase).toBe("Up to date")
 })
 
