@@ -25,6 +25,7 @@ pub(super) struct WindowsVault {
     entropy: [u8; 32],
     name: String,
     temporary: String,
+    legacy_marker: String,
 }
 
 impl WindowsVault {
@@ -42,6 +43,31 @@ impl WindowsVault {
             entropy,
             name: format!("{name}.dpapi"),
             temporary: format!("{name}.next"),
+            legacy_marker: format!("{name}.legacy-disabled"),
+        }
+    }
+
+    /// A durable marker prevents another legacy lookup after migration or
+    /// sign-out, even if the encrypted credential file is missing.
+    pub(super) fn legacy_allowed(&self) -> Result<bool, Failure> {
+        let directory = self.state.lock()?.credentials()?;
+        match directory.file(&self.legacy_marker, false) {
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(storage_failure(error)),
+        }
+    }
+
+    /// Save the marker before deleting or returning a legacy proof.
+    pub(super) fn disable_legacy(&self) -> Result<(), Failure> {
+        let directory = self.state.lock()?.credentials()?;
+        match directory.file(&self.legacy_marker, true) {
+            Ok(file) => file.sync_all().map_err(storage_failure),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => directory
+                .file(&self.legacy_marker, false)
+                .map(|_| ())
+                .map_err(storage_failure),
+            Err(error) => Err(storage_failure(error)),
         }
     }
 

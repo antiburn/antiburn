@@ -116,5 +116,6 @@ fn migrated_legacy_proof_cannot_restore_a_deleted_dpapi_file() {
     assert!(vault.read_keyring().unwrap().is_none());
 
     vault.windows.write(None).unwrap();
+    vault.write_keyring(Some(&legacy.to_string())).unwrap();
     assert!(vault.read().unwrap().is_none());
 }
