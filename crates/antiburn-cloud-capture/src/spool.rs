@@ -6,7 +6,7 @@
 use crate::contract::{encode_bounded, hex, safe_id};
 use crate::directory::Directory;
 use crate::discovery::{CandidateSource, ClaudeSource};
-use crate::filesystem::same_source;
+use crate::filesystem::FileGeneration;
 use crate::protocol::{
     stream_spec, validate_manifest, validate_plan, validate_status, validate_status_progress,
 };
@@ -14,7 +14,7 @@ use crate::stream::{ChunkStream, NativeMetadata, chunk_name};
 use crate::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -32,9 +32,9 @@ fn lock_state<T>(state: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
 }
 
 /// Match the job's observation to the same descriptors used for capture.
-fn verify_file_generation(expected: Option<&str>, pins: &[Metadata]) -> Result<()> {
+fn verify_file_generation(expected: Option<&str>, pins: &[FileGeneration]) -> Result<()> {
     if let Some(expected) = expected
-        && file_generation_key(pins)? != expected
+        && FileGeneration::key(pins)? != expected
     {
         return Err(Error::FileGenerationChanged);
     }
@@ -46,15 +46,15 @@ enum PreparedSource<'a> {
     Claude {
         source: &'a ClaudeSource,
         files: Vec<File>,
-        pinned: Vec<Metadata>,
+        pinned: Vec<FileGeneration>,
     },
     HeaderFile {
         file: File,
-        pinned: Metadata,
+        pinned: FileGeneration,
     },
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     OpenCode(&'a crate::opencode::OpenCodeSource),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Cursor {
         source: &'a crate::cursor::CursorSource,
         selection: &'a ProjectSelection,
@@ -348,7 +348,7 @@ impl Spool {
             .map(|request| request.maximum_expanded_bytes);
         // Workspace proof can exceed a small session's export. Apply its measured
         // size to the spool writer, not to the provider's independent proof reads.
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let sqlite_bytes = candidate.sqlite_export.as_ref().map_or_else(
             || {
                 let maximum = saved_maximum
@@ -380,10 +380,7 @@ impl Spool {
                 let mut native_bytes = 0u64;
                 let mut pinned = Vec::new();
                 for (index, file) in files.iter().enumerate() {
-                    let metadata = file.metadata()?;
-                    if !same_source(&metadata, &metadata) {
-                        return Err(Error::InvalidSource);
-                    }
+                    let metadata = FileGeneration::read(file)?;
                     let maximum = if index > 0 {
                         METADATA_BYTES
                     } else {
@@ -418,7 +415,7 @@ impl Spool {
                         candidate.native_session_id(),
                         Some(*policy),
                     )?;
-                    if !same_source(&pinned, &file.metadata()?) {
+                    if !pinned.matches(&file)? {
                         return Err(Error::FileGenerationChanged);
                     }
                     file.rewind()?;
@@ -426,11 +423,11 @@ impl Spool {
                 let size = pinned.len();
                 (PreparedSource::HeaderFile { file, pinned }, size, 1)
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             CandidateSource::OpenCode(source) => {
                 (PreparedSource::OpenCode(source), sqlite_bytes, 1)
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             CandidateSource::Cursor(source) => {
                 let selection = candidate
                     .project_selection
@@ -440,7 +437,7 @@ impl Spool {
                 if let Some(pin) = &pin {
                     verify_file_generation(
                         expected_generation,
-                        std::slice::from_ref(pin.metadata()),
+                        std::slice::from_ref(pin.generation()),
                     )?;
                 }
                 let bytes = pin
@@ -548,11 +545,11 @@ impl Spool {
                 sections,
                 maximum_expanded,
             )?,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             PreparedSource::OpenCode(source) => {
                 capture_opencode(self, &directory, candidate, source, native_bytes, sections)?
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             PreparedSource::Cursor {
                 source,
                 selection,
@@ -1475,7 +1472,7 @@ fn capture_claude(
     candidate: &Candidate,
     source: &ClaudeSource,
     mut files: Vec<File>,
-    pinned: Vec<Metadata>,
+    pinned: Vec<FileGeneration>,
     sections: MetadataSections,
 ) -> Result<(Vec<CapturedStream>, CaptureMetadata)> {
     let mut streams = Vec::new();
@@ -1491,7 +1488,7 @@ fn capture_claude(
     let mut buffer = [0u8; 64 * 1024];
     let stream_count = files.len() + 1;
     for (index, file) in files.iter_mut().enumerate() {
-        if !same_source(&pinned[index], &file.metadata()?) {
+        if !pinned[index].matches(file)? {
             return Err(Error::SourceChanged);
         }
         let (id, role, schema) = stream_spec(CaptureSourceKind::ClaudeJsonl, index, stream_count);
@@ -1516,14 +1513,14 @@ fn capture_claude(
             }
             remaining -= read as u64;
         }
-        if !same_source(&pinned[index], &file.metadata()?) {
+        if !pinned[index].matches(file)? {
             return Err(Error::SourceChanged);
         }
         streams.push(stream.finish(role, schema)?);
     }
     // Check both files again after streaming either one.
     for (index, file) in files.iter().enumerate() {
-        if !same_source(&pinned[index], &file.metadata()?) {
+        if !pinned[index].matches(file)? {
             return Err(Error::SourceChanged);
         }
     }
@@ -1545,11 +1542,11 @@ fn capture_header_file(
     directory: &Directory,
     candidate: &Candidate,
     mut file: File,
-    pinned: Metadata,
+    pinned: FileGeneration,
     sections: MetadataSections,
     maximum_expanded: u64,
 ) -> Result<(Vec<CapturedStream>, CaptureMetadata)> {
-    if !same_source(&pinned, &file.metadata()?) {
+    if !pinned.matches(&file)? {
         return Err(Error::SourceChanged);
     }
     let id = candidate.native_session_id();
@@ -1593,7 +1590,7 @@ fn capture_header_file(
         stream.write(&buffer[..read])?;
         remaining -= read as u64;
     }
-    if !same_source(&pinned, &file.metadata()?) {
+    if !pinned.matches(&file)? {
         return Err(Error::SourceChanged);
     }
     if let Some(selection) = &candidate.project_selection {
@@ -1602,7 +1599,7 @@ fn capture_header_file(
     Ok((vec![stream.finish(role, schema)?], metadata))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 /// Freeze one SQLite snapshot within the source and compressed-spool budgets.
 fn capture_opencode(
     spool: &Spool,
@@ -1668,7 +1665,7 @@ fn capture_opencode(
     Ok((vec![stream], metadata))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 /// Save only the selected Cursor native stream after reservation.
 fn capture_cursor(
     spool: &Spool,

@@ -31,11 +31,12 @@ use windows_sys::Win32::{
         UNICODE_STRING,
     },
     Storage::FileSystem::{
-        DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-        FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK, FileDispositionInfo,
-        FileIdInfo, FileRenameInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetFileType,
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
+        FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+        FILE_TYPE_DISK, FileBasicInfo, FileDispositionInfo, FileIdInfo, FileRenameInfo,
+        GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
         QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
     },
     System::WindowsProgramming::DRIVE_FIXED,
@@ -103,7 +104,7 @@ fn split_path(path: &Path) -> io::Result<(PathBuf, Vec<Vec<u16>>)> {
     };
     let root = match prefix.kind() {
         Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
-            PathBuf::from(format!(r"{}:\", char::from(drive)))
+            PathBuf::from(format!(r"{}:\", char::from(drive.to_ascii_uppercase())))
         }
         _ => return Err(invalid_path()),
     };
@@ -120,6 +121,58 @@ fn split_path(path: &Path) -> io::Result<(PathBuf, Vec<Vec<u16>>)> {
         return Err(invalid_path());
     }
     Ok((root, names))
+}
+
+/// Normalize drive syntax for routing comparisons without touching the disk.
+pub(crate) fn normalized_drive_path(path: &Path) -> io::Result<PathBuf> {
+    let (mut root, names) = split_path(path)?;
+    for name in names {
+        root.push(OsString::from_wide(&name));
+    }
+    Ok(root)
+}
+
+/// Open each directory on a fixed drive. Snapshot pins deny delete sharing
+/// while SQLite uses the ordinary filename to find its journals.
+pub(crate) fn source_directories(path: &Path, pin: bool) -> io::Result<Vec<(PathBuf, File)>> {
+    let (mut root, names) = split_path(path)?;
+    let share = if pin { SHARE_READ_WRITE } else { SHARE_ALL };
+    let file = open_root(&root, FILE_READ_ATTRIBUTES, share)?;
+    let mut directories = vec![(root.clone(), file)];
+    for name in names {
+        let (_, parent) = directories.last().ok_or_else(invalid_path)?;
+        let file = open_relative_with_sharing(
+            parent,
+            &name,
+            Some(true),
+            FILE_READ_ATTRIBUTES,
+            FILE_OPEN,
+            null_mut(),
+            share,
+        )?;
+        root.push(OsString::from_wide(&name));
+        directories.push((root.clone(), file));
+    }
+    Ok(directories)
+}
+
+/// Keep the exact named database file in place without reading its payload.
+pub(crate) fn database_file(parent: &File, name: &str, pin: bool) -> io::Result<File> {
+    let share = if pin { SHARE_READ_WRITE } else { SHARE_ALL };
+    let name = component(OsStr::new(name))?;
+    let file = open_relative_with_sharing(
+        parent,
+        &name,
+        Some(false),
+        FILE_READ_ATTRIBUTES,
+        FILE_OPEN,
+        null_mut(),
+        share,
+    )?;
+    if file_links(file.as_raw_handle())? != 1 {
+        return Err(invalid_path());
+    }
+    Ok(file)
 }
 
 fn check_disk(file: &File, directory: bool) -> io::Result<()> {
@@ -290,7 +343,7 @@ pub fn same_file(first: &File, second: &File) -> io::Result<bool> {
     Ok(file_identity(first.as_raw_handle())? == file_identity(second.as_raw_handle())?)
 }
 
-fn file_identity(handle: RawHandle) -> io::Result<(u64, [u8; 16])> {
+pub(crate) fn file_identity(handle: RawHandle) -> io::Result<(u64, [u8; 16])> {
     let mut info = MaybeUninit::<FILE_ID_INFO>::uninit();
     // SAFETY: the file owns the handle and the buffer matches FileIdInfo.
     if unsafe {
@@ -309,6 +362,32 @@ fn file_identity(handle: RawHandle) -> io::Result<(u64, [u8; 16])> {
         return Err(invalid_path());
     }
     Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+}
+
+pub(crate) fn basic_file_info(handle: RawHandle) -> io::Result<FILE_BASIC_INFO> {
+    let mut info = MaybeUninit::<FILE_BASIC_INFO>::uninit();
+    // SAFETY: the caller keeps the handle open. The buffer matches FileBasicInfo.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            info.as_mut_ptr().cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { info.assume_init() })
+}
+
+pub(crate) fn file_links(handle: RawHandle) -> io::Result<u32> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the caller keeps the handle open. Windows writes to info.
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks)
 }
 
 /// Keep a private directory open for spool records or encrypted credentials.

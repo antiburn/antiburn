@@ -50,9 +50,9 @@ pub(crate) enum CandidateSource {
     Claude(ClaudeSource),
     Codex(HeaderFileSource, Option<crate::CodexHeaderPolicy>),
     Pi(HeaderFileSource),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     OpenCode(crate::opencode::OpenCodeSource),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Cursor(crate::cursor::CursorSource),
 }
 
@@ -152,9 +152,9 @@ impl Candidate {
             CandidateSource::Claude(_) => CaptureSourceKind::ClaudeJsonl,
             CandidateSource::Codex(..) => CaptureSourceKind::CodexJsonl,
             CandidateSource::Pi(_) => CaptureSourceKind::PiJsonl,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             CandidateSource::OpenCode(_) => CaptureSourceKind::OpenCodeSqliteV2,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             CandidateSource::Cursor(source) => source.kind(),
         }
     }
@@ -166,9 +166,9 @@ impl Candidate {
         match &self.source {
             CandidateSource::Claude(source) => &source.path,
             CandidateSource::Codex(source, _) | CandidateSource::Pi(source) => &source.path,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             CandidateSource::OpenCode(source) => source.source_path(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             CandidateSource::Cursor(source) => source.path(),
         }
     }
@@ -180,9 +180,9 @@ impl Candidate {
             CandidateSource::Codex(source, _) | CandidateSource::Pi(source) => {
                 &source.native_session_id
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             CandidateSource::OpenCode(source) => source.native_session_id(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             CandidateSource::Cursor(source) => source.id(),
         }
     }
@@ -192,7 +192,7 @@ impl Candidate {
         match &self.source {
             CandidateSource::Claude(source) => source.native_agent_id.as_deref(),
             CandidateSource::Codex(..) | CandidateSource::Pi(_) => None,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             CandidateSource::OpenCode(_) | CandidateSource::Cursor(_) => None,
         }
     }
@@ -224,7 +224,7 @@ impl Candidate {
     /// The export rechecks folder evidence. This local read creates no capture,
     /// reservation or upload and ignores unrelated database writes. Run it on a
     /// bounded blocking worker. Never log or publish the digest.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn cursor_content_digest(
         &self,
         limits: &Limits,
@@ -267,7 +267,7 @@ impl Candidate {
         Ok((digest, bytes))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn export_digest(
         &self,
         limits: &Limits,
@@ -294,7 +294,7 @@ impl Candidate {
         Ok((crate::contract::hex(&digest.finalize()), size))
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     fn export_digest(&self, _: &Limits, _: &crate::ProjectSelection) -> Result<(String, u64)> {
         Err(Error::UnsupportedSource)
     }
@@ -322,7 +322,7 @@ impl Candidate {
                 }
             }
             CandidateSource::Codex(..) | CandidateSource::Pi(_) => {}
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             CandidateSource::OpenCode(_) | CandidateSource::Cursor(_) => {}
         }
         Ok(candidate)
@@ -427,10 +427,10 @@ pub fn discover_claude_page(
 /// not read session payload or parent content. Each root, child, and fork gets
 /// its own candidate. Scope candidates before assigning capture identities.
 /// Unsupported or unsafe source schemas return [`Error::UnsupportedSource`].
-/// Non-Unix systems return [`Error::UnsupportedPlatform`].
+/// Platforms other than Unix and Windows return [`Error::UnsupportedPlatform`].
 pub fn discover_opencode(database: &Path, limits: &Limits) -> Result<Vec<Candidate>> {
     limits.validate()?;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         Ok(crate::opencode::discover(database, limits)?
             .into_iter()
@@ -444,7 +444,7 @@ pub fn discover_opencode(database: &Path, limits: &Limits) -> Result<Vec<Candida
             })
             .collect())
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = database;
         Err(Error::UnsupportedPlatform)
@@ -472,14 +472,14 @@ pub struct OpenCodeDiscoveryPage {
 ///
 /// The host must authorize the exact source, scope candidates, bound retained
 /// pages, and run this blocking operation on a bounded worker. Unsupported
-/// sources and non-Unix platforms fail as in [`discover_opencode`].
+/// sources and unsupported platforms fail as in [`discover_opencode`].
 pub fn discover_opencode_page(
     database: &Path,
     after: Option<&str>,
     limits: &Limits,
 ) -> Result<OpenCodeDiscoveryPage> {
     limits.validate()?;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let (sources, next_cursor) = crate::opencode::discover_page(database, after, limits)?;
         Ok(OpenCodeDiscoveryPage {
@@ -497,7 +497,7 @@ pub fn discover_opencode_page(
             next_cursor,
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (database, after);
         Err(Error::UnsupportedPlatform)
@@ -556,10 +556,7 @@ pub fn reopen_claude(
         }
     };
     let file = directory.source_file(&filename)?;
-    let metadata = file.metadata()?;
-    if !crate::filesystem::same_source(&metadata, &metadata) {
-        return Err(Error::InvalidSource);
-    }
+    crate::filesystem::FileGeneration::read(&file)?;
     let companion = if native_agent_id.is_some() {
         let name = filename.replace(".jsonl", ".meta.json");
         match directory.kind(&name) {
@@ -600,7 +597,7 @@ pub fn reopen_opencode(
     limits: &Limits,
 ) -> Result<Candidate> {
     limits.validate()?;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let source = crate::opencode::reopen(database, native_session_id, limits)?;
         Ok(Candidate {
@@ -612,7 +609,7 @@ pub fn reopen_opencode(
             sqlite_export: None,
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (database, native_session_id);
         Err(Error::UnsupportedPlatform)

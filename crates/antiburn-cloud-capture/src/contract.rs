@@ -33,37 +33,38 @@ pub const FILE_GENERATION_PREFIX: &str = "file-generation-v1:";
 pub fn file_generation_key(files: &[std::fs::Metadata]) -> Result<String> {
     #[cfg(unix)]
     {
-        use sha2::{Digest, Sha256};
-        use std::os::unix::fs::MetadataExt;
+        use crate::filesystem::FileGeneration;
 
-        if files.is_empty()
-            || files.len() > 2
-            || files
-                .iter()
-                .any(|file| !file.is_file() || file.nlink() != 1)
-        {
+        if files.is_empty() || files.len() > 2 {
             return Err(Error::InvalidSource);
         }
-        let mut digest = Sha256::new();
-        for file in files {
-            digest.update(file.dev().to_le_bytes());
-            digest.update(file.ino().to_le_bytes());
-            digest.update(file.len().to_le_bytes());
-            digest.update(file.mtime().to_le_bytes());
-            digest.update(file.mtime_nsec().to_le_bytes());
-            digest.update(file.ctime().to_le_bytes());
-            digest.update(file.ctime_nsec().to_le_bytes());
-        }
-        Ok(format!(
-            "{FILE_GENERATION_PREFIX}{}",
-            hex(&digest.finalize())
-        ))
+        let pins = files
+            .iter()
+            .map(FileGeneration::from_metadata)
+            .collect::<Result<Vec<_>>>()?;
+        FileGeneration::key(&pins)
     }
     #[cfg(not(unix))]
     {
         let _ = files;
         Err(Error::UnsupportedPlatform)
     }
+}
+
+/// Hash the current generation of one open transcript and its optional
+/// companion, in that order. On Windows, only an open handle supplies the
+/// full file identity. The caller must authorize and open each input first.
+pub fn file_generation_key_from_handles(files: &[&std::fs::File]) -> Result<String> {
+    use crate::filesystem::FileGeneration;
+
+    if files.is_empty() || files.len() > 2 {
+        return Err(Error::InvalidSource);
+    }
+    let pins = files
+        .iter()
+        .map(|file| FileGeneration::read(file))
+        .collect::<Result<Vec<_>>>()?;
+    FileGeneration::key(&pins)
 }
 
 fn deserialize_version<'de, D: serde::Deserializer<'de>>(
@@ -196,7 +197,7 @@ pub struct ReservationRequest {
 impl ReservationRequest {
     pub(crate) fn valid_for(&self, identity: &CaptureIdentity) -> bool {
         let valid_native_id = match (self.agent.as_str(), self.source_format.as_str()) {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             ("opencode", "OpenCodeSqliteV2") => {
                 crate::opencode::validate_id(&self.native_session_id).is_ok()
             }

@@ -8,8 +8,8 @@ use std::mem::offset_of;
 use windows_sys::Win32::{
     Foundation::ERROR_NO_MORE_FILES,
     Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_BASIC_INFO, FILE_ID_BOTH_DIR_INFO, FileBasicInfo,
-        FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, ReOpenFile,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryInfo,
+        FileIdBothDirectoryRestartInfo, ReOpenFile,
     },
 };
 
@@ -24,6 +24,14 @@ impl Directory {
     /// Admit an authorized directory without imposing private-spool ACLs.
     pub(crate) fn source(path: &Path) -> Result<Self> {
         Ok(Self::Source(open_source(path, true)?))
+    }
+
+    /// Require the workspace locator and its SQLite parent to be the same directory.
+    pub(crate) fn verify_identity(&self, other: &File) -> Result<()> {
+        if !other.metadata()?.is_dir() || !same_file(self.handle(), other)? {
+            return Err(Error::SourceChanged);
+        }
+        Ok(())
     }
 
     /// Open a child without following reparses.
@@ -198,20 +206,7 @@ impl Directory {
     pub(crate) fn generation(&self) -> Result<(u64, [u8; 16], i64, i64)> {
         let handle = self.handle().as_raw_handle();
         let (volume, id) = file_identity(handle)?;
-        let mut info = MaybeUninit::<FILE_BASIC_INFO>::uninit();
-        // SAFETY: the directory handle is live and the buffer matches FileBasicInfo.
-        if unsafe {
-            GetFileInformationByHandleEx(
-                handle,
-                FileBasicInfo,
-                info.as_mut_ptr().cast(),
-                size_of::<FILE_BASIC_INFO>() as u32,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-        let info = unsafe { info.assume_init() };
+        let info = basic_file_info(handle)?;
         Ok((volume, id, info.LastWriteTime, info.ChangeTime))
     }
 }

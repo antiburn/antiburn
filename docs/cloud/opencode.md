@@ -218,8 +218,8 @@ transaction for schema, relationships, ownership, dependencies, and values.
 All BLOB handles, the transaction, and the connection close before export
 returns to spool publication or transfer.
 
-Retained directory handles and recorded device/inode identity pin the source
-path. Metadata checks use no-follow directory-relative lookups without opening
+On Unix, retained directory handles and recorded device and inode identity pin
+the source path. Metadata checks use no-follow directory-relative lookups without opening
 the database or its sidecars. Closing a raw database or SHM descriptor could
 clear SQLite's process-wide POSIX locks, including another host connection's
 locks. The provider therefore retains directory handles only.
@@ -235,6 +235,14 @@ remain outside that capture. Read-only WAL access can involve shared-memory
 coordination; it is not a promise of zero filesystem activity. Capture never
 uses `immutable=1`, changes journal mode, checkpoints, migrates, repairs, attaches
 databases, enables extensions, or executes source DDL.
+
+The Windows capture library accepts fixed local drive paths. It denies
+replacement of the directory chain and admitted files during a read. The
+bundled SQLite adapter opens existing files without following reparse points.
+It checks the database, open journal, and shared-memory handles against their
+admitted file IDs. It does not create Windows sidecars. A WAL that needs
+shared-memory initialization cannot qualify until the producer prepares it.
+Desktop capture on Windows remains unavailable.
 
 | Bound | Limit |
 | --- | --- |

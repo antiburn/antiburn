@@ -11,7 +11,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+#[cfg(not(windows))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Per-record bound for local Claude project evidence.
@@ -237,7 +239,12 @@ impl ProjectSelection {
 
     fn matches_path(&self, path: &Path) -> Result<bool> {
         for folder in &self.folders {
-            if path.starts_with(folder) {
+            #[cfg(windows)]
+            let within = crate::windows::normalized_drive_path(path)?
+                .starts_with(crate::windows::normalized_drive_path(folder)?);
+            #[cfg(not(windows))]
+            let within = path.starts_with(folder);
+            if within {
                 verify_project_directory(folder)?;
                 match verify_project_directory(path) {
                     Err(Error::Io(std::io::ErrorKind::NotFound)) => continue,
@@ -309,29 +316,35 @@ impl Candidate {
             CandidateSource::Pi(source) => {
                 source.project_evidence(limits, crate::pi::project_evidence)
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             CandidateSource::OpenCode(source) => source.project_evidence(limits),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             CandidateSource::Cursor(source) => source.project_evidence(limits),
         }
     }
 }
 
 /// Reject ambiguous lexical paths before any filesystem probe.
-fn valid_project_path(value: &str) -> bool {
+pub(crate) fn valid_project_path(value: &str) -> bool {
     let path = Path::new(value);
     if value.is_empty()
         || value.len() > MAX_PATH_BYTES
         || value.chars().any(char::is_control)
         || !path.is_absolute()
-        || path
-            .components()
-            .any(|part| !matches!(part, Component::RootDir | Component::Normal(_)))
     {
         return false;
     }
-    let normalized: PathBuf = path.components().collect();
-    normalized.as_os_str() == path.as_os_str()
+    #[cfg(windows)]
+    return crate::windows::normalized_drive_path(path).is_ok();
+
+    #[cfg(not(windows))]
+    {
+        let normalized: PathBuf = path.components().collect();
+        normalized.as_os_str() == path.as_os_str()
+            && path
+                .components()
+                .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+    }
 }
 
 /// Check path structure and each directory component without reading contents.
@@ -344,7 +357,12 @@ pub(crate) fn verify_project_directory(path: &Path) -> Result<()> {
         crate::filesystem::open_source(path, true)?;
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::windows::open_source(path, true)?;
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Err(Error::UnsupportedPlatform)
     }
@@ -353,10 +371,7 @@ pub(crate) fn verify_project_directory(path: &Path) -> Result<()> {
 /// Stream local CWD evidence without retaining the full source or uploading it.
 fn scan_claude(source: &ClaudeSource, limits: &Limits) -> Result<ProjectEvidence> {
     let mut file = source.directory.source_file(&source.filename)?;
-    let before = file.metadata()?;
-    if !crate::filesystem::same_source(&before, &before) {
-        return Err(Error::InvalidSource);
-    }
+    let before = crate::filesystem::FileGeneration::read(&file)?;
     if before.len() > limits.source_bytes {
         return Err(Error::Limit);
     }
@@ -382,7 +397,7 @@ fn scan_claude(source: &ClaudeSource, limits: &Limits) -> Result<ProjectEvidence
     if Instant::now() >= deadline {
         return Err(Error::Limit);
     }
-    if !crate::filesystem::same_source(&before, &file.metadata()?) {
+    if !before.matches(&file)? {
         return Err(Error::SourceChanged);
     }
     let mut evidence = scan.evidence();

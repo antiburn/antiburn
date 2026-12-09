@@ -46957,6 +46957,11 @@ struct winVfsAppData {
 #define WINFILE_RDONLY          0x02   /* Connection is read only */
 #define WINFILE_PERSIST_WAL     0x04   /* Persistent WAL mode */
 #define WINFILE_PSOW            0x10   /* SQLITE_IOCAP_POWERSAFE_OVERWRITE */
+#define WINFILE_CAPTURE         0x20   /* Private read-only capture URI */
+
+#ifndef SQLITE_OMIT_WAL
+static HANDLE winCaptureShmHandle(winFile*);
+#endif
 
 /*
  * The size of the buffer used by sqlite3_win32_write_debug().
@@ -50239,6 +50244,12 @@ static int winFileControl(sqlite3_file *id, int op, void *pArg){
       OSTRACE(("FCNTL file=%p, rc=SQLITE_OK\n", pFile->h));
       return SQLITE_OK;
     }
+#ifndef SQLITE_OMIT_WAL
+    case 0x414e5401: {
+      *(LPHANDLE)pArg = winCaptureShmHandle(pFile);
+      return SQLITE_OK;
+    }
+#endif
 #ifdef SQLITE_TEST
     case SQLITE_FCNTL_WIN32_SET_HANDLE: {
       LPHANDLE phFile = (LPHANDLE)pArg;
@@ -50562,6 +50573,11 @@ static int winLockSharedMemory(winShmNode *pShmNode){
   return winShmSystemLock(pShmNode, WINSHM_RDLCK, WIN_SHM_DMS, 1);
 }
 
+/* The caller owns the database connection. Its shm reference owns this handle. */
+static HANDLE winCaptureShmHandle(winFile *pFile){
+  return pFile->pShm ? pFile->pShm->pShmNode->hFile.h : INVALID_HANDLE_VALUE;
+}
+
 /*
 ** Open the shared-memory area associated with database file pDbFd.
 **
@@ -50627,6 +50643,9 @@ static int winOpenSharedMemory(winFile *pDbFd){
       inFlags |= SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
     }else{
       inFlags |= SQLITE_OPEN_READONLY;
+    }
+    if( pDbFd->ctrlFlags & WINFILE_CAPTURE ){
+      inFlags = SQLITE_OPEN_WAL | SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW;
     }
     rc = winOpen(pDbFd->pVfs, pShmNode->zFilename,
                  (sqlite3_file*)&pShmNode->hFile,
@@ -51699,7 +51718,7 @@ static int winOpen(
 
   int rc = SQLITE_OK;            /* Function Return Code */
 #if !defined(NDEBUG) || SQLITE_OS_WINCE
-  int eType = flags&0xFFFFFF00;  /* Type of file to open */
+  int eType = flags&0x000FFF00;  /* Type of file to open */
 #endif
 
   int isExclusive  = (flags & SQLITE_OPEN_EXCLUSIVE);
@@ -51707,6 +51726,17 @@ static int winOpen(
   int isCreate     = (flags & SQLITE_OPEN_CREATE);
   int isReadonly   = (flags & SQLITE_OPEN_READONLY);
   int isReadWrite  = (flags & SQLITE_OPEN_READWRITE);
+  int isCapture = (flags & SQLITE_OPEN_NOFOLLOW) && !(flags & SQLITE_OPEN_MAIN_DB);
+
+  /* Pager-owned WAL and journal names retain the main database URI parameters.
+  ** winOpenSharedMemory passes the flag because it constructs its own name. */
+  if( !isCapture && (flags & (SQLITE_OPEN_MAIN_DB|SQLITE_OPEN_WAL|SQLITE_OPEN_MAIN_JOURNAL)) ){
+    isCapture = sqlite3_uri_boolean(zUtf8Name, "antiburn_capture", 0);
+  }
+  if( isCapture ){
+    isCreate = isReadWrite = 0;
+    isReadonly = 1;
+  }
 
 #ifndef NDEBUG
   int isOpenJournal = (isCreate && (
@@ -51831,6 +51861,7 @@ static int winOpen(
   }else{
     dwFlagsAndAttributes = FILE_ATTRIBUTE_NORMAL;
   }
+  if( isCapture ) dwFlagsAndAttributes |= FILE_FLAG_OPEN_REPARSE_POINT;
   /* Reports from the internet are that performance is always
   ** better if FILE_FLAG_RANDOM_ACCESS is used.  Ticket #2699. */
 #if SQLITE_OS_WINCE
@@ -51921,6 +51952,19 @@ static int winOpen(
     }
   }
 
+  if( isCapture ){
+    BY_HANDLE_FILE_INFORMATION info;
+    if( !GetFileInformationByHandle(h, &info)
+     || (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))
+     || info.nNumberOfLinks != 1
+    ){
+      osCloseHandle(h);
+      sqlite3_free(zConverted);
+      sqlite3_free(zTmpname);
+      return SQLITE_CANTOPEN_BKPT;
+    }
+  }
+
   if( pOutFlags ){
     if( isReadWrite ){
       *pOutFlags = SQLITE_OPEN_READWRITE;
@@ -51962,6 +52006,9 @@ static int winOpen(
   pFile->h = h;
   if( isReadonly ){
     pFile->ctrlFlags |= WINFILE_RDONLY;
+  }
+  if( isCapture ){
+    pFile->ctrlFlags |= WINFILE_CAPTURE;
   }
   if( (flags & SQLITE_OPEN_MAIN_DB)
    && sqlite3_uri_boolean(zName, "psow", SQLITE_POWERSAFE_OVERWRITE)

@@ -1,8 +1,6 @@
 //! Source admission and file-generation checks without payload reads.
 
-#[cfg(unix)]
 use crate::{Error, Result};
-#[cfg(unix)]
 use std::fs::File;
 #[cfg(unix)]
 use std::path::{Component, Path};
@@ -49,21 +47,101 @@ pub(crate) fn open_source(path: &Path, directory: bool) -> Result<File> {
 }
 
 #[cfg(unix)]
-/// Compare pinned identity, size, timestamps, and one remaining hard link.
-pub(crate) fn same_source(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    before.dev() == after.dev()
-        && before.ino() == after.ino()
-        && before.len() == after.len()
-        && before.mtime() == after.mtime()
-        && before.mtime_nsec() == after.mtime_nsec()
-        && before.ctime() == after.ctime()
-        && before.ctime_nsec() == after.ctime_nsec()
-        && after.nlink() == 1
+use std::os::unix::fs::MetadataExt;
+
+/// Pin a regular single-link file by its handle. The fields encode the local
+/// file-generation key; none enter a capture manifest.
+#[derive(PartialEq, Eq)]
+pub(crate) struct FileGeneration {
+    volume: u64,
+    file_id: u128,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
 }
 
-#[cfg(not(unix))]
-/// Native file generations are unavailable on unsupported platforms.
-pub(crate) fn same_source(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
-    false
+impl FileGeneration {
+    pub(crate) fn read(file: &File) -> Result<Self> {
+        #[cfg(unix)]
+        return Self::from_metadata(&file.metadata()?);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            let handle = file.as_raw_handle();
+            let (volume, file_id) = crate::windows::file_identity(handle)?;
+            let basic = crate::windows::basic_file_info(handle)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || crate::windows::file_links(handle)? != 1 {
+                return Err(Error::InvalidSource);
+            }
+            Ok(Self {
+                volume,
+                file_id: u128::from_le_bytes(file_id),
+                size: metadata.len(),
+                modified: (basic.LastWriteTime, 0),
+                changed: (basic.ChangeTime, 0),
+            })
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            Err(Error::UnsupportedPlatform)
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn from_metadata(file: &std::fs::Metadata) -> Result<Self> {
+        if !file.is_file() || file.nlink() != 1 {
+            return Err(Error::InvalidSource);
+        }
+        Ok(Self {
+            volume: file.dev(),
+            file_id: u128::from(file.ino()),
+            size: file.len(),
+            modified: (file.mtime(), file.mtime_nsec()),
+            changed: (file.ctime(), file.ctime_nsec()),
+        })
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.size
+    }
+
+    /// A new hard link or an in-place write invalidates the pin.
+    pub(crate) fn matches(&self, file: &File) -> Result<bool> {
+        match Self::read(file) {
+            Ok(current) => Ok(*self == current),
+            Err(Error::InvalidSource) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Preserve the original Unix byte order and width for existing saved jobs.
+    pub(crate) fn key(files: &[Self]) -> Result<String> {
+        use sha2::{Digest, Sha256};
+
+        if files.is_empty() || files.len() > 2 {
+            return Err(Error::InvalidSource);
+        }
+        let mut digest = Sha256::new();
+        for file in files {
+            digest.update(file.volume.to_le_bytes());
+            #[cfg(unix)]
+            digest.update((file.file_id as u64).to_le_bytes());
+            #[cfg(not(unix))]
+            digest.update(file.file_id.to_le_bytes());
+            digest.update(file.size.to_le_bytes());
+            digest.update(file.modified.0.to_le_bytes());
+            digest.update(file.modified.1.to_le_bytes());
+            digest.update(file.changed.0.to_le_bytes());
+            digest.update(file.changed.1.to_le_bytes());
+        }
+        Ok(format!(
+            "{}{}",
+            crate::FILE_GENERATION_PREFIX,
+            crate::contract::hex(&digest.finalize())
+        ))
+    }
 }
