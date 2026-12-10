@@ -270,10 +270,12 @@ impl Store {
         Ok(SessionCommitOutcome::Upserted(result))
     }
 
-    /// Delete one session only while its source read remains current.
-    pub fn delete_session_if_current(
+    /// Delete one session only while its source read remains current. Save a
+    /// verified repository exclusion for the indexed source in the same commit.
+    pub(crate) fn delete_session_if_current(
         &self,
         guard: &SessionWriteGuard,
+        excluded_group: Option<&repositories::ExcludedSessionGroup>,
     ) -> Result<SessionCommitOutcome> {
         let mut connection = self.lock();
         if let Some(rejection) = self.session_write_rejection(&connection, guard)? {
@@ -290,6 +292,25 @@ impl Store {
             ));
         }
         let tx = connection.transaction()?;
+        if let Some(group) = excluded_group {
+            tx.execute(
+                "INSERT OR REPLACE INTO excluded_session_group
+                 SELECT environment_key, agent, session_id, source_kind, source_label, ?1, ?2,
+                        COALESCE(updated_at_epoch, unixepoch(last_seen_at))
+                   FROM session
+                  WHERE environment_key = ?3 AND agent = ?4 AND session_id = ?5
+                    AND source_kind = ?6 AND source_label = ?7",
+                params![
+                    group.cwd,
+                    group.project_root,
+                    guard.key.environment_key,
+                    guard.key.agent,
+                    guard.key.session_id,
+                    group.source_kind,
+                    group.source_label,
+                ],
+            )?;
+        }
         let removed = delete_session_in(&tx, &guard.key)?;
         if removed.is_some() && guard.key.environment_key == "native" {
             reconcile_project_deferrals(&tx)?;

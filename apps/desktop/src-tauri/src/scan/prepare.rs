@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::consent::{git_project_access, guarded_main_repo_root, project_path_access};
-use crate::store::{RepositoryPolicySnapshot, model::PiCheckoutCheck};
+use crate::store::{ExcludedSessionGroup, RepositoryPolicySnapshot, model::PiCheckoutCheck};
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +74,7 @@ pub(super) enum PreparationOutcome {
         access: ProjectAccessDecision,
     },
     Rejected(SessionKey),
+    ExcludedRepository(SessionKey, ExcludedSessionGroup),
     OutsideWindow,
     Skipped,
 }
@@ -267,11 +268,21 @@ async fn admit_record(
             && previous.source_kind == record.source_kind
             && same_group_source_label(&record, &previous.source_label)
     });
-    if record.recorded_cwd.is_none() && record.cwd.is_none() {
+    let claude_file = record.source_kind == "file" && record.key.agent == AgentKind::Claude.slug();
+    let unrecorded_claude_cwd =
+        claude_file && record.recorded_cwd.as_deref().is_none_or(str::is_empty);
+    if unrecorded_claude_cwd {
+        // Metadata parsing can also infer a path from the workspace key.
+        record.cwd = None;
+        changed |= previous.is_some_and(|previous| previous.cwd.is_some());
+    } else if record.recorded_cwd.is_none() && record.cwd.is_none() {
         record.cwd = previous.and_then(|record| record.cwd.clone());
     }
     let historical_root = previous
-        .filter(|previous| previous.cwd == record.cwd)
+        .filter(|previous| {
+            previous.cwd == record.cwd
+                || (unrecorded_claude_cwd && previous.recorded_cwd.as_deref() == Some(""))
+        })
         .and_then(|previous| previous.project_root.as_deref());
     let excluded_root = policy
         .repository
@@ -317,8 +328,7 @@ async fn admit_record(
         };
     }
     let mut cwd = record.cwd.clone();
-    if cwd.is_none() && record.source_kind == "file" && record.key.agent == AgentKind::Claude.slug()
-    {
+    if cwd.is_none() && claude_file {
         match scanner::resolve_claude_project_cwd_with_policy(
             std::path::Path::new(&record.source_label),
             &AgentKind::Claude,
@@ -326,6 +336,8 @@ async fn admit_record(
         )
         .await
         {
+            // Use the inferred path for grouping only. Local checks use the
+            // stored CWD to select a live workspace.
             Ok(resolved) => cwd = resolved.map(|path| path.to_string_lossy().into_owned()),
             Err((project, access)) => {
                 changed |= set_project_root(&mut record, historical_root);
@@ -364,13 +376,13 @@ async fn admit_record(
         }) => {
             if repositories::project_path_is_ignored(ignored, &checkout.to_string_lossy()) {
                 gate.ignored += 1;
-                return PreparationOutcome::Rejected(record.key);
+                return excluded_repository(*record, checkout);
             }
             match guarded_main_repo_root(&checkout, &git_access, &path_access).await {
                 Ok(root) => {
                     if repositories::project_path_is_ignored(ignored, &root.to_string_lossy()) {
                         gate.ignored += 1;
-                        return PreparationOutcome::Rejected(record.key);
+                        return excluded_repository(*record, root);
                     }
                     if check_checkout {
                         if direct && record.recorded_cwd.as_deref() == Some(cwd.as_str()) {
@@ -421,6 +433,19 @@ async fn admit_record(
         changed,
         checkout: checkout_check,
     }
+}
+
+/// Keep a verified Git match so losing the checkout cannot bypass its exclusion.
+fn excluded_repository(record: SessionRecord, root: PathBuf) -> PreparationOutcome {
+    PreparationOutcome::ExcludedRepository(
+        record.key,
+        ExcludedSessionGroup {
+            source_kind: record.source_kind,
+            source_label: record.source_label,
+            cwd: record.cwd,
+            project_root: root.to_string_lossy().into_owned(),
+        },
+    )
 }
 
 /// Only native Pi transcripts with a recorded working directory track checkout checks.
@@ -609,7 +634,7 @@ mod tests {
         assert!(
             matches!(
                 &prepared.outcome,
-                PreparationOutcome::Rejected(key)
+                PreparationOutcome::Rejected(key) | PreparationOutcome::ExcludedRepository(key, _)
                     if key == &SessionKey::new("native", AgentKind::Claude.slug(), SESSION_ID)
             ),
             "expected fixture rejection, got {:?}",
@@ -796,9 +821,10 @@ mod tests {
             ..
         } = allowed
         else {
-            panic!("expected a recovered cwd after the grant, got {allowed:?}");
+            panic!("expected repository grouping after the grant, got {allowed:?}");
         };
         assert!(recovered.cwd.is_none());
+        assert_eq!(recovered.recorded_cwd.as_deref(), Some(""));
         assert_eq!(recovered.project_root.as_deref(), cwd.to_str());
     }
 
