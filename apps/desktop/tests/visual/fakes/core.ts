@@ -810,6 +810,8 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     }
     case "get_folder_permissions":
       return { deferred: [], granted: [], supported: false }
+    case "list_scan_roots":
+      return []
     case "list_session_folders":
     case "list_repositories":
       if (command === "list_session_folders" && hasUnifiedSettingsFixture()) {

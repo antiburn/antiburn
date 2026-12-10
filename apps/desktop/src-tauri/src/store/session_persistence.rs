@@ -177,7 +177,7 @@ mod admission_tests {
         let guard = store
             .begin_session_write(&record.key, &record.source_label)
             .unwrap();
-        store.delete_session_if_current(&guard).unwrap();
+        store.delete_session_if_current(&guard, None).unwrap();
         store
             .upsert_sessions(std::slice::from_ref(&record), &["opencode"])
             .unwrap();

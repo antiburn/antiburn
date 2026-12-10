@@ -1121,7 +1121,9 @@ fn a_newer_rejection_after_acceptance_removes_the_session() {
         .begin_session_write(&accepted.key, &accepted.source_label)
         .unwrap();
     assert!(matches!(
-        store.delete_session_if_current(&rejected_guard).unwrap(),
+        store
+            .delete_session_if_current(&rejected_guard, None)
+            .unwrap(),
         SessionCommitOutcome::Deleted(Some(_))
     ));
     assert!(store.session(&accepted.key).unwrap().is_none());
@@ -1145,7 +1147,9 @@ fn a_newer_acceptance_after_rejection_creates_the_session() {
         .begin_session_write(&accepted.key, &accepted.source_label)
         .unwrap();
     assert_eq!(
-        store.delete_session_if_current(&rejected_guard).unwrap(),
+        store
+            .delete_session_if_current(&rejected_guard, None)
+            .unwrap(),
         SessionCommitOutcome::Deleted(None)
     );
 
@@ -1244,7 +1248,7 @@ fn a_guard_rejects_a_result_when_the_stored_source_binding_changed() {
         SessionCommitOutcome::Rejected(SessionCommitRejection::SourceChanged)
     );
     assert_eq!(
-        store.delete_session_if_current(&guard).unwrap(),
+        store.delete_session_if_current(&guard, None).unwrap(),
         SessionCommitOutcome::Rejected(SessionCommitRejection::SourceChanged)
     );
     assert!(store.session(&original.key).unwrap().is_some());

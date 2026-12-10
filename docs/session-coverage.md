@@ -71,7 +71,10 @@ When Desktop first indexes a native Pi session, it can record the checkout at
 its original working directory, its filesystem identity, the verified main
 root, a supported configured fetch origin, and the observation time. This
 records what the scanner saw then. It does not infer the origin of a checkout
-that was already missing or assign a replacement checkout to an old session.
+that was already missing. Desktop does not check for a replacement while it
+keeps the session's completed checkout check. Clearing the local index deletes
+checkout checks and observations. A later scan can observe the checkout
+present at that time.
 If folder access delays the first check, Desktop keeps it pending and checks the
 recorded working directory after access is granted.
 
@@ -84,19 +87,19 @@ reader recognizes inline headers and the characterized v18 chunked headers
 used by Cursor IDE and Desktop. Cursor CLI uses separate transcript and store
 readers.
 
-Cloud folder counts read local index evidence for native Claude, Codex, and Pi
+The local index stores folder evidence from native Claude, Codex, and Pi
 transcripts and native OpenCode databases. An owned event or OpenCode's own
-session update field must place the session in the last 30 days.
-Pi `bashExecution` messages count as activity. Filesystem modification times
-and child activity do not date a session for this count. Claude, Pi, and
-OpenCode contribute recorded working folders. Codex 0.160.1
-paginated root rollouts also contribute paths from completed `FileChange`
-items with a matching thread and turn. A relative edit needs the turn's
-recorded working directory. A confirmed move can contribute two folders.
-Unsupported sources and incomplete reads can leave the index with a positive
-lower bound. Counts are unavailable if an index snapshot exceeds 8,192
-sessions or 16 MiB of directory data. This evidence does not change Burn Check
-coverage or Cloud upload eligibility.
+session update field supplies the activity date. Pi `bashExecution` messages
+count as activity. The evidence does not use filesystem modification times
+or child activity. Claude, Pi, and OpenCode contribute recorded working
+folders. Codex 0.160.1 paginated root rollouts also contribute paths from
+completed `FileChange` items with a matching thread and turn. A relative edit
+needs the turn's recorded working directory. A confirmed move can contribute
+two folders.
+An unverified rollout with owned edit records cannot prove that the session
+has expired.
+Incomplete reads can still provide evidence for directories they verify.
+This evidence does not change Burn Check coverage or Cloud upload eligibility.
 
 A transcript's project path is metadata. It does not grant read access to the
 project. Usable sessions can enter the index while repository verification is
@@ -1833,9 +1836,10 @@ If the match depends on a verified repository group, the desktop keeps that
 group for the same session source within the retention window. This keeps a
 rescan from restoring an excluded session after its worktree is removed,
 including when the user clears the local index.
-Use Saved scan settings to restore an excluded folder or change a saved
-repository search location. If an older exclusion file contains invalid JSON,
-the desktop leaves it in place and still applies the exclusions saved in SQLite.
+Use Saved scan settings to restore an excluded folder, turn a saved repository
+search location on or off, or remove it. If an older exclusion file contains
+invalid JSON, the desktop leaves it in place and still applies the exclusions
+saved in SQLite.
 
 For Pi files, discovery uses file modification time to find candidates. When
 the scan finds a timestamped user, assistant, tool-result, or `bashExecution`

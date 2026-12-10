@@ -52,6 +52,7 @@ use project_deferrals::{ProjectDeferrals, reconcile_stored as reconcile_project_
 pub(crate) use project_deferrals::{RepositoryDeferral, RepositoryDeferralSource};
 mod remediation;
 mod repositories;
+pub(crate) use repositories::ExcludedSessionGroup;
 mod retired_checks_migration;
 pub(crate) mod revision_sql;
 mod schema;

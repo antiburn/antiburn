@@ -36,6 +36,8 @@ pub(super) async fn recover_fingerprints(app: &AppHandle) -> anyhow::Result<bool
         error: None,
         outcomes: HashMap::new(),
         list_changed: false,
+        #[cfg(feature = "cloud")]
+        folder_counts_dirty: false,
     };
     refresh_logs(app, Vec::new(), &mut writer).await?;
     writer.finish()?;
@@ -116,6 +118,8 @@ pub(super) async fn refresh_titles(
         error: None,
         outcomes: HashMap::new(),
         list_changed: false,
+        #[cfg(feature = "cloud")]
+        folder_counts_dirty: false,
     };
     let (finite_sender, finite) = mpsc::channel(1);
     let (title_sender, titles) = mpsc::channel(2);
@@ -952,7 +956,7 @@ async fn run_with_titles(
                         };
                         let parsed_key = match &outcome {
                             PreparationOutcome::Accepted { record, .. } => Some(&record.key),
-                            PreparationOutcome::Rejected(key) => Some(key),
+                            PreparationOutcome::Rejected(key) | PreparationOutcome::ExcludedRepository(key, _) => Some(key),
                             _ => None,
                         };
                         if parsed_key.is_some_and(|parsed| parsed != &key) {
@@ -974,7 +978,10 @@ async fn run_with_titles(
                                         project_deferrals.insert(record.key.clone(), (incarnation, deferral));
                                     }
                                 }
-                                PreparationOutcome::Rejected(key) => { writer.delete_rejected(&guard, &key).await; }
+                                PreparationOutcome::Rejected(key) => { writer.delete_rejected(&guard, &key, None).await; }
+                                PreparationOutcome::ExcludedRepository(key, group) => {
+                                    writer.delete_rejected(&guard, &key, Some(group)).await;
+                                }
                                 PreparationOutcome::ProjectDeferred { .. } => unreachable!(),
                                 PreparationOutcome::OutsideWindow | PreparationOutcome::Skipped => {
                                     if matches!(outcome, PreparationOutcome::OutsideWindow)
@@ -984,7 +991,7 @@ async fn run_with_titles(
                                             writer.store, &prepared.log, &key, guard.clone(),
                                         ).await {
                                             #[cfg(feature = "cloud")]
-                                            Ok(true) => writer.io.folder_counts_changed(),
+                                            Ok(true) => writer.folder_counts_dirty = true,
                                             Ok(_) => {}
                                             Err(error) => writer.fail(error),
                                         }
@@ -1114,6 +1121,12 @@ async fn run_with_titles(
             }
             Err(error) => writer.fail(error),
         }
+    }
+    // Individual writes commit during the pass. Notify readers once, including
+    // when cancellation or a later failure leaves some writes committed.
+    #[cfg(feature = "cloud")]
+    if std::mem::take(&mut writer.folder_counts_dirty) {
+        writer.io.folder_counts_changed();
     }
     let mut records = Vec::new();
     let mut changed = Vec::new();

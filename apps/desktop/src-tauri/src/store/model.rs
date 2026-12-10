@@ -258,6 +258,8 @@ pub struct SessionRecord {
     pub wsl_distro: Option<String>,
     pub title: Option<String>,
     pub title_source: Option<String>,
+    /// Workspace path for local operations, including live checks. Keep a
+    /// path inferred from a Claude workspace key out of this field.
     pub cwd: Option<String>,
     /// Last verified local repository root for this session's CWD. Use it for
     /// display and exclusions only. It does not grant project access.
