@@ -1057,6 +1057,20 @@ async fn save_confirmed(
         state.catalog.clone()
     };
     let approve = selection::verify(catalog.folders(), &confirmation)?;
+    let replacements = &confirmation.replaced_checkout_approvals;
+    if replacements.keys().any(|id| {
+        !policy.choices.get(id).is_some_and(|choice| {
+            matches!(
+                choice.decision,
+                FolderDecision::Approved {
+                    inherited: true,
+                    ..
+                }
+            )
+        })
+    }) {
+        return Ok(SaveResult::Conflict);
+    }
     let onboarding = matches!(confirmation.mode, selection::Mode::Onboarding);
     if !approve.is_empty() && !host.ready.load(Ordering::Acquire) {
         return Ok(SaveResult::Blocked {
@@ -1088,7 +1102,7 @@ async fn save_confirmed(
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
     let origins = tokio::time::timeout_at(deadline, async {
         let mut origins = BTreeMap::new();
-        for id in &approve {
+        for id in approve.iter().chain(replacements.keys()) {
             if !catalog
                 .verify_folder(id, roots, caller.is_focused().unwrap_or(false))
                 .await
@@ -1121,6 +1135,9 @@ async fn save_confirmed(
             reason: "folder-access",
         });
     };
+    if !confirmation.replacement_origins_match(&policy, &origins) {
+        return Ok(SaveResult::Conflict);
+    }
     let workspaces = account
         .workspaces
         .iter()
@@ -1144,6 +1161,7 @@ async fn save_confirmed(
             .selection
             .reviewed_ids
             .iter()
+            .chain(replacements.keys())
             .any(|id| catalog.saved_folder(id) != state.catalog.saved_folder(id))
     {
         return Ok(SaveResult::Conflict);

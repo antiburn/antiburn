@@ -53,6 +53,8 @@ omits the count.
 Linked worktrees usually appear as a count on the primary checkout. Approve
 that checkout for a workspace to sync eligible sessions from worktrees with
 the same verified Git fetch `origin`. You do not need to add each worktree.
+Use the primary checkout's workspace control to change where the repository
+syncs.
 Without a verified `origin`, use **Add folder** to approve another checkout.
 
 Each Cloud approval has its own fixed 30-day cutoff. It covers verified

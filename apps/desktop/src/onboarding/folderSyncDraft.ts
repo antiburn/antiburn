@@ -94,6 +94,8 @@ export type FolderSyncDraft = {
   excludedIds: readonly FolderId[]
   /** Preview only. Map an excluded folder to the former root that still has retained children. */
   retainedExclusionScopes?: Readonly<Record<FolderId, FolderId>>
+  /** Save-time verification only. Map each removed checkout approval to its replacement. */
+  replacedCheckoutApprovals?: Readonly<Record<FolderId, FolderId>>
   reviewedIds?: readonly FolderId[] | undefined
   grantedAccessIds: readonly FolderId[]
   expansion: Readonly<Record<FolderId, boolean>>
@@ -130,6 +132,11 @@ export type FolderSyncRemoval = {
 type Index = { byId: Map<FolderId, Folder>; children: Map<FolderId, Folder[]> }
 function hasWorkspace(inputs: FolderSyncInputs, workspaceId: WorkspaceId): boolean {
   return inputs.workspaces.some((workspace) => workspace.id === workspaceId)
+}
+function eligibleWorkspaceIds(workspaces: readonly Workspace[]) {
+  return new Set(
+    workspaces.filter((workspace) => !workspace.unavailableReason).map(({ id }) => id),
+  )
 }
 function indexFolders(inputs: FolderSyncInputs): Index {
   const byId = new Map(inputs.folders.map((folder) => [folder.id, folder]))
@@ -271,30 +278,31 @@ function hasReviewedCheckout(
   index: Index,
   draft: FolderSyncDraft,
   folder: Folder,
-  workspaceId: WorkspaceId,
+  eligible: ReadonlySet<WorkspaceId>,
 ) {
   if (!folder.primaryCheckoutId || !folder.sameOriginAsPrimary || index.children.has(folder.id))
     return false
   const primaryId = folder.primaryCheckoutId
   const representsOrigin = (id: FolderId) => {
     const member = membership(index, draft, id)
-    return (
-      member.covered &&
-      !member.blockedBy &&
-      effective(index, draft, id)?.workspaceId === workspaceId
-    )
+    return member.covered && !member.blockedBy && !index.byId.get(id)?.checkoutPending
   }
-  if (representsOrigin(primaryId)) return true
-  for (const peer of index.byId.values()) {
-    if (
-      peer.id !== folder.id &&
-      peer.primaryCheckoutId === primaryId &&
-      peer.sameOriginAsPrimary &&
-      representsOrigin(peer.id)
-    )
-      return true
+  let representative: FolderId | undefined = primaryId
+  if (!representsOrigin(primaryId)) {
+    representative = undefined
+    for (const peer of index.byId.values()) {
+      if (
+        peer.primaryCheckoutId === primaryId &&
+        peer.sameOriginAsPrimary &&
+        (representative === undefined || peer.id < representative) &&
+        representsOrigin(peer.id)
+      )
+        representative = peer.id
+    }
   }
-  return false
+  if (representative === undefined) return false
+  const workspaceId = effective(index, draft, representative)?.workspaceId
+  return workspaceId !== undefined && eligible.has(workspaceId)
 }
 
 /** Derive the list tree. Access hides a blocked branch's children. */
@@ -303,6 +311,7 @@ export function getFolderSyncRows(
   draft: FolderSyncDraft,
 ): readonly FolderSyncRow[] {
   const index = indexFolders(inputs)
+  const eligible = eligibleWorkspaceIds(inputs.workspaces)
   function build(
     folder: Folder,
     workspaceId: WorkspaceId,
@@ -336,7 +345,7 @@ export function getFolderSyncRows(
               !child.checkoutPending &&
               !state.covered &&
               !state.excludedBy &&
-              !hasReviewedCheckout(index, draft, child, workspaceId)
+              !hasReviewedCheckout(index, draft, child, eligible)
             )
           }),
     }
@@ -384,40 +393,41 @@ export function getSuggestedCheckouts(
   )
 }
 
-/** Hide redundant inherited rows. A visible peer can represent a group for display only. */
+/** Use the catalog primary or the reviewed checkout with the lowest ID. Keep diverged saved rules visible. */
 export function getFolderSyncWorktreeDuplicates(
   roots: readonly FolderSyncRow[],
-  keepVisibleIds: readonly FolderId[] = [],
-  { useVisiblePeers = false } = {},
+  workspaces: readonly Workspace[],
+  {
+    keepVisibleIds = [],
+    savedReviewedIds = [],
+  }: {
+    keepVisibleIds?: readonly FolderId[]
+    savedReviewedIds?: readonly FolderId[]
+  } = {},
 ) {
   const byId = new Map<FolderId, FolderSyncRow>()
-  const visibleIds = new Set<FolderId>()
-  function visit(rows: readonly FolderSyncRow[], visible: boolean) {
+  const peerByPrimary = new Map<FolderId, FolderSyncRow>()
+  function visit(rows: readonly FolderSyncRow[]) {
     for (const row of rows) {
       byId.set(row.folder.id, row)
-      if (visible) visibleIds.add(row.folder.id)
-      visit(row.children, visible && row.expanded)
+      const { primaryCheckoutId, sameOriginAsPrimary } = row.folder
+      const peer = primaryCheckoutId ? peerByPrimary.get(primaryCheckoutId) : undefined
+      if (
+        primaryCheckoutId &&
+        sameOriginAsPrimary &&
+        !row.blockedBy &&
+        !row.folder.checkoutPending &&
+        (!peer || row.folder.id < peer.folder.id)
+      )
+        peerByPrimary.set(primaryCheckoutId, row)
+      visit(row.children)
     }
   }
-  visit(roots, true)
+  visit(roots)
   const primaryByWorktree = new Map<FolderId, FolderId>()
   const keepVisible = new Set(keepVisibleIds)
-  const peersByPrimary = new Map<FolderId, FolderSyncRow[]>()
-  if (useVisiblePeers) {
-    for (const row of byId.values()) {
-      const { primaryCheckoutId, sameOriginAsPrimary } = row.folder
-      if (
-        !primaryCheckoutId ||
-        !sameOriginAsPrimary ||
-        row.blockedBy ||
-        row.folder.checkoutPending
-      )
-        continue
-      const peers = peersByPrimary.get(primaryCheckoutId)
-      if (peers) peers.push(row)
-      else peersByPrimary.set(primaryCheckoutId, [row])
-    }
-  }
+  const saved = new Set(savedReviewedIds)
+  const eligible = eligibleWorkspaceIds(workspaces)
   for (const [id, row] of byId) {
     const primaryId = row.folder.primaryCheckoutId
     if (
@@ -425,42 +435,42 @@ export function getFolderSyncWorktreeDuplicates(
       !row.folder.sameOriginAsPrimary ||
       row.assignment !== "inherited" ||
       row.blockedBy ||
+      row.folder.checkoutPending ||
       row.children.length ||
       row.reviewableChildren.length ||
       keepVisible.has(id)
     )
       continue
     const primary = byId.get(primaryId)
-    const needsVisiblePeer = useVisiblePeers && visibleIds.has(id)
     const representative =
       primary &&
       !primary.folder.primaryCheckoutId &&
       !primary.folder.checkoutPending &&
-      !primary.blockedBy &&
-      primary.workspaceId === row.workspaceId &&
-      (!needsVisiblePeer || visibleIds.has(primaryId))
+      !primary.blockedBy
         ? primary
-        : peersByPrimary
-            .get(primaryId)
-            ?.find(
-              (peer) =>
-                peer.workspaceId === row.workspaceId &&
-                (!needsVisiblePeer || visibleIds.has(peer.folder.id)),
-            )
-    if (representative && representative.folder.id !== id)
+        : peerByPrimary.get(primaryId)
+    if (
+      representative &&
+      representative.folder.id !== id &&
+      eligible.has(representative.workspaceId) &&
+      (!saved.has(id) || row.workspaceId === representative.workspaceId)
+    )
       primaryByWorktree.set(id, representative.folder.id)
   }
   return primaryByWorktree
 }
 
-/** Leave existing selections intact and omit new inherited worktree rules covered by the primary. */
+/** Keep saved folder rules. Omit new inherited rules represented by a checkout with the same origin. */
 export function omitRedundantWorktreeReviews(
   inputs: FolderSyncInputs,
   draft: FolderSyncDraft,
   savedReviewedIds: readonly FolderId[] = [],
 ): FolderSyncDraft {
   if (!draft.reviewedIds) return draft
-  const duplicates = getFolderSyncWorktreeDuplicates(getFolderSyncRows(inputs, draft))
+  const duplicates = getFolderSyncWorktreeDuplicates(
+    getFolderSyncRows(inputs, draft),
+    inputs.workspaces,
+  )
   if (!duplicates.size) return draft
   const saved = new Set(savedReviewedIds)
   return {
@@ -595,27 +605,73 @@ export function confirmFolderOverlap(
   for (const root of overlap.affectedRoots) next = reveal(index, next, root.folderId)
   return next
 }
-/** Assign a destination or restore mock-parity inheritance when it matches the parent. */
+/** Set a destination. Moving the representative replaces inherited checkout rules with its origin rule. */
 export function setFolderWorkspace(
   inputs: FolderSyncInputs,
   draft: FolderSyncDraft,
   folderId: FolderId,
   workspaceId: WorkspaceId,
+  savedReviewedIds: readonly FolderId[] = [],
+  keepVisibleIds: readonly FolderId[] = [],
 ): FolderSyncDraft {
   const index = indexFolders(inputs)
   const state = membership(index, draft, folderId)
   if (!state.covered || !hasWorkspace(inputs, workspaceId)) return draft
-  if (state.rootId === folderId)
-    return {
-      ...draft,
-      roots: draft.roots.map((root) =>
-        root.folderId === folderId ? { ...root, workspaceId } : root,
-      ),
+  let next: FolderSyncDraft
+  if (state.rootId === folderId) {
+    const roots = draft.roots.map((root) =>
+      root.folderId === folderId ? { ...root, workspaceId } : root,
+    )
+    next = { ...draft, roots }
+  } else {
+    const parentId = index.byId.get(folderId)?.parentId
+    next =
+      parentId && effective(index, draft, parentId)?.workspaceId === workspaceId
+        ? restoreFolderInheritance(draft, folderId)
+        : { ...draft, assignments: { ...draft.assignments, [folderId]: workspaceId } }
+  }
+  if (!savedReviewedIds.length || !next.reviewedIds) return next
+  const duplicates = getFolderSyncWorktreeDuplicates(
+    getFolderSyncRows(inputs, next),
+    inputs.workspaces,
+    { keepVisibleIds },
+  )
+  const previouslyHidden = getFolderSyncWorktreeDuplicates(
+    getFolderSyncRows(inputs, draft),
+    inputs.workspaces,
+    { keepVisibleIds, savedReviewedIds },
+  )
+  const saved = new Set(savedReviewedIds)
+  const assignments = { ...next.assignments }
+  const replacedCheckoutApprovals = { ...next.replacedCheckoutApprovals }
+  const reviewedIds = next.reviewedIds.filter((id) => {
+    const representative = duplicates.get(id)
+    if (
+      id === folderId ||
+      !saved.has(id) ||
+      !representative ||
+      previouslyHidden.get(id) !== representative
+    )
+      return true
+    if (
+      effective(index, draft, representative)?.workspaceId !==
+      effective(index, next, representative)?.workspaceId
+    ) {
+      replacedCheckoutApprovals[id] = representative
+      return false
     }
-  const parentId = index.byId.get(folderId)?.parentId
-  if (parentId && effective(index, draft, parentId)?.workspaceId === workspaceId)
-    return restoreFolderInheritance(draft, folderId)
-  return { ...draft, assignments: { ...draft.assignments, [folderId]: workspaceId } }
+    // An edit outside the representative's branch cannot move a hidden folder approval.
+    const previousWorkspace = effective(index, draft, id)?.workspaceId
+    if (previousWorkspace && previousWorkspace !== effective(index, next, id)?.workspaceId)
+      assignments[id] = previousWorkspace
+    return true
+  })
+  return {
+    ...next,
+    reviewedIds,
+    assignments,
+    ...(Object.keys(replacedCheckoutApprovals).length ? { replacedCheckoutApprovals } : {}),
+  }
 }
 /** Remove a nested assignment so it follows its parent. */
 function restoreFolderInheritance(draft: FolderSyncDraft, folderId: FolderId): FolderSyncDraft {

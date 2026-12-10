@@ -4,6 +4,7 @@ import { CloudFolderSyncStep, type FolderSyncEditorConfirmation } from "./CloudF
 import type {
   FolderSyncActions,
   FolderSyncInputs,
+  FolderSyncSeed,
   PickerOutcome,
   ReadyFolder,
 } from "./folderSyncDraft"
@@ -124,7 +125,7 @@ it("uses distinct subtree and exact totals as the parent expands", () => {
   expect(screen.queryByText("At least 1 session")).toBeNull()
 })
 
-it("groups inherited worktrees without changing their workspace or hiding an override", () => {
+it("keeps an inherited worktree grouped when its primary changes workspace", async () => {
   const folders: FolderSyncInputs["folders"] = [
     ...inputs.folders.map((folder) =>
       folder.id === "brand" ? { ...folder, counts: { sessions: 4, worktrees: 2 } } : folder,
@@ -172,12 +173,25 @@ it("groups inherited worktrees without changing their workspace or hiding an ove
   expect(within(primary).queryByRole("button", { name: /worktrees/i })).toBeNull()
   expect(screen.queryByRole("group", { name: "Hotfix, ~/Studio/Hotfix" })).toBeNull()
   expect(screen.getByRole("group", { name: "Support, ~/Studio/Support" })).toBeVisible()
+  await chooseWorkspace("Brand", "Studio Team")
+  fireEvent.click(screen.getByRole("button", { name: "Use Studio Team" }))
+  expect(screen.getByRole("button", { name: "Workspace for Brand, Studio Team" })).toBeVisible()
+  expect(screen.queryByText("Hotfix")).not.toBeInTheDocument()
+  expect(
+    screen.getByRole("button", { name: "Workspace for Support, Studio Team" }),
+  ).toBeVisible()
   fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
   expect(actions.startSync).toHaveBeenCalledWith(
     expect.arrayContaining([
-      { folderId: "hotfix", workspaceId: "personal", assignment: "inherited" },
+      { folderId: "brand", workspaceId: "team", assignment: "explicit" },
       { folderId: "support", workspaceId: "team", assignment: "explicit" },
     ]),
+  )
+  expect(actions.startSync).not.toHaveBeenCalledWith(
+    expect.arrayContaining([expect.objectContaining({ folderId: "hotfix" })]),
+  )
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled(),
   )
 })
 
@@ -228,6 +242,58 @@ it("keeps separate saved choices and focus while Settings waits for grouping", (
   expect(screen.getByRole("button", { name: "Workspace for Brand, Personal" })).toBeVisible()
   expect(screen.queryByRole("button", { name: /^Workspace for Brand clone,/ })).toBeNull()
   expect(ownWorkspace).toHaveFocus()
+})
+
+it("revokes a saved inherited clone when its primary moves and keeps it hidden on reopen", async () => {
+  const catalog: FolderSyncInputs = {
+    ...inputs,
+    folders: [
+      ...inputs.folders,
+      {
+        id: "clone",
+        parentId: "studio",
+        primaryCheckoutId: "brand",
+        sameOriginAsPrimary: true,
+        name: "Brand clone",
+        displayPath: "~/Studio/Brand clone",
+        kind: "repository",
+        access: "ready",
+      },
+    ],
+  }
+  const actions = callbacks()
+  const save = vi.fn<FolderSyncEditorConfirmation["save"]>(async (draft) => {
+    const saved = { ...draft, reviewedIds: draft.reviewedIds ?? [] }
+    view.rerender(editor(saved, "2:saved"))
+    return { revision: "2:saved", saved }
+  })
+  const seed = {
+    roots: [{ folderId: "studio", workspaceId: "personal" }],
+    reviewedIds: ["studio", "brand", "campaigns", "clone"],
+  }
+  const editor = (saved: FolderSyncSeed, revision: string) => (
+    <CloudFolderSyncStep
+      settings
+      inputs={catalog}
+      actions={actions}
+      seed={saved}
+      confirmation={{ revision, available: true, needsApprovalIds: [], save }}
+    />
+  )
+  const view = render(editor(seed, "1:saved"))
+  expect(screen.queryByText("Brand clone")).not.toBeInTheDocument()
+  await chooseWorkspace("Brand", "Studio Team")
+  fireEvent.click(screen.getByRole("button", { name: "Use Studio Team" }))
+  await screen.findByRole("button", { name: "Workspace for Brand, Studio Team" })
+  expect(screen.queryByText("Brand clone")).not.toBeInTheDocument()
+  const saved = save.mock.calls[0]![0]
+  expect(saved.reviewedIds).toEqual(["studio", "brand", "campaigns"])
+  expect(saved.assignments).toEqual({ brand: "team" })
+  expect(saved.replacedCheckoutApprovals).toEqual({ clone: "brand" })
+  view.unmount()
+  render(editor({ ...saved, reviewedIds: saved.reviewedIds ?? [] }, "2:saved"))
+  expect(screen.getByRole("button", { name: "Workspace for Brand, Studio Team" })).toBeVisible()
+  expect(screen.queryByText("Brand clone")).not.toBeInTheDocument()
 })
 
 it.each([

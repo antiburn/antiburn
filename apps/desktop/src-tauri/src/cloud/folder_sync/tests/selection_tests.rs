@@ -51,6 +51,56 @@ fn save_keeps_the_reviewed_child_assignment() {
 }
 
 #[test]
+fn replacing_an_inherited_approval_requires_a_new_approval_for_the_same_origin() {
+    let mut request = choices();
+    request["replacedCheckoutApprovals"] = json!({ "new": "child" });
+    let request: Confirmation = serde_json::from_value(request).unwrap();
+    assert!(verify(&folders(), &request).is_ok());
+
+    let origin = RepositoryId("github.com/example/project".into());
+    let previous = PolicySnapshot {
+        choices: BTreeMap::from([(
+            "new".into(),
+            FolderChoice {
+                id: "new".into(),
+                parent: Some("parent".into()),
+                decision: FolderDecision::Approved {
+                    workspace: Workspace {
+                        owner: antiburn_cloud_sync::policy::PolicyOwner {
+                            resource: "https://example.test".into(),
+                            issuer: "https://example.test".into(),
+                            account_id: "example".into(),
+                        },
+                        id: "personal".into(),
+                        membership_generation: None,
+                    },
+                    source_scopes: BTreeSet::from(["source".into()]),
+                    inherited: true,
+                    routes: FolderRoutes::Full {
+                        origin: Some(origin.clone()),
+                    },
+                },
+            },
+        )]),
+        ..PolicySnapshot::default()
+    };
+    let mut origins = BTreeMap::from([("new".into(), origin.clone())]);
+    assert!(!request.replacement_origins_match(&previous, &origins));
+    let fork = RepositoryId("github.com/example/fork".into());
+    origins.insert("child".into(), fork.clone());
+    assert!(!request.replacement_origins_match(&previous, &origins));
+    origins.insert("new".into(), fork);
+    assert!(!request.replacement_origins_match(&previous, &origins));
+    origins.insert("new".into(), origin.clone());
+    origins.insert("child".into(), origin);
+    assert!(request.replacement_origins_match(&previous, &origins));
+
+    let mut request = request;
+    request.approve_folder_ids.retain(|id| id != "child");
+    assert!(verify(&folders(), &request).is_err());
+}
+
+#[test]
 fn save_rejects_redirected_and_unreviewed_children() {
     let mut redirected = choices();
     redirected["assignments"][1]["workspaceId"] = json!("personal");

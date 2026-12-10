@@ -121,10 +121,18 @@ it("does not create a separate folder approval for a worktree represented by its
   }
   const empty = createFolderSyncDraft(catalog)
   const draft = addFolderToDraft(catalog, empty, "projects")
-  const added = omitRedundantWorktreeReviews(catalog, draft)
+  const moved = setFolderWorkspace(catalog, draft, "antiburn", teamWorkspaceId)
+  expect(
+    getFolderSyncWorktreeDuplicates(getFolderSyncRows(catalog, moved), catalog.workspaces),
+  ).toEqual(new Map([["worktree", "antiburn"]]))
+  const added = omitRedundantWorktreeReviews(catalog, moved)
   expect(ids(getFolderSyncReady(catalog, added))).toContain("antiburn")
   expect(ids(getReviewedFolderAssignments(catalog, added))).not.toContain("worktree")
-  expect(getFolderSyncRows(catalog, added)[0]?.reviewableChildren).not.toContainEqual(
+  const reopened = createFolderSyncDraft(catalog, {
+    ...added,
+    reviewedIds: added.reviewedIds ?? [],
+  })
+  expect(getFolderSyncRows(catalog, reopened)[0]?.reviewableChildren).not.toContainEqual(
     expect.objectContaining({ id: "worktree" }),
   )
   const originless = {
@@ -138,9 +146,126 @@ it("does not create a separate folder approval for a worktree represented by its
   ).toContain("worktree")
   expect(
     ids(
-      getFolderSyncReady(catalog, omitRedundantWorktreeReviews(catalog, draft, ["worktree"])),
+      getFolderSyncReady(catalog, omitRedundantWorktreeReviews(catalog, moved, ["worktree"])),
     ),
   ).toContain("worktree")
+  const changedPrimary = setFolderWorkspace(
+    catalog,
+    draft,
+    "antiburn",
+    teamWorkspaceId,
+    draft.reviewedIds,
+  )
+  expect(changedPrimary.reviewedIds).not.toContain("worktree")
+  expect(changedPrimary.replacedCheckoutApprovals).toEqual({ worktree: "antiburn" })
+  expect(ids(getReviewedFolderAssignments(catalog, changedPrimary))).not.toContain("worktree")
+  const changedAgain = setFolderWorkspace(
+    catalog,
+    changedPrimary,
+    "website",
+    teamWorkspaceId,
+    draft.reviewedIds,
+  )
+  expect(changedAgain.replacedCheckoutApprovals).toEqual({ worktree: "antiburn" })
+  expect(
+    createFolderSyncDraft(catalog, {
+      ...changedAgain,
+      reviewedIds: changedAgain.reviewedIds ?? [],
+    }).replacedCheckoutApprovals,
+  ).toBeUndefined()
+  const recovering = setFolderWorkspace(
+    catalog,
+    draft,
+    "antiburn",
+    teamWorkspaceId,
+    draft.reviewedIds,
+    ["worktree"],
+  )
+  expect(getFolderSyncWorkspace(catalog, recovering, "worktree")?.workspaceId).toBe(
+    personalWorkspaceId,
+  )
+  const blocked = {
+    ...catalog,
+    folders: catalog.folders.map((folder) =>
+      folder.id === "worktree" ? { ...folder, accessState: "denied" as const } : folder,
+    ),
+  }
+  const changedWithBlocked = setFolderWorkspace(
+    blocked,
+    draft,
+    "antiburn",
+    teamWorkspaceId,
+    draft.reviewedIds,
+  )
+  expect(getReviewedFolderAssignments(blocked, changedWithBlocked)).toContainEqual({
+    folderId: "worktree",
+    workspaceId: personalWorkspaceId,
+    assignment: "inherited",
+    blockedBy: "worktree",
+  })
+
+  const unavailable = {
+    ...catalog,
+    workspaces: catalog.workspaces.map((workspace) =>
+      workspace.id === teamWorkspaceId
+        ? { ...workspace, unavailableReason: "workspace-access" as const }
+        : workspace,
+    ),
+  }
+  expect(omitRedundantWorktreeReviews(unavailable, moved).reviewedIds).toContain("worktree")
+  expect(
+    getFolderSyncWorktreeDuplicates(
+      getFolderSyncRows(unavailable, moved),
+      unavailable.workspaces,
+    ),
+  ).toEqual(new Map())
+  expect(getFolderSyncRows(unavailable, reopened)[0]?.reviewableChildren).toContainEqual(
+    expect.objectContaining({ id: "worktree" }),
+  )
+  const unrelated = setFolderWorkspace(
+    catalog,
+    moved,
+    "website",
+    teamWorkspaceId,
+    draft.reviewedIds,
+  )
+  expect(getFolderSyncWorkspace(catalog, unrelated, "worktree")?.workspaceId).toBe(
+    personalWorkspaceId,
+  )
+  expect(
+    getFolderSyncWorktreeDuplicates(getFolderSyncRows(catalog, unrelated), catalog.workspaces, {
+      savedReviewedIds: ["worktree"],
+    }),
+  ).toEqual(new Map())
+  const secondTeam = "second-team"
+  const twoTeams = {
+    ...catalog,
+    workspaces: [
+      ...catalog.workspaces,
+      { id: secondTeam, kind: "team" as const, label: "Second Team" },
+    ],
+  }
+  const movedAgain = setFolderWorkspace(
+    twoTeams,
+    moved,
+    "antiburn",
+    secondTeam,
+    draft.reviewedIds,
+  )
+  expect(getFolderSyncWorkspace(twoTeams, movedAgain, "antiburn")?.workspaceId).toBe(secondTeam)
+  expect(getFolderSyncWorkspace(twoTeams, movedAgain, "worktree")?.workspaceId).toBe(
+    personalWorkspaceId,
+  )
+  expect(movedAgain.replacedCheckoutApprovals).toBeUndefined()
+  expect(
+    getFolderSyncWorktreeDuplicates(
+      getFolderSyncRows(twoTeams, movedAgain),
+      twoTeams.workspaces,
+      {
+        savedReviewedIds: ["worktree"],
+      },
+    ),
+  ).toEqual(new Map())
   expect(
     ids(getFolderSyncReady(catalog, addFolderToDraft(catalog, empty, "worktree"))),
   ).toEqual(["worktree"])
@@ -207,25 +332,40 @@ it("groups automatic clones and worktrees without hiding separate folder choices
 
   const draft = addFolderToDraft(catalog, createFolderSyncDraft(catalog), "projects")
   const rows = getFolderSyncRows(catalog, draft)
-  expect(getFolderSyncWorktreeDuplicates(rows)).toEqual(
+  expect(getFolderSyncWorktreeDuplicates(rows, catalog.workspaces)).toEqual(
     new Map([
       [clone.id, "antiburn"],
       [worktree.id, "antiburn"],
     ]),
   )
-  expect(getFolderSyncWorktreeDuplicates(rows, [clone.id])).toEqual(
-    new Map([[worktree.id, "antiburn"]]),
-  )
+  expect(
+    getFolderSyncWorktreeDuplicates(rows, catalog.workspaces, { keepVisibleIds: [clone.id] }),
+  ).toEqual(new Map([[worktree.id, "antiburn"]]))
   const selected = omitRedundantWorktreeReviews(catalog, draft, [clone.id])
   expect(ids(getFolderSyncReady(catalog, selected))).toContain(clone.id)
   expect(ids(getFolderSyncReady(catalog, selected))).not.toContain(worktree.id)
+  const movedParent = setFolderWorkspace(
+    catalog,
+    selected,
+    "projects",
+    teamWorkspaceId,
+    selected.reviewedIds,
+  )
+  expect(movedParent.reviewedIds).not.toContain(clone.id)
+  expect(movedParent.assignments[clone.id]).toBeUndefined()
+  expect(getFolderSyncWorkspace(catalog, movedParent, "antiburn")?.workspaceId).toBe(
+    teamWorkspaceId,
+  )
 
   const manual = addFolderToDraft(catalog, createFolderSyncDraft(catalog), worktree.id)
   const combined = confirmFolderOverlap(catalog, manual, "projects", personalWorkspaceId)
   const teamChoice = setFolderWorkspace(catalog, combined, worktree.id, teamWorkspaceId)
   for (const choice of [combined, teamChoice]) {
     expect(
-      getFolderSyncWorktreeDuplicates(getFolderSyncRows(catalog, choice)).has(worktree.id),
+      getFolderSyncWorktreeDuplicates(
+        getFolderSyncRows(catalog, choice),
+        catalog.workspaces,
+      ).has(worktree.id),
     ).toBe(false)
   }
 
@@ -273,18 +413,20 @@ it("keeps a selected checkout group together when the catalog finds a primary el
   expect(getFolderSyncRows(catalog, draft)[0]?.reviewableChildren).toEqual([])
   const saved = { ...draft, reviewedIds: [...(draft.reviewedIds ?? []), clone.id] }
   const rows = getFolderSyncRows(catalog, saved)
-  expect(getFolderSyncWorktreeDuplicates(rows, [], { useVisiblePeers: true })).toEqual(
+  expect(getFolderSyncWorktreeDuplicates(rows, catalog.workspaces)).toEqual(
     new Map([[clone.id, original.id]]),
   )
-  expect(omitRedundantWorktreeReviews(catalog, saved).reviewedIds).toContain(clone.id)
+  expect(omitRedundantWorktreeReviews(catalog, saved).reviewedIds).not.toContain(clone.id)
+  const moved = setFolderWorkspace(catalog, saved, original.id, teamWorkspaceId)
+  expect(
+    getFolderSyncWorktreeDuplicates(getFolderSyncRows(catalog, moved), catalog.workspaces),
+  ).toEqual(new Map([[clone.id, original.id]]))
 
-  const extraRoot = addFolderToDraft(catalog, saved, "other-projects", personalWorkspaceId)
+  const extraRoot = addFolderToDraft(catalog, saved, "other-projects", teamWorkspaceId)
   const collapsed = setFolderExpanded(extraRoot, "other-projects", false)
   expect(
-    getFolderSyncWorktreeDuplicates(getFolderSyncRows(catalog, collapsed), [], {
-      useVisiblePeers: true,
-    }),
-  ).toEqual(new Map([[clone.id, original.id]]))
+    getFolderSyncWorktreeDuplicates(getFolderSyncRows(catalog, collapsed), catalog.workspaces),
+  ).toEqual(new Map([[clone.id, primary.id]]))
 })
 
 it("keeps a reviewed child visible when the catalog finds an intermediate folder", () => {

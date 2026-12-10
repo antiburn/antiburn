@@ -103,6 +103,8 @@ type CloudFolderSyncConfirmation = {
   assignments: readonly (ReadyFolder & { blockedBy: string | null })[]
   /** Only these ready folders can gain consent. Other saved choices can keep or lose consent. */
   approveFolderIds: readonly string[]
+  /** Old checkout IDs and their replacements. Desktop verifies both fetch origins before saving. */
+  replacedCheckoutApprovals?: Readonly<Record<string, string>>
 }
 
 /** Success means the desktop committed this exact request before replying. */
