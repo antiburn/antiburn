@@ -23,6 +23,16 @@ impl ObservationFence {
     pub(crate) fn matches(&self, source_key: &str) -> bool {
         self.source_key == source_key
     }
+
+    /// Release this exact active generation. Keep SQLite error codes for
+    /// undelivered fences that can retry after database lock contention.
+    pub(crate) fn release(&self, tx: &Transaction<'_>) -> rusqlite::Result<bool> {
+        Ok(tx.execute(
+            "UPDATE cloud_policy_observation SET active = 0
+             WHERE source_key = ?1 AND generation = ?2 AND active = 1",
+            params![self.source_key, self.generation],
+        )? == 1)
+    }
 }
 
 impl PolicyStore {
@@ -264,12 +274,7 @@ impl PolicyStore {
     /// Release the current source token after saving its observation or read
     /// failure. On `StaleObservation`, roll back any work saved for this read.
     pub fn finish_observation(tx: &Transaction<'_>, fence: &ObservationFence) -> Result<()> {
-        let changed = tx.execute(
-            "UPDATE cloud_policy_observation SET active = 0
-             WHERE source_key = ?1 AND generation = ?2 AND active = 1",
-            params![fence.source_key, fence.generation],
-        )?;
-        if changed != 1 {
+        if !fence.release(tx)? {
             return Err(PolicyError::StaleObservation);
         }
         Ok(())
