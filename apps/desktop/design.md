@@ -5,6 +5,7 @@ description: "antiburn desktop design system (native-feeling, Tauri; ships macOS
 sources:
   - src/onboarding/onboarding.css
   - src/onboarding/cloud.css
+  - src/onboarding/folder-sync-step.css
   - src/onboarding/cloud-loopback.css
   - src/components/providerUsage/sidebar-usage.css
   - src/styles/tokens.css
@@ -2229,6 +2230,40 @@ global pause remains in effect after folder changes.
 Read and upload failures use an inline alert with a recovery action when available.
 
 The Cloud sign-in card uses an 88px app image, symmetric 36px vertical padding, and an 18px reserved status line to match the prototype. Auth handoff has the prototype footer separator; Learn more keeps its approved plain footer. Identity uses a circular 64px image and a 24px green badge with a 3px paper border and contrasting action ink.
+
+### Standalone Folder sync preview
+
+The debug Folder sync step uses `src/onboarding/folder-sync-step.css` and the
+shared onboarding foundation. Its catalog, draft and action callbacks remain
+independent of the legacy Cloud controller. Add folder opens the platform folder
+picker. The preview supplies synthetic access and confirmation outcomes.
+
+Keep the heading and 80px minimum footer pinned around one scroll region for
+Added and Suggested. Use type-title-3 for the Suggested heading. Use 39px horizontal
+body insets, an 8px heading gap, a 26px section gap, a bottom-only fade, and a stable
+scrollbar gutter. Rows have a 44px minimum height, 22px indentation per level, an
+8px trailing inset, a 20px folder glyph and a 12px identity gap. Reserve the
+privacy, workspace and removal columns as labels wrap. Center the disclosure
+chevron vertically with the folder icon even when the metadata wraps. Disclosure
+and removal targets measure 40px. Fine-pointer hover fills measure 16px by 24px
+for disclosure and 24px square for removal. Suggested Add has a 40px target and
+28px hover fill.
+
+Workspace controls use Personal and the supplied Team label. The workspace menu
+mixes onboarding paper with 6% onboarding ink for its surface and uses accent-fill
+for the highlighted item. Menu items reserve the same leading glyph, label and
+trailing check columns in every state. The fine-pointer menu reveal uses
+duration-fast and ease-out-quart to scale from
+the trigger and fade in. Closing, keyboard opening and reduced-motion opening
+are immediate. Explicit Team assignments show a separate privacy tooltip.
+Organization badges explain repository ownership. Blocked folders retain a
+Resolve access action and removal control. Parent removal with explicit
+descendants offers Remove all or Keep all subfolders in one native dialog.
+
+Pointer disclosure uses duration-medium and ease-out-quart for linked height,
+opacity and chevron transitions. Keyboard reveals and dialogs are immediate.
+Button presses use duration-fast and a 0.96 scale. Reduced motion removes these
+transitions and scaling. Keep collapsed content inert and maintain visible focus.
 
 ## Session sources
 
