@@ -137,7 +137,7 @@ async fn fetch_page(
         if !can_retry {
             let bytes = checked_body(response, MAX_PAGE_BYTES, Endpoint::Search).await?;
             let result = SessionPage::decode(&bytes, workspace, page.limit, false)?;
-            result.validate_author(author, false)?;
+            result.validate_author(author)?;
             return Ok((result, false));
         }
     }
@@ -147,7 +147,7 @@ async fn fetch_page(
     let body = page.add_to(legacy_query(request, author), true);
     let bytes = super::read_body(post(body), MAX_PAGE_BYTES, Endpoint::Search).await?;
     let result = SessionPage::decode(&bytes, workspace, page.limit, true)?;
-    result.validate_author(author, true)?;
+    result.validate_author(author)?;
     Ok((result, true))
 }
 
@@ -308,7 +308,7 @@ pub(crate) async fn search(
         next_cursor,
         previous_cursor,
         rank_version: result.rank_version,
-        author_filter_applied: author.map(|_| true),
+        author_filter_applied: author.and(result.author_filter_applied),
         schema_version: result.schema_version,
         page: public_page,
     })

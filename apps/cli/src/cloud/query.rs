@@ -265,10 +265,9 @@ pub(super) struct SessionPage {
 }
 
 impl SessionPage {
-    pub(super) fn validate_author(&self, author: Option<Uuid>, legacy: bool) -> Result<(), String> {
+    pub(super) fn validate_author(&self, author: Option<Uuid>) -> Result<(), String> {
         if let Some(author) = author
-            && (self.author_filter_applied == Some(false)
-                || (legacy && self.author_filter_applied.is_none())
+            && (self.author_filter_applied != Some(true)
                 || self.items.iter().any(|item| {
                     item.author
                         .as_ref()
@@ -368,7 +367,7 @@ pub(crate) async fn list(args: ListArgs, config: &Config) -> Result<String, Stri
     }
     let bytes = read_body(client.get(url), MAX_PAGE_BYTES, Endpoint::Search).await?;
     let page = SessionPage::decode(&bytes, args.workspace, limit, false)?;
-    page.validate_author(author, false)?;
+    page.validate_author(author)?;
     if args.json {
         return serde_json::to_string(&page)
             .map(|body| format!("{body}\n"))
