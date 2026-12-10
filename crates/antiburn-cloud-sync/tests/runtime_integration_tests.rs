@@ -2029,7 +2029,8 @@ async fn windows_queue_reopens_while_sidecar_handles_outlive_the_last_connection
         .await
         .unwrap();
 
-    let wal_size_after_close = wal.metadata().unwrap().len();
+    let wal = tokio::fs::File::from_std(wal);
+    let wal_size_after_close = wal.metadata().await.unwrap().len();
     let value = queue
         .read::<_, QueueError>(|tx| {
             Ok(tx.query_row("SELECT value FROM sidecar_test", [], |row| {

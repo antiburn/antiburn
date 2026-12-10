@@ -80,59 +80,77 @@ async fn stalled_body_retries_without_blocking_other_lane() {
     let queue = Queue::open(tree.db_path()).await.unwrap();
     let stalled = large_pi(&tree, &server, "stalled", 2);
     let ready = tree.pi(&server.service, "ready", 1);
-    let release = Arc::new(Semaphore::new(0));
-    server
-        .state
-        .lock()
-        .unwrap()
-        .stalled_bodies
-        .insert("stalled".into(), release.clone());
-    queue
-        .enqueue(vec![stalled.clone(), ready.clone()])
-        .await
-        .unwrap();
-    let (stop, worker) = start(
+    let first_body_stalled = server.stall_first_put_body("stalled");
+    queue.enqueue(vec![stalled.clone()]).await.unwrap();
+    let (stop, mut worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(async || {
+    let stalled_body_starts = || {
         server
             .state
             .lock()
             .unwrap()
             .put_body_starts
             .iter()
-            .any(|id| id == "stalled")
-    })
-    .await;
-    tokio::time::timeout(Duration::from_secs(10), await_receipt(&queue, &ready))
-        .await
-        .unwrap();
-    assert!(
-        queue
-            .status("stalled")
+            .filter(|id| *id == "stalled")
+            .count()
+    };
+    let verify_uploads = async {
+        tokio::time::timeout(Duration::from_secs(30), first_body_stalled)
             .await
-            .unwrap()
-            .unwrap()
-            .receipt
-            .is_none()
-    );
-    tokio::time::timeout(Duration::from_secs(30), await_receipt(&queue, &stalled))
+            .expect("first PUT did not reach the body stall")
+            .unwrap();
+        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            queue.enqueue(vec![ready.clone()]).await.unwrap();
+            await_receipt(&queue, &ready).await;
+        })
         .await
-        .unwrap();
-    release.add_permits(1);
+        .expect("the other lane did not complete while the first PUT was stalled");
+        assert_eq!(
+            read_live_queue(
+                async || test_failures(&queue, "stalled").await,
+                QueueError::Unavailable,
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            stalled_body_starts(),
+            1,
+            "the other lane must finish before the retry"
+        );
+        assert!(
+            live_delivery_status(&queue, "stalled")
+                .await
+                .unwrap()
+                .receipt
+                .is_none()
+        );
+
+        // Start the receipt deadline when the retried request reaches storage.
+        tokio::time::timeout_at(retry_deadline, async {
+            while stalled_body_starts() == 1 {
+                server.check();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the stalled PUT did not retry");
+        tokio::time::timeout(Duration::from_secs(30), await_receipt(&queue, &stalled))
+            .await
+            .expect("the retried upload did not reach an integrity receipt");
+    };
+    tokio::select! {
+        result = &mut worker => panic!("upload worker stopped before both receipts: {result:?}"),
+        () = verify_uploads => {}
+    }
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
+    assert_eq!(stalled_body_starts(), 4);
     let state = server.state.lock().unwrap();
     assert_eq!(state.reserves.len(), 2);
-    assert_eq!(
-        state
-            .put_body_starts
-            .iter()
-            .filter(|id| *id == "stalled")
-            .count(),
-        4
-    );
     assert_eq!(
         state.put_order.iter().filter(|id| *id == "stalled").count(),
         3
