@@ -297,6 +297,7 @@ export function cloudUploadMessage(
   measuredBytesLeft: number | null,
 ): UploadMessage {
   const { check, sessionsUploaded, sessionsLeft, uploading } = status
+  const active = status.syncing || status.discovering || requested
   const complete =
     status.deviceAccess &&
     status.coverageComplete &&
@@ -337,11 +338,13 @@ export function cloudUploadMessage(
   let activity
   if (uploading > 0) activity = `${numbers.format(uploading)} uploading`
   else if (status.waitingForCloud) activity = "waiting for Cloud"
-  else if (status.discovering || check?.phase === "running") activity = "checking for sessions…"
   else if (status.preparing) activity = "preparing uploads"
   else if (requested || check?.phase === "requested") activity = "starting sync…"
 
-  const notice = coverageNotice(status.coverageGaps, !activity && status.coveragePending)
+  const notice = coverageNotice(
+    status.coverageGaps.filter((gap) => gap !== "SourceAccess"),
+    !active && !activity && status.coveragePending,
+  )
   const amount = measuredBytesLeft
     ? `${complete && status.bytesComplete ? "" : "at least "}${byteCount(measuredBytesLeft)} remaining`
     : undefined
@@ -355,11 +358,11 @@ export function cloudUploadMessage(
       amount,
     )
   }
-  const phase = status.syncing
+  const phase = active
     ? "syncing"
     : complete
       ? "up to date"
-      : status.lastCheckedAt !== null
+      : status.lastCheckedAt !== null || status.coverageGaps.includes("SourceAccess")
         ? "more sessions to check"
         : "ready to check for sessions"
   return message(phase, phase, uploaded)

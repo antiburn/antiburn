@@ -44,7 +44,7 @@ it("distinguishes more work to check from a verified empty upload list", () => {
 })
 
 it.each([
-  ["SourceAccess", "Some session sources could not be read"],
+  ["SourceAccess", "More sessions to check"],
   ["UnsupportedSource", "Some session formats aren't supported for sync"],
   ["IncompleteEvidence", "Some sessions are missing details needed to sync"],
   ["UnknownActivity", "Some sessions have no known activity date"],
@@ -74,7 +74,7 @@ it("keeps checking after the source scan while routing is active", () => {
     lastCheckedAt: 100,
     discovering: true,
   }
-  expect(cloudUploadMessage(status, false, null).text).toBe("Checking for sessions…")
+  expect(cloudUploadMessage(status, false, null).text).toBe("Syncing")
   expect(cloudUploadMessage({ ...status, paused: true }, false, null).text).toBe("Sync paused")
   expect(cloudUploadMessage({ ...status, deviceAccess: false }, false, null).text).toBe(
     "Update device access to sync",
@@ -152,7 +152,7 @@ it("states when a session count is only a lower bound", () => {
     "1 session left",
   )
   expect(cloudUploadMessage({ ...status, discovering: true }, false, null).text).toBe(
-    "At least 1 session left · checking for sessions…",
+    "At least 1 session left",
   )
   expect(cloudUploadMessage(status, true, null).text).toBe(
     "0 sessions uploaded · at least 1 left · starting sync…",
@@ -181,9 +181,7 @@ it("keeps the measured byte subtotal when discovery and transfer activity change
   ).toBe("42 sessions uploaded · 4 left · 2 uploading · 5 MB remaining")
   expect(
     cloudUploadMessage({ ...active, discovering: true, uploading: 0 }, false, 5_099_999).text,
-  ).toBe(
-    "42 sessions uploaded · at least 4 left · checking for sessions… · at least 5 MB remaining",
-  )
+  ).toBe("42 sessions uploaded · at least 4 left · at least 5 MB remaining")
   expect(
     cloudUploadMessage({ ...active, uploading: 0, preparing: true }, false, 350).text,
   ).toBe(
