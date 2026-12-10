@@ -242,13 +242,17 @@ coordination; it is not a promise of zero filesystem activity. Capture never
 uses `immutable=1`, changes journal mode, checkpoints, migrates, repairs, attaches
 databases, enables extensions, or executes source DDL.
 
-The Windows capture library accepts fixed local drive paths. It denies
-replacement of the directory chain and admitted files during a read. The
-bundled SQLite adapter opens existing files without following reparse points.
+The Windows capture library accepts fixed local drive paths. It verifies the
+main database filename before it derives sidecar names and rejects short-name
+aliases. It denies replacement of the directory chain and admitted files during
+a read. A sharing conflict defers the read.
+
+The bundled SQLite adapter opens existing files without following reparse points.
 It checks the database, open journal, and shared-memory handles against their
-admitted file IDs. It does not create Windows sidecars. A WAL that needs
-shared-memory initialization cannot qualify until the producer prepares it.
-Desktop capture on Windows remains unavailable.
+admitted file IDs. It does not create Windows sidecars. A checkpointed WAL-mode
+database with no sidecars can qualify when the library can block writers during
+the read. A live WAL that needs shared-memory initialization cannot qualify
+until the producer prepares it. Desktop capture on Windows remains unavailable.
 
 | Bound | Limit |
 | --- | --- |
