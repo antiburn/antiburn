@@ -14,6 +14,13 @@ use super::{FILESYSTEM_SLOTS, STALL_TIME, access::AccessPolicy};
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const MAX_GHQ_ROOTS: usize = 32;
 
+fn home_hint() -> Option<PathBuf> {
+    let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
 /// Local root hints. The catalog checks permissions before visiting each path.
 #[derive(Default)]
 pub struct FolderRoots {
@@ -35,10 +42,7 @@ impl FolderRoots {
         app: &AppHandle<R>,
         granted_dirs: &HashSet<String>,
     ) -> Result<Self, tokio::task::JoinError> {
-        let home_variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        let home = std::env::var_os(home_variable)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute());
+        let home = home_hint();
         let documents = if cfg!(target_os = "macos") {
             home.as_ref().map(|home| home.join("Documents"))
         } else {
