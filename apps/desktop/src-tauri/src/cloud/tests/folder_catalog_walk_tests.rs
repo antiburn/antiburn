@@ -151,17 +151,43 @@ fn exhausted_visit_limit_releases_directory_handles_and_stays_limited() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_slot_timeout_preserves_the_continuation_for_a_late_retry() {
+    use super::super::{FolderCatalog, PAGE_TIME, STALL_TIME};
+    use tokio::{sync::Semaphore, time::Instant};
+
+    static SLOTS: Semaphore = Semaphore::const_new(1);
+    let permit = SLOTS.acquire().await.unwrap();
+    let mut catalog = FolderCatalog::new(FolderRoots::default(), [], [], Default::default());
+    let start = Instant::now();
+
+    let page = catalog.next_page_with_slots(&SLOTS).await.unwrap();
+    assert_eq!(page.status, CatalogStatus::More);
+    assert!(page.folders.is_empty());
+    assert!(start.elapsed() >= PAGE_TIME);
+    assert!(catalog.pending.is_none());
+
+    drop(permit);
+    tokio::time::advance(STALL_TIME).await;
+    let page = catalog.next_page_with_slots(&SLOTS).await.unwrap();
+    assert_eq!(page.status, CatalogStatus::Complete);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_stalled_worker_ends_the_continuation() {
-    use super::super::FolderCatalog;
+    use super::super::{FolderCatalog, PendingPage, STALL_TIME};
+    use tokio::time::Instant;
 
     let mut catalog = FolderCatalog::new(FolderRoots::default(), [], [], Default::default());
     catalog.walk.take();
-    catalog.pending = Some(tokio::spawn(std::future::pending()));
+    catalog.pending = Some(PendingPage {
+        task: tokio::spawn(std::future::pending()),
+        progress_deadline: Instant::now() + STALL_TIME,
+    });
     assert_eq!(
         catalog.next_page().await.unwrap().status,
         CatalogStatus::More
     );
-    tokio::time::advance(super::super::STALL_TIME).await;
+    tokio::time::advance(STALL_TIME).await;
     assert_eq!(
         catalog.next_page().await.unwrap().status,
         CatalogStatus::Incomplete
@@ -171,7 +197,8 @@ async fn a_stalled_worker_ends_the_continuation() {
 
 #[tokio::test(start_paused = true)]
 async fn a_finished_page_survives_a_late_poll() {
-    use super::super::{FolderCatalog, STALL_TIME};
+    use super::super::{FolderCatalog, PendingPage, STALL_TIME};
+    use tokio::time::Instant;
 
     let (_temp, policy) = fixture();
     let selected = policy.home.clone().unwrap();
@@ -184,16 +211,18 @@ async fn a_finished_page_survives_a_late_poll() {
     let mut walk = catalog.walk.take().unwrap();
     let page = walk.advance(&policy, 1, Duration::from_secs(1));
     let (done, finished) = tokio::sync::oneshot::channel();
-    catalog.pending = Some(tokio::spawn(async move {
-        done.send(()).unwrap();
-        (walk, page, true)
-    }));
+    catalog.pending = Some(PendingPage {
+        task: tokio::spawn(async move {
+            done.send(()).unwrap();
+            (walk, page, STALL_TIME)
+        }),
+        progress_deadline: Instant::now() + STALL_TIME,
+    });
     finished.await.unwrap();
-    catalog.progress_deadline = Some(tokio::time::Instant::now());
     tokio::time::advance(STALL_TIME).await;
 
     let page = catalog.next_page().await.unwrap();
     assert_eq!(page.status, CatalogStatus::More);
     assert_eq!(page.folders[0].path, selected);
-    assert!(catalog.progress_deadline.is_none());
+    assert!(catalog.pending.is_none());
 }
