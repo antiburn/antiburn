@@ -9,8 +9,8 @@ use crate::{
 };
 use antiburn_cloud_capture::{
     Candidate, CaptureProvider, CaptureSourceKind, CaptureState, ConcurrentSpool,
-    Error as CaptureError, FinalizationReplay, Limits, ProjectSelection, QueueEntry, SpoolClaim,
-    Transport, TransportError,
+    Error as CaptureError, FinalizationReplay, Limits, MetadataSections, ProjectSelection,
+    QueueEntry, SpoolClaim, Transport, TransportError,
 };
 use rusqlite::Transaction;
 use std::{
@@ -65,6 +65,14 @@ pub trait TransportFactory: Send + Sync + 'static {
     /// Recheck the opened candidate when the host binds consent to a store.
     fn check_open_source(&self, _: &Delivery, _: &Candidate) -> Result<(), TransportError> {
         Ok(())
+    }
+
+    /// Read optional observations for a new capture on its blocking worker.
+    /// The candidate already passed source and project admission. Check that
+    /// any additional reads are allowed for this delivery. Frozen retries never
+    /// call this method.
+    fn capture_sections(&self, _: &Delivery, _: &Candidate) -> MetadataSections {
+        MetadataSections::new()
     }
 
     /// Build an adapter from the saved delivery. Do not substitute a current
@@ -606,10 +614,13 @@ impl<T: TransportFactory> Worker<T> {
                 .then_some(delivery.source_version.as_str());
             let reservation_started = Cell::new(export_started);
             let mut checkpoint_error = None;
+            guard.check(delivery)?;
+            let sections = self.transport.capture_sections(delivery, &candidate);
+            guard.check(delivery)?;
             let entry = claim.capture(
                 &candidate,
                 expected_generation,
-                Default::default(),
+                sections,
                 &mut transport,
                 || {
                     self.queue

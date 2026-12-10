@@ -33,6 +33,28 @@ fn database_scope_survives_wal_updates_but_blocks_a_replacement_store() {
         .unwrap();
     assert_eq!(matching_store(&owner, &locator).as_ref(), Some(&path));
     drop(store);
+    // Reopen from just the reviewed source locator, as a new app install does.
+    let reinstalled = antiburn_cloud_capture::reopen_opencode(
+        &path,
+        &locator.native_session_id,
+        &Limits::default(),
+    )
+    .unwrap();
+    assert!(matches_open_store(&owner, &locator, &reinstalled));
+    assert_eq!(
+        scope_at(&owner, SourceKind::OpenCodeSqliteV2, &path).unwrap(),
+        scope
+    );
+    let copy = root.join("copy.db");
+    fs::copy(&path, &copy).unwrap();
+    assert_ne!(
+        scope_at(&owner, SourceKind::OpenCodeSqliteV2, &copy).unwrap(),
+        scope
+    );
+    let mut legacy_locator = locator.clone();
+    legacy_locator.source_scope_id = "synthetic-legacy-scope".into();
+    assert!(matching_store(&owner, &legacy_locator).is_none());
+
     fs::rename(&path, root.join("old.db")).unwrap();
     let replacement = Connection::open(&path).unwrap();
     replacement.execute_batch(schema).unwrap();

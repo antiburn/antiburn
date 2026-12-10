@@ -108,6 +108,16 @@ pub(super) async fn lookup_checkout_origin(cwd: &Path) -> CheckoutOrigin {
     CheckoutOriginCache::default().lookup(cwd).await
 }
 
+/// Observe the current commit and checkout only at the caller's approved root.
+/// Call on new capture, after the host verifies the saved folder proof.
+#[cfg(unix)]
+pub(super) async fn capture_section(
+    cwd: &Path,
+    approved_root: &Path,
+) -> Option<antiburn_cloud_capture::MetadataSection> {
+    unix::capture_section(cwd, approved_root).await
+}
+
 /// Keep checkout metadata out of working-folder routes. On Windows a
 /// directory can be reached with a different case spelling.
 pub(super) fn is_git_metadata_path(path: &Path) -> bool {
@@ -125,9 +135,13 @@ mod unix {
         access::{AccessPolicy, EntryKind},
         unix_paths,
     };
+    use antiburn_cloud_capture::{
+        MetadataEvidence, MetadataObservation, MetadataProducer, MetadataSection,
+    };
     use antiburn_local::platform::process::{
         BoundedOutputOptions, BoundedOutputPolicy, bounded_headless_output_with_stdin_and_policy,
     };
+    use serde_json::json;
     use sha2::{Digest, Sha256};
     use std::{
         ffi::OsStr,
@@ -154,6 +168,118 @@ mod unix {
         directories: [(u64, u64); 3],
         config: Option<LocalFile>,
         worktree_config: Option<LocalFile>,
+        head: LocalFile,
+    }
+
+    pub(super) async fn capture_section(
+        cwd: &Path,
+        approved_root: &Path,
+    ) -> Option<MetadataSection> {
+        let deadline = Instant::now() + LOOKUP_TIMEOUT;
+        let _permit = timeout_at(deadline, LOOKUP_SLOTS.acquire())
+            .await
+            .ok()?
+            .ok()?;
+        let first = checkout_snapshot(cwd, deadline).await.ok()??;
+        if first.path != approved_root {
+            return None;
+        }
+        let commit = resolve_head(&first, deadline).await?;
+        let (CheckoutOrigin::Verified { origin, .. }, _) =
+            inspect(cwd, &ParsedOrigins::new(), deadline).await?
+        else {
+            return None;
+        };
+        if resolve_head(&first, deadline).await? != commit
+            || checkout_snapshot(cwd, deadline).await.ok()?.as_ref() != Some(&first)
+        {
+            return None;
+        }
+        let kind = if first.git_path == first.common_path {
+            "checkout"
+        } else {
+            "worktree"
+        };
+        let mut data = json!({ "commit": commit, "kind": kind });
+        if let Some(branch) = path_record(&first.head.bytes)
+            .ok()?
+            .strip_prefix("ref: refs/heads/")
+            .filter(|branch| !branch.is_empty() && branch.len() <= 255)
+        {
+            data["branch"] = json!(branch);
+        }
+        if let Some((owner, name)) = origin
+            .as_ref()
+            .and_then(|origin| origin.as_label().strip_prefix("github.com/"))
+            .and_then(|slug| slug.split_once('/'))
+            .filter(|(owner, name)| {
+                !owner.is_empty()
+                    && owner.len() <= 39
+                    && !owner.starts_with('-')
+                    && !owner.ends_with('-')
+                    && owner
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    && !name.is_empty()
+                    && name.len() <= 100
+                    && !matches!(*name, "." | "..")
+                    && name.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                    })
+            })
+        {
+            data["repository"] = json!({ "owner": owner, "name": name });
+        }
+        let unix_millis =
+            u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
+                .ok()?;
+        let data_sha256 = Sha256::digest(serde_json::to_vec(&data).ok()?)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Some(MetadataSection {
+            schema: "antiburn.git-checkout.v1".into(),
+            producer: MetadataProducer {
+                name: "antiburn-desktop".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                unknown_fields: Default::default(),
+            },
+            observation: MetadataObservation::ObservedAt {
+                unix_millis,
+                unknown_fields: Default::default(),
+            },
+            evidence: vec![MetadataEvidence::LocalObservation {
+                method: "git-checkout".into(),
+                data_sha256,
+                unknown_fields: Default::default(),
+            }],
+            data,
+            unknown_fields: Default::default(),
+        })
+    }
+
+    async fn resolve_head(checkout: &Checkout, deadline: Instant) -> Option<String> {
+        let args = [
+            "--git-dir",
+            checkout.git_path.to_str()?,
+            "--work-tree",
+            checkout.path.to_str()?,
+            "rev-parse",
+            "--verify",
+            "HEAD^{commit}",
+        ];
+        let output = run_git(&args, None, 128, deadline).await?;
+        if !output.status.success() {
+            return None;
+        }
+        let commit = std::str::from_utf8(&output.stdout)
+            .ok()?
+            .strip_suffix('\n')?;
+        (matches!(commit.len(), 40 | 64)
+            && commit
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')))
+        .then(|| commit.to_owned())
     }
 
     #[derive(PartialEq, Eq)]
@@ -327,7 +453,7 @@ mod unix {
             canonical_directory(&git_path, deadline)?,
             canonical_directory(&common_path, deadline)?,
         ];
-        verify_head(&git_path, deadline)?;
+        let head = read_head(&git_path, deadline)?;
         check_deadline(deadline)?;
         if guarded_kind(&common_path.join("objects"))? != Some(EntryKind::Directory) {
             return Err(invalid_checkout());
@@ -347,12 +473,13 @@ mod unix {
             directories,
             config,
             worktree_config,
+            head,
         })
     }
 
-    fn verify_head(git: &Path, deadline: Instant) -> io::Result<()> {
-        let head = read_file(&git.join("HEAD"), MAX_POINTER_BYTES, deadline)?;
-        let head = path_record(&head.bytes)?;
+    fn read_head(git: &Path, deadline: Instant) -> io::Result<LocalFile> {
+        let file = read_file(&git.join("HEAD"), MAX_POINTER_BYTES, deadline)?;
+        let head = path_record(&file.bytes)?;
         let is_symbolic = head
             .strip_prefix("ref: refs/")
             .is_some_and(|name| !name.is_empty());
@@ -361,7 +488,7 @@ mod unix {
         if !is_symbolic && !is_detached {
             return Err(invalid_checkout());
         }
-        Ok(())
+        Ok(file)
     }
 
     /// Normalize Git's relative pointers without following symlinks. The caller
@@ -551,15 +678,27 @@ mod unix {
         max_stdout_bytes: usize,
         deadline: Instant,
     ) -> Option<Vec<u8>> {
-        let timeout = deadline.checked_duration_since(Instant::now())?;
         let mut args = vec!["config", "--file", "-", "--no-includes", "--null"];
         args.extend_from_slice(query);
+        let result = run_git(&args, Some(bytes), max_stdout_bytes, deadline).await?;
+        if result.status.success() {
+            return Some(result.stdout);
+        }
+        (result.status.code() == Some(1) && result.stdout.is_empty()).then(Vec::new)
+    }
+
+    async fn run_git(
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        max_stdout_bytes: usize,
+        deadline: Instant,
+    ) -> Option<antiburn_local::platform::process::BoundedOutput> {
         let result = bounded_headless_output_with_stdin_and_policy(
             "git",
-            &args,
-            Some(bytes),
+            args,
+            stdin,
             BoundedOutputOptions {
-                timeout,
+                timeout: deadline.checked_duration_since(Instant::now())?,
                 max_stdout_bytes,
                 max_stderr_bytes: 1024,
                 env: &[
@@ -568,6 +707,7 @@ mod unix {
                     ("GIT_CONFIG_GLOBAL", "/dev/null"),
                     ("GIT_ALLOW_PROTOCOL", ""),
                     ("GIT_NO_LAZY_FETCH", "1"),
+                    ("GIT_NO_REPLACE_OBJECTS", "1"),
                 ],
                 env_remove: &[],
                 current_dir: Some(Path::new("/")),
@@ -580,13 +720,7 @@ mod unix {
         )
         .await
         .ok()?;
-        if result.truncated {
-            return None;
-        }
-        if result.status.success() {
-            return Some(result.stdout);
-        }
-        (result.status.code() == Some(1) && result.stdout.is_empty()).then(Vec::new)
+        (!result.truncated).then_some(result)
     }
 }
 
@@ -657,6 +791,64 @@ mod tests {
                 origin: None
             }
         );
+    }
+
+    #[tokio::test]
+    async fn capture_observes_the_approved_checkout_at_its_current_head() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let project = root.join("project");
+        repo(&project).await;
+        git(
+            &project,
+            &[
+                "-c",
+                "user.name=Synthetic",
+                "-c",
+                "user.email=synthetic@example.test",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        )
+        .await;
+        git(&project, &["branch", "-M", "synthetic-branch"]).await;
+        git(
+            &project,
+            &[
+                "config",
+                "remote.origin.url",
+                "git@github.com:example-owner/example-repo.git",
+            ],
+        )
+        .await;
+        let nested = project.join("src");
+        fs::create_dir(&nested).unwrap();
+        assert!(capture_section(&nested, &nested).await.is_none());
+        let section = capture_section(&nested, &project).await.unwrap();
+        assert_eq!(section.schema, "antiburn.git-checkout.v1");
+        assert_eq!(section.data["kind"], "checkout");
+        assert_eq!(section.data["branch"], "synthetic-branch");
+        assert_eq!(section.data["repository"]["owner"], "example-owner");
+        assert_eq!(section.data["repository"]["name"], "example-repo");
+        let linked = root.join("linked");
+        git(
+            &project,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                linked.to_str().unwrap(),
+            ],
+        )
+        .await;
+        let worktree = capture_section(&linked, &linked).await.unwrap();
+        assert_eq!(worktree.data["kind"], "worktree");
+        assert!(worktree.data.get("branch").is_none());
+        assert_eq!(worktree.data["commit"], section.data["commit"]);
     }
 
     async fn register_linked_checkout(common: &Path, linked: &Path) -> std::io::Result<()> {

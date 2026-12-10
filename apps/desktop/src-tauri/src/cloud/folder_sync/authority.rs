@@ -8,7 +8,7 @@ use super::super::{
 };
 use super::source_scan::{is_ignored, matches_open_store, matching_store};
 use crate::store::{Store, read_repository_policy_generation};
-use antiburn_cloud_capture::{Candidate, CaptureSourceKind, TransportError};
+use antiburn_cloud_capture::{Candidate, CaptureSourceKind, MetadataSections, TransportError};
 use antiburn_cloud_sync::{
     policy::{PolicyOwner, PolicyStore},
     queue::{Delivery, LiveOriginProof, Queue, Service},
@@ -128,6 +128,21 @@ impl Authority for DesktopAuthority {
         } else {
             Err(TransportError::Unauthorized)
         }
+    }
+
+    fn capture_sections(&self, delivery: &Delivery, candidate: &Candidate) -> MetadataSections {
+        #[cfg(unix)]
+        if let Some(cwd) = candidate.admitted_project_path()
+            && let Some(root) = approved_checkout(&self.0, delivery, cwd)
+            && let Some(section) = tauri::async_runtime::block_on(
+                super::super::repository_checkout::capture_section(cwd, &root),
+            )
+            && approved_checkout(&self.0, delivery, cwd).as_ref() == Some(&root)
+        {
+            return MetadataSections::from([("antiburn.git-checkout".into(), section)]);
+        }
+        let _ = (delivery, candidate);
+        MetadataSections::new()
     }
 
     async fn authorize(
@@ -283,6 +298,50 @@ fn owner(delivery: &Delivery) -> PolicyOwner {
         issuer: delivery.service.issuer.clone(),
         account_id: delivery.identity.account_id.clone(),
     }
+}
+
+/// Use the saved physical checkout boundary only if this delivery has a live
+/// folder approval that covers it. Approval for a subfolder alone grants no
+/// checkout observation.
+#[cfg(unix)]
+fn approved_checkout(
+    app: &AppHandle,
+    delivery: &Delivery,
+    cwd: &Path,
+) -> Option<std::path::PathBuf> {
+    use antiburn_cloud_sync::policy::ApprovalRule;
+
+    let root = delivery
+        .folder_proofs
+        .iter()
+        .filter(|proof| proof.checkout_root && cwd.starts_with(&proof.path))
+        .max_by_key(|proof| proof.path.components().count())?;
+    if !upload_allowed(app, delivery).ok()?
+        || !current_source(app, delivery)
+            .ok()?
+            .is_some_and(|proof| proof.cwd)
+    {
+        return None;
+    }
+    let owner = owner(delivery);
+    let store = app.state::<Store>();
+    let mut connection = store.lock();
+    let tx = connection.transaction().ok()?;
+    let saved = super::read_saved(&tx, &owner).ok()?;
+    let policy = PolicyStore::load(&tx, &owner).ok()?;
+    policy.approvals.iter().find_map(|approval| {
+        let ApprovalRule::OwnedCwd(folder_id) = &approval.rule else {
+            return None;
+        };
+        let folder = saved.folders.get(folder_id)?;
+        (delivery.approval_ids.contains(&approval.id)
+            && folder.path == root.path
+            && folder
+                .directory_id
+                .as_ref()
+                .is_some_and(|id| id.as_str() == root.directory_id))
+        .then(|| root.path.clone())
+    })
 }
 
 fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, TransportError> {

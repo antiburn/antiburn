@@ -240,6 +240,44 @@ impl Authority for TestAuthority {
         }
     }
 
+    fn capture_sections(
+        &self,
+        delivery: &Delivery,
+        candidate: &Candidate,
+    ) -> antiburn_cloud_capture::MetadataSections {
+        if delivery.identity.capture_id != "finalize" {
+            return Default::default();
+        }
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let Some(commit) = candidate
+            .admitted_project_path()
+            .and_then(|cwd| fs::read_to_string(cwd.join("synthetic-head")).ok())
+        else {
+            return Default::default();
+        };
+        let data = json!({ "commit": commit, "kind": "checkout" });
+        let digest: String = Sha256::digest(serde_json::to_vec(&data).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        [(
+            "antiburn.git-checkout".into(),
+            serde_json::from_value(json!({
+                "schema": "antiburn.git-checkout.v1",
+                "producer": { "name": "synthetic-desktop", "version": "1.0.0" },
+                "observation": { "kind": "observed_at", "unix_millis": 1767225600000i64 },
+                "evidence": [
+                    { "kind": "local_observation", "method": "git-checkout", "data_sha256": digest }
+                ],
+                "data": data
+            }))
+            .unwrap(),
+        )]
+        .into()
+    }
+
     async fn authorize(
         &self,
         delivery: &Delivery,

@@ -189,6 +189,45 @@ async fn retry_is_parked(queue: &Queue, failures: i64) -> bool {
 }
 
 #[tokio::test]
+async fn frozen_checkout_section_keeps_its_bytes_on_restart() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    server.state.lock().unwrap().failed_finalizations = 2;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let delivery = tree.pi(&server.service, "finalize", 1);
+    let head = tree.project.join("synthetic-head");
+    fs::write(&head, "a".repeat(40)).unwrap();
+    queue.enqueue(vec![delivery]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until(async || retry_is_parked(&queue, 1).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let capture = tree.spool().join("finalize");
+    let metadata = capture.join("chunk-capture-metadata-00000.gz");
+    let manifest = capture.join("record.json");
+    let frozen_metadata = fs::read(&metadata).unwrap();
+    let frozen_manifest = fs::read(&manifest).unwrap();
+
+    fs::write(&head, "b".repeat(40)).unwrap();
+    advance_retry(&queue, true).await;
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, Providers::new(), true)
+            .await,
+    );
+    until(async || retry_is_parked(&queue, 2).await).await;
+    assert_eq!(fs::read(&metadata).unwrap(), frozen_metadata);
+    // Finalization updates retry state in the record, but not the manifest.
+    let before: QueueEntry = serde_json::from_slice(&frozen_manifest).unwrap();
+    let after: QueueEntry = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(before.manifest, after.manifest);
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn legacy_finalization_budget_survives_restart_and_allows_later_exact_replay() {
     let tree = Tree::new();
     let server = Loopback::start().await;
