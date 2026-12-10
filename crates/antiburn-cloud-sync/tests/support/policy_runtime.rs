@@ -203,7 +203,7 @@ async fn recorded_pi_origin_qualifies_after_the_checkout_is_deleted() {
     let journal = [
         json!({"type": "session", "id": "session", "version": 3, "cwd": tree.project,
             "timestamp": "2026-01-01T00:00:00Z"}),
-        json!({"type": "message", "id": "call", "parentId": null, "timestamp": "2026-01-01T00:00:01Z",
+        json!({"type": "message", "id": "call", "parentId": null, "cwd": tree.project, "timestamp": "2026-01-01T00:00:01Z",
             "message": {"role": "assistant", "content": [
                 {"type": "toolCall", "name": "bash", "id": "remote", "arguments": {"command": "git remote -v"}}
             ]}}),
@@ -213,16 +213,22 @@ async fn recorded_pi_origin_qualifies_after_the_checkout_is_deleted() {
     ].iter().map(|entry| format!("{entry}\n")).collect::<String>();
     tokio::fs::write(&path, &journal).await.unwrap();
     let locator = locator(CaptureSourceKind::PiJsonl, path.clone(), "session", SCOPE);
-    let source = tree.delivery(&server.service, "origin", 1, locator);
-    let candidate = provider(source.locator.format)
-        .reopen(&source.locator, &Limits::default())
-        .unwrap();
-    let proof = candidate
-        .routing_evidence(&Limits::default())
-        .unwrap()
-        .unwrap()
-        .git_origin
-        .unwrap();
+    let service = server.service.clone();
+    let (tree, source, proof) = tokio::task::spawn_blocking(move || {
+        let source = tree.delivery(&service, "origin", 1, locator);
+        let candidate = provider(source.locator.format)
+            .reopen(&source.locator, &Limits::default())
+            .unwrap();
+        let proof = candidate
+            .routing_evidence(&Limits::default())
+            .unwrap()
+            .unwrap()
+            .git_origin
+            .unwrap();
+        (tree, source, proof)
+    })
+    .await
+    .unwrap();
     let repository = RepositoryId("github.com/example/project".into());
     let (id, mut choice) = folder(&owner, "approved-checkout", "synthetic-personal");
     let FolderDecision::Approved { routes, .. } = &mut choice.decision else {
@@ -678,6 +684,7 @@ async fn pi_write_without_historical_directory_identity_stays_local() {
             },
             SuccessfulWrite {
                 path: tree.project.join("output.txt"),
+                recorded_target: Some("output.txt".into()),
                 tool: ToolRecordBinding {
                     call_entry_id: "entry".into(),
                     call_id: "call".into(),
@@ -1176,7 +1183,11 @@ impl Authority for PolicyAuthority {
         origin: &str,
         path: &str,
     ) -> Result<(), TransportError> {
-        TestAuthority { online: true }.authorize_upload_target(delivery, origin, path)
+        TestAuthority {
+            online: true,
+            malformed_manifest_bearer: false,
+        }
+        .authorize_upload_target(delivery, origin, path)
     }
 }
 
@@ -1322,7 +1333,7 @@ async fn revocation_reconciles_the_original_id_and_releases_only_after_cancellat
     .unwrap();
     let (stop, worker) = start(runtime);
     until(async || server.state.lock().unwrap().in_flight == 1).await;
-    queue
+    let revoked = queue
         .write({
             let owner = owner.clone();
             move |tx| {
@@ -1356,6 +1367,15 @@ async fn revocation_reconciles_the_original_id_and_releases_only_after_cancellat
         .join(&capture_id)
         .join("chunk-transcript-00000.gz");
     assert!(tokio::fs::try_exists(chunk).await.unwrap());
+    save(
+        &queue,
+        &owner,
+        revoked.revision,
+        [folder(&owner, "a", "synthetic-personal")].into(),
+    )
+    .await;
+    while queue.reevaluate_saved_page().await.unwrap() {}
+    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
     server.state.lock().unwrap().refuse_cancel = false;
     let runtime = Runtime::open(
         queue.clone(),
@@ -1378,6 +1398,8 @@ async fn revocation_reconciles_the_original_id_and_releases_only_after_cancellat
             .await
             .unwrap()
     );
+    while queue.reevaluate_saved_page().await.unwrap() {}
+    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 1);
     let state = server.state.lock().unwrap();
     assert_eq!(state.put_order, std::slice::from_ref(&capture_id));
     assert!(state.cancellations.iter().all(|id| id == &capture_id));
@@ -1555,15 +1577,11 @@ async fn late_integrity_receipt_wins_over_revocation_for_the_original_capture() 
         queue.status(&capture_id).await.unwrap().unwrap().state,
         DeliveryState::Revoked
     );
-    assert!(tree.spool().join(&capture_id).join("record.json").exists());
-    reply.add_permits(1);
-    until(async || released(&queue, &capture_id).await).await;
-    stop.send(true).unwrap();
-    worker.await.unwrap().unwrap();
-    let status = queue.status(&capture_id).await.unwrap().unwrap();
-    assert_eq!(status.state, DeliveryState::Accepted);
-    assert_eq!(status.receipt.unwrap().status.identity, original.identity);
-    assert!(server.state.lock().unwrap().cancellations.is_empty());
+    assert!(
+        tokio::fs::try_exists(tree.spool().join(&capture_id).join("record.json"))
+            .await
+            .unwrap()
+    );
     save(
         &queue,
         &owner,
@@ -1572,6 +1590,16 @@ async fn late_integrity_receipt_wins_over_revocation_for_the_original_capture() 
     )
     .await;
     while queue.reevaluate_saved_page().await.unwrap() {}
+    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
+    assert_eq!(server.state.lock().unwrap().finalizations.len(), 1);
+    reply.add_permits(1);
+    until(async || released(&queue, &capture_id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let status = queue.status(&capture_id).await.unwrap().unwrap();
+    assert_eq!(status.state, DeliveryState::Accepted);
+    assert_eq!(status.receipt.unwrap().status.identity, original.identity);
+    assert!(server.state.lock().unwrap().cancellations.is_empty());
     assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
     assert_eq!(server.state.lock().unwrap().reserves.len(), 1);
 }

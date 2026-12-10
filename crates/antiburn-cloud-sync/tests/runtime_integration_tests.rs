@@ -161,7 +161,14 @@ impl Tree {
             self.spool(),
             Limits::default(),
             providers,
-            HttpTransportFactory::new(service.clone(), Arc::new(TestAuthority { online })).unwrap(),
+            HttpTransportFactory::new(
+                service.clone(),
+                Arc::new(TestAuthority {
+                    online,
+                    malformed_manifest_bearer: false,
+                }),
+            )
+            .unwrap(),
         )
         .await
         .unwrap()
@@ -209,6 +216,7 @@ fn providers() -> Providers {
 
 struct TestAuthority {
     online: bool,
+    malformed_manifest_bearer: bool,
 }
 
 struct AllowRequest;
@@ -233,7 +241,7 @@ impl Authority for TestAuthority {
     async fn authorize(
         &self,
         delivery: &Delivery,
-        _: Operation,
+        operation: Operation,
     ) -> Result<RequestAuthorization, TransportError> {
         self.check_source(delivery)?;
         assert_eq!(delivery.identity.account_id, "synthetic-account");
@@ -244,10 +252,12 @@ impl Authority for TestAuthority {
         } else {
             assert_eq!(delivery.approval_ids, [1].into());
         }
-        Ok(RequestAuthorization::new(
-            "synthetic-access".into(),
-            AllowRequest,
-        ))
+        let bearer = if self.malformed_manifest_bearer && operation == Operation::Manifest {
+            "synthetic-access\n"
+        } else {
+            "synthetic-access"
+        };
+        Ok(RequestAuthorization::new(bearer.into(), AllowRequest))
     }
 
     fn authorize_upload_target(
@@ -326,7 +336,11 @@ impl Authority for SignOutAuthority {
         origin: &str,
         path: &str,
     ) -> Result<(), TransportError> {
-        TestAuthority { online: true }.authorize_upload_target(delivery, origin, path)?;
+        TestAuthority {
+            online: true,
+            malformed_manifest_bearer: false,
+        }
+        .authorize_upload_target(delivery, origin, path)?;
         if self.sign_out_before == Operation::Put {
             *self.fence.signed_in.lock().unwrap() = false;
         }
@@ -498,10 +512,9 @@ async fn manifest_denial_preserves_only_existing_proof_of_no_dispatch() {
         if lost_reply {
             until_checked(&server, async || test_failures(&queue, id).await >= 3).await;
             assert!(
-                tree.spool()
-                    .join(id)
-                    .join("chunk-transcript-00000.gz")
-                    .exists()
+                tokio::fs::try_exists(tree.spool().join(id).join("chunk-transcript-00000.gz"))
+                    .await
+                    .unwrap()
             );
             assert!(server.state.lock().unwrap().cancellations.is_empty());
         } else {
@@ -511,6 +524,91 @@ async fn manifest_denial_preserves_only_existing_proof_of_no_dispatch() {
         stop.send(true).unwrap();
         worker.await.unwrap().unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_malformed_request_does_not_mark_the_manifest_as_sent() {
+    let server = Loopback::start().await;
+    let id = "invalid-manifest-bearer";
+    let (tree, delivery) = test_pi(&server.service, id, 1).await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue.enqueue(vec![delivery]).await.unwrap();
+    let factory = HttpTransportFactory::new(
+        server.service.clone(),
+        Arc::new(TestAuthority {
+            online: true,
+            malformed_manifest_bearer: true,
+        }),
+    )
+    .unwrap();
+    let runtime = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        providers(),
+        factory,
+    )
+    .await
+    .unwrap();
+    let (stop, worker) = start(runtime);
+    until_checked(&server, async || test_failures(&queue, id).await > 0).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    revoke_test_delivery(&queue, id).await;
+
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, Providers::new(), true)
+            .await,
+    );
+    until_checked(&server, async || released(&queue, id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.manifests, 0);
+    assert_eq!(state.confirmed_cancellations, [id]);
+}
+
+#[tokio::test]
+async fn revocation_can_cancel_a_saved_plan_after_an_unseen_renewal() {
+    let server = Loopback::start().await;
+    server.state.lock().unwrap().attempt = Some((
+        "00000000-0000-4000-8000-000000000001",
+        "2030-01-01T00:00:00Z",
+    ));
+    let id = "revoked-renewal";
+    let (tree, delivery) = test_pi(&server.service, id, 1).await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue.enqueue(vec![delivery]).await.unwrap();
+    let put = server.stall_first_put(id);
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || {
+        server.state.lock().unwrap().in_flight == 1
+    })
+    .await;
+    stop.send(true).unwrap();
+    put.add_permits(1);
+    worker.await.unwrap().unwrap();
+
+    // The server moved to a new attempt, but no reply reached the worker.
+    server.state.lock().unwrap().attempt = Some((
+        "00000000-0000-4000-8000-000000000002",
+        "2030-01-02T00:00:00Z",
+    ));
+    revoke_test_delivery(&queue, id).await;
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, Providers::new(), true)
+            .await,
+    );
+    until_checked(&server, async || released(&queue, id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.confirmed_cancellations, [id]);
+    assert_eq!(state.manifests, 1);
+    assert!(state.finalizations.is_empty());
 }
 
 #[tokio::test]
@@ -604,10 +702,9 @@ async fn revocation_before_the_freeze_checkpoint_keeps_only_proved_unsent_manife
         );
         assert!(matches!(worker.await.unwrap(), Err(RuntimeError::Queue(_))));
         assert!(
-            tree.spool()
-                .join(id)
-                .join("chunk-transcript-00000.gz")
-                .exists()
+            tokio::fs::try_exists(tree.spool().join(id).join("chunk-transcript-00000.gz"))
+                .await
+                .unwrap()
         );
         assert_eq!(server.state.lock().unwrap().reserves.len(), 1);
 
@@ -629,7 +726,7 @@ async fn revocation_before_the_freeze_checkpoint_keeps_only_proved_unsent_manife
         );
         if legacy {
             until_checked(&server, async || test_failures(&queue, id).await > 0).await;
-            assert!(tree.spool().join(id).exists());
+            assert!(tokio::fs::try_exists(tree.spool().join(id)).await.unwrap());
             assert!(server.state.lock().unwrap().cancellations.is_empty());
         } else {
             until_checked(&server, async || released(&queue, id).await).await;
@@ -642,8 +739,8 @@ async fn revocation_before_the_freeze_checkpoint_keeps_only_proved_unsent_manife
 }
 
 async fn assert_sign_out_blocks_request(operation: Operation) {
-    let tree = Tree::new();
     let server = Loopback::start().await;
+    let (tree, delivery) = test_pi(&server.service, "sign-out", 1).await;
     let queue = Queue::open(tree.db_path()).await.unwrap();
     let denied = Arc::new(AtomicBool::new(false));
     let authority = Arc::new(SignOutAuthority {
@@ -655,10 +752,7 @@ async fn assert_sign_out_blocks_request(operation: Operation) {
         },
     });
     let factory = HttpTransportFactory::new(server.service.clone(), authority).unwrap();
-    queue
-        .enqueue(vec![tree.pi(&server.service, "sign-out", 1)])
-        .await
-        .unwrap();
+    queue.enqueue(vec![delivery]).await.unwrap();
     let runtime = Runtime::open(queue, tree.spool(), Limits::default(), providers(), factory)
         .await
         .unwrap();
@@ -676,18 +770,15 @@ async fn assert_sign_out_blocks_request(operation: Operation) {
 
 #[tokio::test]
 async fn part_grant_conflict_and_pending_finalization_recover_under_the_same_id() {
-    let tree = Tree::new();
     let server = Loopback::start().await;
+    let (tree, delivery) = test_pi(&server.service, "retry-transfer", 1).await;
     {
         let mut state = server.state.lock().unwrap();
         state.refuse_first_part_grant = true;
         state.pending_first_finalization = true;
     }
     let queue = Queue::open(tree.db_path()).await.unwrap();
-    queue
-        .enqueue(vec![tree.pi(&server.service, "retry-transfer", 1)])
-        .await
-        .unwrap();
+    queue.enqueue(vec![delivery]).await.unwrap();
     let (stop, worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
@@ -774,10 +865,14 @@ async fn timestamp_correction_can_replace_a_selection_before_reservation() {
 #[tokio::test]
 async fn renews_a_part_grant_and_keeps_replay_budget_after_admission_denial() {
     let server = Loopback::start().await;
+    let reply = Arc::new(Semaphore::new(0));
     {
         let mut state = server.state.lock().unwrap();
         state.part_grant_requires_renewal = true;
         state.defer_first_finalization = true;
+        state
+            .stalled_finalizations
+            .insert("recovery".into(), reply.clone());
     }
     let service = server.service.clone();
     let (tree, delivery) = tokio::task::spawn_blocking(move || {
@@ -798,6 +893,7 @@ async fn renews_a_part_grant_and_keeps_replay_budget_after_admission_denial() {
     })
     .await;
     stop.send(true).unwrap();
+    reply.add_permits(1);
     worker.await.unwrap().unwrap();
     queue
         .write(|transaction| {
@@ -1259,7 +1355,7 @@ async fn failed_reservation_checkpoint_preserves_the_request_without_dispatch() 
     .await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
-    assert!(!deletion.exists());
+    assert!(!tokio::fs::try_exists(deletion).await.unwrap());
     let state = server.state.lock().unwrap();
     assert_eq!(state.reserves.len(), 1);
     assert_eq!(

@@ -232,6 +232,8 @@ pub fn resolve(policy: &PolicySnapshot, source: &SourceEvidence) -> Routing {
     let mut rules = BTreeSet::new();
     for evidence in &source.routes {
         match evidence {
+            RouteEvidence::PiOrigin(_, origin) if origin.recorded_cwd.is_none() => continue,
+            RouteEvidence::PiWrite(_, write) if write.recorded_target.is_none() => continue,
             RouteEvidence::OwnedCwd(path)
             | RouteEvidence::SuccessfulWrite(path)
             | RouteEvidence::VerifiedCheckoutOrigin(path)

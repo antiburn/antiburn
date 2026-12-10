@@ -167,8 +167,9 @@ impl SpoolClaim {
     }
 
     /// Freeze the selected source or retry its exact empty reservation. The
-    /// caller checks live authority and the original source version first. The
-    /// checkpoint runs after the spool saves the request and before dispatch.
+    /// caller checks live authority and the original source version first.
+    /// The transport must supply a complete [`Transport::reservation_request`].
+    /// The checkpoint runs after the spool saves the request and before dispatch.
     pub fn capture(
         &mut self,
         candidate: &Candidate,
@@ -300,6 +301,7 @@ impl SpoolClaim {
     /// Check integrity status without negotiating a new plan, sending content,
     /// or submitting finalization. Keep unproved receipts and bytes in place.
     pub fn reconcile_only(&mut self, transport: &mut impl Transport) -> Result<QueueEntry> {
+        self.spool.check_lock()?;
         let (directory, mut entry) = self.spool.open_entry(&self.identity.capture_id)?;
         if entry.identity != self.identity {
             return Err(Error::IdentityMismatch);

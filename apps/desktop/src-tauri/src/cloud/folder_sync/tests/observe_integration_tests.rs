@@ -227,6 +227,7 @@ async fn historical_pi_origin_cannot_bypass_a_saved_ancestor_choice() {
     let origin = RepositoryId("github.com/example/project".into());
     let proof = RecordedGitOrigin {
         fetch_url: "https://github.com/example/project".into(),
+        recorded_cwd: Some(cwd.clone()),
         tool: ToolRecordBinding {
             call_entry_id: "entry".into(),
             call_id: "call".into(),
