@@ -336,6 +336,8 @@ paging. The summary counts matched sessions and reports recorded authors where
 available, known token buckets, and usage and index coverage. A missing token
 bucket is unknown. A reported `"0"` is a known zero. If the summary reports
 `limit_exceeded`, narrow the filters and start again. The rows remain usable.
+Text output shows the exact known token counts and the complete-usage session
+count when Cloud provides it.
 `index_incomplete: true` means some otherwise eligible sessions lack a current
 search index. An empty page with incomplete coverage does not prove the absence
 of a match.

@@ -2190,6 +2190,34 @@ fn list_and_search_keep_exact_requested_totals_before_paging() {
 }
 
 #[test]
+fn summary_text_keeps_exact_counts_and_distinguishes_unknown_from_zero() {
+    let mut reply = search_page(vec![], 20, None);
+    reply["summary"] = json!({
+        "status":"complete","sessions":"5","recorded_authors":null,
+        "sessions_with_usage":"2","sessions_with_complete_usage":"1","sessions_missing_index":"0",
+        "input_uncached":"9007199254740999","output":"0","cache_read":null,"cache_write":"17"
+    });
+    for command in ["list", "search"] {
+        let (origin, server) = serve(http("200 OK", &reply.to_string()));
+        let fixture = Fixture::new(&origin);
+        let output = fixture.run_connected(fixture.command().args([
+            command,
+            "--workspace",
+            WORKSPACE,
+            "--summary",
+        ]));
+        server.join().unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("Sessions with known usage: 2."));
+        assert!(text.contains("Sessions with complete usage: 1."));
+        assert!(text.contains(
+            "Token counts: uncached input 9007199254740999, output 0, cache read unknown, cache write 17."
+        ));
+    }
+}
+
+#[test]
 fn costs_keeps_exact_amounts_and_distinguishes_unknown_from_zero() {
     let coverage = json!({
         "matched_sessions":"2", "priced_sessions":"1","estimate_complete":"0",

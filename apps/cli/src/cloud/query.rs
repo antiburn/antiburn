@@ -334,8 +334,12 @@ impl SelectionSummary {
                 sessions,
                 recorded_authors,
                 sessions_with_usage,
+                sessions_with_complete_usage,
                 sessions_missing_index,
-                ..
+                input_uncached,
+                output,
+                cache_read,
+                cache_write,
             } => {
                 let _ = writeln!(
                     text,
@@ -347,6 +351,21 @@ impl SelectionSummary {
                 if let Some(authors) = recorded_authors {
                     let _ = writeln!(text, "Recorded authors: {}.", safe_text(authors));
                 }
+                if let Some(complete) = sessions_with_complete_usage {
+                    let _ = writeln!(
+                        text,
+                        "Sessions with complete usage: {}.",
+                        safe_text(complete)
+                    );
+                }
+                let _ = writeln!(
+                    text,
+                    "Token counts: uncached input {}, output {}, cache read {}, cache write {}.",
+                    safe_text(input_uncached.as_deref().unwrap_or("unknown")),
+                    safe_text(output.as_deref().unwrap_or("unknown")),
+                    safe_text(cache_read.as_deref().unwrap_or("unknown")),
+                    safe_text(cache_write.as_deref().unwrap_or("unknown")),
+                );
             }
             Self::LimitExceeded { limit } => {
                 let _ = writeln!(
