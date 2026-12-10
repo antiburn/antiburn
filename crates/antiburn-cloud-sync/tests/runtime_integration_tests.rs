@@ -1905,7 +1905,10 @@ async fn windows_queue_rejects_linked_database_and_sidecar_before_migration() {
         providers(),
         HttpTransportFactory::new(
             server.service.clone(),
-            Arc::new(TestAuthority { online: true }),
+            Arc::new(TestAuthority {
+                online: true,
+                malformed_manifest_bearer: false,
+            }),
         )
         .unwrap(),
     )
