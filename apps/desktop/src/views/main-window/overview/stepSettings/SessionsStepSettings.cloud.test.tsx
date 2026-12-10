@@ -244,6 +244,7 @@ function mockCloud(
         case "list_repositories":
         case "refresh_repositories":
         case "get_agent_integrations":
+        case "list_scan_roots":
           return []
         default:
           return null

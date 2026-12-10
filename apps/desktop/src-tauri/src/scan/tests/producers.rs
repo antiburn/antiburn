@@ -35,6 +35,8 @@ fn admission_writer(store: &Store, now: i64) -> IncrementalAdmission<'_> {
         error: None,
         outcomes: std::collections::HashMap::new(),
         list_changed: false,
+        #[cfg(feature = "cloud")]
+        folder_counts_dirty: false,
     }
 }
 
@@ -504,7 +506,7 @@ async fn admission_latest_rejection_replaces_an_accepted_attempt() {
 
     let guard =
         session_write_guard(&store, &admission_log(&row), &row.key, writer.write_fence).unwrap();
-    assert!(writer.delete_rejected(&guard, &row.key).await);
+    assert!(writer.delete_rejected(&guard, &row.key, None).await);
     assert!(matches!(
         writer.outcomes.get(&row.key),
         Some(AttemptOutcome::Rejected)
@@ -550,7 +552,7 @@ async fn admission_latest_acceptance_replaces_a_rejected_attempt() {
     let mut writer = admission_writer(&store, 1_001);
     let guard =
         session_write_guard(&store, &admission_log(&row), &row.key, writer.write_fence).unwrap();
-    assert!(writer.delete_rejected(&guard, &row.key).await);
+    assert!(writer.delete_rejected(&guard, &row.key, None).await);
     assert!(matches!(
         writer.outcomes.get(&row.key),
         Some(AttemptOutcome::Rejected)
@@ -749,7 +751,7 @@ async fn admission_rejects_delete_clear_and_policy_races_without_reports() {
             "{mutation} commit must fail the pass"
         );
         assert!(
-            !writer.delete_rejected(&guard, &row.key).await,
+            !writer.delete_rejected(&guard, &row.key, None).await,
             "{mutation}"
         );
         assert!(
@@ -783,7 +785,7 @@ async fn admission_rejects_a_stale_physical_source_without_reports() {
     let mut stale = row.clone();
     stale.source_label = "/tmp/rebound.jsonl".into();
     assert!(!writer.commit(&old, &stale, true).await);
-    assert!(!writer.delete_rejected(&old, &row.key).await);
+    assert!(!writer.delete_rejected(&old, &row.key, None).await);
     assert!(
         writer.finish().is_err(),
         "a stale final attempt must fail the pass"

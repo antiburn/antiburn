@@ -739,17 +739,17 @@ async fn update_repository_policy(store: &Store, key: &str, enabled: bool) -> an
         .await?;
     }
     let owned_store = store.clone();
-    let key = key.to_owned();
+    let repository_key = key.to_owned();
     let (exists, path) = tauri::async_runtime::spawn_blocking(move || {
         let Some(record) = owned_store
             .repositories()?
             .into_iter()
-            .find(|record| record.key == key)
+            .find(|record| record.key == repository_key)
         else {
             return Ok((false, None));
         };
-        // Commit the policy and generation before the retryable mirror and purge.
-        let exists = owned_store.set_repository_enabled(&key, enabled)?;
+        // Keep scanning disabled until the legacy file also permits it.
+        let exists = enabled || owned_store.set_repository_enabled(&repository_key, false)?;
         let path = record
             .repo_root
             .or(record.suspected_path)
@@ -772,13 +772,16 @@ async fn update_repository_policy(store: &Store, key: &str, enabled: bool) -> an
             ignored_paths::ignore_path(store.state_dir(), IGNORE_SCOPE, path).await?;
         }
     }
-    if !enabled {
-        // Excluded means excluded: rows already indexed for this repository
-        // leave the Store after the policy change commits.
-        let store = store.clone();
-        tauri::async_runtime::spawn_blocking(move || purge_ignored_sessions(&store)).await??;
+    let store = store.clone();
+    let key = key.to_owned();
+    if enabled {
+        return tauri::async_runtime::spawn_blocking(move || {
+            store.set_repository_enabled(&key, true)
+        })
+        .await?;
     }
-    Ok(exists)
+    tauri::async_runtime::spawn_blocking(move || purge_ignored_sessions(&store)).await??;
+    Ok(true)
 }
 
 /// Remove every stored session whose working directory the reader has opted
@@ -1588,6 +1591,32 @@ mod tests {
         assert_ne!(store.capture_destructive_write_epoch(), epoch);
         assert!(store.recent_sessions(0, 10).unwrap().is_empty());
         assert!(!store.repositories().unwrap()[0].enabled);
+    }
+
+    #[tokio::test]
+    async fn restoring_a_repository_keeps_its_exclusion_until_the_legacy_file_is_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory(dir.path()).unwrap();
+        let root = dir.path().join("widgets");
+        let path = root.to_str().unwrap();
+        let mut repository = repo_record("widgets", false);
+        repository.repo_root = Some(path.into());
+        store.replace_repositories(&[repository]).unwrap();
+        ignored_paths::ignore_path(store.state_dir(), IGNORE_SCOPE, path)
+            .await
+            .unwrap();
+        let legacy = ignored_paths::state_path(store.state_dir());
+        let saved = std::fs::read(&legacy).unwrap();
+        std::fs::write(&legacy, r#"{"orgs":"#).unwrap();
+
+        assert!(set_enabled(&store, "widgets", true).await.is_err());
+        assert!(!store.repositories().unwrap()[0].enabled);
+        std::fs::write(&legacy, saved).unwrap();
+        reconcile_startup_exclusions(&store).unwrap();
+        assert!(store.excluded_session_folders().unwrap().is_empty());
+        assert!(set_enabled(&store, "widgets", true).await.unwrap());
+        assert!(store.repositories().unwrap()[0].enabled);
+        assert!(load_ignored_paths(store.state_dir()).unwrap().is_empty());
     }
 
     #[tokio::test]

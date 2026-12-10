@@ -70,6 +70,8 @@ fn writer(store: &Store) -> IncrementalAdmission<'_> {
         error: None,
         outcomes: HashMap::new(),
         list_changed: false,
+        #[cfg(feature = "cloud")]
+        folder_counts_dirty: false,
     }
 }
 
