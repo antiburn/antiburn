@@ -265,6 +265,84 @@ async fn observation_fanout_respects_encoded_selection_and_evidence_bytes() {
 }
 
 #[tokio::test]
+async fn reevaluation_keeps_its_observation_when_an_incomplete_read_races() {
+    let fixture = Fixture::new().await;
+    let workspace_count = WORKSPACES_PER_TRANSACTION + 1;
+    let routes = (0..workspace_count)
+        .map(|i| RouteEvidence::OwnedCwd(folder(format!("folder-{i}"))))
+        .collect();
+    let saved = fixture.observation("fanout", routes, true).await;
+    fixture.submit(0, vec![saved]).await;
+    let policy = fixture
+        .save(
+            0,
+            (0..workspace_count).map(|i| (format!("folder-{i}"), format!("dest-{i}"), None)),
+        )
+        .await;
+
+    let mut racing = fixture.observation("fanout", Vec::new(), false).await;
+    racing.evidence.routes_complete = false;
+    racing.evidence.activity.as_mut().unwrap().id = "racing".into();
+    let read_at_ms = racing.evidence.read_at_ms;
+    let page = fixture.page(policy.revision, vec![racing]).await;
+    assert!(fixture.queue.reevaluate_saved_page().await.unwrap());
+    assert_eq!(
+        fixture.delivery_totals().await.0,
+        WORKSPACES_PER_TRANSACTION
+    );
+    assert_eq!(
+        fixture.queue.submit_source_page(page).await,
+        Err(PolicyError::StaleCursor)
+    );
+    assert_eq!(
+        fixture
+            .queue
+            .load_source_cursor(&fixture.owner, ROOT)
+            .await
+            .unwrap()
+            .sequence,
+        1
+    );
+    let saved_read: i64 = fixture
+        .queue
+        .read(|tx| {
+            Ok::<_, PolicyError>(tx.query_row(
+                "SELECT first_read_at_ms FROM cloud_policy_activity WHERE activity_id = 'racing'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved_read, read_at_ms);
+    assert!(
+        fixture
+            .queue
+            .begin_observation(&fixture.owner, "fanout")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let unrelated = fixture
+        .queue
+        .begin_observation(&fixture.owner, "unrelated")
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.queue.abandon_observation(unrelated).await.unwrap();
+
+    assert!(fixture.queue.reevaluate_saved_page().await.unwrap());
+    assert_eq!(fixture.delivery_totals().await.0, workspace_count);
+    let completed = fixture
+        .queue
+        .begin_observation(&fixture.owner, "fanout")
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.queue.abandon_observation(completed).await.unwrap();
+}
+
+#[tokio::test]
 async fn reopen_routes_saved_work_from_a_legacy_continuation() {
     let fixture = Fixture::new().await;
     let saved = fixture

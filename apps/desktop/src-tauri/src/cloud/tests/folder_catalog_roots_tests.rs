@@ -1,5 +1,18 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn a_busy_filesystem_keeps_home_and_protected_paths() {
+    let app = tauri::test::mock_app();
+    let home = app.path().home_dir().unwrap();
+    let _slots = FILESYSTEM_SLOTS.acquire_many(2).await.unwrap();
+    let roots = FolderRoots::from_desktop(app.handle()).await;
+    assert_eq!(roots.home.as_deref(), Some(home.as_path()));
+    assert_eq!(roots.protected, protected_locations());
+    assert!(roots.ghq_incomplete);
+    assert!(roots.ghq_roots.is_empty());
+    assert!(roots.retry_config);
+}
+
 #[test]
 fn configured_roots_keep_multiple_paths_without_following_includes() {
     let temp = tempfile::tempdir().unwrap();

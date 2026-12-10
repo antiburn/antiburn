@@ -251,17 +251,23 @@ impl Queue {
         self.read(move |tx| load_cursor(tx, &owner, &root)).await
     }
 
-    /// Acquire a source read fence before inspecting activity. If it is busy,
-    /// the host must defer the read and leave its source cursor unchanged.
+    /// Acquire a source read fence before inspecting activity. Defer the read
+    /// while a reader owns the fence or reevaluation is routing this source.
+    /// Leave the source cursor unchanged when a read is deferred.
     pub async fn begin_observation(
         &self,
         owner: &PolicyOwner,
         source_id: &str,
     ) -> Result<Option<ObservationFence>> {
         let key = observation_key(owner, source_id)?;
+        let owner = serde_json::to_string(owner)?;
+        let source_id = source_id.to_owned();
         // The token is coordination state. It does not make work ready.
         self.run::<_, PolicyError>(move |connection| {
             let tx = connection.transaction_with_behavior(super::TransactionBehavior::Immediate)?;
+            if reevaluating_source(&tx, &owner)?.as_deref() == Some(source_id.as_str()) {
+                return Ok(None);
+            }
             let result = PolicyStore::begin_observation(&tx, &key)?;
             tx.commit()?;
             Ok(result)
@@ -637,7 +643,16 @@ fn stage_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<()>> {
         params![owner, page.root],
         |row| row.get::<_, bool>(0),
     )?;
-    if cursor.sequence != page.expected_sequence || pending {
+    if cursor.sequence != page.expected_sequence
+        || pending
+        || reevaluating_source(tx, &owner)?.is_some_and(|source| {
+            page.observations
+                .iter()
+                .any(|read| read.source_id == source)
+        })
+    {
+        // A reader can acquire its fence before reevaluation starts. Keep its
+        // first-read time without replacing the observation still being routed.
         return discard_page(tx, page, PolicyError::StaleCursor);
     }
     let sequence = cursor
@@ -1410,6 +1425,20 @@ fn reevaluate_page(tx: &Transaction<'_>) -> Result<bool> {
         )?;
     }
     Ok(true)
+}
+
+/// Only the source with a saved workspace position needs its observation
+/// protected. `after_source` alone can also name a finished source.
+fn reevaluating_source(tx: &Transaction<'_>, owner: &str) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT after_source FROM sync_policy_reevaluation r
+             JOIN cloud_policy_account a USING (owner)
+             WHERE owner = ?1 AND r.revision = a.revision AND routing IS NOT NULL",
+            [owner],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 /// Read durable coverage and report whether saved work still needs routing.
