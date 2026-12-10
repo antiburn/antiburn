@@ -434,10 +434,8 @@ async fn changed_recorded_cwd_marks_the_selection_stale_before_reservation() {
             .await,
     );
     until(async || {
-        queue
-            .status(&capture_id)
+        live_delivery_status(&queue, &capture_id)
             .await
-            .unwrap()
             .is_some_and(|status| status.state == DeliveryState::Stale && status.receipt.is_none())
     })
     .await;
@@ -1237,7 +1235,16 @@ async fn paused_account_yields_both_lanes_and_resumes_the_same_deliveries() {
         .await
         .unwrap();
     gate.add_permits(1);
-    until(async || queue.policy_progress(&owner).await.unwrap().uploads_left == 2).await;
+    until(async || {
+        read_live_queue(
+            async || queue.policy_progress(&owner).await,
+            PolicyError::StorageUnavailable,
+        )
+        .await
+        .uploads_left
+            == 2
+    })
+    .await;
 
     let mut other = tree.pi(&server.service, "other", 1);
     other.identity.account_id = "other-account".into();
@@ -1647,7 +1654,12 @@ async fn revoked_job_with_lost_manifest_reply_keeps_its_bytes_without_guessing_a
     save(&queue, &owner, revision, BTreeMap::new()).await;
     manifest_reply.add_permits(1);
     until_checked(&server, async || {
-        test_failures(&queue, &capture_id).await > 1
+        read_live_queue(
+            async || test_failures(&queue, &capture_id).await,
+            QueueError::Unavailable,
+        )
+        .await
+            > 1
     })
     .await;
     stop.send(true).unwrap();

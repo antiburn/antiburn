@@ -31,7 +31,7 @@ async fn await_receipt(queue: &Queue, delivery: &Delivery) {
     let mut changes = queue.subscribe_changes();
     loop {
         let id = &delivery.identity.capture_id;
-        if let Some(saved) = queue.status(id).await.unwrap()
+        if let Some(saved) = live_delivery_status(queue, id).await
             && saved.spool_released
         {
             let verified = saved.receipt.unwrap();
@@ -156,12 +156,18 @@ async fn advance_retry(queue: &Queue, advance_send_time: bool) {
 }
 
 async fn retry_is_parked(queue: &Queue, failures: i64) -> bool {
-    queue.read::<_, antiburn_cloud_sync::queue::QueueError>(move |tx| {
-        Ok(tx.query_row(
-            "SELECT ready_at_ms > 0 AND failures >= ?1 FROM sync_deliveries WHERE capture_id = 'finalize'",
-            [failures], |row| row.get(0),
-        )?)
-    }).await.unwrap()
+    read_live_queue(
+        async || {
+            queue.read(move |tx| {
+                Ok(tx.query_row(
+                    "SELECT ready_at_ms > 0 AND failures >= ?1 FROM sync_deliveries WHERE capture_id = 'finalize'",
+                    [failures], |row| row.get(0),
+                )?)
+            }).await
+        },
+        QueueError::Unavailable,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -259,10 +265,8 @@ async fn pending_expired_attempt_replays_only_an_unconfirmed_finalize() {
             until(async || retry_is_parked(&queue, 1).await).await;
             assert_eq!(server.state.lock().unwrap().finalizations.len(), 1);
             assert!(
-                queue
-                    .status("finalize")
+                live_delivery_status(&queue, "finalize")
                     .await
-                    .unwrap()
                     .unwrap()
                     .receipt
                     .is_none()

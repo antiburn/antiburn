@@ -5,8 +5,8 @@ use antiburn_cloud_capture::{
     Error as CaptureError, Limits, ProjectSelection, QueueEntry, SourceLocator, TransportError,
 };
 use antiburn_cloud_sync::{
-    policy::PolicyOwner,
-    queue::{AcceptedSource, Delivery, DeliveryState, Queue, QueueError, Service},
+    policy::{PolicyError, PolicyOwner},
+    queue::{AcceptedSource, Delivery, DeliveryState, DeliveryStatus, Queue, QueueError, Service},
     runtime::{DeliveryActivity, Providers, Runtime, RuntimeError, SyncObserver},
     transport::{Authority, HttpTransportFactory, Operation, RequestAuthorization, RequestFence},
 };
@@ -376,11 +376,32 @@ async fn until_checked(server: &Loopback, mut ready: impl AsyncFnMut() -> bool) 
     .await;
 }
 
+// Windows can briefly report unavailable storage while a worker uses the queue.
+// Retry live reads only. A persistent error must still fail the test.
+async fn read_live_queue<T, E: std::fmt::Debug + PartialEq>(
+    mut read: impl AsyncFnMut() -> Result<T, E>,
+    unavailable: E,
+) -> T {
+    if cfg!(windows) {
+        for _ in 0..3 {
+            match read().await {
+                Err(error) if error == unavailable => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                result => return result.unwrap(),
+            }
+        }
+    }
+    read().await.unwrap()
+}
+
+async fn live_delivery_status(queue: &Queue, id: &str) -> Option<DeliveryStatus> {
+    read_live_queue(async || queue.status(id).await, QueueError::Unavailable).await
+}
+
 async fn released(queue: &Queue, id: &str) -> bool {
-    queue
-        .status(id)
+    live_delivery_status(queue, id)
         .await
-        .unwrap()
         .is_some_and(|status| status.spool_released)
 }
 
@@ -397,7 +418,7 @@ async fn revoke_test_delivery(queue: &Queue, id: &'static str) {
         .unwrap();
 }
 
-async fn test_failures(queue: &Queue, id: &str) -> u32 {
+async fn test_failures(queue: &Queue, id: &str) -> Result<u32, QueueError> {
     let id = id.to_owned();
     queue
         .read(move |transaction| {
@@ -408,7 +429,6 @@ async fn test_failures(queue: &Queue, id: &str) -> u32 {
             )?)
         })
         .await
-        .unwrap()
 }
 
 async fn test_pi(service: &Service, id: &'static str, order: i64) -> (Tree, Delivery) {
@@ -513,7 +533,15 @@ async fn manifest_denial_preserves_only_existing_proof_of_no_dispatch() {
                 .await,
         );
         if lost_reply {
-            until_checked(&server, async || test_failures(&queue, id).await >= 3).await;
+            until_checked(&server, async || {
+                let failures = read_live_queue(
+                    async || test_failures(&queue, id).await,
+                    QueueError::Unavailable,
+                )
+                .await;
+                failures >= 3
+            })
+            .await;
             assert!(
                 tokio::fs::try_exists(tree.spool().join(id).join("chunk-transcript-00000.gz"))
                     .await
@@ -565,7 +593,7 @@ async fn a_malformed_request_does_not_mark_the_manifest_as_sent() {
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     server.check();
-    assert!(test_failures(&queue, id).await > 0);
+    assert!(test_failures(&queue, id).await.unwrap() > 0);
     revoke_test_delivery(&queue, id).await;
 
     let (stop, worker) = start(
@@ -737,7 +765,15 @@ async fn revocation_before_the_freeze_checkpoint_keeps_only_proved_unsent_manife
                 .await,
         );
         if legacy {
-            until_checked(&server, async || test_failures(&queue, id).await > 0).await;
+            until_checked(&server, async || {
+                let failures = read_live_queue(
+                    async || test_failures(&queue, id).await,
+                    QueueError::Unavailable,
+                )
+                .await;
+                failures > 0
+            })
+            .await;
             assert!(tokio::fs::try_exists(tree.spool().join(id)).await.unwrap());
             assert!(server.state.lock().unwrap().cancellations.is_empty());
         } else {
@@ -862,7 +898,11 @@ async fn timestamp_correction_can_replace_a_selection_before_reservation() {
             .await,
     );
     until_checked(&server, async || {
-        queue.status("original").await.unwrap().unwrap().state == DeliveryState::Stale
+        live_delivery_status(&queue, "original")
+            .await
+            .unwrap()
+            .state
+            == DeliveryState::Stale
     })
     .await;
     assert!(server.state.lock().unwrap().reserves.is_empty());
@@ -1054,7 +1094,7 @@ async fn newest_ready_across_workspaces_and_two_distinct_puts() {
     })
     .await;
     until_checked(&server, async || {
-        queue.status("oldest").await.unwrap().unwrap().state == DeliveryState::Frozen
+        live_delivery_status(&queue, "oldest").await.unwrap().state == DeliveryState::Frozen
     })
     .await;
     {
@@ -1073,7 +1113,7 @@ async fn newest_ready_across_workspaces_and_two_distinct_puts() {
         .await
         .unwrap();
     until_checked(&server, async || {
-        queue.status("later").await.unwrap().unwrap().state == DeliveryState::Frozen
+        live_delivery_status(&queue, "later").await.unwrap().state == DeliveryState::Frozen
     })
     .await;
     newest.add_permits(1);
@@ -1524,14 +1564,19 @@ async fn interrupted_frozen_records_block_without_stopping_other_deliveries() {
         queue.enqueue(vec![healthy]).await.unwrap();
         let (stop, worker) = start(runtime);
         until_checked(&server, async || {
-            queue.status("interrupted").await.unwrap().unwrap().state == DeliveryState::Blocked
+            live_delivery_status(&queue, "interrupted")
+                .await
+                .unwrap()
+                .state
+                == DeliveryState::Blocked
                 && released(&queue, "healthy").await
         })
         .await;
         stop.send(true).unwrap();
         worker.await.unwrap().unwrap();
         assert!(tokio::fs::try_exists(record).await.unwrap());
-        assert!(!released(&queue, "interrupted").await);
+        let status = queue.status("interrupted").await.unwrap().unwrap();
+        assert!(!status.spool_released);
         let state = server.state.lock().unwrap();
         assert_eq!(
             state
@@ -1930,7 +1975,12 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
             .await,
     );
     until_checked(&server, async || {
-        queue.policy_progress(&owner).await.unwrap().uploads_left == 0
+        let progress = read_live_queue(
+            async || queue.policy_progress(&owner).await,
+            PolicyError::StorageUnavailable,
+        )
+        .await;
+        progress.uploads_left == 0
     })
     .await;
     stop.send(true).unwrap();
