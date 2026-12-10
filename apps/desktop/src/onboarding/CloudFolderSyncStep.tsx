@@ -656,16 +656,18 @@ export function CloudFolderSyncStep({
   const [motionId, setMotionId] = useState<string | null>(null)
   const [openSuggestions, setOpenSuggestions] = useState<Readonly<Record<string, boolean>>>({})
   const rows = getFolderSyncRows(inputs, draft),
-    suggestions = getFolderSyncSuggestions(inputs, draft),
-    ready = getFolderSyncReady(inputs, draft)
+    suggestions = getFolderSyncSuggestions(inputs, draft)
+  const primaryByWorktree = getFolderSyncWorktreeDuplicates(rows, inputs.workspaces, {
+    keepVisibleIds: confirmation?.needsApprovalIds ?? [],
+    savedReviewedIds: seed?.reviewedIds ?? [],
+  })
+  const savedReviewedIds = new Set(seed?.reviewedIds)
+  const ready = getFolderSyncReady(inputs, draft).filter(
+    ({ folderId }) => !primaryByWorktree.has(folderId) || savedReviewedIds.has(folderId),
+  )
   const showHeadingPickError =
     pickError === "heading" || (pickError === "empty" && rows.length > 0)
   const startError = confirmation || ready.length > 0 ? saveError : null
-  const primaryByWorktree = getFolderSyncWorktreeDuplicates(
-    rows,
-    confirmation?.needsApprovalIds,
-    { useVisiblePeers: true },
-  )
   const needsApproval = new Set(confirmation?.needsApprovalIds)
   const readyIds = new Set(ready.map(({ folderId }) => folderId))
   const suggestedParents = new Set(suggestions.map(({ id }) => id))
@@ -684,7 +686,13 @@ export function CloudFolderSyncStep({
   const workspaces = new Map(inputs.workspaces.map((workspace) => [workspace.id, workspace]))
   const available = confirmation?.available ?? true
   const canChooseWorkspace = inputs.workspaces.some((item) => !item.unavailableReason)
-  if (settings && !pending && !busy && !saveError && revision !== confirmation?.revision) {
+  if (
+    (settings || revision === undefined) &&
+    !pending &&
+    !busy &&
+    !saveError &&
+    revision !== confirmation?.revision
+  ) {
     setRevision(confirmation?.revision)
     setDraft({ ...createFolderSyncDraft(inputs, seed), expansion: draft.expansion })
   }
@@ -958,14 +966,25 @@ export function CloudFolderSyncStep({
         folder: row.folder,
         workspaceId,
         parent: row.assignment === "inherited" ? (parent?.folder ?? null) : null,
-        follows: row.children.some((child) => child.assignment === "inherited"),
+        follows: row.children.some(
+          (child) =>
+            child.assignment === "inherited" && !primaryByWorktree.has(child.folder.id),
+        ),
       })
       return
     }
     commitWorkspace(row.folder, workspaceId)
   }
   function commitWorkspace(folder: Folder, workspaceId: string) {
-    applyEdit(setFolderWorkspace(inputs, draft, folder.id, workspaceId), () => {
+    const next = setFolderWorkspace(
+      inputs,
+      draft,
+      folder.id,
+      workspaceId,
+      seed?.reviewedIds,
+      confirmation?.needsApprovalIds,
+    )
+    applyEdit(next, () => {
       setPending(null)
       setFocusRequest({ kind: "workspace", id: folder.id })
       announce(`${folder.name} will use ${workspaceLabel(workspaces.get(workspaceId)!)}.`)

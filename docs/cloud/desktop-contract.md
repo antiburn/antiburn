@@ -427,6 +427,10 @@ exactly matches the fetch repository name, then the oldest checkout when that
 age is known. The linked worktree count adds verified registrations once per
 Git common directory. A clone itself does not add to the count. A standalone
 choice or a checkout with a separate saved workspace keeps its own row.
+Changing the primary checkout's workspace does not split inherited clones or
+linked worktrees into separate rows. Confirming the move removes redundant
+inherited approvals for those checkouts. Separate folder choices keep their
+own approvals.
 Onboarding and Settings keep displayed groups in place while Desktop checks
 new checkout suggestions.
 

@@ -140,6 +140,134 @@ function SettingsCloud({ session }: { session: CloudSession }) {
   return <CloudAccount session={session} value={value} />
 }
 
+it("shows the empty folder editor while Settings waits for the first snapshot", async () => {
+  const { port, folderSync } = fixture()
+  const initial = await folderSync.read(binding)
+  let deliver!: (snapshot: CloudFolderSyncSnapshot) => void
+  folderSync.read.mockImplementationOnce(() => new Promise((resolve) => (deliver = resolve)))
+  const container = document.createElement("div")
+  document.body.append(container)
+  render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />, {
+    container,
+  })
+  const add = await screen.findByRole("button", { name: "Add folder" })
+  expect(screen.getByText("No folders added yet")).toBeVisible()
+  expect(screen.queryByText("Checking Cloud folders…")).not.toBeInTheDocument()
+  expect(add).toBeDisabled()
+  const stop = new SettingsTargetFocus().attach(container, "sessions", "cloudFolders", 1)
+  onTestFinished(stop)
+
+  await act(async () => deliver(initial))
+  expect(screen.getByRole("button", { name: "Add folder" })).toBe(add)
+  expect(add).toBeEnabled()
+  await waitFor(() => expect(add).toHaveFocus())
+  expect(folderSync.pick).not.toHaveBeenCalled()
+
+  fireEvent.click(await screen.findByRole("button", { name: "Choose a folder" }))
+  expect(await screen.findByRole("dialog", { name: "Add Empty folder?" })).toBeVisible()
+  expect(folderSync.pick).toHaveBeenCalledExactlyOnceWith(binding)
+  expect(folderSync.save).not.toHaveBeenCalled()
+})
+
+it("loads saved onboarding folders into the empty editor and keeps later edits", async () => {
+  const { port, folderSync, publish } = fixture()
+  const initial = await folderSync.read(binding)
+  const saved = {
+    roots: [{ folderId: emptyFolder.id, workspaceId: binding.destinationId }],
+    reviewedIds: [emptyFolder.id],
+  }
+  const inputs = { ...initial.inputs, folders: [emptyFolder] }
+  let deliver!: (snapshot: CloudFolderSyncSnapshot) => void
+  folderSync.read.mockImplementationOnce(() => new Promise((resolve) => (deliver = resolve)))
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  const add = await screen.findByRole("button", { name: "Add folder" })
+  expect(screen.getByText("No folders added yet")).toBeVisible()
+  expect(screen.queryByText("Checking Cloud folders…")).not.toBeInTheDocument()
+  expect(screen.getByRole("button", { name: "Back" })).toBeEnabled()
+  expect(screen.getByRole("button", { name: "Continue locally" })).toBeEnabled()
+  const start = screen.getByRole("button", { name: "Start syncing" })
+  expect(start).toBeDisabled()
+
+  await act(async () => deliver({ ...initial, inputs, saved }))
+  expect(screen.getByRole("button", { name: "Add folder" })).toBe(add)
+  const workspace = screen.getByRole("button", { name: "Workspace for Empty folder, Personal" })
+  fireEvent.keyDown(workspace, { key: "ArrowDown" })
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: "Team" }))
+  await act(async () => publish({ inputs, saved }))
+  expect(screen.getByRole("button", { name: "Workspace for Empty folder, Team" })).toBeVisible()
+  expect(start).toBeEnabled()
+  expect(folderSync.save).not.toHaveBeenCalled()
+})
+
+it.each([false, true])(
+  "changes only the primary checkout's approval when the clone was reviewed: %s",
+  async (reviewed) => {
+    const { port, folderSync, publish } = fixture()
+    const initial = await folderSync.read(binding)
+    const primary = {
+      ...emptyFolder,
+      id: "project",
+      parentId: emptyFolder.id,
+      name: "Project",
+      displayPath: "/Example/Empty folder/Project",
+      kind: "repository",
+    } as const
+    const clone = {
+      ...primary,
+      id: "clone",
+      name: "Project clone",
+      displayPath: "/Example/Empty folder/Project clone",
+      primaryCheckoutId: primary.id,
+      sameOriginAsPrimary: true,
+    }
+    const roots = [{ folderId: emptyFolder.id, workspaceId: binding.destinationId }]
+    const reviewedIds = [emptyFolder.id, primary.id]
+    publish({
+      inputs: { ...initial.inputs, folders: [emptyFolder, primary, clone] },
+      saved: { roots, reviewedIds: reviewed ? [...reviewedIds, clone.id] : reviewedIds },
+    })
+    render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
+    const workspace = await screen.findByRole("button", {
+      name: "Workspace for Project, Personal",
+    })
+    expect(screen.queryByText(clone.name)).not.toBeInTheDocument()
+    fireEvent.keyDown(workspace, { key: "ArrowDown" })
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "Team" }))
+    fireEvent.click(screen.getByRole("button", { name: "Use Team" }))
+
+    await screen.findByRole("button", { name: "Workspace for Project, Team" })
+    expect(screen.queryByText(clone.name)).not.toBeInTheDocument()
+    expect(folderSync.save).toHaveBeenCalledExactlyOnceWith(binding, {
+      expectedRevision: initial.revision,
+      mode: "settings",
+      selection: {
+        roots,
+        reviewedIds,
+        assignments: { project: "synthetic-team" },
+        excludedIds: [],
+      },
+      assignments: [
+        {
+          folderId: emptyFolder.id,
+          workspaceId: binding.destinationId,
+          assignment: "explicit",
+          blockedBy: null,
+        },
+        {
+          folderId: primary.id,
+          workspaceId: "synthetic-team",
+          assignment: "explicit",
+          blockedBy: null,
+        },
+      ],
+      approveFolderIds: [primary.id],
+      ...(reviewed && { replacedCheckoutApprovals: { [clone.id]: primary.id } }),
+    })
+  },
+)
+
 it.each(["succeeds", "fails"])(
   "keeps the saved folder selectable when an expiry refresh %s",
   async (outcome) => {
@@ -676,7 +804,7 @@ it("focuses the upload switch after a cold status read without changing its valu
 })
 
 it("waits for the upload setup action if the first folder read fails", async () => {
-  const { port, folderSync, publish } = fixture()
+  const { port, folderSync } = fixture()
   folderSync.read.mockRejectedValueOnce(new Error("catalog is not ready"))
   const container = document.createElement("div")
   document.body.append(container)
@@ -684,12 +812,13 @@ it("waits for the upload setup action if the first folder read fails", async () 
     container,
   })
   const stop = new SettingsTargetFocus().attach(container, "sessions", "cloudUpload", 1)
-  await screen.findByText("Could not load Cloud folders.")
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not load Cloud folders.")
   expect(container.querySelector('[data-settings-control="cloudUpload"]')).toHaveAttribute(
     "data-settings-target-pending",
     "true",
   )
-  publish({})
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }))
+  expect(folderSync.read).toHaveBeenLastCalledWith(binding, true)
   const action = await screen.findByRole("button", { name: "Choose a folder" })
   await waitFor(() => expect(action).toHaveFocus())
   expect(folderSync.pick).not.toHaveBeenCalled()

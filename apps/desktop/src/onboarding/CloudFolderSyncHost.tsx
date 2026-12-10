@@ -197,6 +197,11 @@ const unavailableMessage = {
   "capture-unavailable": "Sync unavailable on this device.",
   "folder-access": "Check folder access before saving.",
 }
+const emptyFolderInputs: CloudFolderSyncSnapshot["inputs"] = {
+  folders: [],
+  suggestionIds: [],
+  workspaces: [],
+}
 const subscribeWhileHidden = () => () => {
   // A hidden editor keeps its last snapshot without a desktop subscription.
 }
@@ -462,42 +467,25 @@ export function CloudFolderSyncHost({
       setupAction={setupAction}
     />
   )
-  if (!snapshot) {
-    const loading = (
-      <div hidden={!active} className={settings ? "px-4 py-3" : "folder-sync-body"}>
-        <p role={failed ? "alert" : "status"} className="type-callout text-label-secondary">
-          {failed ? "Could not load Cloud folders." : "Checking Cloud folders…"}
-        </p>
-        <div className="flex flex-wrap items-center gap-2">
-          {failed && retryFolders}
-          {onBack && <PushButton onClick={onBack}>Back</PushButton>}
-          {onContinueLocally && (
-            <PushButton onClick={onContinueLocally}>Continue locally</PushButton>
-          )}
-        </div>
-      </div>
-    )
-    return (
-      <>
-        {account}
-        {uploadControls}
-        {wrapEditor ? wrapEditor(loading, !failed) : loading}
-      </>
-    )
-  }
+  const availability = snapshot?.availability
   const reason =
-    snapshot.availability === "ready" ? null : unavailableMessage[snapshot.availability]
+    availability && availability !== "ready" ? unavailableMessage[availability] : null
   const notice = (reason || failed) && (
     <div className="flex flex-wrap items-center gap-2 type-footnote text-label-secondary">
-      {failed && <span role="status">Could not check Cloud folders.</span>}
+      {failed &&
+        (snapshot ? (
+          <span role="status">Could not check Cloud folders.</span>
+        ) : (
+          <span role="alert">Could not load Cloud folders.</span>
+        ))}
       {reason && (
         <span role="status">
-          {!settings && snapshot.availability === "device-access"
+          {!settings && availability === "device-access"
             ? "Continue locally, then update device access in Settings > Sessions."
             : reason}
         </span>
       )}
-      {(failed || (reason && snapshot.availability !== "device-access")) && retryFolders}
+      {(failed || (reason && availability !== "device-access")) && retryFolders}
     </div>
   )
   const editor = (
@@ -505,76 +493,87 @@ export function CloudFolderSyncHost({
       active={active}
       settings={settings}
       addFolderButton={addFolderButton}
-      inputs={snapshot.inputs}
-      seed={snapshot.saved}
+      inputs={snapshot?.inputs ?? emptyFolderInputs}
       notice={settings && !failed ? undefined : notice}
-      confirmation={{
-        revision: snapshot.revision,
-        available: snapshot.availability === "ready",
-        needsApprovalIds: snapshot.needsApprovalIds,
-        save: async (draft, expectedRevision, reapproveFolderId) => {
-          const selected = omitRedundantWorktreeReviews(
-            snapshot.inputs,
-            draft,
-            snapshot.saved.reviewedIds,
-          )
-          const { roots, assignments, excludedIds, reviewedIds = [] } = selected
-          const savedDraft = createFolderSyncDraft(snapshot.inputs, snapshot.saved)
-          const savedAssignments = new Map(
-            getReviewedFolderAssignments(snapshot.inputs, savedDraft).map(
-              ({ folderId, workspaceId }) => [folderId, workspaceId],
-            ),
-          )
-          const approveFolderIds = getFolderSyncReady(snapshot.inputs, selected)
-            .filter(
-              ({ folderId, workspaceId }) =>
-                !settings ||
-                folderId === reapproveFolderId ||
-                savedAssignments.get(folderId) !== workspaceId,
+      {...(snapshot && {
+        seed: snapshot.saved,
+        confirmation: {
+          revision: snapshot.revision,
+          available: snapshot.availability === "ready",
+          needsApprovalIds: snapshot.needsApprovalIds,
+          save: async (draft, expectedRevision, reapproveFolderId) => {
+            const selected = omitRedundantWorktreeReviews(
+              snapshot.inputs,
+              draft,
+              snapshot.saved.reviewedIds,
             )
-            .map(({ folderId }) => folderId)
-          onStart?.()
-          const pendingSave = port.save(binding, {
-            expectedRevision,
-            mode: settings ? "settings" : "onboarding",
-            selection: { roots, assignments, excludedIds, reviewedIds },
-            assignments: getReviewedFolderAssignments(snapshot.inputs, selected),
-            approveFolderIds,
-          })
-          const recoverStart = async () => {
-            if (settings) return false
-            const durable = await port.readStatus(binding).catch(() => null)
-            if (
-              !durable?.onboardingComplete ||
-              durable.savedRevision < savedFolderRevision(expectedRevision)
+            const { roots, assignments, excludedIds, reviewedIds = [] } = selected
+            const savedDraft = createFolderSyncDraft(snapshot.inputs, snapshot.saved)
+            const savedAssignments = new Map(
+              getReviewedFolderAssignments(snapshot.inputs, savedDraft).map(
+                ({ folderId, workspaceId }) => [folderId, workspaceId],
+              ),
             )
-              return false
-            onStarted?.()
-            return true
-          }
-          const result = await pendingSave.catch(async (error: unknown) => {
-            if (await recoverStart()) return null
-            throw error
-          })
-          if (result === null || (result.outcome === "conflict" && (await recoverStart())))
-            return { revision: expectedRevision, saved: snapshot.saved }
-          if (result.outcome === "conflict") {
-            await reader.refresh()
-            return {
-              message: "Saved folder choices changed. Reload them before saving.",
-              conflict: true,
+            const approveFolderIds = getFolderSyncReady(snapshot.inputs, selected)
+              .filter(
+                ({ folderId, workspaceId }) =>
+                  !settings ||
+                  folderId === reapproveFolderId ||
+                  savedAssignments.get(folderId) !== workspaceId,
+              )
+              .map(({ folderId }) => folderId)
+            const reviewed = new Set(reviewedIds)
+            const replacedCheckoutApprovals = Object.fromEntries(
+              Object.entries(draft.replacedCheckoutApprovals ?? {}).filter(
+                ([old, replacement]) => !reviewed.has(old) && reviewed.has(replacement),
+              ),
+            )
+            onStart?.()
+            const pendingSave = port.save(binding, {
+              expectedRevision,
+              mode: settings ? "settings" : "onboarding",
+              selection: { roots, assignments, excludedIds, reviewedIds },
+              assignments: getReviewedFolderAssignments(snapshot.inputs, selected),
+              approveFolderIds,
+              ...(Object.keys(replacedCheckoutApprovals).length > 0 && {
+                replacedCheckoutApprovals,
+              }),
+            })
+            const recoverStart = async () => {
+              if (settings) return false
+              const durable = await port.readStatus(binding).catch(() => null)
+              if (
+                !durable?.onboardingComplete ||
+                durable.savedRevision < savedFolderRevision(expectedRevision)
+              )
+                return false
+              onStarted?.()
+              return true
             }
-          }
-          if (result.outcome === "blocked") {
-            await reader.refresh()
-            return { message: unavailableMessage[result.reason] }
-          }
-          reader.commit(result.revision, result.saved)
-          statusReader.refresh()
-          onStarted?.()
-          return { revision: result.revision, saved: result.saved }
+            const result = await pendingSave.catch(async (error: unknown) => {
+              if (await recoverStart()) return null
+              throw error
+            })
+            if (result === null || (result.outcome === "conflict" && (await recoverStart())))
+              return { revision: expectedRevision, saved: snapshot.saved }
+            if (result.outcome === "conflict") {
+              await reader.refresh()
+              return {
+                message: "Saved folder choices changed. Reload them before saving.",
+                conflict: true,
+              }
+            }
+            if (result.outcome === "blocked") {
+              await reader.refresh()
+              return { message: unavailableMessage[result.reason] }
+            }
+            reader.commit(result.revision, result.saved)
+            statusReader.refresh()
+            onStarted?.()
+            return { revision: result.revision, saved: result.saved }
+          },
         },
-      }}
+      })}
       actions={{
         pickFolder: async () => {
           const current = reader.folderActionIsCurrent()
@@ -612,7 +611,9 @@ export function CloudFolderSyncHost({
     <>
       {account}
       {uploadControls}
-      {wrapEditor ? wrapEditor(editor) : editor}
+      {wrapEditor
+        ? wrapEditor(<div aria-busy={(!snapshot && !failed) || undefined}>{editor}</div>)
+        : editor}
     </>
   )
 }

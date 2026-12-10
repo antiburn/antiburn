@@ -21,6 +21,24 @@ pub(crate) struct Confirmation {
     pub(super) selection: Selection,
     pub(super) assignments: Vec<Assignment>,
     pub(super) approve_folder_ids: Vec<String>,
+    #[serde(default)]
+    pub(super) replaced_checkout_approvals: BTreeMap<String, String>,
+}
+
+impl Confirmation {
+    /// Revoke an old checkout only if the new approval covers the same verified fetch origin.
+    pub(super) fn replacement_origins_match(
+        &self,
+        origins: &BTreeMap<String, RepositoryId>,
+    ) -> bool {
+        self.replaced_checkout_approvals
+            .iter()
+            .all(|(old, replacement)| {
+                origins
+                    .get(old)
+                    .is_some_and(|origin| origins.get(replacement) == Some(origin))
+            })
+    }
 }
 
 #[derive(Deserialize)]
@@ -78,6 +96,7 @@ pub(super) fn verify(
         selection.excluded_ids.len(),
         request.assignments.len(),
         request.approve_folder_ids.len(),
+        request.replaced_checkout_approvals.len(),
     ]
     .into_iter()
     .any(|count| count > MAX_CHOICES)
@@ -162,6 +181,17 @@ pub(super) fn verify(
     }) || (matches!(request.mode, Mode::Onboarding) && approvals.is_empty())
     {
         return Err("Choose a folder that is ready to sync.");
+    }
+    if request
+        .replaced_checkout_approvals
+        .iter()
+        .any(|(old, replacement)| {
+            selection.reviewed_ids.contains(old)
+                || !folders.contains_key(old)
+                || !approvals.contains(replacement)
+        })
+    {
+        return Err("The repository choices changed. Review them before saving.");
     }
     Ok(approvals)
 }
