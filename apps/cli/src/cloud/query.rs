@@ -314,6 +314,8 @@ pub(crate) enum SelectionSummary {
         sessions: String,
         recorded_authors: Option<String>,
         sessions_with_usage: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sessions_with_complete_usage: Option<String>,
         sessions_missing_index: String,
         input_uncached: Option<String>,
         output: Option<String>,
