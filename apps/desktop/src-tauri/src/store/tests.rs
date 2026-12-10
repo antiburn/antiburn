@@ -19,6 +19,7 @@ mod reconcile_tests;
 mod remediation_tests;
 mod resume_tests;
 mod revision_tests;
+mod session_source_format_integration_tests;
 mod session_write_tests;
 mod settings_tests;
 mod turn_row_tests;

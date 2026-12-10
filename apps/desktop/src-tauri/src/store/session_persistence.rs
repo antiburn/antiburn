@@ -420,11 +420,21 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
         None => allocate_incarnation_in(connection)?,
     };
     let now = now_rfc3339();
-    let source_format = selected_source::stored_native_opencode_format(
-        &record.key,
-        &record.source_kind,
-        &record.source_label,
-    )
+    let source_format = match (
+        record.key.environment_key.as_str(),
+        record.source_kind.as_str(),
+        &record.wsl_distro,
+    ) {
+        ("native", "file", None) => antiburn_local::analysis::SourceFormat::indexed_jsonl(
+            &record.key.agent,
+            Path::new(&record.source_label),
+        ),
+        _ => selected_source::stored_native_opencode_format(
+            &record.key,
+            &record.source_kind,
+            &record.source_label,
+        ),
+    }
     .map(|format| serde_json::to_string(&format))
     .transpose()?;
     connection.execute(

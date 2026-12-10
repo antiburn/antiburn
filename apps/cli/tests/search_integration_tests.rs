@@ -4,7 +4,7 @@ use std::{
     process::{Command, Output},
 };
 
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -181,7 +181,6 @@ fn local_get_uses_the_exact_indexed_source_and_escapes_captured_text() {
         [path.to_str().unwrap()],
     )
     .unwrap();
-    drop(db);
     let get = |args: &[&str]| fixture.get("example-shared", args);
     let ambiguous = get(&["--json"]);
     assert!(!ambiguous.status.success());
@@ -246,10 +245,25 @@ fn local_get_uses_the_exact_indexed_source_and_escapes_captured_text() {
             .contains("cannot read this local session environment")
     );
     assert!(downstream.stdout.is_empty());
-    let unsupported = get(&["--agent", "codex", "--environment", "native"]);
-    assert_eq!(unsupported.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&unsupported.stderr).contains("format is not supported"));
-    assert!(unsupported.stdout.is_empty());
+    for (kind, label, format) in [
+        ("file", "", None),
+        ("file", path.to_str().unwrap(), Some("malformed")),
+        ("file", path.to_str().unwrap(), Some(r#""unknown_format""#)),
+        ("file", path.to_str().unwrap(), Some("null")),
+        ("file", path.to_str().unwrap(), Some(r#""claude_jsonl""#)),
+        ("inline", path.to_str().unwrap(), None),
+    ] {
+        db.execute(
+            "UPDATE session SET source_kind=?1, source_label=?2, source_format=?3
+             WHERE session_id='example-shared' AND environment_key='native' AND agent='codex'",
+            params![kind, label, format],
+        )
+        .unwrap();
+        let unsupported = get(&["--agent", "codex", "--environment", "native"]);
+        assert_eq!(unsupported.status.code(), Some(1), "{kind}, {format:?}");
+        assert!(String::from_utf8_lossy(&unsupported.stderr).contains("format is not supported"));
+        assert!(unsupported.stdout.is_empty());
+    }
 
     fs::remove_file(&path).unwrap();
     let missing = get(&["--agent", "claude-code", "--environment", "native"]);
@@ -364,6 +378,14 @@ fn local_get_does_not_label_unattributed_text_as_user_text() {
 fn local_get_uses_each_supported_jsonl_reader() {
     for (agent, format, source) in [
         (
+            "claude-code",
+            "claude_jsonl",
+            concat!(
+                r#"{"type":"user","sessionId":"plain-id","uuid":"first","parentUuid":null,"message":{"role":"user","content":"Synthetic question."}}"#,
+                "\n",
+            ),
+        ),
+        (
             "codex",
             "codex_rollout_jsonl",
             concat!(
@@ -396,24 +418,70 @@ fn local_get_uses_each_supported_jsonl_reader() {
         fixture.create_database();
         let path = fixture.root.path().join("plain-id.jsonl");
         fs::write(&path, source).unwrap();
-        Connection::open(&fixture.database)
-            .unwrap()
-            .execute(
+        let db = Connection::open(&fixture.database).unwrap();
+        for stored_format in [Some(json!(format).to_string()), None] {
+            db.execute(
                 "UPDATE session SET agent=?1, source_label=?2, source_format=?3 WHERE session_id='plain-id'",
-                [agent, path.to_str().unwrap(), &json!(format).to_string()],
+                params![agent, path.to_str().unwrap(), stored_format],
             )
             .unwrap();
-        let output = fixture.get("plain-id", &["--source", "local", "--json"]);
-        assert!(
-            output.status.success(),
-            "{agent}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(document["document"]["header"]["agent"]["name"], agent);
+            let output = fixture.get("plain-id", &["--source", "local", "--json"]);
+            assert!(
+                output.status.success(),
+                "{agent}, {stored_format:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(document["document"]["header"]["agent"]["name"], agent);
+            assert_eq!(
+                document["document"]["messages"][0]["parts"][0]["text"],
+                "Synthetic question."
+            );
+        }
+    }
+}
+
+#[test]
+fn local_get_reports_unavailable_claude_transcripts() {
+    let fixture = Fixture::new();
+    fixture.create_database();
+    let db = Connection::open(&fixture.database).unwrap();
+    let path = fixture.root.path().join("plain-id.jsonl");
+    fs::write(
+        &path,
+        r#"{"type":"user","sessionId":"plain-id","uuid":"first","parentUuid":null,"message":{"role":"user","content":"Synthetic question."}}"#,
+    )
+    .unwrap();
+    for (label, expected) in [
+        (
+            "claude-desktop:synthetic.json",
+            "the Claude transcript is unavailable for this indexed session",
+        ),
+        (
+            "claude-fork-job:plain-id",
+            "the Claude transcript is unavailable for this indexed session",
+        ),
+        (
+            "claude-fork-job:different-id",
+            "this local session source format is not supported by get",
+        ),
+        (
+            path.to_str().unwrap(),
+            "this local session source format is not supported by get",
+        ),
+    ] {
+        db.execute(
+            "UPDATE session SET agent='claude-code', source_kind='inline', source_label=?1
+             WHERE session_id='plain-id'",
+            [label],
+        )
+        .unwrap();
+        let output = fixture.get("plain-id", &["--json"]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
         assert_eq!(
-            document["document"]["messages"][0]["parts"][0]["text"],
-            "Synthetic question."
+            String::from_utf8_lossy(&output.stderr),
+            format!("antiburn: {expected}\n")
         );
     }
 }
