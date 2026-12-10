@@ -1,5 +1,8 @@
 //! Exact CLI transcripts admitted by same-session chat metadata.
 
+#[path = "../activity/cursor_cli.rs"]
+mod activity;
+
 use super::safe_id;
 use crate::directory::{Directory, EntryKind};
 use crate::filesystem::same_source;
@@ -40,6 +43,15 @@ struct ChatMetadata {
     schema_version: u32,
     has_conversation: bool,
     cwd: String,
+    #[serde(default)]
+    updated_at_ms: serde_json::Value,
+}
+
+#[derive(PartialEq, Eq)]
+struct ChatProof {
+    workspace: String,
+    project: ProjectEvidence,
+    updated_at: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -135,7 +147,7 @@ impl CliRoot {
         if directory.kind(&format!("{id}.jsonl"))? != EntryKind::File {
             return Err(Error::InvalidSource);
         }
-        let Some((metadata_workspace, _)) = self.metadata(id, limits, deadline)? else {
+        let Some(proof) = self.metadata(id, limits, deadline)? else {
             return Ok(None);
         };
         Ok(Some(CliSource {
@@ -143,18 +155,13 @@ impl CliRoot {
             id: id.into(),
             root: self.clone(),
             directory: Arc::new(directory),
-            metadata_workspace,
+            metadata_workspace: proof.workspace,
         }))
     }
 
     /// Only an exact metadata filename in one matching session path can prove CWD.
     /// A supported sidecar without a conversation is not an inspection failure.
-    fn metadata(
-        &self,
-        id: &str,
-        limits: &Limits,
-        deadline: Instant,
-    ) -> Result<Option<(String, ProjectEvidence)>> {
+    fn metadata(&self, id: &str, limits: &Limits, deadline: Instant) -> Result<Option<ChatProof>> {
         let mut matched = None;
         for name in self.chats.source_names(limits.discovery_entries)? {
             check_deadline(deadline)?;
@@ -224,7 +231,14 @@ impl CliRoot {
             return Err(Error::SourceChanged);
         }
         self.verify_unique_transcript(id, limits, deadline)?;
-        Ok(Some((name, evidence)))
+        Ok(Some(ChatProof {
+            workspace: name,
+            project: evidence,
+            updated_at: metadata
+                .updated_at_ms
+                .as_i64()
+                .and_then(crate::activity::unix_millis),
+        }))
     }
 
     /// A copied transcript with the same ID in another project cannot inherit its CWD.
@@ -266,14 +280,19 @@ impl CliSource {
         limits: &Limits,
         deadline: Instant,
     ) -> Result<ProjectEvidence> {
-        let (workspace, evidence) = self
+        Ok(self.chat_proof(limits, deadline)?.project)
+    }
+
+    /// Recheck the sidecar's workspace binding before using any of its fields.
+    fn chat_proof(&self, limits: &Limits, deadline: Instant) -> Result<ChatProof> {
+        let proof = self
             .root
             .metadata(&self.id, limits, deadline)?
             .ok_or(Error::UnsupportedSource)?;
-        if workspace != self.metadata_workspace {
+        if proof.workspace != self.metadata_workspace {
             return Err(Error::SourceChanged);
         }
-        Ok(evidence)
+        Ok(proof)
     }
 
     /// Open and bound the exact file before reservation. This reads no payload.

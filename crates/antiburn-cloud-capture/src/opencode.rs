@@ -7,6 +7,8 @@
 //! UI or async runtime threads.
 //! See `docs/cloud/opencode.md` for supported source shapes and limits.
 
+#[path = "activity/opencode.rs"]
+mod activity;
 mod references;
 mod selection;
 

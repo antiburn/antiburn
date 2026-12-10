@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The native source contract used by a candidate, not an installed agent version.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum CaptureSourceKind {
     /// An exact Claude JSONL file with its optional owned child companion.
     ClaudeJsonl,
@@ -26,6 +28,20 @@ pub enum CaptureSourceKind {
     CursorIdeComposer,
     /// Exact Cursor CLI JSONL with a separately proved project sidecar.
     CursorCliAgentJsonl,
+}
+
+impl CaptureSourceKind {
+    /// Public reservation names for this source contract.
+    pub fn upload_names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::ClaudeJsonl => ("claude-code", "ClaudeJsonl"),
+            Self::CodexJsonl => ("codex", "CodexJsonl"),
+            Self::PiJsonl => ("pi", "PiJsonl"),
+            Self::OpenCodeSqliteV2 => ("opencode", "OpenCodeSqliteV2"),
+            Self::CursorIdeComposer => ("cursor", "CursorIdeComposer"),
+            Self::CursorCliAgentJsonl => ("cursor", "CursorCliAgentJsonl"),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +86,38 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// Bind a queued selection to its current file generation or its measured
+    /// SQLite export digest. SQLite requires a previously admitted project.
+    /// Capture compares the same generation or digest against its own pins.
+    pub fn capture_version(&mut self, limits: &Limits) -> Result<String> {
+        let pins = match &self.source {
+            CandidateSource::Claude(source) => {
+                let mut pins = vec![source.directory.source_file(&source.filename)?.metadata()?];
+                if let Some(name) = &source.companion {
+                    pins.push(source.directory.source_file(name)?.metadata()?);
+                }
+                pins
+            }
+            CandidateSource::Codex(source, _) | CandidateSource::Pi(source) => {
+                vec![source.pin(limits)?.1]
+            }
+            #[cfg(unix)]
+            CandidateSource::Cursor(source)
+                if source.kind() == CaptureSourceKind::CursorCliAgentJsonl =>
+            {
+                let pin = source.pin(limits)?.ok_or(Error::InvalidSource)?;
+                vec![pin.metadata().clone()]
+            }
+            #[cfg(unix)]
+            CandidateSource::OpenCode(_) | CandidateSource::Cursor(_) => {
+                return self
+                    .measure_sqlite_export(limits, None)
+                    .map(|(digest, _)| digest);
+            }
+        };
+        crate::file_generation_key(&pins)
+    }
+
     /// Return the device-local key to use in [`crate::CaptureIdentity`].
     ///
     /// Hosts must first call [`Self::in_source_scope`] to separate accounts and

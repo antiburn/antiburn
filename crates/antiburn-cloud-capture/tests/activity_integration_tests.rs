@@ -1,0 +1,395 @@
+#![cfg(all(unix, feature = "cloud"))]
+
+use antiburn_cloud_capture::{
+    Candidate, CaptureSourceKind, Error, Limits, activity::ActivityEvidence, reopen_claude,
+    reopen_codex, reopen_cursor_cli, reopen_cursor_ide, reopen_opencode, reopen_pi,
+};
+use rusqlite::Connection;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[path = "../../../fixtures/cloud/six-routes/materialize.rs"]
+mod fixtures;
+
+const PACKAGE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/cloud/six-routes/"
+);
+const JANUARY_FIRST: i64 = 1_767_225_600_000;
+
+fn verified(candidate: &Candidate) -> (i64, String) {
+    match candidate.activity_evidence(&Limits::default()).unwrap() {
+        ActivityEvidence::Verified {
+            latest_unix_millis,
+            fingerprint,
+        } => (latest_unix_millis, fingerprint),
+        ActivityEvidence::Unknown => panic!("missing activity time"),
+    }
+}
+
+fn append(path: &Path, content: &str) {
+    fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(content.as_bytes())
+        .unwrap();
+}
+
+fn materialize(kind: CaptureSourceKind) -> (tempfile::TempDir, PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+    let source = fixtures::materialize(Path::new(PACKAGE), &root, &project, kind);
+    (directory, source)
+}
+
+#[test]
+fn claude_owns_root_and_child_events_independently() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().canonicalize().unwrap();
+    let child_dir = project.join("root/subagents");
+    fs::create_dir_all(&child_dir).unwrap();
+    let root_file = project.join("root.jsonl");
+    let child_file = child_dir.join("agent-worker.jsonl");
+    let first = r#"{"sessionId":"root","type":"user","uuid":"one","timestamp":"2026-01-01T00:00:01Z","message":{"content":"request"}}"#;
+    let worker = r#"{"sessionId":"root","agentId":"worker","isSidechain":true,"type":"assistant","uuid":"work","timestamp":"2026-01-01T00:00:09Z","message":{"content":"child"}}"#;
+    fs::write(&root_file, format!("{first}\n{worker}\n")).unwrap();
+    fs::write(&child_file, format!("{worker}\n")).unwrap();
+    fs::write(
+        child_dir.join("agent-worker.meta.json"),
+        r#"{"timestamp":"2026-01-01T00:00:51Z"}"#,
+    )
+    .unwrap();
+    let limits = Limits::default();
+    let root = reopen_claude(&project, "root", None, &limits).unwrap();
+    let child = reopen_claude(&project, "root", Some("worker"), &limits).unwrap();
+    let first_activity = verified(&root);
+    assert_eq!(first_activity.0, JANUARY_FIRST + 1_000);
+    assert_eq!(verified(&child).0, JANUARY_FIRST + 9_000);
+
+    let replay = first
+        .replace("\"root\"", "\"another-session\"")
+        .replace("01Z", "49Z");
+    fs::write(
+        &root_file,
+        format!(
+            "{}\n{worker}\n{replay}\n",
+            first.replace(
+                r#""content":"request""#,
+                r#""usage":14, "content":"request""#
+            )
+        ),
+    )
+    .unwrap();
+    assert_eq!(verified(&root), first_activity);
+    let second = first.replace("\"one\"", "\"two\"");
+    append(&root_file, &format!("{second}\n"));
+    let next_activity = verified(&root);
+    assert_eq!(next_activity.0, first_activity.0);
+    assert_ne!(next_activity.1, first_activity.1);
+}
+
+#[test]
+fn claude_does_not_use_partial_or_undated_records_as_recent_activity() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().canonicalize().unwrap();
+    let path = project.join("root.jsonl");
+    fs::write(
+        &path,
+        "{\"sessionId\":\"root\",\"type\":\"user\",\"uuid\":\"one\",\"message\":{\"content\":\"untimed\"}}\n",
+    )
+    .unwrap();
+    let root = reopen_claude(&project, "root", None, &Limits::default()).unwrap();
+    assert_eq!(
+        root.activity_evidence(&Limits::default()).unwrap(),
+        ActivityEvidence::Unknown
+    );
+    let small = Limits {
+        source_bytes: 32,
+        ..Limits::default()
+    };
+    assert!(matches!(root.activity_evidence(&small), Err(Error::Limit)));
+    append(&path, "{\"sessionId\":\"root\"");
+    assert!(matches!(
+        root.activity_evidence(&Limits::default()),
+        Err(Error::InvalidSource)
+    ));
+}
+
+#[test]
+fn codex_uses_owned_rollout_items_and_pi_uses_branch_messages() {
+    let limits = Limits::default();
+    let (_codex, root) = materialize(CaptureSourceKind::CodexJsonl);
+    let id = "019b76da-a801-7000-8000-000000000002";
+    let path = root.join(format!("2026/01/01/rollout-2026-01-01T00-00-00-{id}.jsonl"));
+    let codex = reopen_codex(&path, id, &limits).unwrap();
+    let first = verified(&codex);
+    assert_eq!(first.0, JANUARY_FIRST + 2_000);
+    append(
+        &path,
+        concat!(
+            "{\"type\":\"session_meta\",\"timestamp\":\"2026-01-01T01:00:00Z\",\"payload\":{\"id\":\"parent\"}}\n",
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-01-01T01:00:01Z\",\"payload\":{\"type\":\"token_count\"}}\n",
+        ),
+    );
+    assert_eq!(verified(&codex), first);
+
+    let (_pi, root) = materialize(CaptureSourceKind::PiJsonl);
+    let path = root.join("2026-01-01T00-00-00-000Z_synthetic-pi-session.jsonl");
+    let pi = reopen_pi(&path, "synthetic-pi-session", &limits).unwrap();
+    let first = verified(&pi);
+    assert_eq!(first.0, JANUARY_FIRST + 4_000);
+    append(
+        &path,
+        "{\"type\":\"session_info\",\"timestamp\":\"2026-01-01T00:59:00Z\",\"id\":\"new-title\",\"name\":\"Metadata update\"}\n",
+    );
+    assert_eq!(verified(&pi), first);
+
+    let journal = fs::read_to_string(&path).unwrap();
+    fs::write(
+        path,
+        journal.replacen(
+            r#""version":3"#,
+            r#""version":3,"parentSession":"parent.jsonl""#,
+            1,
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        pi.activity_evidence(&limits).unwrap(),
+        ActivityEvidence::Unknown
+    );
+}
+
+#[test]
+fn opencode_activity_uses_message_owner_and_ignores_wal_and_extras() {
+    let (_directory, path) = materialize(CaptureSourceKind::OpenCodeSqliteV2);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE global_state (note TEXT);")
+        .unwrap();
+    let limits = Limits::default();
+    let candidate = reopen_opencode(&path, "synthetic-opencode-session", &limits).unwrap();
+    let first = verified(&candidate);
+    assert_eq!(first.0, 2);
+    db.execute_batch(
+        "UPDATE session_v2 SET time_updated = 670, title = 'changed';
+         UPDATE session_message SET time_updated = 680 WHERE session_id = 'synthetic-opencode-parent';
+         UPDATE session_message SET data = json_set(data, '$.time.completed', 680, '$.metadata.new', 1)
+           WHERE id = 'synthetic-msg-2';
+         UPDATE session_inbox SET time_created = 690;
+         UPDATE blob_v2 SET time_updated = 700;
+         INSERT INTO global_state VALUES ('unrelated new WAL frame');",
+    )
+    .unwrap();
+    assert_eq!(verified(&candidate), first);
+    db.execute_batch(
+        "INSERT INTO session_message VALUES
+           ('synthetic-msg-3', 'synthetic-opencode-session', 'user', 3, 2, 2, '{\"text\":\"next\"}');",
+    )
+    .unwrap();
+    let next = verified(&candidate);
+    assert_eq!(next.0, first.0);
+    assert_ne!(next.1, first.1);
+}
+
+#[test]
+fn opencode_split_parts_need_both_exact_owners() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap().join("opencode.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("../../../fixtures/cloud/opencode/current.sql"))
+        .unwrap();
+    let candidate = reopen_opencode(&path, "ses_main", &Limits::default()).unwrap();
+    let first = verified(&candidate);
+    assert_eq!(first.0, 142);
+    db.execute_batch(
+        "INSERT INTO session_part
+           VALUES ('msg_child', 'ses_main', 0, 'text', NULL, 777, 777, '{\"text\":\"not owned\"}');
+         UPDATE session_message SET data = json_set(data, '$.content[1].time.completed', 33)
+           WHERE id = 'msg_inline';",
+    )
+    .unwrap();
+    assert_eq!(verified(&candidate), first);
+    db.execute_batch(
+        "UPDATE session_part SET time_updated = 200, data = json_set(data, '$.text', 'updated')
+           WHERE message_id = 'msg_split' AND ordinal = 0;",
+    )
+    .unwrap();
+    let next = verified(&candidate);
+    assert_eq!(next.0, 200);
+    assert_ne!(next.1, first.1);
+}
+
+#[test]
+fn opencode_inline_tool_changes_count_as_activity() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap().join("opencode.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("../../../fixtures/cloud/opencode/current.sql"))
+        .unwrap();
+    let candidate = reopen_opencode(&path, "ses_main", &Limits::default()).unwrap();
+    let mut previous = verified(&candidate);
+    for (field, value) in [
+        ("input", r#"{"time":"tool input"}"#),
+        ("content", r#"[{"type":"text","text":"new output"}]"#),
+        ("status", r#""failed""#),
+    ] {
+        db.execute(
+            "UPDATE session_message SET data = json_set(data, ?1, json(?2)) WHERE id = 'msg_inline'",
+            [format!("$.content[1].state.{field}").as_str(), value],
+        )
+        .unwrap();
+        let current = verified(&candidate);
+        assert_eq!(current.0, previous.0);
+        assert_ne!(current.1, previous.1);
+        previous = current;
+    }
+}
+
+#[test]
+fn cursor_cli_uses_the_bound_sidecar_date_and_conversation_fingerprint() {
+    let (_directory, root) = materialize(CaptureSourceKind::CursorCliAgentJsonl);
+    let id = fixtures::CURSOR_CLI_SESSION_ID;
+    let cli = reopen_cursor_cli(&root, id, &Limits::default()).unwrap();
+    let first = verified(&cli);
+    assert_eq!(first.0, JANUARY_FIRST + 1_000);
+    append(
+        cli.source_path(),
+        "{\"type\":\"status\",\"status\":\"idle\",\"timestamp\":\"2026-01-01T01:00:00Z\"}\n",
+    );
+    assert_eq!(verified(&cli), first);
+    append(
+        cli.source_path(),
+        "{\"role\":\"user\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Same time\"}]}}\n",
+    );
+    let next = verified(&cli);
+    assert_eq!(next.0, first.0);
+    assert_ne!(next.1, first.1);
+
+    let chats = root.ancestors().nth(3).unwrap().join("chats");
+    let workspace = fs::read_dir(chats).unwrap().next().unwrap().unwrap().path();
+    let sidecar = workspace.join(id).join("meta.json");
+    let content = fs::read_to_string(&sidecar).unwrap();
+    fs::write(
+        &sidecar,
+        content.replace("\"updatedAtMs\":1767225601000", "\"updatedAtMs\":null"),
+    )
+    .unwrap();
+    assert_eq!(
+        cli.activity_evidence(&Limits::default()).unwrap(),
+        ActivityEvidence::Unknown
+    );
+}
+
+#[test]
+fn cursor_ide_fingerprints_referenced_bubbles_and_checks_their_identity() {
+    let (_directory, root) = materialize(CaptureSourceKind::CursorIdeComposer);
+    let limits = Limits::default();
+    let composer = reopen_cursor_ide(&root, "synthetic-ide-composer", &limits).unwrap();
+    assert_eq!(
+        composer.activity_evidence(&limits).unwrap(),
+        ActivityEvidence::Unknown
+    );
+    let db = Connection::open(composer.source_path()).unwrap();
+    db.execute_batch(
+        "UPDATE cursorDiskKV
+           SET value = json_set(value, '$.lastUpdatedAt', 1767225605000)
+           WHERE key = 'composerData:synthetic-ide-composer';",
+    )
+    .unwrap();
+    let first = verified(&composer);
+    assert_eq!(first.0, JANUARY_FIRST + 5_000);
+    db.execute_batch(
+        "UPDATE cursorDiskKV SET value = json_set(value, '$.name', 'new title')
+           WHERE key = 'composerData:synthetic-ide-composer';
+         UPDATE cursorDiskKV SET value = 'new unreferenced content'
+           WHERE key = 'bubbleId:synthetic-ide-composer:unreferenced';
+         UPDATE cursorDiskKV SET value = json_set(value, '$.metadata', json_object('count', 3))
+           WHERE key = 'bubbleId:synthetic-ide-composer:synthetic-user';",
+    )
+    .unwrap();
+    assert_eq!(verified(&composer), first);
+    db.execute_batch(
+        "UPDATE cursorDiskKV SET value = json_set(value, '$.text', 'new activity')
+           WHERE key = 'bubbleId:synthetic-ide-composer:synthetic-user';",
+    )
+    .unwrap();
+    assert_ne!(verified(&composer).1, first.1);
+    db.execute_batch(
+        "UPDATE cursorDiskKV SET value = json_set(value, '$.bubbleId', 'another-bubble')
+           WHERE key = 'bubbleId:synthetic-ide-composer:synthetic-user';",
+    )
+    .unwrap();
+    assert!(composer.activity_evidence(&limits).is_err());
+}
+
+#[test]
+fn cursor_desktop_uses_exact_chunked_headers() {
+    let (_directory, root) = materialize(CaptureSourceKind::CursorIdeComposer);
+    let global = root
+        .ancestors()
+        .nth(2)
+        .unwrap()
+        .join("globalStorage/state.vscdb");
+    let db = Connection::open(global).unwrap();
+    db.execute_batch(include_str!(
+        "../../../fixtures/cloud/cursor/ide-chunked.sql"
+    ))
+    .unwrap();
+    let composer = reopen_cursor_ide(&root, "synthetic-chunked", &Limits::default()).unwrap();
+    db.execute_batch(
+        "UPDATE cursorDiskKV SET value = json_set(value, '$.createdAt', '2026-01-01t00:00:13.12345678901z')
+           WHERE key LIKE 'bubbleId:synthetic-chunked:%';",
+    )
+    .unwrap();
+    let first = verified(&composer);
+    assert_eq!(first.0, JANUARY_FIRST + 13_123);
+    db.execute_batch(
+        "UPDATE cursorDiskKV SET value = json_set(value, '$.headerLog.generation', 'later-generation')
+           WHERE key = 'composerData:synthetic-chunked';",
+    )
+    .unwrap();
+    assert_eq!(verified(&composer), first);
+    db.execute_batch(
+        "DELETE FROM cursorDiskKV WHERE key = 'composerConvHeaders:synthetic-chunked:000001';",
+    )
+    .unwrap();
+    assert!(composer.activity_evidence(&Limits::default()).is_err());
+}
+
+#[test]
+fn cursor_proofs_bound_the_utf8_length_of_utf16_text() {
+    let (_directory, root) = materialize(CaptureSourceKind::CursorIdeComposer);
+    let global = root
+        .ancestors()
+        .nth(2)
+        .unwrap()
+        .join("globalStorage/state.vscdb");
+    fs::remove_file(&global).unwrap();
+    let db = Connection::open(global).unwrap();
+    db.execute_batch("PRAGMA encoding = 'UTF-16le'; CREATE TABLE cursorDiskKV (key TEXT, value);")
+        .unwrap();
+    db.execute_batch(include_str!(
+        "../../../fixtures/cloud/cursor/ide-chunked.sql"
+    ))
+    .unwrap();
+    db.execute(
+        "UPDATE cursorDiskKV SET value = json_set(value, '$.text', ?1)
+         WHERE key = 'bubbleId:synthetic-chunked:z-user'",
+        ["界".repeat(1_000)],
+    )
+    .unwrap();
+    let composer = reopen_cursor_ide(&root, "synthetic-chunked", &Limits::default()).unwrap();
+    assert!(composer.activity_evidence(&Limits::default()).is_ok());
+    let limits = Limits {
+        source_bytes: 2_500,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        composer.activity_evidence(&limits),
+        Err(Error::Limit)
+    ));
+}

@@ -15,6 +15,8 @@
 //! `Spool::acknowledge_accepted`. Stopping an executor never cancels its entries.
 
 #[cfg(feature = "cloud")]
+pub mod activity;
+#[cfg(feature = "cloud")]
 mod codex;
 #[cfg(feature = "cloud")]
 mod contract;
@@ -38,6 +40,8 @@ mod pi;
 mod project;
 #[cfg(feature = "cloud")]
 mod protocol;
+#[cfg(feature = "cloud")]
+mod provider;
 #[cfg(feature = "cloud")]
 mod spool;
 #[cfg(all(feature = "cloud", unix))]
@@ -73,4 +77,6 @@ pub use pi::reopen_pi;
 #[cfg(feature = "cloud")]
 pub use project::{PROJECT_RECORD_BYTES, ProjectEvidence, ProjectSelection};
 #[cfg(feature = "cloud")]
-pub use spool::Spool;
+pub use provider::{BuiltinProvider, CaptureProvider, SourceLocator};
+#[cfg(feature = "cloud")]
+pub use spool::{ConcurrentSpool, Spool, SpoolClaim};

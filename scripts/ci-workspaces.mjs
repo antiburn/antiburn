@@ -119,6 +119,12 @@ export const WORKSPACES = [
     group: "engine",
     dependsOn: ["engine"],
   },
+  {
+    id: "cloud-sync",
+    directory: "crates/antiburn-cloud-sync",
+    group: "engine",
+    dependsOn: ["cloud-capture", "engine"],
+  },
 ];
 
 /** The workspace with the longest directory that contains `file`, or null. */

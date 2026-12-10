@@ -42,6 +42,48 @@ not authorize capture. Cloud content consent does not authorize model-provider
 requests. Enabling this library does not connect the desktop to a capture or
 upload transport; the desktop host owns that integration.
 
+## Standalone sync worker
+
+[`antiburn-cloud-sync`](../../crates/antiburn-cloud-sync) runs approved deliveries
+with SQLite, the capture spool, and Tokio HTTP. It also requires the explicit
+`cloud` feature. It can run without Tauri or a local session index. Desktop still
+uses its existing worker.
+
+The host supplies exact source locators, verified activity in Unix milliseconds,
+the matching approval IDs, and current account and source access. The worker
+keeps one delivery per owned activity and destination. It reopens a source by
+format, checks its selected version and folder permission, and verifies both again
+against the capture input. The current export path requires owned CWD evidence
+and an approved folder. Source access alone grants no upload consent.
+
+The delivery queue admits up to 64 selections and 1 MiB of encoded data per
+transaction. Each free lane takes its newest ready delivery across workspaces.
+One export lane creates spool bytes. Two other lanes can send parts for distinct
+saved captures. They stream the checked gzip files over HTTP. A slow PUT does
+not hold the SQLite write lock or block source export. All lanes share the
+existing spool quota and owner lock.
+
+The worker saves the exact reservation request before dispatch. After a lost
+reply it uses the same ID and body. It saves verified integrity acceptance and
+byte counts in SQLite before it releases the spool record and chunks. A restart
+can finish that commit from the spool receipt without access to the source.
+
+An HTTP 403 from the capture API saves a 60 to 300 second wait for new claims
+at the same service, account, and destination. It does not block local receipt
+release or other destinations. HTTP 429 and server errors can extend one
+delivery's retry delay with a `Retry-After` hint bounded to 1 to 300 seconds.
+These waits survive a worker restart.
+
+The Unix loopback tests cover eight receipts: Claude Code root and child, Codex,
+Pi, OpenCode V2, Cursor CLI, Cursor IDE inline composer, and Cursor Desktop
+chunked composer. The two Cursor composer cases use separate workspace and global
+stores with the same `CursorIdeComposer` format. Synthetic cases establish the
+supported layouts; they do not verify installed application stores or service access.
+
+```sh
+cargo nextest run --manifest-path crates/antiburn-cloud-sync/Cargo.toml --locked --features cloud
+```
+
 ## Source ownership and capture
 
 Discovery accepts one explicitly authorized source: a Claude `projects/<project>`
@@ -582,11 +624,13 @@ Completion uses a later step after required uploads are confirmed. The host can
 round-robin pending captures and keep uncaptured selections in its own durable
 state. `resume` is a synchronous draining helper, not a fair scheduler.
 
-One spool permits one executor and at most one synchronous part upload at a
-time. The host must also bound its root list, discovery workers, and pending
+One spool permits one executor. The synchronous API runs one step at a time.
+The standalone worker uses independent claims on the same spool for separate
+captures. The host must also bound its root list, discovery workers, and pending
 selections. Per-root discovery limits are not an aggregate limit across roots.
-Run these blocking calls on bounded blocking workers, never on UI or async runtime
-threads. The library does not own an executor or require a Tokio runtime.
+Run capture library calls on bounded blocking workers. Keep them off the UI
+thread and async runtime threads. The capture library does not own an executor
+or require a Tokio runtime.
 
 Progress separates total compressed bytes, required transfer bytes, reused
 bytes, and server-confirmed upload bytes. Before negotiation,

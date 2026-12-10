@@ -341,6 +341,32 @@ fn source_authority_refusal_keeps_the_reservation_without_spooling_content() {
 }
 
 #[test]
+fn export_claim_rejects_staged_preparation_before_source_access() {
+    let mut fixture = Fixture::new(None);
+    let record = fixture.record();
+    fixture.transport.exact_request_record = Some(record.clone());
+    fixture.transport.deny_authority_at = Some(record.clone());
+    assert!(matches!(
+        fixture.capture(),
+        Err(Error::Transport(TransportError::Unauthorized))
+    ));
+    let chunk = record.with_file_name("chunk-transcript-00000.gz");
+    fs::write(&chunk, b"staged").unwrap();
+    fs::set_permissions(&chunk, fs::Permissions::from_mode(0o600)).unwrap();
+    drop(fixture.spool);
+
+    let spool = ConcurrentSpool::new(Spool::open(&fixture.path, Limits::default()).unwrap());
+    let mut export = spool.claim_export(fixture.identity.clone()).unwrap();
+    assert!(matches!(export.entry(), Err(Error::InterruptedCapture)));
+    drop(export);
+    let mut recovery = spool.claim_saved(fixture.identity).unwrap();
+    let entry = recovery.entry().unwrap().unwrap();
+    assert_eq!(entry.state, CaptureState::Preparing);
+    assert_eq!(entry.reservation_id.as_deref(), Some("reservation"));
+    assert_eq!(fs::read(chunk).unwrap(), b"staged");
+}
+
+#[test]
 fn expiry_preserves_a_staged_preparation_record_during_a_sweep_and_at_restart() {
     for startup in [false, true] {
         let mut fixture = Fixture::new(None);
@@ -390,6 +416,44 @@ fn expiry_preserves_a_staged_preparation_record_during_a_sweep_and_at_restart() 
         assert_eq!(fs::read(&record).unwrap(), before);
         assert_eq!(fs::read(&next).unwrap(), staged);
     }
+}
+
+#[test]
+fn export_does_not_reuse_a_repaired_cancelled_record() {
+    let mut fixture = Fixture::new(Some(TransportError::Offline));
+    assert!(fixture.capture().is_err());
+    let record = fixture.record();
+    let mut cancelled: QueueEntry = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    cancelled.state = CaptureState::Cancelled;
+    fs::write(&record, b"incomplete").unwrap();
+
+    drop(fixture.spool);
+    let spool = Spool::open(&fixture.path, Limits::default()).unwrap();
+    assert_eq!(
+        spool.damaged_capture_ids().unwrap(),
+        [fixture.identity.capture_id.clone()]
+    );
+    fs::write(&record, serde_json::to_vec(&cancelled).unwrap()).unwrap();
+
+    let spool = ConcurrentSpool::new(spool);
+    let mut claim = spool.claim_export(fixture.identity.clone()).unwrap();
+    assert!(matches!(claim.entry(), Err(Error::InterruptedCapture)));
+    assert!(matches!(
+        claim.capture(
+            &fixture.candidate,
+            None,
+            MetadataSections::new(),
+            &mut fixture.transport,
+            || panic!("cancelled capture must not reserve again"),
+        ),
+        Err(Error::InterruptedCapture)
+    ));
+    assert_eq!(fixture.transport.identities, [fixture.identity.clone()]);
+    drop(claim);
+
+    let mut recovery = spool.claim_saved(fixture.identity).unwrap();
+    assert!(recovery.entry().unwrap().is_none());
+    assert!(recovery.is_absent().unwrap());
 }
 
 #[test]
