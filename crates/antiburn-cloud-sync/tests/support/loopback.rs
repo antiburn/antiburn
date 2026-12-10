@@ -40,7 +40,18 @@ pub struct State {
     pub part_grant_requires_renewal: bool,
     pub defer_first_finalization: bool,
     pub renewals: usize,
-    pub finalizations: usize,
+    pub attempt: Option<(&'static str, &'static str)>,
+    pub refuse_cancel: bool,
+    pub cancellations: Vec<String>,
+    pub confirmed_cancellations: Vec<String>,
+    pub stalled_finalizations: BTreeMap<String, Arc<Semaphore>>,
+    pub finalizations: Vec<String>,
+    pub pending_first_finalization: bool,
+    pub lose_next_finalization: bool,
+    pub refuse_first_part_grant: bool,
+    pub manifests: usize,
+    pub lose_first_manifest: bool,
+    pub stalled_manifest: Option<Arc<Semaphore>>,
     pub limit: Option<u64>,
     requests: BTreeMap<String, Capture>,
 }
@@ -242,9 +253,36 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                 return;
             }
         }
-        let response = api_request(request, origin, &mut shared.lock().unwrap());
+        let (response, release, attempt) = {
+            let mut state = shared.lock().unwrap();
+            let release = request
+                .target
+                .strip_prefix("/v1/captures/")
+                .and_then(|target| target.strip_suffix("/finalize"))
+                .and_then(|id| state.stalled_finalizations.remove(id))
+                .or_else(|| {
+                    if request.target.ends_with("/manifest") {
+                        state.stalled_manifest.take()
+                    } else {
+                        None
+                    }
+                });
+            (
+                api_request(request, origin, &mut state),
+                release,
+                state.attempt,
+            )
+        };
+        if let Some(release) = release {
+            release.acquire().await.unwrap().forget();
+        }
         if let Some((status, body)) = response {
-            write_response(&mut stream, status, &body).await;
+            let headers = attempt.map_or_else(String::new, |(id, expires_at)| {
+                format!(
+                    "Antiburn-Upload-Attempt: {id}\r\nAntiburn-Upload-Expires-At: {expires_at}\r\n"
+                )
+            });
+            write_response_with_headers(&mut stream, status, &body, &headers).await;
         }
     }
 }
@@ -289,6 +327,26 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
     let method = if operation.is_empty() { "GET" } else { "POST" };
     assert_eq!(request.method, method, "wrong method for {path}");
     let capture = state.requests.get_mut(id).unwrap();
+    if operation == "cancel" {
+        let body = body();
+        assert_eq!(body["reservation_id"], "synthetic-reservation");
+        match capture.plan.as_ref() {
+            Some(plan) => {
+                assert_eq!(body["plan_id"], plan.plan_id);
+                assert_eq!(body["manifest_sha256"], plan.manifest_sha256);
+            }
+            None => {
+                assert!(body["plan_id"].is_null());
+                assert!(body["manifest_sha256"].is_null());
+            }
+        }
+        state.cancellations.push(id.into());
+        if state.refuse_cancel || capture.finalized {
+            return Some(("409 Conflict", Value::Null));
+        }
+        state.confirmed_cancellations.push(id.into());
+        return Some(("204 No Content", Value::Null));
+    }
     let plan = match operation {
         "manifest" => {
             let body = body();
@@ -318,6 +376,10 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
             };
             capture.manifest = Some(manifest);
             capture.plan = Some(plan.clone());
+            state.manifests += 1;
+            if std::mem::take(&mut state.lose_first_manifest) {
+                return None;
+            }
             return Some(("200 OK", json!(plan)));
         }
         _ => capture.plan.as_ref().unwrap(),
@@ -357,8 +419,10 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
     assert_eq!(body["manifest_sha256"], plan.manifest_sha256);
     match operation {
         "part-urls" => {
-            if state.part_grant_requires_renewal && state.renewals == 0 {
-                return Some(("409 Conflict", json!(null)));
+            if std::mem::take(&mut state.refuse_first_part_grant)
+                || (state.part_grant_requires_renewal && state.renewals == 0)
+            {
+                return Some(("409 Conflict", Value::Null));
             }
             let key: ChunkKey = serde_json::from_value(body["key"].clone()).unwrap();
             let chunk = capture.manifest.as_ref().unwrap().chunk(&key).unwrap();
@@ -377,8 +441,12 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
         }
         "finalize" => {
             assert_eq!(capture.parts.len(), plan.chunks.len());
-            state.finalizations += 1;
-            capture.finalized = !state.defer_first_finalization || state.finalizations > 1;
+            state.finalizations.push(id.into());
+            capture.finalized = !std::mem::take(&mut state.pending_first_finalization)
+                && (!state.defer_first_finalization || state.finalizations.len() > 1);
+            if std::mem::take(&mut state.lose_next_finalization) {
+                return None;
+            }
             Some((
                 "202 Accepted",
                 json!({
@@ -389,7 +457,7 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
         }
         "renew-lease" => {
             state.renewals += 1;
-            Some(("204 No Content", json!(null)))
+            Some(("204 No Content", Value::Null))
         }
         _ => panic!("unexpected capture route: {operation}"),
     }

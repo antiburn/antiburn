@@ -7,14 +7,14 @@ use antiburn_cloud_capture::{
 use antiburn_cloud_sync::{
     queue::{Delivery, DeliveryState, Queue, QueueError, Service},
     runtime::{Providers, Runtime, RuntimeError},
-    transport::{Authority, HttpTransportFactory, Operation},
+    transport::{Authority, HttpTransportFactory, Operation, RequestAuthorization, RequestFence},
 };
 use async_trait::async_trait;
 use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -28,6 +28,8 @@ use tokio::{
 mod fixtures;
 #[path = "support/loopback.rs"]
 mod loopback;
+#[path = "support/policy_runtime.rs"]
+mod policy_runtime;
 
 use loopback::Loopback;
 
@@ -143,7 +145,14 @@ impl Tree {
             self.spool(),
             Limits::default(),
             providers,
-            HttpTransportFactory::new(service.clone(), Arc::new(TestAuthority { online })).unwrap(),
+            HttpTransportFactory::new(
+                service.clone(),
+                Arc::new(TestAuthority {
+                    online,
+                    malformed_manifest_bearer: false,
+                }),
+            )
+            .unwrap(),
         )
         .await
         .unwrap()
@@ -191,6 +200,16 @@ fn providers() -> Providers {
 
 struct TestAuthority {
     online: bool,
+    malformed_manifest_bearer: bool,
+}
+
+struct AllowRequest;
+
+impl RequestFence for AllowRequest {
+    fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
+        start();
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -203,15 +222,113 @@ impl Authority for TestAuthority {
         }
     }
 
-    async fn authorize(&self, delivery: &Delivery, _: Operation) -> Result<String, TransportError> {
+    async fn authorize(
+        &self,
+        delivery: &Delivery,
+        operation: Operation,
+    ) -> Result<RequestAuthorization, TransportError> {
         self.check_source(delivery)?;
         assert_eq!(delivery.identity.account_id, "synthetic-account");
-        if delivery.identity.destination_id == "synthetic-team" {
+        if delivery.activity_key.starts_with("activity-v1:") {
+            assert!(!delivery.approval_ids.is_empty());
+        } else if delivery.identity.destination_id == "synthetic-team" {
             assert_eq!(delivery.approval_ids, [2, 3].into());
         } else {
             assert_eq!(delivery.approval_ids, [1].into());
         }
-        Ok("synthetic-access".into())
+        let bearer = if self.malformed_manifest_bearer && operation == Operation::Manifest {
+            "synthetic-access\n"
+        } else {
+            "synthetic-access"
+        };
+        Ok(RequestAuthorization::new(bearer.into(), AllowRequest))
+    }
+
+    fn authorize_upload_target(
+        &self,
+        delivery: &Delivery,
+        origin: &str,
+        path: &str,
+    ) -> Result<(), TransportError> {
+        if origin == delivery.service.resource && path.starts_with("/parts/") {
+            Ok(())
+        } else {
+            Err(TransportError::Unauthorized)
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SignOutFence {
+    signed_in: Arc<Mutex<bool>>,
+    denied: Arc<AtomicBool>,
+}
+
+impl RequestFence for SignOutFence {
+    fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
+        let signed_in = self
+            .signed_in
+            .try_lock()
+            .map_err(|_| TransportError::Offline)?;
+        if !*signed_in {
+            self.denied.store(true, Ordering::Release);
+            return Err(TransportError::Unauthorized);
+        }
+        start();
+        Ok(())
+    }
+}
+
+struct SignOutAuthority {
+    sign_out_before: Operation,
+    fence: SignOutFence,
+    authorization_gate: Option<(Arc<Semaphore>, Arc<Semaphore>)>,
+}
+
+#[async_trait]
+impl Authority for SignOutAuthority {
+    fn check_source(&self, _: &Delivery) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    async fn authorize(
+        &self,
+        _: &Delivery,
+        operation: Operation,
+    ) -> Result<RequestAuthorization, TransportError> {
+        if self.sign_out_before == operation
+            && let Some((entered, resume)) = &self.authorization_gate
+        {
+            entered.add_permits(1);
+            resume.acquire().await.unwrap().forget();
+        }
+        let mut signed_in = self.fence.signed_in.lock().unwrap();
+        if !*signed_in {
+            return Err(TransportError::Unauthorized);
+        }
+        let authorization =
+            RequestAuthorization::new("synthetic-access".into(), self.fence.clone());
+        if operation != Operation::Put && self.sign_out_before == operation {
+            *signed_in = false;
+        }
+        Ok(authorization)
+    }
+
+    fn authorize_upload_target(
+        &self,
+        delivery: &Delivery,
+        origin: &str,
+        path: &str,
+    ) -> Result<(), TransportError> {
+        TestAuthority {
+            online: true,
+            malformed_manifest_bearer: false,
+        }
+        .authorize_upload_target(delivery, origin, path)?;
+        if self.sign_out_before == Operation::Put {
+            *self.fence.signed_in.lock().unwrap() = false;
+        }
+        Ok(())
     }
 }
 
@@ -222,18 +339,22 @@ fn start(
     (stop, tokio::spawn(runtime.run(receiver)))
 }
 
-async fn until(server: &Loopback, mut ready: impl AsyncFnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            server.check();
-            if ready().await {
-                break;
-            }
+async fn until(mut ready: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !ready().await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("worker did not reach the expected state");
+}
+
+async fn until_checked(server: &Loopback, mut ready: impl AsyncFnMut() -> bool) {
+    until(async || {
+        server.check();
+        ready().await
+    })
+    .await;
 }
 
 async fn released(queue: &Queue, id: &str) -> bool {
@@ -242,6 +363,418 @@ async fn released(queue: &Queue, id: &str) -> bool {
         .await
         .unwrap()
         .is_some_and(|status| status.spool_released)
+}
+
+async fn revoke_test_delivery(queue: &Queue, id: &'static str) {
+    queue
+        .write(move |transaction| {
+            transaction.execute(
+                "UPDATE sync_deliveries SET state = 'revoked', ready_at_ms = 0 WHERE capture_id = ?1",
+                [id],
+            )?;
+            Ok::<_, QueueError>(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn test_failures(queue: &Queue, id: &str) -> u32 {
+    let id = id.to_owned();
+    queue
+        .read(move |transaction| {
+            Ok::<_, QueueError>(transaction.query_row(
+                "SELECT failures FROM sync_deliveries WHERE capture_id = ?1",
+                [id],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+async fn test_pi(service: &Service, id: &'static str, order: i64) -> (Tree, Delivery) {
+    let service = service.clone();
+    tokio::task::spawn_blocking(move || {
+        let tree = Tree::new();
+        let delivery = tree.pi(&service, id, order);
+        (tree, delivery)
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn account_sign_out_blocks_reservation_after_bearer_authorization() {
+    assert_sign_out_blocks_request(Operation::Reserve).await;
+}
+
+#[tokio::test]
+async fn account_sign_out_blocks_put_after_storage_target_is_allowed() {
+    assert_sign_out_blocks_request(Operation::Put).await;
+}
+
+#[tokio::test]
+async fn manifest_denial_preserves_only_existing_proof_of_no_dispatch() {
+    for lost_reply in [false, true] {
+        let server = Loopback::start().await;
+        let id = "manifest-denial";
+        let (tree, delivery) = test_pi(&server.service, id, 1).await;
+        let queue = Queue::open(tree.db_path()).await.unwrap();
+        queue.enqueue(vec![delivery]).await.unwrap();
+        if lost_reply {
+            let reply = Arc::new(Semaphore::new(0));
+            {
+                let mut state = server.state.lock().unwrap();
+                state.lose_first_manifest = true;
+                state.stalled_manifest = Some(reply.clone());
+            }
+            let (stop, worker) = start(
+                tree.open(queue.clone(), &server.service, providers(), true)
+                    .await,
+            );
+            until_checked(&server, async || {
+                server.state.lock().unwrap().manifests == 1
+            })
+            .await;
+            stop.send(true).unwrap();
+            reply.add_permits(1);
+            worker.await.unwrap().unwrap();
+        }
+
+        let denied = Arc::new(AtomicBool::new(false));
+        let authorization_entered = Arc::new(Semaphore::new(0));
+        let authorization_resume = Arc::new(Semaphore::new(0));
+        let authority = Arc::new(SignOutAuthority {
+            sign_out_before: Operation::Manifest,
+            authorization_gate: Some((authorization_entered.clone(), authorization_resume.clone())),
+            fence: SignOutFence {
+                signed_in: Arc::new(Mutex::new(true)),
+                denied: denied.clone(),
+            },
+        });
+        let factory = HttpTransportFactory::new(server.service.clone(), authority).unwrap();
+        let runtime = Runtime::open(
+            queue.clone(),
+            tree.spool(),
+            Limits::default(),
+            providers(),
+            factory,
+        )
+        .await
+        .unwrap();
+        let (stop, worker) = start(runtime);
+        tokio::time::timeout(Duration::from_secs(10), authorization_entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        let started = queue
+            .read(move |transaction| {
+                Ok::<_, QueueError>(transaction.query_row(
+                    "SELECT started FROM sync_manifest_dispatch WHERE capture_id = ?1",
+                    [id],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(started, lost_reply);
+        authorization_resume.add_permits(1);
+        until_checked(&server, async || denied.load(Ordering::Acquire)).await;
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        assert_eq!(
+            server.state.lock().unwrap().manifests,
+            usize::from(lost_reply)
+        );
+
+        revoke_test_delivery(&queue, id).await;
+        let (stop, worker) = start(
+            tree.open(queue.clone(), &server.service, Providers::new(), true)
+                .await,
+        );
+        if lost_reply {
+            until_checked(&server, async || test_failures(&queue, id).await >= 3).await;
+            assert!(
+                tokio::fs::try_exists(tree.spool().join(id).join("chunk-transcript-00000.gz"))
+                    .await
+                    .unwrap()
+            );
+            assert!(server.state.lock().unwrap().cancellations.is_empty());
+        } else {
+            until_checked(&server, async || released(&queue, id).await).await;
+            assert_eq!(server.state.lock().unwrap().cancellations, [id]);
+        }
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_request_does_not_mark_the_manifest_as_sent() {
+    let server = Loopback::start().await;
+    let id = "invalid-manifest-bearer";
+    let (tree, delivery) = test_pi(&server.service, id, 1).await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue.enqueue(vec![delivery]).await.unwrap();
+    let factory = HttpTransportFactory::new(
+        server.service.clone(),
+        Arc::new(TestAuthority {
+            online: true,
+            malformed_manifest_bearer: true,
+        }),
+    )
+    .unwrap();
+    let runtime = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        providers(),
+        factory,
+    )
+    .await
+    .unwrap();
+    let (stop, worker) = start(runtime);
+    until_checked(&server, async || test_failures(&queue, id).await > 0).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    revoke_test_delivery(&queue, id).await;
+
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, Providers::new(), true)
+            .await,
+    );
+    until_checked(&server, async || released(&queue, id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.manifests, 0);
+    assert_eq!(state.confirmed_cancellations, [id]);
+}
+
+#[tokio::test]
+async fn revocation_can_cancel_a_saved_plan_after_an_unseen_renewal() {
+    let server = Loopback::start().await;
+    server.state.lock().unwrap().attempt = Some((
+        "00000000-0000-4000-8000-000000000001",
+        "2030-01-01T00:00:00Z",
+    ));
+    let id = "revoked-renewal";
+    let (tree, delivery) = test_pi(&server.service, id, 1).await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue.enqueue(vec![delivery]).await.unwrap();
+    let put = server.stall_first_put(id);
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || {
+        server.state.lock().unwrap().in_flight == 1
+    })
+    .await;
+    stop.send(true).unwrap();
+    put.add_permits(1);
+    worker.await.unwrap().unwrap();
+
+    // The server moved to a new attempt, but no reply reached the worker.
+    server.state.lock().unwrap().attempt = Some((
+        "00000000-0000-4000-8000-000000000002",
+        "2030-01-02T00:00:00Z",
+    ));
+    revoke_test_delivery(&queue, id).await;
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, Providers::new(), true)
+            .await,
+    );
+    until_checked(&server, async || released(&queue, id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.confirmed_cancellations, [id]);
+    assert_eq!(state.manifests, 1);
+    assert!(state.finalizations.is_empty());
+}
+
+#[tokio::test]
+async fn a_denied_renewal_does_not_spend_the_last_allowance() {
+    let server = Loopback::start().await;
+    server.state.lock().unwrap().part_grant_requires_renewal = true;
+    let id = "renewal-denial";
+    let (tree, delivery) = test_pi(&server.service, id, 1).await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue.enqueue(vec![delivery]).await.unwrap();
+    queue
+        .write(move |transaction| {
+            transaction.execute(
+                "INSERT INTO sync_transfer_replays
+                 (capture_id, attempt, operation, sent, last_sent_at_ms)
+                 VALUES (?1, 'legacy', 'renew', 7, 101)",
+                [id],
+            )?;
+            Ok::<_, QueueError>(())
+        })
+        .await
+        .unwrap();
+    let denied = Arc::new(AtomicBool::new(false));
+    let authority = Arc::new(SignOutAuthority {
+        sign_out_before: Operation::Renew,
+        authorization_gate: None,
+        fence: SignOutFence {
+            signed_in: Arc::new(Mutex::new(true)),
+            denied: denied.clone(),
+        },
+    });
+    let factory = HttpTransportFactory::new(server.service.clone(), authority).unwrap();
+    let runtime = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        providers(),
+        factory,
+    )
+    .await
+    .unwrap();
+    let (stop, worker) = start(runtime);
+    until_checked(&server, async || denied.load(Ordering::Acquire)).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let renewal = queue
+        .read(move |transaction| {
+            Ok::<_, QueueError>(transaction.query_row(
+                "SELECT sent, last_sent_at_ms FROM sync_transfer_replays WHERE capture_id = ?1",
+                [id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(renewal, (7, 101));
+    assert_eq!(server.state.lock().unwrap().renewals, 0);
+
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, Providers::new(), true)
+            .await,
+    );
+    until_checked(&server, async || released(&queue, id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(server.state.lock().unwrap().renewals, 1);
+}
+
+#[tokio::test]
+async fn revocation_before_the_freeze_checkpoint_keeps_only_proved_unsent_manifests() {
+    for legacy in [false, true] {
+        let server = Loopback::start().await;
+        let id = "freeze-race";
+        let (tree, delivery) = test_pi(&server.service, id, 1).await;
+        let queue = Queue::open(tree.db_path()).await.unwrap();
+        queue.enqueue(vec![delivery]).await.unwrap();
+        queue
+            .write(|transaction| {
+                transaction.execute_batch(
+                    "CREATE TRIGGER reject_freeze BEFORE UPDATE OF state ON sync_deliveries
+                     WHEN NEW.state = 'frozen'
+                     BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END;",
+                )?;
+                Ok::<_, QueueError>(())
+            })
+            .await
+            .unwrap();
+        let (_stop, worker) = start(
+            tree.open(queue.clone(), &server.service, providers(), true)
+                .await,
+        );
+        assert!(matches!(worker.await.unwrap(), Err(RuntimeError::Queue(_))));
+        assert!(
+            tokio::fs::try_exists(tree.spool().join(id).join("chunk-transcript-00000.gz"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(server.state.lock().unwrap().reserves.len(), 1);
+
+        revoke_test_delivery(&queue, id).await;
+        queue
+            .write(move |transaction| {
+                transaction.execute_batch("DROP TRIGGER reject_freeze")?;
+                if legacy {
+                    // A legacy revoked row has no durable dispatch history.
+                    transaction.execute("DELETE FROM sync_manifest_dispatch", [])?;
+                }
+                Ok::<_, QueueError>(())
+            })
+            .await
+            .unwrap();
+        let (stop, worker) = start(
+            tree.open(queue.clone(), &server.service, Providers::new(), true)
+                .await,
+        );
+        if legacy {
+            until_checked(&server, async || test_failures(&queue, id).await > 0).await;
+            assert!(tokio::fs::try_exists(tree.spool().join(id)).await.unwrap());
+            assert!(server.state.lock().unwrap().cancellations.is_empty());
+        } else {
+            until_checked(&server, async || released(&queue, id).await).await;
+            assert_eq!(server.state.lock().unwrap().cancellations, [id]);
+        }
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        assert_eq!(server.state.lock().unwrap().manifests, 0);
+    }
+}
+
+async fn assert_sign_out_blocks_request(operation: Operation) {
+    let server = Loopback::start().await;
+    let (tree, delivery) = test_pi(&server.service, "sign-out", 1).await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let denied = Arc::new(AtomicBool::new(false));
+    let authority = Arc::new(SignOutAuthority {
+        sign_out_before: operation,
+        authorization_gate: None,
+        fence: SignOutFence {
+            signed_in: Arc::new(Mutex::new(true)),
+            denied: denied.clone(),
+        },
+    });
+    let factory = HttpTransportFactory::new(server.service.clone(), authority).unwrap();
+    queue.enqueue(vec![delivery]).await.unwrap();
+    let runtime = Runtime::open(queue, tree.spool(), Limits::default(), providers(), factory)
+        .await
+        .unwrap();
+    let (stop, worker) = start(runtime);
+    until(async || denied.load(Ordering::Acquire)).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(
+        state.reserves.len(),
+        usize::from(operation == Operation::Put)
+    );
+    assert!(state.put_order.is_empty());
+}
+
+#[tokio::test]
+async fn part_grant_conflict_and_pending_finalization_recover_under_the_same_id() {
+    let server = Loopback::start().await;
+    let (tree, delivery) = test_pi(&server.service, "retry-transfer", 1).await;
+    {
+        let mut state = server.state.lock().unwrap();
+        state.refuse_first_part_grant = true;
+        state.pending_first_finalization = true;
+    }
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue.enqueue(vec![delivery]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until(async || released(&queue, "retry-transfer").await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.reserves.len(), 1);
+    assert_eq!(state.renewals, 1);
+    assert_eq!(state.finalizations, ["retry-transfer", "retry-transfer"]);
+    assert_eq!(state.put_order, ["retry-transfer", "retry-transfer"]);
 }
 
 #[tokio::test]
@@ -300,26 +833,30 @@ async fn timestamp_correction_can_replace_a_selection_before_reservation() {
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(&server, async || {
+    until_checked(&server, async || {
         queue.status("original").await.unwrap().unwrap().state == DeliveryState::Stale
     })
     .await;
     assert!(server.state.lock().unwrap().reserves.is_empty());
     assert_eq!(queue.enqueue(vec![original]).await.unwrap(), 0);
     assert_eq!(queue.enqueue(vec![refreshed]).await.unwrap(), 1);
-    until(&server, async || released(&queue, "refreshed").await).await;
+    until_checked(&server, async || released(&queue, "refreshed").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     assert_eq!(server.state.lock().unwrap().reserves.len(), 1);
 }
 
 #[tokio::test]
-async fn renews_a_part_grant_and_replays_pending_finalization_after_restart() {
+async fn renews_a_part_grant_and_keeps_replay_budget_after_admission_denial() {
     let server = Loopback::start().await;
+    let reply = Arc::new(Semaphore::new(0));
     {
         let mut state = server.state.lock().unwrap();
         state.part_grant_requires_renewal = true;
         state.defer_first_finalization = true;
+        state
+            .stalled_finalizations
+            .insert("recovery".into(), reply.clone());
     }
     let service = server.service.clone();
     let (tree, delivery) = tokio::task::spawn_blocking(move || {
@@ -335,17 +872,67 @@ async fn renews_a_part_grant_and_replays_pending_finalization_after_restart() {
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(&server, async || {
-        server.state.lock().unwrap().finalizations == 1
+    until_checked(&server, async || {
+        server.state.lock().unwrap().finalizations.len() == 1
     })
     .await;
     stop.send(true).unwrap();
+    reply.add_permits(1);
     worker.await.unwrap().unwrap();
+    queue
+        .write(|transaction| {
+            transaction.execute_batch(
+                "INSERT INTO sync_finalization_replays (capture_id, replays) VALUES ('recovery', 2);
+                 UPDATE sync_deliveries SET ready_at_ms = 0 WHERE capture_id = 'recovery';",
+            )?;
+            Ok::<_, QueueError>(())
+        })
+        .await
+        .unwrap();
+    let denied = Arc::new(AtomicBool::new(false));
+    let authority = Arc::new(SignOutAuthority {
+        sign_out_before: Operation::Finalize,
+        authorization_gate: None,
+        fence: SignOutFence {
+            signed_in: Arc::new(Mutex::new(true)),
+            denied: denied.clone(),
+        },
+    });
+    let factory = HttpTransportFactory::new(server.service.clone(), authority).unwrap();
+    let runtime = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        Providers::new(),
+        factory,
+    )
+    .await
+    .unwrap();
+    let (stop, worker) = start(runtime);
+    until_checked(&server, async || denied.load(Ordering::Acquire)).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let replays = async || {
+        queue
+            .read(|transaction| {
+                Ok::<_, QueueError>(transaction.query_row(
+                    "SELECT replays FROM sync_finalization_replays WHERE capture_id = 'recovery'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(replays().await, 2);
+    assert_eq!(server.state.lock().unwrap().finalizations.len(), 1);
+    server.state.lock().unwrap().lose_next_finalization = true;
+
     let (stop, worker) = start(
         tree.open(queue.clone(), &server.service, Providers::new(), true)
             .await,
     );
-    until(&server, async || released(&queue, "recovery").await).await;
+    until_checked(&server, async || released(&queue, "recovery").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     let retained_replay = queue
@@ -363,7 +950,7 @@ async fn renews_a_part_grant_and_replays_pending_finalization_after_restart() {
     assert!(!retained_replay);
     let state = server.state.lock().unwrap();
     assert_eq!(state.renewals, 1);
-    assert_eq!(state.finalizations, 2);
+    assert_eq!(state.finalizations.len(), 2);
     assert_eq!(state.reserves.len(), 1);
 }
 
@@ -387,11 +974,11 @@ async fn newest_ready_across_workspaces_and_two_distinct_puts() {
         .open(queue.clone(), &server.service, providers(), true)
         .await;
     let (stop, worker) = start(runtime);
-    until(&server, async || {
+    until_checked(&server, async || {
         server.state.lock().unwrap().in_flight == 2
     })
     .await;
-    until(&server, async || {
+    until_checked(&server, async || {
         queue.status("oldest").await.unwrap().unwrap().state == DeliveryState::Frozen
     })
     .await;
@@ -410,12 +997,12 @@ async fn newest_ready_across_workspaces_and_two_distinct_puts() {
         .enqueue(vec![tree.pi(&server.service, "later", 4)])
         .await
         .unwrap();
-    until(&server, async || {
+    until_checked(&server, async || {
         queue.status("later").await.unwrap().unwrap().state == DeliveryState::Frozen
     })
     .await;
     newest.add_permits(1);
-    until(&server, async || {
+    until_checked(&server, async || {
         server.state.lock().unwrap().put_order.len() >= 3
     })
     .await;
@@ -423,7 +1010,7 @@ async fn newest_ready_across_workspaces_and_two_distinct_puts() {
     assert_eq!(server.state.lock().unwrap().in_flight, 2);
     hold_later.add_permits(1);
     second.add_permits(1);
-    until(&server, async || released(&queue, "oldest").await).await;
+    until_checked(&server, async || released(&queue, "oldest").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     assert_eq!(server.state.lock().unwrap().peak_puts, 2);
@@ -477,19 +1064,19 @@ async fn blocked_export_leaves_saved_uploads_and_status_available() {
         tree.open(queue.clone(), &server.service, providers, true)
             .await,
     );
-    until(&server, async || waiting.load(Ordering::Acquire)).await;
-    until(&server, async || {
+    until_checked(&server, async || waiting.load(Ordering::Acquire)).await;
+    until_checked(&server, async || {
         server.state.lock().unwrap().in_flight == 1
     })
     .await;
     release_upload.add_permits(1);
-    until(&server, async || released(&queue, "upload-first").await).await;
+    until_checked(&server, async || released(&queue, "upload-first").await).await;
     assert_eq!(
         queue.status("export-waits").await.unwrap().unwrap().state,
         DeliveryState::Selected
     );
     release_export.add_permits(1);
-    until(&server, async || released(&queue, "export-waits").await).await;
+    until_checked(&server, async || released(&queue, "export-waits").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
 }
@@ -506,7 +1093,7 @@ async fn lost_reservation_replays_exact_request_after_restart() {
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(&server, async || {
+    until_checked(&server, async || {
         !server.state.lock().unwrap().reserves.is_empty()
     })
     .await;
@@ -522,7 +1109,7 @@ async fn lost_reservation_replays_exact_request_after_restart() {
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(&server, async || released(&queue, "lost-reserve").await).await;
+    until_checked(&server, async || released(&queue, "lost-reserve").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     let state = server.state.lock().unwrap();
@@ -552,7 +1139,7 @@ async fn retry_hints_hold_the_delivery_or_its_destination_after_restart() {
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(&server, async || released(&queue, "healthy").await).await;
+    until_checked(&server, async || released(&queue, "healthy").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     let (denied, limited) = queue
@@ -595,7 +1182,7 @@ async fn retry_hints_hold_the_delivery_or_its_destination_after_restart() {
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(&server, async || {
+    until_checked(&server, async || {
         released(&queue, "another-personal-job").await
     })
     .await;
@@ -651,6 +1238,10 @@ async fn failed_reservation_checkpoint_preserves_the_request_without_dispatch() 
         saved.reservation_request.as_ref().unwrap().identity,
         delivery.identity
     );
+    let deletion = tree.spool().join(".delete-reserve-checkpoint");
+    tokio::fs::rename(tree.spool().join("reserve-checkpoint"), &deletion)
+        .await
+        .unwrap();
 
     queue
         .write(|transaction| {
@@ -664,12 +1255,13 @@ async fn failed_reservation_checkpoint_preserves_the_request_without_dispatch() 
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(&server, async || {
+    until_checked(&server, async || {
         released(&queue, "reserve-checkpoint").await
     })
     .await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
+    assert!(!tokio::fs::try_exists(deletion).await.unwrap());
     let state = server.state.lock().unwrap();
     assert_eq!(state.reserves.len(), 1);
     assert_eq!(
@@ -708,7 +1300,7 @@ async fn interrupted_frozen_records_block_without_stopping_other_deliveries() {
             tree.open(queue.clone(), &server.service, providers(), true)
                 .await,
         );
-        until(&server, async || {
+        until_checked(&server, async || {
             server.state.lock().unwrap().in_flight == 1
         })
         .await;
@@ -750,7 +1342,7 @@ async fn interrupted_frozen_records_block_without_stopping_other_deliveries() {
         }
         queue.enqueue(vec![healthy]).await.unwrap();
         let (stop, worker) = start(runtime);
-        until(&server, async || {
+        until_checked(&server, async || {
             queue.status("interrupted").await.unwrap().unwrap().state == DeliveryState::Blocked
                 && released(&queue, "healthy").await
         })
@@ -824,6 +1416,10 @@ async fn verified_receipt_survives_failed_sqlite_commit_and_source_removal() {
     tokio::fs::remove_file(delivery.locator.location)
         .await
         .unwrap();
+    let deletion = tree.spool().join(".delete-receipt");
+    tokio::fs::rename(&entry_directory, &deletion)
+        .await
+        .unwrap();
     queue
         .write(|transaction| {
             transaction
@@ -832,11 +1428,16 @@ async fn verified_receipt_survives_failed_sqlite_commit_and_source_removal() {
         })
         .await
         .unwrap();
-    let (stop, worker) = start(
-        tree.open(queue.clone(), &server.service, Providers::new(), false)
-            .await,
+    let runtime = tree
+        .open(queue.clone(), &server.service, Providers::new(), false)
+        .await;
+    assert!(
+        tokio::fs::try_exists(deletion.join("record.json"))
+            .await
+            .unwrap()
     );
-    until(&server, async || released(&queue, "receipt").await).await;
+    let (stop, worker) = start(runtime);
+    until_checked(&server, async || released(&queue, "receipt").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     let final_status = queue.status("receipt").await.unwrap().unwrap();
@@ -846,6 +1447,7 @@ async fn verified_receipt_survives_failed_sqlite_commit_and_source_removal() {
     assert!(receipt.required_bytes > 0);
     assert_eq!(receipt.confirmed_bytes, receipt.required_bytes);
     assert!(!tokio::fs::try_exists(entry_directory).await.unwrap());
+    assert!(!tokio::fs::try_exists(deletion).await.unwrap());
     let reopened = Queue::open(tree.db_path()).await.unwrap();
     assert_eq!(
         reopened.status("receipt").await.unwrap(),
@@ -887,13 +1489,13 @@ async fn a_failed_receipt_checkpoint_drains_the_other_transfer() {
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(&server, async || {
+    until_checked(&server, async || {
         server.state.lock().unwrap().in_flight == 2
     })
     .await;
     fails.add_permits(1);
     let fails_record = tree.spool().join("fails/record.json");
-    until(&server, async || {
+    until_checked(&server, async || {
         let bytes = tokio::fs::read(&fails_record).await.unwrap();
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["state"] == "accepted"
     })
@@ -960,7 +1562,7 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
     );
     for delivery in &deliveries {
         let id = &delivery.identity.capture_id;
-        until(&server, async || released(&queue, id).await).await;
+        until_checked(&server, async || released(&queue, id).await).await;
         let receipt = queue.status(id).await.unwrap().unwrap().receipt.unwrap();
         assert_eq!(receipt.status.identity, delivery.identity);
         assert!(receipt.status.integrity_accepted);

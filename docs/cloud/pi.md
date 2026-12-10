@@ -53,3 +53,39 @@ uses the header and branch shape from the
 [pinned Pi V3 fixture contract](../../crates/antiburn-local/tests/fixtures/pi_characterization/README.md#core-retained-v3-contract).
 Capture uses only header identity and CWD. It does not validate the body or
 claim semantic support for all Pi versions or extensions.
+
+## Recorded routing evidence
+
+`Candidate::routing_evidence` can read a bounded Pi V3 journal without opening
+the recorded checkout. It requires an exact session header and a linear chain
+of unique entries. It joins each tool result to the exact earlier call in the
+same call batch. A fork, broken chain, or unsupported source cannot prove routing.
+The result includes the pinned file generation. Hosts must recheck the source
+version and consent before they use saved evidence.
+
+- A completed `bash` call for exactly `git remote -v` needs explicit success and
+  complete Git output with one fetch URL for `origin`. It also needs a CWD
+  recorded with the call batch that matches the session header. Push URLs and
+  other remotes cannot prove origin. Conflicting or incomplete successful
+  lookups leave origin unknown. Git can apply URL rewrites to the reported endpoint.
+- Completed built-in `write` and `edit` calls need the exact success result
+  for the recorded target. Relative targets also need a CWD recorded with the
+  call batch that matches the session header. Pi can resume a session in another
+  directory without changing the header. If the call has no CWD, only an
+  absolute target can prove a write. Returned paths are lexical. They do not
+  prove where a symlink led or what exists at the path now.
+- A successful `git fetch <url>` with an explicit supported endpoint records
+  the requested repository target. It cannot prove the checkout's origin.
+  A remote nickname, package metadata, task link, or unbound shell text proves
+  neither value.
+
+The reader follows the core Bash, write, and edit tool shapes in
+[Pi commit `b79e4cc`](https://github.com/badlogic/pi-mono/tree/b79e4cc834970cca69daebffab7df1da7d1e52c4/packages/coding-agent/src/core/tools).
+Stock Pi at that commit omits the call CWD, so checkout-origin lookups and
+relative writes and edits stay unverified. Absolute targets and explicit
+repository actions can still qualify with their own proof.
+The journal does not authenticate the tool implementation or rule out custom
+shell configuration. The reader does not execute Git or follow any link. None
+of this evidence changes the existing project selection or grants upload consent.
+Saved origin or write evidence without the verified call details cannot qualify
+for an upload. The host can qualify the source again using a fresh read.

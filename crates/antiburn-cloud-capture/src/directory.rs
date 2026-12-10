@@ -45,6 +45,17 @@ impl Directory {
         Ok(())
     }
 
+    /// Refuse dispatch if the current path names a different spool directory.
+    pub(crate) fn verify_path(&self, path: &Path) -> Result<()> {
+        let current = crate::filesystem::open_source(path, true)?;
+        self.verify_identity(&current)
+    }
+
+    pub(crate) fn physical_identity(&self) -> Result<(u64, u64)> {
+        let metadata = self.file.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
     /// Open a source child directory without following a symlink.
     pub fn source_dir(&self, name: &str) -> Result<Self> {
         Ok(Self {
@@ -469,6 +480,12 @@ pub(crate) struct Directory;
 #[cfg(not(unix))]
 impl Directory {
     pub fn source(_: &Path) -> Result<Self> {
+        Err(Error::UnsupportedPlatform)
+    }
+    pub(crate) fn verify_path(&self, _: &Path) -> Result<()> {
+        Err(Error::UnsupportedPlatform)
+    }
+    pub(crate) fn physical_identity(&self) -> Result<(u64, u64)> {
         Err(Error::UnsupportedPlatform)
     }
     pub fn source_dir(&self, _: &str) -> Result<Self> {

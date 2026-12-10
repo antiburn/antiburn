@@ -779,6 +779,16 @@ pub enum TransportError {
 /// diagnostics. Errors can follow remote success, so retry and status must be
 /// safe under the same frozen inputs.
 pub trait Transport {
+    /// Request cancellation under the exact saved reservation and plan, when
+    /// present. Return success only for explicit service confirmation.
+    fn cancel_saved_with_spool_check(
+        &mut self,
+        _entry: &QueueEntry,
+        _check_spool: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        Err(TransportError::Rejected.into())
+    }
+
     /// Supply the local file generation for a new file capture or capacity retry.
     /// The spool checks it before reservation and never uses it on upload resume.
     fn expected_file_generation(&self) -> Option<&str> {

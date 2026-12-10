@@ -49,24 +49,64 @@ with SQLite, the capture spool, and Tokio HTTP. It also requires the explicit
 `cloud` feature. It can run without Tauri or a local session index. Desktop still
 uses its existing worker.
 
-The host supplies exact source locators, verified activity in Unix milliseconds,
-the matching approval IDs, and current account and source access. The worker
-keeps one delivery per owned activity and destination. It reopens a source by
-format, checks its selected version and folder permission, and verifies both again
-against the capture input. The current export path requires owned CWD evidence
-and an approved folder. Source access alone grants no upload consent.
+The host submits exact source locators, owned activity in Unix milliseconds,
+and verified route evidence. The queue commits each source page with its cursor
+and first-read activity times. It resolves the page against the current dated
+approvals. A new approval can select saved observations without a new store walk.
+The queue keeps one delivery per owned activity and destination.
+Before a source read, the queue saves when the read can start. If the process
+stops before saving the result, unseen activity for that source uses the
+earlier time. The queue cannot prove which fingerprint the interrupted read
+saw. Later reads keep that bound for previously unseen activity from the same
+source. Activity dated after the bound stays unverified and cannot start a new
+upload, even after a successful read.
+
+The worker reopens a source by format and checks its activity and version
+against the selection. A folder route requires an approved working directory.
+Pi can also qualify without an approved working directory when a selected write
+or repository route still matches the saved proof and a surviving approval.
+The worker checks that proof against the reopened transcript and requires the
+same file generation before reservation. Source access alone grants no upload
+consent.
 
 The delivery queue admits up to 64 selections and 1 MiB of encoded data per
 transaction. Each free lane takes its newest ready delivery across workspaces.
 One export lane creates spool bytes. Two other lanes can send parts for distinct
 saved captures. They stream the checked gzip files over HTTP. A slow PUT does
 not hold the SQLite write lock or block source export. All lanes share the
-existing spool quota and owner lock.
+existing spool quota. A database owner lock prevents a second worker even if the
+spool name is replaced. The worker also checks that the spool path still names
+the admitted directory. The host must allow the signed storage origin and path.
 
 The worker saves the exact reservation request before dispatch. After a lost
 reply it uses the same ID and body. It saves verified integrity acceptance and
 byte counts in SQLite before it releases the spool record and chunks. A restart
 can finish that commit from the spool receipt without access to the source.
+The first poll of a request shares the SQLite writer lock with approval and
+pause saves. The worker releases that lock before it waits for the response.
+A save can stop new requests. It cannot undo a request that already started.
+Pause applies to one account on this device. The worker skips that account's
+selected and frozen deliveries while it is paused. It can still reconcile
+revoked deliveries and release bytes after saving a verified receipt or confirmed
+cancellation. Resume keeps the saved approval dates, capture IDs, and spool bytes.
+When no saved approval survives, the worker stops content dispatch and removes
+the delivery from the owed counts. It keeps the original reservation and spool
+bytes until it can save a verified receipt or confirmed cancellation. An
+unresolved delivery that started export blocks replacements for the same
+activity and destination. A verified receipt prevents a replacement. Confirmed
+cancellation allows the queue to check current approvals again. An
+interrupted export with staged bytes uses the same recovery. It can select a
+replacement only after confirmed cancellation and a verified new source version.
+The HTTP worker records possible manifest dispatch after authorization and
+request validation, before the first poll. A process stop between the record
+and the first poll leaves dispatch uncertain. If the worker proves it never
+polled the request, it preserves the saved proof that the manifest was not sent.
+If a manifest may have reached the service, the worker needs the verified plan
+ID to reconcile that capture. If revocation happens before the plan reply is
+saved, it retains the bytes. The public routes do not provide a read-only plan
+lookup without the plan ID.
+After revocation, a status conflict can permit cancellation under the exact
+saved reservation and plan. A newer unverified attempt cannot supply a receipt.
 
 An HTTP 403 from the capture API saves a 60 to 300 second wait for new claims
 at the same service, account, and destination. It does not block local receipt
