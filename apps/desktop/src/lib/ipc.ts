@@ -888,15 +888,21 @@ export async function listScanRoots(): Promise<ScanRootItem[]> {
   return (await invoke<ScanRootItem[]>("list_scan_roots")) ?? []
 }
 
-export function setRepositoryEnabled(key: string, enabled: boolean) {
+export async function setRepositoryEnabled(key: string, enabled: boolean): Promise<void> {
+  if (!hasShell()) return
   return invoke<void>("set_repository_enabled", { key, enabled })
 }
 
-export function setScanRootEnabled(path: string, enabled: boolean) {
+export async function setScanRootEnabled(
+  path: string,
+  enabled: boolean,
+): Promise<ScanRootItem[]> {
+  if (!hasShell()) return []
   return invoke<ScanRootItem[]>("set_scan_root_enabled", { path, enabled })
 }
 
-export function removeScanRoot(path: string) {
+export async function removeScanRoot(path: string): Promise<ScanRootItem[]> {
+  if (!hasShell()) return []
   return invoke<ScanRootItem[]>("remove_scan_root", { path })
 }
 

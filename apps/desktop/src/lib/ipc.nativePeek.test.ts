@@ -1,6 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
-import { noteInteraction, type Interaction } from "./ipc"
+import {
+  noteInteraction,
+  removeScanRoot,
+  setRepositoryEnabled,
+  setScanRootEnabled,
+  type Interaction,
+} from "./ipc"
 import {
   noteOnboardingAction,
   noteOnboardingCloudUnavailable,
@@ -15,6 +21,14 @@ vi.mock("@tauri-apps/api/core", () => ({
 }))
 
 const nativeInvoke = vi.fn()
+
+it("keeps saved scan mutations inert without the Tauri shell", async () => {
+  tauriInvoke.mockClear()
+  await expect(setRepositoryEnabled("studio", true)).resolves.toBeUndefined()
+  await expect(setScanRootEnabled("/Example/Studio", true)).resolves.toEqual([])
+  await expect(removeScanRoot("/Example/Studio")).resolves.toEqual([])
+  expect(tauriInvoke).not.toHaveBeenCalled()
+})
 
 describe("native peek analytics", () => {
   beforeEach(() => {

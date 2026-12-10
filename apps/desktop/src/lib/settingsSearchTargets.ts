@@ -46,7 +46,14 @@ export const SETTINGS_SEARCH_TARGETS = {
   sourceScanning: {
     pane: "sessions",
     label: "Recent sessions",
-    aliases: ["scanning", "discovery", "rescan"],
+    aliases: [
+      "scanning",
+      "discovery",
+      "rescan",
+      "scan folders",
+      "session folders",
+      "saved scan settings",
+    ],
   },
   sourceAgents: {
     pane: "agents",

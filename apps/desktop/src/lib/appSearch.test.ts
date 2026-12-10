@@ -312,3 +312,12 @@ it("excludes Cloud search controls unless the native feature is enabled", () => 
     expect.objectContaining({ id: "settings:sessions:sessionFolders" }),
   )
 })
+
+it.each(["scan folders", "session folders", "saved scan settings"])(
+  "finds local scanning settings for %s without Cloud",
+  (query) => {
+    expect(searchApp(query)).toContainEqual(
+      expect.objectContaining({ id: "settings:sessions:sourceScanning" }),
+    )
+  },
+)

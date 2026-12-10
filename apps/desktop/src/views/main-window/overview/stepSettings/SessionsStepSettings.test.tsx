@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { emptyCloudSnapshot } from "../../../../lib/cloud"
 import { DEFAULT_SETTINGS } from "../../../../lib/ipc"
+import { CloudSession } from "../../../../onboarding/CloudSession"
 import { SessionsStepSettings } from "./SessionsStepSettings"
 import { localToolsStatus } from "../../../../onboarding/__tests__/cloudProjectFixtures"
 
@@ -31,6 +32,7 @@ const SCAN_STATUS = {
 const INFO = {
   appVersion: "0.1.0",
   debugBuild: false,
+  cloudEnabled: false,
   arch: "aarch64",
   pricingCatalogVersion: "2026-08-12",
   schemaVersion: 1,
@@ -79,6 +81,90 @@ beforeEach(() => {
 })
 
 describe("SessionsStepSettings scanning and indexing", () => {
+  it.each(["list_session_folders", "list_scan_roots"])(
+    "shows a local error when %s fails and retries without changing settings",
+    async (command) => {
+      const path = "/Example/Projects"
+      let unavailable = true
+      mockCommands({
+        [command]: () => {
+          if (unavailable) return Promise.reject("Unavailable")
+          return command === "list_scan_roots" ? [{ path, enabled: true }] : []
+        },
+      })
+      render(<SessionsStepSettings />)
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Could not load saved scan settings.",
+      )
+      unavailable = false
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+      await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument())
+      if (command === "list_scan_roots") {
+        expect(
+          screen.getByRole("switch", { name: `Scan search location ${path}` }),
+        ).toBeChecked()
+      }
+      expect(invoke).not.toHaveBeenCalledWith("refresh_repositories")
+    },
+  )
+
+  it("blocks a pending search-location change without moving focus", async () => {
+    const path = "/Example/Projects"
+    let finish!: (roots: { path: string; enabled: boolean }[]) => void
+    const change = new Promise<{ path: string; enabled: boolean }[]>((resolve) => {
+      finish = resolve
+    })
+    mockCommands({
+      list_scan_roots: [{ path, enabled: true }],
+      set_scan_root_enabled: change,
+    })
+    render(<SessionsStepSettings />)
+
+    const root = await screen.findByRole("switch", { name: `Scan search location ${path}` })
+    root.focus()
+    fireEvent.click(root)
+    expect(root).toHaveAttribute("aria-disabled", "true")
+    expect(root).toHaveFocus()
+    fireEvent.click(root)
+    expect(
+      invoke.mock.calls.filter(([command]) => command === "set_scan_root_enabled"),
+    ).toHaveLength(1)
+    await act(async () => finish([{ path, enabled: false }]))
+    expect(root).not.toHaveAttribute("aria-disabled")
+    expect(root).not.toBeChecked()
+  })
+
+  it.each([true, false])(
+    "reconciles the exclusion after a restore, including a failed save (%s)",
+    async (saved) => {
+      const path = "/Example/Studio"
+      let attempted = false
+      mockCommands({
+        list_session_folders: () => {
+          if (!attempted) return [{ key: "studio", repoRoot: path, enabled: false }]
+          return saved ? Promise.reject("Read failed") : []
+        },
+        set_repository_enabled: () => {
+          attempted = true
+          return saved ? undefined : Promise.reject("This scan folder is no longer listed.")
+        },
+      })
+      const cloud = new CloudSession()
+      const recheck = vi.spyOn(cloud, "recheckLocalFolders")
+      render(<SessionsStepSettings sharedCloudSession={cloud} />)
+
+      fireEvent.click(await screen.findByRole("button", { name: `Scan ${path} again` }))
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        saved ? "Could not load saved scan settings." : "This scan folder is no longer listed.",
+      )
+      expect(
+        screen.queryByRole("button", { name: `Scan ${path} again` }),
+      ).not.toBeInTheDocument()
+      expect(recheck).toHaveBeenCalledOnce()
+    },
+  )
+
   it("reports what the index holds and offers only a recent rescan", async () => {
     render(<SessionsStepSettings />)
 
