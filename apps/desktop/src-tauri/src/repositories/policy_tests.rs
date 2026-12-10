@@ -124,7 +124,9 @@ async fn retrying_enable_repairs_a_malformed_ignored_path_file() {
 
     let error = set_enabled(&store, "widgets", true).await.unwrap_err();
 
-    assert!(error.to_string().contains("failed to parse"));
+    assert!(error.to_string().contains("Scanning stays off."));
+    assert!(error.to_string().contains("Restore a valid copy of"));
+    assert!(error.is::<serde_json::Error>());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), malformed);
     let policy = store.repository_policy_snapshot().unwrap();
     assert_eq!(policy.generation, before);
