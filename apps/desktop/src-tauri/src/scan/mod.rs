@@ -87,7 +87,7 @@
 use antiburn_local::analysis::RawSource;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -112,7 +112,7 @@ use crate::analysis;
 use crate::dto::{AgentFoundCount, ReadGateCounts, ReadProgress, ScanPhase, ScanStatus};
 use crate::repositories;
 use crate::session_lifecycle::{self, AnonymousCover, AnonymousGen};
-use crate::storage_health::{self, checked};
+use crate::storage_health::{self, checked, sqlite_contention};
 use crate::store::selected_source::OPENCODE_DATABASE_CURSOR_PREFIX;
 use crate::store::{
     SessionActivityKey, SessionCommitOutcome, SessionKey, SessionRecord, SessionWriteGuard, Store,
@@ -125,6 +125,7 @@ mod fingerprint;
 mod folder_evidence;
 pub mod live_poll;
 pub mod scoped;
+mod store_retry;
 pub mod watch;
 
 /// How often the scheduler wakes up for its unconditional full pass.
@@ -135,6 +136,7 @@ pub mod watch;
 /// session's own row updates. [`watch::FALLBACK_TICK`] stays 15 seconds for a
 /// degraded watcher, where polling really is the only freshness path.
 pub const TICK: Duration = Duration::from_secs(300);
+const STORAGE_RETRY_DELAY: Duration = Duration::from_secs(15);
 
 /// How many session logs have their metadata read at once. Bounds open files
 /// and blocking-pool pressure during a whole-machine pass.
@@ -193,6 +195,8 @@ pub enum ScanTrigger {
     IndexCleared,
     /// The reader asked for a rescan explicitly.
     ManualRescan,
+    /// Retry a full pass after SQLite contention.
+    StorageRetry,
 }
 
 impl ScanTrigger {
@@ -209,6 +213,7 @@ impl ScanTrigger {
             ScanTrigger::FolderAccessGranted => "folder_access_granted",
             ScanTrigger::IndexCleared => "index_cleared",
             ScanTrigger::ManualRescan => "manual_rescan",
+            ScanTrigger::StorageRetry => "storage_retry",
         }
     }
 
@@ -233,7 +238,8 @@ impl ScanTrigger {
             | ScanTrigger::ScanFoldersChanged
             | ScanTrigger::FolderAccessGranted
             | ScanTrigger::IndexCleared
-            | ScanTrigger::ManualRescan => true,
+            | ScanTrigger::ManualRescan
+            | ScanTrigger::StorageRetry => true,
         }
     }
 }
@@ -380,18 +386,12 @@ impl AnonymousLedger {
     }
 }
 
-/// Whether a finished pass accounted for everything it set out to see. A
-/// failed pass may have stopped before discovery; a cancelled one did not
-/// finish every phase and says so, so neither covers.
-fn pass_covers(status: &ScanStatus) -> bool {
-    status.error.is_none() && !status.cancelled
-}
-
 /// The scheduler's shared state, registered as Tauri managed state.
 #[derive(Default)]
 pub struct ScanController {
     running: AtomicBool,
     cancel: Arc<AtomicBool>,
+    owner_generation: AtomicU64,
     status: Mutex<ScanStatus>,
     kick: Notify,
     /// The trigger for the next pass the scheduler will run, set by
@@ -400,6 +400,8 @@ pub struct ScanController {
     /// rather than queued, because the waiting request already covers
     /// "scan again soon".
     pending_trigger: Mutex<Option<ScanTrigger>>,
+    /// Earliest time to retry a full pass that could not finish writing.
+    full_retry_due: Mutex<Option<tokio::time::Instant>>,
     /// The one watcher burst waiting for the scheduler loop. New bursts merge
     /// into its fixed path budgets while a pass is running.
     pending_burst: Mutex<Option<watch::WatchBurst>>,
@@ -408,6 +410,8 @@ pub struct ScanController {
     source_refreshes: Mutex<SourceRefreshQueue>,
     /// Set once the first current-window pass finishes.
     first_current_pass_done: AtomicBool,
+    /// A previous owner stopped before it could release all fingerprint claims.
+    fingerprint_claims_interrupted: AtomicBool,
 }
 
 #[derive(Default)]
@@ -501,6 +505,33 @@ impl ScanController {
         pending.take()
     }
 
+    fn full_retry_due(&self) -> Option<tokio::time::Instant> {
+        *self
+            .full_retry_due
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn set_full_retry(&self, due: Option<tokio::time::Instant>) {
+        *self
+            .full_retry_due
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = due;
+        self.kick.notify_one();
+    }
+
+    fn schedule_full_retry(&self) {
+        let due = tokio::time::Instant::now() + STORAGE_RETRY_DELAY;
+        let mut pending = self
+            .full_retry_due
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if pending.is_none_or(|current| current > due) {
+            *pending = Some(due);
+            self.kick.notify_one();
+        }
+    }
+
     /// Hand the scheduler loop a debounced burst, and wake it. Called from
     /// the watcher's own task, not the scheduler's, so this only queues the
     /// burst — classification and admission happen on the scheduler's loop.
@@ -576,6 +607,7 @@ impl ScanController {
     pub(crate) fn invalidate_current_pass(&self) {
         self.first_current_pass_done.store(false, Ordering::SeqCst);
         self.request_cancel();
+        self.set_full_retry(None);
     }
 
     /// Record that a current-window pass finished.
@@ -607,6 +639,7 @@ impl<'a> ScanOwnership<'a> {
     fn release(&mut self) {
         if let Some(controller) = self.controller.take() {
             controller.update(|status| status.running = false);
+            controller.owner_generation.fetch_add(1, Ordering::AcqRel);
             controller.cancel.store(false, Ordering::SeqCst);
             controller.running.store(false, Ordering::SeqCst);
             controller.kick.notify_one();
@@ -616,6 +649,11 @@ impl<'a> ScanOwnership<'a> {
 
 impl Drop for ScanOwnership<'_> {
     fn drop(&mut self) {
+        if let Some(controller) = &self.controller {
+            controller
+                .fingerprint_claims_interrupted
+                .store(true, Ordering::Release);
+        }
         self.release();
     }
 }
@@ -658,6 +696,8 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
         let mut pending_work = scoped::ScopedWork::default();
         let mut retry_work = scoped::ScopedWork::default();
         let mut deferred_due: Option<tokio::time::Instant> = None;
+        let mut scoped_retry_due = None;
+        let mut fingerprint_retry_due: Option<tokio::time::Instant> = None;
         let mut last_full_pass = tokio::time::Instant::now();
         // The tick is a fixed deadline, not a sleep restarted on every
         // wake. A scoped wake every few seconds must not push the
@@ -668,21 +708,43 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
 
         loop {
             let controller = app.state::<ScanController>();
-            let fingerprint_due = if scheduled_scanning_allowed(&app) {
-                match app.state::<Store>().next_source_fingerprint_attempt() {
-                    Ok(due) => due.map(|epoch| {
-                        tokio::time::Instant::now()
-                            + Duration::from_secs(epoch.saturating_sub(unix_now()).max(0) as u64)
-                    }),
-                    Err(error) => {
-                        ::tracing::warn!(event = "scan_fingerprint_schedule_failed", error = %error);
-                        None
+            let scanning_allowed = scheduled_scanning_allowed(&app);
+            let full_retry_due = controller.full_retry_due().filter(|_| scanning_allowed);
+            let now = tokio::time::Instant::now();
+            let fingerprint_due = if scanning_allowed {
+                if let Some(due) = fingerprint_retry_due.filter(|due| *due > now) {
+                    Some(due)
+                } else if controller
+                    .fingerprint_claims_interrupted
+                    .load(Ordering::Acquire)
+                {
+                    Some(now)
+                } else {
+                    match store_task(&app.state::<Store>(), |store| {
+                        store.next_source_fingerprint_attempt()
+                    })
+                    .await
+                    {
+                        Ok(due) => {
+                            due.map(|epoch| {
+                                tokio::time::Instant::now()
+                                    + Duration::from_secs(
+                                        epoch.saturating_sub(unix_now()).max(0) as u64
+                                    )
+                            })
+                        }
+                        Err(error) => {
+                            ::tracing::warn!(event = "scan_fingerprint_schedule_failed", error = %error);
+                            fingerprint_retry_due =
+                                Some(tokio::time::Instant::now() + STORAGE_RETRY_DELAY);
+                            fingerprint_retry_due
+                        }
                     }
                 }
             } else {
                 None
             };
-            let source_refresh_due = if scheduled_scanning_allowed(&app) {
+            let source_refresh_due = if scanning_allowed {
                 controller
                     .source_refreshes()
                     .next_due(tokio::time::Instant::now())
@@ -693,6 +755,7 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
                 () = controller.kick.notified() => Wake::Kick,
                 () = tokio::time::sleep_until(next_tick) => Wake::Tick,
                 () = sleep_until_due(deferred_due) => Wake::Deferred,
+                () = sleep_until_due(full_retry_due) => Wake::Deferred,
                 () = sleep_until_due(source_refresh_due) => Wake::Deferred,
                 () = sleep_until_due(fingerprint_due) => Wake::FingerprintRetry,
                 result = watcher_health.changed(), if watcher_health_open => {
@@ -702,17 +765,6 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
                     Wake::Health(status)
                 },
             };
-            if matches!(woke, Wake::FingerprintRetry) {
-                match owner::recover_fingerprints(&app).await {
-                    Ok(true) => {}
-                    Ok(false) => tokio::time::sleep(Duration::from_secs(1)).await,
-                    Err(error) => {
-                        ::tracing::warn!(event = "scan_fingerprint_recovery_failed", error = %error);
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-                }
-                continue;
-            }
             if let Wake::Health(status) = &woke {
                 let healthy = status
                     .as_ref()
@@ -748,6 +800,18 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
                 // this loop again immediately, on every iteration, for as
                 // long as discovery stays paused.
                 deferred_due = None;
+                continue;
+            }
+
+            if matches!(woke, Wake::FingerprintRetry) {
+                fingerprint_retry_due = match owner::recover_fingerprints(&app).await {
+                    Ok(true) => None,
+                    Ok(false) => Some(tokio::time::Instant::now() + scoped::SCOPED_RETRY),
+                    Err(error) => {
+                        ::tracing::warn!(event = "scan_fingerprint_recovery_failed", error = %error);
+                        Some(tokio::time::Instant::now() + STORAGE_RETRY_DELAY)
+                    }
+                };
                 continue;
             }
 
@@ -814,43 +878,51 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
                             source_refreshes.values().flatten().cloned().collect(),
                         ),
                     };
-                    if try_run_pass(&app, None, trigger, source_refresh_scope(&eligible))
-                        .await
-                        .is_none()
-                    {
-                        {
-                            let mut queue = controller.source_refreshes();
-                            for (agent, keys) in source_refreshes {
-                                if eligible.contains(&agent) {
-                                    queue.pending.entry(agent).or_default().extend(keys);
-                                }
+                    let pass =
+                        try_run_pass(&app, None, trigger, source_refresh_scope(&eligible)).await;
+                    let (requeue, delay) = match pass {
+                        None => (true, scoped::SCOPED_RETRY),
+                        Some(pass) if pass.storage_busy => (true, STORAGE_RETRY_DELAY),
+                        Some(_) => (false, TICK),
+                    };
+                    let next = tokio::time::Instant::now() + delay;
+                    let mut queue = controller.source_refreshes();
+                    if requeue {
+                        for (agent, keys) in source_refreshes {
+                            if eligible.contains(&agent) {
+                                queue.pending.entry(agent).or_default().extend(keys);
                             }
                         }
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                        continue;
                     }
-                    let next = tokio::time::Instant::now() + TICK;
-                    controller
-                        .source_refreshes()
+                    queue
                         .next_allowed
                         .extend(eligible.into_iter().map(|agent| (agent, next)));
                 }
             }
             let full_trigger = controller.take_pending_trigger();
-            if full_trigger.is_some() || overflowed || matches!(woke, Wake::Tick) {
-                let trigger = full_trigger.unwrap_or(if overflowed {
+            let retry_full = controller
+                .full_retry_due()
+                .is_some_and(|due| due <= tokio::time::Instant::now());
+            if full_trigger.is_some() || retry_full || overflowed || matches!(woke, Wake::Tick) {
+                let trigger = full_trigger.unwrap_or(if retry_full {
+                    ScanTrigger::StorageRetry
+                } else if overflowed {
                     ScanTrigger::WatcherOverflow
                 } else {
                     ScanTrigger::Tick
                 });
-                let status = run_covered_pass(&app, &mut ledger, trigger, PassScope::Full).await;
+                let was_storage_retry = matches!(trigger, ScanTrigger::StorageRetry);
+                let pass = run_covered_pass(&app, &mut ledger, trigger, PassScope::Full).await;
                 let now = tokio::time::Instant::now();
                 last_full_pass = now;
                 next_tick = now + tick_for_health(watcher_is_healthy);
 
-                if status.as_ref().is_some_and(pass_covers) {
+                if pass.as_ref().is_some_and(|pass| pass.covered) {
                     floors.settle_full_pass(&mut pending_work, now);
                     floors.settle_full_pass(&mut retry_work, now);
+                }
+                if was_storage_retry && pass.is_none() {
+                    controller.set_full_retry(Some(now + scoped::SCOPED_RETRY));
                 }
             }
 
@@ -858,9 +930,24 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
             // that found a command's pass in the way, before admitting more
             // — it does not need to clear its floor again, only wait for
             // the pass that was busy.
+            if let Some(due) = scoped_retry_due.take()
+                && due > tokio::time::Instant::now()
+            {
+                deferred_due = Some(due);
+                scoped_retry_due = Some(due);
+                continue;
+            }
             if !retry_work.is_empty() {
-                retry_work =
+                pending_work.remove_matching(&retry_work);
+                floors.stamp(&retry_work, tokio::time::Instant::now());
+                let (remaining, storage_busy) =
                     run_admitted_work(&app, &mut ledger, std::mem::take(&mut retry_work)).await;
+                retry_work = remaining;
+                if storage_busy {
+                    scoped_retry_due = Some(tokio::time::Instant::now() + STORAGE_RETRY_DELAY);
+                    deferred_due = scoped_retry_due;
+                    continue;
+                }
             }
 
             let now = tokio::time::Instant::now();
@@ -868,8 +955,13 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
                 floors.admit(std::mem::take(&mut pending_work), now);
             pending_work = deferred;
             if !run_now.is_empty() {
-                let busy = run_admitted_work(&app, &mut ledger, run_now).await;
-                retry_work.merge(busy);
+                let (remaining, storage_busy) = run_admitted_work(&app, &mut ledger, run_now).await;
+                retry_work.merge(remaining);
+                if storage_busy {
+                    scoped_retry_due = Some(tokio::time::Instant::now() + STORAGE_RETRY_DELAY);
+                    deferred_due = scoped_retry_due;
+                    continue;
+                }
             }
 
             deferred_due = match (earliest_due, retry_work.is_empty()) {
@@ -901,51 +993,59 @@ async fn run_covered_pass(
     ledger: &mut AnonymousLedger,
     trigger: ScanTrigger,
     scope: PassScope,
-) -> Option<ScanStatus> {
+) -> Option<PassCompletion> {
     let covers = ledger.capture(&scope);
-    let status = try_run_pass(app, None, trigger, scope).await?;
-    if pass_covers(&status) {
+    let pass = try_run_pass(app, None, trigger, scope).await?;
+    if pass.covered {
         ledger.settle(&covers);
         report_covered(app, covers).await;
     }
-    Some(status)
+    Some(pass)
 }
 
 /// Run each lane admitted for one scheduler wake.
-/// Return work that found another pass running, so the scheduler can retry it.
+/// Return unfinished work and whether SQLite contention needs a longer wait.
 async fn run_admitted_work(
     app: &AppHandle,
     ledger: &mut AnonymousLedger,
-    work: scoped::ScopedWork,
-) -> scoped::ScopedWork {
-    let mut busy = scoped::ScopedWork::default();
-
-    if !work.sessions.is_empty() {
-        match scoped::refresh_sessions(app, &work.sessions).await {
+    mut work: scoped::ScopedWork,
+) -> (scoped::ScopedWork, bool) {
+    let sessions = std::mem::take(&mut work.sessions);
+    if !sessions.is_empty() {
+        match scoped::refresh_sessions(app, &sessions).await {
             Ok(Some(summary)) => {
                 ::tracing::debug!(
                     event = "scan_targeted_admitted",
-                    sessions = work.sessions.len(),
+                    sessions = sessions.len(),
                     re_described = summary.re_described,
                 );
             }
-            Ok(None) => busy.sessions = work.sessions,
+            Ok(None) => work.sessions = sessions,
+            Err(error) if sqlite_contention(&error).is_some() => {
+                work.sessions = sessions;
+                return (work, true);
+            }
             Err(error) => {
                 ::tracing::debug!(event = "scan_targeted_failed", error = %error);
             }
         }
     }
 
-    if !work.title_agents.is_empty() {
-        match scoped::refresh_indexed_titles(app, &work.title_agents).await {
+    let title_agents = std::mem::take(&mut work.title_agents);
+    if !title_agents.is_empty() {
+        match scoped::refresh_indexed_titles(app, &title_agents).await {
             Ok(Some(summary)) => {
                 ::tracing::debug!(
                     event = "scan_titles_admitted",
-                    agents = work.title_agents.len(),
+                    agents = title_agents.len(),
                     changed = summary.re_described,
                 );
             }
-            Ok(None) => busy.title_agents = work.title_agents,
+            Ok(None) => work.title_agents = title_agents,
+            Err(error) if sqlite_contention(&error).is_some() => {
+                work.title_agents = title_agents;
+                return (work, true);
+            }
             Err(error) => {
                 ::tracing::debug!(event = "scan_titles_failed", error = %error);
             }
@@ -964,17 +1064,18 @@ async fn run_admitted_work(
         let trigger = ScanTrigger::WatcherAgents { agents: labels };
         // T3, T5: rediscover exactly these agents, reusing the pass so
         // `scan:started` / `scan:finished` and its log lines come for free.
-        if run_covered_pass(app, ledger, trigger, PassScope::Agents(rediscover))
-            .await
-            .is_none()
-        {
-            busy.agents = work.agents;
-            busy.db_agents = work.db_agents;
-            busy.quiet_agents = work.quiet_agents;
+        let pass = run_covered_pass(app, ledger, trigger, PassScope::Agents(rediscover)).await;
+        if let Some(pass) = pass {
+            if pass.storage_busy {
+                return (work, true);
+            }
+            work.agents.clear();
+            work.db_agents.clear();
+            work.quiet_agents.clear();
         }
     }
 
-    busy
+    (work, false)
 }
 
 fn tick_for_health(healthy: bool) -> Duration {
@@ -1002,10 +1103,7 @@ fn deadline_after_health_change(
 /// One gate, the reader's: discovery must not be paused. Does not apply to an
 /// explicitly requested [`run_pass`].
 fn scheduled_scanning_allowed(app: &AppHandle) -> bool {
-    app.state::<Store>()
-        .settings()
-        .map(|settings| !settings.discovery_paused)
-        .unwrap_or(false)
+    !app.state::<Store>().settings_snapshot().discovery_paused
 }
 
 /// Run one pass, unless one is already in flight.
@@ -1017,7 +1115,15 @@ pub async fn run_pass(
 ) -> ScanStatus {
     try_run_pass(app, activity_window_days, trigger, scope)
         .await
+        .map(|pass| pass.status)
         .unwrap_or_else(|| app.state::<ScanController>().status())
+}
+
+/// Keep the typed retry decision with this pass, outside the UI status.
+struct PassCompletion {
+    status: ScanStatus,
+    covered: bool,
+    storage_busy: bool,
 }
 
 /// [`run_pass`]'s body, returning `None` rather than a stale status when
@@ -1030,7 +1136,7 @@ async fn try_run_pass(
     activity_window_days: Option<u32>,
     trigger: ScanTrigger,
     scope: PassScope,
-) -> Option<ScanStatus> {
+) -> Option<PassCompletion> {
     log_scan_pass_requested(&trigger);
     {
         let controller = app.state::<ScanController>();
@@ -1041,6 +1147,9 @@ async fn try_run_pass(
             // of drops instead.
             ::tracing::debug!(event = "scan_request_dropped", trigger = trigger.label());
             return None;
+        }
+        if matches!(trigger, ScanTrigger::StorageRetry) {
+            controller.set_full_retry(None);
         }
         let full_pass = progress_pass(&scope);
         let started = controller.update(|status| {
@@ -1085,7 +1194,8 @@ async fn try_run_pass(
     let project_deferrals_superseded =
         retry_project_deferrals_after_pass(&controller, &trigger, &outcome, cancelled);
 
-    controller.update(|status| {
+    let storage_busy = outcome.as_ref().err().and_then(sqlite_contention).is_some();
+    let finished = controller.update(|status| {
         status.running = false;
         status.cancelled = cancelled;
         status.finished_at = Some(crate::store::now_rfc3339());
@@ -1102,38 +1212,35 @@ async fn try_run_pass(
                 }
                 status.error = None;
             }
-            Err(error) => {
-                status.error = Some(error.to_string());
+            Err(_) => {
+                status.error = if cancelled && storage_busy {
+                    None
+                } else {
+                    Some("The scan did not finish".into())
+                };
                 status.re_described = 0;
             }
         }
     });
-    // A pass that got all the way through wrote to the store several times, so
-    // it is also the proof that a previously reported storage failure is over.
-    if outcome.is_ok() {
-        storage_health::note_ok(app);
-    }
+    let index_generation_unchanged = index_generation
+        == app
+            .state::<crate::insights_worker::WorkerHandle>()
+            .index_generation();
+    let retry_busy = storage_busy && !cancelled && index_generation_unchanged;
     let covered = pass_covers_work(
         outcome.is_ok(),
         cancelled,
         project_deferrals_superseded,
-        index_generation
-            == app
-                .state::<crate::insights_worker::WorkerHandle>()
-                .index_generation(),
+        index_generation_unchanged,
     );
     if covered && matches!(scope, PassScope::Full) {
         controller.mark_current_pass_done();
+        if trigger.refreshes_repositories() && controller.full_retry_due().is_some() {
+            controller.set_full_retry(None);
+        }
+    } else if matches!(scope, PassScope::Full) && retry_busy {
+        controller.schedule_full_retry();
     }
-    ownership.release();
-    if !project_deferrals_superseded {
-        crate::usage_alerts::learn_after_data_settles(
-            app,
-            app.state::<crate::insights_worker::WorkerHandle>()
-                .index_generation(),
-        );
-    }
-    let finished = controller.status();
     let duration_ms = pass_started_at.elapsed().as_millis() as u64;
     match &outcome {
         Ok(summary) => {
@@ -1148,33 +1255,44 @@ async fn try_run_pass(
             );
         }
         Err(error) => {
-            ::tracing::debug!(
-                event = "scan_pass_finished",
+            ::tracing::warn!(
+                event = "scan_pass_failed",
                 trigger = trigger.label(),
                 duration_ms,
-                sessions = 0,
-                re_described = 0,
-                list_changed = false,
                 cancelled,
+                sqlite_code = sqlite_contention(error),
                 error = %error,
             );
         }
     }
     let _ = app.emit(EVENT_FINISHED, finished.clone());
+    ownership.release();
+    if !project_deferrals_superseded {
+        crate::usage_alerts::learn_after_data_settles(
+            app,
+            app.state::<crate::insights_worker::WorkerHandle>()
+                .index_generation(),
+        );
+    }
     // The outcome, not a shaped event: whether this pass is worth reporting at
     // all is an analytics question, and this scheduler runs a full pass every
     // five minutes plus a scoped pass on every watcher burst. `None` is a
     // failure, which travels as a bare category — an error string can hold a
     // path. Only a full pass counts every session on the install, so only a
     // full pass may report. See [`scan_report`].
-    if let Some(report) = scan_report(
-        &scope,
-        outcome.as_ref().ok().map(|summary| summary.sessions as u64),
-    ) {
+    if !(cancelled && storage_busy)
+        && let Some(report) = scan_report(
+            &scope,
+            outcome.as_ref().ok().map(|summary| summary.sessions as u64),
+        )
+    {
         crate::analytics::record_scan(app, report);
     }
-    crate::notifications::note_scan_outcome(app, &finished);
-    Some(finished)
+    Some(PassCompletion {
+        status: finished,
+        covered,
+        storage_busy: retry_busy,
+    })
 }
 
 /// Decide whether a finished pass should reach analytics, and with what count.
@@ -1269,6 +1387,7 @@ async fn pass(
     scope: &PassScope,
 ) -> anyhow::Result<PassSummary> {
     let store = app.state::<Store>();
+    let controller = app.state::<ScanController>();
     let now = unix_now();
     // The Overview progress row reads `phase`, `found_by_agent`, `read`, and
     // `gate` as the outcome of one full pass over the current window. A
@@ -1278,15 +1397,20 @@ async fn pass(
     let full_pass = progress_pass(scope);
     let since_secs = CURRENT_WINDOW_SECS;
 
-    let (write_fence, repository_policy) = store_task(&store, |store| {
-        let fence = store.capture_destructive_write_epoch();
-        Ok((fence, store.repository_policy_snapshot()?))
-    })
+    let (write_fence, repository_policy) = store_retry::blocking(
+        &store,
+        "repository_policy",
+        || controller.cancelled(),
+        |store| {
+            let fence = store.capture_destructive_write_epoch();
+            Ok((fence, store.repository_policy_snapshot()?))
+        },
+    )
     .await?;
     let home = home_dir().unwrap_or_default();
 
     let mut incremental = IncrementalAdmission {
-        io: AdmissionIo::App(app.clone()),
+        io: AdmissionIo::for_scan(app),
         store: &store,
         previous_records: std::collections::HashMap::new(),
         evidence_agents: evidence_agents_for_scope(scope),
@@ -1349,16 +1473,19 @@ async fn pass(
     incremental.finish()?;
 
     // Keep the last discovery totals when a retry pass checks a subset.
-    if !matches!(trigger, ScanTrigger::SourceRefresh { .. }) {
+    if !controller.cancelled() && !matches!(trigger, ScanTrigger::SourceRefresh { .. }) {
         let totals = per_agent_totals(records);
-        let saved = store_task(&store, move |store| {
-            for (agent, seen, cursor) in totals {
-                store.record_agent_scan(&agent, cursor, seen)?;
+        if !totals.is_empty() {
+            let io = incremental.io.clone();
+            let saved = incremental
+                .store_operation("scan_bookkeeping", move |store| {
+                    store.record_scan_totals(&totals, || io.cancelled())
+                })
+                .await;
+            if checked(app, "The scan results", saved)? {
+                storage_health::note_ok(app);
             }
-            Ok(())
-        })
-        .await;
-        checked(app, "The scan bookkeeping", saved)?;
+        }
     }
 
     Ok(PassSummary {
@@ -1605,7 +1732,7 @@ struct Described {
 
 #[derive(Clone)]
 enum AdmissionIo {
-    App(AppHandle),
+    App(AppHandle, u64),
     #[cfg(test)]
     Test {
         cancel: Arc<AtomicBool>,
@@ -1616,10 +1743,31 @@ enum AdmissionIo {
 }
 
 impl AdmissionIo {
+    fn for_scan(app: &AppHandle) -> Self {
+        let generation = app
+            .state::<ScanController>()
+            .owner_generation
+            .load(Ordering::Acquire);
+        Self::App(app.clone(), generation)
+    }
+
+    fn is_current_owner(&self) -> bool {
+        match self {
+            Self::App(app, generation) => {
+                app.state::<ScanController>()
+                    .owner_generation
+                    .load(Ordering::Acquire)
+                    == *generation
+            }
+            #[cfg(test)]
+            Self::Test { .. } => true,
+        }
+    }
+
     #[cfg(feature = "cloud")]
     fn folder_counts_changed(&self) {
         match self {
-            Self::App(app) => {
+            Self::App(app, _) => {
                 let _ = app.emit(EVENT_FOLDER_COUNTS_CHANGED, ());
             }
             #[cfg(test)]
@@ -1629,7 +1777,9 @@ impl AdmissionIo {
 
     fn cancelled(&self) -> bool {
         match self {
-            Self::App(app) => app.state::<ScanController>().cancelled(),
+            Self::App(app, _) => {
+                app.state::<ScanController>().cancelled() || !self.is_current_owner()
+            }
             #[cfg(test)]
             Self::Test { cancel, .. } => cancel.load(Ordering::SeqCst),
         }
@@ -1637,7 +1787,7 @@ impl AdmissionIo {
 
     fn now(&self) -> i64 {
         match self {
-            Self::App(_) => unix_now(),
+            Self::App(..) => unix_now(),
             #[cfg(test)]
             Self::Test { now, .. } => now.load(Ordering::SeqCst),
         }
@@ -1645,15 +1795,23 @@ impl AdmissionIo {
 
     fn checked<T>(&self, result: anyhow::Result<T>) -> anyhow::Result<T> {
         match self {
-            Self::App(app) => checked(app, "The session index", result),
+            Self::App(app, _) => checked(app, "The session index", result),
             #[cfg(test)]
             Self::Test { .. } => result,
         }
     }
 
+    fn note_written(&self) {
+        match self {
+            Self::App(app, _) => storage_health::note_ok(app),
+            #[cfg(test)]
+            Self::Test { .. } => {}
+        }
+    }
+
     fn wake_workers(&self) {
         match self {
-            Self::App(app) => wake_session_workers(app),
+            Self::App(app, _) => wake_session_workers(app),
             #[cfg(test)]
             Self::Test { .. } => {}
         }
@@ -1661,7 +1819,7 @@ impl AdmissionIo {
 
     async fn report(&self, observation: session_lifecycle::Observation) {
         match self {
-            Self::App(app) => session_lifecycle::report_async(app, observation).await,
+            Self::App(app, _) => session_lifecycle::report_async(app, observation).await,
             #[cfg(test)]
             Self::Test {
                 reports,
@@ -1801,6 +1959,18 @@ enum AttemptOutcome {
 }
 
 impl IncrementalAdmission<'_> {
+    async fn store_operation<T: Send + 'static>(
+        &self,
+        stage: &'static str,
+        operation: impl Fn(Store) -> anyhow::Result<T> + Send + Sync + 'static,
+    ) -> anyhow::Result<T> {
+        store_retry::blocking(self.store, stage, || self.io.cancelled(), operation).await
+    }
+
+    fn storage_busy(&self) -> bool {
+        self.error.as_ref().and_then(sqlite_contention).is_some()
+    }
+
     fn finish(&mut self) -> anyhow::Result<()> {
         if let Some(error) = self.error.take() {
             return Err(error);
@@ -1859,18 +2029,19 @@ impl IncrementalAdmission<'_> {
         let unbound_revision = database_revision
             .filter(|_| record.source_fingerprint.is_none())
             .map(str::to_owned);
-        let (was_missing, restore_database_path) = match store_task(self.store, move |store| {
-            if store.capture_destructive_write_epoch() != write_fence {
-                return Ok(None);
-            }
-            let missing = store.sessions_with_missing_source_for(std::slice::from_ref(&key))?;
-            let restore_database_path = match unbound_revision {
-                Some(revision) => store.source_fingerprint_path_is_missing(&key, &revision)?,
-                None => false,
-            };
-            Ok(Some((missing.contains(&key), restore_database_path)))
-        })
-        .await
+        let (was_missing, restore_database_path) = match self
+            .store_operation("session_source_state", move |store| {
+                if store.capture_destructive_write_epoch() != write_fence {
+                    return Ok(None);
+                }
+                let missing = store.sessions_with_missing_source_for(std::slice::from_ref(&key))?;
+                let restore_database_path = match unbound_revision.as_deref() {
+                    Some(revision) => store.source_fingerprint_path_is_missing(&key, revision)?,
+                    None => false,
+                };
+                Ok(Some((missing.contains(&key), restore_database_path)))
+            })
+            .await
         {
             Ok(Some(state)) => state,
             Ok(None) => return None,
@@ -1885,10 +2056,17 @@ impl IncrementalAdmission<'_> {
                 None => false,
             };
         let folder_evidence = match source {
-            Some(source) => folder_evidence::read(self.store, record, source, self.io.now()).await,
+            Some(source) => {
+                store_retry::retry(
+                    "folder_evidence",
+                    || self.io.cancelled(),
+                    || folder_evidence::read(self.store, record, source, self.io.now()),
+                )
+                .await
+            }
             None => Ok(None),
         };
-        let folder_evidence = match self.io.checked(folder_evidence) {
+        let folder_evidence = match folder_evidence {
             Ok(evidence) => evidence,
             Err(error) => {
                 self.fail(error);
@@ -1906,14 +2084,15 @@ impl IncrementalAdmission<'_> {
             && folder_evidence.is_none()
             && checkout.is_none()
         {
-            let accepted = store_task(self.store, move |store| {
-                if io.cancelled() {
-                    return Ok(false);
-                }
-                store.accept_session_if_current(&write_guard)
-            })
-            .await;
-            return match self.io.checked(accepted) {
+            let accepted = self
+                .store_operation("accept_session", move |store| {
+                    if io.cancelled() {
+                        return Ok(false);
+                    }
+                    store.accept_session_if_current(&write_guard)
+                })
+                .await;
+            return match accepted {
                 Ok(true) => {
                     self.outcomes.insert(
                         record.key.clone(),
@@ -1954,37 +2133,38 @@ impl IncrementalAdmission<'_> {
         #[cfg(feature = "cloud")]
         let checked_folder_evidence = folder_evidence.is_some();
         let evidence_agents = self.evidence_agents.clone();
-        let committed = store_task(self.store, move |store| {
-            if io.cancelled() {
-                return Ok(None);
-            }
-            let (presence, _) =
-                store.session_presence_for_keys(std::slice::from_ref(&write_record.key))?;
-            if io.cancelled() {
-                return Ok(None);
-            }
-            let outcome = if folder_evidence.is_some() || checkout.is_some() {
-                store.upsert_scanned_session_if_current(
-                    &write_guard,
-                    &write_record,
-                    &evidence_agents,
-                    source_confirmed,
-                    folder_evidence.as_ref(),
-                    checkout.as_ref(),
-                )
-            } else if source_confirmed {
-                store.upsert_discovered_session_if_current(
-                    &write_guard,
-                    &write_record,
-                    &evidence_agents,
-                    true,
-                )
-            } else {
-                store.upsert_session_if_current(&write_guard, &write_record, &evidence_agents)
-            }?;
-            Ok(Some((presence.is_empty(), outcome)))
-        })
-        .await;
+        let committed = self
+            .store_operation("save_session", move |store| {
+                if io.cancelled() {
+                    return Ok(None);
+                }
+                let (presence, _) =
+                    store.session_presence_for_keys(std::slice::from_ref(&write_record.key))?;
+                if io.cancelled() {
+                    return Ok(None);
+                }
+                let outcome = if folder_evidence.is_some() || checkout.is_some() {
+                    store.upsert_scanned_session_if_current(
+                        &write_guard,
+                        &write_record,
+                        &evidence_agents,
+                        source_confirmed,
+                        folder_evidence.as_ref(),
+                        checkout.as_ref(),
+                    )
+                } else if source_confirmed {
+                    store.upsert_discovered_session_if_current(
+                        &write_guard,
+                        &write_record,
+                        &evidence_agents,
+                        true,
+                    )
+                } else {
+                    store.upsert_session_if_current(&write_guard, &write_record, &evidence_agents)
+                }?;
+                Ok(Some((presence.is_empty(), outcome)))
+            })
+            .await;
         ::tracing::debug!(
             event = "scan_metadata_commit_finished",
             agent = record.key.agent,
@@ -2009,6 +2189,7 @@ impl IncrementalAdmission<'_> {
             );
             return None;
         };
+        self.io.note_written();
         #[cfg(feature = "cloud")]
         {
             self.folder_counts_dirty |= checked_folder_evidence;
@@ -2055,17 +2236,19 @@ impl IncrementalAdmission<'_> {
         }
         let guard = Arc::clone(guard);
         let io = self.io.clone();
-        let deleted = store_task(self.store, move |store| {
-            if io.cancelled() {
-                return Ok(None);
-            }
-            store
-                .delete_session_if_current(&guard, group.as_ref())
-                .map(Some)
-        })
-        .await;
+        let deleted = self
+            .store_operation("delete_session", move |store| {
+                if io.cancelled() {
+                    return Ok(None);
+                }
+                store
+                    .delete_session_if_current(&guard, group.as_ref())
+                    .map(Some)
+            })
+            .await;
         match self.io.checked(deleted) {
             Ok(Some(SessionCommitOutcome::Deleted(removed))) => {
+                self.io.note_written();
                 if let Some((incarnation, revision)) = removed {
                     self.list_changed = true;
                     self.io.wake_workers();

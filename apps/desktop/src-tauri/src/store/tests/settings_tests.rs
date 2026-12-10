@@ -367,11 +367,10 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
         SESSION_DATA_RETENTION_DAYS_30
     );
 
-    // Notifications default on, both kinds with them, so the two per-kind
-    // preferences below are a real change rather than a re-statement.
+    // The master switch and both per-kind switches default to on.
     assert!(defaults.notifications_enabled);
     assert!(defaults.notify_update_available);
-    assert!(defaults.notify_scan_failure);
+    assert!(defaults.notify_disk_space_low);
     // Off by default: the Focus-status check needs its own macOS
     // authorization prompt, so the reader opts in first.
     assert!(!defaults.nudges_respect_dnd);
@@ -391,7 +390,6 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
             cloud_upload_enabled: true,
             notifications_enabled: false,
             notify_update_available: false,
-            notify_scan_failure: true,
             nudge_placement: NudgePlacement::TopRight,
             nudge_auto_dismiss_secs: 25,
             notification_sound: false,
@@ -457,7 +455,7 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
     // silences the master switch keeps the per-kind choices they made.
     assert!(!saved.notifications_enabled);
     assert!(!saved.notify_update_available);
-    assert!(saved.notify_scan_failure);
+    assert!(!saved.notify_disk_space_low);
 }
 
 #[test]

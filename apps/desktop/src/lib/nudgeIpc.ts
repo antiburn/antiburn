@@ -20,7 +20,6 @@ const noShellUnlisten: UnlistenFn = () => undefined
  */
 export type NudgeKind =
   | "updateAvailable"
-  | "scanFailure"
   | "diskSpaceLow"
   | "usageMilestone"
   | "menuBarLocation"

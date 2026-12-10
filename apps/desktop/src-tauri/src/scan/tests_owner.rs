@@ -515,7 +515,7 @@ async fn opencode_admission_barrier(
     let pending = store.pending_source_fingerprint(&key).unwrap().unwrap();
     assert!(
         store
-            .complete_source_fingerprint(&pending, "old-fingerprint", now)
+            .complete_source_fingerprint(&pending, "old-fingerprint", now, || false)
             .unwrap()
     );
     store
@@ -692,7 +692,7 @@ async fn production_owner_recovers_dropped_hash_after_restart_outside_the_activi
     store.upsert_sessions(&[record], &["opencode"]).unwrap();
     assert_eq!(
         store
-            .claim_source_fingerprints(1000, &HashSet::new(), 2, 1000)
+            .claim_source_fingerprints(1000, &HashSet::new(), 2, 1000, || false)
             .unwrap()
             .len(),
         1

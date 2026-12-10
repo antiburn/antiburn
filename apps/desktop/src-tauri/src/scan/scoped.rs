@@ -106,6 +106,21 @@ impl ScopedWork {
         self.db_agents.extend(other.db_agents);
         self.quiet_agents.extend(other.quiet_agents);
     }
+
+    /// Drop newer requests for work a retry is about to read again.
+    pub(super) fn remove_matching(&mut self, retry: &Self) {
+        self.sessions.retain(|key| !retry.sessions.contains(key));
+        self.title_agents
+            .retain(|agent| !retry.title_agents.contains(agent));
+        let needs_discovery = |agent: &AgentKind| {
+            !retry.agents.contains(agent)
+                && !retry.db_agents.contains(agent)
+                && !retry.quiet_agents.contains(agent)
+        };
+        self.agents.retain(needs_discovery);
+        self.db_agents.retain(needs_discovery);
+        self.quiet_agents.retain(needs_discovery);
+    }
 }
 
 /// Classify every path in a burst against `home` and `lookup`, and fold the
@@ -441,9 +456,18 @@ impl Floors {
         (run_now, deferred, earliest_due)
     }
 
-    /// Clear pending watcher work covered by the completed full pass.
+    /// Settle agent discovery. A full pass only scans its own window, so
+    /// exact-session and title work still need their own reads.
     pub(super) fn settle_full_pass(&mut self, work: &mut ScopedWork, now: Instant) {
-        self.stamp(&std::mem::take(work), now);
+        self.stamp(
+            &ScopedWork {
+                agents: std::mem::take(&mut work.agents),
+                db_agents: std::mem::take(&mut work.db_agents),
+                quiet_agents: std::mem::take(&mut work.quiet_agents),
+                ..ScopedWork::default()
+            },
+            now,
+        );
     }
 
     /// Stamp every item in `work` as run at `now`, without deciding anything.
@@ -522,6 +546,18 @@ pub(super) async fn refresh_sessions(
     let started_at = std::time::Instant::now();
     let mut ownership = super::ScanOwnership::new(app.state::<ScanController>());
     let outcome = refresh_sessions_locked(app, keys).await;
+    if controller.cancelled()
+        && outcome
+            .as_ref()
+            .err()
+            .and_then(super::sqlite_contention)
+            .is_some()
+    {
+        return Ok(Some(ScopedSummary {
+            sessions: 0,
+            re_described: 0,
+        }));
+    }
     ownership.release();
     let summary = outcome?;
     ::tracing::debug!(
@@ -550,7 +586,19 @@ pub(super) async fn refresh_indexed_titles(
     }
     let started_at = std::time::Instant::now();
     let mut ownership = super::ScanOwnership::new(app.state::<ScanController>());
-    let outcome = refresh_indexed_titles_locked(app, agents).await;
+    let outcome = super::owner::refresh_titles(app, agents).await;
+    if controller.cancelled()
+        && outcome
+            .as_ref()
+            .err()
+            .and_then(super::sqlite_contention)
+            .is_some()
+    {
+        return Ok(Some(ScopedSummary {
+            sessions: 0,
+            re_described: 0,
+        }));
+    }
     ownership.release();
     let summary = outcome?;
     ::tracing::debug!(
@@ -563,23 +611,21 @@ pub(super) async fn refresh_indexed_titles(
     Ok(Some(summary))
 }
 
-async fn refresh_indexed_titles_locked(
-    app: &AppHandle,
-    agents: &BTreeSet<AgentKind>,
-) -> anyhow::Result<ScopedSummary> {
-    super::owner::refresh_titles(app, agents).await
-}
-
 async fn refresh_sessions_locked(
     app: &AppHandle,
     keys: &BTreeSet<SessionActivityKey>,
 ) -> anyhow::Result<ScopedSummary> {
     let store = app.state::<Store>();
     let keys = keys.clone();
-    let (write_fence, previous_records, logs) =
-        super::store_task(&store, move |store| targeted_sessions(&store, keys)).await?;
+    let (write_fence, previous_records, logs) = super::store_retry::blocking(
+        &store,
+        "targeted_sessions",
+        || app.state::<ScanController>().cancelled(),
+        move |store| targeted_sessions(&store, &keys),
+    )
+    .await?;
     let mut incremental = super::IncrementalAdmission {
-        io: super::AdmissionIo::App(app.clone()),
+        io: super::AdmissionIo::for_scan(app),
         store: &store,
         previous_records,
         evidence_agents: Vec::new(),
@@ -602,7 +648,7 @@ async fn refresh_sessions_locked(
 /// Capture the write fence before preparing the native file candidates.
 fn targeted_sessions(
     store: &crate::store::Store,
-    keys: BTreeSet<SessionActivityKey>,
+    keys: &BTreeSet<SessionActivityKey>,
 ) -> anyhow::Result<(
     u64,
     HashMap<SessionActivityKey, SessionRecord>,
@@ -613,7 +659,7 @@ fn targeted_sessions(
     let mut previous_records = HashMap::new();
     let mut logs = Vec::new();
     for key in keys {
-        let Some(record) = store.session_record_by_activity_key(&key)? else {
+        let Some(record) = store.session_record_by_activity_key(key)? else {
             continue;
         };
         // Only a native file source can be reused this way; a provider-database
@@ -632,7 +678,7 @@ fn targeted_sessions(
             continue;
         };
         logs.push(log);
-        previous_records.insert(key, record);
+        previous_records.insert(key.clone(), record);
     }
     Ok((write_fence, previous_records, logs))
 }
@@ -662,6 +708,23 @@ mod tests {
         assert!(!has_opencode_database_change(&[PathBuf::from(
             "/home/user/.local/share/opencode/storage/session.json"
         ),]));
+    }
+
+    #[test]
+    fn a_full_pass_keeps_queued_exact_session_and_title_work() {
+        let mut floors = Floors::default();
+        let exact_session = key("/synthetic/session.jsonl");
+        let mut work = ScopedWork {
+            sessions: BTreeSet::from([exact_session.clone()]),
+            title_agents: BTreeSet::from([AgentKind::Claude]),
+            db_agents: BTreeSet::from([AgentKind::OpenCode]),
+            ..ScopedWork::default()
+        };
+        floors.settle_full_pass(&mut work, Instant::now());
+
+        assert!(work.db_agents.is_empty());
+        assert_eq!(work.sessions, BTreeSet::from([exact_session]));
+        assert_eq!(work.title_agents, BTreeSet::from([AgentKind::Claude]));
     }
 
     #[test]

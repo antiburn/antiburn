@@ -30,7 +30,7 @@ pub const EVENT: &str = "storage:health";
 pub struct StorageHealthStatus {
     /// True when the last write antiburn attempted did not land.
     pub failing: bool,
-    /// What failed, in the store's own words. Present only while `failing`.
+    /// A plain-language message. Present only while `failing`.
     pub message: Option<String>,
 }
 
@@ -62,17 +62,42 @@ impl StorageHealth {
     }
 }
 
-/// What the reader is told a storage failure was.
-///
-/// `what` names the write in the app's own vocabulary ("the session index"),
-/// because a bare SQLite message tells a reader nothing about which part of
-/// antiburn stopped working.
-pub fn message_for(what: &str, error: &anyhow::Error) -> String {
-    format!("{what} could not be written: {error}")
+fn sqlite_error(error: &anyhow::Error) -> Option<rusqlite::ffi::Error> {
+    match error.downcast_ref::<rusqlite::Error>()? {
+        rusqlite::Error::SqliteFailure(error, _) => Some(*error),
+        _ => None,
+    }
+}
+
+/// Return the extended SQLite code if retrying with a fresh transaction can help.
+pub(crate) fn sqlite_contention(error: &anyhow::Error) -> Option<i32> {
+    let error = sqlite_error(error)?;
+    match error.code {
+        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+            Some(error.extended_code)
+        }
+        _ => None,
+    }
+}
+
+fn message_for(what: &str, error: &anyhow::Error) -> String {
+    match sqlite_error(error).map(|error| error.code) {
+        Some(rusqlite::ErrorCode::DiskFull) => {
+            format!("{what} could not be saved. Free some disk space and retry")
+        }
+        Some(rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::PermissionDenied) => {
+            format!("{what} could not be saved. Check access to Antiburn's data folder and retry")
+        }
+        _ => format!("{what} could not be saved"),
+    }
 }
 
 /// Record that a write failed. Emits only if this is news.
 pub fn note_failure(app: &AppHandle, what: &str, error: &anyhow::Error) {
+    if sqlite_contention(error).is_some() {
+        return;
+    }
+    ::tracing::warn!(event = "storage_write_failed", operation = what, error = %error);
     let next = StorageHealthStatus {
         failing: true,
         message: Some(message_for(what, error)),
@@ -159,10 +184,14 @@ mod tests {
 
     #[test]
     fn the_message_names_the_part_of_the_app_that_stopped_working() {
-        let error = anyhow::anyhow!("attempt to write a readonly database");
-        let message = message_for("the session index", &error);
-        assert!(message.contains("the session index"));
-        assert!(message.contains("readonly"));
+        let error = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+            Some("attempt to write a readonly database".into()),
+        );
+        let message = message_for("The session index", &error.into());
+        assert!(message.contains("The session index"));
+        assert!(message.contains("Check access"));
+        assert!(!message.contains("readonly"));
     }
 
     #[test]

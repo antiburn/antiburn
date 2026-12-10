@@ -76,7 +76,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   cloudUploadEnabled: false,
   notificationsEnabled: true,
   notifyUpdateAvailable: true,
-  notifyScanFailure: true,
   nudgePlacement: "menuBar",
   nudgeAutoDismissSecs: 10,
   notificationSound: true,
@@ -188,7 +187,7 @@ export async function postTestNotification(): Promise<void> {
 
 /** The notification kinds the shell can post a sample of. */
 export type SampleNotificationKind =
-  "updateAvailable" | "scanFailure" | "diskSpaceLow" | "usageMilestone" | "test"
+  "updateAvailable" | "diskSpaceLow" | "usageMilestone" | "test"
 
 /**
  * Posts a sample notification of one kind, with fixed figures, so the copy

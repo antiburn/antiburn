@@ -133,10 +133,6 @@ mod tests {
             "\"updateAvailable\""
         );
         assert_eq!(
-            serde_json::to_string(&NudgeKind::ScanFailure).unwrap(),
-            "\"scanFailure\""
-        );
-        assert_eq!(
             serde_json::to_string(&NudgeKind::DiskSpaceLow).unwrap(),
             "\"diskSpaceLow\""
         );

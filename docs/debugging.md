@@ -311,7 +311,7 @@ position, timing, and sound on the real notification window. The sample row
 uses Vite development mode and does not appear in `dev:bundle`.
 
 Use **Test notification** to check the normal reader-facing test action. Sample
-notifications do not prove that a real scan, disk, usage, or update event has
+notifications do not prove that a real disk, usage, or update event has
 the correct trigger conditions.
 
 ## Test the updater interface
