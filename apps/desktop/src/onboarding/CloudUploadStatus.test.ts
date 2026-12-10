@@ -63,6 +63,7 @@ it.each([
 it("keeps checking after the source scan while routing is active", () => {
   const status: CloudFolderSyncStatus = {
     ...initial,
+    syncing: true,
     check: {
       id: 1,
       phase: "finished",
@@ -75,7 +76,9 @@ it("keeps checking after the source scan while routing is active", () => {
     discovering: true,
   }
   expect(cloudUploadMessage(status, false, null).text).toBe("Syncing")
-  expect(cloudUploadMessage({ ...status, paused: true }, false, null).text).toBe("Sync paused")
+  expect(cloudUploadMessage({ ...status, paused: true }, false, null).text).toBe(
+    "Pausing sync…",
+  )
   expect(cloudUploadMessage({ ...status, deviceAccess: false }, false, null).text).toBe(
     "Update device access to sync",
   )

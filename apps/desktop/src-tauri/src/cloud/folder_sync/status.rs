@@ -242,6 +242,49 @@ impl Checks {
             .map(|(_, result)| *result)
     }
 
+    /// Count fresh receipts once all routes found for their source are settled.
+    /// Unrelated discovery does not change the proof in this queue snapshot.
+    fn publish_completions_in(
+        &mut self,
+        tx: &Transaction<'_>,
+        generation: u64,
+    ) -> anyhow::Result<bool> {
+        let completions = &mut self.completions;
+        let Some(scope) = &completions.scope else {
+            return Ok(false);
+        };
+        if completions.pending.is_empty() {
+            return Ok(false);
+        }
+        if generation != scope.generation
+            || saved_revision(tx, &scope.owner)? != scope.revision
+            || Queue::paused_in(tx, &scope.owner)?
+        {
+            completions.pending.clear();
+            return Ok(false);
+        }
+        if Queue::routing_ready_in(tx, &scope.owner)? {
+            return Ok(false);
+        }
+        let mut settled = Vec::new();
+        for source in completions.pending.values() {
+            if !source.routing_pending_in(tx, &scope.owner)? {
+                settled.push((
+                    source.source_id.clone(),
+                    source.is_current_in(tx, &scope.owner)?,
+                ));
+            }
+        }
+        let before = completions.uploaded.len();
+        for (id, valid) in settled {
+            completions.pending.remove(&id);
+            if valid {
+                completions.uploaded.insert(id);
+            }
+        }
+        Ok(before != completions.uploaded.len())
+    }
+
     fn reset(&mut self) {
         let finished_at = super::super::now();
         if let Some(scope) = self.scanning.take() {
@@ -416,7 +459,7 @@ impl Drop for ObservedDelivery {
     }
 }
 
-/// Publish verified completions after the worker settles the current routing pass.
+/// Publish verified completions for the routes Desktop has found for each source.
 pub(super) async fn publish_completions(app: &AppHandle, queue: &Queue) {
     if checks(&app.state::<super::Controller>().folder_sync)
         .completions
@@ -430,41 +473,7 @@ pub(super) async fn publish_completions(app: &AppHandle, queue: &Queue) {
         .read(move |tx| {
             let controller = handle.state::<super::Controller>();
             let mut worker = checks(&controller.folder_sync);
-            let scanning = worker.scanning.as_ref().map(Scope::delivery_scope);
-            let completions = &mut worker.completions;
-            let Some(scope) = &completions.scope else {
-                return Ok(false);
-            };
-            if completions.pending.is_empty() {
-                return Ok(false);
-            }
-            if controller.account_generation.load(Ordering::Acquire) != scope.generation
-                || saved_revision(tx, &scope.owner)? != scope.revision
-                || Queue::paused_in(tx, &scope.owner)?
-            {
-                completions.pending.clear();
-                return Ok(false);
-            }
-            if scanning.as_ref() == Some(scope) || Queue::routing_ready_in(tx, &scope.owner)? {
-                return Ok(false);
-            }
-            let mut settled = Vec::new();
-            for source in completions.pending.values() {
-                if !source.routing_pending_in(tx, &scope.owner)? {
-                    settled.push((
-                        source.source_id.clone(),
-                        source.is_current_in(tx, &scope.owner)?,
-                    ));
-                }
-            }
-            let before = completions.uploaded.len();
-            for (id, valid) in settled {
-                completions.pending.remove(&id);
-                if valid {
-                    completions.uploaded.insert(id);
-                }
-            }
-            Ok::<_, anyhow::Error>(before != completions.uploaded.len())
+            worker.publish_completions_in(tx, controller.account_generation.load(Ordering::Acquire))
         })
         .await;
     if published.unwrap_or(false) {
@@ -840,7 +849,7 @@ impl Drop for UploadActivity {
 
 #[cfg(test)]
 #[path = "tests/status_integration_tests.rs"]
-mod integration_tests;
+pub(super) mod integration_tests;
 
 #[cfg(test)]
 #[path = "tests/status_tests.rs"]

@@ -297,7 +297,7 @@ export function cloudUploadMessage(
   measuredBytesLeft: number | null,
 ): UploadMessage {
   const { check, sessionsUploaded, sessionsLeft, uploading } = status
-  const active = status.syncing || status.discovering || requested
+  const active = status.syncing || requested
   const complete =
     status.deviceAccess &&
     status.coverageComplete &&
