@@ -153,6 +153,7 @@ export const CROSS_WORKSPACE_INPUTS = {
   ".antiburn/checks/over-exploring.yml": ["checks", "shell"],
   ".antiburn/checks/scope-creep.yml": ["checks", "shell"],
   ".antiburn/checks/skill-opportunities.yml": ["checks"],
+  "apps/cli/skills/antiburn/SKILL.md": ["shell"],
   "apps/desktop/interface-scale.json": ["shell"],
   "apps/desktop/src/assets/antiburn-mark.svg": ["shell"],
   "apps/desktop/src/onboarding/cloud-loopback.css": ["shell"],

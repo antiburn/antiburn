@@ -361,7 +361,8 @@ fn generated_skill_uses_the_canonical_body_and_an_absolute_bound_command() {
         quote(&i.tools().join("config.json")).unwrap()
     );
     assert!(generated.starts_with("---\nname: antiburn-debug\n"));
-    assert!(generated.contains(&format!("{launcher}checks '<session_id>'")));
+    assert!(generated.contains(&format!("{launcher}search 'invoice retry'")));
+    assert!(!generated.contains(&format!("{launcher}checks ")));
     assert_eq!(
         generated
             .replacen("name: antiburn-debug\n", "name: antiburn\n", 1)

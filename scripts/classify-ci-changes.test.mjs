@@ -843,7 +843,7 @@ const DOC_READERS = [
 // tests read files from paths relative to CARGO_MANIFEST_DIR. A file outside
 // every workspace must be in CROSS_WORKSPACE_INPUTS with each reader, or a
 // change to it skips the tests that read it.
-test("lists every file that a workspace reads outside the Cargo workspaces", () => {
+test("lists inputs not covered by workspace dependencies", () => {
   const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
     encoding: "utf8",
   }).trim();
@@ -869,7 +869,8 @@ test("lists every file that a workspace reads outside the Cargo workspaces", () 
   const manifestRelative = /"(\/\.\.\/[^"]+)"/g;
   const readers = new Map();
   const record = (target, workspace) => {
-    if (owningWorkspace(target) !== null) return;
+    const owner = owningWorkspace(target);
+    if (owner && (owner.id === workspace.id || workspace.dependsOn.includes(owner.id))) return;
     if (!readers.has(target)) readers.set(target, new Set());
     readers.get(target).add(workspace.id);
   };
@@ -929,6 +930,7 @@ test("lists every file that a workspace reads outside the Cargo workspaces", () 
 
 test("runs the readers of files read outside the workspaces", () => {
   for (const [file, engine, desktop] of [
+    ["apps/cli/skills/antiburn/SKILL.md", "cli", "shell"],
     [
       "docs/support.md",
       "engine,checks-store,cli,cloud-capture,cloud-sync",
