@@ -1,15 +1,9 @@
 use super::*;
 use std::{fs, io::Write};
 
-fn profile() -> tempfile::TempDir {
-    let profile = tempfile::tempdir().unwrap();
-    fs::create_dir_all(profile.path().join("cloud").join("auth")).unwrap();
-    profile
-}
-
 #[test]
 fn rotates_two_maximum_refresh_proofs_and_removes_the_file() {
-    let profile = profile();
+    let profile = tempfile::tempdir().unwrap();
     let service = "ai.antiburn.desktop.test";
     let account = "cloud-grant-synthetic";
     let state = StateStore::new(profile.path());
@@ -45,7 +39,7 @@ fn rotates_two_maximum_refresh_proofs_and_removes_the_file() {
 
 #[test]
 fn profile_namespace_and_tampered_ciphertext_fail_closed() {
-    let profile = profile();
+    let profile = tempfile::tempdir().unwrap();
     let state = StateStore::new(profile.path());
     let vault = WindowsVault::new(state.clone(), "desktop-test", "same-account");
     vault.write(Some(b"synthetic proof")).unwrap();
@@ -85,7 +79,7 @@ fn migrated_legacy_proof_cannot_restore_a_deleted_dpapi_file() {
         }
     }
 
-    let profile = profile();
+    let profile = tempfile::tempdir().unwrap();
     let state = StateStore::new(profile.path());
     let vault = KeyringVault::new(
         "ai.antiburn.desktop.synthetic-migration".into(),
@@ -138,7 +132,7 @@ fn migrated_legacy_proof_cannot_restore_a_deleted_dpapi_file() {
 
 #[test]
 fn old_marker_retries_cleanup_until_retirement_succeeds() {
-    let profile = profile();
+    let profile = tempfile::tempdir().unwrap();
     let state = StateStore::new(profile.path());
     let vault = WindowsVault::new(state.clone(), "desktop-test", "same-account");
     let directory = state.lock().unwrap().credentials().unwrap();

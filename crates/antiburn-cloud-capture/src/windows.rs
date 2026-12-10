@@ -22,7 +22,9 @@ use windows_sys::Wdk::{
     Foundation::OBJECT_ATTRIBUTES,
     Storage::FileSystem::{
         FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
-        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FILE_WRITE_THROUGH, NtCreateFile,
+        FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_RENAME_INFORMATION_0,
+        FILE_SYNCHRONOUS_IO_NONALERT, FILE_WRITE_THROUGH, FileRenameInformation, NtCreateFile,
+        NtSetInformationFile,
     },
 };
 use windows_sys::Win32::{
@@ -35,11 +37,11 @@ use windows_sys::Win32::{
         BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-        FILE_READ_DATA, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK, FileBasicInfo, FileDispositionInfo,
-        FileIdInfo, FileRenameInfo, GetDriveTypeW, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW, QueryDosDeviceW,
-        READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_NONE,
+        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+        FILE_TYPE_DISK, FileBasicInfo, FileDispositionInfo, FileIdInfo, GetDriveTypeW,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
+        GetFinalPathNameByHandleW, QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE,
+        SetFileInformationByHandle, VOLUME_NAME_NONE,
     },
     System::WindowsProgramming::DRIVE_FIXED,
 };
@@ -706,18 +708,18 @@ impl PrivateDirectory {
     fn rename(&self, from: &str, to: &str, directory: bool, replace: bool) -> io::Result<()> {
         #[repr(C)]
         struct Rename {
-            flags: FILE_RENAME_INFO_0,
+            flags: FILE_RENAME_INFORMATION_0,
             parent: HANDLE,
             name_bytes: u32,
             name: [u16; 256],
         }
         const {
-            assert!(offset_of!(Rename, name) == offset_of!(FILE_RENAME_INFO, FileName));
+            assert!(offset_of!(Rename, name) == offset_of!(FILE_RENAME_INFORMATION, FileName));
         }
 
         let name = component(OsStr::new(to))?;
         let mut rename = Rename {
-            flags: FILE_RENAME_INFO_0 {
+            flags: FILE_RENAME_INFORMATION_0 {
                 Flags: u32::from(replace),
             },
             parent: self.file.as_raw_handle(),
@@ -734,18 +736,24 @@ impl PrivateDirectory {
             self.profile_acl,
             SHARE_ALL,
         )?;
-        // SAFETY: Rename matches FILE_RENAME_INFO with room for the terminated
-        // relative name. Both handles stay open for the call.
-        if unsafe {
-            SetFileInformationByHandle(
+        let mut status = MaybeUninit::uninit();
+        // The Win32 wrapper expands the relative name even when a directory
+        // handle is present. Pass the name and pinned handle directly to NT.
+        // SAFETY: Rename matches FILE_RENAME_INFORMATION. The buffer and both
+        // handles stay live for the synchronous call.
+        let result = unsafe {
+            NtSetInformationFile(
                 source.as_raw_handle(),
-                FileRenameInfo,
+                status.as_mut_ptr(),
                 (&raw const rename).cast(),
                 size_of::<Rename>() as u32,
+                FileRenameInformation,
             )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
+        };
+        if result < 0 {
+            return Err(io::Error::from_raw_os_error(
+                unsafe { RtlNtStatusToDosError(result) } as i32,
+            ));
         }
         Ok(())
     }
