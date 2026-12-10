@@ -380,6 +380,34 @@ describe("overviewProgressStore's steady mode", () => {
 })
 
 describe("overview progress recovery", () => {
+  it("reloads folder permissions when a replay writes after the scan finishes", async () => {
+    let deferred = [{ dir: "Documents", pathCount: 1 }]
+    let permissionReads = 0
+    const invoke = mocks.invoke.getMockImplementation()!
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command === "get_folder_permissions") {
+        permissionReads += 1
+        return { deferred, granted: [], supported: true }
+      }
+      return invoke(command, args)
+    })
+    const store = await import("./overviewProgressStore")
+    stops.push(store.subscribeOverviewProgress(() => undefined))
+    await waitForListener("scan:finished")
+    await vi.waitFor(() => expect(store.overviewProgress().sessions.deferred).toEqual(deferred))
+
+    const readsBeforeScan = permissionReads
+    runLaunchPass()
+    await vi.waitFor(() => expect(permissionReads).toBeGreaterThan(readsBeforeScan))
+    expect(store.overviewProgress().sessions.done).toBe(true)
+    expect(store.overviewProgress().sessions.deferred).toEqual(deferred)
+
+    deferred = []
+    emit("folder-permissions:changed", null)
+
+    await vi.waitFor(() => expect(store.overviewProgress().sessions.deferred).toEqual([]))
+  })
+
   it("drops removed installed findings from the sidebar count on the report event", async () => {
     let report = { ...SETTLED_REPORT, installedChecks: [installedCheckFixture] }
     const invoke = mocks.invoke.getMockImplementation()!
@@ -456,6 +484,7 @@ describe("overview progress recovery", () => {
       ([command]) => command === "get_folder_permissions",
     ).length
     emit("checks:report-changed", null)
+    emit("folder-permissions:changed", null)
     runLaunchPass()
     expect(reportCalls).toBe(1)
     expect(

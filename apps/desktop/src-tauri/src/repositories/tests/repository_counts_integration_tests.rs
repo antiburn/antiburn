@@ -87,7 +87,7 @@ fn newer_remote_sessions_do_not_displace_local_repository_counts() {
 #[tokio::test]
 async fn newer_remote_sessions_do_not_displace_local_repository_discovery() {
     let (_dir, store) = crowded_remote_repository_fixture();
-    refresh_from_store(&store).await.unwrap();
+    refresh_from_store(&store, None).await.unwrap();
     let counts: HashMap<_, _> = store
         .repositories()
         .unwrap()

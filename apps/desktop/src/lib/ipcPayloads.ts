@@ -351,7 +351,12 @@ export interface StorageHealthPayload {
   /** What failed, in the store's own words. Present only while `failing`. */
   message: string | null
   operation?:
-    "sessionIndex" | "folderPermissions" | "scanResults" | "providerUsageHistory" | null
+    | "sessionIndex"
+    | "folderPermissions"
+    | "repositoryFolders"
+    | "scanResults"
+    | "providerUsageHistory"
+    | null
   /** Increases when the reported warning changes. An omitted revision counts as zero. */
   revision?: number
 }

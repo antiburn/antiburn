@@ -170,7 +170,7 @@ impl Store {
 
     /// Publish repository and deferred-folder results only if the policy used
     /// to build them is still current. Both result sets share one commit.
-    /// The second result reports whether the folder observations or summary changed.
+    /// The second result reports whether the transaction changed any rows.
     pub(crate) fn publish_repository_refresh(
         &self,
         expected_generation: u64,
@@ -182,17 +182,20 @@ impl Store {
         if read_repository_policy_generation(&tx)? != expected_generation {
             return Ok((RepositoryPolicyPublishOutcome::Superseded, false));
         }
+        // Persisting a repository's last-seen time also exercises the write path.
+        let changes_before = tx.total_changes();
         replace_repositories_in(&tx, records)?;
         let mut observations = ProjectDeferrals::read(&tx)?.unwrap_or_default();
         observations.replace_repositories(deferred);
         observations.reconcile(&tx)?;
-        let wrote_deferrals = observations.write(&tx)?;
+        observations.write(&tx)?;
         let policy_changed = read_repository_policy_generation(&tx)? != expected_generation;
+        let wrote = tx.total_changes() != changes_before;
         tx.commit()?;
         if policy_changed {
             self.destructive_write_epoch.fetch_add(1, Ordering::Release);
         }
-        Ok((RepositoryPolicyPublishOutcome::Published, wrote_deferrals))
+        Ok((RepositoryPolicyPublishOutcome::Published, wrote))
     }
 
     /// Count standalone sessions by CWD. A listed repository owns the sessions

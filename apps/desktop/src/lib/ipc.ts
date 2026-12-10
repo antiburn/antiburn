@@ -1152,6 +1152,12 @@ export async function getFolderPermissions(): Promise<FolderPermissions> {
   return invoke<FolderPermissions>("get_folder_permissions")
 }
 
+/** Subscribe to folder observations saved by the scanner or its replay. */
+export async function onFolderPermissionsChanged(handler: () => void): Promise<UnlistenFn> {
+  if (!hasShell()) return noShellUnlisten
+  return listen("folder-permissions:changed", () => handler())
+}
+
 /**
  * Ask the operating system for one protected folder.
  *

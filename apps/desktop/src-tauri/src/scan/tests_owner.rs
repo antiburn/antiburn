@@ -1,6 +1,7 @@
 use super::super::prepare::{PreparationHooks, PreparationStage};
 use super::*;
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicI64, AtomicUsize};
+use tauri::Listener;
 use tokio::sync::Semaphore;
 
 #[path = "tests/historical_source_recovery_integration_tests.rs"]
@@ -56,6 +57,10 @@ fn fixture_log(home: &std::path::Path, id: &str) -> SessionLog {
 }
 
 fn writer(store: &Store) -> IncrementalAdmission<'_> {
+    writer_with_fence(store, store.capture_destructive_write_epoch())
+}
+
+fn writer_with_fence(store: &Store, write_fence: u64) -> IncrementalAdmission<'_> {
     IncrementalAdmission {
         io: AdmissionIo::Test {
             cancel: Arc::new(AtomicBool::new(false)),
@@ -67,7 +72,7 @@ fn writer(store: &Store) -> IncrementalAdmission<'_> {
         store,
         previous_records: HashMap::new(),
         evidence_agents: agents::evidence_cohort(),
-        write_fence: store.capture_destructive_write_epoch(),
+        write_fence,
         error: None,
         outcomes: HashMap::new(),
         list_changed: false,
@@ -406,13 +411,14 @@ async fn a_busy_folder_publication_keeps_folder_updates_for_store_replay() {
 
 async fn replay_folder_updates_after_contention(stage: PreparationStage) {
     let id = "folder-update";
-    let (home, store, first, next) = tokio::task::spawn_blocking(move || {
+    let (home, store, write_fence, first, next) = tokio::task::spawn_blocking(move || {
         let home = tempfile::tempdir().unwrap();
         let store = Store::open(home.path()).unwrap();
         store.lock().busy_timeout(Duration::ZERO).unwrap();
         let first = fixture_log(home.path(), id);
         let next = fixture_log(home.path(), "next-folder-update");
-        (home, store, first, next)
+        let write_fence = store.capture_destructive_write_epoch();
+        (home, store, write_fence, first, next)
     })
     .await
     .unwrap();
@@ -440,7 +446,19 @@ async fn replay_folder_updates_after_contention(stage: PreparationStage) {
     .await
     .unwrap();
     let generation = policy.repository_policy.generation;
-    let mut admission = writer(&store);
+    let mut admission = writer_with_fence(&store, write_fence);
+    let app = tauri::test::mock_app();
+    let permission_events = Arc::new(AtomicUsize::new(0));
+    app.listen(EVENT_FOLDER_PERMISSIONS_CHANGED, {
+        let permission_events = Arc::clone(&permission_events);
+        move |_| {
+            permission_events.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let AdmissionIo::Test { storage_app, .. } = &mut admission.io else {
+        unreachable!();
+    };
+    *storage_app = Some(app.handle().clone());
     let (sender, finite) = mpsc::channel(1);
     let (_live_sender, live) = mpsc::channel(1);
     let (title_sender, titles) = mpsc::channel(1);
@@ -532,7 +550,10 @@ async fn replay_folder_updates_after_contention(stage: PreparationStage) {
     .unwrap();
 
     if stage == PreparationStage::DeferralPublication {
-        let mut next_admission = writer(&store);
+        let write_fence = store_task(&store, |store| Ok(store.capture_destructive_write_epoch()))
+            .await
+            .unwrap();
+        let mut next_admission = writer_with_fence(&store, write_fence);
         let (sender, finite) = mpsc::channel(1);
         let (_live_sender, live) = mpsc::channel(1);
         let (title_sender, titles) = mpsc::channel(1);
@@ -572,6 +593,7 @@ async fn replay_folder_updates_after_contention(stage: PreparationStage) {
         .await
         .unwrap();
     assert!(controller.project_deferral_retry_due().unwrap() > now);
+    assert_eq!(permission_events.load(Ordering::SeqCst), 0);
     cancel.store(false, Ordering::SeqCst);
     tokio::task::spawn_blocking(move || blocker.execute_batch("ROLLBACK").unwrap())
         .await
@@ -581,6 +603,11 @@ async fn replay_folder_updates_after_contention(stage: PreparationStage) {
         .unwrap();
 
     assert!(controller.project_deferral_retry_due().is_none());
+    assert_eq!(permission_events.load(Ordering::SeqCst), 1);
+    publish_project_deferrals(None, &store, &admission.io, &retained)
+        .await
+        .unwrap();
+    assert_eq!(permission_events.load(Ordering::SeqCst), 1);
     drop(admission);
     tokio::task::spawn_blocking(move || {
         assert!(store.deferred_permission_dirs().unwrap().is_empty());
@@ -594,26 +621,28 @@ async fn replay_folder_updates_after_contention(stage: PreparationStage) {
 #[tokio::test]
 async fn stopping_after_a_session_commits_keeps_its_folder_updates() {
     let id = "stopped-folder-update";
-    let (home, store, log, policy, mut arrivals, hooks) = tokio::task::spawn_blocking(move || {
-        let home = tempfile::tempdir().unwrap();
-        let store = Store::open_in_memory(home.path()).unwrap();
-        let log = fixture_log(home.path(), id);
-        let (entered, arrivals) = mpsc::unbounded_channel();
-        let hooks = Arc::new(PreparationHooks {
-            stage: PreparationStage::DeferralPublication,
-            blocked: HashSet::from([id.to_owned()]),
-            panic: HashSet::new(),
-            panic_once: AtomicBool::new(false),
-            entered,
-            release: Semaphore::new(0),
-        });
-        let policy = policy(&store, home.path(), Some(hooks.clone()));
-        (home, store, log, policy, arrivals, hooks)
-    })
-    .await
-    .unwrap();
+    let (home, store, write_fence, log, policy, mut arrivals, hooks) =
+        tokio::task::spawn_blocking(move || {
+            let home = tempfile::tempdir().unwrap();
+            let store = Store::open_in_memory(home.path()).unwrap();
+            let log = fixture_log(home.path(), id);
+            let (entered, arrivals) = mpsc::unbounded_channel();
+            let hooks = Arc::new(PreparationHooks {
+                stage: PreparationStage::DeferralPublication,
+                blocked: HashSet::from([id.to_owned()]),
+                panic: HashSet::new(),
+                panic_once: AtomicBool::new(false),
+                entered,
+                release: Semaphore::new(0),
+            });
+            let policy = policy(&store, home.path(), Some(hooks.clone()));
+            let write_fence = store.capture_destructive_write_epoch();
+            (home, store, write_fence, log, policy, arrivals, hooks)
+        })
+        .await
+        .unwrap();
     let controller = ScanController::default();
-    let mut admission = writer(&store);
+    let mut admission = writer_with_fence(&store, write_fence);
     let AdmissionIo::Test { cancel, .. } = &admission.io else {
         unreachable!();
     };
@@ -664,7 +693,7 @@ async fn stopping_after_a_session_commits_keeps_its_folder_updates() {
 
 #[tokio::test]
 async fn a_read_only_folder_replay_reports_storage_health_and_clears_the_retry() {
-    let (home, store, generation) = tokio::task::spawn_blocking(|| {
+    let (home, store, write_fence, generation) = tokio::task::spawn_blocking(|| {
         let home = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory(home.path()).unwrap();
         let generation = store.repository_policy_snapshot().unwrap().generation;
@@ -672,7 +701,8 @@ async fn a_read_only_folder_replay_reports_storage_health_and_clears_the_retry()
             .lock()
             .pragma_update(None, "query_only", true)
             .unwrap();
-        (home, store, generation)
+        let write_fence = store.capture_destructive_write_epoch();
+        (home, store, write_fence, generation)
     })
     .await
     .unwrap();
@@ -698,7 +728,7 @@ async fn a_read_only_folder_replay_reports_storage_health_and_clears_the_retry()
     let app = tauri::test::mock_app();
     app.manage(storage_health::StorageHealth::default());
     let health = app.state::<storage_health::StorageHealth>();
-    let mut io = writer(&store).io;
+    let mut io = writer_with_fence(&store, write_fence).io;
     let AdmissionIo::Test { storage_app, .. } = &mut io else {
         unreachable!();
     };

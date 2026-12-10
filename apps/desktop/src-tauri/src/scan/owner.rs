@@ -19,6 +19,7 @@ const BATCH_SIZE: usize = 64;
 const TICK_PREPARATION_LIMIT: usize = 2;
 const PASS_PENDING_LIMIT: usize = 1024;
 const LIVE_PENDING_LIMIT: usize = 256;
+const EVENT_FOLDER_PERMISSIONS_CHANGED: &str = "folder-permissions:changed";
 
 /// Keep one owner's committed folder updates until the store can publish them.
 /// The next owner replays this batch before it can collect another one.
@@ -123,11 +124,33 @@ async fn publish_project_deferrals(
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             // The transaction checks policy, then reconciles each session incarnation.
-            store.publish_session_project_deferrals_if_current(
+            let published = store.publish_session_project_deferrals_if_current(
                 batch.policy_generation,
                 &batch.changes,
                 || !write_io.cancelled(),
-            )
+            )?;
+            // Report the commit even if the scan drops its wait for this write.
+            if matches!(
+                published,
+                Some((RepositoryPolicyPublishOutcome::Published, true))
+            ) {
+                write_io.note_written(StorageOperation::FolderPermissions);
+                match &write_io {
+                    AdmissionIo::App(app, _) => {
+                        let _ = app.emit(EVENT_FOLDER_PERMISSIONS_CHANGED, ());
+                    }
+                    #[cfg(test)]
+                    AdmissionIo::Test {
+                        storage_app: Some(app),
+                        ..
+                    } => {
+                        let _ = app.emit(EVENT_FOLDER_PERMISSIONS_CHANGED, ());
+                    }
+                    #[cfg(test)]
+                    AdmissionIo::Test { .. } => {}
+                }
+            }
+            Ok(published.map(|(outcome, _)| outcome))
         },
     )
     .await;
@@ -151,14 +174,6 @@ async fn publish_project_deferrals(
         }
     }
     io.checked(StorageOperation::FolderPermissions, result)
-        .map(|published| {
-            published.map(|(outcome, wrote)| {
-                if wrote {
-                    io.note_written(StorageOperation::FolderPermissions);
-                }
-                outcome
-            })
-        })
 }
 
 pub(super) async fn recover_fingerprints(app: &AppHandle) -> anyhow::Result<bool> {
@@ -862,7 +877,12 @@ async fn run_with_titles(
                         store_retry::retry(
                             "refresh_repositories",
                             || app.state::<ScanController>().cancelled(),
-                            || repositories::refresh(&app),
+                            || {
+                                repositories::refresh(
+                                    &app,
+                                    repositories::RepositoryRefreshTrigger::Scan,
+                                )
+                            },
                         )
                         .await
                     });
@@ -1011,7 +1031,6 @@ async fn run_with_titles(
             result = finalizers.join_next(), if !finalizers.is_empty() => {
                 match result {
                     Some(Ok(Err(error))) => writer.fail(error),
-                    Some(Ok(Ok(true))) => writer.io.note_written(StorageOperation::FolderPermissions),
                     Some(Err(error)) => writer.fail(anyhow::anyhow!("Repository refresh task failed: {error}")),
                     _ => {}
                 }

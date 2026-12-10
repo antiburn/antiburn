@@ -72,6 +72,10 @@ const SETTINGS = {
   launchAtLogin: false,
   autoUpdate: true,
   discoveryPaused: false,
+  liveUsageEnabled: true,
+  liveUsageStarted: true,
+  liveUsageHiddenProviders: [],
+  disabledAgents: [],
   // `UsageLimitsBar.test.tsx` covers the expanded state.
   overviewLimitsExpanded: false,
 }
@@ -1166,10 +1170,22 @@ describe("PopoverView — attention banners", () => {
     },
   )
 
-  it("shows the provider usage warning and retries it with a usage refresh", async () => {
+  it("keeps Retry after a provider fetch fails and clears the warning on shell recovery", async () => {
     const message = "Provider usage history could not be saved. Free some disk space and retry"
     mockCommands({
       get_storage_health: { failing: true, operation: "providerUsageHistory", message },
+      refresh_live_usage: {
+        ...LIVE_USAGE,
+        providers: [],
+        errors: [
+          {
+            source: "codex-usage-fetch",
+            provider: "openai",
+            displayName: "Codex",
+            category: "unavailable",
+          },
+        ],
+      },
     })
     render(<PopoverView />)
 
@@ -1184,6 +1200,82 @@ describe("PopoverView — attention banners", () => {
     })
     expect(invoke).toHaveBeenCalledWith("refresh_live_usage", expect.anything())
     expect(invoke).not.toHaveBeenCalledWith("scan_now")
+    const banner = screen.getByRole("status")
+    expect(banner).toHaveTextContent(message)
+    expect(within(banner).getByRole("button", { name: "Retry" })).toBeVisible()
+
+    emit("storage:health", HEALTHY_STORAGE)
+    expect(screen.queryByText(message)).not.toBeInTheDocument()
+  })
+
+  it("opens Usage settings instead of offering Retry when live usage is disabled", async () => {
+    const message = "Provider usage history could not be saved"
+    mockCommands({
+      get_settings: { ...SETTINGS, liveUsageEnabled: false },
+      get_storage_health: { failing: true, operation: "providerUsageHistory", message },
+    })
+    render(<PopoverView />)
+
+    const banner = await screen.findByRole("status")
+    expect(banner).toHaveTextContent(message)
+    expect(within(banner).queryByRole("button", { name: "Retry" })).not.toBeInTheDocument()
+    fireEvent.click(within(banner).getByRole("button", { name: "Usage settings" }))
+    expect(invoke).toHaveBeenCalledWith("open_settings_window", { pane: "usage" })
+
+    emit("settings:changed", SETTINGS)
+    expect(within(banner).getByRole("button", { name: "Retry" })).toBeVisible()
+    expect(banner).toHaveTextContent(message)
+  })
+
+  it("offers only Dismiss when the only enabled provider needs a new sign-in", async () => {
+    const message = "Provider usage history could not be saved"
+    const liveUsage = {
+      ...LIVE_USAGE,
+      providers: [],
+      meters: [{ ...LIVE_USAGE.meters[0], detection: "signInRequired" }],
+    }
+    mockCommands({
+      get_live_usage: liveUsage,
+      refresh_live_usage: liveUsage,
+      get_storage_health: { failing: true, operation: "providerUsageHistory", message },
+    })
+    render(<PopoverView />)
+
+    const banner = await screen.findByRole("status")
+    expect(banner).toHaveTextContent(message)
+    expect(within(banner).getAllByRole("button")).toEqual([
+      within(banner).getByRole("button", { name: "Dismiss the storage warning" }),
+    ])
+    fireEvent.click(within(banner).getByRole("button", { name: "Dismiss the storage warning" }))
+    expect(screen.queryByText(message)).not.toBeInTheDocument()
+  })
+
+  it("keeps Retry when the provider can save a cached reading", async () => {
+    const message = "Provider usage history could not be saved"
+    const [provider] = LIVE_USAGE.providers
+    const liveUsage = {
+      ...LIVE_USAGE,
+      providers: [{ ...provider, accountKey: "opaque-account", freshness: "stale" }],
+      meters: [{ ...LIVE_USAGE.meters[0], detection: "signInRequired" }],
+      errors: [
+        {
+          source: "codex-usage-fetch",
+          provider: "openai",
+          displayName: "Codex",
+          category: "authentication",
+          detail: "signInRequired",
+        },
+      ],
+    }
+    mockCommands({
+      get_live_usage: liveUsage,
+      refresh_live_usage: liveUsage,
+      get_storage_health: { failing: true, operation: "providerUsageHistory", message },
+    })
+    render(<PopoverView />)
+
+    const banner = await screen.findByRole("status")
+    expect(within(banner).getByRole("button", { name: "Retry" })).toBeVisible()
   })
 
   it("takes the storage banner away when the shell reports a recovery", async () => {

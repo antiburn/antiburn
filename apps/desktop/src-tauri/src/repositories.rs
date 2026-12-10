@@ -40,6 +40,7 @@ use crate::consent::{
 use crate::dto::{DeferredPermissionDir, RepositoryItem};
 use crate::scan::IGNORE_SCOPE;
 use crate::session_folder_paths::SessionFolderPaths;
+use crate::storage_health::{self, StorageOperation, sqlite_contention};
 use crate::store::{
     DisabledAgents, RepositoryDeferral, RepositoryDeferralSource, RepositoryPolicyPublishOutcome,
     RepositoryPolicySnapshot, RepositoryRecord, Store,
@@ -113,13 +114,30 @@ fn legacy_ignored_paths_for_index(state_dir: &Path) -> anyhow::Result<HashSet<St
     }
 }
 
-/// Rebuild the repository list. Return true if the refresh wrote folder results.
-pub async fn refresh(app: &AppHandle) -> anyhow::Result<bool> {
-    refresh_from_store(&app.state::<Store>()).await
+/// Only the scan scheduler retries SQLite contention after a refresh fails.
+pub(crate) enum RepositoryRefreshTrigger {
+    Scan,
+    Manual,
 }
 
-async fn refresh_from_store(store: &Store) -> anyhow::Result<bool> {
-    retry_repository_refresh(|| refresh_once(store)).await
+/// Rebuild the repository list. A changed commit clears the repository warning.
+pub(crate) async fn refresh(
+    app: &AppHandle,
+    trigger: RepositoryRefreshTrigger,
+) -> anyhow::Result<()> {
+    let result = refresh_from_store(&app.state::<Store>(), Some(app)).await;
+    if let Err(error) = &result
+        && error.is::<rusqlite::Error>()
+        && (matches!(trigger, RepositoryRefreshTrigger::Manual)
+            || sqlite_contention(error).is_none())
+    {
+        storage_health::note_failure(app, StorageOperation::RepositoryFolders, error);
+    }
+    result.map(|_| ())
+}
+
+async fn refresh_from_store(store: &Store, app: Option<&AppHandle>) -> anyhow::Result<bool> {
+    retry_repository_refresh(|| refresh_once(store, app)).await
 }
 
 async fn retry_repository_refresh<F>(mut refresh: impl FnMut() -> F) -> anyhow::Result<bool>
@@ -127,15 +145,18 @@ where
     F: Future<Output = anyhow::Result<(RepositoryPolicyPublishOutcome, bool)>>,
 {
     for _ in 0..2 {
-        let (outcome, wrote_deferrals) = refresh().await?;
+        let (outcome, wrote) = refresh().await?;
         if outcome == RepositoryPolicyPublishOutcome::Published {
-            return Ok(wrote_deferrals);
+            return Ok(wrote);
         }
     }
     anyhow::bail!("repository refresh was superseded by a policy change");
 }
 
-async fn refresh_once(store: &Store) -> anyhow::Result<(RepositoryPolicyPublishOutcome, bool)> {
+async fn refresh_once(
+    store: &Store,
+    app: Option<&AppHandle>,
+) -> anyhow::Result<(RepositoryPolicyPublishOutcome, bool)> {
     let read_store = store.clone();
     let guard = REPOSITORY_POLICY_LOCK.lock().await;
     let (policy, ignored, sessions, known, scan_roots, repository_exclusions) =
@@ -197,10 +218,15 @@ async fn refresh_once(store: &Store) -> anyhow::Result<(RepositoryPolicyPublishO
     retain_disabled(&mut records, known);
     surface_orphaned_opt_outs(&mut records, &repository_exclusions, &access).await;
     let store = store.clone();
+    let app = app.cloned();
     let guard = REPOSITORY_POLICY_LOCK.lock().await;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
-        store.publish_repository_refresh(policy.generation, &records, deferred)
+        let published = store.publish_repository_refresh(policy.generation, &records, deferred)?;
+        if let (Some(app), (RepositoryPolicyPublishOutcome::Published, true)) = (app, published) {
+            storage_health::note_ok(&app, StorageOperation::RepositoryFolders);
+        }
+        Ok(published)
     })
     .await?
 }
@@ -1628,9 +1654,11 @@ mod tests {
                 }],
             )
         };
-        retry_repository_refresh(|| std::future::ready(attempt()))
-            .await
-            .unwrap();
+        assert!(
+            retry_repository_refresh(|| std::future::ready(attempt()))
+                .await
+                .unwrap()
+        );
 
         assert_eq!(attempts, 2);
         assert_eq!(store.repositories().unwrap()[0].key, "fresh");

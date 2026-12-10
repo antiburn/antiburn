@@ -37,6 +37,7 @@ pub struct StorageHealthStatus {
 pub(crate) enum StorageOperation {
     SessionIndex,
     FolderPermissions,
+    RepositoryFolders,
     ScanResults,
     ProviderUsageHistory,
 }
@@ -46,6 +47,7 @@ impl StorageOperation {
         match self {
             Self::SessionIndex => "The session index",
             Self::FolderPermissions => "Folder permission results",
+            Self::RepositoryFolders => "Repository folder results",
             Self::ScanResults => "The scan results",
             Self::ProviderUsageHistory => "Provider usage history",
         }
@@ -58,8 +60,14 @@ pub struct StorageHealth(Mutex<StorageFailures>);
 
 #[derive(Default)]
 struct StorageFailures {
-    active: BTreeMap<StorageOperation, String>,
+    active: BTreeMap<StorageOperation, StorageFailure>,
     revision: u64,
+}
+
+#[derive(PartialEq, Eq)]
+struct StorageFailure {
+    message: String,
+    sqlite_code: Option<i32>,
 }
 
 impl StorageHealth {
@@ -68,26 +76,29 @@ impl StorageHealth {
         self.lock().status()
     }
 
-    /// Update one operation and return the banner only if it changes.
+    /// Return whether the operation changed, and the banner if it changed.
     fn replace_failure(
         &self,
         operation: StorageOperation,
-        message: Option<String>,
-    ) -> Option<StorageHealthStatus> {
+        failure: Option<StorageFailure>,
+    ) -> (bool, Option<StorageHealthStatus>) {
         let mut failures = self.lock();
+        if failures.active.get(&operation) == failure.as_ref() {
+            return (false, None);
+        }
         let before = failures.status();
-        if let Some(message) = message {
-            failures.active.insert(operation, message);
+        if let Some(failure) = failure {
+            failures.active.insert(operation, failure);
         } else {
             failures.active.remove(&operation);
         }
         let mut after = failures.status();
         if before == after {
-            return None;
+            return (true, None);
         }
         failures.revision += 1;
         after.revision = failures.revision;
-        Some(after)
+        (true, Some(after))
     }
 
     /// A poisoned lock still holds a usable status: the panic that poisoned it
@@ -104,7 +115,7 @@ impl StorageFailures {
         let failure = self.active.first_key_value();
         StorageHealthStatus {
             failing: failure.is_some(),
-            message: failure.map(|(_, message)| message.clone()),
+            message: failure.map(|(_, failure)| failure.message.clone()),
             operation: failure.map(|(operation, _)| *operation),
             revision: self.revision,
         }
@@ -132,10 +143,10 @@ pub(crate) fn sqlite_contention(error: &anyhow::Error) -> Option<i32> {
 fn message_for(what: &str, error: &anyhow::Error) -> String {
     match sqlite_error(error).map(|error| error.code) {
         Some(rusqlite::ErrorCode::DiskFull) => {
-            format!("{what} could not be saved. Free some disk space and retry")
+            format!("{what} could not be saved. Free some disk space")
         }
         Some(rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::PermissionDenied) => {
-            format!("{what} could not be saved. Check access to Antiburn's data folder and retry")
+            format!("{what} could not be saved. Check access to Antiburn's data folder")
         }
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
             format!("{what} could not be saved. The database is busy")
@@ -144,14 +155,23 @@ fn message_for(what: &str, error: &anyhow::Error) -> String {
     }
 }
 
-/// Record a write failure. Log a warning only when the banner changes.
-fn note_failure(app: &AppHandle<impl Runtime>, operation: StorageOperation, error: &anyhow::Error) {
+/// Log a changed failure even if a different operation owns the banner.
+pub(crate) fn note_failure(
+    app: &AppHandle<impl Runtime>,
+    operation: StorageOperation,
+    error: &anyhow::Error,
+) {
     let label = operation.label();
-    if announce(app, operation, Some(message_for(label, error))) {
+    let sqlite_code = sqlite_error(error).map(|error| error.extended_code);
+    let failure = StorageFailure {
+        message: message_for(label, error),
+        sqlite_code,
+    };
+    if announce(app, operation, Some(failure)) {
         ::tracing::warn!(
             event = "storage_write_failed",
             operation = label,
-            sqlite_code = sqlite_error(error).map(|error| error.extended_code),
+            sqlite_code,
             error = %error
         );
     }
@@ -172,16 +192,16 @@ pub fn status(app: &AppHandle) -> StorageHealthStatus {
 fn announce(
     app: &AppHandle<impl Runtime>,
     operation: StorageOperation,
-    message: Option<String>,
+    failure: Option<StorageFailure>,
 ) -> bool {
-    let Some(changed) = app
-        .try_state::<StorageHealth>()
-        .and_then(|health| health.replace_failure(operation, message))
-    else {
+    let Some(health) = app.try_state::<StorageHealth>() else {
         return false;
     };
-    let _ = app.emit(EVENT, changed);
-    true
+    let (changed, banner) = health.replace_failure(operation, failure);
+    if let Some(banner) = banner {
+        let _ = app.emit(EVENT, banner);
+    }
+    changed
 }
 
 /// Return the original database result. Scan contention stays with scan retry.
@@ -218,34 +238,43 @@ mod tests {
     fn only_a_change_is_worth_announcing() {
         let health = StorageHealth::default();
         let operation = StorageOperation::SessionIndex;
-        let failing = "The session index could not be saved. Free some disk space and retry";
+        let failure = |message: &str| {
+            Some(StorageFailure {
+                message: message.into(),
+                sqlite_code: None,
+            })
+        };
+        let failing = "The session index could not be saved. Free some disk space";
 
         assert!(
             health
-                .replace_failure(operation, Some(failing.into()))
+                .replace_failure(operation, failure(failing))
+                .1
                 .is_some(),
             "the first failure is news"
         );
         assert!(
             health
-                .replace_failure(operation, Some(failing.into()))
+                .replace_failure(operation, failure(failing))
+                .1
                 .is_none(),
             "a scan can run again soon; the same failure is not news every time"
         );
 
         // A different error can require a different recovery step.
-        let other = "The session index could not be saved. Check access to Antiburn's data folder and retry";
+        let other = "The session index could not be saved. Check access to Antiburn's data folder";
         assert!(
             health
-                .replace_failure(operation, Some(other.into()))
+                .replace_failure(operation, failure(other))
+                .1
                 .is_some()
         );
 
         assert!(
-            health.replace_failure(operation, None).is_some(),
+            health.replace_failure(operation, None).1.is_some(),
             "recovery is news"
         );
-        assert!(health.replace_failure(operation, None).is_none());
+        assert!(health.replace_failure(operation, None).1.is_none());
     }
 
     #[test]
@@ -329,6 +358,44 @@ mod tests {
         let recovered = health.status();
         assert!(!recovered.failing);
         assert!(recovered.revision > scan_failure.revision);
+    }
+
+    #[test]
+    fn repository_recovery_keeps_the_session_folder_warning() {
+        let app = tauri::test::mock_app();
+        app.manage(StorageHealth::default());
+        let health = app.state::<StorageHealth>();
+        let app = app.handle();
+        let events = crate::trace_capture::LogCapture::default();
+        let _capture = tracing::subscriber::set_default(events.clone());
+        let failure = |operation, code| {
+            let error = rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+            checked::<()>(app, operation, Err(error.into())).unwrap_err()
+        };
+
+        failure(StorageOperation::FolderPermissions, ffi::SQLITE_READONLY);
+        let session_warning = health.status();
+        for code in [
+            ffi::SQLITE_IOERR_WRITE,
+            ffi::SQLITE_IOERR_WRITE,
+            ffi::SQLITE_IOERR_FSYNC,
+        ] {
+            failure(StorageOperation::RepositoryFolders, code);
+        }
+        assert_eq!(health.status(), session_warning);
+        let warnings = events.events("storage_write_failed");
+        assert_eq!(warnings.len(), 3);
+        assert_eq!(
+            warnings[1].fields["sqlite_code"],
+            ffi::SQLITE_IOERR_WRITE.to_string()
+        );
+        assert_eq!(
+            warnings[2].fields["sqlite_code"],
+            ffi::SQLITE_IOERR_FSYNC.to_string()
+        );
+
+        note_ok(app, StorageOperation::RepositoryFolders);
+        assert_eq!(health.status(), session_warning);
     }
 
     #[test]

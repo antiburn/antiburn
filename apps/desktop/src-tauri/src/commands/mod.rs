@@ -2294,7 +2294,9 @@ pub const BURN_CHECK_SNOOZES_CHANGED_EVENT: &str = "checks:snoozes-changed";
 /// Re-derive the repository list from what is on disk right now.
 #[tauri::command]
 pub async fn refresh_repositories(app: tauri::AppHandle) -> CommandResult<Vec<RepositoryItem>> {
-    repositories::refresh(&app).await.map_err(fail)?;
+    repositories::refresh(&app, repositories::RepositoryRefreshTrigger::Manual)
+        .await
+        .map_err(fail)?;
     list_repositories(app).await
 }
 
