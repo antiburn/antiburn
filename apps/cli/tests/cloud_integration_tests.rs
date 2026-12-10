@@ -2178,7 +2178,8 @@ fn list_and_search_keep_exact_requested_totals_before_paging() {
     reply["summary"] = json!({
         "status":"complete", "sessions":"5", "recorded_authors":"4",
         "sessions_with_usage":"2", "sessions_missing_index":"1", "input_uncached":"9007199254740999",
-        "output":"0", "cache_read":null, "cache_write":null, "token_scope":"whole_publications"
+        "output":"0", "cache_read":null, "cache_write":null, "token_scope":"whole_publications",
+        "input_total":"9007199254741000", "output_reasoning":null
     });
     let search = expect_search(
         &listener,

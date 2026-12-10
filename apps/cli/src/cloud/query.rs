@@ -373,8 +373,20 @@ pub(crate) struct SelectionTotals {
     sessions_missing_index: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     token_scope: Option<TokenScope>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    input_total: Option<Option<String>>,
     input_uncached: Option<String>,
     output: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    output_reasoning: Option<Option<String>>,
     cache_read: Option<String>,
     cache_write: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
