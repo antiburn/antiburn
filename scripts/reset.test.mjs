@@ -208,21 +208,16 @@ import childProcess from "node:child_process";
 import {syncBuiltinESMExports} from "node:module";
 import {basename, dirname, join} from "node:path";
 os.type = () => process.env.TEST_OS;
-const spawn = childProcess.spawnSync;
-childProcess.spawnSync = (command, args, options) => {
+const spawn = childProcess.spawn;
+childProcess.spawn = (command, args, options) => {
   if (basename(command) !== "tccutil") return spawn(command, args, options);
-  fs.appendFileSync(process.env.TEST_TCC_LOG, JSON.stringify(args) + "\\n");
-  if (args[1] === "SystemPolicyDownloadsFolder" && process.env.TEST_RESTORE_DURING_TCC_RESET)
-    fs.renameSync(process.env.TEST_RESTORE_DURING_TCC_RESET, process.env.TEST_DATA_DIRECTORY);
-  const failedService = args[1] === process.env.TEST_TCC_FAILURE;
-  const unknownBundle = !failedService && args[2] === process.env.TEST_TCC_UNKNOWN_BUNDLE;
-  const timedOut = args[1] === process.env.TEST_TCC_TIMEOUT;
-  const failed = command !== "/usr/bin/tccutil" || failedService || unknownBundle;
-  return {
-    status: timedOut ? null : failed ? 1 : 0, stdout: "",
-    stderr: unknownBundle ? "No such bundle identifier" : "",
-    error: timedOut ? { code: "ETIMEDOUT" } : undefined,
-  };
+  return spawn(process.execPath, [join(process.env.TMPDIR, "tccutil.mjs"), command, ...args], options);
+};
+// Never let a regression in how the command is started run the real tccutil.
+const spawnSync = childProcess.spawnSync;
+childProcess.spawnSync = (command, args, options) => {
+  if (basename(command) === "tccutil") throw new Error("Use the async test tccutil");
+  return spawnSync(command, args, options);
 };
 const open = fs.openSync;
 fs.openSync = (path, ...args) => {
@@ -234,9 +229,9 @@ fs.openSync = (path, ...args) => {
   }
   const finalData = env.TEST_DATA_DIRECTORY;
   if (finalData && basename(String(path)) === basename(finalData) &&
-      fs.existsSync(join(env.TMPDIR, "preferences-cleared")) &&
+      fs.statSync(env.TEST_TCC_LOG).size > 0 &&
       fs.realpathSync.native(dirname(String(path))) === dirname(finalData)) {
-    fs.writeFileSync(join(env.TMPDIR, "final-data-walk"), "");
+    fs.appendFileSync(join(env.TMPDIR, "final-data-walk"), "walk\\n");
   }
   return open(path, ...args);
 };
@@ -252,6 +247,15 @@ if (interruptDirectory) {
   };
 }
 const env = process.env;
+if (env.TEST_SECOND_CONFIRMATION) {
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (message, ...args) => {
+    const written = write(message, ...args);
+    if (message === 'Type "reset com.github.wez.wezterm" to continue: ')
+      queueMicrotask(() => process.stdin.emit("data", Buffer.from(env.TEST_SECOND_CONFIRMATION + "\\n")));
+    return written;
+  };
+}
 if (env.TEST_NODE_VERSION)
   Object.defineProperty(process.versions, "node", { value: env.TEST_NODE_VERSION });
 if (env.TEST_UNDECODABLE_HOME) {
@@ -319,6 +323,33 @@ if (env.TEST_STORAGE_HELPER_PID) {
   };
 }
 syncBuiltinESMExports();
+`,
+  );
+  writeFileSync(
+    join(root, "tccutil.mjs"),
+    `import fs from "node:fs";
+import {join} from "node:path";
+import {setTimeout} from "node:timers/promises";
+const [command, ...args] = process.argv.slice(2);
+const [, service, bundle] = args;
+const env = process.env;
+fs.appendFileSync(env.TEST_TCC_LOG, JSON.stringify(args) + "\\n");
+if (service === "SystemPolicyDownloadsFolder" && env.TEST_RESTORE_DURING_TCC_RESET)
+  fs.renameSync(env.TEST_RESTORE_DURING_TCC_RESET, env.TEST_DATA_DIRECTORY);
+if (service === env.TEST_INTERRUPT_TCC_SERVICE) {
+  process.on("SIGTERM", async () => {
+    await setTimeout(25);
+    fs.writeFileSync(join(env.TMPDIR, "tcc-interrupted"), "stopped");
+    process.exit(0);
+  });
+  process.kill(process.ppid, "SIGINT");
+  await setTimeout(5000);
+}
+if (service === env.TEST_TCC_TIMEOUT) await setTimeout(12000);
+const failedService = service === env.TEST_TCC_FAILURE;
+const unknownBundle = !failedService && bundle === env.TEST_TCC_UNKNOWN_BUNDLE;
+if (unknownBundle) console.error("No such bundle identifier");
+process.exitCode = command !== "/usr/bin/tccutil" || failedService || unknownBundle ? 1 : 0;
 `,
   );
   writeFileSync(
@@ -998,12 +1029,10 @@ test("macOS debug reset verifies the onboarding database and sidecars are gone",
   assert.ok(result.output.includes(`Verified that ${database}`), result.output);
   assert.match(result.output, /Start the dev app to run onboarding again/);
   assert.equal([database, ...sidecars].some(existsSync), false);
-  if (process.platform === "darwin") {
-    assert.equal(
-      readFileSync(join(dirname(home), "final-data-walk"), "utf8"),
-      "walk\n",
-    );
-  }
+  assert.equal(
+    readFileSync(join(dirname(home), "final-data-walk"), "utf8"),
+    "walk\n",
+  );
   preserved(files.release);
 });
 
@@ -1209,8 +1238,8 @@ test("macOS dev reset can reset the detected terminal after a second confirmatio
   const { files, preserved, run, folderAccessCalls } = setup(t, "Darwin");
   const result = run(
     ["dev"],
-    `reset dev\nreset ${weztermID}`,
-    weztermMissingDebug,
+    "reset dev\n",
+    { ...weztermMissingDebug, TEST_SECOND_CONFIRMATION: `reset ${weztermID}` },
   );
   assert.equal(result.status, 0, result.output);
   assert.match(result.output, /affects all commands that run in WezTerm/);
@@ -1226,13 +1255,30 @@ test("macOS dev reset can reset the detected terminal after a second confirmatio
   preserved(files.release);
 });
 
-test("macOS dev reset leaves the terminal alone when the user declines", (t) => {
+test("macOS dev reset ignores an early terminal confirmation when the user declines", (t) => {
   const { run, folderAccessCalls } = setup(t, "Darwin");
-  const result = run(["dev"], "reset dev\nno", weztermMissingDebug);
+  const result = run(["dev"], `reset dev\nreset ${weztermID}`, {
+    ...weztermMissingDebug,
+    TEST_SECOND_CONFIRMATION: "no",
+  });
   assert.equal(result.status, 1, result.output);
   assert.match(result.output, /Skipped the folder access reset for WezTerm/);
   assert.match(result.output, /Open the matching bundled app once/);
   assert.deepEqual(folderAccessCalls(), folderAccessCommands("dev"));
+});
+
+test("macOS reset waits for an interrupted folder service and stops before the next service", (t) => {
+  const { files, home, preserved, run, folderAccessCalls } = setup(t, "Darwin");
+  const result = run(["dev"], "reset dev", {
+    TEST_INTERRUPT_TCC_SERVICE: "SystemPolicyDocumentsFolder",
+  });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Reset interrupted\./);
+  assert.match(result.output, /Reset incomplete/);
+  assert.equal(readFileSync(join(dirname(home), "tcc-interrupted"), "utf8"), "stopped");
+  assert.deepEqual(folderAccessCalls(), folderAccessCommands("dev").slice(0, 1));
+  assert.equal(files.dev.some(existsSync), false);
+  preserved(files.release);
 });
 
 for (const [label, profile, env] of [
@@ -1263,6 +1309,7 @@ for (const [label, profile, env] of [
     });
     assert.equal(result.status, 1, result.output);
     assert.doesNotMatch(result.output, /affects all commands/);
+    if (env.TEST_TCC_TIMEOUT) assert.match(result.output, /ETIMEDOUT/);
     assert.deepEqual(folderAccessCalls(), folderAccessCommands(profile));
   });
 }

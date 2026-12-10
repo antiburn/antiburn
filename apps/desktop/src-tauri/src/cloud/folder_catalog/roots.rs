@@ -15,7 +15,7 @@ const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const MAX_GHQ_ROOTS: usize = 32;
 
 /// Local root hints. The catalog checks permissions before visiting each path.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct FolderRoots {
     pub home: Option<PathBuf>,
     pub documents: Option<PathBuf>,
@@ -28,27 +28,39 @@ impl FolderRoots {
     /// Resolve the OS home and Documents folders, including XDG user dirs on
     /// Linux. Use `GHQ_ROOT` if set. Otherwise read roots from the user's
     /// local Git config. Skip Git includes and symlinked configs. Report an
-    /// incomplete scan because those files can contain more roots.
+    /// incomplete scan because those files can contain more roots. Keep the
+    /// home and the macOS Documents hint when the config reader times out.
     pub async fn from_desktop<R: Runtime>(
         app: &AppHandle<R>,
         granted_dirs: &HashSet<String>,
     ) -> Result<Self, tokio::task::JoinError> {
+        let home = app.path().home_dir().ok();
+        let documents = if cfg!(target_os = "macos") {
+            home.as_ref().map(|home| home.join("Documents"))
+        } else {
+            None
+        };
+        let fallback = Self {
+            home,
+            documents,
+            ghq_incomplete: true,
+            ..Self::default()
+        };
+        let mut roots = fallback.clone();
         let app = app.clone();
         let granted_dirs = granted_dirs.clone();
         let ghq_override = std::env::var_os("GHQ_ROOT").filter(|value| !value.is_empty());
         let read_config = ghq_override.is_none();
         let deadline = tokio::time::Instant::now() + STALL_TIME;
         let Ok(permit) = tokio::time::timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {
-            return Ok(Self::incomplete());
+            return Ok(fallback);
         };
         let permit = permit.expect("catalog slots stay open");
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let roots = Self {
-                home: app.path().home_dir().ok(),
-                documents: app.path().document_dir().ok(),
-                ..Self::default()
-            };
+            if !cfg!(target_os = "macos") {
+                roots.documents = app.path().document_dir().ok();
+            }
             let configs = if read_config {
                 roots.read_ghq_configs(granted_dirs)
             } else {
@@ -57,7 +69,7 @@ impl FolderRoots {
             (roots, configs)
         });
         let Ok(roots) = tokio::time::timeout_at(deadline, task).await else {
-            return Ok(Self::incomplete());
+            return Ok(fallback);
         };
         let (mut roots, (configs, mut incomplete)) = roots?;
         let mut candidates = Vec::new();
@@ -100,13 +112,6 @@ impl FolderRoots {
         roots.ghq_roots.truncate(MAX_GHQ_ROOTS);
         roots.ghq_incomplete = incomplete;
         Ok(roots)
-    }
-
-    fn incomplete() -> Self {
-        Self {
-            ghq_incomplete: true,
-            ..Self::default()
-        }
     }
 
     fn read_ghq_configs(&self, granted_dirs: HashSet<String>) -> (Vec<Vec<u8>>, bool) {
