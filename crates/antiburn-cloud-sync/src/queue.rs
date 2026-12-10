@@ -1245,12 +1245,20 @@ impl Queue {
     }
 
     pub(crate) async fn release(&self, capture_id: &str, owner: WorkerOwner) -> Result<()> {
-        self.update(
-            capture_id,
-            owner,
-            "UPDATE sync_deliveries SET spool_released = 1
-             WHERE capture_id = ?1 AND state IN ('accepted', 'cancelled')",
-        )
+        let capture_id = capture_id.to_owned();
+        self.write(move |transaction| {
+            owner.check()?;
+            expect_one(transaction.execute(
+                "UPDATE sync_deliveries SET spool_released = 1
+                 WHERE capture_id = ?1 AND state IN ('accepted', 'cancelled')",
+                [&capture_id],
+            )?)?;
+            transaction.execute(
+                "DELETE FROM sync_transfer_replays WHERE capture_id = ?1",
+                [&capture_id],
+            )?;
+            Ok(())
+        })
         .await
     }
 
