@@ -15,7 +15,7 @@ const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const MAX_GHQ_ROOTS: usize = 32;
 
 /// Local root hints. The catalog checks permissions before visiting each path.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct FolderRoots {
     pub home: Option<PathBuf>,
     pub documents: Option<PathBuf>,
@@ -28,13 +28,17 @@ impl FolderRoots {
     /// Resolve the OS home and Documents folders, including XDG user dirs on
     /// Linux. Use `GHQ_ROOT` if set. Otherwise read roots from the user's
     /// local Git config. Skip Git includes and symlinked configs. Report an
-    /// incomplete scan because those files can contain more roots. Keep the
-    /// home and the macOS Documents hint when the config reader times out.
+    /// incomplete scan because those files can contain more roots. If the
+    /// reader times out, keep an absolute home hint from the environment.
+    /// On macOS, use its Documents path only when the OS path is unavailable.
     pub async fn from_desktop<R: Runtime>(
         app: &AppHandle<R>,
         granted_dirs: &HashSet<String>,
     ) -> Result<Self, tokio::task::JoinError> {
-        let home = app.path().home_dir().ok();
+        let home_variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let home = std::env::var_os(home_variable)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
         let documents = if cfg!(target_os = "macos") {
             home.as_ref().map(|home| home.join("Documents"))
         } else {
@@ -46,7 +50,6 @@ impl FolderRoots {
             ghq_incomplete: true,
             ..Self::default()
         };
-        let mut roots = fallback.clone();
         let app = app.clone();
         let granted_dirs = granted_dirs.clone();
         let ghq_override = std::env::var_os("GHQ_ROOT").filter(|value| !value.is_empty());
@@ -56,11 +59,14 @@ impl FolderRoots {
             return Ok(fallback);
         };
         let permit = permit.expect("catalog slots stay open");
+        let documents_hint = fallback.documents.clone();
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            if !cfg!(target_os = "macos") {
-                roots.documents = app.path().document_dir().ok();
-            }
+            let roots = Self {
+                home: app.path().home_dir().ok(),
+                documents: app.path().document_dir().ok().or(documents_hint),
+                ..Self::default()
+            };
             let configs = if read_config {
                 roots.read_ghq_configs(granted_dirs)
             } else {
