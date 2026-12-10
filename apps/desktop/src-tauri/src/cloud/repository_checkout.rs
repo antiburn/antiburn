@@ -688,7 +688,8 @@ mod unix {
         Ok((metadata.dev(), metadata.ino()))
     }
 
-    /// Use the opened file's generation and length, not a path-only preflight.
+    /// Check the opened file before reading because the path can change after
+    /// the first check.
     fn read_file(
         path: &Path,
         max_bytes: usize,
@@ -707,7 +708,7 @@ mod unix {
         }
         check_deadline(deadline)?;
         let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() > max_bytes as u64 {
+        if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > max_bytes as u64 {
             return Err(invalid_checkout());
         }
         let generation = FileGeneration::from(metadata);
@@ -840,6 +841,28 @@ mod unix {
             return Some(result.stdout);
         }
         (result.status.code() == Some(1) && result.stdout.is_empty()).then(Vec::new)
+    }
+
+    #[test]
+    fn read_file_rejects_multiple_hard_links() {
+        use std::fs;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let config = root.join("config");
+        let bytes = b"[core]\n\tbare = false\n";
+        fs::write(&config, bytes).unwrap();
+        let ignored = HashSet::new();
+        let access = CheckoutAccess::new(&ignored);
+        let deadline = Instant::now() + LOOKUP_TIMEOUT;
+        let file = read_file(&config, MAX_CONFIG_BYTES, &access, deadline).unwrap();
+        assert_eq!(file.bytes.as_slice(), bytes);
+
+        fs::hard_link(&config, root.join("config-link")).unwrap();
+        assert!(matches!(
+            read_file(&config, MAX_CONFIG_BYTES, &access, deadline),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData
+        ));
     }
 
     #[test]

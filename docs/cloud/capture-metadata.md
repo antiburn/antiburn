@@ -122,10 +122,10 @@ linked worktree, it checks the registration and backlink before reading shared
 config and refs. Local path exclusions apply to the working directory, its Git
 marker, and each metadata path, including paths in the common Git directory.
 
-Desktop reads detached `HEAD` or the exact loose or packed branch ref without
-following links or opening Git's object store. It checks the ref and checkout
-again before saving. Other ref layouts and failed checks leave the section
-unavailable.
+Desktop reads only regular Git metadata files with one hard link. It does not
+follow symlinks or open Git's object store. It reads detached `HEAD` or the exact
+loose or packed branch ref, then checks the ref and checkout again before saving.
+Other ref layouts and failed checks leave the section unavailable.
 
 This observation describes the local checkout at capture time. It does not
 prove which commit, branch, or worktree the session used earlier. The recorded
