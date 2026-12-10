@@ -279,6 +279,54 @@ async fn cancelling_acquisition_releases_only_the_undelivered_generation() {
 }
 
 #[tokio::test]
+async fn undelivered_fence_cleanup_retries_a_locked_database() {
+    use std::time::Duration;
+
+    let fixture = Fixture::new().await;
+    let fence = fixture
+        .queue
+        .begin_observation(&fixture.owner, "source")
+        .await
+        .unwrap()
+        .unwrap();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let path = fixture.temp.path().join("cloud.sqlite");
+    let writer = tokio::task::spawn_blocking(move || {
+        let mut connection = Connection::open(path).unwrap();
+        let lock = connection
+            .transaction_with_behavior(super::super::TransactionBehavior::Immediate)
+            .unwrap();
+        ready_tx.send(()).unwrap();
+        release_rx.blocking_recv().unwrap();
+        lock.commit().unwrap();
+    });
+    ready_rx.await.unwrap();
+    let queue = fixture.queue.clone();
+    let cleanup = tokio::spawn(async move { queue.release_undelivered_observation(fence).await });
+    let permit = tokio::time::timeout(Duration::from_secs(10), async {
+        while fixture.queue.blocking.available_permits() != 0 {
+            tokio::task::yield_now().await;
+        }
+        // Keep the writer locked until the first cleanup attempt returns.
+        fixture.queue.blocking.acquire().await.unwrap()
+    })
+    .await
+    .unwrap();
+    release_tx.send(()).unwrap();
+    writer.await.unwrap();
+    drop(permit);
+    cleanup.await.unwrap();
+    let next = fixture
+        .queue
+        .begin_observation(&fixture.owner, "source")
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.queue.abandon_observation(next).await.unwrap();
+}
+
+#[tokio::test]
 async fn observation_fanout_resumes_after_reopen_at_selection_count_limit() {
     let fixture = Fixture::new().await;
     let routes = (0..65)
@@ -671,6 +719,114 @@ async fn restored_activity_replaces_only_legacy_cancellations_that_never_started
                 .unwrap();
         }
     }
+    assert_eq!(fixture.delivery_totals().await.0, 3);
+}
+
+#[tokio::test]
+async fn confirmed_recovery_cancellation_selects_only_a_new_source_version() {
+    use antiburn_cloud_capture::{ConcurrentSpool, Limits};
+    use std::sync::Arc;
+
+    let fixture = Fixture::new().await;
+    let policy = fixture
+        .save(0, [("folder".into(), "dest".into(), None)])
+        .await;
+    let time = now_ms() - 100;
+    let mut observations = Vec::new();
+    for source in ["changed", "unchanged"] {
+        let mut read = fixture
+            .observation(
+                source,
+                vec![RouteEvidence::OwnedCwd(folder("folder"))],
+                true,
+            )
+            .await;
+        read.evidence.activity.as_mut().unwrap().unix_millis = time;
+        observations.push(read);
+    }
+    assert_eq!(
+        fixture
+            .submit(policy.revision, observations)
+            .await
+            .new_deliveries,
+        2
+    );
+    let originals = fixture
+        .queue
+        .write(|tx| {
+            tx.execute(
+                "UPDATE sync_deliveries SET export_started = 1, state = 'recovery_required'",
+                [],
+            )?;
+            let mut stmt = tx.prepare("SELECT source_id, capture_id FROM sync_deliveries")?;
+            let originals = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+            Ok::<_, PolicyError>(originals)
+        })
+        .await
+        .unwrap();
+    let mut changed = fixture
+        .observation(
+            "changed",
+            vec![RouteEvidence::OwnedCwd(folder("folder"))],
+            true,
+        )
+        .await;
+    changed.source_version = "new-generation".into();
+    changed.evidence.activity.as_mut().unwrap().unix_millis = time;
+    assert_eq!(
+        fixture
+            .submit(policy.revision, vec![changed])
+            .await
+            .new_deliveries,
+        0
+    );
+    while fixture.queue.reevaluate_saved_page().await.unwrap() {}
+
+    let queue = fixture.queue.clone();
+    let spool = fixture.temp.path().join("spool");
+    let owner = tokio::task::spawn_blocking(move || {
+        let spool = spool
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .join("spool");
+        super::super::WorkerOwner {
+            database: Arc::new(queue.acquire_owner().unwrap()),
+            spool: Arc::new(ConcurrentSpool::open(&spool, Limits::default()).unwrap()),
+        }
+    })
+    .await
+    .unwrap();
+    for capture in originals.values() {
+        fixture
+            .queue
+            .confirm_cancelled(capture, owner.clone())
+            .await
+            .unwrap();
+    }
+    assert!(fixture.queue.reevaluate_saved_page().await.unwrap());
+    while fixture.queue.reevaluate_saved_page().await.unwrap() {}
+    let selected: Delivery = fixture
+        .queue
+        .read(|tx| {
+            let (count, selection): (i64, Vec<u8>) = tx.query_row(
+                "SELECT count(*), selection FROM sync_deliveries WHERE state = 'selected'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(count, 1);
+            Ok::<_, PolicyError>(serde_json::from_slice(&selection)?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(selected.identity.source_id, "changed");
+    assert_eq!(selected.source_version, "new-generation");
+    assert_ne!(selected.identity.capture_id, originals["changed"]);
     assert_eq!(fixture.delivery_totals().await.0, 3);
 }
 

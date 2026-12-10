@@ -81,6 +81,9 @@ version and consent before they use saved evidence.
 
 The reader follows the core Bash, write, and edit tool shapes in
 [Pi commit `b79e4cc`](https://github.com/badlogic/pi-mono/tree/b79e4cc834970cca69daebffab7df1da7d1e52c4/packages/coding-agent/src/core/tools).
+Stock Pi at that commit omits the call CWD, so checkout-origin lookups and
+relative writes and edits stay unverified. Absolute targets and explicit
+repository actions can still qualify with their own proof.
 The journal does not authenticate the tool implementation or rule out custom
 shell configuration. The reader does not execute Git or follow any link. None
 of this evidence changes the existing project selection or grants upload consent.
