@@ -935,7 +935,19 @@ async fn renews_a_part_grant_and_keeps_replay_budget_after_admission_denial() {
     until_checked(&server, async || released(&queue, "recovery").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
-    assert_eq!(replays().await, 3);
+    let retained_replay = queue
+        .read(|transaction| {
+            Ok::<_, QueueError>(transaction.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM sync_finalization_replays WHERE capture_id = 'recovery'
+                )",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(!retained_replay);
     let state = server.state.lock().unwrap();
     assert_eq!(state.renewals, 1);
     assert_eq!(state.finalizations.len(), 2);

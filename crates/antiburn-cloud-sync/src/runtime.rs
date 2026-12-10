@@ -624,6 +624,7 @@ impl<T: TransportFactory> Worker<T> {
                         return Ok(Outcome::QueueFailed(error));
                     }
                 }
+                // Cloud can finish a prior submission without another replay.
                 Ok(false) => {}
                 Err(error) => return Ok(Outcome::QueueFailed(error)),
             }
