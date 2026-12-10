@@ -183,12 +183,10 @@ fn discovery_does_not_parse_any_payload_or_dependency() {
 }
 
 #[test]
-fn optional_broken_and_unknown_owned_tables_fail_without_v1_fallback() {
+fn malformed_supported_tables_fail_without_v1_fallback() {
     for sql in [
         "CREATE TABLE session_part(message_id TEXT, session_id TEXT)",
-        "CREATE TABLE future_payload(id TEXT PRIMARY KEY, session_id TEXT, data TEXT)",
-        "CREATE TABLE future_payload(id TEXT PRIMARY KEY, owner TEXT REFERENCES session_v2(id))",
-        "CREATE TABLE session_future(id TEXT PRIMARY KEY, data TEXT)",
+        "CREATE TABLE SESSION_PART(message_id TEXT, session_id TEXT)",
         "DROP INDEX session_message_session_seq_idx",
         "CREATE TABLE blob(hash TEXT, data BLOB)",
         "CREATE VIEW session_part AS SELECT id FROM session_message",
@@ -211,46 +209,29 @@ fn optional_broken_and_unknown_owned_tables_fail_without_v1_fallback() {
 }
 
 #[test]
-fn unknown_tables_with_case_insensitive_owned_links_fail_before_export() {
-    for target in [
-        "SESSION_V2",
-        "SeSsIoN_v2",
-        "SESSION_MESSAGE",
-        "SeSsIoN_MeSsAgE",
-        "BLOB",
-        "BlOb",
-        "INSTRUCTION_BLOB",
-        "InStRuCtIoN_bLoB",
-    ] {
-        let (_directory, path, connection) = database(CURRENT);
-        let admitted = source(&path, "ses_main");
-        connection
-            .execute_batch(&format!(
-                "PRAGMA foreign_keys = OFF;
-                 CREATE TABLE notes(owner TEXT REFERENCES {target}(id), body TEXT);
-                 INSERT INTO notes VALUES ('ses_main', 'uncaptured synthetic note');"
-            ))
-            .unwrap();
-        assert!(
-            matches!(
-                discover(&path, &Limits::default()),
-                Err(Error::UnsupportedSource)
-            ),
-            "{target}"
-        );
-        let mut emitted = Vec::new();
-        assert!(
-            matches!(
-                export(&admitted, &Limits::default(), |bytes| {
-                    emitted.extend_from_slice(bytes);
-                    Ok(())
-                }),
-                Err(Error::UnsupportedSource)
-            ),
-            "{target}"
-        );
-        assert!(emitted.is_empty(), "{target}");
-    }
+fn unrecognized_tables_do_not_change_discovery_or_export() {
+    let (_directory, path, connection) = database(CURRENT);
+    let admitted = source(&path, "ses_main");
+    let (expected, _) = exported(&admitted);
+    connection
+        .execute_batch(
+            "CREATE TABLE codemode_repl_session (
+                 session_id TEXT PRIMARY KEY REFERENCES session_v2(id) ON DELETE CASCADE,
+                 visible_seq INTEGER NOT NULL, root_blob BLOB NOT NULL,
+                 bytes INTEGER NOT NULL, metadata TEXT, time_updated INTEGER NOT NULL
+             );
+             INSERT INTO codemode_repl_session VALUES ('ses_main', 12, X'1234', 2, NULL, 1);
+             CREATE TABLE artifact(id TEXT PRIMARY KEY, session_id TEXT, receipt TEXT);
+             INSERT INTO artifact VALUES ('synthetic-artifact', 'ses_main', 'synthetic receipt');
+             CREATE TABLE future_payload(session_id TEXT, data BLOB);
+             INSERT INTO future_payload VALUES ('ses_main', X'5678');
+             CREATE TABLE session_future(data TEXT);
+             INSERT INTO session_future VALUES ('uncaptured synthetic data');",
+        )
+        .unwrap();
+    assert_eq!(discover(&path, &Limits::default()).unwrap().len(), 4);
+    let (actual, _) = exported(&admitted);
+    assert_eq!(actual, expected);
 }
 
 #[test]

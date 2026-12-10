@@ -858,7 +858,8 @@ fn newly_unsupported_layout_stays_private_after_reservation() {
     let candidate = selected(&database, "ses_main");
     connection
         .execute_batch(
-            "CREATE TABLE future_session_payload(id TEXT PRIMARY KEY, session_id TEXT, data TEXT);",
+            "ALTER TABLE session_message RENAME TO saved_message;
+             CREATE VIEW session_message AS SELECT * FROM saved_message;",
         )
         .unwrap();
     let directory = database.parent().unwrap().join("spool");

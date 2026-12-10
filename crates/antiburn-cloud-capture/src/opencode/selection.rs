@@ -8,10 +8,12 @@ use super::{
 use crate::{Error, Limits, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Once;
 use std::time::Instant;
 
 const MAX_MEDIA_CELL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MEDIA_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+static WARNED_ABOUT_UNKNOWN_TABLES: Once = Once::new();
 
 struct TableSpec {
     name: &'static str,
@@ -135,8 +137,8 @@ pub(super) struct SelectedTable {
 
 /// Validated capabilities from the caller's transaction.
 ///
-/// Extra ordinary columns remain native source. Absent optional tables are not
-/// errors, but present malformed tables and unknown session-linked tables are.
+/// Extra ordinary columns remain native source. Unknown tables are skipped.
+/// Absent optional tables are allowed, but malformed supported tables fail.
 pub(super) struct Schema {
     columns: BTreeMap<String, BTreeSet<String>>,
 }
@@ -186,31 +188,25 @@ impl Schema {
                 columns.insert(name, BTreeSet::new());
                 continue;
             }
-            let fields = table_columns(connection, &name, &mut schema_bytes)?;
             if name == "automation" {
                 // The creator session does not own scheduler state.
+                let fields = table_columns(connection, &name, &mut schema_bytes)?;
                 validate_automation_table(connection, &fields)?;
                 columns.insert(name, BTreeSet::new());
                 continue;
             }
-            let known = TABLES.iter().any(|spec| spec.name == name)
-                || matches!(name.as_str(), "blob" | "instruction_blob");
-            if known {
-                if kind != "table" {
-                    return Err(Error::UnsupportedSource);
-                }
-                ordinary_table(connection, &name)?;
-            } else if name.starts_with("session_")
-                || fields.iter().any(|field| {
-                    matches!(
-                        field.as_str(),
-                        "session_id" | "aggregate_id" | "parent_session_id" | "child_session_id"
-                    )
-                })
-                || references_owned_table(connection, &name)?
-            {
+            let Some(table) = owned_table_name(&name) else {
+                WARNED_ABOUT_UNKNOWN_TABLES.call_once(|| {
+                    tracing::warn!("OpenCode V2 capture skipped unrecognized tables.");
+                });
+                columns.insert(name, BTreeSet::new());
+                continue;
+            };
+            if name != table || kind != "table" {
                 return Err(Error::UnsupportedSource);
             }
+            ordinary_table(connection, table)?;
+            let fields = table_columns(connection, table, &mut schema_bytes)?;
             columns.insert(name, fields);
         }
         let schema = Self { columns };
@@ -813,6 +809,14 @@ fn validate_blob_catalog(connection: &Connection, schema_bytes: &mut usize) -> R
     Ok(())
 }
 
+fn owned_table_name(name: &str) -> Option<&'static str> {
+    TABLES
+        .iter()
+        .map(|spec| spec.name)
+        .chain(["blob", "instruction_blob"])
+        .find(|table| table.eq_ignore_ascii_case(name))
+}
+
 fn references_owned_table(connection: &Connection, table: &str) -> Result<bool> {
     let mut statement = connection
         .prepare("SELECT \"table\" FROM pragma_foreign_key_list(?1) LIMIT 257")
@@ -825,13 +829,7 @@ fn references_owned_table(connection: &Connection, table: &str) -> Result<bool> 
             return Err(Error::Limit);
         }
         let name = name.map_err(sql_error)?;
-        if TABLES
-            .iter()
-            .any(|spec| spec.name.eq_ignore_ascii_case(&name))
-            || ["blob", "instruction_blob"]
-                .iter()
-                .any(|table| table.eq_ignore_ascii_case(&name))
-        {
+        if owned_table_name(&name).is_some() {
             return Ok(true);
         }
     }

@@ -6,6 +6,8 @@ use std::fs;
 fn chunked_source() -> (tempfile::TempDir, IdeSource, ProjectSelection, Connection) {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().canonicalize().unwrap();
+    #[cfg(windows)]
+    let root = crate::windows::normalized_drive_path(&root).unwrap();
     let project = root.join("project");
     let user = root.join("Cursor/User");
     let workspace = user.join("workspaceStorage/synthetic-workspace");
@@ -15,7 +17,7 @@ fn chunked_source() -> (tempfile::TempDir, IdeSource, ProjectSelection, Connecti
     }
     fs::write(
         workspace.join("workspace.json"),
-        serde_json::json!({ "folder": format!("file://{}", project.display()) }).to_string(),
+        serde_json::json!({ "folder": workspace_folder_uri(&project) }).to_string(),
     )
     .unwrap();
     Connection::open(workspace.join("state.vscdb"))
@@ -38,6 +40,25 @@ fn chunked_source() -> (tempfile::TempDir, IdeSource, ProjectSelection, Connecti
     let source = reopen(&workspace, "synthetic-chunked").unwrap();
     let selection = ProjectSelection::new(vec![project]).unwrap();
     (temporary, source, selection, writer)
+}
+
+fn workspace_folder_uri(project: &Path) -> String {
+    #[cfg(unix)]
+    return format!("file://{}", project.display());
+
+    #[cfg(windows)]
+    {
+        let mut uri = String::from("file:///");
+        for byte in project.to_str().unwrap().bytes() {
+            match byte {
+                b'\\' => uri.push('/'),
+                b'-' | b'_' | b'.' | b'~' => uri.push(char::from(byte)),
+                byte if byte.is_ascii_alphanumeric() => uri.push(char::from(byte)),
+                byte => uri.push_str(&format!("%{byte:02X}")),
+            }
+        }
+        uri
+    }
 }
 
 #[test]

@@ -1,6 +1,8 @@
 //! Bind worker activity and durable upload counts to the current editor revision.
 
-use super::{Access, Availability, Binding, Host, account_access, lock_reviewed_account};
+use super::{
+    Access, Availability, Binding, CAPTURE_SUPPORTED, Host, account_access, lock_reviewed_account,
+};
 use antiburn_cloud_sync::{
     policy::{BytesLeft, CoverageGap, PolicyOwner, PolicySnapshot, PolicyStore, SyncProgress},
     queue::{AcceptedSource, Delivery, Queue, Service},
@@ -511,7 +513,7 @@ fn progress_with_access(
 }
 
 /// Current upload state and coverage for the account and saved folder choices.
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UploadStatus {
     sequence: u64,
@@ -550,6 +552,14 @@ pub(crate) async fn cloud_folder_sync_status(
     let host = &controller.folder_sync;
     let sequence = host.status_sequence.fetch_add(1, Ordering::AcqRel) + 1;
     let account = account_access(&app, binding).await?;
+    if !CAPTURE_SUPPORTED {
+        return Ok(UploadStatus {
+            sequence,
+            // A grant update cannot enable capture on this platform.
+            device_access: true,
+            ..UploadStatus::default()
+        });
+    }
     let editor_access = host.editor_access().cached(&account);
     let generation = account.generation;
     let handle = app.clone();
@@ -694,6 +704,9 @@ pub(crate) async fn cloud_folder_sync_set_paused(
     paused: bool,
 ) -> Result<(), String> {
     let account = account_access(&app, binding).await?;
+    if !CAPTURE_SUPPORTED {
+        return Err("Cloud sync is unavailable.".into());
+    }
     let host = &app.state::<super::Controller>().folder_sync;
     let admission = lock_reviewed_account(&app, &account).await?;
     let admission = host

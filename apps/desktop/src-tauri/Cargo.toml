@@ -42,7 +42,7 @@ path = "src/lib.rs"
 [features]
 default = []
 # Manual development builds only. Distribution builds do not select Cloud.
-cloud = ["tauri/dynamic-acl", "dep:antiburn-cloud-capture", "dep:antiburn-cloud-sync", "dep:hostname", "tokio/net"]
+cloud = ["tauri/dynamic-acl", "dep:antiburn-cloud-capture", "dep:antiburn-cloud-sync", "dep:hostname", "tokio/net", "windows-sys/Win32_Security_Cryptography"]
 # Set only by packaged distribution builds. Release-profile development runs
 # deliberately omit it so they cannot change the machine's login items.
 distribution = []

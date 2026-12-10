@@ -147,7 +147,7 @@ impl<'a> ChunkStream<'a> {
     /// Remove only chunks this stream created with exclusive file creation.
     /// Use this after a proved SQLite size limit, before saving any manifest.
     /// Keep the staged files if the spool no longer owns its lock.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn discard(mut self, check_spool: impl FnOnce() -> Result<()>) -> Result<()> {
         check_spool()?;
         let count = self.chunks.len() + usize::from(self.current.take().is_some());

@@ -1,9 +1,9 @@
 //! Shared file admission for transcripts with a first-line identity.
 
 use crate::directory::Directory;
-use crate::filesystem::same_source;
+use crate::filesystem::FileGeneration;
 use crate::{Error, Limits, ProjectEvidence, Result};
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,8 +36,12 @@ impl HeaderFileSource {
         if !crate::contract::safe_id(native_session_id) {
             return Err(Error::InvalidIdentity);
         }
-        let normalized: PathBuf = path.components().collect();
-        if !path.is_absolute() || normalized.as_os_str() != path.as_os_str() {
+        #[cfg(windows)]
+        let supported = crate::windows::normalized_drive_path(path).is_ok();
+        #[cfg(not(windows))]
+        let supported = path.is_absolute()
+            && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str();
+        if !supported {
             return Err(Error::InvalidSource);
         }
         let filename = path
@@ -55,12 +59,9 @@ impl HeaderFileSource {
     }
 
     /// Open a regular single-link file and pin its bounded generation.
-    pub(crate) fn pin(&self, limits: &Limits) -> Result<(File, Metadata)> {
+    pub(crate) fn pin(&self, limits: &Limits) -> Result<(File, FileGeneration)> {
         let file = self.directory.source_file(&self.filename)?;
-        let pinned = file.metadata()?;
-        if !same_source(&pinned, &pinned) {
-            return Err(Error::InvalidSource);
-        }
+        let pinned = FileGeneration::read(&file)?;
         if pinned.len() > limits.source_bytes {
             return Err(Error::Limit);
         }
@@ -74,8 +75,10 @@ impl HeaderFileSource {
         read: impl FnOnce(&mut File, &str) -> Result<ProjectEvidence>,
     ) -> Result<ProjectEvidence> {
         let (mut file, pinned) = self.pin(limits)?;
+        #[cfg(windows)]
+        let _read_pin = crate::windows::pin_source_read(&file)?;
         let evidence = read(&mut file, &self.native_session_id);
-        if !same_source(&pinned, &file.metadata()?) {
+        if !pinned.matches(&file)? {
             return Err(Error::SourceChanged);
         }
         evidence

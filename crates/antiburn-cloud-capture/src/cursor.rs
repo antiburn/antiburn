@@ -32,9 +32,9 @@ impl CursorPin {
         self.0.len()
     }
 
-    /// Return the metadata for comparing the scheduler's expected generation.
-    pub(crate) fn metadata(&self) -> &std::fs::Metadata {
-        self.0.metadata()
+    /// Return the generation for comparison with the scheduler's observation.
+    pub(crate) fn generation(&self) -> &crate::filesystem::FileGeneration {
+        self.0.generation()
     }
 }
 

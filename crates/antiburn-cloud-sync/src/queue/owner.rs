@@ -2,10 +2,15 @@
 
 use super::{Queue, QueueError, Result};
 use std::{
-    fs::{File, Metadata, OpenOptions},
-    io::ErrorKind,
+    fs::File,
     path::{Path, PathBuf},
     sync::Arc,
+};
+#[cfg(unix)]
+use std::{
+    fs::{Metadata, OpenOptions},
+    io::ErrorKind,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
 };
 
 /// Verify both durable owners before a worker changes state or takes a claim.
@@ -33,35 +38,16 @@ pub(crate) struct QueueOwner {
 }
 
 impl Queue {
+    /// Lock this database for one worker. Unix locks `<db>.owner`. Windows
+    /// locks `queue.lock` inside the private `<db>.owner` directory.
     pub(crate) fn acquire_owner(&self) -> Result<QueueOwner> {
-        let mut name = self.path.as_os_str().to_owned();
-        name.push(".owner");
-        let lock_path = PathBuf::from(name);
-        let mut create = OpenOptions::new();
-        create.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            create.mode(0o600);
-        }
-        let lock = match create.open(&lock_path) {
-            Ok(lock) => lock,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                named_identity(&lock_path)?;
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&lock_path)
-                    .map_err(|_| QueueError::Unavailable)?
-            }
-            Err(_) => return Err(QueueError::Unavailable),
-        };
+        let (lock_path, lock) = open_owner(&self.path)?;
         lock.try_lock().map_err(|_| QueueError::OwnerBusy)?;
         let owner = QueueOwner {
             lock,
             lock_path,
             database_path: (*self.path).clone(),
-            database_identity: named_identity(&self.path)?,
+            database_identity: named_identity(&self.path, IdentityKind::File)?,
         };
         owner.check()?;
         Ok(owner)
@@ -70,37 +56,121 @@ impl Queue {
 
 impl QueueOwner {
     pub(crate) fn check(&self) -> Result<()> {
-        let actual = named_identity(&self.lock_path).map_err(|_| QueueError::OwnerBusy)?;
-        let held = self.lock.metadata().map_err(|_| QueueError::Unavailable)?;
-        let current_database =
-            named_identity(&self.database_path).map_err(|_| QueueError::OwnerBusy)?;
-        if actual != identity(&held)? || self.database_identity != current_database {
+        let actual = named_identity(&self.lock_path, IdentityKind::File)
+            .map_err(|_| QueueError::OwnerBusy)?;
+        let current_database = named_identity(&self.database_path, IdentityKind::File)
+            .map_err(|_| QueueError::OwnerBusy)?;
+        if actual != held_identity(&self.lock)? || self.database_identity != current_database {
             return Err(QueueError::OwnerBusy);
         }
         Ok(())
     }
 }
 
-pub(super) fn named_identity(path: &Path) -> Result<(u64, u64)> {
-    let metadata = path
-        .symlink_metadata()
-        .map_err(|_| QueueError::Unavailable)?;
-    if metadata.is_symlink() {
-        return Err(QueueError::InvalidState);
-    }
-    identity(&metadata)
+#[cfg(any(unix, windows))]
+fn owner_path(database_path: &Path) -> PathBuf {
+    let mut name = database_path.as_os_str().to_owned();
+    name.push(".owner");
+    PathBuf::from(name)
 }
 
 #[cfg(unix)]
-fn identity(metadata: &Metadata) -> Result<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    if !metadata.is_file() && !metadata.is_dir() {
-        return Err(QueueError::InvalidState);
-    }
-    Ok((metadata.dev(), metadata.ino()))
+fn open_owner(database_path: &Path) -> Result<(PathBuf, File)> {
+    let lock_path = owner_path(database_path);
+    let lock = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&lock_path)
+    {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            named_identity(&lock_path, IdentityKind::File)?;
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .map_err(|_| QueueError::Unavailable)?
+        }
+        Err(_) => return Err(QueueError::Unavailable),
+    };
+    Ok((lock_path, lock))
 }
 
-#[cfg(not(unix))]
-fn identity(_: &Metadata) -> Result<(u64, u64)> {
+#[cfg(windows)]
+fn open_owner(database_path: &Path) -> Result<(PathBuf, File)> {
+    const LOCK_NAME: &str = "queue.lock";
+    let directory = owner_path(database_path);
+    let private = antiburn_cloud_capture::windows::PrivateDirectory::open(&directory)
+        .map_err(|_| QueueError::Unavailable)?;
+    let lock = private
+        .owner_file(LOCK_NAME)
+        .map_err(|_| QueueError::Unavailable)?;
+    Ok((directory.join(LOCK_NAME), lock))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_owner(_: &Path) -> Result<(PathBuf, File)> {
     Err(QueueError::Unavailable)
 }
+
+/// The expected filesystem object for a named identity check.
+pub(super) enum IdentityKind {
+    File,
+    Directory,
+}
+
+#[cfg(unix)]
+pub(super) fn named_identity(path: &Path, kind: IdentityKind) -> Result<(u64, u64)> {
+    let metadata = path
+        .symlink_metadata()
+        .map_err(|_| QueueError::Unavailable)?;
+    let matches_kind = match kind {
+        IdentityKind::File => metadata.is_file(),
+        IdentityKind::Directory => metadata.is_dir(),
+    };
+    if !matches_kind {
+        return Err(QueueError::InvalidState);
+    }
+    Ok(identity(&metadata))
+}
+
+#[cfg(unix)]
+fn identity(metadata: &Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
+}
+
+#[cfg(unix)]
+fn held_identity(file: &File) -> Result<(u64, u64)> {
+    Ok(identity(
+        &file.metadata().map_err(|_| QueueError::Unavailable)?,
+    ))
+}
+
+#[cfg(windows)]
+pub(super) fn named_identity(path: &Path, kind: IdentityKind) -> Result<(u64, u64)> {
+    let file =
+        antiburn_cloud_capture::windows::open_source(path, matches!(kind, IdentityKind::Directory))
+            .map_err(|_| QueueError::Unavailable)?;
+    held_identity(&file)
+}
+
+#[cfg(windows)]
+fn held_identity(file: &File) -> Result<(u64, u64)> {
+    antiburn_cloud_capture::windows::queue_file_identity(file).map_err(|_| QueueError::Unavailable)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn named_identity(_: &Path, _: IdentityKind) -> Result<(u64, u64)> {
+    Err(QueueError::Unavailable)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn held_identity(_: &File) -> Result<(u64, u64)> {
+    Err(QueueError::Unavailable)
+}
+
+#[cfg(all(test, windows))]
+#[path = "tests/owner_integration_tests.rs"]
+mod tests;

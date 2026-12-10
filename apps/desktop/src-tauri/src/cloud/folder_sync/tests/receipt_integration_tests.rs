@@ -160,6 +160,18 @@ fn materialize_sources(root: &Path, project: &Path, owner: &PolicyOwner) -> Vec<
         source_kind: CursorIdeComposer.into(),
     });
     for source in &mut sources {
+        if source.source_kind == SourceKind::OpenCodeSqliteV2 {
+            rusqlite::Connection::open(&source.path)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE codemode_repl_session (
+                        session_id TEXT PRIMARY KEY REFERENCES session_v2(id),
+                        root_blob BLOB NOT NULL
+                     );
+                     INSERT INTO codemode_repl_session VALUES ('synthetic-opencode-session', x'01');",
+                )
+                .unwrap();
+        }
         source.source_scope_id =
             source_scan::scope_at(owner, source.source_kind, Path::new(&source.path)).unwrap();
     }

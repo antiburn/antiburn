@@ -5,8 +5,9 @@ use super::{
     git::{self, GitAction},
 };
 use crate::activity::scan_file;
+use crate::filesystem::FileGeneration;
 use crate::header_file::{HeaderFileSource, parse_object};
-use crate::{Error, Limits, ProjectEvidence, Result, file_generation_key};
+use crate::{Error, Limits, ProjectEvidence, Result};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet};
@@ -155,7 +156,7 @@ pub(super) fn read(source: &HeaderFileSource, limits: &Limits) -> Result<Option<
         .map(|journal| {
             Ok(RoutingEvidence {
                 recorded_cwd: journal.cwd,
-                file_generation: file_generation_key(&[metadata])?,
+                file_generation: FileGeneration::key(&[metadata])?,
                 git_origin: journal.origin.filter(|_| !journal.origin_unproved),
                 successful_writes: journal.successful_writes,
                 repository_actions: journal.repository_actions,

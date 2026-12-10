@@ -65,11 +65,11 @@ impl CaptureProvider for BuiltinProvider {
             ),
             PiJsonl => crate::reopen_pi(path, id, limits),
             OpenCodeSqliteV2 => crate::reopen_opencode(path, id, limits),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             CursorIdeComposer => crate::reopen_cursor_ide(path, id, limits),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             CursorCliAgentJsonl => crate::reopen_cursor_cli(path, id, limits),
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             CursorIdeComposer | CursorCliAgentJsonl => Err(Error::UnsupportedPlatform),
         }?;
         candidate.in_source_scope(&locator.source_scope_id)

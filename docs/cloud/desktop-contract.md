@@ -153,13 +153,14 @@ An access update cannot overlap
 another browser approval. Once the approval expires, a new attempt can start.
 You can still cancel an access update if Desktop loses the current session.
 Desktop keeps the current grant until it verifies and securely saves the
-replacement. Both refresh proofs share one keyring entry during this change.
+replacement. Desktop stores both refresh proofs in one credential record during
+this change.
 Desktop commits the replacement generation before trying to revoke the previous
 grant. After a restart it uses only the proof for the committed generation. If
 both proofs remain, Desktop attempts to revoke the other grant in the background.
 A later access update replaces that proof only after Cloud confirms revocation.
 After a rejected refresh or sign-out, Desktop keeps a staged proof in the
-keyring until the logout worker tries it. The saved proof cannot sign in.
+credential store until the logout worker tries it. The saved proof cannot sign in.
 Desktop can start a fresh sign-in while that work runs.
 Denial and failed verification keep the previous grant. Cancellation keeps it
 when rollback succeeds. If Desktop cannot confirm rollback, a restart uses
@@ -247,7 +248,7 @@ grant it belongs to.
 The loopback page reports approval, denial, or an invalid return link. When it
 receives a valid approval, it asks the user to return to Desktop. Desktop
 confirms sign-in only after it exchanges the approval code, verifies the
-connection, and saves the refresh credential in the OS keyring. Desktop uses
+connection, and saves the refresh credential in the OS credential store. Desktop uses
 the workspace list, not the browser return, to determine eligible destinations.
 
 ## Credential and logout safety
@@ -297,9 +298,10 @@ returned with `stale: true`.
 ### Device credentials
 
 Opaque access tokens expire after at most 15 minutes. The app and CLI keep
-them in memory. Only the OS keyring stores rotating refresh
-tokens. There is no plaintext or database fallback. The connection has a fixed
-one-year deadline. Refresh does not extend that deadline.
+them in memory. The OS keyring stores rotating refresh tokens on macOS and
+Linux. On Windows, Desktop stores a DPAPI-encrypted file bound to the current
+Windows user. There is no plaintext or database fallback. The connection has a
+fixed one-year deadline. Refresh does not extend that deadline.
 
 Desktop bounds synchronous Cloud work before it enters Tokio's blocking pool.
 Workspace and folder reads can run while a save or scan is in progress.
@@ -321,24 +323,32 @@ On macOS the directory is `~/Library/Application Support/ai.antiburn.desktop`.
 The profile lock `cloud/auth/owner.lock` has a stable name across versions.
 The state file contains `version`, `generation` and `state`. Missing state means
 signed out. Desktop rejects an unknown version and keeps its contents intact.
-Desktop binds the versioned OS keyring entry to the profile, issuer and resource.
+Desktop binds the versioned credential to the profile, issuer and resource.
+Windows checks the old Credential Manager entry only when the protected file is
+absent and that profile has not closed legacy lookup. Under the profile lock,
+Desktop saves the protected copy, closes legacy lookup, then removes the old
+entry. It records completed cleanup before it can use the proof. A failed
+protected save keeps the old entry available. If cleanup is interrupted, the
+next read of the protected file retries it. Legacy lookup stays closed even
+when the protected file is later absent. Sign-out completes any pending legacy
+cleanup before deleting the protected file.
 Only the credential for the committed active generation can restore access.
 If Desktop stops after saving the first credential but before committing active
 state, restart closes that pending generation and cleans up its proof.
 
 Before sending a refresh, Desktop saves a reauthentication state. A lost reply
 cannot cause a second exchange with the same proof. A connection failure before
-dispatch permits retry. A locked keyring before dispatch does not consume the
-credential. Successful rotation requires the same grant ID, account, resource,
-scope, issuer and fixed deadline.
+dispatch permits retry. If Desktop cannot read the credential before dispatch,
+the credential remains unused. Successful rotation requires the same grant ID,
+account, resource, scope, issuer and fixed deadline.
 
 Sign-out stops local access, approval callbacks, new uploads and CLI token
 requests. Desktop commits a new signed-out generation before removing local
 proof. If both the state write and credential removal fail, Desktop reports a
-storage failure. An old credential left in a locked keyring cannot restore
-access after a successful commit. On startup or repeated sign-out, Desktop uses
-the closed generation to identify and remove that exact credential after the
-keyring unlocks. A newer credential stays intact. If state is missing or damaged,
+storage failure. A credential that remains in storage cannot restore access
+after a successful commit. On startup or repeated sign-out, Desktop uses the
+closed generation to identify and remove that exact credential when the store
+is available. A newer credential stays intact. If state is missing or damaged,
 explicit sign-out uses the credential for this profile, issuer, and resource to
 identify the generation to close. An unknown state version still blocks cleanup.
 Desktop tries to revoke available proofs at their original service. Offline

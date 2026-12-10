@@ -20,7 +20,7 @@ pub mod activity;
 mod codex;
 #[cfg(feature = "cloud")]
 mod contract;
-#[cfg(all(feature = "cloud", unix))]
+#[cfg(all(feature = "cloud", any(unix, windows)))]
 mod cursor;
 #[cfg(feature = "cloud")]
 mod directory;
@@ -32,7 +32,7 @@ mod filesystem;
 mod header_file;
 #[cfg(feature = "cloud")]
 mod metadata;
-#[cfg(all(feature = "cloud", unix))]
+#[cfg(all(feature = "cloud", any(unix, windows)))]
 mod opencode;
 #[cfg(feature = "cloud")]
 mod pi;
@@ -46,16 +46,18 @@ mod provider;
 pub mod routing;
 #[cfg(feature = "cloud")]
 mod spool;
-#[cfg(all(feature = "cloud", unix))]
+#[cfg(all(feature = "cloud", any(unix, windows)))]
 mod sqlite_native;
 #[cfg(feature = "cloud")]
 mod stream;
+#[cfg(all(feature = "cloud", windows))]
+pub mod windows;
 
 #[cfg(feature = "cloud")]
 pub use codex::{CodexHeaderPolicy, reopen_codex, reopen_codex_with_policy};
 #[cfg(feature = "cloud")]
 pub use contract::*;
-#[cfg(all(feature = "cloud", unix))]
+#[cfg(all(feature = "cloud", any(unix, windows)))]
 pub use cursor::{
     CursorCliDiscoveryPage, CursorIdeDiscoveryPage, discover_cursor_cli_page,
     discover_cursor_ide_page, reopen_cursor_cli, reopen_cursor_ide,

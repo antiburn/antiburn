@@ -1,4 +1,4 @@
-#![cfg(all(unix, feature = "cloud"))]
+#![cfg(all(any(unix, windows), feature = "cloud"))]
 
 //! Folder-selected capture through the capture spool for six public routes.
 //!
@@ -39,9 +39,10 @@ impl SyntheticTree {
     fn new() -> Self {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let root = PathBuf::from(root.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
         let project = root.join("project");
         fs::create_dir(&project).unwrap();
-        let project = project.canonicalize().unwrap();
         Self {
             _temporary: temporary,
             root,
@@ -61,7 +62,7 @@ impl SyntheticTree {
     fn unrelated_selection(&self) -> ProjectSelection {
         let other = self.root.join("unrelated-project");
         fs::create_dir(&other).unwrap();
-        ProjectSelection::new(vec![other.canonicalize().unwrap()]).unwrap()
+        ProjectSelection::new(vec![other]).unwrap()
     }
 }
 

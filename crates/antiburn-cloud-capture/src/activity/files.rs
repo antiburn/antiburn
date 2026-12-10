@@ -2,13 +2,13 @@
 
 use super::{ActivityEvidence, ActivityScan, event_fields, parse_timestamp};
 use crate::discovery::ClaudeSource;
-use crate::filesystem::same_source;
+use crate::filesystem::FileGeneration;
 use crate::header_file::{HeaderFileSource, parse_object};
 use crate::opencode::check_deadline;
 use crate::{CodexHeaderPolicy, Error, Limits, PROJECT_RECORD_BYTES, Result};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::time::Instant;
 
@@ -230,12 +230,11 @@ pub(crate) fn scan_file(
     limits: &Limits,
     deadline: Instant,
     mut inspect: impl FnMut(bool, &[u8]) -> Result<()>,
-) -> Result<Metadata> {
+) -> Result<FileGeneration> {
     let mut file = open()?;
-    let before = file.metadata()?;
-    if !same_source(&before, &before) {
-        return Err(Error::InvalidSource);
-    }
+    #[cfg(windows)]
+    let _read_pin = crate::windows::pin_source_read(&file)?;
+    let before = FileGeneration::read(&file)?;
     if before.len() > limits.source_bytes {
         return Err(Error::Limit);
     }
@@ -259,7 +258,7 @@ pub(crate) fn scan_file(
         first = false;
         remaining -= len as u64;
     }
-    if !same_source(&before, &file.metadata()?) || !same_source(&before, &open()?.metadata()?) {
+    if !before.matches(&file)? || !before.matches(&open()?)? {
         return Err(Error::SourceChanged);
     }
     if remaining > 0 {
@@ -274,6 +273,7 @@ mod tests {
     use super::scan_file;
     use crate::{Error, Limits};
     use std::fs::{self, File, OpenOptions};
+    #[cfg(unix)]
     use std::io::Write;
     use std::time::{Duration, Instant};
 
@@ -282,17 +282,22 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("activity.jsonl");
         let next = directory.path().join("replacement.jsonl");
+        let previous = directory.path().join("previous.jsonl");
         fs::write(&path, b"{}\n").unwrap();
         fs::write(&next, b"{}\n").unwrap();
         let result = scan_file(
             || Ok(File::open(&path)?),
             &Limits::default(),
             Instant::now() + Duration::from_secs(1),
-            |_, _| Ok(fs::rename(&next, &path)?),
+            |_, _| {
+                fs::rename(&path, &previous)?;
+                Ok(fs::rename(&next, &path)?)
+            },
         );
         assert!(matches!(result, Err(Error::SourceChanged)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn reports_a_partial_record_as_changed_if_the_file_grows_during_the_scan() {
         let directory = tempfile::tempdir().unwrap();
@@ -310,5 +315,40 @@ mod tests {
             },
         );
         assert!(matches!(result, Err(Error::SourceChanged)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn defers_a_scan_with_an_open_writer_and_denies_write_opens_during_a_read() {
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("activity.jsonl");
+        fs::write(&path, b"{}\n").unwrap();
+        let writer = OpenOptions::new().write(true).open(&path).unwrap();
+        let result = scan_file(
+            || Ok(File::open(&path)?),
+            &Limits::default(),
+            Instant::now() + Duration::from_secs(5),
+            |_, _| panic!("a busy file must not be read"),
+        );
+        assert!(matches!(result, Err(Error::Busy)));
+        drop(writer);
+
+        let mut scanned = false;
+        scan_file(
+            || Ok(File::open(&path)?),
+            &Limits::default(),
+            Instant::now() + Duration::from_secs(5),
+            |_, _| {
+                let error = OpenOptions::new().write(true).open(&path).unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+                scanned = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(scanned);
+        assert!(OpenOptions::new().write(true).open(&path).is_ok());
     }
 }
