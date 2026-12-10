@@ -191,6 +191,7 @@ notify = "8"
 # can allocate a PTY, and the Claude CLI refreshes its token only when it runs
 # interactively — see that module's doc for the crate choice.
 portable-pty = "0.9.0"
+tempfile = "3"
 tauri-plugin-clipboard-manager = "2.4.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -295,8 +296,6 @@ tauri = { version = "2", features = ["test"] }
 antiburn-local = { path = "../../../crates/antiburn-local", features = [
   "test-instrumentation",
 ] }
-# Synthetic agent stores for the scan-pipeline tests.
-tempfile = "3"
 # `tokio::time::pause`/`advance`, for the watcher's debounce tests
 # (`src/scan/watch.rs`). Test builds only: this feature never reaches the
 # release binary.

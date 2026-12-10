@@ -3053,6 +3053,10 @@ mod tests {
     struct NoopChild;
 
     impl claude_touch::TouchChild for NoopChild {
+        fn has_exited(&mut self) -> bool {
+            false
+        }
+
         fn kill(&mut self) {}
     }
 
@@ -3066,7 +3070,10 @@ mod tests {
                 String::from_utf8_lossy(&contents).into_owned(),
             ))
         }
-        fn spawn(&self) -> Option<Box<dyn claude_touch::TouchChild>> {
+        fn spawn(
+            &self,
+            _deadline: std::time::Instant,
+        ) -> Option<Box<dyn claude_touch::TouchChild>> {
             self.spawns.fetch_add(1, Ordering::SeqCst);
             if let Some(body) = &self.writes_on_spawn {
                 fs::write(&self.path, body).expect("write refreshed credentials");
@@ -3088,7 +3095,10 @@ mod tests {
         fn fingerprint(&self, _deadline: std::time::Instant) -> Option<claude_touch::Fingerprint> {
             panic!("this fetch must never reach the touch");
         }
-        fn spawn(&self) -> Option<Box<dyn claude_touch::TouchChild>> {
+        fn spawn(
+            &self,
+            _deadline: std::time::Instant,
+        ) -> Option<Box<dyn claude_touch::TouchChild>> {
             panic!("this fetch must never reach the touch");
         }
         fn sleep(&self, _interval: std::time::Duration) {}

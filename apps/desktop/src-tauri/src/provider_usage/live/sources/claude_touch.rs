@@ -31,7 +31,8 @@
 //! not be trusted. Verification has a wall-clock deadline of
 //! [`MAX_VERIFY_DURATION`] and a secondary cap of [`MAX_POLLS`] polls. The
 //! polls share one deadline, so repeated metadata retries cannot extend
-//! verification. The child is killed when verification concludes.
+//! verification. When verification ends, Antiburn stops the child if it is
+//! still running and releases the PTY.
 //!
 //! The fingerprint is **metadata only**. On macOS it comes from
 //! `security find-generic-password` *without* `-w`, which returns item
@@ -62,10 +63,17 @@
 //! writes the item. [`with_retries_until`] retries such a read with a short
 //! backoff ([`RETRY_DELAYS`]) inside a bounded deadline.
 
-use std::sync::{Arc, Mutex};
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use portable_pty::{CommandBuilder, PtySize};
+
 use super::cli_locator;
+
+mod screen;
 
 /// The floor under the verification poll interval. Each macOS poll spawns a
 /// `security` subprocess; anything faster turns verification into a
@@ -159,16 +167,28 @@ pub struct TouchRequest {
 
 /// An opaque, metadata-only summary of the credential carrier's state.
 ///
-/// Equality is the only operation: two equal fingerprints mean the carrier
-/// has not changed. The value never contains the secret — see the module
-/// doc's verification section.
+/// Equal fingerprints mean the observed parts have not changed. The value
+/// never contains the secret. See the module's verification section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fingerprint(pub String);
 
-/// A running touch child that can be torn down.
+impl Fingerprint {
+    const UNREADABLE_FILE: &str = "file:unreadable";
+
+    /// An unreadable file can leave the Keychain observable, but it cannot
+    /// confirm that the whole carrier is unchanged.
+    fn can_confirm_unchanged(&self) -> bool {
+        !self.0.split(';').any(|part| part == Self::UNREADABLE_FILE)
+    }
+}
+
+/// A process that the verifier checks and releases when the touch ends.
 pub trait TouchChild {
-    /// Kill the child and release its PTY. Idempotent in effect: a child
-    /// that already exited is simply reaped.
+    /// Check the process without waiting. Return false if its state is unknown.
+    fn has_exited(&mut self) -> bool;
+
+    /// Stop a running child and release its PTY. Do not signal a reaped child.
+    /// Callers can repeat this after cleanup.
     fn kill(&mut self);
 }
 
@@ -184,8 +204,9 @@ pub trait TouchEnvironment: Send + Sync {
     /// retries and subprocess reads. The touch needs a fingerprint to start.
     fn fingerprint(&self, deadline: Instant) -> Option<Fingerprint>;
 
-    /// Start the PTY touch. `None` means the spawn itself failed.
-    fn spawn(&self) -> Option<Box<dyn TouchChild>>;
+    /// Start the PTY touch. Send input only before the verification deadline.
+    /// `None` means the spawn itself failed.
+    fn spawn(&self, deadline: Instant) -> Option<Box<dyn TouchChild>>;
 
     /// Wait between verification polls. A test's world makes this free.
     fn sleep(&self, interval: Duration);
@@ -203,9 +224,8 @@ pub enum TouchOutcome {
     /// The carrier still matches a refresh that produced a dead credential.
     /// Only a new sign-in changes this.
     Terminal,
-    /// The touch did not start: the cooldown or another attempt blocked it,
-    /// the material could not be observed, or the spawn failed. A later
-    /// check can try again.
+    /// The gate, missing metadata, or a launch failure blocked the touch,
+    /// or the child exited without changing the carrier. The cooldown still applies.
     Skipped,
     /// The CLI ran, but the material did not change and settle inside the
     /// deadline. The credential is exactly as expired as it was.
@@ -290,22 +310,13 @@ fn touch_reserved(env: &dyn TouchEnvironment, gate: &TouchGate) -> TouchOutcome 
         log_touch_outcome("terminal");
         return TouchOutcome::Terminal;
     }
-    let Some(mut child) = env.spawn() else {
+    let Some(mut child) = env.spawn(deadline) else {
         log_touch_outcome("spawn_failed");
         return TouchOutcome::Skipped;
     };
-    let settled = verify(env, &before, deadline);
+    let outcome = verify(env, child.as_mut(), &before, deadline);
     child.kill();
-    match settled {
-        Some(fingerprint) => {
-            log_touch_outcome("settled");
-            TouchOutcome::Settled(fingerprint)
-        }
-        None => {
-            log_touch_outcome("verification_timeout");
-            TouchOutcome::NotRefreshed
-        }
-    }
+    outcome
 }
 
 fn log_touch_outcome(outcome: &'static str) {
@@ -313,39 +324,47 @@ fn log_touch_outcome(outcome: &'static str) {
 }
 
 /// Poll the carrier until it is quiescent: changed from `before` and
-/// re-observed unchanged for [`STABLE_POLLS`] consecutive polls. `None`
-/// means the wall-clock deadline or poll cap expired.
+/// re-observed unchanged for [`STABLE_POLLS`] consecutive polls. Skip
+/// verification if the child has exited and the carrier has not changed.
 fn verify(
     env: &dyn TouchEnvironment,
+    child: &mut dyn TouchChild,
     before: &Fingerprint,
     deadline: Instant,
-) -> Option<Fingerprint> {
+) -> TouchOutcome {
     let mut last: Option<Fingerprint> = None;
     let mut stable = 0_u32;
     for _ in 0..MAX_POLLS {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return None;
+            break;
         }
         env.sleep(POLL_INTERVAL.min(remaining));
         if Instant::now() >= deadline {
-            return None;
+            break;
         }
+        // Check the child first so this read includes writes it made before exit.
+        let child_exited = child.has_exited();
         let current = env.fingerprint(deadline);
         if Instant::now() >= deadline {
-            return None;
+            break;
         }
         match current {
             Some(current) if current != *before => {
                 if last.as_ref() == Some(&current) {
                     stable += 1;
                     if stable >= STABLE_POLLS {
-                        return Some(current);
+                        log_touch_outcome("settled");
+                        return TouchOutcome::Settled(current);
                     }
                 } else {
                     stable = 0;
                     last = Some(current);
                 }
+            }
+            Some(current) if child_exited && current.can_confirm_unchanged() => {
+                log_touch_outcome("child_exited");
+                return TouchOutcome::Skipped;
             }
             _ => {
                 stable = 0;
@@ -353,7 +372,8 @@ fn verify(
             }
         }
     }
-    None
+    log_touch_outcome("verification_timeout");
+    TouchOutcome::NotRefreshed
 }
 
 /// The cooldown, dedup, and terminal state one source's touches share.
@@ -505,10 +525,315 @@ pub struct CliTouchEnvironment {
 /// The binary the touch spawns — the CLI that owns the credential.
 pub(super) const CLAUDE_BINARY: &str = "claude";
 
-/// How long the CLI gets to start before `/status` is typed at it. Typing
-/// into a PTY nobody is reading yet is harmless; typing before the CLI's
-/// input handling is up would be lost.
-const STATUS_DELAY: Duration = Duration::from_secs(3);
+/// Let the trust menu finish drawing before sending an arrow key.
+/// The CLI can read an early arrow key as Esc and exit.
+const TRUST_SETTLE: Duration = Duration::from_secs(1);
+
+const DOWN: &[u8] = b"\x1b[B";
+const UP: &[u8] = b"\x1b[A";
+const ENTER: &[u8] = b"\r";
+
+/// Select the platform's temporary root for a refresh attempt.
+#[cfg(windows)]
+fn touch_temp_root() -> io::Result<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|path| std::path::PathBuf::from(path).join("Temp"))
+        .ok_or_else(|| io::Error::other("local application data folder is unavailable"))
+}
+
+#[cfg(not(windows))]
+fn touch_temp_root() -> io::Result<std::path::PathBuf> {
+    Ok(std::env::temp_dir())
+}
+
+/// Create an empty folder for this child. Keep it until the child exits.
+///
+/// Claude reads its starting folder and may load project settings from it.
+/// Use exclusive creation so the touch never trusts a pre-existing folder.
+fn touch_working_dir(root: &Path) -> io::Result<tempfile::TempDir> {
+    let root = root.canonicalize()?;
+    check_temp_directory(&root)?;
+
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("antiburn-claude-touch-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(root)
+}
+
+/// Reject Git project paths because Claude can trust the whole repository.
+/// On Unix, also reject parents that another local user can replace.
+fn check_temp_directory(root: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    // SAFETY: geteuid takes no arguments and does not have any preconditions.
+    let user = unsafe { libc::geteuid() };
+
+    for dir in root.ancestors() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+
+            let metadata = dir.metadata()?;
+            let mode = metadata.mode();
+            let trusted_owner = metadata.uid() == user || metadata.uid() == 0;
+            let replaceable = mode & 0o022 != 0 && mode & 0o1000 == 0;
+            if !trusted_owner || replaceable {
+                return Err(io::Error::other("unsafe parent for Claude touch folder"));
+            }
+        }
+        match dir.join(".git").symlink_metadata() {
+            Ok(_) => {
+                ::tracing::warn!(
+                    "Claude refresh skipped: the temporary folder is inside a Git repository"
+                );
+                return Err(io::Error::other(
+                    "Claude touch folder is inside a repository",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Give the workspace path room to fit on one row. Claude can remove a
+/// space when it wraps at that space, which makes the path ambiguous.
+fn touch_pty_size(workspace: &Path) -> PtySize {
+    let size = PtySize::default();
+    let max_cols = screen::MAX_SCREEN_CELLS / usize::from(size.rows);
+    let path_cols = workspace.as_os_str().len().saturating_add(4);
+    let path_cols = u16::try_from(path_cols.min(max_cols)).expect("bounded startup screen width");
+    PtySize {
+        cols: size.cols.max(path_cols),
+        ..size
+    }
+}
+
+/// Build a command that fails if it cannot enter the workspace.
+///
+/// portable-pty falls back to the home folder if the working folder vanishes.
+/// On Unix, enter the workspace again before replacing the shell with Claude.
+/// On Windows, the caller holds the directory open through the spawn.
+fn touch_command(binary: &Path, workspace: &Path) -> CommandBuilder {
+    #[cfg(unix)]
+    let mut command = {
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args([
+            "-c",
+            "CDPATH= command cd -P \"$1\" && shift && exec \"$@\"",
+            "antiburn-claude-touch",
+        ]);
+        command.arg(workspace);
+        command.arg(binary);
+        command
+    };
+    #[cfg(not(unix))]
+    let mut command = CommandBuilder::new(binary);
+    command.cwd(workspace);
+    // Project settings can come from parent folders, even if the workspace is empty.
+    command.args(["--setting-sources", "user"]);
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+    ] {
+        command.env_remove(name);
+    }
+    if let Some(parent) = workspace.parent() {
+        command.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    command.env("TERM", "xterm-256color");
+    // This hidden CLI needs the visual input box to detect readiness.
+    command.env("CLAUDE_AX_SCREEN_READER", "0");
+    command.env("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN", "1");
+    command
+}
+
+/// Move toward Yes or confirm it when the current menu shows it selected.
+/// The menu must name the private workspace, including when its path wraps.
+fn trust_dialog_key(screen: &str, workspace: &Path) -> Option<&'static [u8]> {
+    let mut yes = None;
+    let mut no = None;
+    for (row, line) in screen.lines().enumerate() {
+        let line = line.trim();
+        let selection = line.strip_prefix(['❯', '>']);
+        let label = selection.unwrap_or(line).trim_start();
+        let label = label
+            .strip_prefix("1.")
+            .or_else(|| label.strip_prefix("2."))
+            .unwrap_or(label)
+            .trim_start();
+        if !label.starts_with("Yes,") && !label.starts_with("No,") {
+            continue;
+        }
+        match label.split_whitespace().collect::<String>().as_str() {
+            "Yes,Itrustthisfolder" | "Yes,proceed" => yes = Some((row, selection.is_some())),
+            "No,exit" => no = Some((row, selection.is_some())),
+            _ => {}
+        }
+    }
+    let (yes_row, yes_selected) = yes?;
+    let (no_row, no_selected) = no?;
+    if !trust_workspace_matches(screen, workspace) {
+        return None;
+    }
+    match (yes_selected, no_selected) {
+        (true, false) => Some(ENTER),
+        (false, true) if yes_row < no_row => Some(UP),
+        (false, true) => Some(DOWN),
+        _ => None,
+    }
+}
+
+/// Compare the path below Claude's workspace heading. Join only its path
+/// rows because the CLI wraps long paths and leaves a blank row after them.
+fn trust_workspace_matches(screen: &str, workspace: &Path) -> bool {
+    let displayed: String = screen
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| {
+            !matches!(
+                *line,
+                "Accessing workspace:" | "Do you trust the files in this folder?"
+            )
+        })
+        .skip(1)
+        .skip_while(|line| line.is_empty())
+        .take_while(|line| !line.is_empty())
+        .collect();
+    // A replacement character can hide a difference in the displayed path.
+    if displayed.contains(char::REPLACEMENT_CHARACTER) {
+        return false;
+    }
+    if Path::new(&displayed) == workspace {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // canonicalize can add a verbatim prefix that Claude does not display.
+        let Some(expected) = workspace
+            .to_str()
+            .and_then(|path| path.strip_prefix(r"\\?\"))
+        else {
+            return false;
+        };
+        if let Some(share) = expected.strip_prefix(r"UNC\") {
+            return Path::new(&displayed) == Path::new(&format!(r"\\{share}"));
+        }
+        Path::new(&displayed) == Path::new(expected)
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Match the Claude input box. The trust menu also uses `❯`.
+fn prompt_is_ready(screen: &str) -> bool {
+    const RULE: &str = "────────";
+
+    let mut above = "";
+    let mut input = "";
+    for line in screen
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if above.starts_with(RULE)
+            && matches!(input.split_whitespace().next(), Some("❯" | ">"))
+            && (line.starts_with(RULE) || line.starts_with("? for shortcuts"))
+        {
+            return true;
+        }
+        above = input;
+        input = line;
+    }
+    false
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StartupEvent {
+    Trust(&'static [u8]),
+    Ready,
+}
+
+/// Report at most one navigation key and one confirmation, then wait for the input box.
+/// Read the rendered screen so cursor movements do not change the option order.
+fn watch_startup(
+    mut reader: impl Read,
+    size: PtySize,
+    startup: mpsc::Sender<StartupEvent>,
+    listening: &AtomicBool,
+    workspace: &Path,
+) {
+    let Some(mut screen) = screen::StartupScreen::new(size.rows, size.cols) else {
+        return;
+    };
+    let mut buffer = [0; 4096];
+    let mut sent_key = None;
+    while listening.load(Ordering::Relaxed) {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        };
+        if !listening.load(Ordering::Relaxed) || !screen.process(&buffer[..read]) {
+            return;
+        }
+        let Some(text) = screen.take_changed_contents() else {
+            continue;
+        };
+        if let Some(key) = trust_dialog_key(&text, workspace) {
+            if sent_key.is_none() || (sent_key != Some(ENTER) && key == ENTER) {
+                if startup.send(StartupEvent::Trust(key)).is_err() {
+                    return;
+                }
+                sent_key = Some(key);
+            }
+        } else if prompt_is_ready(&text) {
+            let _ = startup.send(StartupEvent::Ready);
+            return;
+        }
+    }
+}
+
+/// Answer the folder-trust menu, if present, before sending `/status`.
+/// A timeout or EOF without an input box means the touch sends no command.
+fn write_status_when_ready(
+    mut writer: impl Write,
+    startup: mpsc::Receiver<StartupEvent>,
+    deadline: Instant,
+    sleep: impl Fn(Duration),
+) -> io::Result<()> {
+    while let Ok(event) = startup.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        match event {
+            StartupEvent::Trust(key) => {
+                if key != ENTER {
+                    sleep(TRUST_SETTLE.min(deadline.saturating_duration_since(Instant::now())));
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                writer.write_all(key)?;
+                writer.flush()?;
+            }
+            StartupEvent::Ready => {
+                writer.write_all(b"/status\r")?;
+                return writer.flush();
+            }
+        }
+    }
+    ::tracing::debug!("Claude touch ended before it found the input prompt");
+    Ok(())
+}
 
 impl CliTouchEnvironment {
     pub fn new(credentials_path: Option<std::path::PathBuf>) -> CliTouchEnvironment {
@@ -541,51 +866,89 @@ impl TouchEnvironment for CliTouchEnvironment {
         });
         match file {
             Some(Ok(Some(bytes))) => parts.push(format!("file:{:016x}", hash(&bytes))),
-            Some(Err(_)) => parts.push("file:unreadable".to_owned()),
+            Some(Err(_)) => parts.push(Fingerprint::UNREADABLE_FILE.to_owned()),
             Some(Ok(None)) | None => parts.push("file:absent".to_owned()),
         }
         (Instant::now() < deadline).then(|| Fingerprint(parts.join(";")))
     }
 
-    fn spawn(&self) -> Option<Box<dyn TouchChild>> {
-        use std::io::{Read as _, Write as _};
-
-        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    fn spawn(&self, deadline: Instant) -> Option<Box<dyn TouchChild>> {
+        use portable_pty::native_pty_system;
 
         let (binary, dirs) = cli_locator::locate(CLAUDE_BINARY)?;
-        let pty = native_pty_system().openpty(PtySize::default()).ok()?;
-        let mut command = CommandBuilder::new(&binary);
-        command.env("TERM", "xterm-256color");
+        let binary = std::path::absolute(binary).ok()?;
+        let dirs = dirs
+            .iter()
+            .map(std::path::absolute)
+            .collect::<io::Result<Vec<_>>>()
+            .ok()?;
+        let working_dir = match touch_temp_root().and_then(|root| touch_working_dir(&root)) {
+            Ok(dir) => dir,
+            Err(error) => {
+                // Without this folder, portable-pty starts Claude in the home
+                // folder. Reads there can trigger macOS privacy prompts.
+                ::tracing::debug!(kind = ?error.kind(), "skip Claude touch: no working folder");
+                return None;
+            }
+        };
+        let size = touch_pty_size(working_dir.path());
+        let pty = native_pty_system().openpty(size).ok()?;
+        let mut reader = pty.master.try_clone_reader().ok()?;
+        let mut writer = pty.master.take_writer().ok()?;
+        let mut command = touch_command(&binary, working_dir.path());
+        let workspace = working_dir.path().to_owned();
         // An app started from Finder has a thin `PATH`. The CLI and any
         // `node` it needs must resolve without the reader's shell profile.
         if let Some(path) = cli_locator::child_path(&binary, &dirs) {
             command.env("PATH", path);
         }
+
+        #[cfg(windows)]
+        let working_dir_handle = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+
+            // Keep the directory in place until ConPTY starts the child.
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_LIST_DIRECTORY)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(working_dir.path())
+                .ok()?
+        };
+        let (startup_tx, startup_rx) = mpsc::channel();
+        let listening = Arc::new(AtomicBool::new(true));
+        let reader_listening = Arc::clone(&listening);
+        // Start draining before spawn. ConPTY can wait for output to be read
+        // when it closes, even if startup fails.
+        std::thread::Builder::new()
+            .name("claude-touch-read".into())
+            .spawn(move || {
+                watch_startup(&mut reader, size, startup_tx, &reader_listening, &workspace);
+                let _ = io::copy(&mut reader, &mut io::sink());
+            })
+            .ok()?;
+        let writer_thread = std::thread::Builder::new()
+            .name("claude-touch-write".into())
+            .spawn(move || {
+                // Verification can kill the child and close the PTY at any time.
+                let _ =
+                    write_status_when_ready(&mut writer, startup_rx, deadline, std::thread::sleep);
+                listening.store(false, Ordering::Relaxed);
+                writer
+            })
+            .ok()?;
         let child = pty.slave.spawn_command(command).ok()?;
+        #[cfg(windows)]
+        drop(working_dir_handle);
         drop(pty.slave);
-        let mut reader = pty.master.try_clone_reader().ok()?;
-        let mut writer = pty.master.take_writer().ok()?;
-        // Drain the CLI's output so a full PTY buffer cannot stall it. The
-        // thread exits when the PTY closes; the bytes are discarded unread.
-        std::thread::spawn(move || {
-            let mut sink = [0_u8; 4096];
-            loop {
-                match reader.read(&mut sink) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
-        });
-        // Type `/status` once the CLI has had time to start. Errors are
-        // ignored: a killed child just closes the writer's other end.
-        std::thread::spawn(move || {
-            std::thread::sleep(STATUS_DELAY);
-            let _ = writer.write_all(b"/status\r");
-            let _ = writer.flush();
-        });
         Some(Box::new(PtyTouchChild {
-            child,
+            child: Some(child),
             master: Some(pty.master),
+            working_dir: Some(working_dir),
+            writer_thread: Some(writer_thread),
         }))
     }
 
@@ -594,18 +957,47 @@ impl TouchEnvironment for CliTouchEnvironment {
     }
 }
 
-/// The live PTY child. Killing it also drops the master side, which is what
-/// unblocks the drain thread.
+/// Own the PTY and working folder until the child exits.
 struct PtyTouchChild {
-    child: Box<dyn portable_pty::Child + Send + Sync>,
+    child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     master: Option<Box<dyn portable_pty::MasterPty + Send>>,
+    working_dir: Option<tempfile::TempDir>,
+    // The thread returns the writer. Keep its handle until Claude exits
+    // because dropping the writer sends an end-of-file character on Unix.
+    writer_thread: Option<std::thread::JoinHandle<Box<dyn Write + Send>>>,
 }
 
 impl TouchChild for PtyTouchChild {
+    fn has_exited(&mut self) -> bool {
+        let Some(child) = self.child.as_mut() else {
+            return true;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => {}
+            #[cfg(unix)]
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {}
+            _ => return false,
+        }
+        // Once the child is reaped, its ID can belong to another process.
+        self.child.take();
+        true
+    }
+
     fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.has_exited();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         self.master.take();
+        self.writer_thread.take();
+        self.working_dir.take();
+    }
+}
+
+impl Drop for PtyTouchChild {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -798,6 +1190,10 @@ fn keychain_metadata_command(service: &str, account: Option<&str>) -> std::proce
 }
 
 #[cfg(test)]
+#[path = "tests/claude_touch_pty_tests.rs"]
+mod pty_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -842,6 +1238,7 @@ mod tests {
         deadlines: Mutex<Vec<Instant>>,
         spawns: AtomicUsize,
         spawn_fails: bool,
+        child_exits: bool,
         killed: std::sync::Arc<AtomicBool>,
     }
 
@@ -859,16 +1256,24 @@ mod tests {
                 deadlines: Mutex::new(Vec::new()),
                 spawns: AtomicUsize::new(0),
                 spawn_fails: false,
+                child_exits: false,
                 killed: std::sync::Arc::new(AtomicBool::new(false)),
             }
         }
     }
 
-    struct FlagChild(std::sync::Arc<AtomicBool>);
+    struct FlagChild {
+        exited: bool,
+        killed: std::sync::Arc<AtomicBool>,
+    }
 
     impl TouchChild for FlagChild {
+        fn has_exited(&mut self) -> bool {
+            self.exited
+        }
+
         fn kill(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
+            self.killed.store(true, Ordering::SeqCst);
         }
     }
 
@@ -886,12 +1291,15 @@ mod tests {
                 script.last().cloned()
             }
         }
-        fn spawn(&self) -> Option<Box<dyn TouchChild>> {
+        fn spawn(&self, _deadline: Instant) -> Option<Box<dyn TouchChild>> {
             self.spawns.fetch_add(1, Ordering::SeqCst);
             if self.spawn_fails {
                 None
             } else {
-                Some(Box::new(FlagChild(std::sync::Arc::clone(&self.killed))))
+                Some(Box::new(FlagChild {
+                    exited: self.child_exits,
+                    killed: std::sync::Arc::clone(&self.killed),
+                }))
             }
         }
         fn sleep(&self, _interval: Duration) {}
@@ -924,9 +1332,16 @@ mod tests {
     #[test]
     fn verification_stops_when_its_wall_clock_deadline_expires() {
         let env = ScriptedEnv::new(&["before"]);
+        let deadline = Instant::now();
+        let mut child = env.spawn(deadline).unwrap();
         assert_eq!(
-            verify(&env, &Fingerprint("before".into()), Instant::now()),
-            None
+            verify(
+                &env,
+                child.as_mut(),
+                &Fingerprint("before".into()),
+                deadline
+            ),
+            TouchOutcome::NotRefreshed
         );
         assert_eq!(env.polls.load(Ordering::SeqCst), 0);
     }
@@ -993,7 +1408,7 @@ mod tests {
             fn fingerprint(&self, _deadline: Instant) -> Option<Fingerprint> {
                 None
             }
-            fn spawn(&self) -> Option<Box<dyn TouchChild>> {
+            fn spawn(&self, _deadline: Instant) -> Option<Box<dyn TouchChild>> {
                 panic!("an unverifiable refresh must not be started");
             }
             fn sleep(&self, _interval: Duration) {}
@@ -1015,6 +1430,40 @@ mod tests {
         gate.open_cooldown_for_test();
         // Not in-flight: with the cooldown opened, an attempt may start.
         assert!(gate.begin(&Fingerprint("a".into()), TOUCH_COOLDOWN));
+    }
+
+    #[test]
+    fn early_child_exit_without_a_credential_change_skips_verification() {
+        let mut env = ScriptedEnv::new(&["before"]);
+        env.child_exits = true;
+        assert_eq!(
+            touch(&env, &TouchGate::new(), REQUEST),
+            TouchOutcome::Skipped
+        );
+        assert_eq!(env.polls.load(Ordering::SeqCst), 2);
+        assert!(env.killed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_credential_written_before_child_exit_can_settle() {
+        let mut env = ScriptedEnv::new(&["before", "after"]);
+        env.child_exits = true;
+        assert_eq!(
+            touch(&env, &TouchGate::new(), REQUEST),
+            TouchOutcome::Settled(Fingerprint("after".into()))
+        );
+        assert_eq!(env.polls.load(Ordering::SeqCst), 2 + STABLE_POLLS as usize);
+    }
+
+    #[test]
+    fn an_unreadable_carrier_does_not_end_verification_after_child_exit() {
+        let unreadable = format!("keychain:absent;{}", Fingerprint::UNREADABLE_FILE);
+        let mut env = ScriptedEnv::new(&[&unreadable, &unreadable, "after"]);
+        env.child_exits = true;
+        assert_eq!(
+            touch(&env, &TouchGate::new(), REQUEST),
+            TouchOutcome::Settled(Fingerprint("after".into()))
+        );
     }
 
     #[test]
