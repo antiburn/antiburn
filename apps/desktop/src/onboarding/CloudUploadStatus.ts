@@ -263,7 +263,6 @@ function coverageNotice(gaps: readonly CloudSyncCoverageGap[], pending: boolean)
   if (gaps.includes("SourceAccess")) return "some session sources could not be read"
   if (gaps.includes("IncompleteEvidence"))
     return "some sessions are missing details needed to sync"
-  if (gaps.includes("UnknownActivity")) return "some sessions have no known activity date"
   if (pending) return "more sessions to check"
 }
 
@@ -280,7 +279,11 @@ export function cloudSyncCheckMessage(status: CloudFolderSyncStatus, requestId: 
   const { coverageGaps, coveragePending, sessionsLeft } = check.result
   const notice =
     coverageNotice(coverageGaps, false) ??
-    (coveragePending ? "more sessions will be checked automatically" : undefined)
+    (coveragePending
+      ? "more sessions will be checked automatically"
+      : coverageGaps.length > 0
+        ? "some sessions could not be checked"
+        : undefined)
   if (notice)
     return sessionsLeft > 0
       ? `At least ${sessions(sessionsLeft)} left after the check. ${sentenceCase(notice)}.`
@@ -338,7 +341,6 @@ export function cloudUploadMessage(
   let activity
   if (uploading > 0) activity = `${numbers.format(uploading)} uploading`
   else if (status.waitingForCloud) activity = "waiting for Cloud"
-  else if (status.preparing) activity = "preparing uploads"
   else if (requested || check?.phase === "requested") activity = "starting sync…"
 
   const notice = coverageNotice(
@@ -362,7 +364,7 @@ export function cloudUploadMessage(
     ? "syncing"
     : complete
       ? "up to date"
-      : status.lastCheckedAt !== null || status.coverageGaps.includes("SourceAccess")
+      : status.lastCheckedAt !== null || status.coverageGaps.length > 0
         ? "more sessions to check"
         : "ready to check for sessions"
   return message(phase, phase, uploaded)
