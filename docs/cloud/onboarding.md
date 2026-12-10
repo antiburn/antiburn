@@ -77,7 +77,9 @@ with onboarding and Settings closed.
 Open **Settings > Sessions** to change folders or workspaces in the same
 editor. Confirm each change in its dialog. If a saved row needs fresh
 approval, use **Sync folder**. **Sync now** checks for work under the current
-approvals. **Upload sessions to Antiburn Cloud** pauses or resumes the device.
-The [sync status](desktop-contract.md#sync-progress) reports remaining
-sessions and bytes when it can verify them. It appears below the
-upload switch. **Refresh workspaces** only checks which destinations you can use.
+approvals when sync is idle. The button reads **Syncing..** while a sync is
+active. **Upload sessions to Antiburn Cloud** pauses or resumes the device.
+The [sync status](desktop-contract.md#sync-progress) reports sessions uploaded
+and sessions left. It also shows how much data is left when Desktop can measure
+it. The status appears below the upload switch. **Refresh workspaces** only
+checks which destinations you can use.

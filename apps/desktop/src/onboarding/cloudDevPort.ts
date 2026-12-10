@@ -97,12 +97,15 @@ export function createCloudDevPort(
     coverageComplete: false,
     coveragePending: false,
     coverageGaps: [],
+    syncing: false,
     discovering: false,
+    preparing: false,
+    waitingForCloud: false,
+    sessionsUploaded: 0,
     uploading: 0,
     lastCheckedAt: null,
     check: null,
     sessionsLeft: 0,
-    awaitingConfirmation: 0,
     measuredBytesLeft: null,
     bytesComplete: false,
     onboardingComplete: completion,
@@ -179,12 +182,14 @@ export function createCloudDevPort(
         updateStatus({
           savedRevision,
           hasApprovals: selection.roots.length > 0,
+          sessionsUploaded: 0,
           onboardingComplete: value.draft.screen === "complete",
         })
         return { outcome: "saved", revision, saved: selection }
       },
       setPaused: async (_binding, _revision, paused) => updateStatus({ paused }),
       syncNow: async () => {
+        if (status.syncing || status.paused) return null
         const id = (status.check?.id ?? 0) + 1
         const now = Math.floor(Date.now() / 1000)
         updateStatus({

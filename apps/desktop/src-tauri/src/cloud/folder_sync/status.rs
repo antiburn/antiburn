@@ -3,11 +3,15 @@
 use super::{Access, Availability, Binding, Host, account_access, lock_reviewed_account};
 use antiburn_cloud_sync::{
     policy::{BytesLeft, CoverageGap, PolicyOwner, PolicySnapshot, PolicyStore, SyncProgress},
-    queue::{Queue, Service},
+    queue::{AcceptedSource, Delivery, Queue, Service},
+    runtime::{DeliveryActivity, SyncObserver},
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
-use std::{collections::BTreeSet, sync::atomic::Ordering};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::Ordering,
+};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub(super) const EVENT: &str = "cloud:folder-sync-status-changed";
@@ -29,6 +33,36 @@ impl Scope {
             revision,
         }
     }
+
+    fn delivery_scope(&self) -> DeliveryScope {
+        DeliveryScope {
+            owner: self.owner.clone(),
+            generation: self.generation,
+            revision: self.revision,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DeliveryScope {
+    owner: PolicyOwner,
+    /// The controller changes this generation when the grant changes.
+    generation: u64,
+    revision: i64,
+}
+
+impl DeliveryScope {
+    fn same_account(&self, scope: &Scope) -> bool {
+        self.generation == scope.generation && self.owner == scope.owner
+    }
+}
+
+#[derive(Default)]
+struct Completions {
+    scope: Option<DeliveryScope>,
+    pending: BTreeMap<String, AcceptedSource>,
+    new_uploads: BTreeSet<String>,
+    uploaded: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -38,6 +72,7 @@ pub(super) enum CheckPhase {
     Running,
     Finished,
     Failed,
+    Cancelled,
 }
 
 /// One request for the current approval revision. A finished request keeps the
@@ -84,15 +119,30 @@ pub(super) struct Checks {
     check: Option<(Scope, Check)>,
     scanning: Option<Scope>,
     last_scan: Option<(Scope, ScanResult)>,
+    deliveries: BTreeMap<u64, (DeliveryScope, bool)>,
+    completions: Completions,
+    next_batch: Option<DeliveryScope>,
+    pause_epoch: u64,
 }
 
 impl Checks {
-    fn request(&mut self, scope: Scope) -> u64 {
-        if let Some((current, check)) = &self.check
-            && *current == scope
-            && matches!(check.phase, CheckPhase::Requested | CheckPhase::Running)
-        {
-            return check.id;
+    fn syncing(&self, scope: &Scope) -> bool {
+        self.scanning
+            .as_ref()
+            .is_some_and(|scan| scan.generation == scope.generation && scan.owner == scope.owner)
+            || self
+                .deliveries
+                .values()
+                .any(|(delivery, _)| delivery.same_account(scope))
+            || self.check.as_ref().is_some_and(|(current, check)| {
+                *current == *scope
+                    && matches!(check.phase, CheckPhase::Requested | CheckPhase::Running)
+            })
+    }
+
+    fn request(&mut self, scope: Scope, routing: bool) -> Option<u64> {
+        if routing || self.syncing(&scope) {
+            return None;
         }
         self.last_id += 1;
         self.check = Some((
@@ -106,10 +156,21 @@ impl Checks {
                 result: None,
             },
         ));
-        self.last_id
+        Some(self.last_id)
     }
 
-    fn start(&mut self, scope: Scope) -> Option<u64> {
+    fn start(&mut self, scope: Scope, no_owed_work: bool) -> Option<u64> {
+        let completions = &mut self.completions;
+        if no_owed_work
+            && completions.pending.is_empty()
+            && !self
+                .deliveries
+                .values()
+                .any(|(delivery, _)| delivery.same_account(&scope))
+        {
+            // Keep the previous count until the worker finds real work again.
+            self.next_batch = Some(scope.delivery_scope());
+        }
         self.scanning = Some(scope.clone());
         let (current, check) = self.check.as_mut()?;
         if *current != scope || check.phase != CheckPhase::Requested {
@@ -118,6 +179,30 @@ impl Checks {
         check.phase = CheckPhase::Running;
         check.started_at = Some(super::super::now());
         Some(check.id)
+    }
+
+    fn claim(&mut self, id: u64, scope: DeliveryScope, preparing: bool) {
+        let completions = &mut self.completions;
+        if self.next_batch.as_ref() == Some(&scope) {
+            self.next_batch = None;
+            *completions = Completions {
+                scope: Some(scope.clone()),
+                ..Completions::default()
+            };
+        }
+        self.deliveries.insert(id, (scope, preparing));
+    }
+
+    fn pause_changed(&mut self, scope: &Scope) {
+        self.pause_epoch += 1;
+        self.completions.pending.clear();
+        if let Some((current, check)) = &mut self.check
+            && current == scope
+            && check.phase == CheckPhase::Requested
+        {
+            check.phase = CheckPhase::Cancelled;
+            check.finished_at = Some(super::super::now());
+        }
     }
 
     fn finish(
@@ -183,10 +268,15 @@ fn checks(host: &Host) -> std::sync::MutexGuard<'_, Checks> {
         .unwrap_or_else(|error| error.into_inner())
 }
 
-/// Report a worker pass only after it opens a current policy snapshot. A
-/// request received after this point waits for the next pass.
-pub(super) fn start(host: &Host, app: &AppHandle, account: &Access, revision: i64) -> Option<u64> {
-    let id = checks(host).start(Scope::new(account, revision));
+/// Admit a worker pass in the same queue read as the policy and pause check.
+pub(super) fn start(
+    host: &Host,
+    app: &AppHandle,
+    account: &Access,
+    revision: i64,
+    no_owed_work: bool,
+) -> Option<u64> {
+    let id = checks(host).start(Scope::new(account, revision), no_owed_work);
     notify(app);
     id
 }
@@ -223,6 +313,7 @@ pub(super) async fn finish(
         None
     };
     checks(host).finish(Scope::new(account, revision), id, success, result);
+    host.status_wake.notify_one();
     notify(app);
 }
 
@@ -233,6 +324,152 @@ pub(super) fn reset(host: &Host, app: &AppHandle) {
 
 pub(super) fn notify(app: &AppHandle) {
     let _ = app.emit(EVENT, ());
+}
+
+/// Keep claim activity and completion proofs in the Desktop worker across windows.
+pub(super) struct ObserveSync(pub(super) AppHandle);
+
+impl SyncObserver for ObserveSync {
+    fn claim(
+        &self,
+        tx: &Transaction<'_>,
+        delivery: &Delivery,
+        preparing: bool,
+    ) -> Option<Box<dyn DeliveryActivity>> {
+        let controller = self.0.state::<super::Controller>();
+        let host = &controller.folder_sync;
+        let generation = controller.account_generation.load(Ordering::Acquire);
+        let owner = PolicyOwner {
+            issuer: delivery.service.issuer.clone(),
+            resource: delivery.service.resource.clone(),
+            account_id: delivery.identity.account_id.clone(),
+        };
+        let revision = saved_revision(tx, &owner).ok()?;
+        let scope = DeliveryScope {
+            owner,
+            generation,
+            revision,
+        };
+        let id = host.status_sequence.fetch_add(1, Ordering::AcqRel) + 1;
+        let pause_epoch = {
+            let mut worker = checks(host);
+            worker.claim(id, scope.clone(), preparing);
+            worker.pause_epoch
+        };
+        notify(&self.0);
+        Some(Box::new(ObservedDelivery {
+            app: self.0.clone(),
+            id,
+            scope,
+            pause_epoch,
+        }))
+    }
+}
+
+struct ObservedDelivery {
+    app: AppHandle,
+    id: u64,
+    scope: DeliveryScope,
+    pause_epoch: u64,
+}
+
+impl DeliveryActivity for ObservedDelivery {
+    fn accepted(&self, source: AcceptedSource) {
+        let controller = self.app.state::<super::Controller>();
+        let host = &controller.folder_sync;
+        let mut worker = checks(host);
+        if worker.pause_epoch != self.pause_epoch
+            || controller.account_generation.load(Ordering::Acquire) != self.scope.generation
+        {
+            return;
+        }
+        if let Some(current) = &worker.completions.scope
+            && current != &self.scope
+            && (current.generation, current.revision)
+                >= (self.scope.generation, self.scope.revision)
+        {
+            return;
+        }
+        if worker.completions.scope.as_ref() != Some(&self.scope) {
+            worker.completions = Completions {
+                scope: Some(self.scope.clone()),
+                ..Completions::default()
+            };
+        }
+        let completions = &mut worker.completions;
+        if source.newly_uploaded {
+            completions.new_uploads.insert(source.source_id.clone());
+        }
+        if source.settled() && completions.new_uploads.contains(&source.source_id) {
+            completions.pending.insert(source.source_id.clone(), source);
+            host.status_wake.notify_one();
+        }
+    }
+}
+
+impl Drop for ObservedDelivery {
+    fn drop(&mut self) {
+        checks(&self.app.state::<super::Controller>().folder_sync)
+            .deliveries
+            .remove(&self.id);
+        notify(&self.app);
+    }
+}
+
+/// Publish verified completions after the worker settles the current routing pass.
+pub(super) async fn publish_completions(app: &AppHandle, queue: &Queue) {
+    if checks(&app.state::<super::Controller>().folder_sync)
+        .completions
+        .pending
+        .is_empty()
+    {
+        return;
+    }
+    let handle = app.clone();
+    let published = queue
+        .read(move |tx| {
+            let controller = handle.state::<super::Controller>();
+            let mut worker = checks(&controller.folder_sync);
+            let scanning = worker.scanning.as_ref().map(Scope::delivery_scope);
+            let completions = &mut worker.completions;
+            let Some(scope) = &completions.scope else {
+                return Ok(false);
+            };
+            if completions.pending.is_empty() {
+                return Ok(false);
+            }
+            if controller.account_generation.load(Ordering::Acquire) != scope.generation
+                || saved_revision(tx, &scope.owner)? != scope.revision
+                || Queue::paused_in(tx, &scope.owner)?
+            {
+                completions.pending.clear();
+                return Ok(false);
+            }
+            if scanning.as_ref() == Some(scope) || Queue::routing_ready_in(tx, &scope.owner)? {
+                return Ok(false);
+            }
+            let mut settled = Vec::new();
+            for source in completions.pending.values() {
+                if !source.routing_pending_in(tx, &scope.owner)? {
+                    settled.push((
+                        source.source_id.clone(),
+                        source.is_current_in(tx, &scope.owner)?,
+                    ));
+                }
+            }
+            let before = completions.uploaded.len();
+            for (id, valid) in settled {
+                completions.pending.remove(&id);
+                if valid {
+                    completions.uploaded.insert(id);
+                }
+            }
+            Ok::<_, anyhow::Error>(before != completions.uploaded.len())
+        })
+        .await;
+    if published.unwrap_or(false) {
+        notify(app);
+    }
 }
 
 /// Read the saved revision without returning the editor's paths or choices.
@@ -278,6 +515,10 @@ pub(crate) struct UploadStatus {
     coverage_pending: bool,
     coverage_gaps: BTreeSet<CoverageGap>,
     discovering: bool,
+    syncing: bool,
+    preparing: bool,
+    waiting_for_cloud: bool,
+    sessions_uploaded: usize,
     uploading: usize,
     last_checked_at: Option<i64>,
     check: Option<Check>,
@@ -303,92 +544,132 @@ pub(crate) async fn cloud_folder_sync_status(
     let editor_access = host.editor_access().cached(&account);
     let generation = account.generation;
     let handle = app.clone();
-    let snapshot = host
-        .queue()
-        .await?
-        .read(move |tx| {
-            let controller = handle.state::<Controller>();
-            let host = &controller.folder_sync;
-            let owner = &account.owner;
-            let (revision, scanning, last_scan, check) = {
-                // A finished pass can have committed new coverage after an
-                // older read began. Sample the phase with the SQLite snapshot.
-                let worker = checks(host);
-                let revision = saved_revision(tx, owner)?;
-                let scope = Scope::new(&account, revision);
-                let scanning = worker.scanning.as_ref() == Some(&scope);
-                let check = worker
-                    .check
-                    .as_ref()
-                    .filter(|(current, _)| *current == scope)
-                    .map(|(_, check)| check.clone());
-                (revision, scanning, worker.last_scan_for(&scope), check)
-            };
-            let service = Service {
-                issuer: owner.issuer.clone(),
-                resource: owner.resource.clone(),
-            };
-            let active = host
-                .uploads
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .values()
-                .filter(|upload| {
-                    upload.generation == account.generation
-                        && upload.service == service
-                        && upload.account_id == owner.account_id
+    let queue = host.queue().await?;
+    let snapshot =
+        queue
+            .read(move |tx| {
+                let controller = handle.state::<Controller>();
+                let host = &controller.folder_sync;
+                let owner = &account.owner;
+                let (
+                    revision,
+                    scanning,
+                    last_scan,
+                    check,
+                    active_sync,
+                    preparing,
+                    sessions_uploaded,
+                ) = {
+                    // A finished pass can have committed new coverage after an
+                    // older read began. Sample the phase with the SQLite snapshot.
+                    let worker = checks(host);
+                    let revision = saved_revision(tx, owner)?;
+                    let scope = Scope::new(&account, revision);
+                    let scanning = worker.scanning.as_ref() == Some(&scope);
+                    let check = worker
+                        .check
+                        .as_ref()
+                        .filter(|(current, _)| *current == scope)
+                        .map(|(_, check)| check.clone());
+                    let delivery_scope = scope.delivery_scope();
+                    let preparing = worker
+                        .deliveries
+                        .values()
+                        .any(|(current, preparing)| *current == delivery_scope && *preparing);
+                    let sessions_uploaded =
+                        if worker.completions.scope.as_ref() == Some(&delivery_scope) {
+                            worker.completions.uploaded.len()
+                        } else {
+                            0
+                        };
+                    (
+                        revision,
+                        scanning,
+                        worker.last_scan_for(&scope),
+                        check,
+                        worker.syncing(&scope),
+                        preparing,
+                        sessions_uploaded,
+                    )
+                };
+                let service = Service {
+                    issuer: owner.issuer.clone(),
+                    resource: owner.resource.clone(),
+                };
+                let active = host
+                    .uploads
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .values()
+                    .filter(|upload| {
+                        upload.generation == account.generation
+                            && upload.service == service
+                            && upload.account_id == owner.account_id
+                    })
+                    .map(|upload| upload.capture_id.clone())
+                    .collect();
+                let policy = PolicyStore::load(tx, owner)?;
+                let progress = progress_with_access(tx, owner, &policy, editor_access.as_ref())?;
+                let transfers = Queue::upload_progress_in(tx, &service, &owner.account_id)?;
+                let uploading = uploading_session_count(tx, owner, active)?;
+                let worker_ready = host.ready.load(Ordering::Acquire);
+                let paused = Queue::paused_in(tx, owner)?;
+                let syncing = worker_ready
+                    && (active_sync
+                        || (!paused
+                            && (transfers.confirming || Queue::routing_ready_in(tx, owner)?)));
+                let waiting_for_cloud = worker_ready
+                    && !paused
+                    && !syncing
+                    && progress.sessions_left > 0
+                    && transfers.waiting_for_cloud;
+                let routing = progress.routing_pending
+                    && last_scan.is_none_or(|scan| scan.succeeded)
+                    && !progress
+                        .coverage
+                        .gaps
+                        .contains(&CoverageGap::WorkspaceAccess)
+                    && !progress
+                        .coverage
+                        .gaps
+                        .contains(&CoverageGap::StorageUnavailable);
+                let discovering = worker_ready && !paused && (scanning || routing);
+                let coverage_complete = worker_ready
+                    && !scanning
+                    && last_scan.is_some_and(|scan| scan.succeeded)
+                    && progress.coverage.is_complete();
+                let (measured_bytes_left, bytes_complete) = match progress.bytes_left {
+                    BytesLeft::Exact(bytes) => (Some(bytes), coverage_complete && !discovering),
+                    BytesLeft::Measured(bytes) => (Some(bytes), false),
+                    BytesLeft::Unknown => (None, false),
+                };
+                Ok::<_, anyhow::Error>(UploadStatus {
+                    sequence,
+                    saved_revision: revision,
+                    has_approvals: !policy.approvals.is_empty(),
+                    paused,
+                    worker_ready,
+                    device_access: account.availability != Availability::DeviceAccess,
+                    coverage_complete,
+                    coverage_pending: progress.coverage.discovering,
+                    coverage_gaps: progress.coverage.gaps,
+                    discovering,
+                    syncing,
+                    preparing,
+                    waiting_for_cloud,
+                    sessions_uploaded,
+                    uploading,
+                    last_checked_at: last_scan.map(|scan| scan.finished_at),
+                    check,
+                    sessions_left: progress.sessions_left,
+                    awaiting_confirmation: transfers.awaiting_confirmation,
+                    measured_bytes_left,
+                    bytes_complete,
+                    onboarding_complete: account.grant.draft_screen(tx)? == super::Screen::Complete,
                 })
-                .map(|upload| upload.capture_id.clone())
-                .collect();
-            let policy = PolicyStore::load(tx, owner)?;
-            let progress = progress_with_access(tx, owner, &policy, editor_access.as_ref())?;
-            let transfers = Queue::upload_progress_in(tx, &service, &owner.account_id)?;
-            let uploading = uploading_session_count(tx, owner, active)?;
-            let worker_ready = host.ready.load(Ordering::Acquire);
-            let paused = Queue::paused_in(tx, owner)?;
-            let routing = progress.routing_pending
-                && last_scan.is_none_or(|scan| scan.succeeded)
-                && !progress
-                    .coverage
-                    .gaps
-                    .contains(&CoverageGap::WorkspaceAccess)
-                && !progress
-                    .coverage
-                    .gaps
-                    .contains(&CoverageGap::StorageUnavailable);
-            let discovering = worker_ready && !paused && (scanning || routing);
-            let coverage_complete = worker_ready
-                && !scanning
-                && last_scan.is_some_and(|scan| scan.succeeded)
-                && progress.coverage.is_complete();
-            let (measured_bytes_left, bytes_complete) = match progress.bytes_left {
-                BytesLeft::Exact(bytes) => (Some(bytes), coverage_complete && !discovering),
-                BytesLeft::Measured(bytes) => (Some(bytes), false),
-                BytesLeft::Unknown => (None, false),
-            };
-            Ok::<_, anyhow::Error>(UploadStatus {
-                sequence,
-                saved_revision: revision,
-                has_approvals: !policy.approvals.is_empty(),
-                paused,
-                worker_ready,
-                device_access: account.availability != Availability::DeviceAccess,
-                coverage_complete,
-                coverage_pending: progress.coverage.discovering,
-                coverage_gaps: progress.coverage.gaps,
-                discovering,
-                uploading,
-                last_checked_at: last_scan.map(|scan| scan.finished_at),
-                check,
-                sessions_left: progress.sessions_left,
-                awaiting_confirmation: transfers.awaiting_confirmation,
-                measured_bytes_left,
-                bytes_complete,
-                onboarding_complete: account.grant.draft_screen(tx)? == super::Screen::Complete,
             })
-        })
-        .await
-        .map_err(|_| "Could not check upload status.")?;
+            .await
+            .map_err(|_| "Could not check upload status.")?;
     if controller.account_generation.load(Ordering::Acquire) != generation {
         return Err("Cloud account changed.".into());
     }
@@ -409,10 +690,18 @@ pub(crate) async fn cloud_folder_sync_set_paused(
     let admission = host
         .queue()
         .await?
-        .write(move |tx| {
-            anyhow::ensure!(saved_revision(tx, &account.owner)? == revision);
-            Queue::set_paused_in(tx, &account.owner, paused)?;
-            Ok::<_, anyhow::Error>(admission)
+        .write({
+            let handle = app.clone();
+            move |tx| {
+                anyhow::ensure!(saved_revision(tx, &account.owner)? == revision);
+                if Queue::paused_in(tx, &account.owner)? != paused {
+                    Queue::set_paused_in(tx, &account.owner, paused)?;
+                    let host = &handle.state::<super::Controller>().folder_sync;
+                    let mut worker = checks(host);
+                    worker.pause_changed(&Scope::new(&account, revision));
+                }
+                Ok::<_, anyhow::Error>(admission)
+            }
         })
         .await
         .map_err(|_| "Could not save the device upload setting.")?;
@@ -422,14 +711,14 @@ pub(crate) async fn cloud_folder_sync_set_paused(
     Ok(())
 }
 
-/// Accept a manual check for this saved approval revision. The worker
-/// acknowledges the same ID when it starts, regardless of any older pass.
+/// Accept one manual check for the current approvals. A busy worker returns
+/// no ID, so another window cannot queue a duplicate check.
 #[tauri::command]
 pub(crate) async fn cloud_folder_sync_now(
     app: AppHandle,
     binding: Binding,
     revision: i64,
-) -> Result<u64, String> {
+) -> Result<Option<u64>, String> {
     let account = account_access(&app, binding).await?;
     let host = &app.state::<super::Controller>().folder_sync;
     if account.availability == Availability::DeviceAccess || !host.ready.load(Ordering::Acquire) {
@@ -441,9 +730,6 @@ pub(crate) async fn cloud_folder_sync_now(
         .await?
         .read(move |tx| {
             let controller = handle.state::<super::Controller>();
-            // The queue has already admitted this read. Do not hold account
-            // admission while waiting behind another queue operation.
-            let _admission = controller.account_admission.try_lock()?;
             anyhow::ensure!(
                 controller.account_generation.load(Ordering::Acquire) == account.generation
             );
@@ -452,14 +738,33 @@ pub(crate) async fn cloud_folder_sync_now(
                     && !Queue::paused_in(tx, &account.owner)?
                     && !PolicyStore::load(tx, &account.owner)?.approvals.is_empty()
             );
-            Ok::<_, anyhow::Error>(
-                checks(&controller.folder_sync).request(Scope::new(&account, revision)),
-            )
+            let service = Service {
+                issuer: account.owner.issuer.clone(),
+                resource: account.owner.resource.clone(),
+            };
+            let busy = Queue::routing_ready_in(tx, &account.owner)?
+                || Queue::upload_progress_in(tx, &service, &account.owner.account_id)?.confirming;
+            let host = &controller.folder_sync;
+            let mut worker = checks(host);
+            anyhow::ensure!(host.ready.load(Ordering::Acquire));
+            let scope = Scope::new(&account, revision);
+            if busy || worker.syncing(&scope) {
+                return Ok(None);
+            }
+            // A dispatch can hold account admission during a busy check.
+            // Acquire it only to admit a new request, then check the account again.
+            let _admission = controller.account_admission.try_lock()?;
+            anyhow::ensure!(
+                controller.account_generation.load(Ordering::Acquire) == account.generation
+            );
+            Ok::<_, anyhow::Error>(worker.request(scope, false))
         })
         .await
         .map_err(|_| "Could not start a sync check. Try again.")?;
-    host.wake.notify_one();
-    notify(&app);
+    if id.is_some() {
+        host.wake.notify_one();
+        notify(&app);
+    }
     Ok(id)
 }
 
@@ -538,96 +843,5 @@ impl Drop for UploadActivity {
 mod integration_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn scope() -> Scope {
-        Scope {
-            owner: PolicyOwner {
-                resource: "https://cloud.example.test".into(),
-                issuer: "https://cloud.example.test".into(),
-                account_id: "account".into(),
-            },
-            grant: Binding {
-                account_id: "account".into(),
-                destination_id: "personal".into(),
-                grant_id: "grant".into(),
-                grant_expires_at: 1,
-            },
-            generation: 1,
-            revision: 1,
-        }
-    }
-
-    #[test]
-    fn a_manual_check_waits_for_the_next_pass_and_coalesces_by_revision() {
-        let scope = scope();
-        let mut checks = Checks::default();
-        let old_pass = checks.start(scope.clone());
-        let id = checks.request(scope.clone());
-        assert_eq!(checks.request(scope.clone()), id);
-        checks.finish(scope.clone(), old_pass, true, None);
-        assert!(checks.check.as_ref().unwrap().1.phase == CheckPhase::Requested);
-        let next = checks.start(scope.clone());
-        assert_eq!(next, Some(id));
-        assert!(checks.check.as_ref().unwrap().1.phase == CheckPhase::Running);
-
-        let replacement = Scope {
-            revision: 2,
-            ..scope.clone()
-        };
-        let replacement_id = checks.request(replacement.clone());
-        assert_ne!(replacement_id, id);
-        checks.finish(scope, next, true, None);
-        assert!(checks.check.as_ref().unwrap().1.phase == CheckPhase::Requested);
-        let next = checks.start(replacement.clone());
-        checks.finish(
-            replacement.clone(),
-            next,
-            true,
-            Some(CheckResult {
-                coverage_pending: true,
-                coverage_gaps: [CoverageGap::UnknownActivity].into(),
-                sessions_left: 1,
-            }),
-        );
-        checks.start(replacement.clone());
-        checks.finish(replacement, None, true, None);
-        let check = checks.check.unwrap().1;
-        assert!(check.phase == CheckPhase::Finished);
-        let result = check.result.unwrap();
-        assert!(result.coverage_pending);
-        assert!(result.coverage_gaps.contains(&CoverageGap::UnknownActivity));
-        assert_eq!(result.sessions_left, 1);
-    }
-
-    #[test]
-    fn a_failed_or_interrupted_scan_replaces_the_previous_success() {
-        let scope = scope();
-        let mut checks = Checks::default();
-        assert!(checks.last_scan_for(&scope).is_none());
-
-        checks.start(scope.clone());
-        checks.finish(scope.clone(), None, true, None);
-        assert!(checks.last_scan_for(&scope).unwrap().succeeded);
-
-        let next_revision = Scope {
-            revision: 2,
-            ..scope.clone()
-        };
-        assert!(checks.last_scan_for(&next_revision).is_none());
-
-        checks.start(scope.clone());
-        checks.finish(scope.clone(), None, false, None);
-        assert!(!checks.last_scan_for(&scope).unwrap().succeeded);
-
-        checks.start(scope.clone());
-        checks.finish(scope.clone(), None, true, None);
-        assert!(checks.last_scan_for(&scope).unwrap().succeeded);
-
-        checks.start(scope.clone());
-        checks.reset();
-        assert!(!checks.last_scan_for(&scope).unwrap().succeeded);
-        assert!(checks.scanning.is_none());
-    }
-}
+#[path = "tests/status_tests.rs"]
+mod tests;

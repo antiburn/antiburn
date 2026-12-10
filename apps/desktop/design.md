@@ -1083,13 +1083,16 @@ Notes for what isn't expressible as a token:
   Keep the standard separation between groups.
 - **Cloud folder settings**: Use the same folder editor as onboarding. Keep
   saved folders visible while the app rechecks status and workspace access.
-  Show one short sync status above the editor. Report known uploads as a lower
-  bound while discovery runs. Show exact remaining counts and bytes only when
-  the worker supplies them. Show `Up to date` only after the worker reports
-  complete coverage and no remaining work. Offer a retry when the first read
-  or a refresh fails. Keep the upload switch separate from folder consent.
+  Show one short sync status above the editor. Put sessions uploaded before
+  sessions left. Use a lower bound for remaining work while discovery runs.
+  Show exact remaining counts and bytes only when the worker supplies them.
+  Show `Up to date` only after the worker reports complete coverage and no
+  remaining work. Offer a retry when the first read or a refresh fails. Keep
+  the upload switch separate from folder consent.
   Show the switch only after approval and when it can change the setting.
   Keep refresh, sync and folder actions in place during a background read.
+  Disable **Sync now** and label it **Syncing..** during both automatic and
+  manual syncs. Keep manual check results below the live status.
 - **CLI settings pane** — present the CLI as an internal runtime managed by antiburn.
   Add the purpose-led pane description: “Helps antiburn share check findings with
   your coding agents.” The card explains automatic management by antiburn.

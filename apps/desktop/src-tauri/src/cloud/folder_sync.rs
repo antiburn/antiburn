@@ -59,6 +59,7 @@ pub(super) struct Host {
     sequence: AtomicU64,
     status_sequence: AtomicU64,
     checks: std::sync::Mutex<status::Checks>,
+    status_wake: tokio::sync::Notify,
     uploads: std::sync::Mutex<BTreeMap<u64, status::ActiveUpload>>,
     wake: Notify,
 }
@@ -113,6 +114,7 @@ impl Host {
             sequence: AtomicU64::new(0),
             status_sequence: AtomicU64::new(0),
             checks: std::sync::Mutex::default(),
+            status_wake: tokio::sync::Notify::new(),
             uploads: std::sync::Mutex::default(),
             wake: Notify::new(),
         }

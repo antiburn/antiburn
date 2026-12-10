@@ -3,8 +3,8 @@
 use crate::{
     policy::PolicyError,
     queue::{
-        Delivery, DeliveryState, DispatchGuard, Queue, QueueError, Schedule, Work, WorkerOwner,
-        now_ms,
+        AcceptedSource, Delivery, DeliveryState, DispatchGuard, Queue, QueueError, Schedule, Work,
+        WorkerOwner, now_ms,
     },
 };
 use antiburn_cloud_capture::{
@@ -12,6 +12,7 @@ use antiburn_cloud_capture::{
     Error as CaptureError, FinalizationReplay, Limits, ProjectSelection, QueueEntry, SpoolClaim,
     Transport, TransportError,
 };
+use rusqlite::Transaction;
 use std::{
     cell::Cell,
     collections::BTreeMap,
@@ -32,6 +33,24 @@ const QUEUE_RECHECK: Duration = Duration::from_secs(60);
 /// Register a provider for each supported source format. An optional
 /// replacement adapter still has to prove the native identity and source scope.
 pub type Providers = BTreeMap<CaptureSourceKind, Arc<dyn CaptureProvider>>;
+
+/// Observe actual delivery claims in the same queue snapshot used to admit them.
+/// The callback must be short and must not open another queue transaction.
+pub trait SyncObserver: Send + Sync + 'static {
+    /// Start activity for a due delivery before its worker lane runs.
+    fn claim(
+        &self,
+        tx: &Transaction<'_>,
+        delivery: &Delivery,
+        preparing: bool,
+    ) -> Option<Box<dyn DeliveryActivity>>;
+}
+
+/// Track one owed delivery until its worker turn and checkpoint finish.
+pub trait DeliveryActivity: Send + Sync {
+    /// Report verified acceptance and whether the source still owes another delivery.
+    fn accepted(&self, source: AcceptedSource);
+}
 
 /// Supply current host access and one short-lived protocol adapter per claim.
 /// Methods run on a bounded blocking worker. Implementors must recheck live
@@ -128,6 +147,7 @@ impl From<PolicyError> for RuntimeError {
 pub struct Runtime<T> {
     queue: Queue,
     worker: Arc<Worker<T>>,
+    observer: Option<Arc<dyn SyncObserver>>,
 }
 
 struct Worker<T> {
@@ -142,6 +162,7 @@ enum Outcome {
     Saved {
         entry: Box<QueueEntry>,
         backoff: bool,
+        observed_acceptance: bool,
     },
     Released,
     Stale(Box<Delivery>),
@@ -153,7 +174,11 @@ enum Outcome {
 }
 
 type LaneResult = (String, Outcome, u32, Option<RetryWait>);
-type LaneJobs = JoinSet<Result<LaneResult, RuntimeError>>;
+type ObservedLaneResult = (
+    Result<LaneResult, RuntimeError>,
+    Option<Box<dyn DeliveryActivity>>,
+);
+type LaneJobs = JoinSet<ObservedLaneResult>;
 
 impl<T: TransportFactory> Runtime<T> {
     /// Take the existing exclusive spool lock before starting the worker. The
@@ -184,6 +209,7 @@ impl<T: TransportFactory> Runtime<T> {
         queue.recover_observations().await?;
         Ok(Self {
             queue: queue.clone(),
+            observer: None,
             worker: Arc::new(Worker {
                 queue,
                 owner: WorkerOwner {
@@ -195,6 +221,12 @@ impl<T: TransportFactory> Runtime<T> {
                 transport,
             }),
         })
+    }
+
+    /// Attach an observer before the worker starts.
+    pub fn with_observer(mut self, observer: Arc<dyn SyncObserver>) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// Dispatch while the stop signal is false. Closing or setting the signal
@@ -211,6 +243,7 @@ impl<T: TransportFactory> Runtime<T> {
         let mut fallback = Instant::now() + QUEUE_RECHECK;
         let mut expiry: Option<i64> = None;
         let mut expiry_notified_through_ms = now_ms();
+        let mut previous_activity = None;
         let mut result = async {
             while !stopped(&stop) {
                 if Instant::now() >= fallback {
@@ -259,6 +292,7 @@ impl<T: TransportFactory> Runtime<T> {
                             ],
                             expiry_notified_through_ms,
                             self.worker.owner.clone(),
+                            self.observer.clone(),
                         )
                         .await?
                 };
@@ -276,6 +310,8 @@ impl<T: TransportFactory> Runtime<T> {
                     transfer_ids.push(work.delivery.identity.capture_id.clone());
                     self.spawn_lane(&mut transfers, work)?;
                 }
+                // Keep activity across immediately ready turns of the same delivery.
+                previous_activity.take();
                 expiry = schedule.expires_at_ms;
                 let now = now_ms();
                 let expiry_due = expiry.is_some_and(|deadline| deadline <= now);
@@ -303,13 +339,17 @@ impl<T: TransportFactory> Runtime<T> {
                     Some(result) = exports.join_next() => {
                         export_id.clear();
                         check_capacity = true;
-                        self.checkpoint(result.map_err(|_| RuntimeError::WorkerStopped)??).await?;
+                        let (result, activity) = result.map_err(|_| RuntimeError::WorkerStopped)?;
+                        self.checkpoint(result?, activity.as_deref()).await?;
+                        previous_activity = activity;
                     }
                     Some(result) = transfers.join_next() => {
-                        let result = result.map_err(|_| RuntimeError::WorkerStopped)??;
+                        let (result, activity) = result.map_err(|_| RuntimeError::WorkerStopped)?;
+                        let result = result?;
                         transfer_ids.retain(|id| id != &result.0);
                         check_capacity |= matches!(result.1, Outcome::Released);
-                        self.checkpoint(result).await?;
+                        self.checkpoint(result, activity.as_deref()).await?;
+                        previous_activity = activity;
                     }
                     _ = self.queue.wake.notified() => { check_policy = true; }
                     _ = tokio::time::sleep_until(deadline) => {}
@@ -322,8 +362,10 @@ impl<T: TransportFactory> Runtime<T> {
         for lane in [&mut exports, &mut transfers] {
             while let Some(joined) = lane.join_next().await {
                 let checkpoint = match joined {
-                    Ok(Ok(outcome)) => self.checkpoint(outcome).await,
-                    Ok(Err(error)) => Err(error),
+                    Ok((Ok(outcome), activity)) => {
+                        self.checkpoint(outcome, activity.as_deref()).await
+                    }
+                    Ok((Err(error), _)) => Err(error),
                     Err(_) => Err(RuntimeError::WorkerStopped),
                 };
                 result = result.and(checkpoint);
@@ -372,8 +414,9 @@ impl<T: TransportFactory> Runtime<T> {
 
     /// Keep filesystem checks and protocol checkpoints off the Tokio pool
     /// used by its streamed file bodies. The caller already owns a lane slot.
-    fn spawn_lane(&self, lane: &mut LaneJobs, work: Work) -> Result<(), RuntimeError> {
+    fn spawn_lane(&self, lane: &mut LaneJobs, mut work: Work) -> Result<(), RuntimeError> {
         let worker = self.worker.clone();
+        let activity = work.activity.take();
         let handle = tokio::runtime::Handle::current();
         let (send, receive) = oneshot::channel();
         std::thread::Builder::new()
@@ -384,13 +427,19 @@ impl<T: TransportFactory> Runtime<T> {
                 let _ = send.send(result);
             })
             .map_err(|_| RuntimeError::WorkerStopped)?;
-        lane.spawn(async move { receive.await.map_err(|_| RuntimeError::WorkerStopped)? });
+        lane.spawn(async move {
+            (
+                receive.await.unwrap_or(Err(RuntimeError::WorkerStopped)),
+                activity,
+            )
+        });
         Ok(())
     }
 
     async fn checkpoint(
         &self,
         (id, outcome, failures, wait): LaneResult,
+        activity: Option<&dyn DeliveryActivity>,
     ) -> Result<(), RuntimeError> {
         let owner = self.worker.owner.clone();
         let service_wait = match wait {
@@ -404,15 +453,30 @@ impl<T: TransportFactory> Runtime<T> {
             None => None,
         };
         match outcome {
-            Outcome::Saved { entry, backoff } => {
+            Outcome::Saved {
+                entry,
+                backoff,
+                observed_acceptance,
+            } => {
                 let delay = if backoff {
                     retry_delay(failures)
                 } else {
                     Duration::ZERO
                 };
-                self.queue
-                    .save_entry(*entry, delay, service_wait, backoff, owner)
+                let completed = self
+                    .queue
+                    .save_entry(
+                        *entry,
+                        delay,
+                        service_wait,
+                        backoff,
+                        owner,
+                        activity.map(|_| observed_acceptance),
+                    )
                     .await?;
+                if let (Some(activity), Some(source)) = (activity, completed) {
+                    activity.accepted(source);
+                }
             }
             Outcome::Stale(delivery) => self.queue.mark_stale(*delivery, owner).await?,
             Outcome::Blocked => self.queue.mark_blocked(&id, owner).await?,
@@ -695,7 +759,15 @@ impl<T: TransportFactory> Worker<T> {
             }
         };
         let progress = step.uploaded_chunk.is_some() || transfer_progressed(&saved, &step.entry);
-        Ok(saved_outcome(step.entry, !progress))
+        // A fresh receipt can cover reused bytes. A plan that already reports
+        // acceptance before our finalization has no new upload to credit.
+        let observed_acceptance = step.entry.state == CaptureState::Accepted
+            && (step.entry.completion_submitted || saved.state == CaptureState::AwaitingIntegrity);
+        Ok(Outcome::Saved {
+            entry: Box::new(step.entry),
+            backoff: !progress,
+            observed_acceptance,
+        })
     }
 
     /// Probe only the original request. Keep uncertain bytes until a verified
@@ -846,6 +918,7 @@ fn saved_outcome(entry: QueueEntry, backoff: bool) -> Outcome {
     Outcome::Saved {
         entry: Box::new(entry),
         backoff,
+        observed_acceptance: false,
     }
 }
 

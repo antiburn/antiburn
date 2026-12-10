@@ -57,9 +57,57 @@ async fn counts_each_active_session_once_and_keeps_scheduled_work_in_the_total()
             let progress = Queue::upload_progress_in(tx, &service, &owner.account_id)?;
             assert_eq!(progress.retrying, 2);
             assert_eq!(progress.awaiting_confirmation, 0);
+            assert!(!progress.waiting_for_cloud);
+            tx.execute(
+                "INSERT INTO sync_pending_integrity (capture_id) VALUES ('send-personal')",
+                [],
+            )?;
+            let progress = Queue::upload_progress_in(tx, &service, &owner.account_id)?;
+            assert_eq!(progress.awaiting_confirmation, 1);
+            assert!(progress.confirming);
+            assert!(!progress.waiting_for_cloud);
+            tx.execute(
+                "INSERT INTO sync_delivery_retries (capture_id, ready_at_ms)
+                 VALUES ('retry-personal', CAST(unixepoch('subsec') * 1000 AS INTEGER) + 4000)",
+                [],
+            )?;
+            assert!(!Queue::upload_progress_in(tx, &service, &owner.account_id)?.waiting_for_cloud);
+            tx.execute(
+                "UPDATE sync_delivery_retries SET ready_at_ms = 9223372036854775807
+                 WHERE capture_id = 'retry-personal'",
+                [],
+            )?;
+            let progress = Queue::upload_progress_in(tx, &service, &owner.account_id)?;
+            assert!(progress.waiting_for_cloud);
+            assert!(progress.confirming);
             let total = Queue::outstanding_in(tx, &service, &owner.account_id)?;
             assert_eq!(total.uploads, 6);
             assert_eq!(total.sessions, 3);
+            tx.execute(
+                "UPDATE sync_deliveries SET failures = 1, ready_at_ms = 9223372036854775807
+                 WHERE capture_id = 'send-personal'",
+                [],
+            )?;
+            assert!(Queue::upload_progress_in(tx, &service, &owner.account_id)?.confirming);
+            tx.execute(
+                "INSERT INTO sync_delivery_retries (capture_id, ready_at_ms)
+                 VALUES ('send-personal', 9223372036854775807)",
+                [],
+            )?;
+            let progress = Queue::upload_progress_in(tx, &service, &owner.account_id)?;
+            assert_eq!(progress.awaiting_confirmation, 1);
+            assert!(!progress.confirming);
+            tx.execute_batch(
+                "DELETE FROM sync_delivery_retries WHERE capture_id = 'send-personal';
+                 INSERT INTO sync_destination_retries (issuer, resource, account_id, destination_id, ready_at_ms)
+                 VALUES ('issuer', 'resource', 'account', 'personal', 9223372036854775807);",
+            )?;
+            assert!(!Queue::upload_progress_in(tx, &service, &owner.account_id)?.confirming);
+            tx.execute(
+                "INSERT INTO sync_pending_integrity (capture_id) VALUES ('send-team')",
+                [],
+            )?;
+            assert!(Queue::upload_progress_in(tx, &service, &owner.account_id)?.confirming);
             Ok::<_, anyhow::Error>(())
         })
         .await

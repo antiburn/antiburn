@@ -214,6 +214,7 @@ async fn delivery_wait_survives_selection_refresh_and_revocation() {
             wait,
             true,
             owner.clone(),
+            None,
         )
         .await
         .unwrap();
@@ -221,7 +222,14 @@ async fn delivery_wait_survives_selection_refresh_and_revocation() {
 
     let queue = Queue::open(path).await.unwrap();
     let schedule = queue
-        .schedule(true, None, Default::default(), now_ms(), owner.clone())
+        .schedule(
+            true,
+            None,
+            Default::default(),
+            now_ms(),
+            owner.clone(),
+            None,
+        )
         .await
         .unwrap();
     assert!(schedule.export.is_none());
@@ -240,7 +248,7 @@ async fn delivery_wait_survives_selection_refresh_and_revocation() {
         .await
         .unwrap();
     let schedule = queue
-        .schedule(true, None, Default::default(), now_ms(), owner)
+        .schedule(true, None, Default::default(), now_ms(), owner, None)
         .await
         .unwrap();
     assert!(schedule.export.is_none());
@@ -291,7 +299,14 @@ async fn malformed_frozen_rows_defer_without_blocking_another_delivery() {
 
     let changes = queue.subscribe_changes();
     let first = queue
-        .schedule(false, None, Default::default(), now_ms(), owner.clone())
+        .schedule(
+            false,
+            None,
+            Default::default(),
+            now_ms(),
+            owner.clone(),
+            None,
+        )
         .await
         .unwrap();
     assert!(first.transfers.is_empty());
@@ -303,7 +318,7 @@ async fn malformed_frozen_rows_defer_without_blocking_another_delivery() {
     );
 
     let next = queue
-        .schedule(false, None, Default::default(), now_ms(), owner)
+        .schedule(false, None, Default::default(), now_ms(), owner, None)
         .await
         .unwrap();
     assert_eq!(next.transfers.len(), 1);

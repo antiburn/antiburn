@@ -5,8 +5,9 @@ use antiburn_cloud_capture::{
     Error as CaptureError, Limits, ProjectSelection, QueueEntry, SourceLocator, TransportError,
 };
 use antiburn_cloud_sync::{
-    queue::{Delivery, DeliveryState, Queue, QueueError, Service},
-    runtime::{Providers, Runtime, RuntimeError},
+    policy::PolicyOwner,
+    queue::{AcceptedSource, Delivery, DeliveryState, Queue, QueueError, Service},
+    runtime::{DeliveryActivity, Providers, Runtime, RuntimeError, SyncObserver},
     transport::{Authority, HttpTransportFactory, Operation, RequestAuthorization, RequestFence},
 };
 use async_trait::async_trait;
@@ -1174,15 +1175,37 @@ async fn lost_reservation_replays_exact_request_after_restart() {
 
 #[tokio::test]
 async fn new_capture_retries_when_an_earlier_upload_releases_the_source() {
+    #[derive(Clone, Default)]
+    struct AcceptanceLog(Arc<Mutex<Vec<AcceptedSource>>>);
+
+    impl SyncObserver for AcceptanceLog {
+        fn claim(
+            &self,
+            _: &rusqlite::Transaction<'_>,
+            _: &Delivery,
+            _: bool,
+        ) -> Option<Box<dyn DeliveryActivity>> {
+            Some(Box::new(self.clone()))
+        }
+    }
+
+    impl DeliveryActivity for AcceptanceLog {
+        fn accepted(&self, source: AcceptedSource) {
+            self.0.lock().unwrap().push(source);
+        }
+    }
+
     let tree = Tree::new();
     let server = Loopback::start().await;
     server.state.lock().unwrap().refuse_first_reservation = true;
     let queue = Queue::open(tree.db_path()).await.unwrap();
     let delivery = tree.pi(&server.service, "reinstall", 1);
     queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    let log = AcceptanceLog::default();
     let (stop, worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
-            .await,
+            .await
+            .with_observer(Arc::new(log.clone())),
     );
 
     until(async || released(&queue, "reinstall").await).await;
@@ -1198,6 +1221,59 @@ async fn new_capture_retries_when_an_earlier_upload_releases_the_source() {
         .unwrap();
     assert_eq!(receipt.status.identity, delivery.identity);
     assert!(receipt.status.integrity_accepted);
+    let acceptance = {
+        let mut log = log.0.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        log.pop().unwrap()
+    };
+    assert!(acceptance.newly_uploaded && acceptance.settled());
+    assert_eq!(acceptance.source_id, delivery.identity.source_id);
+    let owner = PolicyOwner {
+        issuer: delivery.service.issuer.clone(),
+        resource: delivery.service.resource.clone(),
+        account_id: delivery.identity.account_id.clone(),
+    };
+    let mut late = delivery;
+    late.identity.capture_id = "late-team".into();
+    late.identity.destination_id = "team".into();
+    queue
+        .write::<_, QueueError>(move |tx| {
+            assert!(acceptance.is_current_in(tx, &owner)?);
+            assert_eq!(Queue::enqueue_in(tx, vec![late])?, 1);
+            let key = serde_json::to_string(&owner).unwrap();
+            let page = serde_json::json!({
+                "revision": 1,
+                "sources": ["different-source", acceptance.source_id],
+                "next_source": 1,
+            });
+            tx.execute(
+                "INSERT INTO cloud_policy_account (owner, revision) VALUES (?1, 1)",
+                [&key],
+            )?;
+            tx.execute(
+                "INSERT INTO sync_pending_source_pages (owner, root, work) VALUES (?1, 'test', ?2)",
+                rusqlite::params![key, page.to_string()],
+            )?;
+            assert!(acceptance.routing_pending_in(tx, &owner)?);
+            tx.execute(
+                "UPDATE sync_pending_source_pages SET work = json_set(work, '$.next_source', 2)",
+                [],
+            )?;
+            assert!(!acceptance.routing_pending_in(tx, &owner)?);
+            tx.execute(
+                "UPDATE sync_deliveries SET state = 'blocked' WHERE capture_id = 'late-team'",
+                [],
+            )?;
+            assert!(!acceptance.is_current_in(tx, &owner)?);
+            tx.execute(
+                "UPDATE sync_deliveries SET state = 'cancelled' WHERE capture_id = 'late-team'",
+                [],
+            )?;
+            assert!(!acceptance.is_current_in(tx, &owner)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
     let state = server.state.lock().unwrap();
     assert_eq!(state.reserves.len(), 2);
     assert_eq!(state.reserves[0], state.reserves[1]);
