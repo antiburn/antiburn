@@ -157,6 +157,9 @@ impl EvidencePage {
             validate_evidence_cursor(cursor)
                 .map_err(|_| "Cloud returned an invalid evidence continuation")?;
         }
+        if !self.content.has_valid_paths() {
+            return Err("Cloud returned invalid evidence paths".into());
+        }
         if let Some(events) = &self.events
             && events.items.iter().any(|event| {
                 args.message_id.as_deref() != Some(event.message_id.as_str())
@@ -226,26 +229,131 @@ impl EvidencePage {
 }
 
 impl Content {
-    /// A fragment page can omit IDs. Verify any message and part IDs that it carries.
-    fn matches_target(&self, message_id: &str, part_id: Option<&str>) -> bool {
-        let Some(messages) = self.document.get("messages").and_then(Value::as_array) else {
-            return true;
-        };
-        if messages.len() > 1 {
-            return false;
-        }
-        let Some(message) = messages.first() else {
-            return true;
-        };
-        if message["id"].as_str().is_some_and(|id| id != message_id) {
-            return false;
-        }
-        let (Some(expected), Some(parts)) = (part_id, message["parts"].as_array()) else {
-            return true;
-        };
-        parts.len() <= 1
-            && parts
-                .iter()
-                .all(|part| part["id"].as_str().is_none_or(|id| id == expected))
+    fn has_valid_paths(&self) -> bool {
+        self.ranges
+            .iter()
+            .map(|range| range.path.as_str())
+            .chain(self.fragments.iter().map(|fragment| fragment.path.as_str()))
+            .all(is_public_pointer)
     }
+
+    /// A selected record can omit its ID when a fragment covers that selection.
+    /// A fragment never overrides an ID that the page supplies.
+    fn matches_target(&self, message_id: &str, part_id: Option<&str>) -> bool {
+        let Ok(message) = selected_record(self.document.get("messages")) else {
+            return false;
+        };
+        let message_start = self.range_start("/messages");
+        if !self.matches_record(message, message_id, message_start, false) {
+            return false;
+        }
+        let parts = message.and_then(|message| message.get("parts"));
+        let Some(part_id) = part_id else {
+            return parts.is_none_or(|parts| {
+                parts
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().all(Value::is_object))
+            });
+        };
+        let Ok(part) = selected_record(parts) else {
+            return false;
+        };
+        self.matches_record(part, part_id, message_start, true)
+    }
+
+    fn matches_record(
+        &self,
+        record: Option<&Map<String, Value>>,
+        id: &str,
+        message_start: Option<u32>,
+        select_part: bool,
+    ) -> bool {
+        match record.and_then(|record| record.get("id")) {
+            Some(value) => value.as_str() == Some(id),
+            None => self.fragments.iter().any(|fragment| {
+                let Some(path) = fragment.path.strip_prefix("/messages/") else {
+                    return false;
+                };
+                let mut tokens = path.split('/');
+                let Some(message) = tokens.next().and_then(array_index) else {
+                    return false;
+                };
+                if message_start.is_some_and(|start| start != message) {
+                    return false;
+                }
+                match tokens.next() {
+                    None => matches!(fragment.encoding, Encoding::Json),
+                    Some("parts") => match tokens.next() {
+                        None => matches!(fragment.encoding, Encoding::Json),
+                        Some(part) => {
+                            (matches!(fragment.encoding, Encoding::Json) || tokens.next().is_some())
+                                && (!select_part
+                                    || self
+                                        .range_start(&format!("/messages/{message}/parts"))
+                                        .is_none_or(|start| array_index(part) == Some(start)))
+                        }
+                    },
+                    Some(_) => !select_part,
+                }
+            }),
+        }
+    }
+
+    fn range_start(&self, path: &str) -> Option<u32> {
+        self.ranges
+            .iter()
+            .find(|range| range.path == path)
+            .map(|range| range.start)
+    }
+}
+
+fn selected_record(slice: Option<&Value>) -> Result<Option<&Map<String, Value>>, ()> {
+    match slice {
+        None => Ok(None),
+        Some(Value::Array(records)) => match records.as_slice() {
+            [] => Ok(None),
+            [Value::Object(record)] => Ok(Some(record)),
+            _ => Err(()),
+        },
+        _ => Err(()),
+    }
+}
+
+/// Check the pointer syntax and public section. Keep keys inside public values
+/// open, since captured JSON can contain arbitrary keys.
+fn is_public_pointer(path: &str) -> bool {
+    let Some(path) = path.strip_prefix('/') else {
+        return false;
+    };
+    if !path
+        .split('~')
+        .skip(1)
+        .all(|tail| tail.starts_with(['0', '1']))
+    {
+        return false;
+    }
+    let mut tokens = path.split('/');
+    match tokens.next() {
+        Some("messages") => {
+            tokens
+                .next()
+                .is_none_or(|index| array_index(index).is_some())
+                && (tokens.next() != Some("parts")
+                    || tokens
+                        .next()
+                        .is_none_or(|index| array_index(index).is_some()))
+        }
+        Some(
+            "version" | "header" | "coverage" | "context" | "requests" | "response_cycles"
+            | "usage" | "billing" | "artifacts",
+        ) => true,
+        _ => false,
+    }
+}
+
+fn array_index(token: &str) -> Option<u32> {
+    if token.starts_with('+') || (token.starts_with('0') && token != "0") {
+        return None;
+    }
+    token.parse().ok()
 }

@@ -2270,12 +2270,171 @@ fn evidence_page() -> Value {
 }
 
 #[test]
+fn evidence_rejects_invalid_range_and_fragment_paths() {
+    for path in [
+        "",
+        "messages/0/parts/0/text",
+        "/unrecognized_section/0",
+        "/messages/first/parts/0/text",
+        "/messages/0/parts/01/text",
+        "/messages/0/parts/0/input/value/bad~2key",
+    ] {
+        for key in ["ranges", "fragments"] {
+            let mut reply = evidence_page();
+            reply["content"][key] = if key == "ranges" {
+                json!([{"path":path,"start":0}])
+            } else {
+                json!([{"path":path,"encoding":"utf8","offset_bytes":0,
+                        "data":"private-synthetic-body","complete":false}])
+            };
+            let (origin, server) = serve(http("200 OK", &reply.to_string()));
+            assert_private_error(
+                Fixture::new(&origin).run(&["get", SESSION, "--source", "cloud", "--evidence"]),
+                "invalid evidence paths",
+            );
+            assert_cloud_request(
+                server,
+                &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?view=evidence"),
+            );
+        }
+    }
+}
+
+#[test]
+fn evidence_rejects_malformed_or_unproved_selected_records() {
+    for (document, fragment_path, select_part) in [
+        (json!({}), None, false),
+        (json!({"messages":[]}), Some("/header/title"), false),
+        (json!({"messages":null}), Some("/messages/0"), false),
+        (json!({"messages":{}}), None, true),
+        (json!({"messages":[false]}), None, false),
+        (
+            json!({"messages":[{"id":true}]}),
+            Some("/messages/0"),
+            false,
+        ),
+        (
+            json!({"messages":[{"id":"other"}]}),
+            Some("/messages/0"),
+            false,
+        ),
+        (
+            json!({"messages":[{"id":"message:1"}]}),
+            Some("/messages/0/role"),
+            true,
+        ),
+        (
+            json!({"messages":[{"id":"message:1","parts":{}}]}),
+            None,
+            true,
+        ),
+        (
+            json!({"messages":[{"id":"message:1","parts":[false]}]}),
+            None,
+            true,
+        ),
+        (
+            json!({"messages":[{"id":"message:1","parts":[{"id":"other"}]}]}),
+            Some("/messages/0/parts/0"),
+            true,
+        ),
+    ] {
+        let mut reply = evidence_page();
+        reply["content"]["document"] = document;
+        if let Some(path) = fragment_path {
+            reply["content"]["fragments"] = json!([
+                {"path":path,"encoding":"json","offset_bytes":0,
+                 "data":"private-synthetic-body","complete":false}
+            ]);
+        }
+        assert_private_error(
+            read_targeted_evidence(&reply, select_part),
+            "evidence does not match the request",
+        );
+    }
+}
+
+#[test]
+fn evidence_accepts_partial_targets_with_fragments_at_the_selected_indices() {
+    let mut reply = evidence_page();
+    reply["content"]["document"] = json!({
+        "messages":[{"id":"message:1","turn_id":"turn:1","parts":[]}],
+        "coverage":{"source":"partial","projection":"partial","ordering":"presentation"}
+    });
+    reply["content"]["ranges"] = json!([
+        {"path":"/messages","start":4},
+        {"path":"/messages/4/parts","start":9}
+    ]);
+    reply["content"]["fragments"] = json!([
+        {"path":"/messages/4/parts/9/input/value/example~1key~0",
+         "encoding":"json","offset_bytes":0,"data":"{\"example\":","complete":false}
+    ]);
+    reply["continuation"] = json!("next+/=");
+    assert_eq!(read_success(read_targeted_evidence(&reply, true)), reply);
+
+    for path in [
+        "/messages/5/parts/9/input/value",
+        "/messages/4/parts/8/input/value",
+    ] {
+        reply["content"]["fragments"][0]["path"] = json!(path);
+        assert_private_error(
+            read_targeted_evidence(&reply, true),
+            "evidence does not match the request",
+        );
+    }
+
+    reply["content"]["document"]
+        .as_object_mut()
+        .unwrap()
+        .remove("messages");
+    reply["content"]["fragments"][0]["path"] = json!("/messages/4/parts/9");
+    reply["content"]["fragments"][0]["encoding"] = json!("utf8");
+    assert_private_error(
+        read_targeted_evidence(&reply, true),
+        "evidence does not match the request",
+    );
+
+    reply["content"]["fragments"][0]["path"] = json!("/messages/4");
+    reply["content"]["fragments"][0]["encoding"] = json!("json");
+    assert_eq!(read_success(read_targeted_evidence(&reply, true)), reply);
+}
+
+fn read_targeted_evidence(reply: &Value, select_part: bool) -> Output {
+    let (origin, server) = serve(http("200 OK", &reply.to_string()));
+    let mut args = vec![
+        "get",
+        SESSION,
+        "--source",
+        "cloud",
+        "--matched-revision",
+        REVISION,
+        "--message-id",
+        "message:1",
+    ];
+    let part = if select_part {
+        args.extend(["--part-id", "part:1"]);
+        "&part_id=part%3A1"
+    } else {
+        ""
+    };
+    let output = Fixture::new(&origin).run(&args);
+    assert_cloud_request(
+        server,
+        &format!(
+            "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?view=evidence&expected_revision={REVISION}&message_id=message%3A1{part}"
+        ),
+    );
+    output
+}
+
+#[test]
 fn evidence_preserves_fragment_offsets_and_opaque_continuation() {
     let mut reply = evidence_page();
     reply["content"]["document"] = json!({});
     reply["content"]["ranges"] = json!([]);
     reply["content"]["fragments"] = json!([
-        {"path":"/messages/0/parts/0/text","encoding":"utf8","offset_bytes":7,"data":"sample","complete":false}
+        {"path":"/messages/0/parts/0/text","encoding":"utf8","offset_bytes":7,"data":"café","complete":false},
+        {"path":"/messages/0/parts/1/output/0/value","encoding":"json","offset_bytes":15,"data":"\"end\"}","complete":true}
     ]);
     reply["continuation"] = json!("next+/=");
     let (origin, server) = serve(http("200 OK", &reply.to_string()));
