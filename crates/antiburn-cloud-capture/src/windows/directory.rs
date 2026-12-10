@@ -8,8 +8,8 @@ use std::mem::offset_of;
 use windows_sys::Win32::{
     Foundation::ERROR_NO_MORE_FILES,
     Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryInfo,
-        FileIdBothDirectoryRestartInfo, ReOpenFile,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY,
+        FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
     },
 };
 
@@ -150,7 +150,8 @@ impl Directory {
         Ok(self.private()?.remove(name, directory)?)
     }
 
-    /// Windows flushes file data before publication. Cleanup may replay after a crash.
+    /// File writers flush before publication. This rename API provides no
+    /// directory flush, so publication and cleanup can roll back on power loss.
     pub(crate) fn sync(&self) -> Result<()> {
         self.private()?;
         Ok(())
@@ -171,21 +172,18 @@ impl Directory {
 
     /// Open a separate directory enumeration cursor on this exact object.
     pub(crate) fn entries(&self) -> Result<Entries> {
-        // SAFETY: the handle is live. A successful call returns a new File object
-        // with its own directory enumeration position.
-        let handle = unsafe {
-            ReOpenFile(
-                self.handle().as_raw_handle(),
-                GENERIC_READ,
-                SHARE_ALL,
-                FILE_FLAG_BACKUP_SEMANTICS,
-            )
-        };
-        if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error().into());
-        }
+        // ReOpenFile requires a CreateFile handle. An empty relative name
+        // opens the directory behind our NtCreateFile handle with a new cursor.
+        let file = open_relative(
+            self.handle(),
+            &[],
+            Some(true),
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+            FILE_OPEN,
+            null_mut(),
+        )?;
         Ok(Entries {
-            file: unsafe { File::from_raw_handle(handle) },
+            file,
             buffer: [0; 2048],
             next: None,
             started: false,

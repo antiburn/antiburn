@@ -410,6 +410,8 @@ impl Spool {
                 let (mut file, pinned) = source.pin(limits)?;
                 verify_file_generation(expected_generation, std::slice::from_ref(&pinned))?;
                 if let CandidateSource::Codex(_, Some(policy)) = &candidate.source {
+                    #[cfg(windows)]
+                    let _read_pin = crate::windows::pin_source_read(&file)?;
                     crate::codex::read_header(
                         &mut file,
                         candidate.native_session_id(),
@@ -1475,6 +1477,11 @@ fn capture_claude(
     pinned: Vec<FileGeneration>,
     sections: MetadataSections,
 ) -> Result<(Vec<CapturedStream>, CaptureMetadata)> {
+    #[cfg(windows)]
+    let _read_pins = files
+        .iter()
+        .map(crate::windows::pin_source_read)
+        .collect::<Result<Vec<_>>>()?;
     let mut streams = Vec::new();
     let mut scanner =
         NativeMetadata::new(&source.native_session_id, source.native_agent_id.as_deref());
@@ -1546,6 +1553,8 @@ fn capture_header_file(
     sections: MetadataSections,
     maximum_expanded: u64,
 ) -> Result<(Vec<CapturedStream>, CaptureMetadata)> {
+    #[cfg(windows)]
+    let _read_pin = crate::windows::pin_source_read(&file)?;
     if !pinned.matches(&file)? {
         return Err(Error::SourceChanged);
     }

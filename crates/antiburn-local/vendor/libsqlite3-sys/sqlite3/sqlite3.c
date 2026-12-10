@@ -51726,7 +51726,7 @@ static int winOpen(
   int isCreate     = (flags & SQLITE_OPEN_CREATE);
   int isReadonly   = (flags & SQLITE_OPEN_READONLY);
   int isReadWrite  = (flags & SQLITE_OPEN_READWRITE);
-  int isCapture = (flags & SQLITE_OPEN_NOFOLLOW) && !(flags & SQLITE_OPEN_MAIN_DB);
+  int isCapture = (flags & SQLITE_OPEN_NOFOLLOW) && (flags & SQLITE_OPEN_WAL);
 
   /* Pager-owned WAL and journal names retain the main database URI parameters.
   ** winOpenSharedMemory passes the flag because it constructs its own name. */
@@ -64773,6 +64773,18 @@ SQLITE_PRIVATE int sqlite3PagerOpenWal(
   assert( pbOpen!=0 || (!pPager->tempFile && !pPager->pWal) );
 
   if( !pPager->tempFile && !pPager->pWal ){
+#if SQLITE_OS_WIN
+    /* The capture caller pins the main file against writes and checks that
+    ** its sidecars are absent. Do not create a WAL just for the mode header.
+    ** pagerOpenWalIfPresent still opens any WAL it finds under the DB lock. */
+    if( pbOpen && pPager->readOnly
+     && sqlite3_uri_boolean(pPager->zFilename, "antiburn_capture", 0)
+     && sqlite3_uri_boolean(pPager->zFilename, "antiburn_capture_no_wal", 0)
+    ){
+      *pbOpen = 1;
+      return SQLITE_OK;
+    }
+#endif
     if( !sqlite3PagerWalSupported(pPager) ) return SQLITE_CANTOPEN;
 
     /* Close any rollback journal previously open */

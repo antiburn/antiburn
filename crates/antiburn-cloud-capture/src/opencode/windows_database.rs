@@ -3,12 +3,12 @@
 use super::{MAX_ID_BYTES, begin_snapshot, check_deadline, sql_error};
 use crate::windows::{
     SQLITE_SIDECAR_SUFFIXES, database_file, file_identity, file_links, normalized_drive_path,
-    same_file, source_directories,
+    pin_source_read, same_file, source_directories,
 };
 use crate::{Error, Result};
 use rusqlite::{Connection, OpenFlags, config::DbConfig, ffi};
 use std::fs::File;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::ops::Deref;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -35,9 +35,10 @@ pub(crate) struct AdmittedDatabase {
 /// Close SQLite before dropping the pins that prevent name replacement.
 pub(crate) struct Snapshot {
     connection: Connection,
-    _ancestors: Vec<(PathBuf, File)>,
+    ancestors: Vec<(PathBuf, File)>,
     main: File,
     sidecars: [Option<File>; 3],
+    main_read_pin: Option<File>,
 }
 
 impl Deref for Snapshot {
@@ -107,21 +108,38 @@ impl AdmittedDatabase {
         if file_identity(main.as_raw_handle())? != self.identity {
             return Err(Error::SourceChanged);
         }
-        let sidecars = sidecars(parent, &self.filename, true)?;
+        let pinned_sidecars = sidecars(parent, &self.filename, true)?;
+        let main_read_pin = if pinned_sidecars.iter().all(Option::is_none) && has_wal_header(&main)?
+        {
+            // Without a WAL, SQLite cannot coordinate through its shared-memory
+            // locks. Only read the main file if Windows grants a no-writer pin.
+            let pin = pin_source_read(&main)?;
+            if sidecars(parent, &self.filename, true)?
+                .iter()
+                .any(Option::is_some)
+            {
+                return Err(Error::SourceChanged);
+            }
+            Some(pin)
+        } else {
+            None
+        };
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
             | OpenFlags::SQLITE_OPEN_URI;
         let connection =
-            Connection::open_with_flags(capture_uri(&path)?, flags).map_err(sql_error)?;
+            Connection::open_with_flags(capture_uri(&path, main_read_pin.is_some())?, flags)
+                .map_err(sql_error)?;
         connection
             .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
             .map_err(sql_error)?;
         let snapshot = Snapshot {
             connection,
-            _ancestors: ancestors,
+            ancestors,
             main,
-            sidecars,
+            sidecars: pinned_sidecars,
+            main_read_pin,
         };
         self.verify(Some(&snapshot))?;
         begin_snapshot(&snapshot, deadline)?;
@@ -149,7 +167,26 @@ impl AdmittedDatabase {
         if let Some(journal) = journal_handle(snapshot)? {
             verify_sidecar(journal, [&snapshot.sidecars[0], &snapshot.sidecars[2]])?;
         }
+        if snapshot.main_read_pin.is_some() {
+            let (_, parent) = snapshot.ancestors.last().ok_or(Error::InvalidSource)?;
+            if sidecars(parent, &self.filename, true)?
+                .iter()
+                .any(Option::is_some)
+            {
+                return Err(Error::SourceChanged);
+            }
+        }
         Ok(())
+    }
+}
+
+/// A clean WAL-mode database retains read version 2 after its sidecars close.
+fn has_wal_header(mut file: &File) -> Result<bool> {
+    let mut header = [0; 20];
+    match file.read_exact(&mut header) {
+        Ok(()) => Ok(header.starts_with(b"SQLite format 3\0") && header[19] == 2),
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -233,7 +270,7 @@ fn journal_handle(connection: &Connection) -> Result<Option<HANDLE>> {
 }
 
 /// Quote the Windows path as SQLite filename data, never URI parameters.
-fn capture_uri(path: &Path) -> Result<String> {
+fn capture_uri(path: &Path, checkpointed_wal: bool) -> Result<String> {
     let path = path.to_str().ok_or(Error::InvalidSource)?;
     let mut uri = String::from("file:///");
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -250,5 +287,8 @@ fn capture_uri(path: &Path) -> Result<String> {
         }
     }
     uri.push_str("?antiburn_capture=1&readonly_shm=1");
+    if checkpointed_wal {
+        uri.push_str("&antiburn_capture_no_wal=1");
+    }
     Ok(uri)
 }

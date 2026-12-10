@@ -253,6 +253,8 @@ impl Workspace {
     /// Read the current workspace file by its retained directory handle.
     fn folder(&self, limits: &Limits) -> Result<ProjectEvidence> {
         let file = self.directory.source_file("workspace.json")?;
+        #[cfg(windows)]
+        let _read_pin = crate::windows::pin_source_read(&file)?;
         let before = FileGeneration::read(&file)?;
         let maximum = limits.source_bytes.min(PROOF_BYTES);
         let mut bytes = Vec::new();
@@ -651,7 +653,8 @@ fn windows_decoded_uri_path(path: &str) -> Result<String> {
         .filter(|path| !path.contains('\\'))
         .ok_or(Error::UnsupportedSource)?;
     let decoded = path.replace('/', "\\");
-    crate::windows::normalized_drive_path(Path::new(&decoded))?
+    crate::windows::normalized_drive_path(Path::new(&decoded))
+        .map_err(|_| Error::UnsupportedSource)?
         .into_os_string()
         .into_string()
         .map_err(|_| Error::UnsupportedSource)
@@ -688,7 +691,10 @@ fn windows_workspace_uris_keep_drive_paths_and_refuse_aliases() {
         "file:///C:/work/%2e%2e/other",
         "file:///C:/work?query",
     ] {
-        assert!(folder_uri_path(uri).is_err(), "{uri}");
+        assert!(
+            matches!(folder_uri_path(uri), Err(Error::UnsupportedSource)),
+            "{uri}"
+        );
     }
 }
 

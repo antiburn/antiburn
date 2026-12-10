@@ -207,6 +207,40 @@ fn spool_excludes_a_second_executor_and_recovers_an_unpublished_marker() {
 }
 
 #[test]
+fn private_directory_enumeration_uses_independent_pinned_cursors() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("spool");
+    let root = Directory::open(&path).unwrap();
+    // Force more than one batch so two cursors cannot share a scan position.
+    let suffix = "x".repeat(160);
+    let expected: Vec<_> = (0..64)
+        .map(|index| format!("record-{index:03}-{suffix}"))
+        .collect();
+    for name in &expected {
+        root.file(name, true).unwrap();
+    }
+    fs::rename(&path, temp.path().join("original")).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("replacement"), "").unwrap();
+
+    let mut first = root.entries().unwrap();
+    let mut second = root.entries().unwrap();
+    let mut names = Vec::new();
+    for _ in &expected {
+        let name = first.next_entry().unwrap().unwrap().name;
+        assert_eq!(name, second.next_entry().unwrap().unwrap().name);
+        names.push(name);
+    }
+    names.sort();
+    assert_eq!(
+        names,
+        expected.into_iter().map(OsString::from).collect::<Vec<_>>()
+    );
+    assert!(first.next_entry().unwrap().is_none());
+    assert!(second.next_entry().unwrap().is_none());
+}
+
+#[test]
 fn directory_publishes_and_reopens_flushed_records() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("spool");

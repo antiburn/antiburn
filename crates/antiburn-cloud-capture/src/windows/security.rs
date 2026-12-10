@@ -18,9 +18,7 @@ use windows_sys::Win32::{
         OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER, TokenUser,
         WinBuiltinAdministratorsSid, WinLocalSystemSid,
     },
-    Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS, GetFileInformationByHandle,
-    },
+    Storage::FileSystem::FILE_ALL_ACCESS,
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
@@ -156,14 +154,8 @@ impl PrivatePolicy {
                 return Err(unprivate());
             }
         }
-        if !self.directory {
-            let mut info = BY_HANDLE_FILE_INFORMATION::default();
-            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if info.nNumberOfLinks != 1 {
-                return Err(unprivate());
-            }
+        if !self.directory && super::file_links(file.as_raw_handle())? != 1 {
+            return Err(unprivate());
         }
         Ok(())
     }

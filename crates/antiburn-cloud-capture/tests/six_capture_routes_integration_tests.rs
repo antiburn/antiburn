@@ -62,7 +62,7 @@ impl SyntheticTree {
     fn unrelated_selection(&self) -> ProjectSelection {
         let other = self.root.join("unrelated-project");
         fs::create_dir(&other).unwrap();
-        ProjectSelection::new(vec![other.canonicalize().unwrap()]).unwrap()
+        ProjectSelection::new(vec![other]).unwrap()
     }
 }
 

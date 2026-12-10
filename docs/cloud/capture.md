@@ -121,15 +121,14 @@ release after acceptance or cancellation. Other destinations can continue.
 HTTP 429 and server errors can extend the current delivery's retry delay with
 a `Retry-After` hint bounded to 1 to 300 seconds. These waits survive a worker restart.
 
-The macOS and Linux loopback suite checks a separate integrity receipt for each
+The standalone loopback suite checks a separate integrity receipt for each
 of eight cases: Claude Code root, Claude Code child, Codex, Pi, OpenCode V2,
 Cursor CLI, Cursor IDE inline composer, and Cursor Desktop chunked composer.
 The two Cursor composer cases use separate workspace and global stores with
 the same `CursorIdeComposer` format. These synthetic cases do not verify
 installed application stores, hosted receipts, or receipts from packaged
-Desktop builds. Windows has a capture-library cross-check only. Desktop
-sync on Windows needs native receipt and filesystem access tests before
-enablement.
+Desktop builds. Windows runs standalone capture and sync tests. The Desktop
+worker remains disabled on Windows.
 
 ```sh
 cargo nextest run --manifest-path crates/antiburn-cloud-sync/Cargo.toml --locked --features cloud
@@ -659,12 +658,12 @@ Operations stay relative to admitted directory handles, including iteration,
 creation, record replacement, and deletion. An exclusive lock admits one
 executor across processes. The Windows spool requires a fixed local drive and
 a protected ACL that grants access to the current user. It rejects reparse
-points and files with more than one hard link. Windows Desktop capture remains
-unavailable pending native tests.
+points and files with more than one hard link.
 
 Chunks and queue records are synced before publication. Record updates use
 write, file sync, and atomic rename. Unix also syncs the directory. Windows
-renames entries relative to the open directory. Before reserve, the spool
+renames entries relative to the open directory without a directory flush.
+Publication and cleanup can roll back after a power loss. Before reserve, the spool
 writes `.new-<id>/record.next`, renames the file to `record.json`, then renames
 the directory to `<id>`. On restart, it removes an unpublished directory if it
 is empty or contains only the complete initial record for that ID under either
@@ -678,8 +677,10 @@ size, 512 queue entries, and 2 GiB of spool bytes. A record cannot exceed 512 Ki
 Desktop also applies the [service's advertised whole-capture limit](desktop-contract.md#capture-limits).
 Claude, Codex, and Pi capture read
 pinned transcripts in 64 KiB blocks. Cursor CLI checks one JSONL record of at
-most 8 MiB at a time. Desktop preserves those bytes without building a canonical
-CSV or JSONL copy.
+most 8 MiB at a time. During a Windows transcript read, the capture library
+blocks data-write access to the open file. It defers the read if a writer
+already holds the file. Desktop preserves the transcript bytes without
+building a canonical CSV or JSONL copy.
 
 SQLite emits 32 KiB cell fragments in JSONL envelopes of at most 64 KiB.
 OpenCode retains up to 100,000 row IDs and checks referenced media against
@@ -940,7 +941,7 @@ cargo nextest run --manifest-path crates/antiburn-cloud-capture/Cargo.toml --fea
 CI selects this workspace for capture source and synthetic package changes. It
 checks the default library separately and enables `cloud` for Clippy and Nextest.
 The non-UTF-8 filesystem cases run on Linux, which permits those filenames.
-The Windows capture-library cross-check does not establish Desktop capture
+Windows library and standalone worker tests do not establish Desktop capture
 support. None of these checks enables Cloud in standard Desktop builds.
 
 The explicit reference writer reads only these two synthetic packages:

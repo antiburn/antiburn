@@ -34,11 +34,11 @@ use windows_sys::Win32::{
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-        FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-        FILE_TYPE_DISK, FileBasicInfo, FileDispositionInfo, FileIdInfo, FileRenameInfo,
-        GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
-        QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+        FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_TRAVERSE, FILE_TYPE_DISK, FileBasicInfo, FileDispositionInfo, FileIdInfo,
+        FileRenameInfo, GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        GetFileType, QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
     },
     System::WindowsProgramming::DRIVE_FIXED,
 };
@@ -168,8 +168,13 @@ pub(crate) fn project_directory_matches(path: &Path, folder: &Path) -> io::Resul
 /// while SQLite uses the ordinary filename to find its journals.
 pub(crate) fn source_directories(path: &Path, pin: bool) -> io::Result<Vec<(PathBuf, File)>> {
     let (mut root, names) = split_path(path)?;
-    let share = if pin { SHARE_READ_WRITE } else { SHARE_ALL };
-    let file = open_root(&root, FILE_READ_ATTRIBUTES, share)?;
+    // Attribute access alone does not take part in Windows sharing checks.
+    let (access, share) = if pin {
+        (FILE_READ_ATTRIBUTES | FILE_TRAVERSE, SHARE_READ_WRITE)
+    } else {
+        (FILE_READ_ATTRIBUTES, SHARE_ALL)
+    };
+    let file = open_root(&root, access, share)?;
     let mut directories = vec![(root.clone(), file)];
     for name in names {
         let (_, parent) = directories.last().ok_or_else(invalid_path)?;
@@ -177,7 +182,7 @@ pub(crate) fn source_directories(path: &Path, pin: bool) -> io::Result<Vec<(Path
             parent,
             &name,
             Some(true),
-            FILE_READ_ATTRIBUTES,
+            access,
             FILE_OPEN,
             null_mut(),
             share,
@@ -190,13 +195,17 @@ pub(crate) fn source_directories(path: &Path, pin: bool) -> io::Result<Vec<(Path
 
 /// Keep the exact named database file in place without reading its payload.
 pub(crate) fn database_file(parent: &File, name: &str, pin: bool) -> io::Result<File> {
-    let share = if pin { SHARE_READ_WRITE } else { SHARE_ALL };
+    let (access, share) = if pin {
+        (FILE_READ_ATTRIBUTES | FILE_READ_DATA, SHARE_READ_WRITE)
+    } else {
+        (FILE_READ_ATTRIBUTES, SHARE_ALL)
+    };
     let name = component(OsStr::new(name))?;
     let file = open_relative_with_sharing(
         parent,
         &name,
         Some(false),
-        FILE_READ_ATTRIBUTES,
+        access,
         FILE_OPEN,
         null_mut(),
         share,
@@ -205,6 +214,28 @@ pub(crate) fn database_file(parent: &File, name: &str, pin: bool) -> io::Result<
         return Err(invalid_path());
     }
     Ok(file)
+}
+
+/// Deny data-write sharing on the exact open file until the returned handle
+/// closes. An open writer or writable mapping can prevent this pin.
+pub(crate) fn pin_source_read(file: &File) -> crate::Result<File> {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+    // An empty relative name opens the exact object held by file.
+    match open_relative_with_sharing(
+        file,
+        &[],
+        Some(false),
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+        FILE_OPEN,
+        null_mut(),
+        FILE_SHARE_READ | FILE_SHARE_DELETE,
+    ) {
+        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+            Err(crate::Error::Busy)
+        }
+        result => Ok(result?),
+    }
 }
 
 fn check_disk(file: &File, directory: bool) -> io::Result<()> {
@@ -290,7 +321,11 @@ fn open_relative_with_sharing(
     let name = UNICODE_STRING {
         Length: byte_len,
         MaximumLength: byte_len,
-        Buffer: name.as_ptr().cast_mut(),
+        Buffer: if name.is_empty() {
+            null_mut()
+        } else {
+            name.as_ptr().cast_mut()
+        },
     };
     let attributes = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
@@ -611,6 +646,7 @@ impl PrivateDirectory {
 
     /// Atomically publish a flushed file under this directory handle. The
     /// caller closes the writer first and holds the shared directory lock.
+    /// Windows does not guarantee the new name survives power loss.
     pub fn replace(&self, from: &str, to: &str) -> io::Result<()> {
         match self.file(to, false) {
             Ok(_) => {}

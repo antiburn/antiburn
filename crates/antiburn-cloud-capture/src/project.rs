@@ -387,6 +387,8 @@ pub(crate) fn verify_project_directory(path: &Path) -> Result<()> {
 /// Stream local CWD evidence without retaining the full source or uploading it.
 fn scan_claude(source: &ClaudeSource, limits: &Limits) -> Result<ProjectEvidence> {
     let mut file = source.directory.source_file(&source.filename)?;
+    #[cfg(windows)]
+    let _read_pin = crate::windows::pin_source_read(&file)?;
     let before = crate::filesystem::FileGeneration::read(&file)?;
     if before.len() > limits.source_bytes {
         return Err(Error::Limit);

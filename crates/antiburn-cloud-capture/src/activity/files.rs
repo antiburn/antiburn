@@ -232,6 +232,8 @@ pub(crate) fn scan_file(
     mut inspect: impl FnMut(bool, &[u8]) -> Result<()>,
 ) -> Result<FileGeneration> {
     let mut file = open()?;
+    #[cfg(windows)]
+    let _read_pin = crate::windows::pin_source_read(&file)?;
     let before = FileGeneration::read(&file)?;
     if before.len() > limits.source_bytes {
         return Err(Error::Limit);
@@ -271,6 +273,7 @@ mod tests {
     use super::scan_file;
     use crate::{Error, Limits};
     use std::fs::{self, File, OpenOptions};
+    #[cfg(unix)]
     use std::io::Write;
     use std::time::{Duration, Instant};
 
@@ -279,17 +282,22 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("activity.jsonl");
         let next = directory.path().join("replacement.jsonl");
+        let previous = directory.path().join("previous.jsonl");
         fs::write(&path, b"{}\n").unwrap();
         fs::write(&next, b"{}\n").unwrap();
         let result = scan_file(
             || Ok(File::open(&path)?),
             &Limits::default(),
             Instant::now() + Duration::from_secs(1),
-            |_, _| Ok(fs::rename(&next, &path)?),
+            |_, _| {
+                fs::rename(&path, &previous)?;
+                Ok(fs::rename(&next, &path)?)
+            },
         );
         assert!(matches!(result, Err(Error::SourceChanged)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn reports_a_partial_record_as_changed_if_the_file_grows_during_the_scan() {
         let directory = tempfile::tempdir().unwrap();
@@ -307,5 +315,40 @@ mod tests {
             },
         );
         assert!(matches!(result, Err(Error::SourceChanged)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn defers_a_scan_with_an_open_writer_and_denies_write_opens_during_a_read() {
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("activity.jsonl");
+        fs::write(&path, b"{}\n").unwrap();
+        let writer = OpenOptions::new().write(true).open(&path).unwrap();
+        let result = scan_file(
+            || Ok(File::open(&path)?),
+            &Limits::default(),
+            Instant::now() + Duration::from_secs(5),
+            |_, _| panic!("a busy file must not be read"),
+        );
+        assert!(matches!(result, Err(Error::Busy)));
+        drop(writer);
+
+        let mut scanned = false;
+        scan_file(
+            || Ok(File::open(&path)?),
+            &Limits::default(),
+            Instant::now() + Duration::from_secs(5),
+            |_, _| {
+                let error = OpenOptions::new().write(true).open(&path).unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+                scanned = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(scanned);
+        assert!(OpenOptions::new().write(true).open(&path).is_ok());
     }
 }

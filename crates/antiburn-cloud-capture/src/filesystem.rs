@@ -118,7 +118,9 @@ impl FileGeneration {
         self.size
     }
 
-    /// A new hard link or an in-place write invalidates the pin.
+    /// Compare file identity and metadata. On Windows, hold a
+    /// `pin_source_read` handle during payload reads because timestamps can
+    /// lag writes on an open writer.
     pub(crate) fn matches(&self, file: &File) -> Result<bool> {
         match Self::read(file) {
             Ok(current) => Ok(*self == current),

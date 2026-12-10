@@ -1,5 +1,5 @@
 use super::*;
-use std::{fs, time::Duration};
+use std::{fs, fs::OpenOptions, time::Duration};
 
 #[test]
 fn reads_committed_wal_rows_without_switching_snapshots() {
@@ -87,9 +87,38 @@ fn admits_a_checkpointed_database_without_creating_sidecars() {
         .query_row("SELECT value FROM owned", [], |row| row.get(0))
         .unwrap();
     assert_eq!(value, "checkpointed");
+    assert!(OpenOptions::new().write(true).open(&path).is_err());
     for suffix in SQLITE_SIDECAR_SUFFIXES {
         assert!(!path.with_file_name(format!("store.db{suffix}")).exists());
     }
+    drop(snapshot);
+    assert!(OpenOptions::new().write(true).open(&path).is_ok());
+}
+
+#[test]
+fn normal_nofollow_temporary_databases_can_spill_to_disk() {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let database = Connection::open_with_flags("", flags).unwrap();
+    database
+        .execute_batch(
+            "PRAGMA temp_store=FILE;
+             PRAGMA main.cache_size=10;
+             CREATE TABLE entries (value BLOB);
+             WITH RECURSIVE rows(n) AS (
+               VALUES(1) UNION ALL SELECT n + 1 FROM rows WHERE n < 100
+             )
+             INSERT INTO entries SELECT zeroblob(4096) FROM rows;",
+        )
+        .unwrap();
+    assert_eq!(
+        database
+            .query_row("SELECT count(*) FROM entries", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        100
+    );
 }
 
 #[test]

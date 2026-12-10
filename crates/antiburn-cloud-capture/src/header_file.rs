@@ -75,6 +75,8 @@ impl HeaderFileSource {
         read: impl FnOnce(&mut File, &str) -> Result<ProjectEvidence>,
     ) -> Result<ProjectEvidence> {
         let (mut file, pinned) = self.pin(limits)?;
+        #[cfg(windows)]
+        let _read_pin = crate::windows::pin_source_read(&file)?;
         let evidence = read(&mut file, &self.native_session_id);
         if !pinned.matches(&file)? {
             return Err(Error::SourceChanged);

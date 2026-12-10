@@ -194,6 +194,8 @@ impl CliRoot {
         }
         let (name, directory) = matched.ok_or(Error::Io(ErrorKind::NotFound))?;
         let file = directory.source_file("meta.json")?;
+        #[cfg(windows)]
+        let _read_pin = crate::windows::pin_source_read(&file)?;
         let before = FileGeneration::read(&file)?;
         let maximum = METADATA_BYTES.min(limits.source_bytes);
         let mut bytes = Vec::new();
@@ -222,7 +224,9 @@ impl CliRoot {
             .and_then(Path::to_str)
             .ok_or(Error::UnsupportedSource)?;
         let project_key = project_key(cwd)?;
-        if self.project_key != project_key || name != crate::contract::hex(&Md5::digest(cwd)) {
+        if self.project_key != project_key
+            || name != crate::contract::hex(&Md5::digest(&metadata.cwd))
+        {
             return Err(Error::SourceChanged);
         }
         self.verify_unique_transcript(id, limits, deadline)?;
@@ -334,6 +338,8 @@ impl CliSource {
             return Err(Error::SourceChanged);
         }
         let PinnedTranscript { mut file, before } = pinned;
+        #[cfg(windows)]
+        let _read_pin = crate::windows::pin_source_read(&file)?;
         let filename = format!("{}.jsonl", self.id);
         if !before.matches(&file)? || !before.matches(&self.directory.source_file(&filename)?)? {
             return Err(Error::SourceChanged);
@@ -359,7 +365,8 @@ impl CliSource {
 fn project_key(cwd: &str) -> Result<String> {
     #[cfg(windows)]
     {
-        let path = crate::windows::normalized_drive_path(Path::new(cwd))?;
+        let path = crate::windows::normalized_drive_path(Path::new(cwd))
+            .map_err(|_| Error::UnsupportedSource)?;
         let text = path.to_str().ok_or(Error::UnsupportedSource)?;
         let (drive, relative) = text.split_once(":\\").ok_or(Error::UnsupportedSource)?;
         if relative.is_empty() {
@@ -388,7 +395,47 @@ fn drive_project_key_keeps_the_producer_shape() {
         project_key(r"\\?\C:\Users\avery\work").unwrap(),
         "C--Users-avery-work"
     );
-    assert!(project_key(r"\\server\share\work").is_err());
+    assert!(matches!(
+        project_key(r"\\server\share\work"),
+        Err(Error::UnsupportedSource)
+    ));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn recorded_drive_spelling_selects_the_chat_directory() {
+    let temporary = tempfile::tempdir().unwrap();
+    let cursor = temporary.path().join(".cursor");
+    let transcripts = cursor.join("projects/C--Users-avery-work/agent-transcripts");
+    let id = "synthetic-cli";
+    let transcript = transcripts.join(id).join(format!("{id}.jsonl"));
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(
+        transcript,
+        include_bytes!("../../../../fixtures/cloud/cursor/cli-agent.jsonl"),
+    )
+    .unwrap();
+    let cwd = "c:/Users/avery/work";
+    let workspace = crate::contract::hex(&Md5::digest(cwd));
+    let chat = cursor.join("chats").join(&workspace).join(id);
+    std::fs::create_dir_all(&chat).unwrap();
+    let mut metadata: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/cloud/cursor/cli-meta.json"
+    ))
+    .unwrap();
+    metadata["cwd"] = serde_json::json!(cwd);
+    std::fs::write(chat.join("meta.json"), metadata.to_string()).unwrap();
+
+    let source = CliRoot::open(&transcripts)
+        .unwrap()
+        .reopen(id, &Limits::default(), Instant::now() + super::SOURCE_TIME)
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.metadata.workspace, workspace);
+    assert_eq!(
+        source.metadata.project.project_path(),
+        Some(Path::new(r"C:\Users\avery\work"))
+    );
 }
 
 /// Check the observed first record and every JSONL boundary without changing bytes.
