@@ -32,6 +32,35 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri: () => true }))
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }))
 vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: vi.fn(), open: vi.fn() }))
 
+it.each(["disabled", "not_cloned"])(
+  "keeps Cloud sync available for a scanned checkout grouped with a %s checkout",
+  async (status) => {
+    const studio = projectGroup()
+    mockCloud(
+      false,
+      false,
+      {},
+      undefined,
+      [studio],
+      [
+        localStudio,
+        {
+          ...localStudio,
+          key: "other-studio",
+          repoRoot: studio.folderPaths[1]!,
+          enabled: false,
+          status,
+        },
+      ],
+    )
+    render(<SessionsStepSettings />)
+
+    const picker = await screen.findByRole("combobox", { name: studioLabel })
+    expect(within(picker).getByRole("option", { name: "Personal" })).not.toBeDisabled()
+    expect(await screen.findByRole("button", { name: /Scan .* again/ })).toBeVisible()
+  },
+)
+
 it("explains the Personal workspace requirement to a signed-in Team user", async () => {
   mockCloud(false, false)
   const { port, emit } = cloudProjectFixture()
