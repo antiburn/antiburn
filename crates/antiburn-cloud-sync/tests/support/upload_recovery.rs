@@ -318,7 +318,10 @@ async fn full_spool_waits_without_reopening_sources_and_wakes_newest_on_release(
         providers,
         HttpTransportFactory::new(
             server.service.clone(),
-            Arc::new(TestAuthority { online: true }),
+            Arc::new(TestAuthority {
+                online: true,
+                malformed_manifest_bearer: false,
+            }),
         )
         .unwrap(),
     )
@@ -393,7 +396,10 @@ async fn a_capture_that_exceeds_the_spool_budget_yields_to_a_smaller_capture() {
         providers(),
         HttpTransportFactory::new(
             server.service.clone(),
-            Arc::new(TestAuthority { online: true }),
+            Arc::new(TestAuthority {
+                online: true,
+                malformed_manifest_bearer: false,
+            }),
         )
         .unwrap(),
     )
