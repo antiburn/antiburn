@@ -211,7 +211,10 @@ os.type = () => process.env.TEST_OS;
 const spawn = childProcess.spawn;
 childProcess.spawn = (command, args, options) => {
   if (basename(command) !== "tccutil") return spawn(command, args, options);
-  return spawn(process.execPath, [join(process.env.TMPDIR, "tccutil.mjs"), command, ...args], options);
+  const child = spawn(process.execPath, [join(process.env.TMPDIR, "tccutil.mjs"), command, ...args], options);
+  if (process.env.TEST_IGNORE_TCC_SIGTERM)
+    child.once("close", (_, signal) => fs.writeFileSync(join(process.env.TMPDIR, "tcc-exit"), signal ?? "exited"));
+  return child;
 };
 // Never let a regression in how the command is started run the real tccutil.
 const spawnSync = childProcess.spawnSync;
@@ -338,6 +341,7 @@ if (service === "SystemPolicyDownloadsFolder" && env.TEST_RESTORE_DURING_TCC_RES
   fs.renameSync(env.TEST_RESTORE_DURING_TCC_RESET, env.TEST_DATA_DIRECTORY);
 if (service === env.TEST_INTERRUPT_TCC_SERVICE) {
   process.on("SIGTERM", async () => {
+    if (env.TEST_IGNORE_TCC_SIGTERM) return;
     await setTimeout(25);
     fs.writeFileSync(join(env.TMPDIR, "tcc-interrupted"), "stopped");
     process.exit(0);
@@ -1279,6 +1283,18 @@ test("macOS reset waits for an interrupted folder service and stops before the n
   assert.deepEqual(folderAccessCalls(), folderAccessCommands("dev").slice(0, 1));
   assert.equal(files.dev.some(existsSync), false);
   preserved(files.release);
+});
+
+test("macOS reset kills an interrupted folder service that ignores SIGTERM", (t) => {
+  const { home, run, folderAccessCalls } = setup(t, "Darwin");
+  const result = run(["dev"], "reset dev", {
+    TEST_INTERRUPT_TCC_SERVICE: "SystemPolicyDocumentsFolder",
+    TEST_IGNORE_TCC_SIGTERM: "1",
+  });
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Reset interrupted\./);
+  assert.equal(readFileSync(join(dirname(home), "tcc-exit"), "utf8"), "SIGKILL");
+  assert.deepEqual(folderAccessCalls(), folderAccessCommands("dev").slice(0, 1));
 });
 
 for (const [label, profile, env] of [
