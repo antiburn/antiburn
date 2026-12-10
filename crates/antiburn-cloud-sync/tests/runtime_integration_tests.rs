@@ -380,20 +380,27 @@ async fn until_checked(server: &Loopback, mut ready: impl AsyncFnMut() -> bool) 
 // Windows can briefly report unavailable storage while a worker uses the queue.
 // Retry live reads only. A persistent error must still fail the test.
 async fn read_live_queue<T, E: std::fmt::Debug + PartialEq>(
-    mut read: impl AsyncFnMut() -> Result<T, E>,
+    read: impl AsyncFnMut() -> Result<T, E>,
     unavailable: E,
 ) -> T {
+    read_live_queue_result(read, unavailable).await.unwrap()
+}
+
+async fn read_live_queue_result<T, E: PartialEq>(
+    mut read: impl AsyncFnMut() -> Result<T, E>,
+    unavailable: E,
+) -> Result<T, E> {
     if cfg!(windows) {
         for _ in 0..3 {
             match read().await {
                 Err(error) if error == unavailable => {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                result => return result.unwrap(),
+                result => return result,
             }
         }
     }
-    read().await.unwrap()
+    read().await
 }
 
 async fn live_delivery_status(queue: &Queue, id: &str) -> Option<DeliveryStatus> {
