@@ -1253,7 +1253,8 @@ fn personal_search_keeps_the_null_author_for_an_exact_filter() {
     ];
     let mut row = item(SESSION, "Sample session", None);
     row["author"] = Value::Null;
-    let page = search_page(vec![row.clone()], 20, None);
+    let mut page = search_page(vec![row.clone()], 20, None);
+    page["author_filter_applied"] = json!(true);
     let result = expect_search(
         &listener,
         &fixture,
@@ -1454,6 +1455,8 @@ fn scoped_author_activity_and_reverse_page_use_the_search_wire_contract() {
     let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
     let mut row = item(SESSION, "Supply list", None);
     row["match"] = json!({"field":"title","turn_ref":null});
+    let mut reply = search_page(vec![row.clone()], 100, None);
+    reply["author_filter_applied"] = json!(true);
     let response = expect_search(
         &listener,
         &fixture,
@@ -1474,7 +1477,7 @@ fn scoped_author_activity_and_reverse_page_use_the_search_wire_contract() {
             "100",
         ],
         json!({"view":"flat","query":"suply","active_from":"2026-11-20T00:00:00Z","active_before":"2026-11-21T00:00:00Z","author_id":THIRD,"before":"-x+/=","limit":100}),
-        search_page(vec![row.clone()], 100, None),
+        reply,
     );
     assert_eq!(response["author_filter_applied"], true);
     row.as_object_mut().unwrap().remove("source_key");
@@ -1486,15 +1489,30 @@ fn scoped_author_activity_and_reverse_page_use_the_search_wire_contract() {
         json!({"view":"flat","after":"-next","limit":20}),
         search_page(vec![], 20, None),
     );
+    let mut reply = search_page(vec![], 20, None);
+    reply["author_filter_applied"] = json!(true);
     let result = expect_search(
         &listener,
         &fixture,
         &["search", "--author-id", OTHER],
         json!({"view":"flat","author_id":OTHER,"limit":20}),
-        search_page(vec![], 20, None),
+        reply,
     );
     assert_eq!(result["author_filter_applied"], true);
     assert_eq!(result["sessions"], json!([]));
+}
+
+#[test]
+fn exact_author_requires_explicit_server_confirmation() {
+    let (origin, server) = serve(http(
+        "200 OK",
+        &search_page(vec![item(SESSION, "Synthetic", None)], 20, None).to_string(),
+    ));
+    assert_private_error(
+        Fixture::new(&origin).run(&["search", "sample", "--author-id", THIRD]),
+        "author_filter_unavailable",
+    );
+    assert_cloud_post(server, &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"));
 }
 
 #[test]
