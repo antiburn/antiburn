@@ -161,7 +161,14 @@ export async function checkInterrupt(signal) {
   signal.throwIfAborted();
 }
 
-async function visitLinux({ path, location }, fd, mount, kind, remove, signal) {
+async function visitLinux(
+  { path, location },
+  fd,
+  mount,
+  kind,
+  remove,
+  signal,
+) {
   if (remove) await checkInterrupt(signal);
   const entry = fs.fstatSync(fd, { bigint: true });
   if (kind && (kind === "directory" ? !entry.isDirectory() : !entry.isFile()))
@@ -298,8 +305,13 @@ function checkStatus(status, target, remove) {
   }
 }
 
-/** Walk the selected paths in order. Wait for the macOS helper to exit after an interrupt. */
-export async function walkTargets(targets, remove, signal) {
+/** Walk paths in order. Only the macOS shallow check skips children. */
+export async function walkTargets(
+  targets,
+  remove,
+  signal,
+  { shallow = false } = {},
+) {
   if (targets.length === 0) return [];
   if (process.platform === "darwin") {
     signal.throwIfAborted();
@@ -342,7 +354,9 @@ export async function walkTargets(targets, remove, signal) {
       child.once("close", (status) =>
         done(failed || status !== 0 ? null : stdout),
       );
-      child.stdin.end(`${source}\nwalkTargets(remove: ${remove})\n`);
+      child.stdin.end(
+        `${source}\nwalkTargets(remove: ${remove}, shallow: ${shallow})\n`,
+      );
     });
     await checkInterrupt(signal);
     if (output === null)
