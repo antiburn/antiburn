@@ -21,6 +21,7 @@ const macosFolderServices = [
   "SystemPolicyDesktopFolder",
   "SystemPolicyDownloadsFolder",
 ];
+const folderServiceStopGraceMs = 500;
 const missingBundleRecovery =
   "Open the matching bundled app once, then quit it before retrying.";
 const macosTerminals = new Map([
@@ -399,9 +400,10 @@ async function resetMacosFolderAccess(id, signal) {
     await checkInterrupt(signal);
     checkAppClosed();
     const timeout = AbortSignal.timeout(10_000);
+    const stopService = AbortSignal.any([signal, timeout]);
     const child = spawn("/usr/bin/tccutil", ["reset", service, id], {
       stdio: ["ignore", "ignore", "pipe"],
-      signal: AbortSignal.any([signal, timeout]),
+      signal: stopService,
     });
     let stderr = "";
     child.stderr.setEncoding("utf8");
@@ -410,13 +412,25 @@ async function resetMacosFolderAccess(id, signal) {
     });
     const result = await new Promise((done) => {
       let error;
+      let killTimer;
+      const allowGracePeriod = () => {
+        killTimer = setTimeout(() => {
+          // A child can ignore SIGTERM. Check for exit before escalating.
+          if (child.exitCode === null && child.signalCode === null)
+            child.kill("SIGKILL");
+        }, folderServiceStopGraceMs);
+      };
       child.on("error", (failure) => {
         error = failure;
       });
+      if (stopService.aborted) allowGracePeriod();
+      else stopService.addEventListener("abort", allowGracePeriod, { once: true });
       // Wait for the command to stop even if cancellation emits an error first.
-      child.once("close", (status, terminated) =>
-        done({ status, terminated, error }),
-      );
+      child.once("close", (status, terminated) => {
+        clearTimeout(killTimer);
+        stopService.removeEventListener("abort", allowGracePeriod);
+        done({ status, terminated, error });
+      });
     });
     signal.throwIfAborted();
     if (result.status !== 0 || result.error) {
