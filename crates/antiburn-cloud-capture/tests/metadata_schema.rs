@@ -581,6 +581,37 @@ fn maintained_examples_have_valid_structure_and_exact_evidence_bindings() {
 }
 
 #[test]
+fn session_title_fixtures_bind_both_observed_states() {
+    let key = "antiburn.session-title.v1";
+    let validator = validator();
+    for (fixture, title) in [
+        (
+            include_str!("../../../fixtures/cloud/session-title/recorded.json"),
+            json!("Update the trail map"),
+        ),
+        (
+            include_str!("../../../fixtures/cloud/session-title/cleared.json"),
+            Value::Null,
+        ),
+    ] {
+        let section: Value = serde_json::from_str(fixture).unwrap();
+        assert_eq!(section["schema"], key);
+        assert_eq!(section["data"]["title"], title);
+        assert!(serde_json::to_vec(&section).unwrap().len() <= 4096);
+        let mut capture = metadata("codex", "CodexJsonl");
+        capture["native_session_id"] = json!("synthetic-title-session");
+        assert_eq!(
+            section["data"]["native_session_id"],
+            capture["native_session_id"]
+        );
+        capture["sections"][key] = section;
+        validator.validate(&capture).unwrap();
+        let parsed: CaptureMetadata = serde_json::from_value(capture).unwrap();
+        validate_section_bindings(&parsed.sections, &[]).unwrap();
+    }
+}
+
+#[test]
 fn existing_reference_metadata_validates_without_rewriting_fixture_bytes() {
     let mut bytes = Vec::new();
     GzDecoder::new(
