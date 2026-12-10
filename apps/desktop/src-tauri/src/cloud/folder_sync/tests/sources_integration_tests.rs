@@ -334,7 +334,13 @@ fn pi_journal(root: &Path, name: &str, id: &str, cwd: &Path) -> PathBuf {
     fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     let header = serde_json::json!({"type":"session", "id":id, "version":3, "cwd":cwd,
         "timestamp":"2026-01-01T00:00:00Z"});
-    let call = r#"{"type":"message","id":"assistant","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","id":"call","arguments":{"command":"git remote -v"}}]}}"#;
+    let call = serde_json::json!({
+        "type": "message", "id": "assistant", "parentId": null, "cwd": cwd,
+        "timestamp": "2026-01-01T00:00:01Z",
+        "message": {"role": "assistant", "content": [
+            {"type": "toolCall", "name": "bash", "id": "call", "arguments": {"command": "git remote -v"}}
+        ]}
+    });
     let result = r#"{"type":"message","id":"result","parentId":"assistant","timestamp":"2026-01-01T00:00:02Z","message":{"role":"toolResult","toolCallId":"call","toolName":"bash","isError":false,"content":[{"type":"text","text":"origin\thttps://github.com/synthetic/project.git (fetch)\n"}]}}"#;
     fs::write(&transcript, format!("{header}\n{call}\n{result}\n")).unwrap();
     transcript

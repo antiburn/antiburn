@@ -102,7 +102,11 @@ struct Text {
 enum Action {
     Git(GitAction),
     PullRequest(String),
-    Write { path: PathBuf, success: String },
+    Write {
+        path: PathBuf,
+        target: String,
+        success: String,
+    },
 }
 
 struct Call {
@@ -194,7 +198,7 @@ fn recorded_path(path: &str) -> Option<PathBuf> {
         .map(Path::to_owned)
 }
 
-fn write_path(cwd: &Path, path: &str) -> Option<PathBuf> {
+fn write_path(cwd: Option<&Path>, path: &str) -> Option<PathBuf> {
     if path.is_empty()
         || path.len() > MAX_PATH_BYTES
         || path.starts_with(['@', '~'])
@@ -207,7 +211,11 @@ fn write_path(cwd: &Path, path: &str) -> Option<PathBuf> {
         Some(relative) => relative,
         None => path,
     };
-    let full = cwd.join(path);
+    let full = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        cwd?.join(path)
+    };
     recorded_path(full.to_str()?).filter(|path| path.file_name().is_some())
 }
 
@@ -262,7 +270,10 @@ impl Journal {
         let message: Message<'_> = parse_object(message.get()).ok_or(Error::InvalidSource)?;
         match message.role.as_str() {
             "assistant" => {
-                self.inspect_calls(&id, message.content)?;
+                // A resumed session can use a new directory without rewriting
+                // its header. Use only a CWD recorded with this call batch.
+                let cwd = entry.cwd.as_deref().map(Path::new);
+                self.inspect_calls(&id, cwd, message.content)?;
                 self.call_batch = Some(id);
             }
             "toolResult" => self.inspect_result(id, message)?,
@@ -277,7 +288,12 @@ impl Journal {
     }
 
     /// Retain all call IDs so a second call cannot borrow another call's result.
-    fn inspect_calls(&mut self, entry_id: &str, content: Option<&RawValue>) -> Result<()> {
+    fn inspect_calls(
+        &mut self,
+        entry_id: &str,
+        cwd: Option<&Path>,
+        content: Option<&RawValue>,
+    ) -> Result<()> {
         let content = content.ok_or(Error::InvalidSource)?;
         let blocks: Vec<Block<'_>> =
             serde_json::from_str(content.get()).map_err(|_| Error::InvalidSource)?;
@@ -301,9 +317,13 @@ impl Journal {
             }
             let action = block
                 .arguments
-                .and_then(|args| parse_action(&self.cwd, &name, args));
+                .and_then(|args| parse_action(cwd, &name, args));
             let action_bytes = match &action {
-                Some(Action::Write { path, success }) => path.as_os_str().len() + success.len(),
+                Some(Action::Write {
+                    path,
+                    target,
+                    success,
+                }) => path.as_os_str().len() + target.len() + success.len(),
                 Some(Action::Git(GitAction::Fetch(url)) | Action::PullRequest(url)) => url.len(),
                 _ => 0,
             };
@@ -369,10 +389,16 @@ impl Journal {
                 self.repository_actions
                     .push(RepositoryActionTarget::PullRequest { url, tool });
             }
-            Action::Write { path, success }
-                if text(result.content).as_deref() == Some(&success) =>
-            {
-                self.successful_writes.push(SuccessfulWrite { path, tool });
+            Action::Write {
+                path,
+                target,
+                success,
+            } if text(result.content).as_deref() == Some(&success) => {
+                self.successful_writes.push(SuccessfulWrite {
+                    path,
+                    tool,
+                    recorded_target: Some(target),
+                });
             }
             _ => {}
         }
@@ -400,6 +426,7 @@ impl Journal {
                     self.origin = Some(RecordedGitOrigin {
                         fetch_url: url.to_owned(),
                         tool,
+                        recorded_cwd: Some(self.cwd.clone()),
                     });
                 }
             }
@@ -408,13 +435,15 @@ impl Journal {
     }
 }
 
-fn parse_action(cwd: &Path, name: &str, args: &RawValue) -> Option<Action> {
+fn parse_action(cwd: Option<&Path>, name: &str, args: &RawValue) -> Option<Action> {
     match name {
         "bash" => {
             let args: BashInput = parse_object(args.get())?;
-            git::action(&args.command).map(Action::Git).or_else(|| {
-                pull_request_url(&args.command).map(|url| Action::PullRequest(url.into()))
-            })
+            match git::action(&args.command) {
+                Some(GitAction::ReadRemotes) if cwd.is_none() => None,
+                Some(action) => Some(Action::Git(action)),
+                None => pull_request_url(&args.command).map(|url| Action::PullRequest(url.into())),
+            }
         }
         "write" => {
             let args: WriteInput = parse_object(args.get())?;
@@ -425,7 +454,11 @@ fn parse_action(cwd: &Path, name: &str, args: &RawValue) -> Option<Action> {
                 args.content.encode_utf16().count(),
                 args.path
             );
-            Some(Action::Write { path, success })
+            Some(Action::Write {
+                path,
+                target: args.path,
+                success,
+            })
         }
         "edit" => {
             let args: EditInput<'_> = parse_object(args.get())?;
@@ -443,7 +476,11 @@ fn parse_action(cwd: &Path, name: &str, args: &RawValue) -> Option<Action> {
                 args.edits.len(),
                 args.path
             );
-            Some(Action::Write { path, success })
+            Some(Action::Write {
+                path,
+                target: args.path,
+                success,
+            })
         }
         _ => None,
     }

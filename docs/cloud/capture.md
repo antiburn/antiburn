@@ -119,16 +119,21 @@ cancellation. Resume keeps the saved approval dates, capture IDs, and spool byte
 When no saved approval survives, the worker stops content dispatch and removes
 the delivery from the owed counts. It keeps the original reservation and spool
 bytes until it can save a verified receipt or confirmed cancellation. An
+unresolved delivery that started export blocks replacements for the same
+activity and destination. A verified receipt prevents a replacement. Confirmed
+cancellation allows the queue to check current approvals again. An
 interrupted export with staged bytes uses the same recovery. It cannot create a
 replacement reservation from the new source.
 The HTTP worker records possible manifest dispatch after authorization and
-before the first poll. A process stop between those steps leaves dispatch
-uncertain. If the worker proves it never polled the request, it preserves the
-saved proof that the manifest was not sent.
+request validation, before the first poll. A process stop between the record
+and the first poll leaves dispatch uncertain. If the worker proves it never
+polled the request, it preserves the saved proof that the manifest was not sent.
 If a manifest may have reached the service, the worker needs the verified plan
 ID to reconcile that capture. If revocation happens before the plan reply is
 saved, it retains the bytes. The public routes do not provide a read-only plan
 lookup without the plan ID.
+After revocation, a status conflict can permit cancellation under the exact
+saved reservation and plan. A newer unverified attempt cannot supply a receipt.
 
 An HTTP 403 from the capture API saves a 60 to 300 second wait for new claims
 at the same service, account, and destination. It does not block local spool
@@ -159,7 +164,8 @@ and the exact result for an earlier call in the same call batch. See the
 shapes. The worker accepts these repository routes:
 
 - Observed origin requires a successful `bash` call for exactly
-  `git remote -v` and complete output with one fetch URL for `origin`.
+  `git remote -v`, a call CWD that matches the session header, and complete
+  output with one fetch URL for `origin`.
 - A repository fetch requires a successful `git fetch <url>` with an explicit
   supported endpoint. The URL identifies the requested repository.
 - A GitHub pull request requires the exact command
@@ -174,10 +180,10 @@ result of a fresh read before export. A fetch target or a pull request URL
 does not establish the checkout's origin.
 
 The library can extract a built-in `write` or `edit` target when the bound
-result gives its exact success message. A relative target uses the header's
-recorded CWD. This gives a lexical path but cannot prove which directory the
-write reached at the time. A present-day access check cannot supply that
-proof. The worker withholds write-only uploads until the provider can prove
+result gives its exact success message. A relative target also needs a CWD
+recorded with the call batch that matches the session header. This gives a
+lexical path but cannot prove which directory the write reached at the time.
+The worker withholds write-only uploads until the provider can prove
 historical directory identity.
 
 ## Source ownership and capture

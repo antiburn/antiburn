@@ -45,6 +45,7 @@ pub struct State {
     pub part_grant_requires_renewal: bool,
     pub defer_first_finalization: bool,
     pub renewals: usize,
+    pub attempt: Option<(&'static str, &'static str)>,
     pub refuse_cancel: bool,
     pub cancellations: Vec<String>,
     pub confirmed_cancellations: Vec<String>,
@@ -233,7 +234,7 @@ async fn write_response(
     stream: &mut TcpStream,
     status: &str,
     body: &impl Serialize,
-    attempt_expires_at: Option<&str>,
+    attempt: Option<(&str, String)>,
     retry_after: Option<&str>,
 ) {
     let body = if status == "204 No Content" {
@@ -245,11 +246,12 @@ async fn write_response(
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n",
         body.len()
     );
-    if let Some(expiry) = attempt_expires_at {
+    if let Some((id, expiry)) = attempt {
         write!(
             headers,
-            "Antiburn-Upload-Attempt: 00000000-0000-4000-8000-000000000042\r\nAntiburn-Upload-Expires-At: {expiry}\r\n"
-        ).unwrap();
+            "Antiburn-Upload-Attempt: {id}\r\nAntiburn-Upload-Expires-At: {expiry}\r\n"
+        )
+        .unwrap();
     }
     if let Some(delay) = retry_after {
         write!(headers, "Retry-After: {delay}\r\n").unwrap();
@@ -314,7 +316,7 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                 return;
             }
         }
-        let (response, release, expiry) = {
+        let (response, release, attempt) = {
             let mut state = shared.lock().unwrap();
             let expiry = if request.target.ends_with("/part-urls")
                 || request.target.ends_with("/finalize")
@@ -335,13 +337,18 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                         None
                     }
                 });
-            (api_request(request, origin, &mut state), release, expiry)
+            let response = api_request(request, origin, &mut state);
+            let attempt = state
+                .attempt
+                .map(|(id, expiry)| (id, expiry.to_owned()))
+                .or_else(|| expiry.map(|expiry| ("00000000-0000-4000-8000-000000000042", expiry)));
+            (response, release, attempt)
         };
         if let Some(release) = release {
             release.acquire().await.unwrap().forget();
         }
         if let Some((status, body)) = response {
-            write_response(&mut stream, status, &body, expiry.as_deref(), None).await;
+            write_response(&mut stream, status, &body, attempt, None).await;
         }
     }
 }

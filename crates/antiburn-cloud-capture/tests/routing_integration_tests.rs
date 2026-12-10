@@ -57,6 +57,11 @@ impl Journal {
         self.message(json!({ "role": "assistant", "content": calls }));
     }
 
+    fn calls_with_cwd(&mut self, calls: Vec<Value>) {
+        self.calls(calls);
+        self.entries.last_mut().unwrap()["cwd"] = json!(self.cwd);
+    }
+
     fn result(&mut self, name: &str, id: &str, success: bool, text: &str, details: Value) {
         self.message(json!({
             "role": "toolResult", "toolName": name, "toolCallId": id, "isError": !success,
@@ -78,7 +83,7 @@ impl Journal {
     }
 
     fn remotes(&mut self, id: &str, output: &str) {
-        self.calls(vec![bash(id, "git remote -v")]);
+        self.calls_with_cwd(vec![bash(id, "git remote -v")]);
         self.result("bash", id, true, output, json!({}));
     }
 }
@@ -152,7 +157,7 @@ fn rejects_duplicate_missing_and_conflicting_origin_outputs() {
     ] {
         let mut journal = Journal::new();
         journal.remotes("first", REMOTES);
-        journal.calls(vec![bash("second", "git remote -v")]);
+        journal.calls_with_cwd(vec![bash("second", "git remote -v")]);
         journal.result("bash", "second", true, &second, details);
         let evidence = journal
             .write()
@@ -286,7 +291,7 @@ fn write_and_edit_require_an_exact_success_and_keep_consent_separate() {
     let other = journal.cwd.parent().unwrap().join("other");
     fs::create_dir(&other).unwrap();
     let absolute = other.join("edited.rs");
-    journal.calls(vec![
+    journal.calls_with_cwd(vec![
         call(
             "write",
             "write",
@@ -408,6 +413,44 @@ fn write_and_edit_require_an_exact_success_and_keep_consent_separate() {
 }
 
 #[test]
+fn a_header_cwd_does_not_establish_the_tool_directory() {
+    let mut journal = Journal::new();
+    let target = journal.cwd.join("absolute.rs");
+    journal.calls(vec![
+        bash("origin", "git remote -v"),
+        call(
+            "write",
+            "relative",
+            json!({"path": "relative.rs", "content": "a"}),
+        ),
+        call("write", "absolute", json!({"path": target, "content": "a"})),
+    ]);
+    journal.result("bash", "origin", true, REMOTES, json!({}));
+    journal.result(
+        "write",
+        "relative",
+        true,
+        "Successfully wrote 1 bytes to relative.rs",
+        Value::Null,
+    );
+    journal.result(
+        "write",
+        "absolute",
+        true,
+        &format!("Successfully wrote 1 bytes to {}", target.display()),
+        Value::Null,
+    );
+    let evidence = journal
+        .write()
+        .routing_evidence(&Limits::default())
+        .unwrap()
+        .unwrap();
+    assert!(evidence.git_origin.is_none());
+    assert_eq!(evidence.successful_writes.len(), 1);
+    assert_eq!(evidence.successful_writes[0].path, target);
+}
+
+#[test]
 fn incomplete_or_ambiguous_journals_do_not_prove_routing() {
     let mut journal = Journal::new();
     journal.remotes("call", REMOTES);
@@ -446,7 +489,7 @@ fn incomplete_or_ambiguous_journals_do_not_prove_routing() {
 #[test]
 fn a_delayed_result_cannot_cross_an_assistant_batch() {
     let mut journal = Journal::new();
-    journal.calls(vec![bash("old-call", "git remote -v")]);
+    journal.calls_with_cwd(vec![bash("old-call", "git remote -v")]);
     journal.calls(vec![call(
         "read",
         "new-call",
