@@ -2533,6 +2533,16 @@ impl Store {
         tx.execute("DELETE FROM opencode_v2_capture", [])?;
         tx.execute("DELETE FROM opencode_v2_selection", [])?;
         tx.execute("DELETE FROM opencode_legacy_database_key", [])?;
+        // Clear bindings even when this build cannot create Cloud tables.
+        let has_cloud_bindings: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+             WHERE type = 'table' AND name = 'cloud_session_observation_binding')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_cloud_bindings {
+            tx.execute("DELETE FROM cloud_session_observation_binding", [])?;
+        }
         let sessions = tx.execute("DELETE FROM session", [])?;
         native_tool_results::clear_local_data_in(&tx)?;
         Store::clear_burn_check_session_data_in(&tx)?;
