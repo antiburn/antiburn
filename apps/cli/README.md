@@ -158,10 +158,11 @@ unreadable database gives an error on stderr and a non-zero exit code.
 Local session commands do not write logs or check state or make network requests.
 
 `get` reads the source for the exact local identity. In the native environment,
-it supports indexed Claude Code, Codex CLI, Pi, and Cursor CLI JSONL files up to
-16 MiB. If the index has no format for one of these files, the CLI uses its
-recorded agent and `.jsonl` extension. Claude Desktop entries without a
-transcript and inline Claude fork records are unsupported.
+it supports Claude Code, Codex CLI, Pi, and Cursor CLI transcripts indexed as
+JSONL files up to 16 MiB. If a file row has no format, the CLI uses its
+recorded agent and `.jsonl` extension. The CLI cannot read inline rows, which
+include Claude Desktop manifests without transcripts, Claude fork records,
+and Cursor transcripts with metadata added by Desktop.
 
 The CLI also supports indexed OpenCode V2 SQLite sessions with a verified
 database path and fingerprint. If Desktop's fingerprint is missing or no longer
