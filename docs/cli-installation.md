@@ -140,6 +140,7 @@ outside the agent's skills directory to use the shared one.
 
 The generated skill uses the canonical
 [`apps/cli/skills/antiburn/SKILL.md`](../apps/cli/skills/antiburn/SKILL.md) body.
+Use it to find and cite evidence from local or Cloud sessions.
 Only its name and command binding differ. The command names the absolute internal
 CLI and passes `--config <debug-data>/cli/tools/config.json`. This config binds
 `ai.antiburn.desktop.debug` and `antiburn-debug.sqlite3` under the debug data
