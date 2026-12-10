@@ -16,6 +16,9 @@ fn upgraded_store_caps_sessions_and_preserves_provider_usage_retention() {
         let original = Store::open(directory.path()).unwrap();
         {
             let connection = original.lock();
+            connection
+                .execute_batch("DROP TABLE opencode_legacy_database_key; DROP INDEX opencode_v2_selection_native_id;")
+                .unwrap();
             connection.pragma_update(None, "user_version", 97).unwrap();
             connection
                 .execute(

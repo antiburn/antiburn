@@ -1,14 +1,14 @@
 //! Common metadata sections for file and SQLite native captures.
 //!
 //! Sections add bounded producer claims without changing native stream bytes.
-//! Their data accepts any JSON value. Unknown envelope fields survive decoding,
+//! Their data accepts JSON values. Unknown envelope fields survive decoding,
 //! but cannot replace reserved fields or grant access to another source.
 //! [`crate::CaptureMetadata::stable_fingerprint`] includes section content except
 //! for typed observation times. Keep the full envelope frozen during retries.
 //!
 //! Decode sidecars as [`crate::CaptureMetadata`]. The typed section decoder keeps
-//! object keys literal; generic `serde_json::Value` decoding can treat library
-//! marker keys as type tags.
+//! number marker keys literal. The raw JSON decoder rejects its reserved
+//! `RawValue` key.
 
 use crate::contract::{digest, encode_bounded, safe_id};
 use crate::{CapturedStream, Error, Result};
@@ -311,7 +311,7 @@ pub fn validate_sections(sections: &MetadataSections) -> Result<()> {
         validate_section(section)?;
     }
     let bytes = encode_bounded(sections, SECTIONS_BYTES)?;
-    let raw = serde_json::from_slice(&bytes)?;
+    let raw = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidMetadata)?;
     // The full fingerprint decoder also counts the enclosing metadata object.
     decode_raw_value(raw, 1).map_err(|_| Error::Limit)?;
     Ok(())

@@ -781,7 +781,7 @@ async fn fixture_service_responds_while_the_test_thread_is_blocked() {
 
 #[tokio::test]
 async fn admitted_database_path_selects_the_matching_baseline_with_duplicate_session_ids() {
-    let fixture = Fixture::new().await;
+    let mut fixture = Fixture::new().await;
     let other_path = fixture._directory.path().join("other.db");
     let other = open_database(&other_path, 40);
     for (database, text) in [
@@ -797,12 +797,26 @@ async fn admitted_database_path_selects_the_matching_baseline_with_duplicate_ses
         .to_string();
         database.execute("INSERT INTO session_message VALUES ('stored-step', 'ses_v2', 'assistant', 0, 1000, 1001, ?1)", [data]).unwrap();
     }
-    let selected = admitted_record(&other_path, &other);
+    let scoped_record = |path: &std::path::Path, database: &rusqlite::Connection| {
+        let mut record = admitted_record(path, database);
+        let binding = admitted_source(&record).unwrap();
+        record.key = binding.session_key("ses_v2");
+        record.source_label =
+            crate::store::selected_source::opencode_v2_source_label(&record.key.session_id);
+        record
+    };
+    let unselected = scoped_record(&fixture.host.database, &fixture.database);
+    let selected = scoped_record(&other_path, &other);
+    fixture
+        .runtime
+        .store
+        .delete_session(&SessionKey::new("native", "opencode", "ses_v2"))
+        .unwrap();
     fixture
         .runtime
         .store
         .upsert_sessions(
-            std::slice::from_ref(&selected),
+            &[selected.clone(), unselected.clone()],
             &crate::agents::evidence_cohort(),
         )
         .unwrap();
@@ -812,6 +826,8 @@ async fn admitted_database_path_selects_the_matching_baseline_with_duplicate_ses
     assert_eq!(sources.len(), 1);
     assert_eq!(sources[0].1, other_path);
     assert_eq!(sources[0].0.cwd, Some("/repo".into()));
+    // The registration's process has only the selected database open.
+    fixture.database = rusqlite::Connection::open_in_memory().unwrap();
     let driver = fixture.start(timing());
     wait_for(|| fixture.lease().is_some()).await;
     let baseline: Option<u64> = fixture
@@ -865,6 +881,15 @@ async fn admitted_database_path_selects_the_matching_baseline_with_duplicate_ses
     assert_eq!(
         results[0].result.content.as_deref(),
         Some("selected live result")
+    );
+    assert_eq!(results[0].result.session_id, "ses_v2");
+    assert!(
+        fixture
+            .runtime
+            .store
+            .native_tool_results_current(&unselected.key)
+            .unwrap()
+            .is_empty()
     );
     assert_eq!(fixture.service.feeds.load(Ordering::SeqCst), 1);
     fixture.stop(driver).await;

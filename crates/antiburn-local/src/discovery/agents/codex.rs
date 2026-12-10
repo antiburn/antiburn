@@ -9,10 +9,12 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::discovery::file_pages::{FilePages, is_jsonl};
 use crate::discovery::scanner::{self, AgentKind, TitleSource};
 use crate::discovery::{
-    AgentExplorer, DirectSessionSource, ResolvedTitle, SessionLog, SessionSource, SurfacePaths,
-    TitleLookupKind, WatchRoot, extract_json_string_field, home_dir, recent_files_with_exts,
+    AgentExplorer, DirectSessionSource, DiscoveryBatch, ResolvedTitle, SessionLog, SessionSource,
+    SurfacePaths, TitleLookupKind, WatchRoot, extract_json_string_field, home_dir,
+    recent_files_with_exts,
 };
 use async_trait::async_trait;
 use rusqlite::{Connection, OpenFlags, params};
@@ -41,53 +43,29 @@ pub struct CodexExplorer;
 
 #[async_trait]
 impl AgentExplorer for CodexExplorer {
-    async fn discover_recent(&self, now: i64, since_secs: i64) -> Vec<SessionLog> {
-        let dirs = match home_dir() {
-            Some(home) => {
-                let codex_home = std::env::var("CODEX_HOME").ok().map(PathBuf::from);
-                log_dirs_in_windowed(&home, codex_home.as_deref(), now, since_secs).await
-            }
-            None => Vec::new(),
-        };
-        // Spawned sub-agents are ordinary rollouts in this same tree. Drop them
-        // so they never surface as top-level sessions or upload (Claude gets
-        // this for free via its `subagents/` subdir). Empty set → no-op in the
-        // common no-sub-agent case.
-        //
-        // Note: `locate_session_source` also resolves ids through this method,
-        // so a thread that is itself a sub-agent can't be resolved here. That's
-        // correct for a leaf child (reached via `locate_subagent_source`), but
-        // means a *nested* orchestrator (a child that also spawns its own
-        // children) won't resolve as a parent — its roster would be empty.
-        // Codex's default `max_depth` is 1 (no such middle nodes), and our
-        // roster is one-level like Claude's, so this is a known limitation, not
-        // a regression for the shipping case.
-        let excluded_thread_ids = super::codex_subagents::top_level_excluded_thread_ids().await;
-        recent_files_with_exts(&dirs, now, since_secs, &["jsonl"])
-            .await
-            .into_iter()
-            .filter(|file| !is_excluded_subagent(&file.path, &excluded_thread_ids))
-            .map(|file| SessionLog {
-                agent_type: AgentKind::Codex,
-                source: SessionSource::File(file.path),
-                updated_at: Some(file.mtime_epoch),
-                environment: Default::default(),
-            })
-            .collect()
+    async fn discover_recent(&self, _now: i64, _since_secs: i64) -> Vec<SessionLog> {
+        let (pages, matches) = native_session_pages(native_store_roots()).await;
+        pages.collect(AgentKind::Codex, matches).await
+    }
+
+    async fn discover_recent_batches(
+        &self,
+        agent: AgentKind,
+        _now: i64,
+        _since_secs: i64,
+        batch_size: usize,
+        sender: tokio::sync::mpsc::Sender<DiscoveryBatch>,
+    ) {
+        let (pages, matches) = native_session_pages(native_store_roots()).await;
+        pages.send(agent, batch_size, matches, sender).await;
     }
 
     /// Owns `~/.codex/**` plus `CODEX_HOME` overrides that still nest under
     /// `.codex/sessions/`. Bounded fragments avoid false hits like
     /// `.codex_backup` or `notes.codex.md`.
     ///
-    /// Substring → `surface_paths` bucket:
-    /// - `/.codex/`           → shared CLI + IDE extension tree
-    /// - `.codex/sessions/`   → shared CLI + IDE extension tree
-    ///
-    /// Path alone is insufficient: the Codex VS Code / JetBrains extension
-    /// writes into the same `~/.codex/sessions/**` tree as the CLI. Surface
-    /// is disambiguated by the `session_meta.source` content marker, not by
-    /// path. See `session_surface_label` below.
+    /// Path alone cannot distinguish Codex CLI from the IDE extension.
+    /// `session_surface_label` reads the `session_meta.source` field.
     fn owns_path(&self, path_lower: &str) -> bool {
         path_lower.contains("/.codex/") || path_lower.contains(".codex/sessions/")
     }
@@ -220,6 +198,33 @@ impl AgentExplorer for CodexExplorer {
     async fn subagent_label(&self, path: &Path) -> String {
         super::codex_subagents::subagent_label(path).await
     }
+}
+
+fn native_store_roots() -> Vec<PathBuf> {
+    home_dir().map_or_else(Vec::new, |home| {
+        let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+        codex_session_roots(&home, codex_home.as_deref())
+    })
+}
+
+async fn native_session_pages(
+    roots: Vec<PathBuf>,
+) -> (FilePages, impl Fn(&Path) -> bool + Send + Sync + 'static) {
+    let mut exclusions = Vec::new();
+    for root in &roots {
+        if let Some(state) = codex_state_path(root) {
+            let ids = super::codex_subagents::top_level_excluded_thread_ids_in(&[state]).await;
+            exclusions.push((root.clone(), ids));
+        }
+    }
+    let matches = move |path: &Path| {
+        is_jsonl(path)
+            && !exclusions
+                .iter()
+                .any(|(root, ids)| path.starts_with(root) && is_excluded_subagent(path, ids))
+    };
+    // A resumed thread can have recent activity in an old folder or file.
+    (FilePages::new(roots, 0, 16), matches)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -712,10 +717,7 @@ async fn collect_dirs_with_jsonl(root: &Path, results: &mut Vec<PathBuf>) {
     results.extend(found);
 }
 
-/// The blocking core of [`collect_dirs_with_jsonl`]: a full, unwindowed walk
-/// from `root`, collecting every directory that directly holds a `.jsonl`
-/// file. Also the fallback a windowed walk uses below a directory whose name
-/// does not parse as its expected date component.
+/// Collect directories that directly hold a `.jsonl` file.
 fn collect_dirs_with_jsonl_blocking(root: &Path, found: &mut Vec<PathBuf>) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -751,139 +753,6 @@ fn list_dir_jsonl_split(dir: &Path) -> (Vec<PathBuf>, bool) {
         }
     }
     (subdirs, has_jsonl)
-}
-
-/// The `sessions` roots discovery walks for `discover_recent`, pruned to the
-/// `YYYY/MM/DD` date directories that can hold activity within `[now -
-/// since_secs, now]`. A date component that does not parse as its expected
-/// part (year, month, or day) falls back to a full, unpruned walk below it,
-/// so an irregular tree is never silently skipped.
-async fn log_dirs_in_windowed(
-    home: &Path,
-    codex_home: Option<&Path>,
-    now: i64,
-    since_secs: i64,
-) -> Vec<PathBuf> {
-    let session_roots = codex_session_roots(home, codex_home);
-    let window = date_window(now, since_secs);
-    let mut dirs = Vec::new();
-    for root in &session_roots {
-        collect_dirs_with_jsonl_in_window(root, window, &mut dirs).await;
-    }
-    dirs.sort();
-    dirs.dedup();
-    dirs
-}
-
-/// The inclusive calendar-day range a `YYYY/MM/DD` directory name must fall
-/// in to be walked, with a one-day margin on each side for drift between the
-/// directory's local-time name and this window's UTC boundary. `None` when
-/// either boundary's date cannot be computed, so the caller falls back to an
-/// unpruned walk rather than risk excluding a real directory.
-fn date_window(now: i64, since_secs: i64) -> Option<(time::Date, time::Date)> {
-    let latest = epoch_to_date(now)?;
-    let earliest = epoch_to_date(now.saturating_sub(since_secs.max(0)))?;
-    Some((
-        earliest.previous_day().unwrap_or(earliest),
-        latest.next_day().unwrap_or(latest),
-    ))
-}
-
-fn epoch_to_date(epoch_secs: i64) -> Option<time::Date> {
-    time::OffsetDateTime::from_unix_timestamp(epoch_secs)
-        .ok()
-        .map(|dt| dt.date())
-}
-
-async fn collect_dirs_with_jsonl_in_window(
-    root: &Path,
-    window: Option<(time::Date, time::Date)>,
-    results: &mut Vec<PathBuf>,
-) {
-    let root = root.to_path_buf();
-    let found = tokio::task::spawn_blocking(move || {
-        let mut found = Vec::new();
-        match window {
-            Some(window) => collect_date_pruned_dirs_blocking(&root, window, &mut found),
-            None => collect_dirs_with_jsonl_blocking(&root, &mut found),
-        }
-        found
-    })
-    .await
-    .unwrap_or_default();
-    results.extend(found);
-}
-
-/// Walk the `sessions` root, pruning whole `YYYY/MM/DD` directories outside
-/// `window`. Each level is read once; a directory that directly holds a
-/// `.jsonl` file at the year or month level (an irregular layout) is still
-/// collected, matching the unwindowed walk.
-fn collect_date_pruned_dirs_blocking(
-    root: &Path,
-    window: (time::Date, time::Date),
-    found: &mut Vec<PathBuf>,
-) {
-    let (year_dirs, has_jsonl) = list_dir_jsonl_split(root);
-    if has_jsonl {
-        found.push(root.to_path_buf());
-    }
-    for year_dir in year_dirs {
-        match dir_name_as::<i32>(&year_dir) {
-            Some(year) => walk_codex_month_dirs(&year_dir, year, window, found),
-            None => collect_dirs_with_jsonl_blocking(&year_dir, found),
-        }
-    }
-}
-
-fn walk_codex_month_dirs(
-    year_dir: &Path,
-    year: i32,
-    window: (time::Date, time::Date),
-    found: &mut Vec<PathBuf>,
-) {
-    let (month_dirs, has_jsonl) = list_dir_jsonl_split(year_dir);
-    if has_jsonl {
-        found.push(year_dir.to_path_buf());
-    }
-    for month_dir in month_dirs {
-        match dir_name_as::<u8>(&month_dir).and_then(|m| time::Month::try_from(m).ok()) {
-            Some(month) => walk_codex_day_dirs(&month_dir, year, month, window, found),
-            None => collect_dirs_with_jsonl_blocking(&month_dir, found),
-        }
-    }
-}
-
-fn walk_codex_day_dirs(
-    month_dir: &Path,
-    year: i32,
-    month: time::Month,
-    window: (time::Date, time::Date),
-    found: &mut Vec<PathBuf>,
-) {
-    let (day_dirs, has_jsonl) = list_dir_jsonl_split(month_dir);
-    if has_jsonl {
-        found.push(month_dir.to_path_buf());
-    }
-    for day_dir in day_dirs {
-        let date = dir_name_as::<u8>(&day_dir)
-            .and_then(|day| time::Date::from_calendar_date(year, month, day).ok());
-        match date {
-            // A real calendar date outside the window is pruned: never
-            // listed, so a session under it is never opened for this pass.
-            Some(date) if date < window.0 || date > window.1 => {}
-            Some(_) => collect_dirs_with_jsonl_blocking(&day_dir, found),
-            // Not a real calendar date (or not numeric): keep the old,
-            // unpruned behaviour rather than guess.
-            None => collect_dirs_with_jsonl_blocking(&day_dir, found),
-        }
-    }
-}
-
-/// Parse a directory's file name as `T`, rejecting anything that is not
-/// purely numeric (so a name like `2026-backup` falls back rather than
-/// silently parsing a prefix).
-fn dir_name_as<T: std::str::FromStr>(path: &Path) -> Option<T> {
-    path.file_name()?.to_str()?.parse::<T>().ok()
 }
 
 async fn indexed_session_title_in(
@@ -1565,121 +1434,29 @@ mod tests {
         assert_eq!(result[0], day);
     }
 
-    /// D7: a day directory at the earliest edge of the window, with a
-    /// session inside it, is still discovered. The pruning margin must not
-    /// cut off real activity at the boundary.
-    ///
-    /// Serialised because it mutates the `HOME` env var.
     #[tokio::test]
-    #[serial_test::serial]
-    async fn a_day_directory_at_the_window_edge_is_still_discovered() {
+    async fn file_pages_include_resumed_threads_in_old_day_directories() {
         let home = TempDir::new().unwrap();
-        let prev_home = std::env::var_os("HOME");
-        // SAFETY: serialised via `serial_test::serial`; no other test
-        // thread can observe the partial env state.
-        unsafe {
-            std::env::set_var("HOME", home.path());
-        }
-
-        let now = 1_800_000_000i64;
-        let since_secs = 14 * 86_400i64;
-        let earliest_date = time::OffsetDateTime::from_unix_timestamp(now - since_secs)
-            .unwrap()
-            .date();
-        let day_dir = home
-            .path()
-            .join(".codex")
-            .join("sessions")
-            .join(format!("{:04}", earliest_date.year()))
-            .join(format!("{:02}", earliest_date.month() as u8))
-            .join(format!("{:02}", earliest_date.day()));
+        let roots = codex_session_roots(home.path(), None);
+        let day_dir = roots[0].join("2020/02/01");
         tokio::fs::create_dir_all(&day_dir).await.unwrap();
-        let session_path = day_dir.join("rollout-edge-session.jsonl");
-        tokio::fs::write(
-            &session_path,
-            r#"{"type":"session_meta","payload":{"id":"edge-session"}}"#,
-        )
-        .await
-        .unwrap();
-        crate::discovery::set_file_mtime(&session_path, now);
+        let now = 1_800_000_000;
+        let since_secs = 30 * 86_400;
+        let cutoff = now - since_secs;
+        let resumed = day_dir.join("rollout-resumed.jsonl");
+        let idle = day_dir.join("rollout-idle.jsonl");
+        tokio::fs::write(&resumed, "{}").await.unwrap();
+        tokio::fs::write(&idle, "{}").await.unwrap();
+        crate::discovery::set_file_mtime(&resumed, cutoff);
+        crate::discovery::set_file_mtime(&idle, cutoff - 1);
 
-        let logs = CodexExplorer.discover_recent(now, since_secs).await;
-
-        // SAFETY: restore HOME within the serialised section.
-        unsafe {
-            match prev_home {
-                Some(h) => std::env::set_var("HOME", h),
-                None => std::env::remove_var("HOME"),
-            }
-        }
-
-        assert!(
-            logs.iter().any(
-                |log| matches!(&log.source, SessionSource::File(path) if path == &session_path)
-            ),
-            "a session at the window edge must still be discovered"
-        );
-    }
-
-    /// D7: a day directory well outside the window is pruned before its
-    /// entries are even listed, so a session under it is never opened for
-    /// a head read.
-    ///
-    /// Serialised because it mutates the `HOME` env var.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn an_old_quiet_day_directory_is_pruned_and_never_opened() {
-        let home = TempDir::new().unwrap();
-        let prev_home = std::env::var_os("HOME");
-        // SAFETY: serialised via `serial_test::serial`; no other test
-        // thread can observe the partial env state.
-        unsafe {
-            std::env::set_var("HOME", home.path());
-        }
-
-        let now = 1_800_000_000i64;
-        let since_secs = 14 * 86_400i64;
-        let old_epoch = now - since_secs - 5 * 86_400;
-        let old_date = time::OffsetDateTime::from_unix_timestamp(old_epoch)
-            .unwrap()
-            .date();
-        let day_dir = home
-            .path()
-            .join(".codex")
-            .join("sessions")
-            .join(format!("{:04}", old_date.year()))
-            .join(format!("{:02}", old_date.month() as u8))
-            .join(format!("{:02}", old_date.day()));
-        tokio::fs::create_dir_all(&day_dir).await.unwrap();
-        let session_path = day_dir.join("rollout-old-session.jsonl");
-        tokio::fs::write(
-            &session_path,
-            r#"{"type":"session_meta","payload":{"id":"old-session"}}"#,
-        )
-        .await
-        .unwrap();
-        crate::discovery::set_file_mtime(&session_path, old_epoch);
-        crate::discovery::track_head_reads(&session_path);
-
-        let logs = CodexExplorer.discover_recent(now, since_secs).await;
-
-        // SAFETY: restore HOME within the serialised section.
-        unsafe {
-            match prev_home {
-                Some(h) => std::env::set_var("HOME", h),
-                None => std::env::remove_var("HOME"),
-            }
-        }
-
-        assert!(
-            logs.is_empty(),
-            "an old, quiet day directory must be pruned before any file is listed"
-        );
-        assert_eq!(
-            crate::discovery::take_tracked_head_reads(&session_path),
-            0,
-            "a pruned session must never be opened for a head read"
-        );
+        let (pages, matches) = native_session_pages(roots).await;
+        let logs = pages.collect(AgentKind::Codex, matches).await;
+        assert_eq!(logs.len(), 2);
+        assert!(logs.iter().any(|log| {
+            matches!(&log.source, SessionSource::File(path) if path == &idle)
+                && log.updated_at == Some(cutoff - 1)
+        }));
     }
 
     #[test]

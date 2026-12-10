@@ -366,8 +366,16 @@ async fn admission_uses_the_parsed_file_session_id_without_a_recoverable_filenam
     // stems always supply a fallback ID, even when no vendor ID is present.
     source.source = SessionSource::File(PathBuf::from(std::path::MAIN_SEPARATOR_STR));
     assert_eq!(recovered_id(&source), None);
-    let outcome =
-        describe_one_with_activity(source.clone(), home.path(), None, None, None, Some(read)).await;
+    let outcome = describe_one_with_activity(
+        source.clone(),
+        home.path(),
+        None,
+        None,
+        None,
+        Some(read),
+        None,
+    )
+    .await;
     let DescribeOutcome::Session(row) = outcome else {
         panic!("the cached read supplies the parsed session identity")
     };

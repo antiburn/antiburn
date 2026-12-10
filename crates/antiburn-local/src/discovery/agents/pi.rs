@@ -13,29 +13,39 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::discovery::file_pages::{FilePages, is_jsonl};
 use crate::discovery::scanner::AgentKind;
 use crate::discovery::{
-    AgentExplorer, SessionLog, SessionSource, SurfacePaths, WatchRoot, env_path_when_real_home,
-    home_dir, recent_files_with_exts,
+    AgentExplorer, DirectSessionSource, DiscoveryBatch, SessionLog, SurfacePaths, WatchRoot,
+    env_path_when_real_home, home_dir,
 };
 use async_trait::async_trait;
+use tokio::sync::mpsc;
 
 pub struct PiExplorer;
 
 #[async_trait]
 impl AgentExplorer for PiExplorer {
-    async fn discover_recent(&self, now: i64, since_secs: i64) -> Vec<SessionLog> {
-        let dirs = all_log_dirs().await;
-        recent_files_with_exts(&dirs, now, since_secs, &["jsonl"])
-            .await
-            .into_iter()
-            .map(|file| SessionLog {
-                agent_type: AgentKind::Pi,
-                source: SessionSource::File(file.path),
-                updated_at: Some(file.mtime_epoch),
-                environment: Default::default(),
-            })
-            .collect()
+    async fn discover_recent(&self, _now: i64, _since_secs: i64) -> Vec<SessionLog> {
+        session_pages().collect(AgentKind::Pi, is_jsonl).await
+    }
+
+    async fn discover_recent_batches(
+        &self,
+        agent: AgentKind,
+        _now: i64,
+        _since_secs: i64,
+        batch_size: usize,
+        sender: mpsc::Sender<DiscoveryBatch>,
+    ) {
+        session_pages()
+            .send(agent, batch_size, is_jsonl, sender)
+            .await;
+    }
+
+    /// Find the newest file with the exact native ID across the Pi stores.
+    async fn direct_session_source(&self, session_id: &str) -> DirectSessionSource {
+        find_session_source(session_pages(), session_id).await
     }
 
     /// Owns the Pi agent sessions tree at `~/.pi/agent/sessions/**`. Single
@@ -56,14 +66,7 @@ impl AgentExplorer for PiExplorer {
     /// CLI-only: `~/.pi/agent/sessions/`. Pi has no IDE companion today.
     fn surface_paths(&self, home: &Path) -> SurfacePaths {
         SurfacePaths {
-            cli: vec![
-                agent_dir_in(
-                    home,
-                    env_path_when_real_home(home, "PI_AGENT_DIR").as_deref(),
-                    env_path_when_real_home(home, "PI_CODING_AGENT_DIR").as_deref(),
-                )
-                .join("sessions"),
-            ],
+            cli: session_roots(home),
             ide_desktop: Vec::new(),
             mirror: Vec::new(),
         }
@@ -77,12 +80,6 @@ impl AgentExplorer for PiExplorer {
             .map(WatchRoot::recursive)
             .collect()
     }
-
-    // Title lookup: inherits the `Scan` default. Pi has no per-session index
-    // (the file-per-session layout still requires a `read_dir` walk to locate
-    // a session by id), so a Direct point query is no cheaper than the
-    // batched scan path — and Scan additionally populates
-    // `AppState::session_surfaces` as a side effect, which Direct skips.
 
     /// Pi filenames are `{ISO-timestamp}_{UUIDv7}.jsonl`. The header also has
     /// an ID, but the filename remains the stable discovery identity source.
@@ -100,6 +97,33 @@ impl AgentExplorer for PiExplorer {
     }
 }
 
+async fn find_session_source(pages: FilePages, session_id: &str) -> DirectSessionSource {
+    let (send, mut receive) = mpsc::channel::<DiscoveryBatch>(1);
+    let id = session_id.to_owned();
+    let matches = move |path: &Path| {
+        is_jsonl(path) && PiExplorer.recover_session_id_from_path(path).as_deref() == Some(&id)
+    };
+    let select = async {
+        let mut selected: Option<SessionLog> = None;
+        while let Some(batch) = receive.recv().await {
+            for candidate in batch.candidates {
+                if selected.as_ref().is_none_or(|current| {
+                    candidate.updated_at > current.updated_at
+                        || (candidate.updated_at == current.updated_at
+                            && candidate.source_label() < current.source_label())
+                }) {
+                    selected = Some(candidate);
+                }
+            }
+        }
+        selected
+    };
+    let (_, selected) = tokio::join!(pages.send(AgentKind::Pi, 64, matches, send), select);
+    selected.map_or(DirectSessionSource::Missing, |log| {
+        DirectSessionSource::Found(log.source)
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn sample_log_path(home: &Path) -> PathBuf {
     home.join(".pi")
@@ -109,86 +133,57 @@ pub(crate) fn sample_log_path(home: &Path) -> PathBuf {
         .join("2026-05-26T01-02-03-000Z_019e61cd-aaaa-bbbb-cccc-dddddddddddd.jsonl")
 }
 
-async fn all_log_dirs() -> Vec<PathBuf> {
-    let home = match home_dir() {
-        Some(h) => h,
-        None => return Vec::new(),
-    };
-    log_dirs_in(&home).await
+fn session_pages() -> FilePages {
+    let roots = home_dir().map_or_else(Vec::new, |home| session_roots(&home));
+    FilePages::new(roots, 1, 1)
 }
 
-fn agent_dir_in(
-    home: &Path,
-    legacy_override: Option<&Path>,
-    current_override: Option<&Path>,
-) -> PathBuf {
-    current_override
-        .or(legacy_override)
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| home.join(".pi").join("agent"))
-}
-
-async fn log_dirs_in(home: &Path) -> Vec<PathBuf> {
-    let sessions_dir = agent_dir_in(
+fn session_roots(home: &Path) -> Vec<PathBuf> {
+    session_roots_in(
         home,
         env_path_when_real_home(home, "PI_AGENT_DIR").as_deref(),
         env_path_when_real_home(home, "PI_CODING_AGENT_DIR").as_deref(),
     )
-    .join("sessions");
-    // OMP reads `PI_CODING_AGENT_DIR` too. Without this check, one variable
-    // gives the same tree to both explorers, and Pi mis-parses OMP journals.
-    // The comparison uses the OMP config root, so `PI_CONFIG_DIR` renames and
-    // paths under the OMP tree stay with the OMP explorer.
-    if sessions_dir.starts_with(super::omp::config_root_in(home)) {
-        return Vec::new();
-    }
-
-    let mut entries = match crate::discovery::source_fs::asynchronous::read_dir(&sessions_dir).await
-    {
-        Ok(entries) => entries,
-        Err(_) => return Vec::new(),
-    };
-
-    let mut dirs = Vec::new();
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let file_type = match entry.file_type().await {
-            Ok(ft) => ft,
-            Err(_) => continue,
-        };
-        if file_type.is_dir() {
-            dirs.push(entry.path());
-        }
-    }
-    dirs
 }
 
-/// Find a session file by UUID suffix across all log directories.
-///
-/// Test-only helper retained for the session-id / title-extraction tests that
-/// model the on-disk layout end-to-end. Pi has no durable title index, so
-/// production titles come from transcript metadata recorded at ingest time,
-/// not from a lookup through this helper.
-#[cfg(test)]
-async fn find_session_file_by_id(dirs: &[PathBuf], session_id: &str) -> Option<PathBuf> {
-    let suffix = format!("_{session_id}.jsonl");
-    for dir in dirs {
-        let mut entries = match crate::discovery::source_fs::asynchronous::read_dir(dir).await {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            let matches = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.ends_with(&suffix))
-                .unwrap_or(false);
-            if matches {
-                return Some(path);
+fn session_roots_in(
+    home: &Path,
+    legacy_override: Option<&Path>,
+    current_override: Option<&Path>,
+) -> Vec<PathBuf> {
+    let default = home.join(".pi").join("agent");
+    let omp_root = super::omp::config_root_in(home);
+    let mut roots = Vec::new();
+    for agent_dir in [Some(default.as_path()), legacy_override, current_override]
+        .into_iter()
+        .flatten()
+    {
+        // The OMP reader owns journals under its configuration root.
+        if !agent_dir.starts_with(&omp_root) {
+            let sessions = agent_dir.join("sessions");
+            if sessions.is_absolute() && !roots.contains(&sessions) {
+                roots.push(sessions);
             }
         }
     }
-    None
+    roots
+}
+
+#[cfg(test)]
+async fn log_dirs_in(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for root in session_roots(home) {
+        let mut entries = match crate::discovery::source_fs::asynchronous::read_dir(root).await {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry.file_type().await.is_ok_and(|kind| kind.is_dir()) {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    dirs
 }
 
 #[cfg(test)]

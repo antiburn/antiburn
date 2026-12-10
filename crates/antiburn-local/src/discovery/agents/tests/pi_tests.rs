@@ -1,5 +1,6 @@
 use super::*;
 use crate::discovery::scanner::{self, TitleSource};
+use crate::discovery::{SessionSource, recent_files_with_exts};
 use std::time::UNIX_EPOCH;
 use tempfile::TempDir;
 
@@ -7,18 +8,31 @@ fn pi_sessions_dir(home: &Path) -> PathBuf {
     home.join(".pi").join("agent").join("sessions")
 }
 
-#[test]
-fn agent_dir_accepts_pi_environment_overrides() {
-    let home = Path::new("/synthetic/home");
-    let legacy = Path::new("/synthetic/pi-agent");
-    let current = Path::new("/synthetic/pi-coding-agent");
+async fn find_session_file_by_id(roots: &[PathBuf], id: &str) -> Option<PathBuf> {
+    match find_session_source(FilePages::new(roots.to_vec(), 1, 1), id).await {
+        DirectSessionSource::Found(SessionSource::File(path)) => Some(path),
+        DirectSessionSource::Missing => None,
+        _ => panic!("expected a Pi file or a missing source"),
+    }
+}
 
-    assert_eq!(agent_dir_in(home, Some(legacy), None), legacy);
-    assert_eq!(agent_dir_in(home, None, Some(current)), current);
-    assert_eq!(agent_dir_in(home, Some(legacy), Some(current)), current);
+#[test]
+fn session_roots_include_the_default_and_distinct_overrides() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    let legacy = home.join("legacy");
+    let current = home.join("current");
     assert_eq!(
-        agent_dir_in(home, None, None),
-        home.join(".pi").join("agent")
+        session_roots_in(home, Some(&legacy), Some(&current)),
+        [
+            pi_sessions_dir(home),
+            legacy.join("sessions"),
+            current.join("sessions")
+        ]
+    );
+    assert_eq!(
+        session_roots_in(home, Some(&legacy), Some(&legacy)).len(),
+        2
     );
 }
 
@@ -117,8 +131,7 @@ async fn test_find_session_file_by_uuid_suffix() {
         .await
         .unwrap();
 
-    let dirs = vec![project_dir.clone()];
-    let found = find_session_file_by_id(&dirs, uuid).await;
+    let found = find_session_file_by_id(&[sessions], uuid).await;
     assert_eq!(found, Some(session_file));
 }
 
@@ -129,8 +142,7 @@ async fn test_find_session_file_returns_none_when_missing() {
     let project_dir = sessions.join("--Users-test--");
     tokio::fs::create_dir_all(&project_dir).await.unwrap();
 
-    let dirs = vec![project_dir];
-    let found = find_session_file_by_id(&dirs, "nonexistent-uuid").await;
+    let found = find_session_file_by_id(&[sessions], "nonexistent-uuid").await;
     assert!(found.is_none());
 }
 
@@ -147,8 +159,7 @@ async fn test_find_session_file_does_not_match_dash_separator() {
         .await
         .unwrap();
 
-    let dirs = vec![project_dir];
-    let found = find_session_file_by_id(&dirs, uuid).await;
+    let found = find_session_file_by_id(&[sessions], uuid).await;
     assert!(found.is_none());
 }
 
@@ -170,10 +181,30 @@ async fn test_session_title_returns_first_user_message() {
         .await
         .unwrap();
 
-    let dirs = vec![project_dir];
-    let path = find_session_file_by_id(&dirs, uuid).await.unwrap();
+    let path = find_session_file_by_id(&[sessions], uuid).await.unwrap();
     let metadata = scanner::parse_session_metadata(&path).await;
     assert_eq!(metadata.title, Some("fix the login bug".to_string()));
+}
+
+#[tokio::test]
+async fn point_lookup_prefers_the_newer_exact_id_across_stores() {
+    let home = TempDir::new().unwrap();
+    let roots = [
+        pi_sessions_dir(home.path()),
+        home.path().join("alternate/sessions"),
+    ];
+    let id = "019e61cd-aaaa-bbbb-cccc-dddddddddddd";
+    let create_session = |root: &Path, updated_at| {
+        let workspace = root.join("--Users-test--");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let path = workspace.join(format!("2026-05-26T01-02-03-000Z_{id}.jsonl"));
+        std::fs::write(&path, "{}").unwrap();
+        crate::discovery::set_file_mtime(&path, updated_at);
+        path
+    };
+    create_session(&roots[0], 1_800_000_000);
+    let newer = create_session(&roots[1], 1_800_000_001);
+    assert_eq!(find_session_file_by_id(&roots, id).await, Some(newer));
 }
 
 #[tokio::test]
@@ -223,12 +254,9 @@ async fn test_owns_path_rejects_unrelated_path() {
 
 #[tokio::test]
 async fn test_surface_paths_only_populates_cli() {
-    let home = Path::new("/Users/foo");
-    let sp = PiExplorer.surface_paths(home);
-    assert_eq!(
-        sp.cli,
-        vec![home.join(".pi").join("agent").join("sessions")]
-    );
+    let home = TempDir::new().unwrap();
+    let sp = PiExplorer.surface_paths(home.path());
+    assert_eq!(sp.cli, vec![pi_sessions_dir(home.path())]);
     assert!(sp.ide_desktop.is_empty());
     assert!(sp.mirror.is_empty());
 }

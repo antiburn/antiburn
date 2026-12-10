@@ -202,6 +202,7 @@ async fn true_v2_source_cannot_call_the_v1_journal_reader() {
             "ses_test".to_owned(),
             None,
             None,
+            None,
             true,
             PassSignal::new(),
         )

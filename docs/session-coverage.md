@@ -48,6 +48,24 @@ does not expand local parsing, normalized evidence, or Burn Check support below.
 
 ## Project access and transcript indexing
 
+Native Pi discovery checks the default store and distinct absolute stores named
+by `PI_AGENT_DIR` and `PI_CODING_AGENT_DIR`. Oh My Pi keeps ownership of stores
+under its configuration root. Codex discovery checks the default store and
+`CODEX_HOME`. An old folder or file date does not rule out recent activity.
+Both readers send bounded locator batches to the local scanner without
+collecting all matching files first. File dates help order the reads.
+A failed store or entry read leaves enumeration incomplete. Native Claude
+Code also pages parent transcripts and checks each parent's child activity.
+
+OpenCode's native SQLite batch reader pages by activity and native ID within
+each database. Desktop keeps separate rows for the same native ID in different
+databases. A read uses the database path and file identity recorded at
+discovery. Selecting V2 hides the V1 copy of the same session in that database.
+Cursor's local composer
+reader recognizes inline headers and the characterized v18 chunked headers
+used by Cursor IDE and Desktop. Cursor CLI uses separate transcript and store
+readers.
+
 A transcript's project path is metadata, not authorization to read the project.
 Usable sessions can enter the index while repository enrichment is deferred,
 including with the repository-only preference enabled. Existing explicit

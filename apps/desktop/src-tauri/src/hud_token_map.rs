@@ -413,12 +413,16 @@ pub async fn get_hud_token_map(
             continue;
         };
         let wsl_distro = record.wsl_distro.as_deref();
-        let source = analysis::locate(kind, &record.key.session_id, wsl_distro).await;
+        let source = if kind == AgentKind::Pi && record.source_kind == "file" {
+            Some(SessionSource::File(record.source_label.clone().into()))
+        } else {
+            analysis::locate_indexed_session_source(kind, record).await
+        };
         let fingerprint = match &source {
             Some(source) => {
                 analysis::fingerprint_with_subagents(
                     kind,
-                    &record.key.session_id,
+                    record.key.provider_session_id(),
                     wsl_distro,
                     source,
                 )
@@ -436,7 +440,7 @@ pub async fn get_hud_token_map(
             };
             let Some((_, entry)) = parse_samples(
                 kind,
-                &record.key.session_id,
+                record.key.provider_session_id(),
                 wsl_distro,
                 source,
                 fingerprint,

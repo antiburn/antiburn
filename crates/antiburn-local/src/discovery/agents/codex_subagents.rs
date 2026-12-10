@@ -430,7 +430,9 @@ async fn edge_exists_in(parent_id: &str, child_id: &str, db_paths: &[PathBuf]) -
     .unwrap_or(false)
 }
 
-async fn top_level_excluded_thread_ids_in(db_paths: &[PathBuf]) -> HashSet<String> {
+/// Keep local exclusions from either known state table. Cloud uses a stricter
+/// reader because a missing exclusion can change upload permission.
+pub(super) async fn top_level_excluded_thread_ids_in(db_paths: &[PathBuf]) -> HashSet<String> {
     let db_paths = db_paths.to_vec();
     tokio::task::spawn_blocking(move || {
         let mut out = HashSet::new();

@@ -74,16 +74,19 @@ pub(super) fn list_subagents_blocking(parent_transcript: &Path) -> Vec<PathBuf> 
     let mut out: Vec<PathBuf> = entries
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension().and_then(|e| e.to_str()) == Some("jsonl")
-                && path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.starts_with("agent-"))
-        })
+        .filter(|path| is_subagent_transcript(path))
         .collect();
     out.sort();
     out
+}
+
+/// Match Claude's child transcript name. Sidecar files do not carry activity.
+pub(super) fn is_subagent_transcript(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+        && path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.starts_with("agent-"))
 }
 
 /// Resolve a single sub-agent transcript by `(parent_transcript, subagent_id)`,

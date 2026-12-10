@@ -4,13 +4,16 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use antiburn_local::analysis::OpenCodeJournalReadError;
+use antiburn_local::analysis::{OpenCodeJournalReadError, SourceFormat};
 use antiburn_local::discovery::SessionSource;
 
 use super::{
     LEASE_SECS, PassSignal, SessionKey, Store, analysis, backoff_secs, lease_renew_interval,
 };
-use crate::store::native_tool_results::source_delivery::opencode_journal::JournalFailure;
+use crate::store::native_tool_results::source_delivery::opencode_journal::{
+    JournalFailure, OpenCodeJournalClaim,
+};
+use crate::store::selected_source::OpenCodeDatabaseBinding;
 
 pub(super) fn owns_session(record: &super::SessionRecord) -> bool {
     record.wsl_distro.is_none()
@@ -22,7 +25,7 @@ pub(super) fn owns_session(record: &super::SessionRecord) -> bool {
 }
 
 type SourceFuture = Pin<Box<dyn Future<Output = Option<SessionSource>> + Send>>;
-type SourceLocator<'a> = dyn Fn(&SessionKey) -> SourceFuture + Send + Sync + 'a;
+type SourceLocator<'a> = dyn Fn(&OpenCodeJournalClaim) -> SourceFuture + Send + Sync + 'a;
 
 #[cfg(not(test))]
 fn source_locate_timeout() -> Duration {
@@ -40,10 +43,12 @@ pub(super) async fn process_next(
     announce: &(dyn Fn(&SessionKey) + Send + Sync),
     on_claimed: &(dyn Fn() + Send + Sync),
 ) -> anyhow::Result<bool> {
-    process_next_with(store, clock, announce, on_claimed, &|key| {
-        let session = key.session_id.clone();
+    process_next_with(store, clock, announce, on_claimed, &|claim| {
+        let session = claim.key.provider_session_id().to_owned();
+        let cursor = claim.activity_cursor.clone();
         Box::pin(async move {
-            analysis::locate(antiburn_local::model::AgentKind::OpenCode, &session, None).await
+            analysis::locate_opencode_database(&session, SourceFormat::OpenCodeSqliteV1, &cursor)
+                .await
         })
     })
     .await
@@ -84,7 +89,7 @@ async fn process_next_with(
         }
     };
     let locate_started = std::time::Instant::now();
-    let located = tokio::time::timeout(source_locate_timeout(), locate(&claim.key)).await;
+    let located = tokio::time::timeout(source_locate_timeout(), locate(&claim)).await;
     let Some(source) = located.ok().flatten() else {
         ::tracing::warn!(
             event = "opencode_journal_source_unavailable",
@@ -105,7 +110,11 @@ async fn process_next_with(
     let read_started = std::time::Instant::now();
     let future = analysis::read_opencode_journal_page(
         source,
-        claim.key.session_id.clone(),
+        claim.key.provider_session_id().to_owned(),
+        OpenCodeDatabaseBinding::from_activity_cursor(
+            &claim.activity_cursor,
+            claim.key.provider_session_id(),
+        ),
         cursor,
         claim.baseline_sequence,
         claim.requires_full_read,

@@ -2077,12 +2077,17 @@ fn pinned_v2_only_schema_remains_supported_without_retained_v1_tables() {
 
 #[tokio::test]
 #[serial]
-async fn channel_duplicates_and_explicit_db_override_select_one_native_source() {
+async fn channel_ids_keep_their_store_and_an_explicit_db_override_scopes_lookup() {
     let directory = tempfile::tempdir().unwrap();
     seed_session_title_db(
         &directory.path().join("opencode.db"),
         &[("ses_root", "V1 copy")],
     );
+    let default_path = directory.path().join("opencode.db");
+    Connection::open(&default_path)
+        .unwrap()
+        .execute("UPDATE session SET time_updated = 1700000000000", [])
+        .unwrap();
     let preferred_path = directory.path().join("opencode-local.db");
     drop(pinned_mixed_db(&preferred_path));
     drop(pinned_mixed_db(&directory.path().join("opencode-z.db")));
@@ -2096,13 +2101,13 @@ async fn channel_duplicates_and_explicit_db_override_select_one_native_source() 
             .iter()
             .filter(|log| log.source_label().contains("ses_root"))
             .collect();
-        assert_eq!(roots.len(), 1);
+        assert_eq!(roots.len(), 3);
         assert!(
-            matches!(&roots[0].source, SessionSource::ProviderDb { db_path, source_format: Some(crate::analysis::SourceFormat::OpenCodeSqliteV2), .. } if db_path == &preferred_path)
+            roots.iter().any(|log| matches!(&log.source, SessionSource::ProviderDb { db_path, source_format: Some(crate::analysis::SourceFormat::OpenCodeSqliteV2), .. } if db_path == &preferred_path))
         );
         run_with_data_dir(directory.path(), || async {
-            assert!(matches!(locate_db_session_source("ses_root".into()).await, DirectSessionSource::Found(SessionSource::ProviderDb { db_path, .. }) if db_path == preferred_path));
-            assert_eq!(OpenCodeExplorer.indexed_session_title("ses_root").await.unwrap().text, "V2 root");
+            assert!(matches!(locate_db_session_source("ses_root".into()).await, DirectSessionSource::Found(SessionSource::ProviderDb { db_path, .. }) if db_path == default_path));
+            assert_eq!(OpenCodeExplorer.indexed_session_title("ses_root").await.unwrap().text, "V1 copy");
         }).await;
     }
     let older_root = tempfile::tempdir().unwrap();
@@ -2119,7 +2124,7 @@ async fn channel_duplicates_and_explicit_db_override_select_one_native_source() 
         logs.iter()
             .filter(|log| log.source_label().contains("ses_root"))
             .count(),
-        1
+        4
     );
     let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
     let discover = discover_recent_batches_in(
@@ -2137,12 +2142,13 @@ async fn channel_duplicates_and_explicit_db_override_select_one_native_source() 
         }
         logs
     };
-    let (_, logs) = tokio::join!(discover, collect);
+    let (_, mut logs) = tokio::join!(discover, collect);
+    crate::discovery::dedupe_environment_sessions(&mut logs);
     assert_eq!(
         logs.iter()
             .filter(|log| log.source_label().contains("ses_root"))
             .count(),
-        1
+        4
     );
     Connection::open(&preferred_path)
         .unwrap()
@@ -2151,6 +2157,9 @@ async fn channel_duplicates_and_explicit_db_override_select_one_native_source() 
             [],
         )
         .unwrap();
+    unsafe {
+        std::env::set_var("OPENCODE_DB", &preferred_path);
+    }
     run_with_data_dir(directory.path(), || async {
         assert!(
             OpenCodeExplorer

@@ -6,55 +6,10 @@ use std::collections::BTreeSet;
 #[path = "source_selection_tests.rs"]
 mod tests;
 
-pub(super) fn candidate_id(log: &SessionLog) -> Option<&str> {
-    if !log.environment.is_native() || log.agent_type != AgentKind::OpenCode {
-        return None;
-    }
-    let id = match &log.source {
-        SessionSource::ProviderDb {
-            agent: AgentKind::OpenCode,
-            session_id,
-            source_format:
-                Some(
-                    crate::analysis::SourceFormat::OpenCodeSqliteV1
-                    | crate::analysis::SourceFormat::OpenCodeSqliteV2,
-                ),
-            ..
-        } => session_id.as_str(),
-        SessionSource::Inline { label, .. } => label.strip_prefix("opencode:")?,
-        _ => return None,
-    };
-    valid_session_id(id).then_some(id)
-}
-
-pub(super) fn select(
-    roots: &[PathBuf],
-    ids: HashSet<String>,
-    cancelled: Arc<AtomicBool>,
-) -> Result<HashMap<String, Option<SessionLog>>, &'static str> {
-    select_with_path_resolver(roots, ids, cancelled, database_paths_for_root)
-}
-
-struct PendingRoot {
-    requested: String,
-    current: String,
-    seen: HashSet<String>,
-}
-
 #[derive(Clone, Copy)]
 enum SelectionTarget {
     Transcript,
     Metadata,
-}
-
-fn source_databases(paths: &[PathBuf]) -> Vec<SourceDatabase> {
-    paths
-        .iter()
-        .map(|path| SourceDatabase {
-            path: path.clone(),
-            state: DatabaseState::Pending,
-        })
-        .collect()
 }
 
 pub(super) fn select_metadata_at_paths(
@@ -63,33 +18,11 @@ pub(super) fn select_metadata_at_paths(
     cancelled: Arc<AtomicBool>,
 ) -> Result<HashMap<String, Option<SessionLog>>, &'static str> {
     select_direct_sources(
-        &mut source_databases(paths),
+        paths,
         &ids.into_iter().collect(),
         cancelled,
         SelectionTarget::Metadata,
     )
-}
-
-fn select_with_path_resolver(
-    roots: &[PathBuf],
-    ids: HashSet<String>,
-    cancelled: Arc<AtomicBool>,
-    paths_for_root: impl Fn(&Path) -> Result<Vec<PathBuf>, &'static str>,
-) -> Result<HashMap<String, Option<SessionLog>>, &'static str> {
-    if cancelled.load(Ordering::Acquire) {
-        return Err("cancelled");
-    }
-    let paths = roots
-        .iter()
-        .flat_map(|root| match paths_for_root(root) {
-            Ok(paths) => paths,
-            Err(stage) => {
-                tracing::warn!(event = "opencode_sqlite_paths_failed", stage);
-                Vec::new()
-            }
-        })
-        .collect::<Vec<_>>();
-    select_at_paths(&paths, ids, cancelled)
 }
 
 pub(super) fn select_at_paths(
@@ -97,143 +30,43 @@ pub(super) fn select_at_paths(
     ids: HashSet<String>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<HashMap<String, Option<SessionLog>>, &'static str> {
-    let mut ids: Vec<_> = ids.into_iter().collect();
-    ids.sort();
-    let mut pending: Vec<_> = ids
-        .into_iter()
-        .map(|id| PendingRoot {
-            requested: id.clone(),
-            current: id.clone(),
-            seen: HashSet::from([id]),
-        })
-        .collect();
-    let mut selected = HashMap::new();
-    let mut searched = HashSet::new();
-    let mut sources = HashMap::new();
-    let mut databases = source_databases(paths);
-    while !pending.is_empty() {
-        if cancelled.load(Ordering::Acquire) {
-            return Err("cancelled");
-        }
-        let unresolved: BTreeSet<_> = pending
-            .iter()
-            .map(|candidate| &candidate.current)
-            .filter(|id| !searched.contains(*id))
-            .cloned()
-            .collect();
-        if !unresolved.is_empty() {
-            sources.extend(select_direct_sources(
-                &mut databases,
-                &unresolved,
-                cancelled.clone(),
-                SelectionTarget::Transcript,
-            )?);
-            searched.extend(unresolved);
-        }
-        pending.retain_mut(|candidate| {
-            let Some(source) = sources.get(&candidate.current) else {
-                if candidate.current != candidate.requested {
-                    selected.insert(candidate.requested.clone(), None);
-                }
-                return false;
-            };
-            let Some(log) = source else {
-                selected.insert(candidate.requested.clone(), None);
-                return false;
-            };
-            let Some(root_id) = candidate_id(log) else {
-                selected.insert(candidate.requested.clone(), None);
-                return false;
-            };
-            if root_id == candidate.current {
-                selected.insert(candidate.requested.clone(), Some(log.clone()));
-                return false;
-            }
-            if candidate.seen.len() > MAX_V2_PARENT_DEPTH
-                || !candidate.seen.insert(root_id.to_owned())
-            {
-                selected.insert(candidate.requested.clone(), None);
-                return false;
-            }
-            candidate.current = root_id.to_owned();
-            true
-        });
-    }
-    Ok(selected)
+    // The requested ID can select a store. Its parent links only belong to that store.
+    select_direct_sources(
+        paths,
+        &ids.into_iter().collect(),
+        cancelled,
+        SelectionTarget::Transcript,
+    )
 }
 
 fn select_direct_sources(
-    databases: &mut [SourceDatabase],
+    paths: &[PathBuf],
     ids: &BTreeSet<String>,
     cancelled: Arc<AtomicBool>,
     target: SelectionTarget,
 ) -> Result<HashMap<String, Option<SessionLog>>, &'static str> {
     let mut selected = HashMap::new();
-    visit_databases(databases, ids, &cancelled, &mut selected, target)?;
-    Ok(selected)
-}
-
-struct SourceDatabase {
-    path: PathBuf,
-    state: DatabaseState,
-}
-
-enum DatabaseState {
-    Pending,
-    Ready(Connection, OpenCodeSqliteSchema),
-    Failed,
-}
-
-fn is_v2_selection(selection: Option<&Option<SessionLog>>) -> bool {
-    matches!(
-        selection,
-        Some(Some(SessionLog {
-            source: SessionSource::ProviderDb {
-                source_format: Some(crate::analysis::SourceFormat::OpenCodeSqliteV2),
-                ..
-            },
-            ..
-        }))
-    )
-}
-
-fn visit_databases(
-    databases: &mut [SourceDatabase],
-    ids: &BTreeSet<String>,
-    cancelled: &Arc<AtomicBool>,
-    selected: &mut HashMap<String, Option<SessionLog>>,
-    target: SelectionTarget,
-) -> Result<(), &'static str> {
-    for database in databases {
-        if ids.iter().all(|id| is_v2_selection(selected.get(id))) {
-            break;
-        }
+    let mut unresolved = ids.clone();
+    for path in paths {
         if cancelled.load(Ordering::Acquire) {
             return Err("cancelled");
         }
-        if matches!(database.state, DatabaseState::Pending) {
-            database.state = match open_database(&database.path, cancelled.clone()) {
-                Ok(Some((connection, schema))) => DatabaseState::Ready(connection, schema),
-                Ok(None) => DatabaseState::Failed,
-                Err("cancelled") => return Err("cancelled"),
-                Err(stage) => {
-                    tracing::warn!(event = "opencode_sqlite_source_selection_failed", stage);
-                    DatabaseState::Failed
-                }
-            };
+        if unresolved.is_empty() {
+            break;
         }
-        let DatabaseState::Ready(connection, schema) = &database.state else {
-            continue;
+        let (connection, schema) = match open_database(path, cancelled.clone()) {
+            Ok(Some(database)) => database,
+            Ok(None) => continue,
+            Err("cancelled") => return Err("cancelled"),
+            Err(stage) => {
+                tracing::warn!(event = "opencode_sqlite_source_selection_failed", stage);
+                continue;
+            }
         };
-        let unresolved = ids
-            .iter()
-            .filter(|id| !is_v2_selection(selected.get(*id)))
-            .cloned()
-            .collect();
         let result = select_database(
-            connection,
-            &database.path,
-            *schema,
+            &connection,
+            path,
+            schema,
             &unresolved,
             cancelled.clone(),
             target,
@@ -241,24 +74,19 @@ fn visit_databases(
         match result {
             Ok(found) => {
                 for (id, source) in found {
-                    if is_v2_selection(selected.get(&id)) {
-                        continue;
+                    if source.is_some() {
+                        unresolved.remove(&id);
                     }
-                    if is_v2_selection(Some(&source))
-                        || selected.get(&id).is_none_or(Option::is_none)
-                    {
-                        selected.insert(id, source);
-                    }
+                    selected.insert(id, source);
                 }
             }
             Err("cancelled") => return Err("cancelled"),
             Err(stage) => {
                 tracing::warn!(event = "opencode_sqlite_source_selection_failed", stage);
-                database.state = DatabaseState::Failed;
             }
         }
     }
-    Ok(())
+    Ok(selected)
 }
 
 fn open_database(

@@ -1702,7 +1702,7 @@ async fn source_is_available(source: &SessionSource, record: &SessionRecord) -> 
     } = source
     {
         return matches!(
-            crate::analysis::locate(*agent, session_id, record.wsl_distro.as_deref()).await,
+            crate::analysis::locate_indexed_session_source(*agent, record).await,
             Some(SessionSource::ProviderDb { db_path: current, session_id: current_id, .. })
                 if current == *db_path && current_id == *session_id
         );
@@ -2010,6 +2010,35 @@ struct DescriptionLog {
     log: SessionLog,
     key: SessionKey,
     read: Option<antiburn_local::discovery::SourceRead>,
+    admission_revision: Option<String>,
+}
+
+/// Use a distinct activity label for every indexed database session.
+/// The provider locator and raw ID stay on the discovery record.
+fn indexed_source_label(log: &SessionLog, key: &SessionKey) -> String {
+    if key.provider_session_id() == key.session_id {
+        return log.source_label();
+    }
+    if crate::analysis::source_format(log.agent_type, &log.source)
+        == antiburn_local::analysis::SourceFormat::OpenCodeSqliteV2
+    {
+        return crate::store::selected_source::opencode_v2_source_label(&key.session_id);
+    }
+    format!("opencode:{}", key.session_id)
+}
+
+#[cfg(test)]
+fn opencode_database_test_key(path: &std::path::Path, native_id: &str) -> SessionKey {
+    let file = std::fs::File::open(path).unwrap();
+    let file_identity = antiburn_local::discovery::SourceStat::from_open_std_file(&file)
+        .unwrap()
+        .identity
+        .unwrap();
+    crate::store::selected_source::OpenCodeDatabaseBinding {
+        database_path: path.to_path_buf(),
+        file_identity,
+    }
+    .session_key(native_id)
 }
 
 async fn prepare_description_logs(
@@ -2044,7 +2073,12 @@ async fn prepare_description_logs(
         };
         if let Some(id) = id.filter(|id| !id.is_empty()) {
             let key = SessionKey::new(log.environment.key(), log.agent_type.slug(), id);
-            prepared.push(DescriptionLog { log, key, read });
+            prepared.push(DescriptionLog {
+                log,
+                key,
+                read,
+                admission_revision: None,
+            });
         }
     }
     Ok(prepared)
@@ -2955,6 +2989,7 @@ fn enqueue_opencode_probe_log(
         log,
         key: session_key,
         read: None,
+        admission_revision: None,
     };
     let log = &prepared.log;
     let added = match scheduled.get_mut(&key) {
@@ -3015,10 +3050,12 @@ fn spawn_pending_descriptions(
         else {
             break;
         };
-        let DescriptionLog { log, key, read } = pending.remove(index);
+        let description = pending.remove(index);
+        let log = &description.log;
+        let key = description.key.clone();
         let guard = if let Some(writer) = incremental.as_deref_mut() {
             writer.outcomes.insert(key.clone(), AttemptOutcome::Failed);
-            match session_write_guard(writer.store, &log, &key, writer.write_fence) {
+            match session_write_guard(writer.store, log, &key, writer.write_fence) {
                 Ok(guard) => Some(guard),
                 Err(error) => {
                     writer.fail(error);
@@ -3050,17 +3087,17 @@ fn spawn_pending_descriptions(
         let home = context.home.to_path_buf();
         let task_key = key.clone();
         let handle = set.spawn(async move {
-            let indexed_titles = indexed_titles_for_logs(std::slice::from_ref(&log)).await;
-            let indexed_title = recovered_id(&log)
-                .and_then(|id| indexed_titles.get(&(log.agent_type, id)).cloned());
+            let log = &description.log;
+            let indexed_titles = indexed_titles_for_logs(std::slice::from_ref(log)).await;
+            let indexed_title =
+                recovered_id(log).and_then(|id| indexed_titles.get(&(log.agent_type, id)).cloned());
             let (_, outcome, changed) = describe_candidate_with_read(
-                log,
+                description,
                 home,
                 previous,
                 activity,
                 indexed_title,
                 Instant::now(),
-                read,
             )
             .await;
             (task_key, outcome, changed, guard)
@@ -3107,16 +3144,21 @@ enum DescribeOutcome {
 }
 
 async fn describe_candidate_with_read(
-    log: SessionLog,
+    description: DescriptionLog,
     home: PathBuf,
     previous: Option<SessionRecord>,
     activity: Option<CandidateActivity>,
     indexed_title: Option<ResolvedTitle>,
     queued_at: Instant,
-    read: Option<antiburn_local::discovery::SourceRead>,
 ) -> (SessionActivityKey, DescribeOutcome, bool) {
+    let DescriptionLog {
+        log,
+        key,
+        read,
+        admission_revision,
+    } = description;
     let agent = log.agent_type.slug();
-    let source_label = log.source_label();
+    let source_label = indexed_source_label(&log, &key);
     let activity_key = SessionActivityKey::new(
         log.environment.key(),
         log.agent_type.slug(),
@@ -3138,8 +3180,17 @@ async fn describe_candidate_with_read(
         let changed = previous.as_ref().is_some_and(|stored| stored != &reused);
         (DescribeOutcome::Session(Box::new(reused)), changed)
     } else {
-        let outcome =
-            describe_one_with_activity(log, &home, indexed_title, previous, activity, read).await;
+        let database_admission = admission_revision.map(|revision| (key, revision));
+        let outcome = describe_one_with_activity(
+            log,
+            &home,
+            indexed_title,
+            previous,
+            activity,
+            read,
+            database_admission,
+        )
+        .await;
         (outcome, true)
     };
     ::tracing::debug!(
@@ -3351,7 +3402,7 @@ async fn describe_one(
     home: &std::path::Path,
     indexed_title: Option<ResolvedTitle>,
 ) -> DescribeOutcome {
-    describe_one_with_activity(log, home, indexed_title, None, None, None).await
+    describe_one_with_activity(log, home, indexed_title, None, None, None, None).await
 }
 
 async fn describe_one_with_activity(
@@ -3361,14 +3412,17 @@ async fn describe_one_with_activity(
     previous: Option<SessionRecord>,
     precomputed_activity: Option<CandidateActivity>,
     read: Option<antiburn_local::discovery::SourceRead>,
+    database_admission: Option<(SessionKey, String)>,
 ) -> DescribeOutcome {
-    let bounded_revision = if fingerprint::uses_bounded_admission(&log) {
+    let (database_key, bounded_revision) = if let Some((key, revision)) = database_admission {
+        (Some(key), Some(revision))
+    } else if fingerprint::uses_bounded_admission(&log) {
         let Some(revision) = fingerprint::admission_revision(&log).await else {
             return DescribeOutcome::Skip;
         };
-        Some(revision)
+        (None, Some(revision))
     } else {
-        None
+        (None, None)
     };
     let metadata_started = Instant::now();
     let read = match read {
@@ -3392,11 +3446,19 @@ async fn describe_one_with_activity(
         return DescribeOutcome::Skip;
     }
 
-    let key = SessionKey::new(
-        log.environment.key(),
-        log.agent_type.slug(),
-        session_id.clone(),
-    );
+    if database_key
+        .as_ref()
+        .is_some_and(|key| key.provider_session_id() != session_id)
+    {
+        return DescribeOutcome::Skip;
+    }
+    let key = database_key.unwrap_or_else(|| {
+        SessionKey::new(
+            log.environment.key(),
+            log.agent_type.slug(),
+            session_id.clone(),
+        )
+    });
     let preview = match log.agent_type {
         AgentKind::Claude | AgentKind::Codex => {
             read.as_ref().and_then(|read| read.content.as_deref())
@@ -3472,10 +3534,11 @@ async fn describe_one_with_activity(
         activity_cursor
     };
 
+    let source_label = indexed_source_label(&log, &key);
     DescribeOutcome::Session(Box::new(SessionRecord {
         key,
         source_kind: source_kind(&log.source).to_string(),
-        source_label: log.source_label(),
+        source_label,
         wsl_distro: log.environment.wsl_distro().map(str::to_string),
         title,
         title_source,

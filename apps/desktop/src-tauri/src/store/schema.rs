@@ -114,7 +114,41 @@ pub const MIGRATIONS: &[&str] = &[
     V96,
     V97,
     V98,
+    V99,
 ];
+
+/// Keep existing desktop IDs only where the recorded cursor proves the store.
+const V99: &str = r#"
+CREATE TABLE opencode_legacy_database_key (
+    native_id TEXT PRIMARY KEY,
+    database_path TEXT NOT NULL,
+    file_identity TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX opencode_v2_selection_native_id
+    ON opencode_v2_selection (substr(session_id, 78))
+    WHERE environment_key = 'native' AND agent = 'opencode'
+      AND substr(session_id, 1, 12) = 'opencode-db:';
+
+WITH legacy AS (
+    SELECT session_id, CASE WHEN json_valid(substr(activity_cursor, 23))
+        THEN substr(activity_cursor, 23) END AS binding
+    FROM session
+    WHERE environment_key = 'native' AND agent = 'opencode' AND wsl_distro IS NULL
+      AND source_kind = 'providerDb'
+      AND source_label IN ('opencode:' || session_id, 'opencode:' || session_id || ':open_code_v2_sqlite')
+      AND substr(activity_cursor, 1, 22) = 'opencode-admission-v2:'
+)
+INSERT INTO opencode_legacy_database_key
+SELECT session_id, json_extract(binding, '$[0]'), json_extract(binding, '$[2]')
+FROM legacy
+WHERE json_type(binding) = 'array' AND json_array_length(binding) = 4
+  AND json_type(binding, '$[0]') = 'text'
+  AND json_extract(binding, '$[1]') = session_id
+  AND json_type(binding, '$[2]') = 'text'
+  AND length(json_extract(binding, '$[2]')) BETWEEN 1 AND 512
+  AND json_type(binding, '$[3]') = 'text' AND length(json_extract(binding, '$[3]')) > 0;
+"#;
 
 /// Preserve the legacy provider usage policy before fixing session retention.
 const V98: &str = r#"

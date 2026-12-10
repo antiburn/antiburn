@@ -5,7 +5,8 @@
 //! - Agent transcript JSONL files under `~/.cursor/projects/*/agent-transcripts/**`
 //! - Desktop composer state split across `workspaceStorage/*` and `globalStorage/state.vscdb`
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -13,8 +14,24 @@ use async_trait::async_trait;
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 
+mod composer_index;
+#[cfg(test)]
+#[path = "cursor/tests/composer_integration_tests.rs"]
+mod composer_tests;
+mod headers;
 mod json_encoding;
 
+#[cfg(test)]
+use self::composer_index::cursor_native_tool_fields;
+pub use self::composer_index::{
+    ComposerCheckpoint, ComposerIndexPage, ComposerLocator, read_composer_index_page,
+};
+use self::composer_index::{
+    DesktopComposer, cursor_composer_bubble_line, cursor_kv_text, cursor_workspace,
+    discover_cursor_batches, fetch_composer_last_updated_at_ms, indexed_composer_owner,
+    parse_workspace_json_path, query_indexed_composers,
+};
+use self::headers::read_cursor_header_chunks;
 use self::json_encoding::{decode_hex_jsonish, looks_like_jsonish};
 use crate::discovery::scanner::{self, AgentKind};
 use crate::discovery::{
@@ -115,10 +132,26 @@ impl AgentExplorer for CursorExplorer {
         access: ProjectAccessSnapshot,
         sender: tokio::sync::mpsc::Sender<DiscoveryBatch>,
     ) {
-        let mut logs = self
-            .discover_recent_with_project_access(now, since_secs, access)
+        let Some(home) = home_dir() else {
+            crate::discovery::send_discovery_batches(
+                agent,
+                &mut Vec::new(),
+                batch_size,
+                true,
+                &sender,
+            )
             .await;
-        crate::discovery::send_discovery_batches(agent, &mut logs, batch_size, true, &sender).await;
+            return;
+        };
+        discover_cursor_batches(
+            &home,
+            now,
+            since_secs,
+            access,
+            self.duplicate_fork_detector,
+            (agent, batch_size, sender),
+        )
+        .await;
     }
 
     /// Owns `~/.cursor/{projects,chats}/**` (CLI) and `<app-config>/Cursor/User/**`
@@ -149,16 +182,13 @@ impl AgentExplorer for CursorExplorer {
     /// `<app-config>/Cursor/User/workspaceStorage/**` (chat sessions, store.db
     /// cascades surfaced via inline labels).
     fn surface_paths(&self, home: &Path) -> SurfacePaths {
+        let user = app_config_dir_in("Cursor", home).join("User");
         SurfacePaths {
             cli: vec![
                 home.join(".cursor").join("projects"),
                 home.join(".cursor").join("chats"),
             ],
-            ide_desktop: vec![
-                app_config_dir_in("Cursor", home)
-                    .join("User")
-                    .join("workspaceStorage"),
-            ],
+            ide_desktop: vec![user.join("workspaceStorage"), user.join("globalStorage")],
             mirror: Vec::new(),
         }
     }
@@ -211,8 +241,30 @@ async fn discover_recent_in_with_project_access(
     if !access.is_current() {
         return Vec::new();
     }
-    let mut discovered: HashMap<String, CursorDiscoveredSession> = HashMap::new();
+    let mut discovered = discover_cursor_cli_and_legacy(home, now, since_secs, access).await;
+    for candidate in discover_desktop_sessions(home, now, since_secs, duplicate_fork_detector).await
+    {
+        merge_cursor_session(&mut discovered, candidate);
+    }
+    let mut logs = discovered
+        .into_values()
+        .map(|candidate| candidate.log)
+        .collect::<Vec<_>>();
+    logs.sort_by(|a, b| {
+        a.updated_at
+            .cmp(&b.updated_at)
+            .then_with(|| a.source_label().cmp(&b.source_label()))
+    });
+    logs
+}
 
+async fn discover_cursor_cli_and_legacy(
+    home: &Path,
+    now: i64,
+    since_secs: i64,
+    access: &ProjectAccessSnapshot,
+) -> HashMap<String, CursorDiscoveredSession> {
+    let mut discovered = HashMap::new();
     let ws_root = app_config_dir_in("Cursor", home)
         .join("User")
         .join("workspaceStorage");
@@ -244,24 +296,7 @@ async fn discover_recent_in_with_project_access(
         merge_cursor_session(&mut discovered, candidate);
     }
 
-    let desktop_logs =
-        discover_desktop_sessions(home, now, since_secs, duplicate_fork_detector).await;
-    for candidate in desktop_logs {
-        merge_cursor_session(&mut discovered, candidate);
-    }
-
-    let mut logs = discovered
-        .into_values()
-        .map(|candidate| candidate.log)
-        .collect::<Vec<_>>();
-
-    logs.sort_by(|a, b| {
-        a.updated_at
-            .unwrap_or_default()
-            .cmp(&b.updated_at.unwrap_or_default())
-            .then_with(|| a.source_label().cmp(&b.source_label()))
-    });
-    logs
+    discovered
 }
 
 #[cfg(test)]
@@ -771,14 +806,6 @@ async fn discover_desktop_sessions(
         .join("globalStorage")
         .join("state.vscdb");
 
-    if !crate::discovery::source_fs::exists(&global_db)
-        || !crate::discovery::source_fs::exists(&ws_root)
-    {
-        return Vec::new();
-    }
-
-    let ws_root = ws_root.clone();
-    let global_db = global_db.clone();
     tokio::task::spawn_blocking(move || {
         query_cursor_desktop_sessions(
             &ws_root,
@@ -799,15 +826,30 @@ fn query_cursor_desktop_sessions(
     since_secs: i64,
     duplicate_fork_detector: Option<DuplicateForkDetector>,
 ) -> Vec<CursorDiscoveredSession> {
-    let cutoff_ms = (now - since_secs) * 1000;
+    let mut logs = Vec::new();
+    let _ = visit_cursor_desktop_sessions(ws_root, global_db, now, since_secs, |composer| {
+        logs.extend(composer.render(duplicate_fork_detector));
+        ControlFlow::Continue(())
+    });
+    logs
+}
+
+fn visit_cursor_desktop_sessions(
+    ws_root: &Path,
+    global_db: &Path,
+    now: i64,
+    since_secs: i64,
+    mut visit: impl FnMut(DesktopComposer<'_>) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let cutoff_ms = now.saturating_sub(since_secs).saturating_mul(1000);
     let global = match open_sqlite_readonly(global_db) {
         Ok(conn) => conn,
-        Err(_) => return Vec::new(),
+        Err(_) => return ControlFlow::Continue(()),
     };
-    let mut logs = Vec::new();
+    query_indexed_composers(&global, global_db, ws_root, cutoff_ms, &mut visit)?;
     let workspace_dirs = match crate::discovery::source_fs::read_dir(ws_root) {
         Ok(entries) => entries,
-        Err(_) => return logs,
+        Err(_) => return ControlFlow::Continue(()),
     };
 
     for workspace_entry in workspace_dirs.flatten() {
@@ -816,31 +858,24 @@ fn query_cursor_desktop_sessions(
             continue;
         }
 
-        let workspace_db = workspace_dir.join("state.vscdb");
-        let workspace_json = workspace_dir.join("workspace.json");
-        if !crate::discovery::source_fs::exists(&workspace_db)
-            || !crate::discovery::source_fs::exists(&workspace_json)
-        {
+        let Some(workspace_id) = workspace_dir.file_name().and_then(|name| name.to_str()) else {
             continue;
-        }
-
-        let cwd = crate::discovery::source_fs::read_to_string(&workspace_json)
-            .ok()
-            .and_then(|content| parse_workspace_json_path(&content));
-
-        let workspace = match open_sqlite_readonly(&workspace_db) {
-            Ok(conn) => conn,
-            Err(_) => continue,
         };
-        let Some(composer_data_raw) = sqlite_query_string(
-            &workspace,
-            "SELECT value FROM ItemTable WHERE key = 'composer.composerData'",
-            params![],
-        ) else {
+        let Some((workspace, cwd)) = cursor_workspace(&workspace_dir) else {
+            continue;
+        };
+        let Some(composer_data_raw) =
+            cursor_kv_text(&workspace, "ItemTable", "composer.composerData")
+        else {
             continue;
         };
         let composers = parse_workspace_composers(&composer_data_raw);
         for mut composer in composers.iter().cloned() {
+            // On newer builds the global index identifies the owner. Focused IDs
+            // in the workspace blob also name composers from other workspaces.
+            if indexed_composer_owner(&global, &composer.composer_id).is_some() {
+                continue;
+            }
             // Cursor's migrated workspace blob (`hasMigratedComposerData: true`)
             // no longer carries per-composer timestamps — only id lists.
             // Pull the authoritative `lastUpdatedAt` from the global
@@ -853,60 +888,17 @@ fn query_cursor_desktop_sessions(
             if composer.last_updated_at < cutoff_ms {
                 continue;
             }
-            let fork_observation = duplicate_fork_detector.and_then(|detect| {
-                cursor_duplicate_observation(detect, &global, &composers, &composer)
-            });
-            let Some(content) = build_desktop_cursor_session_content(
-                &global,
-                &composer.composer_id,
-                cwd.as_deref(),
-                fork_observation.as_ref(),
-            ) else {
-                continue;
-            };
-            logs.push(CursorDiscoveredSession {
-                canonical_id: Some(composer.composer_id.clone()),
-                workspace_hint: cwd.clone(),
-                content_len: content.len(),
-                priority: CursorSourcePriority::DesktopComposer,
-                log: SessionLog {
-                    environment: Default::default(),
-                    agent_type: AgentKind::Cursor,
-                    source: SessionSource::Inline {
-                        label: format!(
-                            "cursor-desktop:{}:{}",
-                            workspace_dir
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .unwrap_or("workspace"),
-                            composer.composer_id
-                        ),
-                        content,
-                        source_format: None,
-                    },
-                    updated_at: Some(composer.last_updated_at / 1000),
-                },
-            });
+            visit(DesktopComposer {
+                global: &global,
+                composer: &composer,
+                workspace_id,
+                cwd: cwd.as_deref(),
+                peers: Some(&composers),
+            })?;
         }
     }
 
-    logs
-}
-
-/// Point query into the global `cursorDiskKV` table for a composer's
-/// `lastUpdatedAt` (or `createdAt`) in epoch milliseconds. Used to recover
-/// timestamps when the migrated workspace blob omits them.
-fn fetch_composer_last_updated_at_ms(global: &Connection, composer_id: &str) -> Option<i64> {
-    let raw = sqlite_query_string(
-        global,
-        "SELECT value FROM cursorDiskKV WHERE key = ?1",
-        params![format!("composerData:{composer_id}")],
-    )?;
-    let value = serde_json::from_str::<Value>(&raw).ok()?;
-    value
-        .get("lastUpdatedAt")
-        .and_then(Value::as_i64)
-        .or_else(|| value.get("createdAt").and_then(Value::as_i64))
+    ControlFlow::Continue(())
 }
 
 fn open_sqlite_readonly(path: &Path) -> rusqlite::Result<Connection> {
@@ -916,23 +908,6 @@ fn open_sqlite_readonly(path: &Path) -> rusqlite::Result<Connection> {
     )?;
     let _ = conn.busy_timeout(Duration::from_millis(200));
     Ok(conn)
-}
-
-fn sqlite_query_string<P>(conn: &Connection, sql: &str, params: P) -> Option<String>
-where
-    P: rusqlite::Params,
-{
-    conn.query_row(sql, params, |row| row.get::<_, String>(0))
-        .ok()
-}
-
-fn parse_workspace_json_path(content: &str) -> Option<String> {
-    let value = serde_json::from_str::<Value>(content).ok()?;
-    value
-        .get("folder")
-        .or_else(|| value.get("path"))
-        .and_then(Value::as_str)
-        .map(normalize_cursor_workspace_path)
 }
 
 fn encode_cursor_project_workspace_key(path: &Path) -> String {
@@ -1053,10 +1028,10 @@ fn cursor_duplicate_observation(
     if child.is_subagent != Some(false) {
         return None;
     }
-    let child_data = sqlite_query_string(
+    let child_data = cursor_kv_text(
         global,
-        "SELECT value FROM cursorDiskKV WHERE key = ?1",
-        params![format!("composerData:{}", child.composer_id)],
+        "cursorDiskKV",
+        &format!("composerData:{}", child.composer_id),
     )?;
     let child_store = json!({
         "composer_header": {
@@ -1066,30 +1041,52 @@ fn cursor_duplicate_observation(
         "composer_data": serde_json::from_str::<Value>(&child_data).ok()?,
     })
     .to_string();
-    composers
-        .iter()
-        .filter(|parent| {
-            parent.composer_id != child.composer_id
-                && parent.is_subagent == Some(false)
-                && parent.last_updated_at <= child.last_updated_at
+    let mut parents = composers.iter().filter(|parent| {
+        parent.composer_id != child.composer_id
+            && parent.is_subagent == Some(false)
+            && parent.last_updated_at <= child.last_updated_at
+    });
+    let mut best = None::<ForkObservation>;
+    let mut ambiguous = false;
+    for (index, parent) in parents.by_ref().enumerate() {
+        if index == MAX_CURSOR_FORK_STORES {
+            return None;
+        }
+        let Some(parent_data) = cursor_kv_text(
+            global,
+            "cursorDiskKV",
+            &format!("composerData:{}", parent.composer_id),
+        ) else {
+            continue;
+        };
+        let Some(parent_data) = serde_json::from_str::<Value>(&parent_data).ok() else {
+            continue;
+        };
+        let parent_store = json!({
+            "composer_header": {
+                "composerId": parent.composer_id,
+                "isSubagent": false,
+            },
+            "composer_data": parent_data,
         })
-        .filter_map(|parent| {
-            let parent_data = sqlite_query_string(
-                global,
-                "SELECT value FROM cursorDiskKV WHERE key = ?1",
-                params![format!("composerData:{}", parent.composer_id)],
-            )?;
-            let parent_store = json!({
-                "composer_header": {
-                    "composerId": parent.composer_id,
-                    "isSubagent": false,
-                },
-                "composer_data": serde_json::from_str::<Value>(&parent_data).ok()?,
-            })
-            .to_string();
-            detect(&parent_store, &child_store)
-        })
-        .max_by_key(|observation| observation.inherited_item_count.unwrap_or_default())
+        .to_string();
+        let Some(observation) = detect(&parent_store, &child_store) else {
+            continue;
+        };
+        match best.as_ref().map(|best| {
+            observation
+                .inherited_item_count
+                .cmp(&best.inherited_item_count)
+        }) {
+            Some(std::cmp::Ordering::Less) => {}
+            Some(std::cmp::Ordering::Equal) => ambiguous = true,
+            _ => {
+                ambiguous = false;
+                best = Some(observation);
+            }
+        }
+    }
+    if ambiguous { None } else { best }
 }
 
 fn build_desktop_cursor_session_content(
@@ -1097,21 +1094,61 @@ fn build_desktop_cursor_session_content(
     composer_id: &str,
     cwd: Option<&str>,
     fork_observation: Option<&ForkObservation>,
+    workspace: Option<(&str, bool, Option<bool>)>,
 ) -> Option<String> {
     let snapshot = global.unchecked_transaction().ok()?;
     let global = &*snapshot;
-    let composer_raw = sqlite_query_string(
+    let composer_raw = cursor_kv_text(
         global,
-        "SELECT value FROM cursorDiskKV WHERE key = ?1",
-        params![format!("composerData:{composer_id}")],
+        "cursorDiskKV",
+        &format!("composerData:{composer_id}"),
     )?;
     let composer = serde_json::from_str::<Value>(&composer_raw).ok()?;
+    let indexed = workspace.is_some_and(|(_, indexed, _)| indexed);
+    let indexed_owner = indexed_composer_owner(global, composer_id);
+    if composer
+        .get("composerId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id != composer_id)
+        || workspace.is_some_and(|(workspace_id, indexed, _)| {
+            (indexed
+                && indexed_owner.as_ref().and_then(|(id, _)| id.as_deref()) != Some(workspace_id))
+                || [
+                    composer.get("workspaceId"),
+                    composer.pointer("/workspaceIdentifier/id"),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|recorded| recorded.as_str().is_some_and(|id| id != workspace_id))
+        })
+    {
+        return None;
+    }
+    let indexed_flag = indexed_owner.and_then(|(_, is_subagent)| is_subagent);
+    let owner_flags = [
+        workspace.and_then(|(_, _, is_subagent)| is_subagent),
+        indexed_flag,
+        composer.get("isSubagent").and_then(|value| {
+            value
+                .as_bool()
+                .or_else(|| value.as_i64().map(|value| value != 0))
+        }),
+    ];
+    let is_subagent = if owner_flags.contains(&Some(true)) {
+        Some(true)
+    } else if indexed {
+        indexed_flag
+    } else {
+        owner_flags.into_iter().flatten().max()
+    };
     let model = composer
         .pointer("/modelConfig/modelName")
         .or_else(|| composer.pointer("/lastUsedModel/name"))
         .or_else(|| composer.pointer("/model/name"))
         .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty());
+        .filter(|value| {
+            !value.trim().is_empty() && value.len() <= crate::analysis::EVIDENCE_STRING_CAP
+        });
 
     let mut header_ids = composer
         .get("fullConversationHeadersOnly")
@@ -1124,7 +1161,7 @@ fn build_desktop_cursor_session_content(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let scope_ordering_proven = composer
+    let inline_order_proven = composer
         .get("fullConversationHeadersOnly")
         .and_then(Value::as_array)
         .is_some_and(|headers| {
@@ -1136,26 +1173,42 @@ fn build_desktop_cursor_session_content(
                         .is_some_and(|id| !id.is_empty())
                 })
                 && header_ids.iter().collect::<HashSet<_>>().len() == header_ids.len()
-        })
-        && composer
-            .get("conversation")
-            .is_none_or(|value| value.is_null() || value.as_array().is_some_and(Vec::is_empty))
+        });
+    let no_legacy_order = composer
+        .get("conversation")
+        .is_none_or(|value| value.is_null() || value.as_array().is_some_and(Vec::is_empty))
         && composer.get("conversationMap").is_none_or(|value| {
             value.is_null() || value.as_object().is_some_and(serde_json::Map::is_empty)
         });
 
-    header_ids.extend(extract_bubble_ids_from_value(
-        composer.get("conversation").unwrap_or(&Value::Null),
-    ));
-    header_ids.extend(extract_bubble_ids_from_value(
-        composer.get("conversationMap").unwrap_or(&Value::Null),
-    ));
-    dedupe_preserving_order(&mut header_ids);
-
-    let mut bubbles = query_cursor_bubbles(global, composer_id);
-    if header_ids.is_empty() {
-        header_ids.extend(bubbles.keys().cloned());
-        header_ids.sort();
+    let mut chunk_roles = HashMap::new();
+    let scope_ordering_proven = if composer
+        .get("headerLog")
+        .is_some_and(|value| !value.is_null())
+    {
+        if !indexed || !header_ids.is_empty() || !no_legacy_order {
+            return None;
+        }
+        for header in read_cursor_header_chunks(global, composer_id, &composer)? {
+            header_ids.push(header.bubble_id.clone());
+            chunk_roles.insert(header.bubble_id, header.role);
+        }
+        true
+    } else {
+        header_ids.extend(extract_bubble_ids_from_value(
+            composer.get("conversation").unwrap_or(&Value::Null),
+        ));
+        header_ids.extend(extract_bubble_ids_from_value(
+            composer.get("conversationMap").unwrap_or(&Value::Null),
+        ));
+        dedupe_preserving_order(&mut header_ids);
+        if header_ids.is_empty() {
+            header_ids = query_cursor_bubble_ids(global, composer_id)?;
+        }
+        inline_order_proven && no_legacy_order
+    };
+    if header_ids.len() > MAX_CURSOR_STORE_ROWS {
+        return None;
     }
 
     // Cursor IDE stores the composer title (both AI-set and user-renamed)
@@ -1171,9 +1224,7 @@ fn build_desktop_cursor_session_content(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let mut lines = Vec::new();
-    lines.push(
-        json!({
+    let mut output = json!({
             "sessionId": composer_id,
             "session_id": composer_id,
             "cwd": cwd,
@@ -1184,106 +1235,66 @@ fn build_desktop_cursor_session_content(
             "lastUpdatedAt": composer.get("lastUpdatedAt").and_then(Value::as_i64),
             "cursor_source": "desktop_state_vscdb",
             "cursor_scope_ordering": if scope_ordering_proven { "recorded_headers" } else { "unproven" },
+            "isSubagent": is_subagent,
             "workspaceId": composer.get("workspaceId").and_then(Value::as_str),
             FORK_OBSERVATION_KEY: fork_observation,
-        })
-        .to_string(),
-    );
+        }).to_string();
+    let header_len = output.len();
+    const LIMIT_MARKER: &str = "\n{\"type\":\"__composer_byte_limit__\"}";
+    if header_len + LIMIT_MARKER.len() > MAX_CURSOR_STORE_BYTES {
+        return None;
+    }
 
+    let mut bytes = 0;
     for bubble_id in header_ids {
-        let Some(bubble) = bubbles.remove(&bubble_id) else {
-            lines.push(json!({"type":"__missing_bubble__","bubbleId":bubble_id}).to_string());
-            continue;
-        };
-        let Some(role) = cursor_role_for_value(&bubble) else {
-            lines.push(json!({"type":"__unknown_bubble_role__","bubbleId":bubble_id}).to_string());
-            continue;
-        };
-        if role == "assistant"
-            && bubble.get("toolFormerData").is_some()
-            && bubble.get("bubbleId").and_then(Value::as_str) != Some(bubble_id.as_str())
-        {
-            lines
-                .push(json!({"type":"__invalid_tool_identity__","bubbleId":bubble_id}).to_string());
-            continue;
-        }
-        let content = extract_cursor_bubble_text(&bubble);
-        if content.is_none() && (role == "user" || bubble.get("toolFormerData").is_none()) {
-            if role == "user" {
-                lines.push(
-                    json!({"type":"__unavailable_user_content__","bubbleId":bubble_id}).to_string(),
-                );
-            }
-            continue;
-        };
-        lines.push(
-            json!({
-                "role": role,
-                "content": content.unwrap_or_default(),
-                "cursor_tool_result": cursor_native_tool_fields(&bubble),
-                "timestamp": bubble.get("createdAt").and_then(Value::as_str),
-                "model": bubble.pointer("/modelInfo/modelName").and_then(Value::as_str).or(model),
-                "bubbleId": bubble_id,
-            })
-            .to_string(),
+        let bubble_raw = cursor_kv_text(
+            global,
+            "cursorDiskKV",
+            &format!("bubbleId:{composer_id}:{bubble_id}"),
         );
-    }
-
-    if lines.len() == 1 {
-        None
-    } else {
-        Some(lines.join("\n"))
-    }
-}
-
-fn cursor_native_tool_fields(bubble: &Value) -> Value {
-    let Some(tool) = bubble.get("toolFormerData").and_then(Value::as_object) else {
-        return Value::Null;
-    };
-    let mut fields = serde_json::Map::new();
-    for key in ["name", "toolCallId", "status", "params", "result"] {
-        if let Some(value) = tool.get(key).and_then(Value::as_str)
-            && value.len() <= crate::analysis::MAX_CONTENT_PART_BYTES
-        {
-            fields.insert(key.into(), Value::String(value.into()));
+        bytes += bubble_raw.as_ref().map_or(0, String::len);
+        if bytes > MAX_CURSOR_STORE_BYTES {
+            output.push_str(LIMIT_MARKER);
+            break;
         }
+        let Some(line) = cursor_composer_bubble_line(
+            &bubble_id,
+            bubble_raw.as_deref(),
+            chunk_roles.get(&bubble_id).copied(),
+        ) else {
+            continue;
+        };
+        if output.len() + 1 + line.len() + LIMIT_MARKER.len() > MAX_CURSOR_STORE_BYTES {
+            output.push_str(LIMIT_MARKER);
+            break;
+        }
+        output.push('\n');
+        output.push_str(&line);
     }
-    if let Some(status) = tool
-        .get("additionalData")
-        .and_then(|value| value.get("status"))
-        .and_then(Value::as_str)
-        .filter(|status| matches!(*status, "success" | "error"))
-    {
-        fields.insert("native_status".into(), Value::String(status.into()));
-    }
-    Value::Object(fields)
+    (output.len() > header_len).then_some(output)
 }
 
-fn query_cursor_bubbles(global: &Connection, composer_id: &str) -> BTreeMap<String, Value> {
-    let mut out = BTreeMap::new();
-    let Ok(mut stmt) =
-        global.prepare("SELECT key, value FROM cursorDiskKV WHERE key LIKE ?1 ORDER BY key")
-    else {
-        return out;
-    };
-    let pattern = format!("bubbleId:{composer_id}:%");
-    let Ok(rows) = stmt.query_map(params![pattern], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    }) else {
-        return out;
-    };
-
-    for row in rows.flatten() {
-        let prefix = format!("bubbleId:{composer_id}:");
-        let Some(bubble_id) = row.0.strip_prefix(&prefix) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<Value>(&row.1) else {
-            continue;
-        };
-        out.insert(bubble_id.to_string(), value);
+fn query_cursor_bubble_ids(global: &Connection, composer_id: &str) -> Option<Vec<String>> {
+    let prefix = format!("bubbleId:{composer_id}:");
+    let upper = format!("bubbleId:{composer_id};");
+    let mut statement = global
+        .prepare(
+            "SELECT CASE WHEN length(CAST(key AS BLOB)) <= 512 THEN key END
+           FROM cursorDiskKV WHERE key COLLATE BINARY > ?1 AND key COLLATE BINARY < ?2
+          ORDER BY key COLLATE BINARY LIMIT ?3",
+        )
+        .ok()?;
+    let rows = statement
+        .query_map(params![prefix, upper, MAX_CURSOR_STORE_ROWS + 1], |row| {
+            row.get::<_, String>(0)
+        })
+        .ok()?;
+    let mut ids = Vec::new();
+    for row in rows {
+        let key = row.ok()?;
+        ids.push(key.strip_prefix(&prefix)?.to_owned());
     }
-    out
+    (ids.len() <= MAX_CURSOR_STORE_ROWS).then_some(ids)
 }
 
 fn cursor_role_for_type(kind: Option<i64>) -> Option<&'static str> {
@@ -1573,6 +1584,7 @@ fn merge_cursor_candidate_metadata(
     selected: &mut CursorDiscoveredSession,
     other: &CursorDiscoveredSession,
 ) {
+    let bounded = selected.priority == CursorSourcePriority::DesktopComposer;
     let (
         SessionSource::Inline {
             content: selected_content,
@@ -1612,7 +1624,10 @@ fn merge_cursor_candidate_metadata(
             selected_metadata[key] = value.clone();
         }
     }
-    *selected_content = format!("{selected_metadata}\n{selected_rest}");
+    let metadata = selected_metadata.to_string();
+    if !bounded || metadata.len() + 1 + selected_rest.len() <= MAX_CURSOR_STORE_BYTES {
+        *selected_content = format!("{metadata}\n{selected_rest}");
+    }
 }
 
 fn cursor_discovered_key(candidate: &CursorDiscoveredSession) -> String {
@@ -1638,39 +1653,18 @@ fn should_replace_cursor_candidate(
 }
 
 fn query_cursor_store_db_sessions(chats_root: &Path, cutoff: i64) -> Vec<CursorDiscoveredSession> {
-    let mut snapshots = Vec::new();
-    let mut stack = vec![chats_root.to_path_buf()];
-    while let Some(path) = stack.pop() {
-        let entries = match crate::discovery::source_fs::read_dir(&path) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if crate::discovery::source_fs::is_dir(&path) {
-                stack.push(path);
-                continue;
-            }
-            if path.file_name().and_then(|name| name.to_str()) != Some("store.db") {
-                continue;
-            }
-            let Some(snapshot) = read_cursor_store_db_snapshot(&path) else {
-                continue;
-            };
-            snapshots.push(snapshot);
-        }
-    }
-
-    let observations = snapshots
-        .iter()
-        .map(|child| cursor_store_db_fork_observation(&snapshots, child))
-        .collect::<Vec<_>>();
-    snapshots
-        .into_iter()
-        .zip(observations)
-        .filter_map(|(snapshot, observation)| {
-            let candidate = snapshot.into_candidate(observation.as_ref())?;
-            (candidate.log.updated_at.unwrap_or_default() >= cutoff).then_some(candidate)
+    let Ok(workspaces) = crate::discovery::source_fs::read_dir(chats_root) else {
+        return Vec::new();
+    };
+    workspaces
+        .flatten()
+        .filter_map(|workspace| crate::discovery::source_fs::read_dir(workspace.path()).ok())
+        .flat_map(|entries| entries.flatten())
+        .filter_map(|session| {
+            let snapshot =
+                read_recent_cursor_store_db_snapshot(&session.path().join("store.db"), cutoff)?;
+            let observation = cursor_store_db_fork_observation(&snapshot);
+            snapshot.into_candidate(observation.as_ref())
         })
         .collect()
 }
@@ -1680,13 +1674,13 @@ fn build_cursor_store_db_session(path: &Path) -> Option<CursorDiscoveredSession>
     read_cursor_store_db_snapshot(path)?.into_candidate(None)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CursorStoreDbSnapshot {
     path: PathBuf,
     workspace_dir: PathBuf,
     metadata: CursorStoreDbMetadata,
     records: Vec<(String, String)>,
-    blob_ids: HashSet<String>,
+    blob_ids: Option<HashSet<String>>,
     file_mtime: i64,
 }
 
@@ -1698,13 +1692,7 @@ impl CursorStoreDbSnapshot {
         let explicit_observation = cursor_store_db_subagent_observation(&self.metadata);
         let observation = explicit_observation.as_ref().or(fork_observation);
         let content = build_cursor_store_db_content(&self.metadata, &self.records, observation)?;
-        let metadata_updated_at = self
-            .metadata
-            .updated_at
-            .or(self.metadata.created_at)
-            .map(normalize_epoch_guess)
-            .unwrap_or_default();
-        let updated_at = self.file_mtime.max(metadata_updated_at);
+        let updated_at = cursor_store_activity(&self.metadata, self.file_mtime);
         Some(CursorDiscoveredSession {
             canonical_id: Some(self.metadata.session_id.clone()),
             workspace_hint: self.metadata.cwd.clone(),
@@ -1724,32 +1712,15 @@ impl CursorStoreDbSnapshot {
     }
 }
 
+#[cfg(test)]
 fn read_cursor_store_db_snapshot(path: &Path) -> Option<CursorStoreDbSnapshot> {
-    let conn = open_sqlite_readonly(path).ok()?;
-    let mut records = Vec::new();
-    let mut meta_values = Vec::new();
-    for table in ["meta", "blobs"] {
-        if !sqlite_table_exists(&conn, table) {
-            continue;
-        }
-        let (rows, unreadable) = sqlite_table_string_rows(&conn, table);
-        if table == "meta" {
-            meta_values.extend(rows.iter().map(|(_, value)| value.clone()));
-        } else {
-            records.extend(rows);
-        }
-        if table == "blobs" && unreadable {
-            records.push((
-                "cursor-unreadable-blob".to_owned(),
-                r#"{"type":"__unreadable_blob__"}"#.to_owned(),
-            ));
-        }
-    }
-    if records.is_empty() {
-        return None;
-    }
+    read_recent_cursor_store_db_snapshot(path, i64::MIN)
+}
 
-    let metadata = parse_cursor_store_db_metadata(&meta_values)?;
+fn read_recent_cursor_store_db_snapshot(path: &Path, cutoff: i64) -> Option<CursorStoreDbSnapshot> {
+    let conn = open_sqlite_readonly(path).ok()?;
+    let snapshot = conn.unchecked_transaction().ok()?;
+    let metadata = read_cursor_store_db_metadata(&snapshot)?;
     let file_mtime = crate::discovery::source_fs::metadata(path)
         .ok()?
         .modified()
@@ -1757,78 +1728,136 @@ fn read_cursor_store_db_snapshot(path: &Path) -> Option<CursorStoreDbSnapshot> {
         .duration_since(UNIX_EPOCH)
         .ok()?
         .as_secs() as i64;
+    if cursor_store_activity(&metadata, file_mtime) < cutoff
+        || !sqlite_table_exists(&snapshot, "blobs")
+    {
+        return None;
+    }
+    let (mut records, unreadable) = sqlite_table_string_rows(&snapshot, "blobs");
+    if unreadable {
+        records.push((
+            "cursor-unreadable-blob".to_owned(),
+            r#"{"type":"__unreadable_blob__"}"#.to_owned(),
+        ));
+    }
+    if records.is_empty() {
+        return None;
+    }
+
     let workspace_dir = path.parent()?.parent()?.to_path_buf();
     Some(CursorStoreDbSnapshot {
         path: path.to_path_buf(),
         workspace_dir,
         metadata,
         records,
-        blob_ids: cursor_store_blob_ids(&conn),
+        blob_ids: cursor_store_blob_ids(&snapshot),
         file_mtime,
     })
 }
 
-fn cursor_store_blob_ids(conn: &Connection) -> HashSet<String> {
+fn cursor_store_activity(metadata: &CursorStoreDbMetadata, file_mtime: i64) -> i64 {
+    let metadata_updated_at = metadata
+        .updated_at
+        .or(metadata.created_at)
+        .map(normalize_epoch_guess)
+        .unwrap_or_default();
+    file_mtime.max(metadata_updated_at)
+}
+
+fn read_cursor_store_db_metadata(conn: &Connection) -> Option<CursorStoreDbMetadata> {
+    let (rows, _) = sqlite_table_string_rows(conn, "meta");
+    let values = rows.into_iter().map(|(_, value)| value).collect::<Vec<_>>();
+    parse_cursor_store_db_metadata(&values)
+}
+
+const MAX_CURSOR_FORK_BLOB_IDS: usize = 1024;
+const MAX_CURSOR_FORK_STORES: usize = 64;
+
+fn cursor_store_blob_ids(conn: &Connection) -> Option<HashSet<String>> {
     for column in ["id", "key"] {
-        let sql = format!("SELECT {column} FROM blobs");
+        let sql = format!(
+            "SELECT CASE WHEN length(CAST({column} AS BLOB)) = 64 THEN {column} END
+               FROM blobs LIMIT ?1"
+        );
         let Ok(mut stmt) = conn.prepare(&sql) else {
             continue;
         };
-        let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
-            continue;
-        };
-        return rows
-            .flatten()
-            .filter(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .collect();
+        let rows = stmt
+            .query_map([MAX_CURSOR_FORK_BLOB_IDS + 1], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .ok()?;
+        let mut ids = HashSet::new();
+        for (index, row) in rows.enumerate() {
+            if index == MAX_CURSOR_FORK_BLOB_IDS {
+                return None;
+            }
+            if let Some(id) = row
+                .ok()?
+                .filter(|id| id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            {
+                ids.insert(id);
+            }
+        }
+        return Some(ids);
     }
-    HashSet::new()
+    None
 }
 
-fn cursor_store_db_fork_observation(
-    snapshots: &[CursorStoreDbSnapshot],
-    child: &CursorStoreDbSnapshot,
-) -> Option<ForkObservation> {
+fn cursor_store_db_fork_observation(child: &CursorStoreDbSnapshot) -> Option<ForkObservation> {
     let child_created_at = child.metadata.created_at?;
-    if child.blob_ids.is_empty() {
+    let child_ids = child.blob_ids.as_ref()?;
+    if child_ids.is_empty() || child.metadata.parent_session_id.is_some() {
         return None;
     }
-    let eligible = snapshots
-        .iter()
-        .filter(|parent| {
-            parent.workspace_dir == child.workspace_dir
-                && parent.metadata.session_id != child.metadata.session_id
-                && parent
-                    .metadata
-                    .created_at
-                    .is_some_and(|created_at| created_at <= child_created_at)
-                && !parent.blob_ids.is_empty()
-                && parent.blob_ids.len() < child.blob_ids.len()
-                && parent.blob_ids.is_subset(&child.blob_ids)
-        })
-        .collect::<Vec<_>>();
+    let entries = crate::discovery::source_fs::read_dir(&child.workspace_dir).ok()?;
+    let mut eligible = Vec::new();
+    for (index, entry) in entries.enumerate() {
+        if index == MAX_CURSOR_FORK_STORES {
+            return None;
+        }
+        let parent_path = entry.ok()?.path().join("store.db");
+        if parent_path == child.path
+            || !crate::discovery::source_fs::try_exists(&parent_path).ok()?
+        {
+            continue;
+        }
+        let parent = open_sqlite_readonly(&parent_path).ok()?;
+        let snapshot = parent.unchecked_transaction().ok()?;
+        let Some(metadata) = read_cursor_store_db_metadata(&snapshot) else {
+            continue;
+        };
+        if metadata.session_id == child.metadata.session_id
+            || metadata
+                .created_at
+                .is_none_or(|created_at| created_at > child_created_at)
+        {
+            continue;
+        }
+        let ids = cursor_store_blob_ids(&snapshot)?;
+        if !ids.is_empty() && ids.len() < child_ids.len() && ids.is_subset(child_ids) {
+            eligible.push((metadata.session_id, ids));
+        }
+    }
     let maximal = eligible
         .iter()
-        .copied()
-        .filter(|parent| {
-            !eligible.iter().copied().any(|other| {
-                parent.metadata.session_id != other.metadata.session_id
-                    && parent.blob_ids.len() < other.blob_ids.len()
-                    && parent.blob_ids.is_subset(&other.blob_ids)
+        .filter(|(parent, ids)| {
+            !eligible.iter().any(|(other, other_ids)| {
+                parent != other && ids.len() < other_ids.len() && ids.is_subset(other_ids)
             })
         })
         .collect::<Vec<_>>();
-    let [parent] = maximal.as_slice() else {
+    let [(parent, ids)] = maximal.as_slice() else {
         return None;
     };
     Some(ForkObservation {
         parent_agent: "cursor".to_string(),
-        parent_agent_session_id: parent.metadata.session_id.clone(),
+        parent_agent_session_id: parent.clone(),
         fork_kind: "fork".to_string(),
         provider_fork_point_id: None,
         detection_source: "stable_id_prefix".to_string(),
         confidence: 100,
-        inherited_item_count: parent.blob_ids.len().try_into().ok(),
+        inherited_item_count: ids.len().try_into().ok(),
         extractor_version: "cursor-store-db-v1".to_string(),
     })
 }
@@ -2108,24 +2137,48 @@ fn sqlite_table_exists(conn: &Connection, table: &str) -> bool {
     .is_ok()
 }
 
+const MAX_CURSOR_STORE_ROWS: usize = 16_384;
+const MAX_CURSOR_STORE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CURSOR_STORE_VALUE_BYTES: usize = 2 * 1024 * 1024;
+
 fn sqlite_table_string_rows(conn: &Connection, table: &str) -> (Vec<(String, String)>, bool) {
     let mut out = Vec::new();
-    let direct_sql = if table == "blobs" && conn.prepare("SELECT id, data FROM blobs").is_ok() {
-        "SELECT id, CAST(data AS TEXT) FROM blobs ORDER BY rowid".to_owned()
+    let (key, value) = if table == "blobs" && conn.prepare("SELECT id, data FROM blobs").is_ok() {
+        ("id", "data")
     } else {
-        format!("SELECT key, CAST(value AS TEXT) FROM {table} ORDER BY rowid")
+        ("key", "value")
     };
+    let bounded_value = |column: &str| {
+        format!(
+            "CASE WHEN length(CAST({column} AS BLOB)) <= {MAX_CURSOR_STORE_VALUE_BYTES}
+                  THEN CAST({column} AS TEXT) END"
+        )
+    };
+    let direct_sql = format!(
+        "SELECT {}, {} FROM {table} ORDER BY rowid LIMIT {}",
+        bounded_value(key),
+        bounded_value(value),
+        MAX_CURSOR_STORE_ROWS + 1,
+    );
     if let Ok(mut stmt) = conn.prepare(&direct_sql)
         && let Ok(rows) = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
     {
         let mut unreadable = false;
-        for row in rows {
+        let mut retained_bytes = 0;
+        for (index, row) in rows.enumerate() {
+            if index == MAX_CURSOR_STORE_ROWS {
+                return (out, true);
+            }
             let Ok((key, value)) = row else {
                 unreadable = true;
                 continue;
             };
+            retained_bytes += key.len() + value.len();
+            if retained_bytes > MAX_CURSOR_STORE_BYTES {
+                return (out, true);
+            }
             // Cursor stores may contain binary or truncated blobs. Keep the
             // readable rows, but retain a partial marker when a relevant row
             // cannot be decoded.
@@ -2153,13 +2206,20 @@ fn sqlite_table_string_rows(conn: &Connection, table: &str) -> (Vec<(String, Str
     if columns.is_empty() {
         return (out, true);
     }
-    let sql = format!("SELECT * FROM {table}");
+    let columns = columns.into_iter().take(32).collect::<Vec<_>>();
+    let selected = columns
+        .iter()
+        .map(|column| bounded_value(&format!("\"{}\"", column.replace('"', "\"\""))))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {selected} FROM {table} LIMIT {MAX_CURSOR_STORE_ROWS}");
     let Ok(mut stmt) = conn.prepare(&sql) else {
         return (out, true);
     };
     let Ok(mut rows) = stmt.query([]) else {
         return (out, true);
     };
+    let mut retained_bytes = 0;
     while let Ok(Some(row)) = rows.next() {
         let mut key = None;
         let mut value = None;
@@ -2179,19 +2239,14 @@ fn sqlite_table_string_rows(conn: &Connection, table: &str) -> (Vec<(String, Str
                     value = Some(decoded);
                 }
             }
-            if value.is_none()
-                && let Ok(bytes) = row.get::<_, Vec<u8>>(idx)
-                && let Ok(text) = String::from_utf8(bytes)
-            {
-                if looks_like_jsonish(&text) {
-                    value = Some(text);
-                } else if let Some(decoded) = decode_hex_jsonish(&text) {
-                    value = Some(decoded);
-                }
-            }
         }
         if let Some(value) = value {
-            out.push((key.unwrap_or_else(|| table.to_string()), value));
+            let key = key.unwrap_or_else(|| table.to_owned());
+            retained_bytes += key.len() + value.len();
+            if retained_bytes > MAX_CURSOR_STORE_BYTES {
+                break;
+            }
+            out.push((key, value));
         }
     }
     (out, true)
@@ -2322,7 +2377,7 @@ mod tests {
                 .unwrap();
             }
             let content =
-                build_desktop_cursor_session_content(&db, "synthetic", None, None).unwrap();
+                build_desktop_cursor_session_content(&db, "synthetic", None, None, None).unwrap();
             assert_cursor_scope_ordering_gap(&content);
             let turns = content
                 .lines()
@@ -2373,7 +2428,8 @@ mod tests {
             ],
         )
         .unwrap();
-        let content = build_desktop_cursor_session_content(&db, "synthetic", None, None).unwrap();
+        let content =
+            build_desktop_cursor_session_content(&db, "synthetic", None, None, None).unwrap();
         let records = content
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -2425,7 +2481,8 @@ mod tests {
             )
             .unwrap();
         }
-        let content = build_desktop_cursor_session_content(&db, "synthetic", None, None).unwrap();
+        let content =
+            build_desktop_cursor_session_content(&db, "synthetic", None, None, None).unwrap();
         let records = content
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())

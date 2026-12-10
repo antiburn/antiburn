@@ -104,15 +104,16 @@ async fn production_scan_switches_to_v2_and_reconstructs_its_strict_fingerprint_
     let native = fixture(&path, home.path());
     let v1 = source(&path, "ses_selected", SourceFormat::OpenCodeSqliteV1);
     let v2 = source(&path, "ses_selected", SourceFormat::OpenCodeSqliteV2);
+    let key = opencode_database_test_key(&path, "ses_selected");
     let store = Store::open(state.path()).unwrap();
     scan_at(&store, home.path(), vec![v1], 1000).await;
-    let first = store.session(&key("ses_selected")).unwrap().unwrap();
-    assert_eq!(first.source_label, "opencode:ses_selected");
+    let first = store.session(&key).unwrap().unwrap();
+    assert_eq!(first.source_label, format!("opencode:{}", key.session_id));
     assert!(first.source_fingerprint.is_some());
     migrate(&native, home.path());
     scan_at(&store, home.path(), vec![v2.clone()], 1001).await;
-    let selected = store.session(&key("ses_selected")).unwrap().unwrap();
-    assert_eq!(selected.source_label, v2.source_label());
+    let selected = store.session(&key).unwrap().unwrap();
+    assert_eq!(selected.source_label, indexed_source_label(&v2, &key));
     let revision = fingerprint::admission_revision(&v2).await.unwrap();
     let strict = fingerprint::strict_fingerprint(&v2, &revision)
         .await
@@ -132,8 +133,8 @@ async fn production_scan_switches_to_v2_and_reconstructs_its_strict_fingerprint_
         .unwrap();
     let store = Store::open(state.path()).unwrap();
     scan_at(&store, home.path(), Vec::new(), 1301).await;
-    let current = store.session(&key("ses_selected")).unwrap().unwrap();
-    assert_eq!(current.source_label, v2.source_label());
+    let current = store.session(&key).unwrap().unwrap();
+    assert_eq!(current.source_label, indexed_source_label(&v2, &key));
     assert_ne!(current.source_fingerprint.as_ref(), Some(&strict));
     assert_eq!(
         current.source_fingerprint,
@@ -151,6 +152,9 @@ async fn production_scan_hides_retained_v1_after_v2_deletion_app_delete_and_rest
     let v1 = source(&path, "ses_selected", SourceFormat::OpenCodeSqliteV1);
     let v2 = source(&path, "ses_selected", SourceFormat::OpenCodeSqliteV2);
     let v1_only = source(&path, "ses_v1_only", SourceFormat::OpenCodeSqliteV1);
+    let selected_key = opencode_database_test_key(&path, "ses_selected");
+    let v1_only_key = opencode_database_test_key(&path, "ses_v1_only");
+    let new_v1_key = opencode_database_test_key(&path, "ses_new_v1");
     let store = Store::open(state.path()).unwrap();
     scan_at(&store, home.path(), vec![v2.clone(), v1_only.clone()], 1000).await;
     native
@@ -166,22 +170,18 @@ async fn production_scan_hides_retained_v1_after_v2_deletion_app_delete_and_rest
     assert!(fingerprint::admission_revision(&v1).await.is_some());
     scan_at(&store, home.path(), vec![v1.clone()], 1300).await;
     assert_eq!(
-        store
-            .session(&key("ses_selected"))
-            .unwrap()
-            .unwrap()
-            .source_label,
-        v2.source_label()
+        store.session(&selected_key).unwrap().unwrap().source_label,
+        indexed_source_label(&v2, &selected_key)
     );
     assert!(
         store
-            .pending_source_fingerprint(&key("ses_selected"))
+            .pending_source_fingerprint(&selected_key)
             .unwrap()
             .unwrap()
             .source_path
             .is_none()
     );
-    store.delete_session(&key("ses_selected")).unwrap().unwrap();
+    store.delete_session(&selected_key).unwrap().unwrap();
     drop(store);
 
     let store = Store::open(state.path()).unwrap();
@@ -192,22 +192,14 @@ async fn production_scan_hides_retained_v1_after_v2_deletion_app_delete_and_rest
         1600,
     )
     .await;
-    assert!(store.session(&key("ses_selected")).unwrap().is_none());
+    assert!(store.session(&selected_key).unwrap().is_none());
     assert_eq!(
-        store
-            .session(&key("ses_new_v1"))
-            .unwrap()
-            .unwrap()
-            .source_label,
-        new_v1.source_label()
+        store.session(&new_v1_key).unwrap().unwrap().source_label,
+        indexed_source_label(&new_v1, &new_v1_key)
     );
     assert_eq!(
-        store
-            .session(&key("ses_v1_only"))
-            .unwrap()
-            .unwrap()
-            .source_label,
-        v1_only.source_label()
+        store.session(&v1_only_key).unwrap().unwrap().source_label,
+        indexed_source_label(&v1_only, &v1_only_key)
     );
     store.clear_local_session_data().unwrap();
     drop(store);
@@ -215,16 +207,12 @@ async fn production_scan_hides_retained_v1_after_v2_deletion_app_delete_and_rest
     let store = Store::open(state.path()).unwrap();
     scan_at(&store, home.path(), vec![v1.clone()], 1900).await;
     assert_eq!(
-        store
-            .session(&key("ses_selected"))
-            .unwrap()
-            .unwrap()
-            .source_label,
-        v1.source_label()
+        store.session(&selected_key).unwrap().unwrap().source_label,
+        indexed_source_label(&v1, &selected_key)
     );
     assert!(
         store
-            .session(&key("ses_selected"))
+            .session(&selected_key)
             .unwrap()
             .unwrap()
             .source_fingerprint
@@ -233,30 +221,110 @@ async fn production_scan_hides_retained_v1_after_v2_deletion_app_delete_and_rest
 }
 
 #[tokio::test]
-async fn production_scan_prefers_v2_to_a_newer_v1_copy_from_another_database() {
+async fn production_scan_preserves_duplicate_ids_and_v2_selection_is_store_scoped() {
+    const ROOT_ENV: &str = "ANTIBURN_TEST_OPENCODE_SCOPED_ROOT";
+    let Some(root) = std::env::var_os(ROOT_ENV) else {
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "scan::owner::v2_tests::production_scan_preserves_duplicate_ids_and_v2_selection_is_store_scoped",
+                "--nocapture",
+            ])
+            .env(ROOT_ENV, directory.path())
+            .env("OPENCODE_DATA_DIR", directory.path())
+            .env_remove("OPENCODE_DB")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated discovery regression failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let home = PathBuf::from(root);
     let state = tempfile::tempdir().unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let legacy_path = home.path().join("legacy.db");
-    let current_path = home.path().join("current.db");
-    let _legacy = fixture(&legacy_path, home.path());
-    let current = fixture(&current_path, home.path());
-    migrate(&current, home.path());
-    let mut v1 = source(&legacy_path, "ses_selected", SourceFormat::OpenCodeSqliteV1);
-    v1.updated_at = Some(2000);
+    let legacy_path = home.join("opencode.db");
+    let current_path = home.join("opencode-preview.db");
+    let legacy = fixture(&legacy_path, &home);
+    let current = fixture(&current_path, &home);
+    migrate(&current, &home);
+    let v1 = source(&legacy_path, "ses_selected", SourceFormat::OpenCodeSqliteV1);
     let v2 = source(
         &current_path,
         "ses_selected",
         SourceFormat::OpenCodeSqliteV2,
     );
     let store = Store::open(state.path()).unwrap();
-    scan_at(&store, home.path(), vec![v1, v2.clone()], 1000).await;
-    assert_eq!(
-        store
-            .session(&key("ses_selected"))
-            .unwrap()
-            .unwrap()
-            .source_label,
-        v2.source_label()
+    let v1_key = opencode_database_test_key(&legacy_path, "ses_selected");
+    let v2_key = opencode_database_test_key(&current_path, "ses_selected");
+    assert_ne!(v1_key, v2_key);
+    let explorer = Explorers::DISK.get(&AgentKind::OpenCode);
+    scan_at(
+        &store,
+        &home,
+        explorer.discover_recent(1000, 1000).await,
+        1000,
+    )
+    .await;
+    for (key, source, path) in [(&v1_key, &v1, &legacy_path), (&v2_key, &v2, &current_path)] {
+        let record = store.session(key).unwrap().unwrap();
+        assert_eq!(record.source_label, indexed_source_label(source, key));
+        assert!(record.source_fingerprint.is_some());
+        let activity = SessionActivityKey::new("native", "opencode", &record.source_label);
+        assert_eq!(
+            store
+                .session_records_for_activity_keys(std::slice::from_ref(&activity))
+                .unwrap()[&activity]
+                .key,
+            *key,
+        );
+        assert!(matches!(
+            crate::analysis::locate_indexed_session_source(AgentKind::OpenCode, &record).await,
+            Some(SessionSource::ProviderDb { db_path, session_id, .. })
+                if db_path == *path && session_id == "ses_selected"
+        ));
+    }
+
+    store.delete_session(&v2_key).unwrap().unwrap();
+    current
+        .execute("DELETE FROM session_v2 WHERE id = 'ses_selected'", [])
+        .unwrap();
+    drop(store);
+    let store = Store::open(state.path()).unwrap();
+    scan_at(
+        &store,
+        &home,
+        explorer.discover_recent(1301, 1301).await,
+        1301,
+    )
+    .await;
+    assert!(store.session(&v2_key).unwrap().is_none());
+    assert!(store.session(&v1_key).unwrap().is_some());
+
+    legacy
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    drop(legacy);
+    std::fs::rename(&legacy_path, home.join("old-database.saved")).unwrap();
+    let _replacement = fixture(&legacy_path, &home);
+    let replacement_key = opencode_database_test_key(&legacy_path, "ses_selected");
+    assert_ne!(replacement_key, v1_key);
+    scan_at(
+        &store,
+        &home,
+        explorer.discover_recent(1302, 1302).await,
+        1302,
+    )
+    .await;
+    let old = store.session(&v1_key).unwrap().unwrap();
+    assert!(store.session(&replacement_key).unwrap().is_some());
+    assert!(
+        crate::analysis::locate_indexed_session_source(AgentKind::OpenCode, &old)
+            .await
+            .is_none()
     );
 }
 
@@ -290,6 +358,7 @@ async fn production_missing_database_keeps_retained_v1_fragments_hidden_until_cl
     let path = home.join("opencode.db");
     let native = fixture(&path, &home);
     migrate(&native, &home);
+    let selected_key = opencode_database_test_key(&path, "ses_selected");
     let fragments = home.join("storage/session/global");
     std::fs::create_dir_all(&fragments).unwrap();
     for id in ["ses_selected", "ses_fragment_only"] {
@@ -312,13 +381,10 @@ async fn production_missing_database_keeps_retained_v1_fragments_hidden_until_cl
         1000,
     )
     .await;
-    let v2_label = "opencode:ses_selected:open_code_v2_sqlite";
+    let v2_label =
+        crate::store::selected_source::opencode_v2_source_label(&selected_key.session_id);
     assert_eq!(
-        store
-            .session(&key("ses_selected"))
-            .unwrap()
-            .unwrap()
-            .source_label,
+        store.session(&selected_key).unwrap().unwrap().source_label,
         v2_label
     );
     native
@@ -352,21 +418,18 @@ async fn production_missing_database_keeps_retained_v1_fragments_hidden_until_cl
     candidates.push(file.clone());
     scan_at(&store, &home, candidates, 1300).await;
     assert_eq!(
-        store
-            .session(&key("ses_selected"))
-            .unwrap()
-            .unwrap()
-            .source_label,
+        store.session(&selected_key).unwrap().unwrap().source_label,
         v2_label
     );
     assert!(store.session(&key("ses_fragment_only")).unwrap().is_some());
-    store.delete_session(&key("ses_selected")).unwrap().unwrap();
+    store.delete_session(&selected_key).unwrap().unwrap();
     drop(store);
 
     let store = Store::open(state.path()).unwrap();
     let mut candidates = explorer.discover_recent(1000, 1000).await;
     candidates.push(file.clone());
     scan_at(&store, &home, candidates, 1600).await;
+    assert!(store.session(&selected_key).unwrap().is_none());
     assert!(store.session(&key("ses_selected")).unwrap().is_none());
     assert!(store.session(&key("ses_fragment_only")).unwrap().is_some());
     store.clear_local_session_data().unwrap();

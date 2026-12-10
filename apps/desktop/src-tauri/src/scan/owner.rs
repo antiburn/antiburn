@@ -12,6 +12,7 @@ use super::*;
 use crate::store::{
     EvidenceSourceRefresh, RepositoryPolicyPublishOutcome, RepositoryPolicySnapshot,
 };
+use anyhow::Context;
 
 const BATCH_SIZE: usize = 64;
 const TICK_PREPARATION_LIMIT: usize = 2;
@@ -306,6 +307,9 @@ fn identity(log: &SessionLog) -> String {
 }
 
 fn enqueue(queue: &mut ScanQueue<SessionLog>, log: SessionLog, origin: WorkOrigin) {
+    let keep_newest_activity = origin == WorkOrigin::Pass
+        && log.agent_type == AgentKind::OpenCode
+        && matches!(log.source, SessionSource::ProviderDb { .. });
     queue.enqueue(QueueInput {
         key: identity(&log),
         activity: log.updated_at,
@@ -314,6 +318,7 @@ fn enqueue(queue: &mut ScanQueue<SessionLog>, log: SessionLog, origin: WorkOrigi
         observed_at: Instant::now(),
         origin,
         live: origin == WorkOrigin::Live,
+        keep_newest_activity,
     });
 }
 
@@ -360,6 +365,60 @@ async fn source_refresh_reason(
 ) -> anyhow::Result<Option<EvidenceSourceRefresh>> {
     let store = store.clone();
     tokio::task::spawn_blocking(move || store.evidence_source_refresh_reason(&key)).await?
+}
+
+/// Resolve the store before the owner ranks database candidates by desktop key.
+async fn prepare_scanned_candidate(
+    store: &Store,
+    log: SessionLog,
+) -> anyhow::Result<(Option<DescriptionLog>, Option<SessionRecord>)> {
+    if fingerprint::uses_bounded_admission(&log)
+        && let SessionSource::ProviderDb { session_id, .. } = &log.source
+    {
+        let Some(revision) = fingerprint::admission_revision(&log).await else {
+            return Ok((None, None));
+        };
+        let binding = crate::store::selected_source::OpenCodeDatabaseBinding::from_activity_cursor(
+            &revision, session_id,
+        )
+        .context("OpenCode discovery did not bind the database")?;
+        let native_id = session_id.clone();
+        let (key, previous) = store_task(store, move |store| {
+            let key = store.opencode_database_session_key(&binding, &native_id)?;
+            let previous = store.session(&key)?;
+            Ok((key, previous))
+        })
+        .await?;
+        return Ok((
+            Some(DescriptionLog {
+                log,
+                key,
+                read: None,
+                admission_revision: Some(revision),
+            }),
+            previous,
+        ));
+    }
+
+    let activity_key = SessionActivityKey::new(
+        log.environment.key(),
+        log.agent_type.slug(),
+        log.source_label(),
+    );
+    let lookup_key = activity_key.clone();
+    let previous = store_task(store, move |store| {
+        let mut records =
+            store.session_records_for_activity_keys(std::slice::from_ref(&lookup_key))?;
+        Ok(records.remove(&lookup_key))
+    })
+    .await?;
+    let previous_map = previous
+        .as_ref()
+        .map(|record| (activity_key, record.clone()))
+        .into_iter()
+        .collect();
+    let mut descriptions = prepare_description_logs(vec![log], &previous_map).await?;
+    Ok((descriptions.pop(), previous))
 }
 
 async fn run(
@@ -454,7 +513,7 @@ async fn run_with_titles(
                                         .as_ref()
                                         .expect("claimed source has a path"),
                                 ),
-                                session_id: key.session_id.clone(),
+                                session_id: key.provider_session_id().to_owned(),
                                 source_format: Some(pending.source_format),
                             },
                             updated_at: pending.updated_at_epoch,
@@ -502,31 +561,7 @@ async fn run_with_titles(
                 queue_wait_ms = work.enqueued_at.elapsed().as_millis() as u64,
                 activity_age_secs = work.activity.map(|at| unix_now().saturating_sub(at).max(0))
             );
-            let activity_key = SessionActivityKey::new(
-                work.payload.environment.key(),
-                work.payload.agent_type.slug(),
-                work.payload.source_label(),
-            );
-            let lookup_key = activity_key.clone();
-            let previous = match store_task(writer.store, move |store| {
-                let mut records =
-                    store.session_records_for_activity_keys(std::slice::from_ref(&lookup_key))?;
-                Ok(records.remove(&lookup_key))
-            })
-            .await
-            {
-                Ok(record) => record,
-                Err(error) => {
-                    writer.fail(error);
-                    queue.release(&work.key, work.generation);
-                    continue;
-                }
-            };
-            let previous_map = previous
-                .as_ref()
-                .map(|record| (activity_key, record.clone()))
-                .into_iter()
-                .collect();
+            let store = writer.store.clone();
             let source_refresh = policy
                 .source_refresh
                 .as_ref()
@@ -541,9 +576,11 @@ async fn run_with_titles(
                         .wait(&work.payload, prepare::PreparationStage::Identity)
                         .await;
                 }
-                let prepared = prepare_description_logs(vec![work.payload], &previous_map)
-                    .await
-                    .map(|mut logs| logs.pop());
+                let (prepared, previous) =
+                    match prepare_scanned_candidate(&store, work.payload).await {
+                        Ok((prepared, previous)) => (Ok(prepared), previous),
+                        Err(error) => (Err(error), None),
+                    };
                 let description = match (prepared, source_refresh) {
                     (Ok(Some(description)), Some((store, keys))) => {
                         prepare_source_refresh_identity(&store, description, origin, &keys).await
@@ -617,7 +654,8 @@ async fn run_with_titles(
                             let io = writer.io.clone();
                             let recovery = store_task(writer.store, move |store| {
                                 let deleted = fingerprint::source_is_deleted(&source);
-                                let result = if deleted {
+                                let unbound = work.admission_revision.starts_with("opencode-admission-v1:");
+                                let result = if deleted || unbound {
                                     store.quarantine_missing_source_fingerprint(&work)
                                 } else {
                                     store.retry_source_fingerprint(&work, io.now(), io.cancelled())
@@ -816,7 +854,7 @@ async fn run_with_titles(
                         }
                         selected.insert(description.key.clone(), rank);
                         let key = description.key.clone();
-                        let label = description.log.source_label();
+                        let label = indexed_source_label(&description.log, &description.key);
                         let source = physical_source(&description.log);
                         let fence = writer.write_fence;
                         let guard = match store_task(writer.store, move |store| {
