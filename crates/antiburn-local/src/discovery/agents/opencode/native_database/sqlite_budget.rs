@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, limits::Limit};
 
 const PROGRESS_INTERVAL: i32 = 1_000;
-pub(super) const QUERY_INSTRUCTION_LIMIT: u64 = 5_000_000;
+const QUERY_INSTRUCTION_LIMIT: u64 = 5_000_000;
 const QUERY_TIME_LIMIT: Duration = Duration::from_secs(1);
 const SQLITE_VALUE_BYTES: i32 = 9 * 1024 * 1024;
 const OPTIONAL_INSTRUCTION_RESERVE: u64 = 1_000_000;
@@ -27,12 +27,16 @@ pub(super) struct QueryBudget<'a> {
 
 impl<'a> QueryBudget<'a> {
     pub(super) fn new(connection: &'a Connection, cancelled: Arc<AtomicBool>) -> Self {
-        Self::with_limits(
-            connection,
-            cancelled,
-            QUERY_INSTRUCTION_LIMIT,
-            QUERY_TIME_LIMIT,
-        )
+        Self::with_time_limit(connection, cancelled, QUERY_TIME_LIMIT)
+    }
+
+    /// Use the standard SQLite instruction limit with the caller's time limit.
+    pub(super) fn with_time_limit(
+        connection: &'a Connection,
+        cancelled: Arc<AtomicBool>,
+        duration: Duration,
+    ) -> Self {
+        Self::with_limits(connection, cancelled, QUERY_INSTRUCTION_LIMIT, duration)
     }
 
     pub(super) fn strict(connection: &'a Connection) -> Self {

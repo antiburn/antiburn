@@ -642,7 +642,7 @@ fn native_v2_claim_rejects_a_replacement_that_was_restored_after_sqlite_opened_i
 }
 
 #[test]
-fn native_large_inactive_v2_history_does_not_exhaust_the_metadata_query_budget() {
+fn native_large_inactive_v2_history_stays_within_the_metadata_instruction_budget() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("opencode.db");
     let connection = pinned_mixed_db(&path);
@@ -654,6 +654,7 @@ fn native_large_inactive_v2_history_does_not_exhaust_the_metadata_query_budget()
             SELECT 'msg_bulk_' || n, 'ses_root', 'user', n, 1, 1, '' FROM numbers;",
         )
         .unwrap();
+    // Skip the wall-clock deadline so test runner load does not affect the result.
     assert!(matches!(
         query_recent_db_session_sources_without_deadline(&path, 1_800_000_000),
         DbSourceRead::Ready(logs) if logs.is_empty()
