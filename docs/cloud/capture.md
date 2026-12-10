@@ -67,7 +67,9 @@ saves the activity proof before it measures an export or checks the folder
 route. It keeps the proof when a later check rejects that source read. If
 the process stops before saving that proof, unseen activity uses the
 earlier time. The queue cannot prove which fingerprint the interrupted read
-saw, so previously unseen activity dated after that time stays unverified.
+saw. Later reads keep that bound for previously unseen activity from the same
+source. Activity dated after the bound stays unverified and cannot start a new
+upload, even after a successful read.
 
 The worker reopens the source in its original format and checks the exact
 identity, version, and activity. Desktop compares the opened store with the
@@ -119,6 +121,10 @@ the delivery from the owed counts. It keeps the original reservation and spool
 bytes until it can save a verified receipt or confirmed cancellation. An
 interrupted export with staged bytes uses the same recovery. It cannot create a
 replacement reservation from the new source.
+The HTTP worker records possible manifest dispatch after authorization and
+before the first poll. A process stop between those steps leaves dispatch
+uncertain. If the worker proves it never polled the request, it preserves the
+saved proof that the manifest was not sent.
 If a manifest may have reached the service, the worker needs the verified plan
 ID to reconcile that capture. If revocation happens before the plan reply is
 saved, it retains the bytes. The public routes do not provide a read-only plan

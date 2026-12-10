@@ -290,6 +290,7 @@ pub struct Queue {
     blocking: Arc<Semaphore>,
     pub(crate) wake: Arc<Notify>,
     changes: watch::Sender<u64>,
+    pending_activity: Arc<std::sync::Mutex<Option<observations::PendingActivityRead>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -475,6 +476,7 @@ impl Queue {
             blocking: Arc::new(Semaphore::new(1)),
             wake: Arc::new(Notify::new()),
             changes: watch::channel(0).0,
+            pending_activity: Default::default(),
         };
         queue
             .run::<_, QueueError>(|connection| {
@@ -954,6 +956,32 @@ impl Queue {
         Ok(schedule)
     }
 
+    /// Keep the exact unstarted selection stable until local discard finishes.
+    /// The caller holds the spool claim and must not send a request here.
+    pub(crate) fn with_unstarted_preparation<T>(
+        &self,
+        delivery: &Delivery,
+        owner: &WorkerOwner,
+        discard: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let mut connection = open(&self.path)?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        owner.check()?;
+        let unstarted: bool = tx.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM sync_deliveries
+                WHERE capture_id = ?1 AND selection = ?2 AND export_started = 0
+                  AND state IN ('selected', 'revoked', 'recovery_required', 'cancelled')
+            )",
+            params![delivery.identity.capture_id, delivery.encode()?],
+            |row| row.get(0),
+        )?;
+        if !unstarted {
+            return Err(QueueError::InvalidState);
+        }
+        Ok(discard())
+    }
+
     /// Run directly on the export worker between spool publication and reserve.
     pub(crate) fn mark_reservation_intent(
         &self,
@@ -970,6 +998,15 @@ impl Queue {
                AND ((?3 AND state IN ('revoked', 'recovery_required')) OR (NOT ?3 AND state = 'selected'))",
             params![delivery.identity.capture_id, delivery.encode()?, reconcile],
         )?)?;
+        if !reconcile {
+            // The selected row cannot enter transfer until the spool freezes.
+            // Keep this proof even if revocation wins before that checkpoint.
+            tx.execute(
+                "INSERT INTO sync_manifest_dispatch (capture_id, started) VALUES (?1, 0)
+                 ON CONFLICT (capture_id) DO NOTHING",
+                [&delivery.identity.capture_id],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1088,24 +1125,40 @@ impl Queue {
         .await
     }
 
-    /// Record possible manifest delivery before calling the transport. A lost
-    /// reply never proves the server has no plan.
-    pub(crate) fn mark_manifest_dispatch(
-        &self,
+    /// Record possible manifest delivery before the first poll. The caller
+    /// must commit before sending. Return true if the prior marker was unsent.
+    pub(crate) fn mark_manifest_dispatch_in(
+        tx: &Transaction<'_>,
         delivery: &Delivery,
-        owner: &WorkerOwner,
-    ) -> Result<()> {
-        let mut connection = open(&self.path)?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        owner.check()?;
+    ) -> Result<bool> {
+        let was_unsent: bool = tx.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM sync_manifest_dispatch WHERE capture_id = ?1 AND started = 0
+            )",
+            [&delivery.identity.capture_id],
+            |row| row.get(0),
+        )?;
         expect_one(tx.execute(
             "INSERT INTO sync_manifest_dispatch (capture_id, started)
-             SELECT capture_id, 1 FROM sync_deliveries WHERE capture_id = ?1 AND state = 'frozen'
+             SELECT capture_id, 1 FROM sync_deliveries
+             WHERE capture_id = ?1 AND selection = ?2 AND state = 'frozen'
              ON CONFLICT (capture_id) DO UPDATE SET started = 1",
-            [&delivery.identity.capture_id],
+            params![delivery.identity.capture_id, delivery.encode()?],
         )?)?;
-        tx.commit()?;
-        Ok(())
+        Ok(was_unsent)
+    }
+
+    /// Restore a marker changed by this turn, while the same spool claim
+    /// still excludes other transfer turns. Never infer proof for old rows.
+    pub(crate) fn restore_unsent_manifest_in(
+        tx: &Transaction<'_>,
+        delivery: &Delivery,
+    ) -> Result<()> {
+        expect_one(tx.execute(
+            "UPDATE sync_manifest_dispatch SET started = 0
+             WHERE capture_id = ?1 AND started = 1",
+            [&delivery.identity.capture_id],
+        )?)
     }
 
     /// True only for a new frozen capture with durable proof of no dispatch.

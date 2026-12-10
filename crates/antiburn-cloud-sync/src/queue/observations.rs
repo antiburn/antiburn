@@ -8,6 +8,7 @@ use crate::policy::{
     Activity, ApprovalRule, Coverage, CoverageGap, ObservationFence, PolicyError, PolicyOwner,
     PolicySnapshot, PolicyStore, RouteEvidence, Routing, SourceEvidence, Workspace, resolve,
 };
+use antiburn_cloud_capture::activity::ActivityEvidence;
 use antiburn_cloud_capture::{CaptureIdentity, CaptureSourceKind, SourceLocator};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -108,6 +109,41 @@ struct RoutingTurn {
     complete: bool,
 }
 
+/// One export read whose exact activity has not committed yet.
+pub(super) struct PendingActivityRead {
+    fence: ObservationFence,
+    read_at_ms: i64,
+    observed: antiburn_cloud_capture::Result<ActivityEvidence>,
+}
+
+impl PendingActivityRead {
+    fn finish(&self, tx: &Transaction<'_>) -> Result<Option<Activity>> {
+        let activity = match &self.observed {
+            Ok(ActivityEvidence::Verified {
+                latest_unix_millis,
+                fingerprint,
+            }) => match PolicyStore::record_activity(
+                tx,
+                &self.fence,
+                fingerprint,
+                *latest_unix_millis,
+                self.read_at_ms,
+            ) {
+                Ok(activity) => Some(activity),
+                Err(PolicyError::InvalidActivity)
+                    if PolicyStore::has_recorded_activity(tx, &self.fence, fingerprint)? =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            },
+            _ => None,
+        };
+        PolicyStore::finish_observation(tx, &self.fence)?;
+        Ok(activity)
+    }
+}
+
 pub(super) fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     let tx = db.transaction()?;
     tx.execute_batch(
@@ -157,6 +193,27 @@ pub(super) fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     )?;
     if !reevaluation_routing {
         tx.execute_batch("ALTER TABLE sync_policy_reevaluation ADD COLUMN routing TEXT;")?;
+    }
+    let legacy_routes: bool = tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sync_pending_routes'
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    if legacy_routes {
+        // Older builds could commit the provider cursor before all destinations
+        // were selected. Route their saved observations under current policy.
+        tx.execute_batch(
+            "INSERT INTO sync_policy_reevaluation (owner, revision, after_source)
+             SELECT DISTINCT p.owner, a.revision, ''
+             FROM sync_pending_routes p JOIN cloud_policy_account a USING (owner)
+             WHERE true
+             ON CONFLICT (owner) DO UPDATE
+             SET revision = excluded.revision, after_source = '', routing = NULL;
+             DELETE FROM sync_pending_routes
+             WHERE owner IN (SELECT owner FROM cloud_policy_account);",
+        )?;
     }
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS sync_current_source_gaps
@@ -368,6 +425,21 @@ impl Queue {
     }
 
     pub(crate) async fn reevaluate_owned_page(&self, owner: super::WorkerOwner) -> Result<bool> {
+        if self
+            .pending_activity
+            .try_lock()
+            .is_ok_and(|pending| pending.is_some())
+        {
+            let queue = self.clone();
+            let worker = owner.clone();
+            match self
+                .run(move |db| queue.commit_pending_activity(db, &worker))
+                .await
+            {
+                Ok(()) | Err(PolicyError::StorageUnavailable | PolicyError::StaleObservation) => {}
+                Err(error) => return Err(error),
+            }
+        }
         self.reevaluate_page(Some(owner)).await
     }
 
@@ -394,7 +466,26 @@ impl Queue {
     }
 
     pub(crate) async fn recover_observations(&self) -> Result<()> {
-        self.write(PolicyStore::recover_observations).await
+        let queue = self.clone();
+        self.run(move |db| {
+            let mut pending = queue
+                .pending_activity
+                .lock()
+                .map_err(|_| PolicyError::StorageUnavailable)?;
+            let tx = db.transaction_with_behavior(super::TransactionBehavior::Immediate)?;
+            if let Some(read) = pending.as_ref() {
+                match read.finish(&tx) {
+                    Ok(_) | Err(PolicyError::StaleObservation | PolicyError::InvalidActivity) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            PolicyStore::recover_observations(&tx)?;
+            super::policy::fence_legacy_export_routes(&tx)?;
+            tx.commit()?;
+            pending.take();
+            Ok(())
+        })
+        .await
     }
 
     /// Recheck a delivery's owned activity before native export. Files and
@@ -408,7 +499,7 @@ impl Queue {
             antiburn_cloud_capture::activity::ActivityEvidence,
         >,
     ) -> antiburn_cloud_capture::Result<()> {
-        use antiburn_cloud_capture::{Error, TransportError, activity::ActivityEvidence};
+        use antiburn_cloud_capture::{Error, TransportError};
         let offline = |_| Error::Transport(TransportError::Offline);
         let mut db = super::open(&self.path).map_err(offline)?;
         let key = observation_key(
@@ -416,6 +507,8 @@ impl Queue {
             &delivery.identity.source_id,
         )
         .map_err(|_| Error::InvalidIdentity)?;
+        self.commit_pending_activity(&mut db, owner)
+            .map_err(|_| Error::Busy)?;
         let tx = db
             .transaction_with_behavior(super::TransactionBehavior::Immediate)
             .map_err(|_| Error::Busy)?;
@@ -424,41 +517,61 @@ impl Queue {
             .map_err(|_| Error::Busy)?
             .ok_or(Error::Busy)?;
         tx.commit().map_err(|_| Error::Busy)?;
-        let read_at_ms = now_ms();
-        let observed = read();
-        let tx = db
-            .transaction_with_behavior(super::TransactionBehavior::Immediate)
-            .map_err(|_| Error::Busy)?;
-        owner.check().map_err(|_| Error::Busy)?;
-        let activity = match &observed {
-            Ok(ActivityEvidence::Verified {
-                latest_unix_millis,
-                fingerprint,
-            }) => PolicyStore::record_activity(
-                &tx,
-                &fence,
-                fingerprint,
-                *latest_unix_millis,
-                read_at_ms,
-            )
-            .map(Some),
-            _ => Ok(None),
+        let read = PendingActivityRead {
+            fence,
+            read_at_ms: now_ms(),
+            observed: read(),
         };
-        PolicyStore::finish_observation(&tx, &fence).map_err(|_| Error::Busy)?;
-        tx.commit().map_err(|_| Error::Busy)?;
-        observed?;
-        if !activity
-            .map_err(|_| Error::SourceChanged)?
-            .is_some_and(|activity| {
-                activity.id == delivery.activity_key
-                    && activity.unix_millis == delivery.activity_at_ms
-                    && activity.verified_at(read_at_ms)
-            })
-        {
+        let mut pending = self.pending_activity.lock().map_err(|_| Error::Busy)?;
+        *pending = Some(read);
+        let (read, activity) = commit_activity(&mut db, owner, &mut pending)
+            .map_err(|_| Error::Busy)?
+            .ok_or(Error::Busy)?;
+        read.observed?;
+        if !activity.is_some_and(|activity| {
+            activity.id == delivery.activity_key
+                && activity.unix_millis == delivery.activity_at_ms
+                && activity.verified_at(read.read_at_ms)
+        }) {
             return Err(Error::SourceChanged);
         }
         Ok(())
     }
+
+    fn commit_pending_activity(
+        &self,
+        db: &mut Connection,
+        owner: &super::WorkerOwner,
+    ) -> Result<()> {
+        let mut pending = self
+            .pending_activity
+            .lock()
+            .map_err(|_| PolicyError::StorageUnavailable)?;
+        commit_activity(db, owner, &mut pending)?;
+        Ok(())
+    }
+}
+
+fn commit_activity(
+    db: &mut Connection,
+    owner: &super::WorkerOwner,
+    pending: &mut Option<PendingActivityRead>,
+) -> Result<Option<(PendingActivityRead, Option<Activity>)>> {
+    let Some(read) = pending.as_ref() else {
+        return Ok(None);
+    };
+    let tx = db.transaction_with_behavior(super::TransactionBehavior::Immediate)?;
+    owner.check()?;
+    let activity = match read.finish(&tx) {
+        Ok(activity) => activity,
+        Err(PolicyError::StaleObservation) => {
+            pending.take();
+            return Err(PolicyError::StaleObservation);
+        }
+        Err(error) => return Err(error),
+    };
+    tx.commit()?;
+    Ok(pending.take().map(|read| (read, activity)))
 }
 
 fn observation_key(owner: &PolicyOwner, source_id: &str) -> Result<String> {
@@ -547,7 +660,9 @@ fn stage_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<()>> {
              ON CONFLICT (owner, source_id) DO UPDATE
              SET observation = excluded.observation, read_at_ms = excluded.read_at_ms,
                  source_scope = excluded.source_scope, seen_sequence = excluded.seen_sequence
-             WHERE excluded.read_at_ms >= sync_source_observations.read_at_ms",
+             WHERE excluded.read_at_ms >= sync_source_observations.read_at_ms
+               AND (sync_source_observations.source_scope IS NULL
+                    OR sync_source_observations.source_scope = excluded.source_scope)",
             params![
                 owner,
                 read.source_id,
@@ -560,11 +675,14 @@ fn stage_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<()>> {
         if changed == 1 {
             sources.insert(read.source_id);
         } else {
-            tx.execute(
+            let seen = tx.execute(
                 "UPDATE sync_source_observations SET seen_sequence = ?4
                  WHERE owner = ?1 AND source_id = ?2 AND source_scope = ?3",
                 params![owner, read.source_id, page.root, sequence],
             )?;
+            if seen != 1 {
+                return Err(PolicyError::InvalidActivity);
+            }
         }
     }
     let work = PendingPage {
@@ -784,7 +902,11 @@ fn record_activity(
             read_at_ms,
         ) {
             Ok(activity) => Ok(Some(activity)),
-            Err(PolicyError::InvalidActivity) => Ok(None),
+            Err(PolicyError::InvalidActivity)
+                if PolicyStore::has_recorded_activity(tx, fence, &activity.id)? =>
+            {
+                Ok(None)
+            }
             Err(error) => Err(error),
         };
     }
@@ -806,7 +928,6 @@ fn route_observation(
             (0, Some(CoverageGap::IncompleteEvidence))
         }
         Routing::Matched(destinations) => {
-            let mut added = 0;
             let workspace_count = destinations.len();
             let folders_current = destinations.is_empty()
                 || !super::policy::unknown_reviewed_folders(
@@ -837,13 +958,20 @@ fn route_observation(
             let pi_origins = pi_origin
                 .map(|_| resolve_pi(|route| matches!(route, RouteEvidence::PiOrigin(..))))
                 .unwrap_or_default();
-            for (workspace, approvals) in destinations
+            let start = position.next_workspace.min(workspace_count);
+            let end = (start + *remaining).min(workspace_count);
+            // Check every selection before the first routing turn writes rows.
+            // Later turns resume at the exact workspace saved with this page.
+            let check_until = if start == 0 { workspace_count } else { end };
+            let mut prepared = Vec::new();
+            let mut destination_ids = BTreeSet::new();
+            let mut invalid = false;
+            for (index, (workspace, approvals)) in destinations
                 .into_iter()
-                .skip(position.next_workspace)
-                .take(*remaining)
+                .enumerate()
+                .take(check_until)
+                .skip(start)
             {
-                position.next_workspace += 1;
-                *remaining -= 1;
                 let mut cwd_grants: BTreeSet<_> = policy
                     .approvals
                     .iter()
@@ -856,7 +984,10 @@ fn route_observation(
                 let live_origins = folders_current
                     .then(|| live_origin_grants(policy, read, &workspace, &approvals))
                     .flatten();
-                if folders_current && !cwd_grants.is_empty() && !read.capture_folders.is_empty() {
+                let plan = if folders_current
+                    && !cwd_grants.is_empty()
+                    && !read.capture_folders.is_empty()
+                {
                     let proofs = match live_origins {
                         Some((ids, proofs)) => {
                             cwd_grants.extend(ids);
@@ -864,48 +995,57 @@ fn route_observation(
                         }
                         None => Vec::new(),
                     };
-                    added += select_delivery(
-                        tx,
-                        read,
-                        workspace,
-                        cwd_grants,
-                        DeliveryRoute::Cwd(proofs),
-                    )?;
+                    Some((cwd_grants, DeliveryRoute::Cwd(proofs)))
                 } else if let Some(ids) = pi_actions.get(&workspace) {
-                    added +=
-                        select_delivery(tx, read, workspace, ids.clone(), DeliveryRoute::PiAction)?;
+                    Some((ids.clone(), DeliveryRoute::PiAction))
                 } else if let Some((ids, proofs)) = live_origins {
-                    added += select_delivery(
-                        tx,
-                        read,
-                        workspace,
-                        ids,
-                        DeliveryRoute::LiveOrigin(proofs),
-                    )?;
+                    Some((ids, DeliveryRoute::LiveOrigin(proofs)))
                 } else if let Some((cwd, ids)) = pi_origin.zip(pi_origins.get(&workspace)) {
-                    added += select_delivery(
-                        tx,
-                        read,
-                        workspace,
-                        ids.clone(),
-                        DeliveryRoute::PiOrigin(cwd),
-                    )?;
+                    Some((ids.clone(), DeliveryRoute::PiOrigin(cwd)))
                 } else {
                     position.incomplete = true;
+                    None
+                };
+                let Some((ids, route)) = plan else { continue };
+                if !destination_ids.insert(workspace.id.clone()) {
+                    invalid = true;
+                    break;
+                }
+                match prepare_delivery(tx, read, workspace, ids, route) {
+                    Ok(Some(selection)) if index < end => prepared.push(selection),
+                    Ok(_) => {}
+                    Err(PolicyError::InvalidRecord) => {
+                        invalid = true;
+                        break;
+                    }
+                    Err(error) => return Err(error),
                 }
             }
-            if position.next_workspace < workspace_count {
-                return Ok(RoutingTurn {
+            if invalid {
+                (0, Some(CoverageGap::IncompleteEvidence))
+            } else {
+                let mut added = 0;
+                if !prepared.is_empty() {
+                    let evidence = super::encode_bounded(&read.evidence, MAX_DELIVERY_BYTES)?;
+                    for selection in prepared {
+                        added += save_delivery(tx, selection, &evidence)?;
+                    }
+                }
+                *remaining -= end - start;
+                position.next_workspace = end;
+                if position.next_workspace < workspace_count {
+                    return Ok(RoutingTurn {
+                        added,
+                        complete: false,
+                    });
+                }
+                (
                     added,
-                    complete: false,
-                });
+                    position
+                        .incomplete
+                        .then_some(CoverageGap::IncompleteEvidence),
+                )
             }
-            (
-                added,
-                position
-                    .incomplete
-                    .then_some(CoverageGap::IncompleteEvidence),
-            )
         }
         Routing::UnknownActivity => (0, Some(CoverageGap::UnknownActivity)),
         Routing::IncompleteEvidence => (0, Some(CoverageGap::IncompleteEvidence)),
@@ -962,13 +1102,21 @@ enum DeliveryRoute<'a> {
     PiOrigin(&'a Path),
 }
 
-fn select_delivery(
+struct PreparedSelection {
+    delivery: Delivery,
+    selection: Vec<u8>,
+    stale_id: Option<String>,
+    cancelled_id: Option<String>,
+    insert: bool,
+}
+
+fn prepare_delivery(
     tx: &Transaction<'_>,
     read: &SavedObservation,
     workspace: Workspace,
     approval_ids: BTreeSet<i64>,
     route: DeliveryRoute<'_>,
-) -> Result<usize> {
+) -> Result<Option<PreparedSelection>> {
     let activity = read
         .evidence
         .activity
@@ -992,7 +1140,7 @@ fn select_delivery(
         |row| row.get::<_, bool>(0),
     )?;
     if accepted {
-        return Ok(0);
+        return Ok(None);
     }
     let saved: Option<(String, String, bool, bool)> = tx
         .query_row(
@@ -1013,11 +1161,18 @@ fn select_delivery(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let (selected_id, stale_id) = match &saved {
-        Some((capture_id, state, false, _)) if state == "selected" => (Some(capture_id), None),
-        Some((capture_id, state, false, true)) if state == "stale" => (None, Some(capture_id)),
-        Some(_) => return Ok(0),
-        None => (None, None),
+    let (selected_id, stale_id, cancelled_id) = match &saved {
+        Some((capture_id, state, false, _)) if state == "selected" => {
+            (Some(capture_id), None, None)
+        }
+        Some((capture_id, state, false, true)) if state == "stale" => {
+            (None, Some(capture_id.clone()), None)
+        }
+        Some((capture_id, state, false, _)) if state == "cancelled" => {
+            (None, None, Some(capture_id.clone()))
+        }
+        Some(_) => return Ok(None),
+        None => (None, None, None),
     };
     let capture_id = match selected_id {
         Some(capture_id) => capture_id.clone(),
@@ -1050,7 +1205,7 @@ fn select_delivery(
         };
     let delivery = Delivery {
         identity: CaptureIdentity {
-            capture_id: capture_id.clone(),
+            capture_id,
             account_id: workspace.owner.account_id,
             destination_id: workspace.id,
             source_id: read.source_id.clone(),
@@ -1072,10 +1227,41 @@ fn select_delivery(
         pi_origin_cwd,
         pi_origin_revision,
     };
-    // New activity replaces older selections that did not dispatch. A
-    // dispatched reservation still uses its old ID for recovery.
+    let selection = delivery.encode()?;
+    let insert = saved.is_none() || cancelled_id.is_some();
+    Ok(Some(PreparedSelection {
+        delivery,
+        selection,
+        stale_id,
+        cancelled_id,
+        insert,
+    }))
+}
+
+fn save_delivery(
+    tx: &Transaction<'_>,
+    prepared: PreparedSelection,
+    evidence: &[u8],
+) -> Result<usize> {
+    let PreparedSelection {
+        delivery,
+        selection,
+        stale_id,
+        cancelled_id,
+        insert,
+    } = prepared;
+    let capture_id = &delivery.identity.capture_id;
+    if let Some(cancelled_id) = cancelled_id {
+        tx.execute(
+            "UPDATE sync_deliveries SET activity_key = char(0) || capture_id WHERE capture_id = ?1",
+            [cancelled_id],
+        )?;
+    }
+    // Free the activity key only if export did not start. Keep the capture ID
+    // and evidence so the worker can release any local state.
     tx.execute(
-        "UPDATE sync_deliveries SET state = 'cancelled', ready_at_ms = 0
+        "UPDATE sync_deliveries SET state = 'cancelled', ready_at_ms = 0,
+             activity_key = char(0) || capture_id
          WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3 AND destination_id = ?4
            AND source_id = ?5 AND activity_key != ?6 AND activity_at_ms <= ?7
            AND state = 'selected' AND export_started = 0",
@@ -1089,11 +1275,10 @@ fn select_delivery(
             delivery.activity_at_ms,
         ],
     )?;
-    let selection = delivery.encode()?;
     let inserted = if let Some(stale_id) = stale_id {
         tx.execute(
             "DELETE FROM sync_delivery_policy WHERE capture_id = ?1",
-            [stale_id],
+            [&stale_id],
         )?;
         tx.execute(
             "UPDATE sync_deliveries SET capture_id = ?2, activity_at_ms = ?3,
@@ -1101,7 +1286,7 @@ fn select_delivery(
              WHERE capture_id = ?1",
             params![stale_id, capture_id, delivery.activity_at_ms, selection],
         )?
-    } else if saved.is_none() {
+    } else if insert {
         tx.execute(
             "INSERT INTO sync_deliveries (
                 capture_id, issuer, resource, account_id, destination_id, source_id,
@@ -1130,10 +1315,7 @@ fn select_delivery(
     tx.execute(
         "INSERT INTO sync_delivery_policy (capture_id, evidence) VALUES (?1, ?2)
          ON CONFLICT (capture_id) DO UPDATE SET evidence = excluded.evidence",
-        params![
-            capture_id,
-            super::encode_bounded(&read.evidence, MAX_DELIVERY_BYTES)?
-        ],
+        params![capture_id, evidence],
     )?;
     Ok(inserted)
 }
@@ -1296,5 +1478,12 @@ pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<(Cov
             result.gaps.insert(serde_json::from_str(&gap)?);
         }
     }
-    Ok((result, routing_pending))
+    Ok((
+        PolicyStore::merge_recorded_coverage(tx, owner, result)?,
+        routing_pending,
+    ))
 }
+
+#[cfg(all(test, unix))]
+#[path = "../tests/observations_integration_tests.rs"]
+mod tests;

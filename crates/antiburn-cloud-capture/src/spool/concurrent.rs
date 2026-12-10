@@ -141,7 +141,11 @@ impl SpoolClaim {
                         .iter()
                         .any(|name| name == "record.next")
                 {
-                    self.spool.check_preparation_write(&directory, &entry)?;
+                    if self.export {
+                        return Err(Error::InterruptedCapture);
+                    }
+                    self.spool
+                        .check_preparation_write(&directory, &entry, false)?;
                     return Ok(Some(entry));
                 }
                 if !self.spool.recheck_damaged_entry(&directory, &mut entry)? {
@@ -227,7 +231,8 @@ impl SpoolClaim {
             {
                 // The old record has the exact request. With no staged bytes,
                 // another exact replay can replace an interrupted reply write.
-                self.spool.check_preparation_write(&directory, &entry)?;
+                self.spool
+                    .check_preparation_write(&directory, &entry, false)?;
                 self.remove_preparation_write(&directory)?;
             }
         }
@@ -245,10 +250,50 @@ impl SpoolClaim {
     /// Discard an unpublished source version only after durable host state
     /// proves that no reservation for this capture could have reached Cloud.
     pub fn discard_unsent_preparation(&mut self, entry: &QueueEntry) -> Result<()> {
-        if !self.export || entry.reservation_id.is_some() || !self.is_empty_preparation(entry)? {
+        if !self.export
+            || entry.state != CaptureState::Preparing
+            || entry.reservation_id.is_some()
+            || !self.is_empty_preparation(entry)?
+        {
             return Err(Error::InterruptedCapture);
         }
         self.spool.release_entry(&self.identity.capture_id)
+    }
+
+    /// Finish an interrupted discard after the host proves that the exact
+    /// selection never started a reservation. Leave terminal records for their
+    /// own acknowledgment paths.
+    pub fn resume_unsent_preparation_discard(&self) -> Result<()> {
+        self.spool.check_lock()?;
+        let id = &self.identity.capture_id;
+        let marker = format!(".delete-{id}");
+        let directory = match self.spool.root.open_dir(&marker) {
+            Ok(directory) => directory,
+            Err(Error::Io(std::io::ErrorKind::NotFound)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for sibling in [id, &format!(".new-{id}")] {
+            if !matches!(
+                self.spool.root.kind(sibling),
+                Err(Error::Io(std::io::ErrorKind::NotFound))
+            ) {
+                return Err(Error::CorruptSpool);
+            }
+        }
+        if !directory.names(MAX_DIRECTORY_FILES)?.is_empty() {
+            let entry = self.spool.read_directory_entry(&directory, id)?;
+            if entry.state != CaptureState::Preparing {
+                return Ok(());
+            }
+            if entry.identity != self.identity {
+                return Err(Error::IdentityMismatch);
+            }
+            if entry.reservation_id.is_some() || !Spool::preparation_is_empty(&entry, &directory)? {
+                return Err(Error::InterruptedCapture);
+            }
+        }
+        self.spool.check_lock()?;
+        self.spool.remove_entry(&marker)
     }
 
     /// Check integrity status without negotiating a new plan, sending content,
@@ -334,7 +379,8 @@ impl SpoolClaim {
                 .iter()
                 .any(|name| name == "record.next")
         {
-            self.spool.check_preparation_write(&directory, &entry)?;
+            self.spool
+                .check_preparation_write(&directory, &entry, true)?;
             self.remove_preparation_write(&directory)?;
         }
         self.spool.cancel(&self.identity)
