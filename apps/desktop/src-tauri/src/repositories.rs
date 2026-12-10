@@ -754,10 +754,18 @@ async fn update_repository_policy(store: &Store, key: &str, enabled: bool) -> an
             .repo_root
             .or(record.suspected_path)
             .filter(|_| exists);
-        if path.is_some() {
+        if path.is_some()
+            && let Err(error) = load_ignored_paths(owned_store.state_dir())
+        {
             // The engine treats read errors as an empty file. Check first so a
             // failed read cannot discard exclusions or report a successful restore.
-            load_ignored_paths(owned_store.state_dir())?;
+            if enabled && error.is::<serde_json::Error>() {
+                return Err(error.context(format!(
+                    "Scanning stays off. Restore a valid copy of {} and try again.",
+                    ignored_paths::state_path(owned_store.state_dir()).display()
+                )));
+            }
+            return Err(error);
         }
         Ok::<_, anyhow::Error>((exists, path))
     })
