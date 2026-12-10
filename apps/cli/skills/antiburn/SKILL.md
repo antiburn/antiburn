@@ -13,6 +13,7 @@ Use this skill when earlier or shared work can answer the question, even if the 
 | --- | --- | --- |
 | Find the Team workspace | `workspaces` | `get_workspaces` |
 | Look up a current member | `members` | `get_workspace_members` |
+| Browse sessions by date, author, or repo | `list` | `list_sessions` |
 | Find matching sessions | `search` | `search_sessions` |
 | Read a session from the results | `get` | `get_session` |
 
@@ -34,6 +35,7 @@ List readable workspaces and choose the workspace the requester means. Follow th
 
 ```sh
 antiburn workspaces --json
+antiburn list --workspace '<workspace_id>' --started-from '<timestamp>' --json
 antiburn search 'invoice retry' --source cloud --workspace '<workspace_id>' --json
 antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' --matched-revision '<revision>' --json
 ```
@@ -42,7 +44,10 @@ Replace each placeholder with a value from the preceding output. Read `document.
 
 If the revision changed, read the current document and find the evidence again.
 For a team question, select the workspace and use Cloud search. Use local midnight
-in the requester's time zone for each end of a day. If a name is ambiguous, ask
+in the requester's time zone for each end of a day. Use `--started-from` and
+`--started-before` to select session starts. Use `--active-from` and
+`--active-before` to select overlapping activity. Follow a next cursor with
+`--after` and keep the same workspace and filters. If a name is ambiguous, ask
 for an exact account ID or verified email. If `author_filter_applied` is false,
 do not use these hits to answer a question about that person.
 
