@@ -267,8 +267,13 @@ pub struct FolderPage {
 pub struct FolderCatalog {
     access: Arc<access::AccessPolicy>,
     walk: Option<Walk>,
-    pending: Option<JoinHandle<(Walk, FolderPage, bool)>>,
-    progress_deadline: Option<Instant>,
+    pending: Option<PendingPage>,
+    progress_budget: Duration,
+}
+
+struct PendingPage {
+    task: JoinHandle<(Walk, FolderPage, Duration)>,
+    progress_deadline: Instant,
 }
 
 impl FolderCatalog {
@@ -281,7 +286,7 @@ impl FolderCatalog {
             access: Arc::new(access),
             walk: Some(Walk::new(roots, recorded)),
             pending: None,
-            progress_deadline: None,
+            progress_budget: STALL_TIME,
         }
     }
 
@@ -293,56 +298,70 @@ impl FolderCatalog {
         }
     }
 
-    /// Check a bounded page on a blocking worker. Return `More` with no rows
-    /// if the worker has not returned by the deadline. A later call receives
-    /// the same page. A stalled scan ends as `Incomplete`. An OS call in
-    /// progress keeps its slot until it returns.
+    /// Check a bounded page on a blocking worker. Return `More` with no rows if
+    /// a slot is unavailable or the worker has not returned by the page deadline.
+    /// Only launched pages use the stall budget. An OS call in progress keeps
+    /// its slot until it returns, even if the crawl ends as `Incomplete`.
     pub async fn next_page(&mut self) -> Result<FolderPage, tokio::task::JoinError> {
-        let now = Instant::now();
-        let progress_deadline = *self.progress_deadline.get_or_insert(now + STALL_TIME);
-        if now >= progress_deadline && self.pending.as_ref().is_none_or(|task| !task.is_finished())
-        {
-            if let Some(task) = self.pending.take() {
-                task.abort();
-            }
-            self.walk = Some(Walk::failed());
-            return Ok(empty_page(CatalogStatus::Incomplete));
-        }
-        let deadline = (now + PAGE_TIME).min(progress_deadline);
+        self.next_page_with_slots(&FILESYSTEM_SLOTS).await
+    }
+
+    async fn next_page_with_slots(
+        &mut self,
+        slots: &'static Semaphore,
+    ) -> Result<FolderPage, tokio::task::JoinError> {
+        let page_deadline = Instant::now() + PAGE_TIME;
         if self.pending.is_none() {
-            let Ok(permit) = timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {
+            let Ok(permit) = timeout_at(page_deadline, slots.acquire()).await else {
                 return Ok(empty_page(CatalogStatus::More));
             };
             let permit = permit.expect("catalog slots stay open");
+            let progress_deadline = Instant::now() + self.progress_budget;
+            let deadline = page_deadline.min(progress_deadline);
             let access = Arc::clone(&self.access);
             let mut walk = self.walk.take().expect("catalog has a continuation");
-            self.pending = Some(tokio::task::spawn_blocking(move || {
+            let task = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let budget = deadline.saturating_duration_since(Instant::now());
                 let visits = walk.visits();
                 let page = walk.advance(&access, PAGE_VISITS, budget);
-                let progressed = walk.visits() > visits;
-                (walk, page, progressed)
-            }));
+                let progressed = walk.visits() > visits || page.status != CatalogStatus::More;
+                let progress_budget = if progressed {
+                    STALL_TIME
+                } else {
+                    progress_deadline.saturating_duration_since(Instant::now())
+                };
+                (walk, page, progress_budget)
+            });
+            self.pending = Some(PendingPage {
+                task,
+                progress_deadline,
+            });
         }
-        let task = self.pending.as_mut().expect("catalog page started");
-        let Ok(finished) = timeout_at(deadline, task).await else {
+        let pending = self.pending.as_mut().expect("catalog page started");
+        if Instant::now() >= pending.progress_deadline && !pending.task.is_finished() {
+            pending.task.abort();
+            self.pending = None;
+            self.walk = Some(Walk::failed());
+            return Ok(empty_page(CatalogStatus::Incomplete));
+        }
+        let deadline = page_deadline.min(pending.progress_deadline);
+        let Ok(finished) = timeout_at(deadline, &mut pending.task).await else {
             return Ok(empty_page(CatalogStatus::More));
         };
         self.pending = None;
-        let (walk, page, progressed) = match finished {
+        let (walk, page, progress_budget) = match finished {
             Ok(result) => result,
             Err(error) => {
                 self.walk = Some(Walk::failed());
                 return Err(error);
             }
         };
-        if progressed || page.status != CatalogStatus::More {
-            self.progress_deadline = None;
-        } else if Instant::now() >= progress_deadline {
+        if progress_budget.is_zero() {
             self.walk = Some(Walk::failed());
             return Ok(empty_page(CatalogStatus::Incomplete));
         }
+        self.progress_budget = progress_budget;
         self.walk = Some(walk);
         Ok(page)
     }
@@ -409,8 +428,8 @@ fn count_linked_worktrees(
 
 impl Drop for FolderCatalog {
     fn drop(&mut self) {
-        if let Some(task) = &self.pending {
-            task.abort();
+        if let Some(pending) = &self.pending {
+            pending.task.abort();
         }
     }
 }

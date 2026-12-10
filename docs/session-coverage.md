@@ -1837,10 +1837,11 @@ does not give access to files or authorize edits. Explicit local path exclusions
 still apply to the working directory and to the associated repository. At
 startup, the desktop imports older file-based exclusions and removes matching
 index rows even if the checkout is gone. The original transcripts stay on disk.
-If the match depends on a verified repository group, the desktop keeps that
-group for the same session source within the retention window. This keeps a
-rescan from restoring an excluded session after its worktree is removed,
-including when the user clears the local index.
+For an indexed session, Desktop can keep a verified repository exclusion for
+the same transcript within the retention window. This keeps a rescan from
+restoring the session after its worktree is removed, even after the user
+clears the local index. Desktop does not save a group for a transcript it
+never indexed.
 Use Saved scan settings to restore an excluded folder, turn a saved repository
 search location on or off, or remove it. If an older exclusion file contains
 invalid JSON, the desktop leaves it in place and still applies the exclusions
