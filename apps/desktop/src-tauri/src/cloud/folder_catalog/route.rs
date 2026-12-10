@@ -5,9 +5,12 @@ use super::{
     access::{AccessPolicy, EntryKind},
     background_grants, inspect_folder,
 };
-use crate::cloud::repository_checkout::lookup_checkout_origin;
+use crate::cloud::repository_checkout::{is_git_metadata_path, lookup_checkout_origin};
 use crate::store::cloud_capture::valid_project_path;
-use antiburn_cloud_sync::queue::{Delivery, FolderProof};
+use antiburn_cloud_sync::{
+    policy::route_paths_equal,
+    queue::{Delivery, FolderProof},
+};
 use std::{
     collections::HashSet,
     io::ErrorKind,
@@ -15,8 +18,9 @@ use std::{
 };
 use tokio::time::{Instant, timeout_at};
 
-/// Open each directory in nearest-first order. Stop at the checkout root the
-/// Git lookup verified. A different or unreadable boundary invalidates the read.
+/// Open each directory in nearest-first order. Where Git lookup is available,
+/// stop at its verified checkout root. On Windows, a Git marker only limits
+/// the folder route. An unreadable boundary invalidates the read.
 pub(in crate::cloud) async fn inspect_route_folders(
     cwd: PathBuf,
     checkout: Option<PathBuf>,
@@ -35,7 +39,12 @@ pub(in crate::cloud) async fn inspect_route_folders(
                 return None;
             }
             let proof = inspect_proof(&access, path)?;
-            if proof.checkout_root != (checkout.as_deref() == Some(path)) {
+            if (!cfg!(windows) || checkout.is_some())
+                && proof.checkout_root
+                    != checkout
+                        .as_deref()
+                        .is_some_and(|checkout| route_paths_equal(checkout, path))
+            {
                 return None;
             }
             let stop = proof.checkout_root;
@@ -84,11 +93,14 @@ pub(in crate::cloud) fn verify_delivery_folders(
         delivery
             .folder_proofs
             .iter()
-            .any(|proof| &proof.path == cwd)
-    }) && delivery
-        .folder_proofs
-        .iter()
-        .all(|proof| inspect_proof(&access, &proof.path).as_ref() == Some(proof))
+            .any(|proof| route_paths_equal(&proof.path, cwd))
+    }) && delivery.folder_proofs.iter().all(|proof| {
+        inspect_proof(&access, &proof.path).is_some_and(|current| {
+            route_paths_equal(&current.path, &proof.path)
+                && current.directory_id == proof.directory_id
+                && current.checkout_root == proof.checkout_root
+        })
+    })
 }
 
 /// Recheck the live Git origin before dispatch. A missing or changed checkout
@@ -98,14 +110,15 @@ pub(in crate::cloud) async fn verify_delivery_live_origins(delivery: &Delivery) 
     for proof in &delivery.live_origins {
         let matches = |folder: super::Folder| {
             folder.access == FolderAccess::Ready
-                && folder.path == proof.checkout.path
+                && route_paths_equal(&folder.path, &proof.checkout.path)
                 && folder.id.as_str() == proof.checkout.directory_id
         };
         if !matches(inspect_folder(&proof.checkout.path, &grants).await)
             || !matches!(
                 lookup_checkout_origin(&proof.cwd).await.verified_checkout(),
                 Some((checkout, Some(origin)))
-                    if checkout == proof.checkout.path && origin.as_label() == proof.repository.0
+                    if route_paths_equal(&checkout, &proof.checkout.path)
+                        && origin.as_label() == proof.repository.0
             )
             || !matches(inspect_folder(&proof.checkout.path, &grants).await)
         {
@@ -120,8 +133,11 @@ fn background_access() -> AccessPolicy {
 }
 
 fn inspect_proof(access: &AccessPolicy, path: &Path) -> Option<FolderProof> {
+    if cfg!(windows) && is_git_metadata_path(path) {
+        return None;
+    }
     let folder = access.inspect_folder(path).ok()?;
-    if folder.path != path {
+    if !route_paths_equal(&folder.path, path) {
         return None;
     }
     let checkout_root = match access.kind(&path.join(".git")).ok()? {
@@ -152,6 +168,6 @@ fn folder_is_missing(access: &AccessPolicy, path: &Path) -> bool {
     missing
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "tests/route_integration_tests.rs"]
 mod tests;

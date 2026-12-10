@@ -92,8 +92,17 @@ pub struct LiveOriginProof {
     pub repository: RepositoryId,
 }
 
-/// A missing directory has no live identity. Compare its path to saved
-/// choices only to restrict historical fallback, never to grant access.
+impl LiveOriginProof {
+    /// Match only the directory names between this CWD and its checkout root.
+    /// The caller still checks the saved directory identities and Git origin.
+    pub fn includes_path(&self, path: &Path) -> bool {
+        super::route_path_is_under(&self.cwd, path)
+            && super::route_path_is_under(path, &self.checkout.path)
+    }
+}
+
+/// Compare paths to enforce an exclusion or restrict historical fallback.
+/// A possible spelling match can block a route. It cannot grant access.
 pub fn historical_path_is_under(cwd: &Path, folder: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -118,8 +127,14 @@ pub fn historical_path_is_under(cwd: &Path, folder: &Path) -> bool {
             })
         })
     }
-    #[cfg(not(target_os = "macos"))]
-    cwd.starts_with(folder)
+    #[cfg(windows)]
+    {
+        cwd.starts_with(folder) || super::route_path::windows_path_may_be_under(cwd, folder)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        cwd.starts_with(folder)
+    }
 }
 
 /// Routing facts the adapter proved for the selected source version.

@@ -80,6 +80,13 @@ Cursor need proved source-owned working-directory (CWD) evidence. Pi can use
 an owned CWD or the pinned routing evidence below. Source access alone grants
 no upload consent.
 
+Windows folder route checks accept ordinary and verbatim spellings of the
+same drive path. Drive letters ignore case. Folder names keep their case for
+approval, and exclusions block possible case aliases. Desktop rechecks
+directory identity and rejects reparse points. A Git marker limits a Windows
+folder route without granting approval for the repository. Working directories
+inside `.git` do not qualify.
+
 The delivery queue admits up to 64 selections and 1 MiB of encoded data per
 transaction. Each free lane takes its newest ready delivery across workspaces.
 One export lane creates spool bytes. Two other lanes can send parts for distinct

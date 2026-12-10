@@ -168,7 +168,7 @@ impl Delivery {
             || self.live_origins.len() > self.approved_folders.len()
             || self.live_origins.iter().any(|origin| {
                 !self.approved_folders.contains(&origin.cwd)
-                    || !origin.cwd.starts_with(&origin.checkout.path)
+                    || !origin.includes_path(&origin.checkout.path)
                     || !origin.checkout.checkout_root
                     || !self.folder_proofs.contains(&origin.checkout)
                     || origin.repository.0.is_empty()

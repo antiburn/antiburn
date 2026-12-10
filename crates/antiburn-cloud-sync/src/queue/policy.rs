@@ -657,9 +657,9 @@ fn live_origin_folders<'a>(
     proofs: &'a [FolderProof],
     origin: &'a LiveOriginProof,
 ) -> impl Iterator<Item = &'a FolderProof> + Clone {
-    proofs.iter().filter(|folder| {
-        origin.cwd.starts_with(&folder.path) && folder.path.starts_with(&origin.checkout.path)
-    })
+    proofs
+        .iter()
+        .filter(|folder| origin.includes_path(&folder.path))
 }
 
 fn unknown_folder_paths<'a>(
