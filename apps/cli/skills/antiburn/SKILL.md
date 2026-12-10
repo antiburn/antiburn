@@ -64,15 +64,17 @@ To investigate recurring failures, select the recorded outcome and time window.
 
 ```sh
 antiburn search 'retry policy' --source cloud --workspace '<workspace_id>' --pr 'example/widgets#42' --json
-antiburn search --source cloud --workspace '<workspace_id>' --outcome failed --event-from '<timestamp>' --json
+antiburn search --source cloud --workspace '<workspace_id>' --outcome failed --event-from '<timestamp>' --summary --json
 antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' --matched-revision '<revision>' --message-id '<message_id>' --part-id '<part_id>' --json
 ```
 
-Use exact IDs from a search match or a document. A title or author match points
-to the summary. Use the returned continuation for more evidence from the same
+Use exact IDs from `match.target`, `matched_event`, or a document. A title or
+author match points to the summary. Use the continuation for evidence from the same
 revision. In the CLI, keep the same workspace, session, and message view. Omit
 the revision, message, and part selectors. In MCP, pass only the continuation
-and session ID.
+and session ID. Check `event_coverage` before treating an
+empty page as evidence. `summary.events` counts recorded matching events.
+Token totals cover the whole matched sessions.
 
 If the revision changed, read the current document and find the evidence again.
 For a team question, select the workspace and use Cloud search. Use local midnight

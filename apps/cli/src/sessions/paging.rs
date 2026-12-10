@@ -154,6 +154,7 @@ mod tests {
             page: None,
             index_incomplete: None,
             catalog_coverage: None,
+            event_coverage: None,
             summary: None,
         };
 

@@ -158,6 +158,8 @@ pub(crate) struct CloudSession {
         deserialize_with = "read_present"
     )]
     text_match: Option<Option<TextMatch>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matched_event: Option<super::evidence::Event>,
     #[serde(flatten)]
     metadata: SessionMetadata,
 }
@@ -301,6 +303,9 @@ impl CloudSession {
     }
 
     pub(crate) fn evidence_target(&self) -> Option<(&str, Option<&str>, Option<&str>)> {
+        if let Some(event) = &self.matched_event {
+            return Some(("part", Some(&event.message_id), Some(&event.part_id)));
+        }
         let target = self.text_match.as_ref()?.as_ref()?.target.as_ref()?;
         Some((
             &target.kind,
@@ -337,24 +342,57 @@ pub(super) struct SessionPage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_coverage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_coverage: Option<EventCoverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<SelectionSummary>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct EventCoverage {
+    missing_index: bool,
+    legacy_index: bool,
+    missing_event_time: bool,
+    unknown_outcome: bool,
 }
 
 /// Optional non-cost totals for the matched population before pagination.
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum SelectionSummary {
+    Complete(Box<SelectionTotals>),
+    LimitExceeded { limit: u32 },
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct SelectionTotals {
+    sessions: String,
+    recorded_authors: Option<String>,
+    sessions_with_usage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sessions_with_complete_usage: Option<String>,
+    sessions_missing_index: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_scope: Option<TokenScope>,
+    input_uncached: Option<String>,
+    output: Option<String>,
+    cache_read: Option<String>,
+    cache_write: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    events: Option<EventTotals>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TokenScope {
+    WholePublications,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum EventTotals {
     Complete {
-        sessions: String,
-        recorded_authors: Option<String>,
-        sessions_with_usage: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        sessions_with_complete_usage: Option<String>,
-        sessions_missing_index: String,
-        input_uncached: Option<String>,
-        output: Option<String>,
-        cache_read: Option<String>,
-        cache_write: Option<String>,
+        matched_events: String,
+        unknown_outcomes: String,
     },
     LimitExceeded {
         limit: u32,
@@ -364,28 +402,18 @@ pub(crate) enum SelectionSummary {
 impl SelectionSummary {
     pub(crate) fn write_text(&self, text: &mut String) {
         match self {
-            Self::Complete {
-                sessions,
-                recorded_authors,
-                sessions_with_usage,
-                sessions_with_complete_usage,
-                sessions_missing_index,
-                input_uncached,
-                output,
-                cache_read,
-                cache_write,
-            } => {
+            Self::Complete(totals) => {
                 let _ = writeln!(
                     text,
                     "Matched sessions: {}. Sessions with known usage: {}. Sessions missing an index: {}.",
-                    safe_text(sessions),
-                    safe_text(sessions_with_usage),
-                    safe_text(sessions_missing_index)
+                    safe_text(&totals.sessions),
+                    safe_text(&totals.sessions_with_usage),
+                    safe_text(&totals.sessions_missing_index)
                 );
-                if let Some(authors) = recorded_authors {
+                if let Some(authors) = &totals.recorded_authors {
                     let _ = writeln!(text, "Recorded authors: {}.", safe_text(authors));
                 }
-                if let Some(complete) = sessions_with_complete_usage {
+                if let Some(complete) = &totals.sessions_with_complete_usage {
                     let _ = writeln!(
                         text,
                         "Sessions with complete usage: {}.",
@@ -395,11 +423,31 @@ impl SelectionSummary {
                 let _ = writeln!(
                     text,
                     "Token counts: uncached input {}, output {}, cache read {}, cache write {}.",
-                    safe_text(input_uncached.as_deref().unwrap_or("unknown")),
-                    safe_text(output.as_deref().unwrap_or("unknown")),
-                    safe_text(cache_read.as_deref().unwrap_or("unknown")),
-                    safe_text(cache_write.as_deref().unwrap_or("unknown")),
+                    safe_text(totals.input_uncached.as_deref().unwrap_or("unknown")),
+                    safe_text(totals.output.as_deref().unwrap_or("unknown")),
+                    safe_text(totals.cache_read.as_deref().unwrap_or("unknown")),
+                    safe_text(totals.cache_write.as_deref().unwrap_or("unknown")),
                 );
+                match &totals.events {
+                    Some(EventTotals::Complete {
+                        matched_events,
+                        unknown_outcomes,
+                    }) => {
+                        let _ = writeln!(
+                            text,
+                            "Matched events: {}. Events with unknown outcomes: {}.",
+                            safe_text(matched_events),
+                            safe_text(unknown_outcomes),
+                        );
+                    }
+                    Some(EventTotals::LimitExceeded { limit }) => {
+                        let _ = writeln!(
+                            text,
+                            "Event totals unavailable for more than {limit} events. Narrow the filters."
+                        );
+                    }
+                    None => {}
+                }
             }
             Self::LimitExceeded { limit } => {
                 let _ = writeln!(
@@ -417,6 +465,19 @@ impl SessionPage {
             && self.catalog_coverage.as_deref() != Some("current")
         {
             return Err(super::CATALOG_UNAVAILABLE.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_event_filters(&self, filters: &SessionFilters) -> Result<(), String> {
+        let requested = filters.tool.is_some()
+            || filters.outcome.is_some()
+            || filters.event_from.is_some()
+            || filters.event_before.is_some();
+        if requested && self.event_coverage.is_none() {
+            return Err(
+                "session_query_unavailable: Cloud did not confirm the event filters".into(),
+            );
         }
         Ok(())
     }
@@ -544,6 +605,7 @@ pub(crate) async fn list(args: ListArgs, config: &Config) -> Result<String, Stri
     let page = SessionPage::decode(&bytes, args.workspace, limit, false)?;
     page.validate_author(author)?;
     page.validate_catalog(&args.filters)?;
+    page.validate_event_filters(&args.filters)?;
     page.validate_summary(args.filters.summary)?;
     if args.json {
         return serde_json::to_string(&page)

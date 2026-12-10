@@ -150,7 +150,8 @@ async fn fetch_page(
             let bytes = checked_body(response, MAX_PAGE_BYTES, Endpoint::Search).await?;
             let result = SessionPage::decode(&bytes, workspace, page.limit, false)?;
             result.validate_author(author)?;
-            result.validate_catalog(&request.filters)?;
+            result.validate_catalog(request.filters)?;
+            result.validate_event_filters(request.filters)?;
             result.validate_summary(request.filters.summary)?;
             return Ok((result, false));
         }
@@ -352,6 +353,7 @@ pub(crate) async fn search(
         page: public_page,
         index_incomplete: result.index_incomplete,
         catalog_coverage: result.catalog_coverage,
+        event_coverage: result.event_coverage,
         summary: result.summary,
     })
 }

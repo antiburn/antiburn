@@ -134,6 +134,9 @@ pub(crate) struct SearchResponse {
     pub catalog_coverage: Option<String>,
     #[cfg(feature = "cloud")]
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_coverage: Option<cloud::query::EventCoverage>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<cloud::query::SelectionSummary>,
 }
 
@@ -343,6 +346,8 @@ pub(crate) async fn search(
         index_incomplete: None,
         #[cfg(feature = "cloud")]
         catalog_coverage: None,
+        #[cfg(feature = "cloud")]
+        event_coverage: None,
         #[cfg(feature = "cloud")]
         summary: None,
     })

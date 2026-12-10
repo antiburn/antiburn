@@ -2157,10 +2157,9 @@ fn list_resolves_an_exact_display_name_without_using_prefix_matches() {
             )
         });
         assert_cloud_post(first, &format!("{ROUTE_PREFIX}/{WORKSPACE}/members/search"));
-        let server = serve_on(
-            listener,
-            list(WORKSPACE, vec![item(SESSION, "Synthetic", None)]),
-        );
+        let mut reply = search_page(vec![item(SESSION, "Synthetic", None)], 20, None);
+        reply["author_filter_applied"] = json!(true);
+        let server = serve_on(listener, http("200 OK", &reply.to_string()));
         assert_cloud_request(
             server,
             &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions?view=flat&limit=20&author_id={THIRD}"),
@@ -2179,7 +2178,7 @@ fn list_and_search_keep_exact_requested_totals_before_paging() {
     reply["summary"] = json!({
         "status":"complete", "sessions":"5", "recorded_authors":"4",
         "sessions_with_usage":"2", "sessions_missing_index":"1", "input_uncached":"9007199254740999",
-        "output":"0", "cache_read":null, "cache_write":null
+        "output":"0", "cache_read":null, "cache_write":null, "token_scope":"whole_publications"
     });
     let search = expect_search(
         &listener,
@@ -2433,8 +2432,23 @@ fn tool_search_returns_a_target_for_a_revision_pinned_evidence_read() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
     let mut row = item(SESSION, "Synthetic tool error", None);
-    let target = json!({"kind":"transcript","message_id":"message:1","part_id":"part:1"});
-    row["match"] = json!({"field":"tool","turn_ref":null,"target":target});
+    let target = json!({"kind":"part","message_id":"message:1","part_id":"part:1"});
+    let event = json!({
+        "message_id":"message:1","part_id":"part:1","tool":"example",
+        "operation":"command","outcome":"failed","event_at":"2026-01-02T12:00:00Z"
+    });
+    row["matched_event"] = event.clone();
+    let mut search_reply = search_page(vec![row], 20, None);
+    search_reply["event_coverage"] = json!({
+        "missing_index":true,"legacy_index":false,"missing_event_time":false,"unknown_outcome":true
+    });
+    search_reply["summary"] = json!({
+        "status":"complete","sessions":"1","recorded_authors":null,
+        "sessions_with_usage":"0","sessions_with_complete_usage":"0","sessions_missing_index":"0",
+        "input_uncached":null,"output":null,"cache_read":null,"cache_write":null,
+        "token_scope":"whole_publications",
+        "events":{"status":"complete","matched_events":"2","unknown_outcomes":"0"}
+    });
     let result = expect_search(
         &listener,
         &fixture,
@@ -2446,24 +2460,24 @@ fn tool_search_returns_a_target_for_a_revision_pinned_evidence_read() {
             "example",
             "--outcome",
             "failed",
+            "--summary",
             "--event-from",
             "2026-01-01T00:00:00Z",
         ],
-        json!({"view":"flat","limit":20,"tool":"example","outcome":"failed","event_from":"2026-01-01T00:00:00Z"}),
-        search_page(vec![row], 20, None),
+        json!({"view":"flat","limit":20,"tool":"example","outcome":"failed","event_from":"2026-01-01T00:00:00Z","summary":true}),
+        search_reply.clone(),
     );
+    assert_eq!(result["event_coverage"], search_reply["event_coverage"]);
+    assert_eq!(result["summary"], search_reply["summary"]);
     let hit = &result["sessions"][0]["cloud"];
-    assert_eq!(hit["match"]["target"], target);
+    assert_eq!(hit["matched_event"], event);
     let mut reply = evidence_page();
     reply["continuation"] = Value::Null;
     reply["summary"] = item(SESSION, "Synthetic tool error", Some("scope/sample"));
     reply["content"]["document"]["messages"][0]["turn_id"] = json!("turn:1");
     reply["content"]["document"]["messages"][0]["parts"][0]["input"] =
         json!({"format":"json_text","value":"{\"arg\":1,\"arg\":2}","validity":"valid"});
-    reply["events"] = json!({"indexed":true,"truncated":false,"items":[
-        {"message_id":"message:1","part_id":"part:1","tool":"example",
-         "operation":"command","outcome":"failed","event_at":"2026-01-02T12:00:00Z"}
-    ]});
+    reply["events"] = json!({"indexed":true,"truncated":false,"items":[event]});
     let server = serve_on(listener, http("200 OK", &reply.to_string()));
     let evidence = read_success(fixture.run(&[
         "get",
