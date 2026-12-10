@@ -3,7 +3,6 @@
 use std::{collections::HashSet, fmt::Write};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
@@ -142,21 +141,91 @@ struct SessionMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     project_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    repositories: Option<Vec<Value>>,
+    repositories: Option<Vec<RepositoryLink>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pull_requests: Option<Vec<Value>>,
+    pull_requests: Option<Vec<PullRequestLink>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    links: Option<Value>,
+    links: Option<CatalogLinks>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    models: Option<Vec<Value>>,
+    repositories_truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    usage: Option<Value>,
+    pull_requests_truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    cost: Option<Value>,
+    catalog_coverage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    relationships: Option<Value>,
+    usage: Option<PublicationUsage>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    coverage: Option<Value>,
+    cost: Option<PublicationEstimate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relationships: Option<PublicationRelationships>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct CatalogLinks {
+    repositories: Vec<RepositoryLink>,
+    pull_requests: Vec<PullRequestLink>,
+    repositories_truncated: bool,
+    pull_requests_truncated: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct RepositoryLink {
+    repository_id: String,
+    slug: String,
+    url: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct PullRequestLink {
+    repository_id: String,
+    number: i32,
+    title: Option<String>,
+    url: String,
+    state: String,
+    merged_at: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct PublicationUsage {
+    scope: String,
+    coverage: Option<String>,
+    input_uncached: Option<String>,
+    output: Option<String>,
+    cache_read: Option<String>,
+    cache_write: Option<String>,
+    native_session: Option<NativeSessionUsage>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct NativeSessionUsage {
+    coverage: String,
+    input_tokens: Option<String>,
+    output_tokens: Option<String>,
+    cache_read_tokens: Option<String>,
+    cache_write_tokens: Option<String>,
+    total_tokens: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct PublicationEstimate {
+    known_usd: Option<String>,
+    coverage: String,
+    rate_coverage: String,
+    currency: String,
+    calculation_id: String,
+    price_version: String,
+    price_source: String,
+    price_effective_on: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct PublicationRelationships {
+    is_delegated: Option<bool>,
+    is_fork: Option<bool>,
+    is_side_chat: Option<bool>,
+    parent_session_id: Option<Uuid>,
+    forked_from_session_id: Option<Uuid>,
+    side_chat_host_session_id: Option<Uuid>,
 }
 
 fn read_present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(

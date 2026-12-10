@@ -1902,11 +1902,62 @@ fn search_reports_pinned_errors_without_disclosing_local_results() {
 }
 
 #[test]
-fn flat_list_keeps_page_links_and_omits_unrecognized_fields() {
-    let mut row = item(SESSION, "Synthetic checkout", Some("scope/sample"));
-    row["repositories"] =
-        json!([{"id":"7","slug":"example/synthetic","url":"https://github.com/example/synthetic"}]);
+fn flat_reads_keep_public_metadata_and_omit_unknown_nested_fields() {
+    let repository = json!({
+        "repository_id":"9007199254740999",
+        "slug":"example/synthetic",
+        "url":"https://github.com/example/synthetic"
+    });
+    let pull_request = json!({
+        "repository_id":"9007199254740999","number":42,"title":null,
+        "url":"https://github.com/example/synthetic/pull/42","state":"merged",
+        "merged_at":"2026-01-01T00:00:00Z"
+    });
+    let mut expected = item(SESSION, "Synthetic checkout", None);
+    expected.as_object_mut().unwrap().remove("source_key");
+    expected["repositories"] = json!([repository]);
+    expected["pull_requests"] = json!([pull_request]);
+    expected["links"] = json!({
+        "repositories":[repository],"repositories_truncated":false,
+        "pull_requests":[pull_request],"pull_requests_truncated":true
+    });
+    expected["catalog_coverage"] = json!("current");
+    expected["usage"] = json!({
+        "scope":"owned_requests","coverage":"partial","input_uncached":"0",
+        "output":"9007199254740999","cache_read":null,"cache_write":null,
+        "native_session":{
+            "coverage":"partial","input_tokens":null,"output_tokens":null,
+            "cache_read_tokens":null,"cache_write_tokens":null,"total_tokens":"9007199254740999"
+        }
+    });
+    expected["cost"] = json!({
+        "known_usd":"0.000001","coverage":"partial","rate_coverage":"complete",
+        "currency":"USD","calculation_id":"synthetic","price_version":"synthetic-v1",
+        "price_source":"https://example.test/rates","price_effective_on":"2026-01-01"
+    });
+    expected["relationships"] = json!({
+        "is_delegated":true,"is_fork":false,"is_side_chat":null,
+        "parent_session_id":OTHER,"forked_from_session_id":null,"side_chat_host_session_id":null
+    });
+    let mut row = expected.clone();
+    row["source_key"] =
+        item(SESSION, "Synthetic checkout", Some("scope/sample"))["source_key"].clone();
     row["project_path"] = json!("/synthetic/private/path");
+    row["coverage"] = json!({"private":"omit"});
+    row["models"] = json!([{"private":"omit"}]);
+    for path in [
+        "/repositories/0",
+        "/pull_requests/0",
+        "/links",
+        "/links/repositories/0",
+        "/links/pull_requests/0",
+        "/usage",
+        "/usage/native_session",
+        "/cost",
+        "/relationships",
+    ] {
+        row.pointer_mut(path).unwrap()["private"] = json!({"nested":"omit"});
+    }
     let mut reply = search_page(vec![row], 2, Some("next+/="));
     reply["page"]["previous_cursor"] = json!("prior");
     reply["page"]["total"] = json!("13");
@@ -1931,12 +1982,16 @@ fn flat_list_keeps_page_links_and_omits_unrecognized_fields() {
     );
     assert_eq!(result["schema_version"], 1);
     assert_eq!(result["page"], reply["page"]);
-    assert_eq!(
-        result["items"][0]["repositories"],
-        reply["items"][0]["repositories"]
+    assert_eq!(result["items"][0], expected);
+
+    let (origin, server) = serve(http("200 OK", &reply.to_string()));
+    let search =
+        read_success(Fixture::new(&origin).run(&["search", "--source", "cloud", "--limit", "2"]));
+    assert_cloud_post(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
     );
-    assert!(result["items"][0].get("project_path").is_none());
-    assert!(result["items"][0].get("source_key").is_none());
+    assert_eq!(search["sessions"][0]["cloud"], expected);
 }
 
 #[test]
