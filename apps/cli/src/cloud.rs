@@ -232,6 +232,9 @@ enum Endpoint {
     Workspaces,
 }
 
+const CATALOG_UNAVAILABLE: &str =
+    "catalog_unavailable: Cloud could not confirm repository access; try again";
+
 /// Read only the expected success body. Never put response details in diagnostics.
 async fn read_body(
     request: RequestBuilder,
@@ -259,6 +262,15 @@ async fn checked_body(
 ) -> Result<Vec<u8>, String> {
     let status = response.status();
     if status != StatusCode::OK {
+        if status == StatusCode::SERVICE_UNAVAILABLE && matches!(endpoint, Endpoint::Search) {
+            return Err(
+                if error_code(response).await.as_deref() == Some("catalog_unavailable") {
+                    CATALOG_UNAVAILABLE.into()
+                } else {
+                    "service_unavailable: Cloud is unavailable; try again".into()
+                },
+            );
+        }
         if status == StatusCode::BAD_REQUEST && matches!(endpoint, Endpoint::Evidence) {
             let code = error_code(response).await;
             return Err(bad_document_query(endpoint, code.as_deref()).into());

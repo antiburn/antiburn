@@ -303,6 +303,8 @@ pub(super) struct SessionPage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_incomplete: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_coverage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<SelectionSummary>,
 }
 
@@ -378,6 +380,15 @@ impl SelectionSummary {
 }
 
 impl SessionPage {
+    pub(super) fn validate_catalog(&self, filters: &SessionFilters) -> Result<(), String> {
+        if (filters.repo.is_some() || filters.pr.is_some())
+            && self.catalog_coverage.as_deref() != Some("current")
+        {
+            return Err(super::CATALOG_UNAVAILABLE.into());
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_summary(&self, requested: bool) -> Result<(), String> {
         if requested && self.summary.is_none() {
             return Err("summary_unavailable: Cloud did not return the requested totals".into());
@@ -500,6 +511,7 @@ pub(crate) async fn list(args: ListArgs, config: &Config) -> Result<String, Stri
     let bytes = read_body(client.get(url), MAX_PAGE_BYTES, Endpoint::Search).await?;
     let page = SessionPage::decode(&bytes, args.workspace, limit, false)?;
     page.validate_author(author)?;
+    page.validate_catalog(&args.filters)?;
     page.validate_summary(args.filters.summary)?;
     if args.json {
         return serde_json::to_string(&page)

@@ -150,6 +150,7 @@ async fn fetch_page(
             let bytes = checked_body(response, MAX_PAGE_BYTES, Endpoint::Search).await?;
             let result = SessionPage::decode(&bytes, workspace, page.limit, false)?;
             result.validate_author(author)?;
+            result.validate_catalog(&request.filters)?;
             result.validate_summary(request.filters.summary)?;
             return Ok((result, false));
         }

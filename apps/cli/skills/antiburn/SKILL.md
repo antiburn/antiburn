@@ -48,9 +48,9 @@ antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' --matche
 ```
 
 Replace each placeholder with a value from the preceding output. For an
-evidence page, read `content.document.messages`. For a complete CLI response,
-read `document.messages`. Cite the workspace, session, revision, and the
-recorded message and part IDs. Do not use array positions as IDs.
+evidence page, read `content.document.messages`. For a complete CLI response
+or a local read, use `document.messages`. Cite the workspace, session, revision,
+and recorded message and part IDs. Do not use array positions as IDs.
 
 Cloud defaults to the `conversation` message view. Start there for user and
 assistant text and tool summaries. Read the exact tool part to check its input
@@ -80,8 +80,8 @@ in the requester's time zone for each end of a day. Use `--started-from` and
 `--started-before` to select session starts. Use `--active-from` and
 `--active-before` to select overlapping activity. Follow a next cursor with
 `--after` and keep the same workspace and filters. If a name is ambiguous, ask
-for an exact account ID or verified email. If `author_filter_applied` is false,
-do not use these hits to answer a question about that person.
+for an exact account ID or verified email. If the CLI rejects an author filter,
+resolve the author or stop the query.
 
 For a Team member lookup, the connected account must be an owner or admin
 of that Team. Pass its workspace ID. The device grant must include `members:read`.

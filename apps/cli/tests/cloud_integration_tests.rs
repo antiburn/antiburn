@@ -2008,6 +2008,7 @@ fn flat_reads_keep_public_metadata_and_omit_unknown_nested_fields() {
         row.pointer_mut(path).unwrap()["private"] = json!({"nested":"omit"});
     }
     let mut reply = search_page(vec![row], 2, Some("next+/="));
+    reply["catalog_coverage"] = json!("current");
     reply["page"]["previous_cursor"] = json!("prior");
     reply["page"]["total"] = json!("13");
     let (origin, server) = serve(http("200 OK", &reply.to_string()));
@@ -2041,6 +2042,22 @@ fn flat_reads_keep_public_metadata_and_omit_unknown_nested_fields() {
         &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
     );
     assert_eq!(search["sessions"][0]["cloud"], expected);
+}
+
+#[test]
+fn repository_filter_requires_current_catalog_proof() {
+    let (origin, server) = serve(http(
+        "200 OK",
+        &search_page(vec![item(SESSION, "Synthetic", None)], 20, None).to_string(),
+    ));
+    assert_private_error(
+        Fixture::new(&origin).run(&["search", "sample", "--repo", "example/synthetic"]),
+        "catalog_unavailable",
+    );
+    assert_cloud_post(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+    );
 }
 
 #[test]
