@@ -291,7 +291,9 @@ async fn admit_record(
         .filter(|group| {
             group.source_kind == record.source_kind
                 && same_group_source_label(&record, &group.source_label)
-                && group.cwd == record.cwd
+                // Older Claude rows could save an inferred CWD. The exact
+                // transcript still owns its exclusion without that path.
+                && (group.cwd == record.cwd || unrecorded_claude_cwd)
         })
         .map(|group| group.project_root.as_str());
     if [record.cwd.as_deref(), historical_root, excluded_root]
