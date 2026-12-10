@@ -123,6 +123,8 @@ export interface SessionListProps {
     autoLoad: boolean
     /** Permit explicit history reads when a filter cannot resolve all loaded rows. */
     manualSearch?: boolean
+    /** Explain why the host is waiting before looking for older matches. */
+    pendingMessage?: string
     /** Reset the search budget when the active filters change. */
     filterKey: string
     /** Report a manual continuation button activation. */
@@ -1137,9 +1139,12 @@ export function SessionList({
   const findOlderMatches =
     continuation?.manualSearch || (continuation?.autoLoad && exhaustedSearch === searchKey)
   const continuationStatus = continuation && (
-    <div className="flex min-h-8 items-center justify-center px-3" ref={bindEndDemand}>
-      <span role="status" className="sr-only">
-        {continuation.loading ? "Loading more sessions…" : ""}
+    <div className="flex min-h-8 flex-col items-center justify-center px-3" ref={bindEndDemand}>
+      <span
+        role="status"
+        className={continuation.pendingMessage ? "type-body text-label-secondary" : "sr-only"}
+      >
+        {continuation.pendingMessage ?? (continuation.loading ? "Loading more sessions…" : "")}
       </span>
       {continuation.loading ? (
         <LoaderCircle

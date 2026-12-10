@@ -221,7 +221,7 @@ fn persist_workspaces(
     principal: &auth::Session,
     teams: &TeamWorkspaces,
     current: &dyn Fn() -> bool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<()> {
     let marker = workspace_recheck_marker(store, principal)?;
     // If the marker cannot be written, still try SQLite. Either write alone
     // prevents an obsolete positive proof from returning after restart.
@@ -248,16 +248,16 @@ fn save_workspaces(
     principal: &auth::Session,
     teams: &TeamWorkspaces,
     current: &dyn Fn() -> bool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<()> {
     let ids = serde_json::to_string(&teams.keys().collect::<Vec<_>>())?;
     let names = serde_json::to_string(teams)?;
     let transaction = &mut *store.lock();
     let transaction = transaction.transaction()?;
     {
         if !current() {
-            return Ok(false);
+            return Ok(());
         }
-        let changed = transaction.execute(
+        transaction.execute(
             "INSERT INTO cloud_session_workspace_access VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT DO UPDATE SET team_ids_json = excluded.team_ids_json
              WHERE team_ids_json <> excluded.team_ids_json",
@@ -269,7 +269,7 @@ fn save_workspaces(
                 ids
             ],
         )?;
-        let names_changed = transaction.execute(
+        transaction.execute(
             "INSERT INTO cloud_session_workspace_names VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT DO UPDATE SET team_names_json = excluded.team_names_json
              WHERE team_names_json <> excluded.team_names_json",
@@ -283,7 +283,7 @@ fn save_workspaces(
         )?;
         anyhow::ensure!(current(), "Cloud account changed");
         transaction.commit()?;
-        Ok(changed != 0 || names_changed != 0)
+        Ok(())
     }
 }
 
@@ -340,16 +340,17 @@ fn update_workspace_evidence(
         .as_ref()
         .filter(|cached| cached.matches(generation, principal));
     let same_teams = previous.is_some_and(|cached| cached.teams == teams);
+    let now = Instant::now();
+    let changed = !same_teams || previous.is_some_and(|cached| !cached.fresh(now));
     let already_saved = same_teams && previous.is_some_and(|cached| cached.saved);
     let result = if already_saved {
-        Ok(false)
+        Ok(())
     } else {
         persist_workspaces(store, principal, &teams, current)
     };
     if !current() {
         return false;
     }
-    let changed = previous.is_some() && !same_teams || matches!(result, Ok(true));
     *cache = Some(WorkspaceEvidence {
         generation,
         principal: principal.clone(),
@@ -667,7 +668,7 @@ fn classify(
         if !bound || access.is_none() {
             status.workspace_check_required |= bound;
             status.workspace_check_pending |= bound && access.is_none();
-            if status.copy == CopyStatus::Local {
+            if accepted && status.copy == CopyStatus::Local {
                 status.copy = CopyStatus::Unknown;
             }
             continue;

@@ -46,6 +46,7 @@ const SessionPane = lazy(() =>
   import("../popover/SessionPane").then((module) => ({ default: module.SessionPane })),
 )
 const appendErrorMessage = "Could not load more sessions. Press Right Arrow to retry."
+const pendingCloudMessage = "Checking Cloud sync status."
 const linkedSessionSearchLimit = 3
 
 interface SessionItem extends CollectionItem {
@@ -385,6 +386,7 @@ export function MainActivityView({
               !resultMatches ||
               resultMatches.has(entry) ||
               !badge ||
+              badge.evidenceState === "failed" ||
               hasUnresolvedCheckEvidence(badge.evidenceState)
             )
           })
@@ -658,6 +660,10 @@ export function MainActivityView({
                       autoLoad:
                         !awaitingResultRead && !awaitingCloudFilter && !cloudFilterError,
                       manualSearch: cloudFilterError,
+                      ...(awaitingCloudFilter &&
+                        filteredEntries.length === 0 && {
+                          pendingMessage: pendingCloudMessage,
+                        }),
                       filterKey: serializeSessionFilters(filters),
                       failed: state.loadMoreSessionsError,
                       onLoadMore: session.loadMoreSessions,
@@ -675,7 +681,7 @@ export function MainActivityView({
                         ? "No matches yet"
                         : "No matching sessions",
                     emptyDescription: awaitingCloudFilter
-                      ? "Checking Cloud sync status."
+                      ? pendingCloudMessage
                       : awaitingResultFilter
                         ? "Some sessions still need check results."
                         : "",

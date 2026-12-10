@@ -125,6 +125,46 @@ async fn first_transfer_stays_local_and_later_transfer_keeps_the_personal_receip
 }
 
 #[tokio::test]
+async fn first_team_transfer_stays_local_during_workspace_timeout() {
+    let (_directory, store, account) = fixture().await;
+    let row = row(&store, "claude-code", "/tmp/claude/session.jsonl", "file");
+    delivery(&store, &account, "first", "team", "one");
+    bind(&store, &account, &row, "one");
+    let read = |teams: &TeamAccess, active: &str| {
+        classify(
+            &store.lock(),
+            &account,
+            teams,
+            &BTreeSet::from([active.into()]),
+            &row,
+        )
+        .unwrap()
+    };
+    let timed_out =
+        classify_workspace_result(&store, &account, || None, Err(auth::Failure::Offline)).unwrap();
+    for access in [&TeamAccess::Unchecked, &timed_out] {
+        let status = read(access, "first");
+        assert_eq!(status.copy, CopyStatus::Local);
+        assert!(status.workspace_check_pending);
+        assert!(!status.uploading);
+        assert_eq!(status.upload_workspace, None);
+    }
+
+    let current = TeamAccess::Current(TeamWorkspaces::from([("team".into(), None)]));
+    let status = read(&current, "first");
+    assert_eq!(status.copy, CopyStatus::Local);
+    assert!(status.uploading);
+
+    accept(&store, "first");
+    delivery(&store, &account, "later", "team", "two");
+    bind(&store, &account, &row, "two");
+    assert_eq!(read(&timed_out, "later").copy, CopyStatus::Unknown);
+    let status = read(&current, "later");
+    assert_eq!(status.copy, CopyStatus::Synced);
+    assert!(status.uploading);
+}
+
+#[tokio::test]
 async fn retained_receipt_needs_the_same_indexed_source_snapshot_and_service() {
     let (_directory, store, account) = fixture().await;
     let mut row = row(&store, "claude-code", "/tmp/claude/session.jsonl", "file");
@@ -215,6 +255,8 @@ async fn team_timeout_preserves_last_verified_proof_but_denial_survives_a_failed
         },]
     );
 
+    // The restarted reader used SQLite without populating the workspace cache.
+    let cache = Mutex::new(None);
     store
         .lock()
         .execute_batch(
@@ -237,6 +279,21 @@ async fn team_timeout_preserves_last_verified_proof_but_denial_survives_a_failed
     let saved =
         classify_workspace_result(&reopen, &account, || None, Err(auth::Failure::Offline)).unwrap();
     assert_eq!(classify_row(&reopen, &saved).copy, CopyStatus::Unknown);
+}
+
+#[tokio::test]
+async fn session_sync_workspace_notifications_resume_when_identical_evidence_expires() {
+    let (_directory, store, account) = fixture().await;
+    let teams = TeamWorkspaces::from([("team".into(), Some("Design Studio".into()))]);
+    let cache = Mutex::new(None);
+    let record = |check| {
+        update_workspace_evidence(&store, &cache, 1, &account, check, teams.clone(), &|| true)
+    };
+    assert!(record(1));
+    assert!(!record(2));
+    cache.lock().unwrap().as_mut().unwrap().checked_at = Instant::now() - WORKSPACE_EVIDENCE_TTL;
+    assert!(record(3));
+    assert!(!record(4));
 }
 
 #[tokio::test]
