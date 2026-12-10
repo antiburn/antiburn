@@ -159,7 +159,11 @@ Local session commands do not write logs or check state or make network requests
 
 `get` reads the source for the exact local identity. In the native environment,
 it supports indexed Claude Code, Codex CLI, Pi, and Cursor CLI JSONL files up to
-16 MiB. It also supports indexed OpenCode V2 SQLite sessions with a verified
+16 MiB. If the index has no format for one of these files, the CLI uses its
+recorded agent and `.jsonl` extension. Claude Desktop entries without a
+transcript and inline Claude fork records are unsupported.
+
+The CLI also supports indexed OpenCode V2 SQLite sessions with a verified
 database path and fingerprint. If Desktop's fingerprint is missing or no longer
 matches, refresh the session in Desktop and try again. The CLI does not try
 another database or an older format.

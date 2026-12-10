@@ -12,6 +12,7 @@ use antiburn_local::analysis::{
     RawSource, RecordSink, Role as LocalRole, SessionInput, SessionSummary, SourceFormat,
     TurnContent, VisitOutcome, reader_for_input,
 };
+use antiburn_local::discovery::agents::claude::is_claude_desktop_manifest_label;
 
 use crate::checks::SessionIdentity;
 
@@ -214,10 +215,24 @@ fn supported_file_format(source: &LocalSource) -> Result<SourceFormat, String> {
     if source.identity.environment_key != "native" {
         return Err("get cannot read this local session environment".into());
     }
+    let agent = source.identity.agent.as_str();
+    // Claude discovery uses a path label for a fork job when it finds a transcript.
+    if source.kind == "inline"
+        && agent == "claude-code"
+        && (is_claude_desktop_manifest_label(&source.label)
+            || source.label.strip_prefix("claude-fork-job:")
+                == Some(source.identity.session_id.as_str()))
+    {
+        return Err("the Claude transcript is unavailable for this indexed session".into());
+    }
     if source.kind != "file" {
         return Err(unsupported.into());
     }
-    match (source.identity.agent.as_str(), source.source_format()) {
+    if source.format.is_none() {
+        return SourceFormat::indexed_jsonl(agent, Path::new(&source.label))
+            .ok_or_else(|| unsupported.into());
+    }
+    match (agent, source.source_format()) {
         ("claude-code", Some(format @ SourceFormat::ClaudeJsonl))
         | ("codex", Some(format @ SourceFormat::CodexRolloutJsonl))
         | ("pi", Some(format @ SourceFormat::PiV3Jsonl))

@@ -441,6 +441,27 @@ pub enum SourceFormat {
     KiroCrewJsonl,
 }
 
+impl SourceFormat {
+    /// Identify a supported JSONL format for an indexed native file. Callers
+    /// must check the source kind and validate the file before reading it.
+    pub fn indexed_jsonl(agent: &str, path: &std::path::Path) -> Option<Self> {
+        if !path.is_absolute()
+            || !path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
+        {
+            return None;
+        }
+        match agent {
+            "claude-code" => Some(Self::ClaudeJsonl),
+            "codex" => Some(Self::CodexRolloutJsonl),
+            "pi" => Some(Self::PiV3Jsonl),
+            "cursor" => Some(Self::CursorCliAgentJsonl),
+            _ => None,
+        }
+    }
+}
+
 /// Paid context beyond positive growth across compatible main-thread requests.
 /// A partial result can exclude requests under other billing contracts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
