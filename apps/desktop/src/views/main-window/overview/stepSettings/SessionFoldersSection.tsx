@@ -427,7 +427,7 @@ function AccountSessionFolders({ id, local, cloud, value }: SessionFoldersProps)
             const statusId = `${descriptionId}-sync-status`
             const availableLocal = items.filter((item) => item.status !== "not_cloned")
             const locallyExcluded =
-              availableLocal.length > 0 && availableLocal.every((item) => !item.enabled)
+              items.some((item) => !item.enabled) && availableLocal.every((item) => !item.enabled)
             const exact =
               !discovered && localPaths.has(group.path)
                 ? exactByPath.get(group.path)
