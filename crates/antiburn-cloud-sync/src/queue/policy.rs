@@ -552,6 +552,17 @@ impl Queue {
             bytes_left,
         })
     }
+
+    /// Check whether the scheduler can reevaluate saved observations now.
+    /// Staged source pages require the Desktop scan and may be waiting for access.
+    pub fn routing_ready_in(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<bool> {
+        let key = serde_json::to_string(owner)?;
+        Ok(tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sync_policy_reevaluation WHERE owner = ?1)",
+            [key],
+            |row| row.get(0),
+        )?)
+    }
 }
 
 fn approval_scopes(policy: &PolicySnapshot) -> std::collections::BTreeSet<&str> {

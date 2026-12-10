@@ -63,18 +63,29 @@ async fn run(app: &AppHandle, host: &Host, config: &Config) -> anyhow::Result<()
         providers(),
         transport,
     )
-    .await?;
+    .await?
+    .with_observer(Arc::new(super::status::ObserveSync(app.clone())));
     host.ready.store(true, Ordering::Release);
     let _ = app.emit(super::EVENT_CHANGED, ());
     super::status::notify(app);
     let (_stop, stop) = watch::channel(false);
     let mut changes = queue.subscribe_changes();
+    let status_queue = queue.clone();
     tokio::select! {
         result = runtime.run(stop) => Ok(result?),
         () = discovery_loop(app, host, queue) => Ok(()),
         () = async {
-            while changes.changed().await.is_ok() {
-                super::status::notify(app);
+            loop {
+                tokio::select! {
+                    result = changes.changed() => {
+                        if result.is_err() {
+                            break;
+                        }
+                        super::status::notify(app);
+                    }
+                    _ = host.status_wake.notified() => {}
+                }
+                super::status::publish_completions(app, &status_queue).await;
             }
         } => Ok(()),
     }
@@ -160,21 +171,39 @@ async fn connected_account(app: &AppHandle) -> Result<Option<Access>, String> {
 
 async fn scan(app: &AppHandle, queue: &Queue, account: &Access) -> Result<(), String> {
     let owner = account.owner.clone();
-    let (policy, saved, paused) = queue
+    let handle = app.clone();
+    let access = account.clone();
+    let admitted = queue
         .read(move |tx| {
-            Ok::<_, anyhow::Error>((
-                PolicyStore::load(tx, &owner)?,
-                read_saved(tx, &owner)?,
-                Queue::paused_in(tx, &owner)?,
-            ))
+            let policy = PolicyStore::load(tx, &owner)?;
+            if Queue::paused_in(tx, &owner)? || policy.approvals.is_empty() {
+                return Ok(None);
+            }
+            let controller = handle.state::<Controller>();
+            if controller.account_generation.load(Ordering::Acquire) != access.generation {
+                return Ok(None);
+            }
+            let saved = read_saved(tx, &owner)?;
+            let service = Service {
+                issuer: owner.issuer.clone(),
+                resource: owner.resource.clone(),
+            };
+            let no_owed_work = Queue::outstanding_in(tx, &service, &owner.account_id)?.uploads == 0;
+            let request = super::status::start(
+                &controller.folder_sync,
+                &handle,
+                &access,
+                saved.revision,
+                no_owed_work,
+            );
+            Ok::<_, anyhow::Error>(Some((policy, saved, request)))
         })
         .await
         .map_err(|_| "Could not read saved folder choices.")?;
-    if paused || policy.approvals.is_empty() {
+    let Some((policy, saved, request)) = admitted else {
         return Ok(());
-    }
+    };
     let host = &app.state::<Controller>().folder_sync;
-    let request = super::status::start(host, app, account, saved.revision);
     let result = scan_approved(app, queue, account, &policy, &saved).await;
     super::status::finish(
         host,

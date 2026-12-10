@@ -50,19 +50,25 @@ export type CloudFolderSyncStatus = CloudSyncCheckResult & {
   workerReady: boolean
   deviceAccess: boolean
   coverageComplete: boolean
+  /** True while a check or transfer is active, including work that can finish after pause. */
+  syncing: boolean
   discovering: boolean
+  preparing: boolean
+  /** True only when a Cloud wait has lasted long enough to report. */
+  waitingForCloud: boolean
+  /** Distinct source sessions whose new uploads finished during this sync. */
+  sessionsUploaded: number
   /** Distinct source sessions with an active upload body. */
   uploading: number
   lastCheckedAt: number | null
   check: {
     id: number
-    phase: "requested" | "running" | "finished" | "failed"
+    phase: "requested" | "running" | "finished" | "failed" | "cancelled"
     acceptedAt: number
     startedAt: number | null
     finishedAt: number | null
     result: CloudSyncCheckResult | null
   } | null
-  awaitingConfirmation: number
   /** Remaining compressed bytes for deliveries with a known size. Null means no measurement. */
   measuredBytesLeft: number | null
   /** The measurement covers all owed deliveries and discovery is complete. */
@@ -131,5 +137,6 @@ export interface CloudFolderSyncPort {
     confirmation: CloudFolderSyncConfirmation,
   ): Promise<CloudFolderSyncSaveResult>
   setPaused(binding: CloudFolderSyncBinding, revision: number, paused: boolean): Promise<void>
-  syncNow(binding: CloudFolderSyncBinding, revision: number): Promise<number>
+  /** Return the new check ID, or null when no new check starts. */
+  syncNow(binding: CloudFolderSyncBinding, revision: number): Promise<number | null>
 }

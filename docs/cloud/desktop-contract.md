@@ -525,8 +525,8 @@ advertised limit. Missing support blocks new capture and keeps saved bytes intac
 It does not wait for discovery, transfer, or Cloud acceptance. **Done** is
 available while sync continues. Onboarding waits for Sessions to open before
 closing its window. **Sync now** in Settings requests a new check for the current
-approvals. Desktop tracks that check separately from an older discovery pass.
-The request does not approve folders or clear a device pause.
+approvals when sync is idle. It does not start another check while a sync is
+active. The request does not approve folders or clear a device pause.
 
 **Upload sessions to Antiburn Cloud** pauses or resumes new upload work for the
 signed-in account's destinations on this device. It is available after folder
@@ -570,6 +570,7 @@ Folder row counts do not contribute to these measurements.
 
 | Measurement | Meaning |
 | --- | --- |
+| **Sessions uploaded** | Distinct source sessions that finish during this sync. A session needs a new Cloud receipt and no remaining delivery for the routes Desktop found. Sessions already in Cloud, retries, and cancellations do not add to this count. |
 | **Sessions left** | Distinct source sessions with at least one owed delivery. A child with its own source identity counts separately. |
 | **Uploads left** | Owed deliveries by source version and workspace. One session can owe two uploads to two workspaces. A retry of the same capture does not add another upload. |
 | **Uploading** | Distinct source sessions with at least one owed delivery whose upload body has started sending. |
@@ -584,18 +585,26 @@ failed delivery backs off while other ready deliveries can proceed. Settings
 shows the number of sessions still owed during this work. Routine preparation
 and scheduled retries do not replace the count.
 **Sync now** reports the result of that check, separate from later queue
-progress. The remaining data follows the session count, for example
-`(at least 8 MB remaining)` when Desktop can measure only part of the work.
-Desktop waits briefly before showing a new byte count to avoid flashing
-short-lived measurements.
-The progress line stays on one line, and **Sync now** stays beside it. The
-full text remains available when the line is too narrow.
-A delivery can have zero bytes left while Cloud still verifies it.
+progress. While an automatic or manual sync is active, the button reads
+**Syncing..** and is disabled. Scheduled retry delays alone do not keep it
+disabled. The button is also disabled until Desktop knows the activity state.
+
+The status stays on one line beside the button. It reports progress in
+sentence case:
+
+`42 sessions uploaded · at least 317 left · 2 uploading · at least 8 MB remaining`
+
+The full text remains available on hover and keyboard focus. The manual check
+result appears below it. Desktop waits two seconds before showing a new byte
+measurement and removes it when the value becomes unknown or reaches zero.
+The session counts stay visible across those changes.
+
+A session stays in the remaining count until Cloud confirms its uploads, even
+if no bytes remain to send. The worker keeps the count when the sync finishes.
+Opening or closing Settings does not reset it.
 Accepted, canceled, excluded, and revoked deliveries are out of the owed
 counts, even if the worker keeps an old request to reconcile it. **Uploading**
-requires a part request that has started sending its body. **Verifying**
-requires a successful finalization reply. Zero bytes alone does
-not prove either state.
+requires a part request that has started sending its body.
 
 ### Local tools status
 

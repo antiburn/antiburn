@@ -260,13 +260,14 @@ export function CloudFolderSyncHost({
     statusReader.getSnapshot,
   )
   const [request, setRequest] = useState<{ revision: number; id: number } | null>(null)
-  const [syncing, setSyncing] = useState(false)
+  const [startingSync, setStartingSync] = useState(false)
   const [pausing, setPausing] = useState(false)
   const [syncErrorRevision, setSyncErrorRevision] = useState<number>()
   const [pauseErrorRevision, setPauseErrorRevision] = useState<number>()
   const sendingRequest = useRef(false)
   const savingPause = useRef(false)
   const uploadStatus =
+    active &&
     upload.status &&
     (!snapshot || upload.status.savedRevision >= savedFolderRevision(snapshot.revision))
       ? upload.status
@@ -274,12 +275,17 @@ export function CloudFolderSyncHost({
   const requestAwaitingRead =
     request !== null &&
     request.revision === uploadStatus?.savedRevision &&
+    !uploadStatus.paused &&
     request.id > (uploadStatus?.check?.id ?? 0)
+  const statusUnavailable = upload.failed && (!uploadStatus || !upload.recovering)
   const syncPending =
-    syncing ||
-    requestAwaitingRead ||
-    uploadStatus?.check?.phase === "requested" ||
-    uploadStatus?.check?.phase === "running"
+    startingSync ||
+    (!statusUnavailable &&
+      (upload.checkingAction || requestAwaitingRead || uploadStatus?.syncing === true))
+  const uploadActionEnabled =
+    uploadStatus?.hasApprovals && uploadStatus.workerReady && uploadStatus.deviceAccess
+  const syncDisabled =
+    !uploadActionEnabled || uploadStatus.paused || syncPending || upload.failed || pausing
 
   async function checkAgain() {
     if (checking.current) return
@@ -294,21 +300,23 @@ export function CloudFolderSyncHost({
   }
 
   async function syncNow() {
-    if (!uploadStatus || uploadStatus.paused || syncPending || sendingRequest.current) return
+    if (syncDisabled || sendingRequest.current || savingPause.current) return
+    const current = statusReader.getSnapshot()
+    if (current.checkingAction || current.failed || current.status !== uploadStatus) return
     sendingRequest.current = true
-    setSyncing(true)
+    setStartingSync(true)
     setRequest(null)
     setSyncErrorRevision(undefined)
     const revision = uploadStatus.savedRevision
     try {
       const id = await port.syncNow(binding, revision)
-      setRequest({ revision, id })
+      if (id !== null) setRequest({ revision, id })
     } catch {
       setSyncErrorRevision(revision)
     } finally {
+      statusReader.refreshAfterSyncRequest()
       sendingRequest.current = false
-      setSyncing(false)
-      statusReader.refresh()
+      setStartingSync(false)
     }
   }
 
@@ -356,61 +364,76 @@ export function CloudFolderSyncHost({
     </button>
   )
 
-  const uploadActionEnabled =
-    uploadStatus?.hasApprovals && uploadStatus.workerReady && uploadStatus.deviceAccess
+  const statusNotice = statusUnavailable
+    ? uploadStatus?.paused
+      ? "Sync paused · could not check sync status"
+      : "Could not check sync status"
+    : !uploadStatus
+      ? "Checking sync status…"
+      : setupUnavailable
+        ? unavailableMessage[setupUnavailable]
+        : needsDeviceAccess && !uploadStatus.hasApprovals
+          ? unavailableMessage["device-access"]
+          : undefined
   const message =
-    !uploadStatus || (upload.failed && !upload.recovering)
-      ? {
-          phase: uploadStatus?.paused
-            ? "Sync paused"
-            : upload.failed
-              ? "Retrying soon."
-              : "Checking sync status…",
-        }
-      : needsDeviceAccess && !uploadStatus.hasApprovals && !uploadStatus.paused
-        ? { phase: "Update device access to sync." }
-        : setupUnavailable
-          ? { phase: unavailableMessage[setupUnavailable] }
-          : cloudUploadMessage(uploadStatus, requestAwaitingRead, upload.measuredBytesLeft)
+    statusNotice || !uploadStatus
+      ? undefined
+      : cloudUploadMessage(
+          uploadStatus,
+          startingSync || requestAwaitingRead,
+          upload.measuredBytesLeft,
+        )
   const checkResult =
-    uploadStatus &&
-    uploadActionEnabled &&
-    !uploadStatus.paused &&
-    !syncPending &&
-    !upload.failed
+    uploadStatus && !startingSync && !upload.failed
       ? syncErrorRevision === uploadStatus.savedRevision
-        ? "Could not start the check."
+        ? "Could not start the check. Select Sync now to try again."
         : request?.revision === uploadStatus.savedRevision
           ? cloudSyncCheckMessage(uploadStatus, request.id)
           : undefined
       : undefined
-  const statusText = `${message.phase}${message.detail ? ` · ${message.detail}` : ""}${message.amount ? ` (${message.amount})` : ""}`
+  const statusText = message?.text ?? statusNotice
   const statusLine = (
-    <div className="mt-2 flex flex-col gap-2 type-footnote text-label-secondary">
-      <div className="flex items-center gap-2">
+    <div className="mt-2 flex min-w-0 flex-col gap-2 type-footnote text-label-secondary">
+      <div className="flex min-w-0 items-center gap-2">
         <Tooltip label={statusText}>
-          <span className="min-w-0 flex-1 truncate" tabIndex={0} title={statusText}>
+          <span
+            className="min-w-0 flex-1 truncate tabular-nums"
+            tabIndex={uploadStatus ? 0 : -1}
+            title={statusText}
+          >
             {statusText}
           </span>
         </Tooltip>
         <span className="sr-only" role="status">
-          {message.announcement ?? message.phase}
+          {message?.announcement ?? statusNotice}
         </span>
-        {uploadActionEnabled && (
+        {(syncPending || !uploadStatus || uploadStatus.hasApprovals) && (
           <button
             type="button"
-            className="ui-push-button shrink-0 aria-disabled:opacity-50"
+            className="ui-push-button shrink-0 whitespace-nowrap aria-disabled:opacity-50"
+            aria-label={syncPending ? "Syncing.." : "Sync now"}
             aria-busy={syncPending || undefined}
-            aria-disabled={uploadStatus.paused || syncPending || upload.failed || undefined}
-            onClick={() => {
-              if (!upload.failed) void syncNow()
-            }}
+            aria-disabled={syncDisabled || undefined}
+            tabIndex={uploadStatus ? undefined : -1}
+            onClick={() => void syncNow()}
           >
-            Sync now
+            <span className="grid" aria-hidden>
+              <span className={`col-start-1 row-start-1 ${syncPending ? "invisible" : ""}`}>
+                Sync now
+              </span>
+              <span className={`col-start-1 row-start-1 ${syncPending ? "" : "invisible"}`}>
+                Syncing..
+              </span>
+            </span>
           </button>
         )}
       </div>
-      {checkResult && checkResult !== message.phase && <span role="status">{checkResult}</span>}
+      {upload.failed && (
+        <PushButton className="self-start" onClick={statusReader.refreshFresh}>
+          Retry sync status
+        </PushButton>
+      )}
+      {checkResult && <span role="status">{checkResult}</span>}
       {uploadStatus && pauseErrorRevision === uploadStatus.savedRevision && (
         <span role="alert">Could not change the sync setting.</span>
       )}
