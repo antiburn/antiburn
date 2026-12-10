@@ -55,7 +55,7 @@ pub(super) async fn read(
         return Ok(None);
     };
     let stat = session_history::file_history_stat(path).await;
-    let version = file_version(path, stat.as_ref());
+    let version = file_version(agent, path, stat.as_ref());
     if !version.is_empty() {
         let store = store.clone();
         let key = record.key.clone();
@@ -93,9 +93,10 @@ pub(super) async fn read(
     Ok(Some(evidence))
 }
 
-fn file_version(path: &Path, stat: Option<&SourceStat>) -> String {
+fn file_version(agent: AgentKind, path: &Path, stat: Option<&SourceStat>) -> String {
     stat.map_or_else(String::new, |stat| {
-        format!("file-history-v2:{path:?}:{stat:?}")
+        let revision = if agent == AgentKind::Codex { 3 } else { 2 };
+        format!("file-history-v{revision}:{path:?}:{stat:?}")
     })
 }
 
@@ -131,7 +132,7 @@ pub(super) async fn codex_window_activity(
         .flatten();
     }
     let stat = session_history::file_history_stat(path).await?;
-    let version = file_version(path, Some(&stat));
+    let version = file_version(AgentKind::Codex, path, Some(&stat));
     let stored = super::store_task(store, {
         let key = description.key.clone();
         move |store| Ok(store.folder_session_activity_for_version(&key, &version)?)
@@ -174,7 +175,7 @@ pub(super) async fn discard_outside_window(
         return Ok(false);
     }
     let stat = session_history::file_history_stat(path).await;
-    let version = file_version(path, stat.as_ref());
+    let version = file_version(log.agent_type, path, stat.as_ref());
     super::store_task(store, move |store| {
         store.discard_stale_folder_evidence(&guard, &version)
     })
