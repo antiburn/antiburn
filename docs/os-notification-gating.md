@@ -35,12 +35,9 @@ So the two rules the whole design serves:
 
 ## Who is gated
 
-Automated kinds — automatic update, scan failure, low disk space, usage
-milestone — ask the gate. Preview kinds bypass it for the same reason they
-bypass the master notification switch: they are the direct result of a button
-the reader pressed a moment earlier. That is the settings pane's test
-notification, the debug-only sample row, and the one-shot first-run
-menu-bar pointer.
+The OS gate applies to automatic updates, low disk space, and usage milestones.
+The Settings test notification and debug samples bypass the gate and the master
+notification switch because they follow a direct user action.
 
 Consequences of drop semantics, per kind:
 
@@ -49,8 +46,6 @@ Consequences of drop semantics, per kind:
   limit again (`disk_monitor.rs` hysteresis).
 - **Usage milestone** — the crossing stays recorded as delivered. The next
   milestone step notifies as usual.
-- **Scan failure** — the once-per-run claim stays spent; the next run of the
-  app reports again if scans still fail.
 - **Automatic update** — the once-per-version claim stays spent. The update still
   installs and restarts antiburn when the notification is suppressed.
 

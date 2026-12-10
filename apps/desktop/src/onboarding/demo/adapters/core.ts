@@ -69,7 +69,6 @@ const settings = {
   discoveryPaused: false,
   notificationsEnabled: true,
   notifyUpdateAvailable: true,
-  notifyScanFailure: true,
   nudgePlacement: "menuBar",
   nudgeAutoDismissSecs: 10,
   notificationSound: true,

@@ -34,13 +34,9 @@ import type { AppSettingsController } from "./useAppSettings"
  * than in the system settings. The test button exists because of that: the
  * system no longer previews these, so the pane must.
  *
- * The update and scan-failure kinds have no rows of their own — they are
- * named in the master switch's copy and governed by it (their per-kind
- * preferences persist for a hand-edited row, defaulting on). The milestone
- * rows carry a second gate that is not theirs: they fire only while
- * Settings → Usage is set to refresh, because a milestone needs readings that
- * keep moving and only that setting makes them move. The copy says so here
- * rather than leaving a reader to wonder why their selections are quiet.
+ * The master switch describes automatic update notifications because they
+ * have no separate control. Milestone notifications also need live readings,
+ * so they fire only while Settings → Usage is set to refresh.
  */
 
 export type NotificationsPaneProps = AppSettingsController
@@ -67,7 +63,6 @@ const DISK_THRESHOLDS: readonly { value: string; label: string }[] = [
 /** Every kind the shell can post, for the debug-only sample row. */
 const SAMPLE_KINDS: readonly { value: SampleNotificationKind; label: string }[] = [
   { value: "updateAvailable", label: "Update" },
-  { value: "scanFailure", label: "Scan failure" },
   { value: "diskSpaceLow", label: "Disk low" },
   { value: "usageMilestone", label: "Milestone" },
   { value: "test", label: "Test" },
@@ -153,7 +148,7 @@ export function NotificationsPane({ settings, update }: NotificationsPaneProps) 
         <Card>
           <SettingsToggleRow
             searchId="notifications"
-            description="antiburn interrupts you for a newer version, a scan that could not finish, and the alerts below — nothing else. There is no digest, no progress notification, and no marketing."
+            description="Get notifications before automatic updates and when usage reaches a milestone. On macOS, get a warning when disk space is low."
             checked={on}
             onChange={(next) => void update({ notificationsEnabled: next })}
           />

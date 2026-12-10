@@ -1718,7 +1718,7 @@ async fn a_transcript_with_no_embedded_id_falls_back_to_its_filename() {
     assert_eq!(records.records[0].key.session_id, "orphan-session");
 }
 
-fn record(agent: &str, session_id: &str, updated_at: Option<i64>) -> SessionRecord {
+pub(super) fn record(agent: &str, session_id: &str, updated_at: Option<i64>) -> SessionRecord {
     SessionRecord {
         key: SessionKey::new("native", agent, session_id),
         source_kind: "file".into(),
@@ -2879,18 +2879,46 @@ fn a_failed_or_busy_pass_leaves_the_capture_outstanding() {
     // generation is still outstanding, and the next capture names it again.
     assert_eq!(ledger.capture(&PassScope::Full), captured);
 
-    let ok = ScanStatus::default();
-    assert!(pass_covers(&ok));
-    let failed = ScanStatus {
-        error: Some("disk full".into()),
+    assert!(pass_covers_work(true, false, false, true));
+    assert!(!pass_covers_work(false, false, false, true));
+    assert!(!pass_covers_work(true, true, false, true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn storage_contention_does_not_postpone_an_existing_full_retry() {
+    let controller = ScanController::default();
+    controller.schedule_full_retry();
+    let due = tokio::time::Instant::now() + STORAGE_RETRY_DELAY;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    controller.schedule_full_retry();
+    assert_eq!(controller.full_retry_due(), Some(due));
+}
+
+#[test]
+fn queued_scan_retry_keeps_the_previous_scan_time_and_hides_the_error() {
+    let previous = "2026-01-01T00:00:00Z";
+    let mut status = ScanStatus {
+        running: true,
+        finished_at: Some(previous.into()),
         ..ScanStatus::default()
     };
-    assert!(!pass_covers(&failed));
-    let cancelled = ScanStatus {
-        cancelled: true,
-        ..ScanStatus::default()
-    };
-    assert!(!pass_covers(&cancelled));
+    let busy = Err(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+        None,
+    )
+    .into());
+    finish_scan_status(&mut status, &busy, false, true);
+    assert!(!status.running);
+    assert_eq!(status.finished_at.as_deref(), Some(previous));
+    assert_eq!(status.error, None);
+
+    finish_scan_status(
+        &mut status,
+        &Err(anyhow::anyhow!("disk full")),
+        false,
+        false,
+    );
+    assert_eq!(status.error.as_deref(), Some("The scan did not finish"));
 }
 
 #[test]
@@ -3041,9 +3069,7 @@ fn assert_scheduler_source_contract(source: &str) {
     let run = covered
         .find("try_run_pass(app, None, trigger, scope).await?")
         .expect("runs the pass");
-    let gate = covered
-        .find("if pass_covers(&status) {")
-        .expect("gates on success");
+    let gate = covered.find("if pass.covered {").expect("gates on success");
     let settle = covered.find("ledger.settle(&covers);").expect("settles");
     let report = covered
         .find("report_covered(app, covers).await;")
@@ -3060,7 +3086,7 @@ fn assert_scheduler_source_contract(source: &str) {
         .split_once("let full_trigger = controller.take_pending_trigger()")
         .unwrap()
         .0;
-    assert!(retry_dispatch.contains("if try_run_pass("));
+    assert!(retry_dispatch.contains("try_run_pass("));
     assert!(!retry_dispatch.contains("run_covered_pass("));
     assert_eq!(
         production.matches("report_covered(").count(),

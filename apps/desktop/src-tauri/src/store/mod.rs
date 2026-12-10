@@ -671,11 +671,7 @@ impl Store {
                  AND substr(physical, -length(session_id) - 1) = ':' || session_id)",
             ["opencode-admission-v1:".len() + 1],
         )?;
-        store.lock().execute(
-            "UPDATE session SET fingerprint_in_flight = 0, fingerprint_next_attempt_at_epoch = NULL
-              WHERE fingerprint_in_flight = 1",
-            [],
-        )?;
+        store.release_interrupted_fingerprint_claims(|| true)?;
         store.check_preferences_snapshot()?;
         store.update_settings_snapshot(&store.settings()?);
         Ok(store)
@@ -1499,25 +1495,47 @@ impl Store {
     }
 
     /// Retain deferred folders observed by a bounded scan under the current policy.
+    #[cfg(test)]
     pub(crate) fn publish_session_project_deferrals(
         &self,
         expected_generation: u64,
         changes: HashMap<SessionKey, (Incarnation, Option<DeferredProtectedPath>)>,
     ) -> Result<RepositoryPolicyPublishOutcome> {
+        self.publish_session_project_deferrals_if_current(expected_generation, &changes, || true)?
+            .map(|(outcome, _)| outcome)
+            .context("test folder publication must not be cancelled")
+    }
+
+    /// Check scan ownership under the store lock before publishing folder observations.
+    /// The transaction also checks the repository policy and session incarnations.
+    /// The second result reports whether the transaction wrote folder observations.
+    pub(crate) fn publish_session_project_deferrals_if_current(
+        &self,
+        expected_generation: u64,
+        changes: &HashMap<SessionKey, (Incarnation, Option<DeferredProtectedPath>)>,
+        is_current: impl FnOnce() -> bool,
+    ) -> Result<Option<(RepositoryPolicyPublishOutcome, bool)>> {
         let mut connection = self.lock();
+        if !is_current() {
+            return Ok(None);
+        }
         let tx = connection.transaction()?;
         if read_repository_policy_generation(&tx)? != expected_generation {
-            return Ok(RepositoryPolicyPublishOutcome::Superseded);
+            return Ok(Some((RepositoryPolicyPublishOutcome::Superseded, false)));
         }
+        let mut wrote_observations = false;
         if !changes.is_empty() {
             let mut observations = ProjectDeferrals::read(&tx)?.unwrap_or_default();
             if observations.update_sessions(changes) {
                 observations.reconcile(&tx)?;
-                observations.write(&tx)?;
+                wrote_observations = observations.write(&tx)?;
             }
         }
         tx.commit()?;
-        Ok(RepositoryPolicyPublishOutcome::Published)
+        Ok(Some((
+            RepositoryPolicyPublishOutcome::Published,
+            wrote_observations,
+        )))
     }
 
     /// The protected directories the last pass declined to read.
@@ -3699,23 +3717,44 @@ impl Store {
      * ----------------------------------------------------------------- */
 
     /// Record what one agent's pass of a scan saw.
+    #[cfg(test)]
     pub fn record_agent_scan(
         &self,
         agent: &str,
         cursor_epoch: Option<i64>,
         seen: i64,
     ) -> Result<()> {
-        self.lock().execute(
-            "INSERT INTO scan_state (agent, last_completed_at, cursor_epoch, sessions_seen)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(agent) DO UPDATE SET
-                 last_completed_at = excluded.last_completed_at,
-                 cursor_epoch = MAX(COALESCE(scan_state.cursor_epoch, 0),
-                                    COALESCE(excluded.cursor_epoch, 0)),
-                 sessions_seen = excluded.sessions_seen",
-            params![agent, now_rfc3339(), cursor_epoch, seen],
-        )?;
+        self.record_scan_totals(&[(agent.to_owned(), seen, cursor_epoch)], || false)?;
         Ok(())
+    }
+
+    /// Save all agent totals together so a failed pass can retry the write.
+    /// Check cancellation under the store lock so totals cannot survive an index clear.
+    pub(crate) fn record_scan_totals(
+        &self,
+        totals: &[(String, i64, Option<i64>)],
+        stopped: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        let mut connection = self.lock();
+        if stopped() {
+            return Ok(false);
+        }
+        let transaction = connection.transaction()?;
+        let completed_at = now_rfc3339();
+        for (agent, seen, cursor_epoch) in totals {
+            transaction.execute(
+                "INSERT INTO scan_state (agent, last_completed_at, cursor_epoch, sessions_seen)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(agent) DO UPDATE SET
+                     last_completed_at = excluded.last_completed_at,
+                     cursor_epoch = MAX(COALESCE(scan_state.cursor_epoch, 0),
+                                        COALESCE(excluded.cursor_epoch, 0)),
+                     sessions_seen = excluded.sessions_seen",
+                params![agent, completed_at, cursor_epoch, seen],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(true)
     }
 
     /// When each agent was last scanned, and what it saw.
@@ -3846,14 +3885,14 @@ fn read_deferred_permission_dirs_in(connection: &Connection) -> Result<Vec<Defer
 fn write_deferred_permission_dirs_in(
     connection: &Connection,
     dirs: &[DeferredPermissionDir],
-) -> Result<()> {
-    connection.execute(
+) -> Result<bool> {
+    let changed = connection.execute(
         "INSERT INTO setting (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value
            WHERE setting.value <> excluded.value",
         params![DEFERRED_PERMISSION_DIRS_KEY, serde_json::to_string(dirs)?],
     )?;
-    Ok(())
+    Ok(changed != 0)
 }
 
 fn bump_repository_policy_generation_in(connection: &Connection) -> Result<()> {

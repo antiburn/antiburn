@@ -27,6 +27,7 @@ fn admission_writer(store: &Store, now: i64) -> IncrementalAdmission<'_> {
             reports: Arc::new(Mutex::new(Vec::new())),
             now: Arc::new(AtomicI64::new(now)),
             cancel_after_report: false,
+            storage_app: None,
         },
         store,
         previous_records: store.session_records().unwrap(),
@@ -45,6 +46,27 @@ fn take_reports(writer: &IncrementalAdmission<'_>) -> Vec<Observation> {
         panic!("test admission IO")
     };
     std::mem::take(&mut *reports.lock().unwrap())
+}
+
+#[test]
+fn a_lock_still_schedules_retry_after_an_earlier_scan_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    let mut writer = admission_writer(&store, fixture_now());
+    writer.fail(anyhow::anyhow!("an earlier source failed"));
+    writer.fail(
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT),
+            None,
+        )
+        .into(),
+    );
+
+    assert!(writer.storage_busy());
+    assert_eq!(
+        sqlite_contention(&writer.finish().unwrap_err()),
+        Some(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT)
+    );
 }
 
 #[test]

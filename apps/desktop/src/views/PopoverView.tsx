@@ -1,5 +1,4 @@
 import { newSessionVisitId, noteSessionMetric, sessionContext } from "../lib/sessionAnalytics"
-import { sessionHygieneFor } from "../lib/useSessionHygiene"
 import { useCallback, useRef, useState, useSyncExternalStore } from "react"
 
 import { AlertTriangle, ArrowUpRight } from "lucide-react"
@@ -33,7 +32,11 @@ import {
   type PopoverPeekTarget,
 } from "../lib/popoverPeekIpc"
 import { snoozedDetectorIds, useSnoozedBurnChecks } from "../lib/snoozedBurnChecks"
-import { sessionHygieneIdentities, useSessionHygiene } from "../lib/useSessionHygiene"
+import {
+  sessionHygieneFor,
+  sessionHygieneIdentities,
+  useSessionHygiene,
+} from "../lib/useSessionHygiene"
 import { PopoverSession } from "./popover/PopoverSession"
 import { foldActivityHeader } from "./popover/usageChartFold"
 
@@ -176,6 +179,7 @@ export function PopoverView() {
   const banners = attentionBanners({
     repositories: state.repositories,
     storage: state.storage,
+    providerUsage: { settings: state.settings, liveUsage: state.liveUsage },
   }).filter((banner) => !state.dismissed.includes(banner.id))
 
   /* ---------------------------------------------------------------------
@@ -190,21 +194,29 @@ export function PopoverView() {
       <div className="flex h-full flex-col">
         {banners.length > 0 && (
           <div className="shrink-0 space-y-1 px-2 pt-2 pb-1.5">
-            {banners.map((banner) => (
+            {banners.map(({ id, message, action, dismissLabel }) => (
               <Banner
-                key={banner.id}
+                key={id}
                 icon={AlertTriangle}
-                message={banner.message}
-                actionLabel={banner.actionLabel}
-                onAction={() => {
-                  if (banner.action.kind === "rescan") {
-                    void session.rescan()
-                    return
-                  }
-                  void openSettingsWindow(banner.action.pane)
-                }}
-                onDismiss={() => session.dismissBanner(banner.id)}
-                dismissLabel={banner.dismissLabel}
+                message={message}
+                {...(action && {
+                  actionLabel: action.label,
+                  onAction: () => {
+                    switch (action.kind) {
+                      case "rescan":
+                        void session.rescan()
+                        break
+                      case "refreshUsage":
+                        void session.refreshUsage()
+                        break
+                      case "openSettingsPane":
+                        void openSettingsWindow(action.pane)
+                        break
+                    }
+                  },
+                })}
+                onDismiss={() => session.dismissBanner(id)}
+                dismissLabel={dismissLabel}
               />
             ))}
           </div>

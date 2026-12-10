@@ -45,7 +45,7 @@ mod admission_tests {
         );
         assert!(
             store
-                .complete_source_fingerprint(&old, "strict-one", 1000)
+                .complete_source_fingerprint(&old, "strict-one", 1000, || false)
                 .unwrap()
         );
         let claim = store
@@ -88,7 +88,7 @@ mod admission_tests {
             .unwrap();
         assert!(
             !store
-                .complete_source_fingerprint(&current, "stale-strict", 2000)
+                .complete_source_fingerprint(&current, "stale-strict", 2000, || false)
                 .unwrap()
         );
         let current = store
@@ -97,12 +97,12 @@ mod admission_tests {
             .unwrap();
         assert!(
             store
-                .complete_source_fingerprint(&current, "strict-two", 2000)
+                .complete_source_fingerprint(&current, "strict-two", 2000, || false)
                 .unwrap()
         );
         assert!(
             !store
-                .complete_source_fingerprint(&current, "duplicate-strict", 2000)
+                .complete_source_fingerprint(&current, "duplicate-strict", 2000, || false)
                 .unwrap()
         );
         let due = store
@@ -150,7 +150,7 @@ mod admission_tests {
             .unwrap();
         assert!(
             store
-                .complete_source_fingerprint(&pending, "strict-one", 1000)
+                .complete_source_fingerprint(&pending, "strict-one", 1000, || false)
                 .unwrap()
         );
         store
@@ -167,7 +167,7 @@ mod admission_tests {
         store.grant_dir("Documents").unwrap();
         assert!(
             !store
-                .complete_source_fingerprint(&pending, "stale-policy", 1000)
+                .complete_source_fingerprint(&pending, "stale-policy", 1000, || false)
                 .unwrap()
         );
         let pending = store
@@ -183,7 +183,7 @@ mod admission_tests {
             .unwrap();
         assert!(
             !store
-                .complete_source_fingerprint(&pending, "stale-incarnation", 1000)
+                .complete_source_fingerprint(&pending, "stale-incarnation", 1000, || false)
                 .unwrap()
         );
     }

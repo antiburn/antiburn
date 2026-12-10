@@ -1074,8 +1074,6 @@ pub struct AppSettings {
     pub notifications_enabled: bool,
     /// Notify before an automatic update installs and restarts the app.
     pub notify_update_available: bool,
-    /// Notify the first time a scan fails in this run of the app.
-    pub notify_scan_failure: bool,
     /// Where the notification window appears. See [`NudgePlacement`].
     pub nudge_placement: NudgePlacement,
     /// Seconds a nudge stays before dismissing itself. Clamped to
@@ -1176,7 +1174,6 @@ impl Default for AppSettings {
             // says anything useful is a notification surface nobody finds.
             notifications_enabled: true,
             notify_update_available: true,
-            notify_scan_failure: true,
             nudge_placement: NudgePlacement::default(),
             nudge_auto_dismiss_secs: DEFAULT_NUDGE_AUTO_DISMISS_SECS,
             notification_sound: true,

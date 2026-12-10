@@ -78,8 +78,7 @@ pub fn deliver(app: &AppHandle, mut nudge: Nudge) {
     }
 }
 
-/// Which kinds carry the chime. The test plays it so the toggle is auditable.
-/// Updates, scans, disk, and milestones stay quiet.
+/// Only the test nudge plays the chime so users can preview the sound.
 fn sound_for(kind: NudgeKind) -> bool {
     kind == NudgeKind::Test
 }
@@ -176,7 +175,6 @@ fn on_action(app: &AppHandle, event: NudgeActionEvent) {
         return;
     }
     let pane = match event.kind {
-        NudgeKind::ScanFailure => Some("sources"),
         NudgeKind::DiskSpaceLow | NudgeKind::UsageMilestone => Some("notifications"),
         // Test, and anything the crate's non-exhaustive enum grows later: a
         // CTA with no better home still lands somewhere real.
@@ -300,7 +298,7 @@ mod tests {
                 ..exact.clone()
             },
             NudgeActionEvent {
-                kind: NudgeKind::ScanFailure,
+                kind: NudgeKind::DiskSpaceLow,
                 ..exact.clone()
             },
         ] {
