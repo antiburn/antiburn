@@ -57,7 +57,9 @@ The queue keeps one delivery per owned activity and destination.
 Before a source read, the queue saves when the read can start. If the process
 stops before saving the result, unseen activity for that source uses the
 earlier time. The queue cannot prove which fingerprint the interrupted read
-saw, so previously unseen activity dated after that time stays unverified.
+saw. Later reads keep that bound for previously unseen activity from the same
+source. Activity dated after the bound stays unverified and cannot start a new
+upload, even after a successful read.
 
 The worker reopens a source by format and checks its activity and version
 against the selection. A folder route requires an approved working directory.
