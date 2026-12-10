@@ -1253,7 +1253,17 @@ async fn failed_reservation_checkpoint_preserves_the_request_without_dispatch() 
 
 #[tokio::test]
 async fn interrupted_frozen_records_block_without_stopping_other_deliveries() {
-    for cancelled in [false, true] {
+    enum Interruption {
+        Cancelled,
+        DamagedPart,
+        MissingPart,
+    }
+
+    for interruption in [
+        Interruption::Cancelled,
+        Interruption::DamagedPart,
+        Interruption::MissingPart,
+    ] {
         let server = Loopback::start().await;
         let service = server.service.clone();
         let (tree, interrupted, healthy) = tokio::task::spawn_blocking(move || {
@@ -1279,6 +1289,7 @@ async fn interrupted_frozen_records_block_without_stopping_other_deliveries() {
         put.add_permits(1);
         worker.await.unwrap().unwrap();
 
+        // Alter the saved data after open to exercise transfer checks.
         let runtime = tree
             .open(queue.clone(), &server.service, providers(), true)
             .await;
@@ -1286,7 +1297,7 @@ async fn interrupted_frozen_records_block_without_stopping_other_deliveries() {
         let record = directory.join("record.json");
         let mut entry: QueueEntry =
             serde_json::from_slice(&tokio::fs::read(&record).await.unwrap()).unwrap();
-        if cancelled {
+        if matches!(interruption, Interruption::Cancelled) {
             // Simulate the cancellation record saved before local deletion.
             entry.state = CaptureState::Cancelled;
             tokio::fs::write(&record, serde_json::to_vec(&entry).unwrap())
@@ -1302,9 +1313,13 @@ async fn interrupted_frozen_records_block_without_stopping_other_deliveries() {
                 .find(|(key, _)| !confirmed.iter().any(|part| part.key == *key))
                 .unwrap();
             let part = directory.join(format!("chunk-{}-{:05}.gz", key.stream_id, key.index));
-            let mut bytes = tokio::fs::read(&part).await.unwrap();
-            bytes[0] ^= 1;
-            tokio::fs::write(part, bytes).await.unwrap();
+            if matches!(interruption, Interruption::MissingPart) {
+                tokio::fs::remove_file(part).await.unwrap();
+            } else {
+                let mut bytes = tokio::fs::read(&part).await.unwrap();
+                bytes[0] ^= 1;
+                tokio::fs::write(part, bytes).await.unwrap();
+            }
         }
         queue.enqueue(vec![healthy]).await.unwrap();
         let (stop, worker) = start(runtime);
