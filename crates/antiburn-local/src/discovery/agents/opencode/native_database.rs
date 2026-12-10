@@ -161,7 +161,12 @@ pub(super) fn query_recent_db_session_sources_without_deadline(
     cutoff: i64,
 ) -> DbSourceRead {
     query_recent_db_session_sources_at_path(db_path, cutoff, |conn| {
-        QueryBudget::with_time_limit(conn, Arc::new(AtomicBool::new(false)), Duration::MAX)
+        QueryBudget::with_limits(
+            conn,
+            Arc::new(AtomicBool::new(false)),
+            sqlite_budget::QUERY_INSTRUCTION_LIMIT,
+            Duration::MAX,
+        )
     })
 }
 
