@@ -11,7 +11,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
-    io,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -36,7 +35,7 @@ pub struct State {
     pub stalled: BTreeMap<String, Arc<Semaphore>>,
     pub slow_bodies: BTreeSet<String>,
     stalled_bodies: BTreeMap<String, oneshot::Sender<()>>,
-    put_attempts: Vec<(String, PutAttempt)>,
+    pub put_body_starts: Vec<String>,
     pub in_flight: usize,
     pub peak_puts: usize,
     pub refuse_first_reservation: bool,
@@ -70,29 +69,12 @@ pub struct State {
     requests: BTreeMap<String, Capture>,
 }
 
-impl State {
-    /// List the capture IDs whose PUT headers reached storage, in arrival order.
-    pub fn put_body_starts(&self) -> impl Iterator<Item = &str> {
-        self.put_attempts.iter().map(|(id, _)| id.as_str())
-    }
-}
-
-struct PutAttempt {
-    key: ChunkKey,
-    expected_bytes: usize,
-    complete_block_bytes: usize,
-    read_error: Option<io::ErrorKind>,
-    stalled: bool,
-    response_write: Option<Result<(), io::ErrorKind>>,
-}
-
 #[derive(Default)]
 struct Capture {
     manifest: Option<CaptureManifest>,
     plan: Option<UploadPlan>,
     parts: BTreeSet<ChunkKey>,
     finalized: bool,
-    response_writes: Vec<String>,
 }
 
 impl Loopback {
@@ -138,60 +120,6 @@ impl Loopback {
         if let Some(error) = self.failure.get() {
             panic!("loopback connection failed: {error}");
         }
-    }
-
-    /// Report synthetic PUT and API milestones without request bodies or URLs.
-    pub fn upload_diagnostics(&self, id: &str) -> String {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut report = format!(
-            "loopback connection failed: {}",
-            self.failure.get().is_some()
-        );
-        for (_, attempt) in state
-            .put_attempts
-            .iter()
-            .filter(|(capture, _)| capture == id)
-        {
-            write!(
-                report,
-                "\nPUT {}/{} headers received; body: {} of {} bytes in complete reads; stalled: {}; read error: {:?}; response write: {:?}",
-                attempt.key.stream_id,
-                attempt.key.index,
-                attempt.complete_block_bytes,
-                attempt.expected_bytes,
-                attempt.stalled,
-                attempt.read_error,
-                attempt.response_write,
-            )
-            .unwrap();
-        }
-        if let Some(capture) = state.requests.get(id) {
-            write!(
-                report,
-                "\nstored parts: {:?}; integrity accepted: {}; API response writes: {:?}",
-                capture.parts, capture.finalized, capture.response_writes,
-            )
-            .unwrap();
-        }
-        let status_reads = state
-            .status_reads
-            .iter()
-            .filter(|capture| *capture == id)
-            .count();
-        let finalizations = state
-            .finalizations
-            .iter()
-            .filter(|capture| *capture == id)
-            .count();
-        write!(
-            report,
-            "\nstatus reads: {status_reads}; finalizations: {finalizations}"
-        )
-        .unwrap();
-        report
     }
 
     pub fn stall_first_put(&self, id: &str) -> Arc<Semaphore> {
@@ -240,7 +168,6 @@ struct Request {
     method: String,
     target: String,
     body: Vec<u8>,
-    put_attempt: Option<usize>,
 }
 
 async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Request> {
@@ -275,31 +202,17 @@ async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Reques
     }
     assert!(content_length <= 9 * 1024 * 1024);
     let mut body = vec![0; content_length];
-    let put_attempt = if method == "PUT" {
-        let (path, query) = target.split_once('?').unwrap();
-        let mut fields = path.strip_prefix("/parts/").unwrap().split('/');
-        let id = fields.next().unwrap();
-        let key = ChunkKey {
-            stream_id: fields.next().unwrap().into(),
-            index: fields.next().unwrap().parse().unwrap(),
-        };
-        assert_eq!(query, "partNumber=1&uploadId=synthetic-upload");
-        let (attempt, slow, mut stall) = {
+    if method == "PUT" {
+        let id = target
+            .strip_prefix("/parts/")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        let (slow, mut stall) = {
             let mut state = shared.lock().unwrap();
-            let attempt = state.put_attempts.len();
-            state.put_attempts.push((
-                id.into(),
-                PutAttempt {
-                    key,
-                    expected_bytes: content_length,
-                    complete_block_bytes: 0,
-                    read_error: None,
-                    stalled: false,
-                    response_write: None,
-                },
-            ));
+            state.put_body_starts.push(id.into());
             (
-                attempt,
                 state.slow_bodies.contains(id),
                 state.stalled_bodies.remove(id),
             )
@@ -312,32 +225,19 @@ async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Reques
                 // Pace reads at 2 Mbit/s, including the final partial block.
                 tokio::time::sleep_until(start + Duration::from_micros(consumed as u64 * 4)).await;
             }
-            let read = reader.read_exact(block).await;
-            {
-                let mut state = shared.lock().unwrap();
-                let progress = &mut state.put_attempts[attempt].1;
-                if let Err(error) = read {
-                    progress.read_error = Some(error.kind());
-                    return None;
-                }
-                progress.complete_block_bytes = consumed;
-                progress.stalled = stall.is_some();
-            }
+            reader.read_exact(block).await.ok()?;
             if let Some(stalled) = stall.take() {
                 let _ = stalled.send(());
                 return std::future::pending().await;
             }
         }
-        Some(attempt)
     } else {
         reader.read_exact(&mut body).await.unwrap();
-        None
-    };
+    }
     Some(Request {
         method,
         target,
         body,
-        put_attempt,
     })
 }
 
@@ -347,7 +247,7 @@ async fn write_response(
     body: &impl Serialize,
     attempt: Option<(&str, String)>,
     retry_after: Option<&str>,
-) -> io::Result<()> {
+) {
     let body = if status == "204 No Content" {
         Vec::new()
     } else {
@@ -368,24 +268,30 @@ async fn write_response(
         write!(headers, "Retry-After: {delay}\r\n").unwrap();
     }
     headers.push_str("\r\n");
-    stream.write_all(headers.as_bytes()).await?;
-    stream.write_all(&body).await
+    if stream.write_all(headers.as_bytes()).await.is_ok() {
+        let _ = stream.write_all(&body).await;
+    }
 }
 
 async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
     let Some(request) = request(&mut stream, &shared).await else {
         return;
     };
-    if let Some(attempt) = request.put_attempt {
-        let (id, key, release) = {
+    if request.method == "PUT" {
+        let (path, query) = request.target.split_once('?').unwrap();
+        let mut fields = path.strip_prefix("/parts/").unwrap().split('/');
+        let id = fields.next().unwrap();
+        let key = ChunkKey {
+            stream_id: fields.next().unwrap().into(),
+            index: fields.next().unwrap().parse().unwrap(),
+        };
+        assert_eq!(query, "partNumber=1&uploadId=synthetic-upload");
+        let release = {
             let mut state = shared.lock().unwrap();
-            let (id, put) = &state.put_attempts[attempt];
-            let (id, key) = (id.clone(), put.key.clone());
-            state.put_order.push(id.clone());
+            state.put_order.push(id.into());
             state.in_flight += 1;
             state.peak_puts = state.peak_puts.max(state.in_flight);
-            let release = state.stalled.remove(&id);
-            (id, key, release)
+            state.stalled.remove(id)
         };
         if let Some(release) = release {
             release.acquire().await.unwrap().forget();
@@ -393,7 +299,7 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
         {
             let mut state = shared.lock().unwrap();
             state.in_flight -= 1;
-            let capture = state.requests.get_mut(&id).unwrap();
+            let capture = state.requests.get_mut(id).unwrap();
             let chunk = capture.manifest.as_ref().unwrap().chunk(&key).unwrap();
             assert_eq!(request.body.len() as u64, chunk.compressed_bytes);
             let mut digest = String::with_capacity(64);
@@ -403,10 +309,7 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             assert_eq!(digest, chunk.compressed_sha256);
             capture.parts.insert(key);
         }
-        let response = write_response(&mut stream, "200 OK", &(), None, None).await;
-        shared.lock().unwrap().put_attempts[attempt]
-            .1
-            .response_write = Some(response.map_err(|error| error.kind()));
+        write_response(&mut stream, "200 OK", &(), None, None).await;
     } else {
         if request.method == "POST" && request.target == "/v1/captures" {
             let reservation: ReservationRequest = serde_json::from_slice(&request.body).unwrap();
@@ -420,20 +323,10 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                 refusal
             };
             if let Some((status, retry_after)) = refusal {
-                let _ = write_response(&mut stream, status, &(), None, Some(retry_after)).await;
+                write_response(&mut stream, status, &(), None, Some(retry_after)).await;
                 return;
             }
         }
-        let capture_response = request
-            .target
-            .strip_prefix("/v1/captures/")
-            .and_then(|target| {
-                target
-                    .strip_suffix("/finalize")
-                    .map(|id| (id, "finalize"))
-                    .or_else(|| target.split_once('?').map(|(id, _)| (id, "status")))
-            })
-            .map(|(id, operation)| (id.to_owned(), operation));
         let (response, release, attempt) = {
             let mut state = shared.lock().unwrap();
             let expiry = if request.target.ends_with("/part-urls")
@@ -466,17 +359,7 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             release.acquire().await.unwrap().forget();
         }
         if let Some((status, body)) = response {
-            let written = write_response(&mut stream, status, &body, attempt, None)
-                .await
-                .map_err(|error| error.kind());
-            if let Some((id, operation)) = capture_response {
-                let integrity = body["integrity_accepted"].as_bool();
-                let mut state = shared.lock().unwrap();
-                let capture = state.requests.get_mut(&id).unwrap();
-                capture.response_writes.push(format!(
-                    "{operation} {status}: {written:?}; integrity accepted: {integrity:?}",
-                ));
-            }
+            write_response(&mut stream, status, &body, attempt, None).await;
         }
     }
 }

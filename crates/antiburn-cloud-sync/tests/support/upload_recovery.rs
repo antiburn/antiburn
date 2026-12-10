@@ -44,68 +44,6 @@ async fn await_receipt(queue: &Queue, delivery: &Delivery) {
     }
 }
 
-/// Capture the last known server and queue states after a milestone fails.
-async fn report_upload_failure(
-    tree: &Tree,
-    server: &Loopback,
-    queue: &Queue,
-    id: &'static str,
-    milestone: &str,
-) -> ! {
-    let server = server.upload_diagnostics(id);
-    let spool = tree.spool();
-    let deadline = Duration::from_secs(1);
-    let saved = tokio::time::timeout(
-        deadline,
-        read_live_queue_result(
-            async || {
-                queue
-                    .read(move |tx| {
-                        tx.query_row(
-                            "SELECT state, failures, ready_at_ms, required_bytes, confirmed_bytes,
-                         receipt IS NOT NULL, spool_released
-                         FROM sync_deliveries WHERE capture_id = ?1",
-                            [id],
-                            |row| {
-                                Ok((
-                                    row.get::<_, String>(0)?,
-                                    row.get::<_, u32>(1)?,
-                                    row.get::<_, i64>(2)?,
-                                    row.get::<_, Option<u64>>(3)?,
-                                    row.get::<_, u64>(4)?,
-                                    row.get::<_, bool>(5)?,
-                                    row.get::<_, bool>(6)?,
-                                ))
-                            },
-                        )
-                        .optional()
-                        .map_err(QueueError::from)
-                    })
-                    .await
-            },
-            QueueError::Unavailable,
-        ),
-    );
-    let directory_status = async |path: PathBuf| {
-        tokio::time::timeout(deadline, async {
-            tokio::fs::try_exists(path)
-                .await
-                .map_err(|error| error.kind())
-        })
-        .await
-    };
-    let (saved, original, deleting) = tokio::join!(
-        saved,
-        directory_status(spool.join(id)),
-        directory_status(spool.join(format!(".delete-{id}"))),
-    );
-    panic!(
-        "{milestone} ({id})\n{server}\n\
-         queue (state, failures, ready_at_ms, required bytes, confirmed bytes, receipt saved, spool released): {saved:?}\n\
-         spool directory exists: {original:?}; .delete-{id} exists: {deleting:?}"
-    );
-}
-
 #[tokio::test]
 async fn progressing_full_size_put_at_two_megabits_reaches_integrity_receipt() {
     let tree = Tree::new();
@@ -124,28 +62,15 @@ async fn progressing_full_size_put_at_two_megabits_reaches_integrity_receipt() {
     );
     queue.enqueue(vec![delivery.clone()]).await.unwrap();
     let start_time = tokio::time::Instant::now();
-    if tokio::time::timeout(Duration::from_secs(65), await_receipt(&queue, &delivery))
+    tokio::time::timeout(Duration::from_secs(65), await_receipt(&queue, &delivery))
         .await
-        .is_err()
-    {
-        report_upload_failure(
-            &tree,
-            &server,
-            &queue,
-            "slow",
-            "the paced upload did not finish",
-        )
-        .await;
-    }
+        .unwrap();
     assert!(start_time.elapsed() >= Duration::from_secs(33));
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     let state = server.state.lock().unwrap();
     assert_eq!(state.reserves.len(), 1);
-    assert_eq!(
-        state.put_body_starts().collect::<Vec<_>>(),
-        ["slow", "slow", "slow"]
-    );
+    assert_eq!(state.put_body_starts, ["slow", "slow", "slow"]);
 }
 
 #[tokio::test]
@@ -166,30 +91,23 @@ async fn stalled_body_retries_without_blocking_other_lane() {
             .state
             .lock()
             .unwrap()
-            .put_body_starts()
+            .put_body_starts
+            .iter()
             .filter(|id| *id == "stalled")
             .count()
     };
     let verify_uploads = async {
-        if !matches!(
-            tokio::time::timeout(Duration::from_secs(30), first_body_stalled).await,
-            Ok(Ok(()))
-        ) {
-            return Err(("stalled", "first PUT did not reach the body stall"));
-        }
+        tokio::time::timeout(Duration::from_secs(30), first_body_stalled)
+            .await
+            .expect("first PUT did not reach the body stall")
+            .unwrap();
         let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        if tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             queue.enqueue(vec![ready.clone()]).await.unwrap();
             await_receipt(&queue, &ready).await;
         })
         .await
-        .is_err()
-        {
-            return Err((
-                "ready",
-                "the other lane did not complete while the first PUT was stalled",
-            ));
-        }
+        .expect("the other lane did not complete while the first PUT was stalled");
         assert_eq!(
             read_live_queue(
                 async || test_failures(&queue, "stalled").await,
@@ -212,34 +130,21 @@ async fn stalled_body_retries_without_blocking_other_lane() {
         );
 
         // Start the receipt deadline when the retried request reaches storage.
-        if tokio::time::timeout_at(retry_deadline, async {
+        tokio::time::timeout_at(retry_deadline, async {
             while stalled_body_starts() == 1 {
                 server.check();
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .is_err()
-        {
-            return Err(("stalled", "the stalled PUT did not retry"));
-        }
-        if tokio::time::timeout(Duration::from_secs(30), await_receipt(&queue, &stalled))
+        .expect("the stalled PUT did not retry");
+        tokio::time::timeout(Duration::from_secs(30), await_receipt(&queue, &stalled))
             .await
-            .is_err()
-        {
-            return Err((
-                "stalled",
-                "the retried upload did not save its integrity receipt and release its spool",
-            ));
-        }
-        Ok(())
+            .expect("the retried upload did not reach an integrity receipt");
     };
-    let result = tokio::select! {
-        result = &mut worker => Err(("stalled", format!("upload worker stopped before both receipts: {result:?}"))),
-        result = verify_uploads => result.map_err(|(id, message)| (id, message.to_owned())),
-    };
-    if let Err((id, message)) = result {
-        report_upload_failure(&tree, &server, &queue, id, &message).await;
+    tokio::select! {
+        result = &mut worker => panic!("upload worker stopped before both receipts: {result:?}"),
+        () = verify_uploads => {}
     }
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
