@@ -1418,6 +1418,7 @@ fn scoped_search_hints_keep_the_query_and_filters_as_literal_shell_arguments() {
         "limit":3
     });
     let mut reply = search_page(vec![], 3, Some(after));
+    reply["catalog_coverage"] = json!("current");
     reply["page"]["previous_cursor"] = json!(before);
     let server = serve_search_page(&listener, request.clone(), reply);
     let first = fixture.run_connected(fixture.command().args([
@@ -1443,7 +1444,9 @@ fn scoped_search_hints_keep_the_query_and_filters_as_literal_shell_arguments() {
     ] {
         let mut request = request.clone();
         request[direction] = json!(cursor);
-        let server = serve_search_page(&listener, request, search_page(vec![], 3, None));
+        let mut reply = search_page(vec![], 3, None);
+        reply["catalog_coverage"] = json!("current");
+        let server = serve_search_page(&listener, request, reply);
         let output = follow_search_hint(&fixture, &first, label, "device-read-session-v1\n");
         assert!(output.status.success(), "{:?}", output.stderr);
         assert_cloud_post(server, &target);
