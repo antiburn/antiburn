@@ -21,7 +21,7 @@ import { SESSION_RETENTION_DESCRIPTION } from "../../../../lib/presentation/sess
 import { useFolderPermissionFlow } from "../../../../lib/useFolderPermissionFlow"
 import { SettingsRow, SettingsToggleRow } from "../../../settings/SettingsSearchRows"
 import { useAppSettings, type AppSettingsController } from "../../../settings/useAppSettings"
-import { MonitoringSection, ScanningSection } from "./SessionSourcesSections"
+import { MonitoringSection, SavedScanSettings, ScanningSection } from "./SessionSourcesSections"
 import { SessionFoldersSection } from "./SessionFoldersSection"
 import { SourcesSession } from "./SourcesSession"
 
@@ -291,17 +291,14 @@ export function SessionsStepSettings({
         </SectionGroup>
       ) : null}
 
-      <SessionFoldersSection
-        id={cloudFolderRowId}
-        sources={session}
-        local={local}
-        cloud={cloudSession}
-        value={info?.cloudEnabled ? cloud : null}
-        includeNonRepoFolders={settings.includeNonRepoFolders}
-        onIncludeNonRepoFoldersChange={(next) => {
-          void update({ includeNonRepoFolders: next }).then(() => session.refresh())
-        }}
-      />
+      {info?.cloudEnabled && (
+        <SessionFoldersSection
+          id={cloudFolderRowId}
+          local={local}
+          cloud={cloudSession}
+          value={cloud}
+        />
+      )}
 
       {info?.cloudEnabled && <div ref={setWorkspaceProgressTarget} className="empty:hidden" />}
 
@@ -311,6 +308,7 @@ export function SessionsStepSettings({
       <RetentionSection />
 
       <ScanningSection discoveryPaused={settings.discoveryPaused} />
+      <SavedScanSettings local={local} sources={session} />
 
       <IndexedSessionsSection info={info} />
     </>

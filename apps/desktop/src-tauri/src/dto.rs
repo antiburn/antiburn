@@ -405,25 +405,13 @@ pub struct ReadProgress {
     pub total: usize,
 }
 
-/// How the read stage's repository gate resolved every session it read.
-///
-/// A sub-agent transcript is not a gate outcome — it is excluded from
-/// [`ReadProgress::total`] instead, never counted here. A session the gate
-/// keeps under a folder (`includeNonRepoFolders` on) is not an exclusion
-/// either, so it counts in [`Self::kept`], not in the reasons below.
+/// Top-level sessions kept or explicitly excluded in the read stage.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadGateCounts {
-    /// Sessions the gate kept: in a repository, or in a folder when
-    /// `includeNonRepoFolders` is on.
     pub kept: usize,
-    /// The working directory is outside every repository, and
-    /// `includeNonRepoFolders` is off.
-    pub outside_repository: usize,
-    /// The working directory is in a folder the reader excluded.
+    /// The CWD or repository matches a saved exclusion.
     pub excluded: usize,
-    /// The working directory is missing, or could not be read.
-    pub unreadable: usize,
 }
 
 /* -------------------------------------------------------------------------
@@ -3428,6 +3416,7 @@ pub struct MemoryFactsDto {
 #[cfg(test)]
 mod tests;
 
+/// A saved search location and whether the desktop uses it.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanRootItem {

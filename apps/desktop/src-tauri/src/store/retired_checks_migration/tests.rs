@@ -1044,7 +1044,13 @@ fn live_yaml_state_is_preserved_and_legacy_unknown_work_cannot_resume() {
                     row.extend([SqlValue::Text("tool_result".into()), SqlValue::Null]);
                 }
             }
-            "session" | "native_file_delivery" | "burn_check_decision_usage" => {
+            "session" => {
+                // The legacy row has no recorded CWD or verified repository root.
+                for row in &mut before {
+                    row.extend([SqlValue::Null, SqlValue::Null]);
+                }
+            }
+            "native_file_delivery" | "burn_check_decision_usage" => {
                 for row in &mut before {
                     row.push(SqlValue::Null);
                 }

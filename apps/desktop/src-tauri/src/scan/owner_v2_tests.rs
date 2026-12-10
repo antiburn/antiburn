@@ -58,12 +58,13 @@ async fn scan_at(store: &Store, home: &std::path::Path, logs: Vec<SessionLog>, e
         error: None,
         outcomes: HashMap::new(),
         list_changed: false,
+        #[cfg(feature = "cloud")]
+        folder_counts_dirty: false,
     };
     let policy = OwnerPolicy {
         home: home.to_path_buf(),
         repository_policy: store.repository_policy_snapshot().unwrap(),
         cutoff: None,
-        include_non_repo_folders: true,
         progress: false,
         refresh_repositories: false,
         preparation_profile: PreparationProfile::Standard,
@@ -94,6 +95,268 @@ async fn scan_at(store: &Store, home: &std::path::Path, logs: Vec<SessionLog>, e
 
 fn key(id: &str) -> SessionKey {
     SessionKey::new("native", "opencode", id)
+}
+
+#[tokio::test]
+async fn repeated_opencode_pages_leave_unchanged_metadata_and_hash_schedule_intact() {
+    use antiburn_local::discovery::agents::opencode::read_database_page;
+
+    const ACTIVITY: i64 = 1_800_000_000;
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("opencode.db");
+    let native = fixture(&path, home.path());
+    migrate(&native, home.path());
+    native
+        .execute(
+            "UPDATE session_v2 SET time_created = ?1, time_updated = ?1",
+            [ACTIVITY * 1000],
+        )
+        .unwrap();
+    native
+        .execute(
+            "UPDATE session_message SET time_created = ?1, time_updated = ?1",
+            [(ACTIVITY + 10) * 1000],
+        )
+        .unwrap();
+    let store = Store::open_in_memory(home.path()).unwrap();
+    let key = opencode_database_test_key(&path, "ses_selected");
+
+    let mut checkpoint = None;
+    let mut pages = Vec::new();
+    loop {
+        let page = read_database_page(path.clone(), ACTIVITY - 1, 1, checkpoint)
+            .await
+            .unwrap();
+        if !page.logs.is_empty() {
+            pages.push(page.logs);
+        }
+        checkpoint = page.next;
+        if checkpoint.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages[0][0].updated_at, Some(ACTIVITY));
+    assert_eq!(pages[1][0].updated_at, Some(ACTIVITY + 10));
+    for logs in &pages {
+        scan_at(&store, home.path(), logs.clone(), ACTIVITY + 10).await;
+    }
+    let saved = store.session(&key).unwrap().unwrap();
+    assert_eq!(saved.updated_at_epoch, Some(ACTIVITY + 10));
+    assert!(saved.source_fingerprint.is_some());
+    let revision = store.revision();
+    let next_hash = store.next_source_fingerprint_attempt().unwrap();
+
+    for logs in &pages {
+        scan_at(&store, home.path(), logs.clone(), ACTIVITY + 11).await;
+        assert_eq!(store.session(&key).unwrap(), Some(saved.clone()));
+        assert_eq!(
+            store.revision(),
+            revision,
+            "an unchanged page wrote metadata"
+        );
+        assert_eq!(store.next_source_fingerprint_attempt().unwrap(), next_hash);
+    }
+
+    native
+        .execute("UPDATE session_v2 SET title = 'Renamed session'", [])
+        .unwrap();
+    scan_at(&store, home.path(), pages[1].clone(), ACTIVITY + 12).await;
+    let updated = store.session(&key).unwrap().unwrap();
+    assert_eq!(updated.updated_at_epoch, saved.updated_at_epoch);
+    assert_eq!(updated.title.as_deref(), Some("Renamed session"));
+    assert_ne!(updated.activity_cursor, saved.activity_cursor);
+    assert_ne!(updated.source_fingerprint, saved.source_fingerprint);
+}
+
+#[tokio::test]
+async fn opencode_revision_waits_for_a_readable_header_and_repairs_older_rows() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("opencode.db");
+    let native = fixture(&path, home.path());
+    let log = source(&path, "ses_selected", SourceFormat::OpenCodeSqliteV1);
+    let key = opencode_database_test_key(&path, "ses_selected");
+    let store = Store::open_in_memory(home.path()).unwrap();
+    scan_at(&store, home.path(), vec![log.clone()], 1000).await;
+    let original = store.session(&key).unwrap().unwrap();
+    let original_store_revision = store.revision();
+
+    native
+        .execute_batch(
+            "UPDATE session SET title = 'Renamed session' WHERE id = 'ses_selected';
+             ALTER TABLE session RENAME COLUMN directory TO unavailable_directory;",
+        )
+        .unwrap();
+    let unread_revision = fingerprint::admission_revision(&log).await.unwrap();
+    assert_ne!(unread_revision, original.activity_cursor);
+    assert!(session_log_read(&log).await.is_none());
+    scan_at(&store, home.path(), vec![log.clone()], 1001).await;
+    assert_eq!(store.session(&key).unwrap().unwrap(), original);
+    assert_eq!(store.revision(), original_store_revision);
+
+    let new_cwd = home.path().join("new-cwd");
+    std::fs::create_dir(&new_cwd).unwrap();
+    native
+        .execute_batch("ALTER TABLE session RENAME COLUMN unavailable_directory TO directory;")
+        .unwrap();
+    native
+        .execute(
+            "UPDATE session SET directory = ?1 WHERE id = 'ses_selected'",
+            [new_cwd.to_str().unwrap()],
+        )
+        .unwrap();
+    scan_at(&store, home.path(), vec![log.clone()], 1002).await;
+    let repaired = store.session(&key).unwrap().unwrap();
+    assert_eq!(repaired.title.as_deref(), Some("Renamed session"));
+    assert_eq!(repaired.recorded_cwd.as_deref(), new_cwd.to_str());
+    assert_eq!(
+        repaired.activity_cursor,
+        fingerprint::admission_revision(&log).await.unwrap()
+    );
+
+    for (title, cwd) in [
+        (&original.title, &repaired.cwd),
+        (&repaired.title, &original.cwd),
+    ] {
+        // Older builds could store current revision state beside stale header fields.
+        store
+            .lock()
+            .execute(
+                "UPDATE session SET title = ?1, cwd = ?2, recorded_cwd = ?2 WHERE session_id = ?3",
+                rusqlite::params![title, cwd, key.session_id],
+            )
+            .unwrap();
+        scan_at(&store, home.path(), vec![log.clone()], 1003).await;
+        assert_eq!(store.session(&key).unwrap().unwrap(), repaired);
+    }
+    let revision = store.revision();
+    scan_at(&store, home.path(), vec![log], 1004).await;
+    assert_eq!(store.revision(), revision);
+}
+
+#[tokio::test]
+async fn opencode_absent_cwd_is_checked_once_and_repairs_older_metadata() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("opencode.db");
+    let native = fixture(&path, home.path());
+    migrate(&native, home.path());
+    native
+        .execute_batch(
+            "ALTER TABLE session_v2 DROP COLUMN directory;
+             ALTER TABLE session_v2 ADD COLUMN directory TEXT;",
+        )
+        .unwrap();
+    let log = source(&path, "ses_selected", SourceFormat::OpenCodeSqliteV2);
+    let key = opencode_database_test_key(&path, "ses_selected");
+    let store = Store::open_in_memory(home.path()).unwrap();
+    scan_at(&store, home.path(), vec![log.clone()], 1000).await;
+    let saved = store.session(&key).unwrap().unwrap();
+    assert_eq!(saved.recorded_cwd.as_deref(), Some(""));
+    assert!(saved.cwd.is_none());
+    let folder_version = format!("database-history-v1:{}", saved.activity_cursor);
+    assert_eq!(
+        store
+            .folder_session_activity_for_version(&key, &folder_version)
+            .unwrap(),
+        Some((Some(1), true))
+    );
+    let revision = store.revision();
+    scan_at(&store, home.path(), vec![log.clone()], 1001).await;
+    assert_eq!(store.revision(), revision);
+
+    store
+        .lock()
+        .execute(
+            "UPDATE session SET recorded_cwd = NULL, cwd = '/old-index-folder'
+              WHERE session_id = ?1",
+            [&key.session_id],
+        )
+        .unwrap();
+    scan_at(&store, home.path(), vec![log.clone()], 1002).await;
+    assert_eq!(store.session(&key).unwrap().unwrap(), saved);
+    let revision = store.revision();
+    scan_at(&store, home.path(), vec![log], 1003).await;
+    assert_eq!(store.revision(), revision);
+}
+
+#[tokio::test]
+async fn unchanged_opencode_revision_restores_a_quarantined_fingerprint_path() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("opencode.db");
+    let native = fixture(&path, home.path());
+    migrate(&native, home.path());
+    let log = source(&path, "ses_selected", SourceFormat::OpenCodeSqliteV2);
+    let key = opencode_database_test_key(&path, "ses_selected");
+    let store = Store::open_in_memory(home.path()).unwrap();
+    scan_at(&store, home.path(), vec![log.clone()], 1000).await;
+    let saved = store.session(&key).unwrap().unwrap();
+    assert!(saved.source_fingerprint.is_some());
+    assert_eq!(store.next_source_fingerprint_attempt().unwrap(), Some(1300));
+
+    drop(native);
+    let backup = home.path().join("saved.db");
+    std::fs::rename(&path, &backup).unwrap();
+    scan_at(&store, home.path(), Vec::new(), 1300).await;
+    assert_eq!(store.next_source_fingerprint_attempt().unwrap(), None);
+    assert!(
+        store
+            .session(&key)
+            .unwrap()
+            .unwrap()
+            .source_fingerprint
+            .is_none()
+    );
+
+    std::fs::rename(&backup, &path).unwrap();
+    scan_at(&store, home.path(), vec![log], 1301).await;
+    assert_eq!(store.session(&key).unwrap().unwrap(), saved);
+    assert_eq!(store.next_source_fingerprint_attempt().unwrap(), Some(1601));
+}
+
+#[tokio::test]
+async fn unchanged_opencode_v1_revision_can_learn_a_fork_parent() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("opencode.db");
+    let native = fixture(&path, home.path());
+    native.execute_batch(
+        r#"UPDATE session SET title = 'Work (fork #1)' WHERE id = 'ses_selected';
+           INSERT INTO message VALUES
+               ('child-a', 'ses_selected', 1000, 1000, '{"role":"user"}'),
+               ('child-b', 'ses_selected', 2000, 2000, '{"role":"assistant"}'),
+               ('child-c', 'ses_selected', 3000, 3000, '{"role":"user"}');
+           INSERT INTO part VALUES
+               ('part-child-a', 'child-a', 'ses_selected', 1000, 1000, '{"type":"text","text":"A"}'),
+               ('part-child-b', 'child-b', 'ses_selected', 2000, 2000, '{"type":"text","text":"B"}'),
+               ('part-child-c', 'child-c', 'ses_selected', 3000, 3000, '{"type":"text","text":"C"}');"#,
+    ).unwrap();
+    let store = Store::open_in_memory(home.path()).unwrap();
+    let child = source(&path, "ses_selected", SourceFormat::OpenCodeSqliteV1);
+    let child_key = opencode_database_test_key(&path, "ses_selected");
+    scan_at(&store, home.path(), vec![child.clone()], 1000).await;
+    let saved = store.session(&child_key).unwrap().unwrap();
+    assert!(saved.fork_parent_session_id.is_none());
+
+    native.execute(
+        "INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
+             VALUES ('ses_parent', 'project', 'parent', ?1, 'Work', '1', 1000, 1000)",
+        [home.path().to_str().unwrap()],
+    ).unwrap();
+    native.execute_batch(
+        r#"INSERT INTO message VALUES
+               ('parent-a', 'ses_parent', 1000, 1000, '{"role":"user"}'),
+               ('parent-b', 'ses_parent', 2000, 2000, '{"role":"assistant"}');
+           INSERT INTO part VALUES
+               ('part-parent-a', 'parent-a', 'ses_parent', 1000, 1000, '{"type":"text","text":"A"}'),
+               ('part-parent-b', 'parent-b', 'ses_parent', 2000, 2000, '{"type":"text","text":"B"}');"#,
+    ).unwrap();
+    scan_at(&store, home.path(), vec![child.clone()], 1001).await;
+    let linked = store.session(&child_key).unwrap().unwrap();
+    assert_eq!(linked.activity_cursor, saved.activity_cursor);
+    let parent_key = opencode_database_test_key(&path, "ses_parent");
+    assert_eq!(linked.fork_parent_session_id, Some(parent_key.session_id));
+    let revision = store.revision();
+    scan_at(&store, home.path(), vec![child], 1002).await;
+    assert_eq!(store.revision(), revision);
 }
 
 #[tokio::test]

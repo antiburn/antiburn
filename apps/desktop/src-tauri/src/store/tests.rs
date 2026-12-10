@@ -37,6 +37,7 @@ fn session(session_id: &str, updated_at: i64) -> SessionRecord {
         title_source: Some("explicit".into()),
         cwd: Some("/home/avery/code/widgets".into()),
         recorded_cwd: Some(String::new()),
+        project_root: None,
         surface: "cli".into(),
         updated_at_epoch: Some(updated_at),
         activity_cursor: String::new(),
@@ -760,6 +761,7 @@ fn the_session_table_shape_is_stable() {
             "fingerprint_in_flight",
             "source_format",
             "recorded_cwd",
+            "project_root",
         ]
     );
 }
@@ -1119,7 +1121,9 @@ fn a_newer_rejection_after_acceptance_removes_the_session() {
         .begin_session_write(&accepted.key, &accepted.source_label)
         .unwrap();
     assert!(matches!(
-        store.delete_session_if_current(&rejected_guard).unwrap(),
+        store
+            .delete_session_if_current(&rejected_guard, None)
+            .unwrap(),
         SessionCommitOutcome::Deleted(Some(_))
     ));
     assert!(store.session(&accepted.key).unwrap().is_none());
@@ -1143,7 +1147,9 @@ fn a_newer_acceptance_after_rejection_creates_the_session() {
         .begin_session_write(&accepted.key, &accepted.source_label)
         .unwrap();
     assert_eq!(
-        store.delete_session_if_current(&rejected_guard).unwrap(),
+        store
+            .delete_session_if_current(&rejected_guard, None)
+            .unwrap(),
         SessionCommitOutcome::Deleted(None)
     );
 
@@ -1242,7 +1248,7 @@ fn a_guard_rejects_a_result_when_the_stored_source_binding_changed() {
         SessionCommitOutcome::Rejected(SessionCommitRejection::SourceChanged)
     );
     assert_eq!(
-        store.delete_session_if_current(&guard).unwrap(),
+        store.delete_session_if_current(&guard, None).unwrap(),
         SessionCommitOutcome::Rejected(SessionCommitRejection::SourceChanged)
     );
     assert!(store.session(&original.key).unwrap().is_some());
@@ -2463,14 +2469,14 @@ fn a_disabled_session_folder_is_retained_as_a_choice_after_purge() {
     item.cwd = Some(path.clone());
     store.upsert_sessions(&[item], &[]).unwrap();
     assert_eq!(
-        store.indexed_session_folders().unwrap(),
+        store.indexed_session_folders(&HashSet::new()).unwrap(),
         vec![(path.clone(), 1, true)]
     );
 
     store.set_session_folder_enabled(&path, false, &[]).unwrap();
     assert_eq!(store.purge_ignored_sessions().unwrap(), 1);
     assert_eq!(
-        store.indexed_session_folders().unwrap(),
+        store.indexed_session_folders(&HashSet::new()).unwrap(),
         vec![(path.clone(), 0, false)]
     );
     assert!(
@@ -2482,7 +2488,12 @@ fn a_disabled_session_folder_is_retained_as_a_choice_after_purge() {
     );
 
     store.set_session_folder_enabled(&path, true, &[]).unwrap();
-    assert!(store.indexed_session_folders().unwrap().is_empty());
+    assert!(
+        store
+            .indexed_session_folders(&HashSet::new())
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         !store
             .repository_policy_snapshot()
@@ -2507,7 +2518,7 @@ fn a_session_folder_can_be_excluded_when_its_sessions_use_both_path_spellings() 
     store.set_session_folder_enabled(&path, false, &[]).unwrap();
     assert_eq!(store.purge_ignored_sessions().unwrap(), 2);
     assert_eq!(
-        store.indexed_session_folders().unwrap(),
+        store.indexed_session_folders(&HashSet::new()).unwrap(),
         vec![(path, 0, false)]
     );
 }
@@ -2520,9 +2531,6 @@ async fn exclusions_name_the_nested_folder_when_settings_cannot_show_it() {
         .tempdir()
         .unwrap();
     let store = Store::open_in_memory(dir.path()).unwrap();
-    let mut settings = store.settings_snapshot();
-    settings.include_non_repo_folders = true;
-    store.save_settings(&settings).unwrap();
 
     let parent = dir.path().to_str().unwrap();
     let child = dir.path().join("CloudStorage").to_str().unwrap().to_owned();
@@ -2614,9 +2622,6 @@ async fn excluding_a_folder_preserves_an_enabled_linked_worktree_without_session
     let root = git(&["rev-parse", "--show-toplevel"]).trim().to_owned();
 
     let store = Store::open_in_memory(dir.path()).unwrap();
-    let mut settings = store.settings_snapshot();
-    settings.include_non_repo_folders = true;
-    store.save_settings(&settings).unwrap();
     let path = folder.to_str().unwrap();
     let mut item = session("standalone", 2_000);
     item.cwd = Some(path.into());

@@ -86,7 +86,6 @@
 
 use antiburn_local::analysis::RawSource;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -101,10 +100,8 @@ use antiburn_local::discovery::{
 };
 use antiburn_local::model::AgentKind;
 use antiburn_local::paths::home_dir;
-#[cfg(test)]
-use antiburn_local::paths::ignored_paths;
 use antiburn_local::paths::protected::ProjectAccessDecision;
-use antiburn_local::platform::environment::{self, DiscoveryEnvironment};
+use antiburn_local::platform::environment::DiscoveryEnvironment;
 use antiburn_local::platform::git;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Notify;
@@ -116,11 +113,16 @@ use crate::dto::{AgentFoundCount, ReadGateCounts, ReadProgress, ScanPhase, ScanS
 use crate::repositories;
 use crate::session_lifecycle::{self, AnonymousCover, AnonymousGen};
 use crate::storage_health::{self, checked};
+use crate::store::selected_source::OPENCODE_DATABASE_CURSOR_PREFIX;
 use crate::store::{
     SessionActivityKey, SessionCommitOutcome, SessionKey, SessionRecord, SessionWriteGuard, Store,
 };
 
+mod checkout_observation;
+mod cold_pi;
+mod file_session_key;
 mod fingerprint;
+mod folder_evidence;
 pub mod live_poll;
 pub mod scoped;
 pub mod watch;
@@ -152,6 +154,8 @@ pub const IGNORE_SCOPE: &str = "local";
 pub const EVENT_STARTED: &str = "scan:started";
 pub const EVENT_PROGRESS: &str = "scan:progress";
 pub const EVENT_FINISHED: &str = "scan:finished";
+#[cfg(feature = "cloud")]
+const EVENT_FOLDER_COUNTS_CHANGED: &str = "session:folder-counts-changed";
 
 /// W3: why a pass was requested. Every request site names its own purpose, so
 /// a log line answers "why is the machine scanning right now" without having
@@ -181,10 +185,8 @@ pub enum ScanTrigger {
     /// A settings save that widened the activity
     /// window, or resumed discovery.
     SettingsTransition,
-    /// A repository was included or ignored.
-    RepositoryToggle,
-    /// A scan root was added.
-    ScanRootAdded,
+    /// The user changed a saved local scan folder.
+    ScanFoldersChanged,
     /// A protected folder's access was granted or discovered.
     FolderAccessGranted,
     /// The local index was cleared.
@@ -203,8 +205,7 @@ impl ScanTrigger {
             ScanTrigger::SourceRefresh { .. } => "source_refresh",
             ScanTrigger::WatcherOverflow => "watcher_overflow",
             ScanTrigger::SettingsTransition => "settings_transition",
-            ScanTrigger::RepositoryToggle => "repository_toggle",
-            ScanTrigger::ScanRootAdded => "scan_root_added",
+            ScanTrigger::ScanFoldersChanged => "scan_folders_changed",
             ScanTrigger::FolderAccessGranted => "folder_access_granted",
             ScanTrigger::IndexCleared => "index_cleared",
             ScanTrigger::ManualRescan => "manual_rescan",
@@ -218,8 +219,7 @@ impl ScanTrigger {
     /// repository the list has not already seen — a new `cwd` only arrives
     /// through a session's own upsert, and `list_changed` already covers
     /// that case for them. Every other trigger names an action that can
-    /// change the repository set directly (a toggle, a new scan root, a
-    /// settings transition), so it refreshes unconditionally. Matched
+    /// change the repository set directly, so it refreshes unconditionally. Matched
     /// exhaustively, with no `_` arm, so a new variant forces this decision
     /// rather than defaulting into it silently.
     pub fn refreshes_repositories(&self) -> bool {
@@ -230,8 +230,7 @@ impl ScanTrigger {
             | ScanTrigger::WatcherOverflow => false,
             ScanTrigger::Launch
             | ScanTrigger::SettingsTransition
-            | ScanTrigger::RepositoryToggle
-            | ScanTrigger::ScanRootAdded
+            | ScanTrigger::ScanFoldersChanged
             | ScanTrigger::FolderAccessGranted
             | ScanTrigger::IndexCleared
             | ScanTrigger::ManualRescan => true,
@@ -1284,7 +1283,6 @@ async fn pass(
         Ok((fence, store.repository_policy_snapshot()?))
     })
     .await?;
-    let include_non_repo_folders = store.settings_snapshot().include_non_repo_folders;
     let home = home_dir().unwrap_or_default();
 
     let mut incremental = IncrementalAdmission {
@@ -1296,6 +1294,8 @@ async fn pass(
         error: None,
         outcomes: std::collections::HashMap::new(),
         list_changed: false,
+        #[cfg(feature = "cloud")]
+        folder_counts_dirty: false,
     };
     let described = owner::discover_and_run(
         app,
@@ -1306,7 +1306,6 @@ async fn pass(
             progress: full_pass,
             home,
             repository_policy,
-            include_non_repo_folders,
             refresh_repositories: trigger.refreshes_repositories(),
             preparation_profile: match trigger {
                 ScanTrigger::Tick => owner::PreparationProfile::Periodic,
@@ -1617,6 +1616,17 @@ enum AdmissionIo {
 }
 
 impl AdmissionIo {
+    #[cfg(feature = "cloud")]
+    fn folder_counts_changed(&self) {
+        match self {
+            Self::App(app) => {
+                let _ = app.emit(EVENT_FOLDER_COUNTS_CHANGED, ());
+            }
+            #[cfg(test)]
+            Self::Test { .. } => {}
+        }
+    }
+
     fn cancelled(&self) -> bool {
         match self {
             Self::App(app) => app.state::<ScanController>().cancelled(),
@@ -1780,6 +1790,8 @@ struct IncrementalAdmission<'a> {
     error: Option<anyhow::Error>,
     outcomes: std::collections::HashMap<SessionKey, AttemptOutcome>,
     list_changed: bool,
+    #[cfg(feature = "cloud")]
+    folder_counts_dirty: bool,
 }
 
 enum AttemptOutcome {
@@ -1816,7 +1828,7 @@ impl IncrementalAdmission<'_> {
         record: &SessionRecord,
         changed: bool,
     ) -> bool {
-        self.commit_with_incarnation(guard, record, changed, None)
+        self.commit_with_incarnation(guard, record, changed, None, None)
             .await
             .is_some()
     }
@@ -1827,24 +1839,40 @@ impl IncrementalAdmission<'_> {
         record: &SessionRecord,
         changed: bool,
         source: Option<&SessionSource>,
+        checkout: Option<crate::store::model::PiCheckoutCheck>,
     ) -> Option<crate::store::Incarnation> {
-        self.outcomes
-            .insert(record.key.clone(), AttemptOutcome::Failed);
+        let started = Instant::now();
+        let changed_earlier = matches!(
+            self.outcomes
+                .insert(record.key.clone(), AttemptOutcome::Failed),
+            Some(AttemptOutcome::Accepted(_, true))
+        );
         if self.io.cancelled() {
             return None;
         }
         let key = record.key.clone();
         let write_fence = self.write_fence;
-        let was_missing = match store_task(self.store, move |store| {
+        let database_revision = source
+            .filter(|source| matches!(source, SessionSource::ProviderDb { .. }))
+            .map(|_| record.activity_cursor.as_str())
+            .filter(|revision| revision.starts_with(OPENCODE_DATABASE_CURSOR_PREFIX));
+        let unbound_revision = database_revision
+            .filter(|_| record.source_fingerprint.is_none())
+            .map(str::to_owned);
+        let (was_missing, restore_database_path) = match store_task(self.store, move |store| {
             if store.capture_destructive_write_epoch() != write_fence {
                 return Ok(None);
             }
             let missing = store.sessions_with_missing_source_for(std::slice::from_ref(&key))?;
-            Ok(Some(missing.contains(&key)))
+            let restore_database_path = match unbound_revision {
+                Some(revision) => store.source_fingerprint_path_is_missing(&key, &revision)?,
+                None => false,
+            };
+            Ok(Some((missing.contains(&key), restore_database_path)))
         })
         .await
         {
-            Ok(Some(missing)) => missing,
+            Ok(Some(state)) => state,
             Ok(None) => return None,
             Err(error) => {
                 self.fail(error);
@@ -1856,12 +1884,28 @@ impl IncrementalAdmission<'_> {
                 Some(source) => source_is_available(source, record).await,
                 None => false,
             };
+        let folder_evidence = match source {
+            Some(source) => folder_evidence::read(self.store, record, source, self.io.now()).await,
+            None => Ok(None),
+        };
+        let folder_evidence = match self.io.checked(folder_evidence) {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                self.fail(error);
+                return None;
+            }
+        };
         if self.io.cancelled() {
             return None;
         }
         let write_guard = Arc::clone(guard);
         let io = self.io.clone();
-        if !changed && !source_confirmed {
+        if !changed
+            && !source_confirmed
+            && !restore_database_path
+            && folder_evidence.is_none()
+            && checkout.is_none()
+        {
             let accepted = store_task(self.store, move |store| {
                 if io.cancelled() {
                     return Ok(false);
@@ -1873,7 +1917,7 @@ impl IncrementalAdmission<'_> {
                 Ok(true) => {
                     self.outcomes.insert(
                         record.key.clone(),
-                        AttemptOutcome::Accepted(Box::new(record.clone()), false),
+                        AttemptOutcome::Accepted(Box::new(record.clone()), changed_earlier),
                     );
                     guard.stored_incarnation()
                 }
@@ -1884,7 +1928,31 @@ impl IncrementalAdmission<'_> {
                 }
             };
         }
-        let write_record = record.clone();
+        let mut write_record = record.clone();
+        if database_revision.is_some() {
+            // A strict hash can complete after preparation. Only the hash worker can write it.
+            write_record.source_fingerprint = None;
+            let activity_key = SessionActivityKey::new(
+                record.key.environment_key.clone(),
+                record.key.agent.clone(),
+                record.source_label.clone(),
+            );
+            if let Some(parent) = record.fork_parent_session_id.as_ref()
+                && self
+                    .previous_records
+                    .get(&activity_key)
+                    .is_some_and(|previous| {
+                        previous.activity_cursor == record.activity_cursor
+                            && previous.fork_parent_session_id.as_ref() == Some(parent)
+                    })
+            {
+                // Reused metadata has a stored parent key. The writer takes a provider ID.
+                let parent_key = SessionKey::new("native", AgentKind::OpenCode.slug(), parent);
+                write_record.fork_parent_session_id = Some(parent_key.provider_session_id().into());
+            }
+        }
+        #[cfg(feature = "cloud")]
+        let checked_folder_evidence = folder_evidence.is_some();
         let evidence_agents = self.evidence_agents.clone();
         let committed = store_task(self.store, move |store| {
             if io.cancelled() {
@@ -1895,7 +1963,16 @@ impl IncrementalAdmission<'_> {
             if io.cancelled() {
                 return Ok(None);
             }
-            let outcome = if source_confirmed {
+            let outcome = if folder_evidence.is_some() || checkout.is_some() {
+                store.upsert_scanned_session_if_current(
+                    &write_guard,
+                    &write_record,
+                    &evidence_agents,
+                    source_confirmed,
+                    folder_evidence.as_ref(),
+                    checkout.as_ref(),
+                )
+            } else if source_confirmed {
                 store.upsert_discovered_session_if_current(
                     &write_guard,
                     &write_record,
@@ -1908,6 +1985,15 @@ impl IncrementalAdmission<'_> {
             Ok(Some((presence.is_empty(), outcome)))
         })
         .await;
+        ::tracing::debug!(
+            event = "scan_metadata_commit_finished",
+            agent = record.key.agent,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            committed = matches!(&committed, Ok(Some((_, SessionCommitOutcome::Upserted(_))))),
+            activity_age_secs = record
+                .updated_at_epoch
+                .map(|at| unix_now().saturating_sub(at).max(0))
+        );
         let (membership_added, outcome) = match self.io.checked(committed) {
             Ok(Some(result)) => result,
             Ok(None) => return None,
@@ -1923,6 +2009,10 @@ impl IncrementalAdmission<'_> {
             );
             return None;
         };
+        #[cfg(feature = "cloud")]
+        {
+            self.folder_counts_dirty |= checked_folder_evidence;
+        }
         self.io.wake_workers();
         for observation in discovery_report(
             self.io.now(),
@@ -1940,7 +2030,7 @@ impl IncrementalAdmission<'_> {
         }
         self.outcomes.insert(
             record.key.clone(),
-            AttemptOutcome::Accepted(Box::new(record.clone()), changed),
+            AttemptOutcome::Accepted(Box::new(record.clone()), changed || changed_earlier),
         );
         self.previous_records.insert(
             SessionActivityKey::new(
@@ -1953,7 +2043,12 @@ impl IncrementalAdmission<'_> {
         Some(incarnations[0].1)
     }
 
-    async fn delete_rejected(&mut self, guard: &Arc<SessionWriteGuard>, key: &SessionKey) -> bool {
+    async fn delete_rejected(
+        &mut self,
+        guard: &Arc<SessionWriteGuard>,
+        key: &SessionKey,
+        group: Option<crate::store::ExcludedSessionGroup>,
+    ) -> bool {
         self.outcomes.insert(key.clone(), AttemptOutcome::Failed);
         if self.io.cancelled() {
             return false;
@@ -1964,7 +2059,9 @@ impl IncrementalAdmission<'_> {
             if io.cancelled() {
                 return Ok(None);
             }
-            store.delete_session_if_current(&guard).map(Some)
+            store
+                .delete_session_if_current(&guard, group.as_ref())
+                .map(Some)
         })
         .await;
         match self.io.checked(deleted) {
@@ -2016,7 +2113,7 @@ struct DescriptionLog {
 /// Use a distinct activity label for every indexed database session.
 /// The provider locator and raw ID stay on the discovery record.
 fn indexed_source_label(log: &SessionLog, key: &SessionKey) -> String {
-    if key.provider_session_id() == key.session_id {
+    if key.agent != "opencode" || key.provider_session_id() == key.session_id {
         return log.source_label();
     }
     if crate::analysis::source_format(log.agent_type, &log.source)
@@ -2058,7 +2155,7 @@ async fn prepare_description_logs(
         let id = match &log.source {
             SessionSource::File(_) => {
                 if let Some(record) = reuse_unchanged_record(&log, previous, None).await {
-                    Some(record.key.session_id)
+                    Some(record.key.provider_session_id().to_owned())
                 } else {
                     read = session_log_read(&log).await;
                     read.as_ref()
@@ -2111,6 +2208,13 @@ struct CandidateActivity {
     updated_at_epoch: Option<i64>,
     activity_source: String,
     activity_cursor: String,
+    window_uncertain: bool,
+}
+
+impl CandidateActivity {
+    fn use_for_description(&self) -> bool {
+        self.activity_source == "event" || self.window_uncertain
+    }
 }
 
 /// The sub-agent transcripts one orchestrator-capable log lists, or an empty
@@ -2168,6 +2272,7 @@ async fn filter_current_window(
                     updated_at_epoch,
                     activity_source,
                     activity_cursor,
+                    window_uncertain: false,
                 },
             ));
         }
@@ -2254,7 +2359,6 @@ async fn describe_with_states(
             ignored,
             previous_records,
             precomputed: &std::collections::HashMap::new(),
-            include_non_repo_folders: false,
             probe_app: None,
             incremental: None,
         },
@@ -2263,10 +2367,9 @@ async fn describe_with_states(
     .await
 }
 
-/// Describe `logs` and apply the repository scan gate.
+/// Describe `logs` and check explicit exclusions.
 ///
-/// `include_non_repo_folders` keeps a session whose CWD has no repository
-/// under that CWD. See [`repo_admission`]. `precomputed` holds the activity
+/// `precomputed` holds the activity
 /// [`filter_current_window`] already worked out for a candidate, keyed the
 /// same way as `previous_records`; a history pass (which skips that filter)
 /// passes an empty map, and every candidate falls back to describe's own
@@ -2284,7 +2387,6 @@ struct DescribeInputs<'a, 'incremental> {
     ignored: &'a std::collections::HashSet<String>,
     previous_records: &'a std::collections::HashMap<SessionActivityKey, SessionRecord>,
     precomputed: &'a std::collections::HashMap<SessionActivityKey, CandidateActivity>,
-    include_non_repo_folders: bool,
     probe_app: Option<&'a AppHandle>,
     incremental: Option<&'incremental mut IncrementalAdmission<'a>>,
 }
@@ -2300,14 +2402,9 @@ async fn describe_with_gate(
         ignored,
         previous_records,
         precomputed,
-        include_non_repo_folders,
         probe_app,
         incremental,
     } = inputs;
-    // Scan unit fixtures skip the repository gate. The `repo_admission` tests
-    // cover the setting.
-    #[cfg(test)]
-    let _ = include_non_repo_folders;
     let mut logs = match prepare_description_logs(logs, previous_records).await {
         Ok(logs) => logs,
         Err(error) => {
@@ -2332,7 +2429,6 @@ async fn describe_with_gate(
     let mut list_changed = false;
     let mut gate = GateCounts::default();
     let mut incremental = incremental;
-    let mut git_hold = GitHold::default();
     let mut read_completed = 0_usize;
     let mut read_total = total_logs;
     let mut read_done = 0_usize;
@@ -2481,119 +2577,39 @@ async fn describe_with_gate(
         }
         match joined {
             Ok((_, DescribeOutcome::Session(record), changed_record, guard)) => {
-                if record.cwd.is_none() {
-                    #[cfg(test)]
-                    if incremental.is_none() {
-                        if changed_record {
-                            changed.push(record.key.clone());
-                        }
-                        records.push(*record);
-                        continue;
-                    }
-                    {
-                        gate.missing_cwd += 1;
-                        if let Some(writer) = incremental.as_deref_mut() {
-                            writer
-                                .delete_rejected(
-                                    guard.as_ref().expect("a dispatched write has a guard"),
-                                    &record.key,
-                                )
-                                .await;
-                        }
-                        rejected.push(record.key.clone());
-                        continue;
-                    }
-                }
-                let cwd = record.cwd.as_deref().expect("the CWD was checked above");
-                if ignored_paths::set_contains(ignored, cwd) {
+                if record
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|cwd| repositories::project_path_is_ignored(ignored, cwd))
+                {
                     gate.ignored += 1;
                     if let Some(writer) = incremental.as_deref_mut() {
                         writer
                             .delete_rejected(
                                 guard.as_ref().expect("a dispatched write has a guard"),
                                 &record.key,
+                                None,
                             )
                             .await;
                     }
                     rejected.push(record.key.clone());
                     continue;
                 }
-                // Scan unit fixtures use synthetic paths instead of Git
-                // repositories. Production always resolves the repository.
-                #[cfg(test)]
-                if incremental.is_none() {
-                    if changed_record {
-                        changed.push(record.key.clone());
-                    }
-                    records.push(*record);
+                if changed_record {
+                    changed.push(record.key.clone());
+                }
+                if let Some(writer) = incremental.as_deref_mut()
+                    && !writer
+                        .commit(
+                            guard.as_ref().expect("a dispatched write has a guard"),
+                            &record,
+                            changed_record,
+                        )
+                        .await
+                {
                     continue;
                 }
-                {
-                    let cwd = cwd.to_string();
-                    let mut record = record;
-                    let mut changed_record = changed_record;
-                    let admission = repo_admission(&record, &cwd, include_non_repo_folders).await;
-                    let ControlFlow::Continue(root) = apply_repo_admission(
-                        admission,
-                        &mut record,
-                        &mut changed_record,
-                        &mut gate,
-                        &mut rejected,
-                        &mut git_hold,
-                    ) else {
-                        if rejected.contains(&record.key)
-                            && let Some(writer) = incremental.as_deref_mut()
-                        {
-                            writer
-                                .delete_rejected(
-                                    guard.as_ref().expect("a dispatched write has a guard"),
-                                    &record.key,
-                                )
-                                .await;
-                        }
-                        continue;
-                    };
-                    if let Some(root) = root {
-                        let root = git::canonical_main_repo_root(&root).await;
-                        // Apply the shared opt-out gate to both the working
-                        // directory and the canonical main root. This also
-                        // covers linked worktrees. Use `record.cwd`: it holds
-                        // the inferred repository when the scan moved the
-                        // session from a parent folder.
-                        if ignored_paths::is_session_ignored(
-                            ignored,
-                            record.cwd.as_deref().or(Some(&cwd)),
-                            &root.to_string_lossy(),
-                        ) {
-                            gate.ignored += 1;
-                            if let Some(writer) = incremental.as_deref_mut() {
-                                writer
-                                    .delete_rejected(
-                                        guard.as_ref().expect("a dispatched write has a guard"),
-                                        &record.key,
-                                    )
-                                    .await;
-                            }
-                            rejected.push(record.key.clone());
-                            continue;
-                        }
-                    }
-                    if changed_record {
-                        changed.push(record.key.clone());
-                    }
-                    if let Some(writer) = incremental.as_deref_mut()
-                        && !writer
-                            .commit(
-                                guard.as_ref().expect("a dispatched write has a guard"),
-                                &record,
-                                changed_record,
-                            )
-                            .await
-                    {
-                        continue;
-                    }
-                    records.push(*record);
-                }
+                records.push(*record);
             }
             Ok((_, DescribeOutcome::Subagent(key), _, guard)) => {
                 gate.subagent += 1;
@@ -2602,6 +2618,7 @@ async fn describe_with_gate(
                         .delete_rejected(
                             guard.as_ref().expect("a dispatched write has a guard"),
                             &key,
+                            None,
                         )
                         .await;
                 }
@@ -2609,28 +2626,6 @@ async fn describe_with_gate(
             }
             Ok((_, DescribeOutcome::Skip, _, _)) | Err(_) => {}
         }
-    }
-    if let Some(error) = &git_hold.error {
-        ::tracing::warn!(
-            event = "scan_git_unavailable",
-            sessions = git_hold.sessions,
-            error = %error,
-        );
-        if let Some(writer) = incremental.as_deref_mut() {
-            writer.fail(anyhow::anyhow!(
-                "Git cannot resolve session repositories: {error}"
-            ));
-        }
-    }
-    if gate != GateCounts::default() {
-        ::tracing::debug!(
-            event = "scan_repo_gate",
-            missing_cwd = gate.missing_cwd,
-            ignored = gate.ignored,
-            subagent = gate.subagent,
-            no_repo = gate.no_repo,
-            folder = gate.folder,
-        );
     }
     // Fixtures without a writer still expose the gate's membership decision.
     if !rejected.is_empty() {
@@ -2680,81 +2675,44 @@ fn describe_loop_has_work<T, U>(
     !descriptions.is_empty() || !pending.is_empty() || !probes.is_empty()
 }
 
-/// Map the read stage's internal gate tally to the IPC payload shape. `kept`
-/// is not a [`GateCounts`] field: it is the caller's own count of records
-/// that passed the gate, since [`GateCounts`] only tracks exclusions.
+/// Report sessions kept and removed by explicit exclusions.
 fn read_gate_counts(gate: &GateCounts, kept: usize) -> ReadGateCounts {
     ReadGateCounts {
         kept,
-        outside_repository: gate.no_repo,
         excluded: gate.ignored,
-        unreadable: gate.missing_cwd,
     }
 }
 
-/// Why one scan pass rejected sessions, and how many it kept as folders. The
-/// counts go to the log, so a missing session has a reason.
+/// Reasons an admitted source does not produce a top-level session.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct GateCounts {
-    missing_cwd: usize,
     ignored: usize,
     subagent: usize,
-    no_repo: usize,
-    folder: usize,
-}
-
-/// How the repository scan gate files a session.
-#[derive(Debug, PartialEq, Eq)]
-enum RepoAdmission {
-    /// The CWD is in this repository.
-    Repository(std::path::PathBuf),
-    /// The CWD is a parent folder, and the transcript worked in this
-    /// repository below it.
-    InferredRepository(std::path::PathBuf),
-    /// No repository applies, and the settings keep the session under its CWD.
-    Folder,
-    /// No repository applies.
-    Rejected,
-    /// Git cannot run, so the gate cannot decide. The string holds the error.
-    GitUnavailable(String),
-    /// Project access is unavailable. The transcript can still be indexed.
-    DeferredProject(PathBuf, ProjectAccessDecision),
 }
 
 /// Remember definitive Git misses for exact native paths in one periodic pass.
 type NonRepositoryCwds = Mutex<HashSet<PathBuf>>;
 
-/// Apply the repository scan gate to one session with the CWD `cwd`.
-#[cfg(test)]
-async fn repo_admission(
-    record: &SessionRecord,
-    cwd: &str,
-    include_non_repo_folders: bool,
-) -> RepoAdmission {
-    let grants = std::collections::HashSet::new();
-    guarded_repo_admission(
-        record,
-        cwd,
-        include_non_repo_folders,
-        &|path| antiburn_local::paths::protected::git_project_access(path, &grants),
-        &|path| antiburn_local::paths::protected::project_path_access(path, &grants),
-        None,
-    )
-    .await
+#[derive(Debug, PartialEq, Eq)]
+enum CheckoutResolution {
+    Repository { root: PathBuf, direct: bool },
+    NotRepository,
+    Retry,
 }
 
-async fn guarded_repo_admission(
+/// Resolve a current checkout when access allows it. Git errors leave grouping
+/// unknown. They do not prevent the session from entering the local index.
+async fn resolve_session_checkout(
     record: &SessionRecord,
     cwd: &str,
-    include_non_repo_folders: bool,
     git_access: &(impl Fn(&std::path::Path) -> ProjectAccessDecision + Sync + ?Sized),
     path_access: &(impl Fn(&std::path::Path) -> ProjectAccessDecision + Sync + ?Sized),
     non_repository_cwds: Option<&NonRepositoryCwds>,
-) -> RepoAdmission {
+) -> Result<CheckoutResolution, (PathBuf, ProjectAccessDecision)> {
     let cwd = std::path::Path::new(cwd);
     let access = git_access(cwd);
     if access != ProjectAccessDecision::Allowed {
-        return RepoAdmission::DeferredProject(cwd.to_path_buf(), access);
+        return Err((cwd.to_path_buf(), access));
     }
     let known_folder =
         non_repository_cwds.is_some_and(|cwds| cwds.lock().is_ok_and(|paths| paths.contains(cwd)));
@@ -2764,9 +2722,8 @@ async fn guarded_repo_admission(
         git::repo_root_if_any_at(cwd).await
     };
     match root {
-        Ok(Some(root)) => return RepoAdmission::Repository(root),
-        // Only a CWD that Git reports as outside every repository can move
-        // to a repository below it or stay as a folder.
+        Ok(Some(root)) => return Ok(CheckoutResolution::Repository { root, direct: true }),
+        // Only infer a checkout below the CWD when Git rules out the CWD itself.
         Ok(None) => {
             const CWD_LIMIT: usize = 1024;
             if !known_folder
@@ -2780,115 +2737,42 @@ async fn guarded_repo_admission(
         Err(error) => {
             let access = path_access(cwd);
             if access != ProjectAccessDecision::Allowed {
-                return RepoAdmission::DeferredProject(cwd.to_path_buf(), access);
+                return Err((cwd.to_path_buf(), access));
             }
             if is_git_project_permission_error(&error) {
-                return RepoAdmission::DeferredProject(
-                    cwd.to_path_buf(),
-                    ProjectAccessDecision::DeferredUncertain,
-                );
+                return Err((cwd.to_path_buf(), ProjectAccessDecision::DeferredUncertain));
             }
-            return git_error_admission(&error, git_runs(cwd).await);
+            if tokio::fs::metadata(cwd)
+                .await
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                // A checkout created here later cannot prove the original session's group.
+                return Ok(CheckoutResolution::NotRepository);
+            }
+            return Ok(CheckoutResolution::Retry);
         }
     }
     if record.source_kind == "file" {
-        match scanner::infer_repo_root_below_cwd_with_policy(
+        let root = scanner::infer_repo_root_below_cwd_with_policy(
             std::path::Path::new(&record.source_label),
             cwd,
             git_access,
         )
-        .await
-        {
-            Ok(Some(root)) => return RepoAdmission::InferredRepository(root),
-            Ok(None) => {}
-            Err((path, access)) => return RepoAdmission::DeferredProject(path, access),
+        .await?;
+        if let Some(root) = root {
+            return Ok(CheckoutResolution::Repository {
+                root,
+                direct: false,
+            });
         }
     }
-    if include_non_repo_folders {
-        RepoAdmission::Folder
-    } else {
-        RepoAdmission::Rejected
-    }
-}
-
-/// Sessions that the repository gate holds because Git cannot run.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct GitHold {
-    sessions: usize,
-    /// The first Git error of the pass.
-    error: Option<String>,
-}
-
-/// Apply one [`RepoAdmission`] to `record`.
-///
-/// `Continue` keeps the record, with the repository root to check against the
-/// opt-out list, if any. `Break` drops the record from this pass. A rejected
-/// record also goes into `rejected`, and the scan deletes its stored row. A
-/// held record does not: the scan keeps its stored row, if any, adds no new
-/// row, and admits the session on a later pass when Git runs again.
-fn apply_repo_admission(
-    admission: RepoAdmission,
-    record: &mut SessionRecord,
-    changed_record: &mut bool,
-    gate: &mut GateCounts,
-    rejected: &mut Vec<SessionKey>,
-    git_hold: &mut GitHold,
-) -> ControlFlow<(), Option<std::path::PathBuf>> {
-    match admission {
-        RepoAdmission::Repository(root) => ControlFlow::Continue(Some(root)),
-        RepoAdmission::InferredRepository(root) => {
-            record.cwd = Some(root.to_string_lossy().into_owned());
-            // Persist the new CWD, also for a reused record.
-            *changed_record = true;
-            ControlFlow::Continue(Some(root))
-        }
-        RepoAdmission::DeferredProject(..) => ControlFlow::Continue(None),
-        RepoAdmission::Folder => {
-            gate.folder += 1;
-            ControlFlow::Continue(None)
-        }
-        RepoAdmission::Rejected => {
-            gate.no_repo += 1;
-            rejected.push(record.key.clone());
-            ControlFlow::Break(())
-        }
-        RepoAdmission::GitUnavailable(error) => {
-            git_hold.sessions += 1;
-            git_hold.error.get_or_insert(error);
-            ControlFlow::Break(())
-        }
-    }
+    Ok(CheckoutResolution::NotRepository)
 }
 
 fn is_git_project_permission_error(error: &anyhow::Error) -> bool {
     let message = error.to_string();
     message.starts_with("git rev-parse --show-toplevel failed:")
         && (message.contains("Permission denied") || message.contains("Operation not permitted"))
-}
-
-/// File a session when Git fails for its CWD. A Git that cannot run at all
-/// (for example, macOS blocks `/usr/bin/git` until the Xcode license is
-/// accepted) says nothing about the CWD, so the gate does not reject it.
-fn git_error_admission(error: &anyhow::Error, git_runs: bool) -> RepoAdmission {
-    if git_runs {
-        RepoAdmission::Rejected
-    } else {
-        RepoAdmission::GitUnavailable(format!("{error:#}"))
-    }
-}
-
-/// The environment that runs Git for `cwd`. This is the same selection that
-/// `git::repo_root_if_any_at` uses, so the probe tests the Git that failed.
-fn git_probe_environment(cwd: &std::path::Path) -> DiscoveryEnvironment {
-    environment::environment_from_mounted_path(cwd).unwrap_or_default()
-}
-
-/// True when `git --version` runs and succeeds in the environment for `cwd`.
-/// The probe does not pass `cwd` to Git, so a missing CWD cannot fail it.
-async fn git_runs(cwd: &std::path::Path) -> bool {
-    git::run_git_output_in_environment(&git_probe_environment(cwd), None, &["--version"], &[])
-        .await
-        .is_ok_and(|output| output.status.success())
 }
 
 /// Every session key `previous_records` already held, keyed the way
@@ -3154,7 +3038,7 @@ async fn describe_candidate_with_read(
     let DescriptionLog {
         log,
         key,
-        read,
+        mut read,
         admission_revision,
     } = description;
     let agent = log.agent_type.slug();
@@ -3165,6 +3049,58 @@ async fn describe_candidate_with_read(
         source_label.clone(),
     );
     let activity_at = log.updated_at;
+    let cached_opencode = previous.as_ref().filter(|previous| {
+        admission_revision.as_ref() == Some(&previous.activity_cursor)
+            && previous.key == key
+            && previous.source_kind == "providerDb"
+            && previous.source_label == source_label
+            && previous.recorded_cwd.is_some()
+            && activity_at <= previous.updated_at_epoch
+    });
+    if cached_opencode.is_some() && read.is_none() {
+        let started = Instant::now();
+        read = session_log_read(&log).await;
+        if read.is_none() {
+            ::tracing::debug!(
+                event = "scan_metadata_finished",
+                agent,
+                source_label = %source_label,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                available = false
+            );
+            return (activity_key, DescribeOutcome::Skip, false);
+        }
+    }
+    if let Some(previous) = cached_opencode
+        && let Some(read) = read.as_ref()
+        && opencode_header_matches(previous, &read.metadata)
+    {
+        // Database pages can find the same root through several rows and tables.
+        // A page's activity can be older than the activity already indexed.
+        let mut reused = previous.clone();
+        if crate::analysis::source_format(log.agent_type, &log.source)
+            == antiburn_local::analysis::SourceFormat::OpenCodeSqliteV1
+            && let Some(parent) = fork_parent_session_id_for(&log, None).await
+        {
+            // V1 can infer a parent from a different session outside this revision.
+            let already_linked = previous.fork_parent_session_id.as_ref().is_some_and(|id| {
+                SessionKey::new("native", AgentKind::OpenCode.slug(), id).provider_session_id()
+                    == parent
+            });
+            if !already_linked
+                && fingerprint::admission_revision(&log).await.as_ref()
+                    == admission_revision.as_ref()
+            {
+                reused.fork_parent_session_id = Some(parent);
+            }
+        }
+        let changed = &reused != previous;
+        return (
+            activity_key,
+            DescribeOutcome::Session(Box::new(reused)),
+            changed,
+        );
+    }
     let started_at = Instant::now();
     ::tracing::debug!(
         event = "scan_description_started",
@@ -3174,13 +3110,20 @@ async fn describe_candidate_with_read(
         queue_wait_ms = queued_at.elapsed().as_millis() as u64,
     );
     let result = if read.is_none()
+        && previous.as_ref().is_some_and(|record| record.key == key)
+        && activity.as_ref().is_none_or(|activity| {
+            !activity.use_for_description()
+                || previous.as_ref().is_some_and(|record| {
+                    record.activity_source == activity.activity_source
+                        && record.updated_at_epoch == activity.updated_at_epoch
+                })
+        })
         && let Some(reused) =
             reuse_unchanged_record(&log, previous.as_ref(), indexed_title.as_ref()).await
     {
         let changed = previous.as_ref().is_some_and(|stored| stored != &reused);
         (DescribeOutcome::Session(Box::new(reused)), changed)
     } else {
-        let database_admission = admission_revision.map(|revision| (key, revision));
         let outcome = describe_one_with_activity(
             log,
             &home,
@@ -3188,7 +3131,7 @@ async fn describe_candidate_with_read(
             previous,
             activity,
             read,
-            database_admission,
+            Some((key, admission_revision)),
         )
         .await;
         (outcome, true)
@@ -3205,6 +3148,23 @@ async fn describe_candidate_with_read(
         },
     );
     (activity_key, result.0, result.1)
+}
+
+/// Older scans could save a new admission revision without reading its header.
+/// Check the current title and CWD before reusing the indexed metadata.
+fn opencode_header_matches(previous: &SessionRecord, header: &scanner::SessionMetadata) -> bool {
+    let (title, title_source) = select_title_pair(
+        None,
+        header.title.clone(),
+        header.title_source,
+        &AgentKind::OpenCode,
+        None,
+    );
+    header.session_id.as_deref() == Some(previous.key.provider_session_id())
+        && previous.recorded_cwd.as_deref() == Some(header.recorded_cwd.as_deref().unwrap_or_default())
+        && previous.cwd == header.cwd
+        // The index keeps the last known title when the source supplies none.
+        && (title.is_none() || (previous.title == title && previous.title_source == title_source))
 }
 
 /// Build the sizes-only activity cursor for one source: the parent path and
@@ -3412,10 +3372,10 @@ async fn describe_one_with_activity(
     previous: Option<SessionRecord>,
     precomputed_activity: Option<CandidateActivity>,
     read: Option<antiburn_local::discovery::SourceRead>,
-    database_admission: Option<(SessionKey, String)>,
+    source_admission: Option<(SessionKey, Option<String>)>,
 ) -> DescribeOutcome {
-    let (database_key, bounded_revision) = if let Some((key, revision)) = database_admission {
-        (Some(key), Some(revision))
+    let (indexed_key, bounded_revision) = if let Some((key, revision)) = source_admission {
+        (Some(key), revision)
     } else if fingerprint::uses_bounded_admission(&log) {
         let Some(revision) = fingerprint::admission_revision(&log).await else {
             return DescribeOutcome::Skip;
@@ -3435,6 +3395,10 @@ async fn describe_one_with_activity(
         elapsed_ms = metadata_started.elapsed().as_millis() as u64,
         available = read.is_some()
     );
+    if bounded_revision.is_some() && read.is_none() {
+        // The admission revision cannot prove which header values entered the index.
+        return DescribeOutcome::Skip;
+    }
     let metadata = read.as_ref().map(|read| &read.metadata);
     let Some(session_id) = metadata
         .and_then(|metadata| metadata.session_id.clone())
@@ -3446,13 +3410,13 @@ async fn describe_one_with_activity(
         return DescribeOutcome::Skip;
     }
 
-    if database_key
+    if indexed_key
         .as_ref()
         .is_some_and(|key| key.provider_session_id() != session_id)
     {
         return DescribeOutcome::Skip;
     }
-    let key = database_key.unwrap_or_else(|| {
+    let key = indexed_key.unwrap_or_else(|| {
         SessionKey::new(
             log.environment.key(),
             log.agent_type.slug(),
@@ -3495,11 +3459,10 @@ async fn describe_one_with_activity(
         children = children.len()
     );
 
-    // Reuse the current-window filter's answer only when it found an event
-    // timestamp. The filter reads the tail only, so its mtime fallback can
-    // miss events that the preview holds.
+    // Reuse an event date or an incomplete Codex window check. A file mtime
+    // fallback can miss events in the metadata preview.
     let (updated_at_epoch, activity_source, activity_cursor) =
-        match precomputed_activity.filter(|activity| activity.activity_source == "event") {
+        match precomputed_activity.filter(CandidateActivity::use_for_description) {
             Some(activity) => (
                 activity.updated_at_epoch,
                 activity.activity_source,
@@ -3543,6 +3506,7 @@ async fn describe_one_with_activity(
         title,
         title_source,
         cwd: metadata.and_then(|metadata| metadata.cwd.clone()),
+        project_root: None,
         recorded_cwd: metadata.map(|metadata| metadata.recorded_cwd.clone().unwrap_or_default()),
         surface: surface.to_string(),
         updated_at_epoch,

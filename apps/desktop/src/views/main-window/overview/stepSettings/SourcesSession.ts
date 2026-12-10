@@ -1,18 +1,15 @@
-import { open } from "@tauri-apps/plugin-dialog"
-
 import {
-  addScanRoot,
   getConsentDiagnostics,
   getFolderPermissions,
-  listSessionFolders,
   listScanRoots,
+  listSessionFolders,
   recheckFolderPermissions,
   refreshRepositories,
   removeScanRoot,
   setRepositoryEnabled,
   setScanRootEnabled,
-  type ScanRootItem,
   type RepositoryItemPayload,
+  type ScanRootItem,
 } from "../../../../lib/ipc"
 import type {
   FolderPermissions,
@@ -67,7 +64,7 @@ function toItems(payloads: readonly RepositoryItemPayload[]): LocalRepositoryIte
  * The imperative boundary behind the Sources pane.
  *
  * React reads immutable snapshots through `useSyncExternalStore`; the
- * repository list, scan roots and folder permissions — and every command that
+ * repository list and folder permissions, and every command that
  * changes them — live here instead. Scan *status* is deliberately not part of
  * this session: `scanStatusStore` (`lib/scanStatusStore.ts`) already owns that
  * subscription for both panes that show it, and subscribing to it a second
@@ -77,6 +74,7 @@ export class SourcesSession {
   private listeners = new Set<() => void>()
   private started = false
   private generation = 0
+  private scanSettingsReadId = 0
 
   private snapshot: SourcesSnapshot = {
     repositories: [],
@@ -113,85 +111,65 @@ export class SourcesSession {
     this.update({ scanning: true })
     await refreshRepositories().catch(() => [])
     try {
-      await this.readFolders()
+      await this.reloadScanSettings()
       this.onFoldersRefreshed?.()
-    } catch {
-      this.update({ folderError: "Could not refresh scan folders. Try again." })
     } finally {
       this.update({ scanning: false })
       await this.loadPermissions()
     }
   }
 
-  private async readFolders(folderError?: string): Promise<void> {
-    const repos = await listSessionFolders()
-    this.update({ repositories: toItems(repos), folderError })
+  /** Retry both lists without rebuilding discovery or changing saved settings. */
+  reloadScanSettings = async (): Promise<void> => {
+    const generation = this.generation
+    const readId = ++this.scanSettingsReadId
+    const previous = this.snapshot
+    const [repos, roots] = await Promise.all([
+      listSessionFolders().catch(() => undefined),
+      listScanRoots().catch(() => undefined),
+    ])
+    if (generation !== this.generation || readId !== this.scanSettingsReadId) return
+
+    const current = this.snapshot
+    this.update({
+      repositories:
+        repos && previous.repositories === current.repositories
+          ? toItems(repos)
+          : current.repositories,
+      scanRoots: roots && previous.scanRoots === current.scanRoots ? roots : current.scanRoots,
+      folderError: repos && roots ? undefined : "Could not load saved scan settings.",
+    })
+  }
+
+  /** Restore a saved exclusion and refresh the visible folders. */
+  restoreFolder = async (key: string): Promise<void> => {
+    try {
+      await setRepositoryEnabled(key, true)
+      this.update({
+        repositories: this.snapshot.repositories.map((folder) =>
+          folder.key === key ? { ...folder, enabled: true } : folder,
+        ),
+      })
+    } finally {
+      // The command can fail after the local policy changes.
+      this.onFoldersRefreshed?.()
+      await this.reloadScanSettings()
+    }
+  }
+
+  toggleRoot = async (path: string, enabled: boolean): Promise<void> => {
+    const scanRoots = await setScanRootEnabled(path, enabled)
+    this.update({ scanRoots })
+  }
+
+  removeRoot = async (path: string): Promise<void> => {
+    const scanRoots = await removeScanRoot(path)
+    this.update({ scanRoots })
   }
 
   loadPermissions = async (): Promise<void> => {
     const next = await getFolderPermissions().catch(() => null)
     if (next) this.update({ permissions: next })
-  }
-
-  toggleRepositories = async (
-    items: LocalRepositoryItem[],
-    enabled: boolean,
-  ): Promise<void> => {
-    const fallback = "Could not update scan folders. Try again."
-    let folderError: string | undefined
-    for (const item of items) {
-      if (item.enabled === enabled) continue
-      try {
-        await setRepositoryEnabled(item.key, enabled)
-      } catch (error) {
-        folderError =
-          typeof error === "object" &&
-          error !== null &&
-          "code" in error &&
-          error.code === "scan_folder_policy" &&
-          "message" in error &&
-          typeof error.message === "string"
-            ? error.message
-            : (folderError ?? fallback)
-      }
-    }
-    // A failed write can still have changed part of the repository policy.
-    if (items.length) this.onFoldersRefreshed?.()
-    try {
-      await this.readFolders(folderError)
-    } catch {
-      this.update({ folderError: folderError ?? fallback })
-    }
-  }
-
-  /**
-   * "Locate" points the scanner at the folder a missing repository lives in,
-   * rather than at the repository itself: the engine's scan roots are
-   * directories it walks, and the parent is what makes the clone — and its
-   * siblings — findable on the next pass.
-   */
-  locate = async (): Promise<void> => {
-    const picked = await open({ directory: true, multiple: false })
-    if (typeof picked !== "string") return
-    if (await this.editScanRoots(() => addScanRoot(picked))) await this.refresh()
-  }
-
-  removeRoot = async (path: string): Promise<void> => {
-    await this.editScanRoots(() => removeScanRoot(path))
-  }
-
-  toggleRoot = async (path: string, enabled: boolean): Promise<void> => {
-    await this.editScanRoots(() => setScanRootEnabled(path, enabled))
-  }
-
-  private async editScanRoots(change: () => Promise<ScanRootItem[]>) {
-    try {
-      this.update({ scanRoots: await change(), folderError: undefined })
-      return true
-    } catch {
-      this.update({ folderError: "Could not update scan folders. Try again." })
-      return false
-    }
   }
 
   /**
@@ -219,25 +197,15 @@ export class SourcesSession {
   private start = async (): Promise<void> => {
     this.started = true
     const generation = ++this.generation
-    const [repos, scanRoots, permissions] = await Promise.all([
-      listSessionFolders().catch(() => undefined),
-      listScanRoots().catch(() => undefined),
+    const [, permissions] = await Promise.all([
+      this.reloadScanSettings(),
       getFolderPermissions()
         .then((value) => value ?? EMPTY_PERMISSIONS)
         .catch(() => EMPTY_PERMISSIONS),
     ])
     if (generation !== this.generation) return
 
-    this.update({
-      repositories: repos ? toItems(repos) : this.snapshot.repositories,
-      scanRoots: scanRoots ?? this.snapshot.scanRoots,
-      folderError:
-        repos && scanRoots
-          ? undefined
-          : "Could not load scan folders. Reopen Settings to try again.",
-      permissions,
-      scanning: false,
-    })
+    this.update({ permissions, scanning: false })
   }
 
   private stop(): void {

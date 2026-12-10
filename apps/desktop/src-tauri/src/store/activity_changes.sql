@@ -22,9 +22,10 @@ BEGIN
 END;
 
 CREATE TEMP TRIGGER IF NOT EXISTS activity_session_update
-    AFTER UPDATE OF updated_at_epoch, title, cwd, wsl_distro, surface ON main.session
+    AFTER UPDATE OF updated_at_epoch, title, cwd, project_root, wsl_distro, surface ON main.session
     WHEN OLD.updated_at_epoch IS NOT NEW.updated_at_epoch
       OR OLD.title IS NOT NEW.title OR OLD.cwd IS NOT NEW.cwd
+      OR OLD.project_root IS NOT NEW.project_root
       OR OLD.wsl_distro IS NOT NEW.wsl_distro OR OLD.surface IS NOT NEW.surface
 BEGIN
     UPDATE activity_stream_changes SET newest_epoch = max(coalesce(OLD.updated_at_epoch, 0), coalesce(NEW.updated_at_epoch, 0))

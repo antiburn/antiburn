@@ -40,6 +40,7 @@ pub(crate) mod memories;
 pub(crate) mod native_tool_results;
 pub use native_tool_results::{ToolResultBatch, ToolResultPublishOptions};
 pub(crate) mod burn_checks;
+pub(crate) mod folder_session_evidence;
 mod leftover_rows;
 mod maintenance;
 pub mod model;
@@ -51,6 +52,7 @@ use project_deferrals::{ProjectDeferrals, reconcile_stored as reconcile_project_
 pub(crate) use project_deferrals::{RepositoryDeferral, RepositoryDeferralSource};
 mod remediation;
 mod repositories;
+pub(crate) use repositories::ExcludedSessionGroup;
 mod retired_checks_migration;
 pub(crate) mod revision_sql;
 mod schema;
@@ -253,6 +255,8 @@ pub struct RepositoryPolicySnapshot {
     pub ignored_paths: HashSet<String>,
     pub granted_dirs: HashSet<String>,
     pub deferred_dirs: Vec<DeferredPermissionDir>,
+    pub(crate) excluded_session_groups:
+        Arc<HashMap<SessionKey, repositories::ExcludedSessionGroup>>,
 }
 
 /// A repository refresh either publishes as one policy snapshot or loses to a
@@ -1157,6 +1161,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// List saved scan roots, including disabled roots.
     pub fn scan_root_entries(&self) -> Result<Vec<crate::dto::ScanRootItem>> {
         let connection = self.lock();
         let mut statement =
@@ -1170,6 +1175,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Update a saved scan root and invalidate scans that use the old policy.
     pub fn set_scan_root_enabled(&self, path: &str, enabled: bool) -> Result<()> {
         let mut connection = self.lock();
         let tx = connection.transaction()?;
@@ -1191,6 +1197,7 @@ impl Store {
     }
 
     /// Enable a scan root. An empty path leaves the scan roots unchanged.
+    #[cfg(test)]
     pub fn add_scan_root(&self, path: &str) -> Result<()> {
         let path = path.trim_end_matches(['/', '\\']);
         if path.is_empty() {
@@ -1306,6 +1313,9 @@ impl Store {
             ignored_paths,
             granted_dirs,
             deferred_dirs,
+            excluded_session_groups: Arc::new(repositories::read_excluded_session_groups_in(
+                &connection,
+            )?),
         })
     }
 
@@ -1574,7 +1584,7 @@ impl Store {
         evidence_agents: &[&str],
     ) -> Result<SessionUpsertResult> {
         let mut connection = self.lock();
-        upsert_sessions_locked(&mut connection, records, evidence_agents, false)
+        upsert_sessions_locked(&mut connection, records, evidence_agents, false, None, None)
     }
 
     /// Sessions whose activity falls at or after `since_epoch`, newest first.
@@ -2496,6 +2506,7 @@ impl Store {
     /// clear must get a higher incarnation than its cleared row.
     /// `evidence_claim_fence_seq` is kept for the same reason: a pass that
     /// started before the clear must not share a fence with a new claim.
+    /// Keep source bindings that enforce explicit exclusions after a rescan.
     ///
     /// Returns how many sessions it removed and the revision after the
     /// commit. Every session row is absent at that revision.
@@ -2552,7 +2563,8 @@ impl Store {
     }
 
     /// Delete local content and analysis for one session. Keep native V2 selection
-    /// history so retained V1 migration copies stay hidden.
+    /// history so retained V1 migration copies stay hidden. Keep explicit
+    /// exclusion bindings so a later scan still applies the saved policy.
     ///
     /// Local records only. The provider's transcript is never touched — see
     /// [`crate::commands::delete_session_data`].

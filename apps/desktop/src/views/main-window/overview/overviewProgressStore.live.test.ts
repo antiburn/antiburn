@@ -200,7 +200,7 @@ function runLaunchPass(): void {
   controller.found("claude-code", 49)
   controller.toReading(49)
   controller.readProgress(49, 49)
-  controller.toSaving({ kept: 49, outsideRepository: 0, excluded: 0, unreadable: 0 })
+  controller.toSaving({ kept: 49, excluded: 0 })
   controller.finish("claude-code", 49)
 }
 

@@ -31,13 +31,9 @@ export class SettingsTargetFocus {
         return true
       }
       const rows = [...node.querySelectorAll<HTMLElement>("[data-settings-control]")]
-      const folderAlias =
-        control === "cloudFolders" ||
-        control === "sourceRepositories" ||
-        control === "sourceFolders"
       const row =
         rows.find((element) => element.dataset.settingsControl === control) ??
-        (folderAlias
+        (control === "cloudFolders"
           ? rows.find((element) => element.dataset.settingsControl === "sessionFolders")
           : undefined)
       if (!row) return false

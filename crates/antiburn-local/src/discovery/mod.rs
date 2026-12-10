@@ -30,6 +30,7 @@ pub mod agents;
 mod file_pages;
 pub mod fork;
 pub mod scanner;
+pub mod session_history;
 mod source_fs;
 
 /// Admit native source paths without deriving authority from project grants.

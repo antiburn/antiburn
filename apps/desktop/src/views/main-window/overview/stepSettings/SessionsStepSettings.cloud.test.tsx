@@ -32,6 +32,68 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri: () => true }))
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }))
 vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: vi.fn(), open: vi.fn() }))
 
+it.each(["disabled", "not_cloned"])(
+  "keeps Cloud sync available for a scanned checkout grouped with a %s checkout",
+  async (status) => {
+    const studio = projectGroup()
+    mockCloud(
+      false,
+      false,
+      {},
+      undefined,
+      [studio],
+      [
+        localStudio,
+        {
+          ...localStudio,
+          key: "other-studio",
+          repoRoot: studio.folderPaths[1]!,
+          enabled: false,
+          status,
+        },
+      ],
+    )
+    render(<SessionsStepSettings />)
+
+    const picker = await screen.findByRole("combobox", { name: studioLabel })
+    expect(within(picker).getByRole("option", { name: "Personal" })).not.toBeDisabled()
+    expect(await screen.findByRole("button", { name: /Scan .* again/ })).toBeVisible()
+  },
+)
+
+it("keeps the local exclusion when no checkout is available", async () => {
+  mockCloud(
+    false,
+    false,
+    {},
+    undefined,
+    [projectGroup()],
+    [{ ...localStudio, status: "not_cloned", enabled: false }],
+  )
+  render(<SessionsStepSettings />)
+
+  expect(await screen.findByRole("button", { name: /Scan .* again/ })).toBeVisible()
+  expect(screen.queryByRole("combobox", { name: studioLabel })).not.toBeInTheDocument()
+})
+
+it("explains the Personal workspace requirement to a signed-in Team user", async () => {
+  mockCloud(false, false)
+  const { port, emit } = cloudProjectFixture()
+  emit({ destination: { id: "synthetic-team", name: "Team", kind: "team" } })
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(() => {})
+  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
+  try {
+    expect(
+      await screen.findByText("Folder sync choices require a Personal workspace."),
+    ).toBeVisible()
+    expect(screen.queryByText("Connect to Antiburn Cloud to sync sessions.")).toBeNull()
+  } finally {
+    unmount()
+    stop()
+  }
+})
+
 function deferred<T>() {
   let resolve!: (value: T) => void
   const promise = new Promise<T>((finish) => {
@@ -65,7 +127,6 @@ function mockCloud(
       command: string,
       args?: {
         enabled?: boolean
-        key?: string
         binding?: { accountId: string; destinationId: string }
         expectedPolicyRevision?: string
         confirmation?: {
@@ -88,7 +149,6 @@ function mockCloud(
           return {
             ...DEFAULT_SETTINGS,
             cloudUploadEnabled: legacyPreference,
-            includeNonRepoFolders: false,
           }
         case "cloud_status":
           return {
@@ -194,17 +254,12 @@ function mockCloud(
           }
         case "get_folder_permissions":
           return { supported: false, deferred: [], granted: [] }
-        case "set_repository_enabled":
-          localFolders = localFolders.map((folder) =>
-            folder.key === args?.key ? { ...folder, enabled: !!args.enabled } : folder,
-          )
-          return null
         case "list_session_folders":
           return localFolders
-        case "list_scan_roots":
         case "list_repositories":
         case "refresh_repositories":
         case "get_agent_integrations":
+        case "list_scan_roots":
           return []
         default:
           return null
@@ -297,7 +352,6 @@ it("focuses the first folder with an upload choice without saving or enabling up
       ].includes(command),
     ),
   ).toEqual([])
-  expect(screen.getByRole("switch", { name: "Include folders without Git" })).not.toBeChecked()
 })
 
 it.each([
@@ -461,22 +515,14 @@ it("pauses and resumes Team uploads without requiring Personal folders", async (
   expect(controls.indexOf("cloudUpload")).toBeLessThan(controls.indexOf("sessionFolders"))
 })
 
-it("shows local scan and Cloud sync on the same folder row without changing upload consent", async () => {
+it("shows Cloud sync on the matching folder row without changing upload consent", async () => {
   mockCloud(false, false, {}, undefined, [projectGroup()], [localStudio])
   render(<SessionsStepSettings />)
 
-  await screen.findByRole("combobox", { name: studioLabel })
+  const picker = await screen.findByRole("combobox", { name: studioLabel })
   const folders = within(screen.getByRole("group", { name: "Session folders" }))
-  const scan = await folders.findByRole("switch", { name: "Scan Studio locally" })
-  expect(folders.getByRole("combobox", { name: studioLabel })).toBeInTheDocument()
-  expect(screen.getAllByRole("switch", { name: "Scan Studio locally" })).toEqual([scan])
-  expect(scan).toBeChecked()
-  fireEvent.click(scan)
-  await waitFor(() => expect(scan).not.toBeChecked())
-  expect(invoke).toHaveBeenCalledWith("set_repository_enabled", {
-    key: "local-studio",
-    enabled: false,
-  })
+  expect(folders.getAllByRole("combobox", { name: studioLabel })).toEqual([picker])
+  expect(folders.queryByRole("switch", { name: "Scan Studio locally" })).toBeNull()
   expect(invoke.mock.calls.some(([command]) => command === "cloud_enable_sync")).toBe(false)
 })
 
@@ -626,46 +672,6 @@ it("uses a saved Team's counts only while its workspace and folder approval are 
   }
 })
 
-it("rechecks folder access after a local scan toggle supersedes a pending page", async () => {
-  mockCloud(false, false, {}, undefined, [], [localStudio])
-  const { port, ongoing } = cloudProjectFixture()
-  const session = new CloudSession(port, { analytics: false })
-  const stop = session.subscribe(() => {})
-  const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
-  const picker = await screen.findByRole("combobox", { name: studioLabel })
-  const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
-  const older = deferred<typeof listing>()
-  const newer = deferred<typeof listing>()
-  ongoing.groups.mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise)
-  vi.mocked(confirm).mockResolvedValueOnce(true)
-  act(() => {
-    void session.retryFolderScope()
-  })
-  await waitFor(() => expect(ongoing.groups.mock.results.at(-1)?.value).toBe(older.promise))
-  expect(within(picker).getByRole("option", { name: "Personal" })).toBeEnabled()
-  picker.focus()
-  fireEvent.change(picker, { target: { value: personalBinding.destinationId } })
-  expect(confirm).toHaveBeenCalledOnce()
-  expect(picker).toHaveValue(personalBinding.destinationId)
-  expect(picker).toHaveFocus()
-  expect(ongoing.enable).not.toHaveBeenCalled()
-  const scan = screen.getByRole("switch", { name: "Scan Studio locally" })
-  fireEvent.click(scan)
-  await waitFor(() => expect(scan).not.toBeChecked())
-  await act(async () => older.resolve(listing))
-  await waitFor(() => expect(ongoing.groups.mock.results.at(-1)?.value).toBe(newer.promise))
-  expect(within(picker).getByRole("option", { name: "Personal" })).toBeEnabled()
-  expect(picker).toHaveValue(personalBinding.destinationId)
-  expect(ongoing.enable).not.toHaveBeenCalled()
-  await act(async () => newer.resolve({ ...listing, groups: [], sourceRoots: [] }))
-  await screen.findByText("Sync unavailable")
-  expect(screen.queryByRole("combobox", { name: studioLabel })).toBeNull()
-  expect(ongoing.enable).not.toHaveBeenCalled()
-  expect(ongoing.setProject).not.toHaveBeenCalled()
-  unmount()
-  stop()
-})
-
 it.each(["success", "failure"])(
   "keeps keyboard focus during an empty folder retry: %s",
   async (outcome) => {
@@ -709,9 +715,8 @@ it("shows a quiet folder failure and retries from the list without changing loca
   const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(() => {})
   const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
-  await screen.findByText("Checking…")
-  const scan = screen.getByRole("switch", { name: "Scan Studio locally" })
-  const row = within(scan.closest("li")!)
+  const checking = await screen.findByText("Checking…")
+  const row = within(checking.closest("li")!)
   expect(await row.findByText("Checking…")).toBeVisible()
   expect(row.getByText("3 sessions")).toBeVisible()
   expect(row.queryByRole("combobox", { name: studioLabel })).toBeNull()
@@ -725,7 +730,6 @@ it("shows a quiet folder failure and retries from the list without changing loca
   expect(await row.findByText("Sync unavailable")).toBeVisible()
   expect(row.queryByRole("combobox", { name: studioLabel })).toBeNull()
   expect(row.queryByText("Checking…")).toBeNull()
-  expect(scan).toBeEnabled()
   expect(row.queryByRole("button", { name: "Retry" })).toBeNull()
   const retry = screen.getByRole("button", { name: "Retry folder check" })
   const recheck = deferred<typeof listing>()
@@ -742,8 +746,6 @@ it("shows a quiet folder failure and retries from the list without changing loca
   expect(picker).toHaveValue("")
   expect(row.queryByText("Checking…")).toBeNull()
   expect(row.getByText("12 sessions")).toBeVisible()
-  expect(row.getByRole("switch", { name: "Scan Studio locally" })).toBe(scan)
-  expect(scan).toBeChecked()
   expect(ongoing.enable).not.toHaveBeenCalled()
   unmount()
   stop()
@@ -763,7 +765,6 @@ it.each([false, true])(
     const selected = saved ? personalBinding.destinationId : ""
     await waitFor(() => expect(menu).toHaveValue(selected))
     const row = within(menu.closest("li")!)
-    const scan = row.getByRole("switch", { name: "Scan Studio locally" })
     menu.focus()
     const listing = await ongoing.groups.getMockImplementation()!(personalBinding, null)
     const next = deferred<typeof listing>()
@@ -787,7 +788,6 @@ it.each([false, true])(
     expect(row.getByText("Sync unavailable")).toBeVisible()
     expect(row.queryByRole("button", { name: "Retry" })).toBeNull()
     expect(row.getByText("12 sessions")).toBeVisible()
-    expect(scan).toBeChecked()
     expect(within(menu).getByRole("option", { name: "Personal" })).toBeEnabled()
     expect(ongoing.enable).not.toHaveBeenCalled()
     unmount()
@@ -820,12 +820,12 @@ it("keeps the verified repository picker focused when the display path changes",
   const { unmount } = render(<SessionsStepSettings sharedCloudSession={session} />)
   try {
     await screen.findByText("Signed in as Example")
-    const scan = await screen.findByRole("switch", { name: "Scan Studio locally" })
-    scan.focus()
+    const initialRow = (await screen.findByText("Studio", { exact: true })).closest("li")!
+    initialRow.focus()
     await act(async () => initial.resolve({ ...listing, groups: [studio] }))
     const picker = await screen.findByRole("combobox", { name: studioLabel })
     const row = within(picker.closest("li")!)
-    expect(scan).toHaveFocus()
+    expect(initialRow).toHaveFocus()
     expect(picker).toHaveValue(personalBinding.destinationId)
     expect(screen.getAllByText("7 sessions found")).toEqual([row.getByText("7 sessions found")])
     picker.focus()
@@ -850,9 +850,6 @@ it("keeps the verified repository picker focused when the display path changes",
     expect(picker).toHaveFocus()
     expect(screen.getAllByText("7 sessions found")).toEqual([row.getByText("7 sessions found")])
     expect(screen.queryByRole("combobox", { name: studioLabel })).toBeNull()
-    expect(
-      screen.getByRole("switch", { name: "Scan Studio locally", checked: true }),
-    ).toBeEnabled()
     expect(screen.getByText("Sync unavailable")).toBeVisible()
     expect(ongoing.enable).not.toHaveBeenCalled()
     expect(ongoing.setProject).not.toHaveBeenCalled()
@@ -941,15 +938,15 @@ it("keeps a provisional folder read in Checking until Cloud verifies the workspa
     await waitFor(() =>
       expect(session.getSnapshot().projects?.groups[0]?.captureSupported).toBe(true),
     )
-    const scan = screen.getByRole("switch", { name: "Scan Studio locally" })
-    const row = within(scan.closest("li")!)
+    const folder = screen.getByText("Checking…").closest("li")!
+    const row = within(folder)
     expect(row.getByText("Checking…")).toBeVisible()
     expect(row.queryByRole("combobox")).toBeNull()
-    scan.focus()
+    folder.focus()
     await act(async () => workspaces.resolve([personal]))
     expect(await row.findByRole("combobox", { name: studioLabel })).toHaveValue("")
     expect(row.queryByText("Checking…")).toBeNull()
-    expect(scan).toHaveFocus()
+    expect(folder).toHaveFocus()
     expect(ongoing.enable).not.toHaveBeenCalled()
   } finally {
     unmount()

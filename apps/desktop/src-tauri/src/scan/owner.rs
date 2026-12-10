@@ -36,6 +36,8 @@ pub(super) async fn recover_fingerprints(app: &AppHandle) -> anyhow::Result<bool
         error: None,
         outcomes: HashMap::new(),
         list_changed: false,
+        #[cfg(feature = "cloud")]
+        folder_counts_dirty: false,
     };
     refresh_logs(app, Vec::new(), &mut writer).await?;
     writer.finish()?;
@@ -53,7 +55,6 @@ struct OwnerPolicy {
     home: PathBuf,
     repository_policy: RepositoryPolicySnapshot,
     cutoff: Option<i64>,
-    include_non_repo_folders: bool,
     progress: bool,
     refresh_repositories: bool,
     preparation_profile: PreparationProfile,
@@ -93,7 +94,6 @@ pub(super) struct PassInputs {
     pub progress: bool,
     pub home: PathBuf,
     pub repository_policy: RepositoryPolicySnapshot,
-    pub include_non_repo_folders: bool,
     pub refresh_repositories: bool,
     pub preparation_profile: PreparationProfile,
     pub source_refresh: Option<Arc<HashSet<SessionKey>>>,
@@ -118,6 +118,8 @@ pub(super) async fn refresh_titles(
         error: None,
         outcomes: HashMap::new(),
         list_changed: false,
+        #[cfg(feature = "cloud")]
+        folder_counts_dirty: false,
     };
     let (finite_sender, finite) = mpsc::channel(1);
     let (title_sender, titles) = mpsc::channel(2);
@@ -139,6 +141,10 @@ pub(super) async fn refresh_titles(
                     return;
                 }
             };
+            let guards = guards
+                .into_iter()
+                .filter(|guard| guard.key.provider_session_id() == guard.key.session_id)
+                .collect::<Vec<_>>();
             for page in guards.chunks(256) {
                 let ids = page
                     .iter()
@@ -165,7 +171,6 @@ pub(super) async fn refresh_titles(
         home: home_dir().unwrap_or_default(),
         repository_policy,
         cutoff: None,
-        include_non_repo_folders: store.settings_snapshot().include_non_repo_folders,
         progress: false,
         refresh_repositories: false,
         preparation_profile: PreparationProfile::Standard,
@@ -196,7 +201,6 @@ pub(super) async fn discover_and_run(
         progress,
         home,
         repository_policy,
-        include_non_repo_folders,
         refresh_repositories,
         preparation_profile,
         source_refresh,
@@ -233,7 +237,6 @@ pub(super) async fn discover_and_run(
         home,
         repository_policy,
         cutoff: Some(current_window_cutoff(now)),
-        include_non_repo_folders,
         progress,
         refresh_repositories,
         preparation_profile,
@@ -259,7 +262,6 @@ pub(super) async fn refresh_logs(
         home: home_dir().unwrap_or_default(),
         repository_policy: store_task(&store, |store| store.repository_policy_snapshot()).await?,
         cutoff: Some(current_window_cutoff(now)),
-        include_non_repo_folders: store.settings_snapshot().include_non_repo_folders,
         progress: false,
         refresh_repositories: false,
         preparation_profile: PreparationProfile::Standard,
@@ -342,9 +344,15 @@ async fn prepare_source_refresh_identity(
     {
         // Read the file again when the size-based identity cache accepts it.
         let mut logs = prepare_description_logs(vec![description.log], &HashMap::new()).await?;
-        let Some(fresh) = logs.pop() else {
+        let Some(mut fresh) = logs.pop() else {
             return Ok(None);
         };
+        if fresh.key.provider_session_id() == description.key.provider_session_id() {
+            fresh.key = description.key.clone();
+        } else if description.key.provider_session_id() != description.key.session_id {
+            // A full discovery pass must establish a new scoped identity.
+            return Ok(None);
+        }
         if origin == WorkOrigin::Pass
             && fresh.key != description.key
             && !project_deferral_replays.contains(&fresh.key)
@@ -371,7 +379,14 @@ async fn source_refresh_reason(
 async fn prepare_scanned_candidate(
     store: &Store,
     log: SessionLog,
+    home: &std::path::Path,
+    cutoff: Option<i64>,
 ) -> anyhow::Result<(Option<DescriptionLog>, Option<SessionRecord>)> {
+    if let Some(cutoff) = cutoff
+        && cold_pi::is_expired(&log, cutoff).await
+    {
+        return Ok((None, None));
+    }
     if fingerprint::uses_bounded_admission(&log)
         && let SessionSource::ProviderDb { session_id, .. } = &log.source
     {
@@ -418,7 +433,14 @@ async fn prepare_scanned_candidate(
         .into_iter()
         .collect();
     let mut descriptions = prepare_description_logs(vec![log], &previous_map).await?;
-    Ok((descriptions.pop(), previous))
+    let Some(mut description) = descriptions.pop() else {
+        return Ok((None, previous));
+    };
+    if !file_session_key::bind(store, home, &mut description, previous.as_ref()).await? {
+        return Ok((None, previous));
+    }
+    let previous = previous.filter(|record| record.key == description.key);
+    Ok((Some(description), previous))
 }
 
 async fn run(
@@ -555,18 +577,25 @@ async fn run_with_titles(
                     queue_wait_ms = work.enqueued_at.elapsed().as_millis() as u64,
                     dirty_wait_ms = work.dirtied_at.elapsed().as_millis() as u64,
                      activity = work.activity);
-            ::tracing::debug!(
+            ::tracing::trace!(
                 event = "scan_admission_dispatched",
                 agent = work.payload.agent_type.slug(),
+                origin = ?work.origin,
                 queue_wait_ms = work.enqueued_at.elapsed().as_millis() as u64,
                 activity_age_secs = work.activity.map(|at| unix_now().saturating_sub(at).max(0))
             );
             let store = writer.store.clone();
+            let home = policy.home.clone();
             let source_refresh = policy
                 .source_refresh
                 .as_ref()
                 .map(|keys| (writer.store.clone(), Arc::clone(keys)));
             let origin = work.origin;
+            let cutoff = match origin {
+                WorkOrigin::Pass => policy.cutoff,
+                WorkOrigin::Live => Some(current_window_cutoff(writer.io.now())),
+                WorkOrigin::Recovery => None,
+            };
             #[cfg(test)]
             let hooks = policy.hooks.clone();
             let handle = tasks.spawn(async move {
@@ -577,7 +606,7 @@ async fn run_with_titles(
                         .await;
                 }
                 let (prepared, previous) =
-                    match prepare_scanned_candidate(&store, work.payload).await {
+                    match prepare_scanned_candidate(&store, work.payload, &home, cutoff).await {
                         Ok((prepared, previous)) => (Ok(prepared), previous),
                         Err(error) => (Err(error), None),
                     };
@@ -869,7 +898,7 @@ async fn run_with_titles(
                             }
                         };
                         if owner.origin == WorkOrigin::Pass {
-                            writer.outcomes.insert(description.key.clone(), AttemptOutcome::Failed);
+                            writer.outcomes.entry(description.key.clone()).or_insert(AttemptOutcome::Failed);
                         }
                         let home = policy.home.clone();
                         let repository_policy = repository_policy.clone();
@@ -884,7 +913,6 @@ async fn run_with_titles(
                             .as_ref()
                             .filter(|_| owner.origin == WorkOrigin::Pass && !owner.live)
                             .cloned();
-                        let include = policy.include_non_repo_folders;
                         let key = description.key.clone();
                         owner.session_key = Some(key.clone());
                         #[cfg(test)]
@@ -893,7 +921,6 @@ async fn run_with_titles(
                             let policy = PreparationPolicy {
                                 store: &store,
                                 repository: &repository_policy,
-                                include_non_repo_folders: include,
                                 non_repository_cwds: non_repository_cwds.as_deref(),
                             };
                             PreparedTask::Ready(prepare_description_with_read(description, home, previous, cutoff, policy,
@@ -916,46 +943,59 @@ async fn run_with_titles(
                             writer.previous_records.insert(SessionActivityKey::new(previous.key.environment_key.clone(), previous.key.agent.clone(), previous.source_label.clone()), previous);
                         }
                         let (outcome, deferral) = match prepared.outcome {
-                            PreparationOutcome::ProjectDeferred { record, changed, path, access } => (
-                                PreparationOutcome::Accepted { record, changed },
-                                repositories::reportable_project_deferral(&path, access).map(Some),
-                            ),
+                            PreparationOutcome::ProjectDeferred { record, changed, path, access } => {
+                                let checkout = prepare::tracks_pi_checkout(&record)
+                                    .then_some(crate::store::model::PiCheckoutCheck::Deferred);
+                                (
+                                    PreparationOutcome::Accepted { record, changed, checkout },
+                                    repositories::reportable_project_deferral(&path, access).map(Some),
+                                )
+                            }
                             outcome @ PreparationOutcome::Accepted { .. } => (outcome, Some(None)),
                             outcome => (outcome, None),
                         };
                         let parsed_key = match &outcome {
                             PreparationOutcome::Accepted { record, .. } => Some(&record.key),
-                            PreparationOutcome::Rejected(key) => Some(key),
+                            PreparationOutcome::Rejected(key) | PreparationOutcome::ExcludedRepository(key, _) => Some(key),
                             _ => None,
                         };
                         if parsed_key.is_some_and(|parsed| parsed != &key) {
                             writer.fail(anyhow::anyhow!("Session identity changed during preparation"));
                         } else {
                             if owner.origin == WorkOrigin::Pass {
-                                gate.missing_cwd += prepared.gate.missing_cwd;
                                 gate.ignored += prepared.gate.ignored;
                                 gate.subagent += prepared.gate.subagent;
-                                gate.no_repo += prepared.gate.no_repo;
-                                gate.folder += prepared.gate.folder;
                             }
                             match outcome {
-                                PreparationOutcome::Accepted { record, changed } => {
+                                PreparationOutcome::Accepted { record, changed, checkout } => {
                                     writer.evidence_agents = agents::evidence_cohort().iter().copied().filter(|agent| *agent == record.key.agent).collect();
-                                    let started = Instant::now();
-                                    let committed = writer.commit_with_incarnation(&guard, &record, changed, Some(&prepared.log.source)).await;
+                                    let committed = writer.commit_with_incarnation(
+                                        &guard, &record, changed, Some(&prepared.log.source), checkout,
+                                    ).await;
                                     if let (Some(incarnation), Some(deferral)) = (committed, deferral)
                                         && record.key.environment_key == "native"
                                     {
                                         project_deferrals.insert(record.key.clone(), (incarnation, deferral));
                                     }
-                                    ::tracing::debug!(event = "scan_metadata_commit_finished", agent = record.key.agent,
-                                        elapsed_ms = started.elapsed().as_millis() as u64, committed = committed.is_some(),
-                                        activity_age_secs = record.updated_at_epoch.map(|at| unix_now().saturating_sub(at).max(0)));
                                 }
-                                PreparationOutcome::Rejected(key) => { writer.delete_rejected(&guard, &key).await; }
-                                PreparationOutcome::Deferred(error) => writer.fail(anyhow::anyhow!(error)),
+                                PreparationOutcome::Rejected(key) => { writer.delete_rejected(&guard, &key, None).await; }
+                                PreparationOutcome::ExcludedRepository(key, group) => {
+                                    writer.delete_rejected(&guard, &key, Some(group)).await;
+                                }
                                 PreparationOutcome::ProjectDeferred { .. } => unreachable!(),
                                 PreparationOutcome::OutsideWindow | PreparationOutcome::Skipped => {
+                                    if matches!(outcome, PreparationOutcome::OutsideWindow)
+                                        && !writer.io.cancelled()
+                                    {
+                                        match folder_evidence::discard_outside_window(
+                                            writer.store, &prepared.log, &key, guard.clone(),
+                                        ).await {
+                                            #[cfg(feature = "cloud")]
+                                            Ok(true) => writer.folder_counts_dirty = true,
+                                            Ok(_) => {}
+                                            Err(error) => writer.fail(error),
+                                        }
+                                    }
                                     if owner.origin == WorkOrigin::Pass { writer.outcomes.remove(&key); }
                                 }
                             }
@@ -1082,6 +1122,12 @@ async fn run_with_titles(
             Err(error) => writer.fail(error),
         }
     }
+    // Individual writes commit during the pass. Notify readers once, including
+    // when cancellation or a later failure leaves some writes committed.
+    #[cfg(feature = "cloud")]
+    if std::mem::take(&mut writer.folder_counts_dirty) {
+        writer.io.folder_counts_changed();
+    }
     let mut records = Vec::new();
     let mut changed = Vec::new();
     let mut rejected = Vec::new();
@@ -1151,13 +1197,8 @@ fn spawn_live_hints(
                     continue;
                 };
                 let path = PathBuf::from(record.source_label);
-                if watch::source_path_allowed(&path) {
-                    logs.push(SessionLog {
-                        agent_type: agent,
-                        source: SessionSource::File(path),
-                        updated_at: record.updated_at_epoch,
-                        environment: DiscoveryEnvironment::Native,
-                    });
+                if let Some(log) = scoped::live_file_log(agent, path) {
+                    logs.push(log);
                 }
             }
             logs.extend(scoped::direct_live_logs(

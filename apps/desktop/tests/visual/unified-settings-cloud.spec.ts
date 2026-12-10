@@ -28,12 +28,7 @@ for (const theme of ["light", "dark"] as const) {
       "Personal",
       "Design Studio",
     ])
-    await expect(
-      sessionFolders.getByRole("switch", { name: "Scan antiburn locally" }),
-    ).toBeChecked()
-    await expect(
-      sessionFolders.getByRole("switch", { name: "Scan research-notes locally" }),
-    ).toBeChecked()
+    await expect(sessionFolders.getByRole("switch")).toHaveCount(0)
     const localOnly = sessionFolders.getByText("Sync unavailable", { exact: true })
     await expect(localOnly).toBeVisible()
     await expect(
@@ -234,7 +229,7 @@ test("a failed folder check shows a status and keeps retry at the list level", a
   await page.getByRole("tab", { name: "Sessions", exact: true }).click()
   const row = page
     .getByRole("listitem")
-    .filter({ has: page.getByRole("switch", { name: "Scan research-notes locally" }) })
+    .filter({ has: page.getByText("research-notes", { exact: true }) })
   await expect(row.getByText("Checking…")).toBeVisible()
   await page.evaluate(() =>
     window.dispatchEvent(
@@ -334,7 +329,6 @@ test("unified Settings truncates a long folder name and path", async ({ page }, 
   await expect(pathHead).toHaveCSS("text-overflow", "ellipsis")
   expect(await pathHead.evaluate((node) => node.scrollWidth > node.clientWidth)).toBe(true)
   await expect(path.locator(":scope > [aria-hidden]").last()).toHaveText(/working group$/)
-  await expect(row.getByRole("switch", { name: /^Scan Editorial notes/ })).toBeVisible()
   await expect(
     row.getByRole("combobox", { name: /^Sync destination for Editorial notes/ }),
   ).toHaveValue("fixture-personal")

@@ -1328,6 +1328,7 @@ async fn describe_trusts_precomputed_activity_instead_of_recomputing_it() {
             updated_at_epoch: Some(424_242),
             activity_source: "event".into(),
             activity_cursor: "sentinel-cursor".into(),
+            window_uncertain: false,
         },
     );
 
@@ -1338,7 +1339,6 @@ async fn describe_trusts_precomputed_activity_instead_of_recomputing_it() {
             ignored: &HashSet::new(),
             previous_records: &std::collections::HashMap::new(),
             precomputed: &precomputed,
-            include_non_repo_folders: false,
             probe_app: None,
             incremental: None,
         },
@@ -1728,6 +1728,7 @@ fn record(agent: &str, session_id: &str, updated_at: Option<i64>) -> SessionReco
         title_source: None,
         cwd: None,
         recorded_cwd: Some(String::new()),
+        project_root: None,
         surface: "cli".into(),
         updated_at_epoch: updated_at,
         activity_cursor: String::new(),
@@ -2185,7 +2186,7 @@ fn a_fresh_controller_reports_a_clean_initial_status() {
 async fn a_second_request_before_the_scheduler_wakes_is_coalesced() {
     let controller = ScanController::default();
     controller.request(ScanTrigger::SettingsTransition);
-    controller.request(ScanTrigger::RepositoryToggle);
+    controller.request(ScanTrigger::FolderAccessGranted);
 
     {
         let pending = controller
@@ -2430,8 +2431,6 @@ fn refreshes_repositories_is_false_only_for_the_tick_and_the_watcher_triggers() 
     let refreshing = [
         ScanTrigger::Launch,
         ScanTrigger::SettingsTransition,
-        ScanTrigger::RepositoryToggle,
-        ScanTrigger::ScanRootAdded,
         ScanTrigger::FolderAccessGranted,
         ScanTrigger::IndexCleared,
         ScanTrigger::ManualRescan,
@@ -2641,6 +2640,7 @@ fn record_for_facets(session_id: &str, title: Option<&str>, at: i64) -> SessionR
         title_source: title.map(|_| "vendor".to_string()),
         cwd: Some("/home/avery/code/widgets".into()),
         recorded_cwd: Some(String::new()),
+        project_root: None,
         surface: "cli".into(),
         updated_at_epoch: Some(at),
         activity_cursor: "cursor".into(),
@@ -3083,196 +3083,11 @@ fn assert_scheduler_source_contract(source: &str) {
 
 mod producers;
 
-fn git_init(dir: &std::path::Path) {
-    std::fs::create_dir_all(dir).expect("create repo dir");
-    let status = std::process::Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(dir)
-        .status()
-        .expect("run git init");
-    assert!(status.success());
-}
-
-/// A parent folder that holds one repository and one plain folder, plus a
-/// transcript that edits a file in each.
-fn folder_of_repos(dir: &std::path::Path) -> (std::path::PathBuf, SessionRecord) {
-    let workspace = dir.join("workspace");
-    git_init(&workspace.join("app"));
-    std::fs::create_dir_all(workspace.join("notes")).expect("create plain folder");
-    let transcript = dir.join("session.jsonl");
-    let line = |path: std::path::PathBuf| {
-        serde_json::json!({"input": {"file_path": path.to_string_lossy()}}).to_string()
-    };
-    std::fs::write(&transcript, line(workspace.join("app/README.md"))).expect("write transcript");
-    let mut session = record("claude", "folder-session", Some(1_000));
-    session.source_label = transcript.to_string_lossy().into_owned();
-    (workspace, session)
-}
-
-#[tokio::test]
-async fn repo_admission_uses_the_repository_that_holds_the_cwd() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (workspace, session) = folder_of_repos(dir.path());
-    let app = workspace.join("app");
-
-    let admission = repo_admission(&session, &app.to_string_lossy(), false).await;
-
-    let RepoAdmission::Repository(root) = admission else {
-        panic!("expected the CWD repository, got {admission:?}");
-    };
-    assert_eq!(
-        root.canonicalize().expect("canonical root"),
-        app.canonicalize().expect("canonical app")
-    );
-}
-
-#[tokio::test]
-async fn repo_admission_files_a_parent_folder_session_under_the_repo_it_touched() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (workspace, session) = folder_of_repos(dir.path());
-
-    let admission = repo_admission(&session, &workspace.to_string_lossy(), false).await;
-
-    let expected = workspace.join("app").canonicalize().expect("canonical app");
-    assert_eq!(admission, RepoAdmission::InferredRepository(expected));
-}
-
-#[tokio::test]
-async fn repo_admission_keeps_a_folder_without_git_only_when_the_setting_is_on() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (workspace, session) = folder_of_repos(dir.path());
-    let notes = workspace.join("notes").to_string_lossy().into_owned();
-
-    assert_eq!(
-        repo_admission(&session, &notes, false).await,
-        RepoAdmission::Rejected
-    );
-    assert_eq!(
-        repo_admission(&session, &notes, true).await,
-        RepoAdmission::Folder
-    );
-}
-
-#[tokio::test]
-async fn repo_admission_rejects_a_cwd_that_git_cannot_read() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (workspace, session) = folder_of_repos(dir.path());
-    let missing = workspace.join("deleted").to_string_lossy().into_owned();
-
-    // Git fails for a reason other than "not a git repository", so the
-    // setting does not keep the session as a folder.
-    assert_eq!(
-        repo_admission(&session, &missing, true).await,
-        RepoAdmission::Rejected
-    );
-}
-
-#[test]
-fn git_error_admission_holds_the_session_when_git_cannot_run() {
-    let error = anyhow::anyhow!("You have not agreed to the Xcode license agreements.");
-
-    assert_eq!(git_error_admission(&error, true), RepoAdmission::Rejected);
-    assert_eq!(
-        git_error_admission(&error, false),
-        RepoAdmission::GitUnavailable(
-            "You have not agreed to the Xcode license agreements.".into()
-        )
-    );
-}
-
-#[test]
-fn git_probe_uses_the_environment_of_the_cwd() {
-    // A WSL CWD probes WSL Git, so a working WSL Git with no native Git does
-    // not turn a repository error into a Git outage.
-    let wsl = git_probe_environment(std::path::Path::new(
-        r"\\wsl.localhost\Ubuntu\home\avery\app",
-    ));
-    assert!(matches!(
-        wsl,
-        DiscoveryEnvironment::Wsl { ref distribution, .. } if distribution == "Ubuntu"
-    ));
-
-    let native = git_probe_environment(std::path::Path::new("/home/avery/app"));
-    assert!(matches!(native, DiscoveryEnvironment::Native));
-}
-
-#[test]
-fn a_git_outage_holds_a_stored_session_instead_of_rejecting_it() {
-    let mut stored = record("claude", "stored-session", Some(1_000));
-    let mut fresh = record("claude", "fresh-session", Some(2_000));
-    let mut gate = GateCounts::default();
-    let mut rejected = Vec::new();
-    let mut git_hold = GitHold::default();
-
-    for (session, error) in [(&mut stored, "first error"), (&mut fresh, "second error")] {
-        let mut changed_record = true;
-        let flow = apply_repo_admission(
-            RepoAdmission::GitUnavailable(error.into()),
-            session,
-            &mut changed_record,
-            &mut gate,
-            &mut rejected,
-            &mut git_hold,
-        );
-        // `Break` keeps the record out of the rows that the pass writes.
-        assert_eq!(flow, ControlFlow::Break(()));
-    }
-
-    // The pass deletes only rejected rows, so the stored row stays.
-    assert!(rejected.is_empty());
-    assert_eq!(gate, GateCounts::default());
-    assert_eq!(
-        git_hold,
-        GitHold {
-            sessions: 2,
-            error: Some("first error".into()),
-        }
-    );
-}
-
-#[test]
-fn a_rejected_session_goes_to_the_rejected_rows() {
-    let mut session = record("claude", "no-repo-session", Some(1_000));
-    let mut changed_record = false;
-    let mut gate = GateCounts::default();
-    let mut rejected = Vec::new();
-    let mut git_hold = GitHold::default();
-
-    let flow = apply_repo_admission(
-        RepoAdmission::Rejected,
-        &mut session,
-        &mut changed_record,
-        &mut gate,
-        &mut rejected,
-        &mut git_hold,
-    );
-
-    assert_eq!(flow, ControlFlow::Break(()));
-    assert_eq!(rejected, vec![session.key.clone()]);
-    assert_eq!(gate.no_repo, 1);
-    assert_eq!(git_hold, GitHold::default());
-}
-
-#[tokio::test]
-async fn repo_admission_reads_only_file_transcripts() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (workspace, mut session) = folder_of_repos(dir.path());
-    session.source_kind = "providerDb".into();
-
-    assert_eq!(
-        repo_admission(&session, &workspace.to_string_lossy(), false).await,
-        RepoAdmission::Rejected
-    );
-}
-
 #[test]
 fn read_gate_counts_maps_exclusions_and_keeps_kept_separate() {
     let gate = GateCounts {
-        missing_cwd: 2,
         ignored: 3,
         subagent: 5,
-        no_repo: 7,
-        folder: 1,
     };
 
     let payload = read_gate_counts(&gate, 41);
@@ -3281,9 +3096,7 @@ fn read_gate_counts_maps_exclusions_and_keeps_kept_separate() {
         payload,
         ReadGateCounts {
             kept: 41,
-            outside_repository: 7,
             excluded: 3,
-            unreadable: 2,
         },
         "subagent is a companion count, never a gate exclusion reason"
     );
@@ -3312,7 +3125,6 @@ async fn the_read_total_shrinks_by_exactly_the_subagent_count_found() {
             ignored: &HashSet::new(),
             previous_records: &std::collections::HashMap::new(),
             precomputed: &std::collections::HashMap::new(),
-            include_non_repo_folders: false,
             probe_app: None,
             incremental: None,
         },
@@ -3378,7 +3190,6 @@ async fn a_full_pass_corrects_found_by_agent_to_what_the_read_stage_admits() {
             ignored: &HashSet::new(),
             previous_records: &std::collections::HashMap::new(),
             precomputed: &std::collections::HashMap::new(),
-            include_non_repo_folders: false,
             probe_app: None,
             incremental: None,
         },

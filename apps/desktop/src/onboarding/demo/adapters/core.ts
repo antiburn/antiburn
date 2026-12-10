@@ -64,7 +64,6 @@ const settings = {
   launchAtLogin: true,
   trayIconVisible: true,
   dockIconVisible: true,
-  includeNonRepoFolders: true,
   cloudUploadEnabled: false,
   autoUpdate: true,
   discoveryPaused: false,
@@ -531,15 +530,11 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
                 { agent: "cursor", sessions: 0, done: true },
               ],
         read: { completed: retainedSessions, total: retainedSessions },
-        gate: { kept: retainedSessions, outsideRepository: 0, excluded: 0, unreadable: 0 },
+        gate: { kept: retainedSessions, excluded: 0 },
       }
     }
     case "get_folder_permissions":
       return { deferred: [], granted: [], supported: false }
-    case "default_scan_roots":
-      return ["/Users/fixture/.codex", "/Users/fixture/.claude"]
-    case "list_scan_roots":
-      return ["/Users/fixture/projects"]
     case "list_repositories":
       return empty
         ? []

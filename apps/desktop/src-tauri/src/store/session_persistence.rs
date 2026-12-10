@@ -13,6 +13,7 @@ mod admission_tests {
             title: None,
             title_source: None,
             cwd: Some("/synthetic".into()),
+            project_root: None,
             recorded_cwd: Some(String::new()),
             surface: "cli".into(),
             updated_at_epoch: Some(1000),
@@ -163,11 +164,7 @@ mod admission_tests {
             .pending_source_fingerprint(&record.key)
             .unwrap()
             .unwrap();
-        store
-            .update_settings(|settings| {
-                settings.include_non_repo_folders = !settings.include_non_repo_folders;
-            })
-            .unwrap();
+        store.grant_dir("Documents").unwrap();
         assert!(
             !store
                 .complete_source_fingerprint(&pending, "stale-policy", 1000)
@@ -180,7 +177,7 @@ mod admission_tests {
         let guard = store
             .begin_session_write(&record.key, &record.source_label)
             .unwrap();
-        store.delete_session_if_current(&guard).unwrap();
+        store.delete_session_if_current(&guard, None).unwrap();
         store
             .upsert_sessions(std::slice::from_ref(&record), &["opencode"])
             .unwrap();
@@ -280,12 +277,25 @@ pub(super) fn upsert_sessions_locked(
     records: &[SessionRecord],
     evidence_agents: &[&str],
     source_confirmed: bool,
+    folder_evidence: Option<&folder_session_evidence::FolderSessionEvidence>,
+    checkout: Option<&model::PiCheckoutCheck>,
 ) -> Result<SessionUpsertResult> {
     let tx = connection.transaction()?;
     let mut incarnations = Vec::with_capacity(records.len());
     let now = crate::retention::unix_now();
     for record in records {
         let upserted = upsert_session_in(&tx, record)?;
+        if let Some(evidence) = folder_evidence {
+            folder_session_evidence::replace_in(&tx, &record.key, evidence)?;
+        }
+        if let Some(checkout) = checkout {
+            write_pi_checkout_check(
+                &tx,
+                &record.key,
+                upserted.previous_generation.is_none(),
+                checkout,
+            )?;
+        }
         let generation_increased = upserted
             .previous_generation
             .is_none_or(|previous| upserted.source_generation > previous);
@@ -300,6 +310,65 @@ pub(super) fn upsert_sessions_locked(
     }
     tx.commit()?;
     Ok((incarnations, revision_of(connection)))
+}
+
+fn write_pi_checkout_check(
+    connection: &Connection,
+    key: &SessionKey,
+    new_session: bool,
+    check: &model::PiCheckoutCheck,
+) -> Result<()> {
+    let keys = params![key.environment_key, key.agent, key.session_id];
+    match check {
+        model::PiCheckoutCheck::Deferred => {
+            connection.execute(
+                "INSERT OR IGNORE INTO pending_pi_checkout VALUES (?1, ?2, ?3)",
+                keys,
+            )?;
+        }
+        model::PiCheckoutCheck::Finished(observation) => {
+            let was_pending = connection.execute(
+                "DELETE FROM pending_pi_checkout
+                    WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3",
+                keys,
+            )? > 0;
+            if (new_session || was_pending)
+                && let Some(observation) = observation
+            {
+                connection.execute(
+                    "INSERT INTO session_checkout_observation
+                        (environment_key, agent, session_id, checkout_root, checkout_identity,
+                         main_root, fetch_origin, observed_at_epoch)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(environment_key, agent, session_id) DO NOTHING",
+                    params![
+                        key.environment_key,
+                        key.agent,
+                        key.session_id,
+                        observation.checkout_root,
+                        observation.checkout_identity,
+                        observation.main_root,
+                        observation.fetch_origin,
+                        observation.observed_at_epoch,
+                    ],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    /// Read the durable checkout marker for this session, independent of the grant prompt.
+    pub(crate) fn pi_checkout_pending(&self, key: &SessionKey) -> Result<bool> {
+        let connection = self.lock();
+        Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_pi_checkout
+                WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3)",
+            params![key.environment_key, key.agent, key.session_id],
+            |row| row.get(0),
+        )?)
+    }
 }
 
 fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<UpsertedSession> {
@@ -365,12 +434,12 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
              activity_cursor, activity_source, subagent_count,
              first_seen_at, last_seen_at, source_fingerprint, source_generation,
                incarnation, admission_revision, strict_fingerprint_pending, fingerprint_source_path,
-               source_format, recorded_cwd)
+               source_format, recorded_cwd, project_root)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
                  CASE WHEN ?7 IS NOT NULL THEN ?8 ELSE NULL END,
                  ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16,
                  CASE WHEN ?16 IS NOT NULL THEN 1 ELSE 0 END,
-                   ?17, ?18, CASE WHEN ?18 IS NOT NULL THEN 1 ELSE 0 END, ?19, ?20, ?21)
+                   ?17, ?18, CASE WHEN ?18 IS NOT NULL THEN 1 ELSE 0 END, ?19, ?20, ?21, ?22)
          ON CONFLICT(environment_key, agent, session_id) DO UPDATE SET
              source_kind = excluded.source_kind,
               source_label = excluded.source_label,
@@ -382,8 +451,10 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
                  WHEN session.title IS NOT NULL THEN session.title_source
                  ELSE NULL
              END,
-             cwd = COALESCE(excluded.cwd, session.cwd),
+             cwd = CASE WHEN excluded.recorded_cwd IS NOT NULL THEN excluded.cwd
+                        ELSE COALESCE(excluded.cwd, session.cwd) END,
              recorded_cwd = COALESCE(excluded.recorded_cwd, session.recorded_cwd),
+             project_root = excluded.project_root,
              surface = excluded.surface,
              updated_at_epoch = CASE
                  WHEN session.activity_source = 'event'
@@ -484,6 +555,7 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
             source_path,
             source_format,
             record.recorded_cwd,
+            record.project_root,
         ],
     )?;
 
@@ -751,6 +823,10 @@ pub(crate) fn apply_session_retention_in(
     now_epoch: i64,
 ) -> Result<usize> {
     let cutoff = now_epoch.saturating_sub(i64::from(retention_days).saturating_mul(86_400));
+    connection.execute(
+        "DELETE FROM excluded_session_group WHERE last_activity_epoch < ?1",
+        [cutoff],
+    )?;
     let mut statement = connection.prepare(
         "SELECT environment_key, agent, session_id
            FROM session
@@ -857,7 +933,7 @@ pub(super) const SESSION_SELECT_SQL: &str =
                          AND r.session_id = s.session_id
                          AND r.kind = 'forkParent'
                        LIMIT 1),
-                    s.source_fingerprint, s.recorded_cwd
+                    s.source_fingerprint, s.recorded_cwd, s.project_root
                FROM session s";
 
 pub(super) fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
@@ -881,6 +957,7 @@ pub(super) fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sess
         fork_parent_session_id: row.get(14)?,
         source_fingerprint: row.get(15)?,
         recorded_cwd: row.get(16)?,
+        project_root: row.get(17)?,
     })
 }
 

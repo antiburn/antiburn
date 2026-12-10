@@ -15,6 +15,7 @@ fn session(transcript: &Path, id: &str, last_activity: i64) -> SessionRecord {
         title_source: None,
         cwd: None,
         recorded_cwd: None,
+        project_root: None,
         surface: "cli".into(),
         updated_at_epoch: Some(last_activity),
         activity_cursor: String::new(),
@@ -23,6 +24,131 @@ fn session(transcript: &Path, id: &str, last_activity: i64) -> SessionRecord {
         fork_parent_session_id: None,
         source_fingerprint: None,
     }
+}
+
+#[tokio::test]
+async fn startup_imports_legacy_exclusions_for_missing_checkouts_before_indexing() {
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path().join("app");
+    let missing = directory.path().join("missing-project");
+    let linked = directory.path().join("missing-worktree");
+    let sibling = directory.path().join("missing-project-other");
+    let transcript = directory.path().join("session.jsonl");
+    std::fs::write(&transcript, "source still belongs to the provider").unwrap();
+    let store = Store::open(&data_dir).unwrap();
+    let now = unix_now();
+    let mut excluded = session(&transcript, "excluded-cwd", now);
+    excluded.cwd = Some(missing.join("src").to_string_lossy().into_owned());
+    let mut grouped = session(&transcript, "excluded-group", now);
+    grouped.cwd = Some(linked.to_string_lossy().into_owned());
+    grouped.project_root = Some(missing.to_string_lossy().into_owned());
+    let mut kept = session(&transcript, "sibling", now);
+    kept.cwd = Some(sibling.to_string_lossy().into_owned());
+    store
+        .upsert_sessions(
+            &[excluded.clone(), grouped.clone(), kept.clone()],
+            &["claude-code"],
+        )
+        .unwrap();
+    assert!(store.evidence(&grouped.key).unwrap().is_some());
+    antiburn_local::paths::ignored_paths::ignore_path(
+        store.state_dir(),
+        crate::scan::IGNORE_SCOPE,
+        missing.to_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    antiburn_local::paths::ignored_paths::ignore_path(
+        store.state_dir(),
+        "other-scope",
+        sibling.to_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(!missing.exists());
+    drop(store);
+
+    let store = open_store(data_dir.clone()).await.unwrap();
+    assert!(store.session(&excluded.key).unwrap().is_none());
+    assert!(store.session(&grouped.key).unwrap().is_none());
+    assert!(store.evidence(&grouped.key).unwrap().is_none());
+    assert!(store.session(&kept.key).unwrap().is_some());
+    assert_eq!(
+        std::fs::read_to_string(&transcript).unwrap(),
+        "source still belongs to the provider"
+    );
+    let legacy = antiburn_local::paths::ignored_paths::state_path(store.state_dir());
+    std::fs::remove_file(legacy).unwrap();
+    let policy = store.repository_policy_snapshot().unwrap();
+    assert!(policy.ignored_paths.contains(missing.to_str().unwrap()));
+    drop(store);
+    let reopened = open_store(data_dir).await.unwrap();
+    assert!(
+        reopened
+            .repository_policy_snapshot()
+            .unwrap()
+            .ignored_paths
+            .contains(missing.to_str().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn malformed_legacy_exclusions_do_not_block_startup_or_discard_saved_exclusions() {
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path().join("app");
+    let excluded_path = directory.path().join("excluded");
+    let store = Store::open(&data_dir).unwrap();
+    let paths = [excluded_path.to_string_lossy().into_owned()]
+        .into_iter()
+        .collect();
+    store.reconcile_ignored_sessions(&paths).unwrap();
+    let legacy = antiburn_local::paths::ignored_paths::state_path(store.state_dir());
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::write(&legacy, r#"{"orgs":"#).unwrap();
+    drop(store);
+
+    let store = open_store(data_dir).await.unwrap();
+    assert!(
+        store
+            .repository_policy_snapshot()
+            .unwrap()
+            .ignored_paths
+            .is_superset(&paths)
+    );
+    assert_eq!(std::fs::read_to_string(&legacy).unwrap(), r#"{"orgs":"#);
+}
+
+#[tokio::test]
+async fn restore_removes_an_imported_exclusion_from_the_index_and_legacy_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path().join("app");
+    let path = directory.path().join("excluded");
+    let path = path.to_str().unwrap();
+    let store = Store::open(&data_dir).unwrap();
+    antiburn_local::paths::ignored_paths::ignore_path(
+        store.state_dir(),
+        crate::scan::IGNORE_SCOPE,
+        path,
+    )
+    .await
+    .unwrap();
+    drop(store);
+
+    let store = open_store(data_dir.clone()).await.unwrap();
+    assert!(
+        crate::repositories::set_enabled(&store, &format!("session-folder:{path}"), true)
+            .await
+            .unwrap()
+    );
+    drop(store);
+    let reopened = open_store(data_dir).await.unwrap();
+    assert!(
+        !reopened
+            .repository_policy_snapshot()
+            .unwrap()
+            .ignored_paths
+            .contains(path)
+    );
 }
 
 #[tokio::test]
@@ -38,10 +164,6 @@ async fn startup_expires_legacy_forever_sessions_and_leaves_transcripts_on_disk(
     {
         let connection = store.lock();
         connection
-            .execute_batch("DROP TABLE opencode_legacy_database_key; DROP INDEX opencode_v2_selection_native_id;")
-            .unwrap();
-        connection.pragma_update(None, "user_version", 97).unwrap();
-        connection
             .execute(
                 "INSERT OR REPLACE INTO setting (key, value) VALUES ('sessionDataRetentionDays', ?1)",
                 [RETAIN_SESSION_DATA_FOREVER.to_string()],
@@ -52,6 +174,24 @@ async fn startup_expires_legacy_forever_sessions_and_leaves_transcripts_on_disk(
         .upsert_sessions(&[expired.clone(), recent.clone()], &["claude-code"])
         .unwrap();
     assert!(store.evidence(&expired.key).unwrap().is_some());
+    store
+        .lock()
+        .execute_batch(
+            "DROP TRIGGER IF EXISTS temp.activity_session_update;
+             DROP TRIGGER pending_pi_checkout_source_changed;
+             DROP TRIGGER session_checkout_source_changed;
+             DROP TRIGGER folder_session_source_changed;
+             DROP TABLE pending_pi_checkout;
+             DROP TABLE session_checkout_observation;
+             DROP TABLE folder_session_evidence;
+             DROP TABLE folder_session_revision;
+             DROP TABLE opencode_legacy_database_key;
+             DROP INDEX opencode_v2_selection_native_id;
+             DROP TABLE excluded_session_group;
+             ALTER TABLE session DROP COLUMN project_root;
+             PRAGMA user_version = 97;",
+        )
+        .unwrap();
     drop(store);
 
     let store = open_store(data_dir).await.unwrap();

@@ -1520,7 +1520,8 @@ impl RemediationController {
                 &finding.environment_key,
                 current_editor_platform(),
             )
-            && (finding.workspace_candidate().is_none() || project_root.is_some())
+            // A missing CWD cannot rule out workspace overrides in older attribution.
+            && project_root.is_some()
         {
             let Some(mut context) = config_context(
                 agent,

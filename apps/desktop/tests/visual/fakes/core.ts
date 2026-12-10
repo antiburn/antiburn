@@ -368,7 +368,6 @@ const nudge = {
 }
 
 let sidebarPreferences: Record<string, unknown> = {}
-let addedScanRoot: { path: string; enabled: boolean } | undefined
 
 function dataFor(command: string, args: Record<string, unknown> | undefined): unknown {
   const state = fixtureState()
@@ -399,7 +398,7 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     return Promise.reject(new Error("Fixture preview data failure"))
   const emptyFolders = new URLSearchParams(window.location.search).has("unifiedEmptyFolders")
   const folderStability = new URLSearchParams(window.location.search).has("folderStability")
-  if (emptyFolders && ["list_session_folders", "list_scan_roots"].includes(command)) return []
+  if (emptyFolders && command === "list_session_folders") return []
   switch (command) {
     case "get_agent_integrations":
       return []
@@ -806,23 +805,13 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
                 { agent: "cursor", sessions: 0, done: true },
               ],
         read: { completed: retainedSessions, total: retainedSessions },
-        gate: { kept: retainedSessions, outsideRepository: 0, excluded: 0, unreadable: 0 },
+        gate: { kept: retainedSessions, excluded: 0 },
       }
     }
     case "get_folder_permissions":
       return { deferred: [], granted: [], supported: false }
-    case "default_scan_roots":
-      return ["/Users/fixture/.codex", "/Users/fixture/.claude"]
-    case "add_scan_root":
-      if (folderStability && typeof args?.path === "string")
-        addedScanRoot = { path: args.path, enabled: true }
-      return addedScanRoot ? [addedScanRoot] : []
     case "list_scan_roots":
-    case "set_scan_root_enabled":
-      return [
-        { path: "/Users/fixture/projects", enabled: true },
-        ...(addedScanRoot ? [addedScanRoot] : []),
-      ]
+      return []
     case "list_session_folders":
     case "list_repositories":
       if (command === "list_session_folders" && hasUnifiedSettingsFixture()) {

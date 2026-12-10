@@ -73,7 +73,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   dockIconVisible: true,
   autoUpdate: true,
   discoveryPaused: false,
-  includeNonRepoFolders: true,
   cloudUploadEnabled: false,
   notificationsEnabled: true,
   notifyUpdateAvailable: true,
@@ -867,15 +866,6 @@ export async function listRepositories(): Promise<RepositoryItemPayload[]> {
   return invoke<RepositoryItemPayload[]>("list_repositories")
 }
 
-/** Include or ignore one repository, returning the refreshed list. */
-export async function setRepositoryEnabled(
-  key: string,
-  enabled: boolean,
-): Promise<RepositoryItemPayload[]> {
-  if (!hasShell()) return []
-  return invoke<RepositoryItemPayload[]>("set_repository_enabled", { key, enabled })
-}
-
 /** Re-derive the repository list from what is on disk right now. */
 export async function refreshRepositories(): Promise<RepositoryItemPayload[]> {
   if (!hasShell()) return []
@@ -884,7 +874,35 @@ export async function refreshRepositories(): Promise<RepositoryItemPayload[]> {
 
 export async function listSessionFolders(): Promise<RepositoryItemPayload[]> {
   if (!hasShell()) return []
-  return (await invoke<RepositoryItemPayload[]>("list_session_folders")) ?? []
+  const folders = await invoke<RepositoryItemPayload[]>("list_session_folders")
+  if (
+    !Array.isArray(folders) ||
+    folders.some((folder) => {
+      if (!folder || typeof folder.key !== "string" || typeof folder.enabled !== "boolean")
+        return true
+      const {
+        repoRoot,
+        suspectedPath,
+        repoName,
+        fullName,
+        wslDistro,
+        sessionCount,
+        worktreeCount,
+      } = folder
+      return (
+        typeof (repoRoot ?? suspectedPath ?? fullName) !== "string" ||
+        [repoRoot, suspectedPath, repoName, fullName, wslDistro].some(
+          (value) => value != null && typeof value !== "string",
+        ) ||
+        [sessionCount, worktreeCount].some(
+          (value) => value != null && typeof value !== "number",
+        )
+      )
+    })
+  ) {
+    throw new Error("Could not read session folders.")
+  }
+  return folders
 }
 
 export interface ScanRootItem {
@@ -892,26 +910,37 @@ export interface ScanRootItem {
   enabled: boolean
 }
 
-async function scanRootCommand(command: string, args?: Record<string, unknown>) {
+/** Read saved search locations, including disabled ones. */
+export async function listScanRoots(): Promise<ScanRootItem[]> {
   if (!hasShell()) return []
-  const roots = await invoke<(ScanRootItem | string)[]>(command, args)
-  return roots.map((root) => (typeof root === "string" ? { path: root, enabled: true } : root))
+  const roots = await invoke<ScanRootItem[]>("list_scan_roots")
+  if (
+    !Array.isArray(roots) ||
+    roots.some(
+      (root) => !root || typeof root.path !== "string" || typeof root.enabled !== "boolean",
+    )
+  ) {
+    throw new Error("Could not read scan roots.")
+  }
+  return roots
 }
 
-export function listScanRoots() {
-  return scanRootCommand("list_scan_roots")
+export async function setRepositoryEnabled(key: string, enabled: boolean): Promise<void> {
+  if (!hasShell()) return
+  return invoke<void>("set_repository_enabled", { key, enabled })
 }
 
-export function addScanRoot(path: string) {
-  return scanRootCommand("add_scan_root", { path })
+export async function setScanRootEnabled(
+  path: string,
+  enabled: boolean,
+): Promise<ScanRootItem[]> {
+  if (!hasShell()) return []
+  return invoke<ScanRootItem[]>("set_scan_root_enabled", { path, enabled })
 }
 
-export function removeScanRoot(path: string) {
-  return scanRootCommand("remove_scan_root", { path })
-}
-
-export function setScanRootEnabled(path: string, enabled: boolean) {
-  return scanRootCommand("set_scan_root_enabled", { path, enabled })
+export async function removeScanRoot(path: string): Promise<ScanRootItem[]> {
+  if (!hasShell()) return []
+  return invoke<ScanRootItem[]>("remove_scan_root", { path })
 }
 
 /** Open the project directory through the native file manager. */

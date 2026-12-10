@@ -21,6 +21,7 @@ pub(super) fn v2_session(store: &Store, id: &str) -> SessionRecord {
         title_source: None,
         cwd: Some("/workspace/demo".into()),
         recorded_cwd: Some(String::new()),
+        project_root: None,
         surface: "cli".into(),
         updated_at_epoch: Some(100),
         activity_cursor: String::new(),

@@ -330,13 +330,14 @@ fn publication_config_attribution_with_grants(
     let Some(session) = store.session(key)? else {
         return Ok(PublicationConfigAttribution::default());
     };
-    let workspace_candidate = session.cwd.as_deref().map(Path::new);
-    let workspace =
-        workspace_candidate.and_then(|path| trusted_workspace(store, path).ok().flatten());
+    let Some(workspace_candidate) = session.cwd.as_deref().map(Path::new) else {
+        return Ok(PublicationConfigAttribution::default());
+    };
+    let workspace = trusted_workspace(store, workspace_candidate).ok().flatten();
     let Some(mut context) = config_context(
         agent,
         home,
-        workspace_candidate,
+        Some(workspace_candidate),
         workspace.as_deref(),
         granted,
     ) else {

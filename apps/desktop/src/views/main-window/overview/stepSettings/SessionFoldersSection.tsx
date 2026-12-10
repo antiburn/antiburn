@@ -1,5 +1,5 @@
 import { confirm } from "@tauri-apps/plugin-dialog"
-import { Folder, FolderPlus, Trash2 } from "lucide-react"
+import { Folder } from "lucide-react"
 import { useRef, useState } from "react"
 
 import { MiddleTruncatedPath } from "../../../../components/presentation/MiddleTruncatedPath"
@@ -7,7 +7,6 @@ import { Tooltip } from "../../../../components/presentation/Tooltip"
 import { WslOriginBadge } from "../../../../components/presentation/WslOriginBadge"
 import { Card } from "../../../../components/ui/Card"
 import { PushButton } from "../../../../components/ui/PushButton"
-import { ToggleSwitch } from "../../../../components/ui/ToggleSwitch"
 import {
   cloudDisplayPath,
   cloudFolderLocalOnlyReason,
@@ -36,8 +35,8 @@ import {
   savedFolderSyncFoundCount,
   workspaceProgressPolicies,
 } from "../../../settings/CloudDestinationSyncStatus"
-import { SettingsSectionGroup, SettingsToggleRow } from "../../../settings/SettingsSearchRows"
-import type { SourcesSession, SourcesSnapshot } from "./SourcesSession"
+import { SettingsSectionGroup } from "../../../settings/SettingsSearchRows"
+import type { SourcesSnapshot } from "./SourcesSession"
 
 function localGroup(item: LocalRepositoryItem): CloudProjectGroup {
   return {
@@ -115,12 +114,9 @@ const identityClass = "flex min-w-0 grow basis-48 items-start gap-3"
 
 type SessionFoldersProps = {
   id: string
-  sources: SourcesSession
   local: SourcesSnapshot
   cloud: CloudSession
   value: CloudViewSnapshot | null
-  includeNonRepoFolders: boolean
-  onIncludeNonRepoFoldersChange: (enabled: boolean) => void
 }
 
 function folderAccount(value: CloudViewSnapshot | null) {
@@ -139,33 +135,7 @@ function folderAccount(value: CloudViewSnapshot | null) {
 
 /** Reset folder edits when the signed-in account or device grant changes. */
 export function SessionFoldersSection(props: SessionFoldersProps) {
-  const pendingScans = useRef(new Set<string>())
-  const [scanPending, setScanPending] = useState(new Set<string>())
-  const scanWrites = useRef(Promise.resolve())
-
-  async function runScan(key: string, change: () => Promise<void>) {
-    if (pendingScans.current.has(key)) return
-    pendingScans.current.add(key)
-    setScanPending(new Set(pendingScans.current))
-    // Scan writes return the full list. Apply them in order.
-    const result = scanWrites.current.then(change)
-    scanWrites.current = result.catch(() => {})
-    try {
-      await result
-    } finally {
-      pendingScans.current.delete(key)
-      setScanPending(new Set(pendingScans.current))
-    }
-  }
-
-  return (
-    <AccountSessionFolders
-      key={folderAccount(props.value)}
-      scanPending={scanPending}
-      runScan={runScan}
-      {...props}
-    />
-  )
+  return <AccountSessionFolders key={folderAccount(props.value)} {...props} />
 }
 
 type FolderAction = {
@@ -177,20 +147,7 @@ type FolderAction = {
 const savedFolderKey = (destination: string, groupId: string) =>
   `saved:${destination}:${groupId}`
 
-function AccountSessionFolders({
-  id,
-  sources,
-  local,
-  cloud,
-  value,
-  includeNonRepoFolders,
-  onIncludeNonRepoFoldersChange,
-  scanPending,
-  runScan,
-}: SessionFoldersProps & {
-  scanPending: ReadonlySet<string>
-  runScan: (key: string, change: () => Promise<void>) => Promise<void>
-}) {
+function AccountSessionFolders({ id, local, cloud, value }: SessionFoldersProps) {
   const pendingActions = useRef(new Set<string>())
   const folderList = useRef<HTMLUListElement>(null)
   const [actions, setActions] = useState(new Map<string, FolderAction>())
@@ -232,7 +189,7 @@ function AccountSessionFolders({
   })
   const order = new Map(rowOrder.map(({ key }, index) => [key, index]))
   const rows = projectRows(
-    local.repositories.filter((item) => includeNonRepoFolders || item.isRepository !== false),
+    local.repositories,
     available,
     displayedGroupKeys,
     displayedLocalKeys,
@@ -455,17 +412,13 @@ function AccountSessionFolders({
       id={id}
       role="group"
       aria-label="Session folders"
-      trailing={
-        <PushButton className="gap-1.5" onClick={() => void sources.locate()}>
-          <FolderPlus size={14} aria-hidden />
-          Add a folder…
-        </PushButton>
-      }
     >
       <p className="px-1 type-footnote text-label-secondary">
         {personal
-          ? "Add folders, turn local scanning on or off, and choose where to sync."
-          : "Choose where Antiburn looks for sessions and which folders it scans."}
+          ? "Choose where to sync sessions for each folder."
+          : value?.cloud.status === "signed_in"
+            ? "Folder sync choices require a Personal workspace."
+            : "Connect to Antiburn Cloud to sync sessions."}
       </p>
       <Card divided={false}>
         <ul ref={folderList} aria-label="Session folders" className="divide-y divide-separator">
@@ -473,9 +426,9 @@ function AccountSessionFolders({
             const descriptionId = `${id}-${encodeURIComponent(key)}`
             const statusId = `${descriptionId}-sync-status`
             const availableLocal = items.filter((item) => item.status !== "not_cloned")
-            const scanningAny = availableLocal.some((item) => item.enabled)
-            const scanningSome = scanningAny && availableLocal.some((item) => !item.enabled)
-            const scanStateId = `${descriptionId}-scan-state`
+            const locallyExcluded =
+              items.some((item) => !item.enabled) &&
+              availableLocal.every((item) => !item.enabled)
             const exact =
               !discovered && localPaths.has(group.path)
                 ? exactByPath.get(group.path)
@@ -506,13 +459,15 @@ function AccountSessionFolders({
               ? cloud.settingsFolderDestinations(group.id)
               : (exact?.map(({ destination }) => destination) ?? [])
             const eligible =
+              !locallyExcluded &&
               !!projects?.loaded &&
               !!group.captureSupported &&
               !group.discoveryStale &&
               group.groupingComplete !== false
             const incomplete = group.discoveryStale || incompletePaths.has(group.path)
-            const unavailableReason =
-              value?.cloud.setupError === cloudCaptureUnsupported
+            const unavailableReason = locallyExcluded
+              ? "Local scanning is off. See Saved scan settings."
+              : value?.cloud.setupError === cloudCaptureUnsupported
                 ? cloudCaptureUnsupported
                 : !value?.cloud.captureEnabled && !value?.cloud.setupError
                   ? "Cloud capture is unavailable on this device."
@@ -528,7 +483,7 @@ function AccountSessionFolders({
               !!savedTarget ||
               choicePending ||
               eligible ||
-              (projects?.loaded && group.previouslyEligible)
+              (!locallyExcluded && projects?.loaded && group.previouslyEligible)
             const folderCheckFailed =
               canCheckFolder &&
               !eligible &&
@@ -552,11 +507,6 @@ function AccountSessionFolders({
                 <div className={actionClass}>
                   {items.some((item) => item.wslDistro) && (
                     <WslOriginBadge distro={items[0]?.wslDistro} />
-                  )}
-                  {scanningSome && (
-                    <span id={scanStateId} className="type-footnote text-label-secondary">
-                      Some folders scanned
-                    </span>
                   )}
                   {personal && (
                     <div className={syncColumnClass}>
@@ -584,7 +534,7 @@ function AccountSessionFolders({
                               (!!value && !teamFoldersToConfirm(value, workspace.id)),
                           )}
                           choicePending={choicePending}
-                          disableWorkspaceOptions={!canStageDestination}
+                          disableWorkspaceOptions={!canStageDestination || locallyExcluded}
                           disableOffOption={!!exactSaved && !exactSaved.revision}
                           forceWorkspacePicker
                           onSelect={(selected, workspace) => {
@@ -632,41 +582,6 @@ function AccountSessionFolders({
                       )}
                     </div>
                   )}
-                  {availableLocal.length ? (
-                    <Tooltip label="Include this folder in local session scanning. Turning it off removes its locally indexed sessions.">
-                      <span className="inline-flex">
-                        <ToggleSwitch
-                          aria-label={`Scan ${group.name} locally`}
-                          aria-describedby={
-                            scanningSome ? `${descriptionId} ${scanStateId}` : descriptionId
-                          }
-                          checked={scanningAny && !scanningSome}
-                          disabled={scanPending.has(key)}
-                          onCheckedChange={(enabled) =>
-                            void runScan(key, () =>
-                              sources.toggleRepositories(
-                                availableLocal.filter((item) => item.enabled !== enabled),
-                                enabled,
-                              ),
-                            )
-                          }
-                        />
-                      </span>
-                    </Tooltip>
-                  ) : items.length ? (
-                    <PushButton onClick={() => void sources.locate()}>Locate…</PushButton>
-                  ) : !includeNonRepoFolders && group.isRepository === false ? null : (
-                    <Tooltip label="This folder has not been indexed on this device.">
-                      <span className="inline-flex">
-                        <ToggleSwitch
-                          aria-label={`Scan ${group.name} locally`}
-                          checked={false}
-                          onCheckedChange={() => {}}
-                          disabled
-                        />
-                      </span>
-                    </Tooltip>
-                  )}
                 </div>
                 {hasError && (
                   <p
@@ -683,58 +598,6 @@ function AccountSessionFolders({
                         : "Could not save. Try again."}
                   </p>
                 )}
-              </li>
-            )
-          })}
-          {local.scanRoots.map(({ path, enabled }) => {
-            const name = path.split(/[\\/]/).filter(Boolean).at(-1) ?? path
-            const key = `root:${path}`
-            return (
-              <li key={key} className={rowClass}>
-                <div className={identityClass}>
-                  <Folder size={20} aria-hidden className="shrink-0 text-label-secondary" />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <div className="min-w-0 truncate type-callout font-medium" title={name}>
-                        {name}
-                      </div>
-                      <span className="max-w-[50%] min-w-0 truncate rounded-full bg-surface-card px-1.5 type-footnote text-label-secondary">
-                        Added by you
-                      </span>
-                    </div>
-                    <div className="flex min-w-0 items-center gap-1 overflow-hidden type-footnote text-label-secondary">
-                      <MiddleTruncatedPath
-                        path={path}
-                        displayPath={cloudDisplayPath(path, value?.homeDirectory)}
-                      />
-                    </div>
-                  </div>
-                </div>
-                <div className={actionClass}>
-                  <Tooltip label="Remove folder">
-                    <button
-                      type="button"
-                      aria-label={`Remove folder ${path}`}
-                      className="ui-push-button w-[var(--control-height-regular)] shrink-0 px-0 disabled:opacity-50"
-                      disabled={scanPending.has(key)}
-                      onClick={() => void runScan(key, () => sources.removeRoot(path))}
-                    >
-                      <Trash2 size={14} aria-hidden />
-                    </button>
-                  </Tooltip>
-                  <Tooltip label="Search this location for sessions.">
-                    <span className="inline-flex">
-                      <ToggleSwitch
-                        aria-label={`Scan search location ${path}`}
-                        checked={enabled}
-                        disabled={scanPending.has(key)}
-                        onCheckedChange={(next) =>
-                          void runScan(key, () => sources.toggleRoot(path, next))
-                        }
-                      />
-                    </span>
-                  </Tooltip>
-                </div>
               </li>
             )
           })}
@@ -796,7 +659,7 @@ function AccountSessionFolders({
             Sync status unavailable
           </p>
         )}
-        {rows.length === 0 && local.scanRoots.length === 0 && remaining.length === 0 && (
+        {rows.length === 0 && remaining.length === 0 && (
           <div className="flex flex-wrap items-center gap-2 px-3 py-2">
             <p role="status" className="type-footnote text-label-secondary">
               {local.scanning || discoveryChecking
@@ -826,8 +689,7 @@ function AccountSessionFolders({
               )}
           </div>
         )}
-        {(projects?.hasMore ||
-          (canRetryCheck && !!(rows.length || local.scanRoots.length || remaining.length))) && (
+        {(projects?.hasMore || (canRetryCheck && !!(rows.length || remaining.length))) && (
           <div className="border-t border-separator px-3 py-2">
             <button
               className="ui-push-button"
@@ -852,19 +714,6 @@ function AccountSessionFolders({
             </button>
           </div>
         )}
-        {local.folderError && (
-          <p role="alert" className="px-3 py-2 type-footnote text-label">
-            {local.folderError}
-          </p>
-        )}
-      </Card>
-      <Card>
-        <SettingsToggleRow
-          searchId="sourceNonRepoFolders"
-          description="Counts sessions started in a folder that isn’t a repository. Burn checks still need a repository."
-          checked={includeNonRepoFolders}
-          onChange={onIncludeNonRepoFoldersChange}
-        />
       </Card>
     </SettingsSectionGroup>
   )

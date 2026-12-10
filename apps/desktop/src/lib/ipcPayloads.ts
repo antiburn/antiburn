@@ -65,11 +65,6 @@ export interface AppSettings {
    * everything already indexed stays browsable.
    */
   discoveryPaused: boolean
-  /**
-   * Whether the scan keeps sessions whose working directory is not in a Git
-   * repository. Off keeps the repository-only scan gate.
-   */
-  includeNonRepoFolders: boolean
   /** Stores Cloud intent; this build does not upload sessions. */
   cloudUploadEnabled: boolean
   /**
@@ -294,25 +289,10 @@ interface ReadProgress {
   total: number
 }
 
-/**
- * How the read stage's repository gate resolved every session it read.
- * Mirrors Rust `ReadGateCounts`.
- *
- * A sub-agent transcript is not counted here — it is excluded from
- * {@link ReadProgress.total} instead. A session the gate keeps under a
- * folder (`includeNonRepoFolders` on) counts in `kept`, not as an exclusion.
- */
+/** Top-level sessions kept or explicitly excluded in the read stage. */
 interface ReadGateCounts {
-  /** Sessions the gate kept: in a repository, or in a folder when
-   *  `includeNonRepoFolders` is on. */
   kept: number
-  /** The working directory is outside every repository, and
-   *  `includeNonRepoFolders` is off. */
-  outsideRepository: number
-  /** The working directory is in a folder the reader excluded. */
   excluded: number
-  /** The working directory is missing, or could not be read. */
-  unreadable: number
 }
 
 /** What a scan is doing, or last did. Mirrors Rust `ScanStatus`. */

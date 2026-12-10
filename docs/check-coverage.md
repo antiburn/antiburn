@@ -1071,19 +1071,20 @@ signals do not authorize a finding, a clean result, remediation, or historical
 spend attribution; all check-specific route and API requirements below remain
 unchanged. See [`session-lifecycle-events.md`](session-lifecycle-events.md#scoped-sweep-evidence).
 
-Burn checks use sessions admitted by the session scan gate. Usable transcript
-data remains indexable when project access is deferred, including when "Include
-folders without git" is off. A deferred project is unresolved; it is not a
-verified non-repository folder. Explicitly ignored paths remain excluded.
-Accessible projects still use Git admission and the non-repository preference.
-Project inference checks each candidate before filesystem access.
+Burn Checks use indexed sessions. The scan can index usable transcript data
+when Git, the working directory, or project access is unavailable. Explicitly
+ignored paths remain excluded. Project inference checks each candidate before
+filesystem access.
 
 A deferred project does not supply current resource inventory or a remediation
-target. Transcript-supported findings can remain available, but unavailable
-project evidence cannot establish a clean result. When "Include folders without
-git" is on, an accessible non-repository session likewise has limited resource
-inventory and no repository remediation target. A recorded grant is application
-policy, not proof of current operating-system permission.
+target. Transcript-supported findings can remain available. A clean result
+still needs the project evidence its check requires. A session in an accessible
+non-repository folder has limited resource inventory and no repository
+remediation target. A remembered repository group does not prove current
+project access. Without a working directory, a session finding can still offer
+a prompt. A saved global config target cannot authorize Auto Fix because
+the editor cannot check for workspace overrides. A recorded grant is
+application policy and does not prove current operating-system permission.
 
 No current session reader proves a full historical resource inventory. The
 legacy per-session M/B/K rules deny `Clean`, even when a nested observed-resource

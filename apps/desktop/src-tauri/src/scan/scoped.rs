@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use antiburn_local::discovery::{Explorers, SessionLog, SessionSource, WatchRoot};
 use antiburn_local::model::AgentKind;
@@ -309,6 +309,7 @@ fn all_agent_roots(home: &Path) -> Vec<(AgentKind, WatchRoot)> {
 }
 
 /// Read new native JSONL transcripts without waiting for agent discovery.
+/// Pi and Codex use the agent probe so their layout and state checks run first.
 pub(super) fn direct_live_logs(
     paths: &[PathBuf],
     home: &Path,
@@ -331,20 +332,34 @@ pub(super) fn direct_live_logs(
                 return None;
             }
             let agent = owning_agent(path, &roots)?;
-            if !matches!(
-                agent,
-                AgentKind::Claude | AgentKind::Codex | AgentKind::Pi | AgentKind::OpenCode
-            ) {
+            if !matches!(agent, AgentKind::Claude | AgentKind::OpenCode) {
                 return None;
             }
-            Some(SessionLog {
-                agent_type: agent,
-                source: SessionSource::File(path.clone()),
-                updated_at: None,
-                environment: DiscoveryEnvironment::Native,
-            })
+            live_file_log(agent, path.clone())
         })
         .collect()
+}
+
+/// Stat one allowed, regular source file on a blocking thread. Its current
+/// modification time bounds activity when the transcript has no usable time.
+pub(super) fn live_file_log(agent: AgentKind, path: PathBuf) -> Option<SessionLog> {
+    if (agent == AgentKind::Claude
+        && antiburn_local::discovery::agents::claude::is_audit_log(&path))
+        || !super::watch::source_path_allowed(&path)
+    {
+        return None;
+    }
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let updated_at = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(SessionLog {
+        agent_type: agent,
+        source: SessionSource::File(path),
+        updated_at: Some(i64::try_from(updated_at.as_secs()).ok()?),
+        environment: DiscoveryEnvironment::Native,
+    })
 }
 
 /// Tracks the last admitted run per session and per agent, so the scheduler
@@ -572,6 +587,8 @@ async fn refresh_sessions_locked(
         error: None,
         outcomes: HashMap::new(),
         list_changed: false,
+        #[cfg(feature = "cloud")]
+        folder_counts_dirty: false,
     };
     let described = super::owner::refresh_logs(app, logs, &mut incremental).await?;
     incremental.finish()?;
@@ -608,21 +625,13 @@ fn targeted_sessions(
             continue;
         };
         let path = PathBuf::from(&record.source_label);
-        if !super::watch::source_path_allowed(&path) {
-            continue;
-        }
-        if !path.exists() {
+        let Some(log) = live_file_log(agent, path) else {
             // The tick's full pass evicts a session whose source vanished;
             // a targeted refresh only skips it.
             ::tracing::debug!(event = "scan_targeted_source_missing", source_label = %record.source_label);
             continue;
-        }
-        logs.push(SessionLog {
-            agent_type: agent,
-            source: SessionSource::File(path),
-            updated_at: record.updated_at_epoch,
-            environment: DiscoveryEnvironment::Native,
-        });
+        };
+        logs.push(log);
         previous_records.insert(key, record);
     }
     Ok((write_fence, previous_records, logs))
@@ -653,6 +662,54 @@ mod tests {
         assert!(!has_opencode_database_change(&[PathBuf::from(
             "/home/user/.local/share/opencode/storage/session.json"
         ),]));
+    }
+
+    #[test]
+    fn new_pi_and_codex_paths_require_the_agent_probe() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let paths = [
+            home.join(".pi/agent/sessions/project/a.jsonl"),
+            home.join(".pi/agent/sessions/project/deep/b.jsonl"),
+            home.join(".codex/sessions/2026/01/01/rollout-child.jsonl"),
+        ];
+        for path in &paths {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "{}\n").unwrap();
+        }
+        let work = classify_burst(&paths, &home, &|_| HashMap::new());
+        assert_eq!(
+            work.agents,
+            BTreeSet::from([AgentKind::Pi, AgentKind::Codex])
+        );
+        assert!(direct_live_logs(&paths, &home, &work.sessions).is_empty());
+    }
+
+    #[test]
+    fn direct_source_uses_current_file_modification_time() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let path = home.join(".claude/projects/project/session.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(42)),
+        )
+        .unwrap();
+        let logs = direct_live_logs(&[path], &home, &BTreeSet::new());
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].updated_at, Some(42));
+    }
+
+    #[test]
+    fn claude_audit_logs_cannot_enter_through_a_file_hint() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().canonicalize().unwrap();
+        let audit = home.join(".claude/projects/project/Audit1.jsonl");
+        std::fs::create_dir_all(audit.parent().unwrap()).unwrap();
+        std::fs::write(&audit, "{}\n").unwrap();
+        assert!(direct_live_logs(std::slice::from_ref(&audit), &home, &BTreeSet::new()).is_empty());
+        assert!(live_file_log(AgentKind::Claude, audit).is_none());
     }
 
     fn lookup_for(
