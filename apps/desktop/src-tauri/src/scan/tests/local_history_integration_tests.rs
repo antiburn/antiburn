@@ -256,7 +256,7 @@ async fn scan_keeps_an_exclusion_proved_after_the_initial_purge() {
     let excluded = HashSet::from([main.to_str().unwrap().to_owned()]);
     assert_eq!(store.reconcile_ignored_sessions(&excluded).unwrap(), 0);
 
-    std::fs::write(&git_file, binding).unwrap();
+    std::fs::write(&git_file, &binding).unwrap();
     index(&store, &home, vec![log.clone()], now).await;
     index(&store, &home, vec![claude.clone()], now).await;
     assert!(store.session(&key).unwrap().is_none());
@@ -271,6 +271,22 @@ async fn scan_keeps_an_exclusion_proved_after_the_initial_purge() {
         repo_root_identity(&main)
     );
 
+    // Older indexes saved the inferred CWD in the exclusion.
+    assert_eq!(
+        store
+            .lock()
+            .execute(
+                "UPDATE excluded_session_group SET cwd = ?1
+                  WHERE environment_key = 'native' AND agent = ?2 AND session_id = ?3",
+                [checkout.to_str().unwrap(), AgentKind::Claude.slug(), id],
+            )
+            .unwrap(),
+        1
+    );
+    std::fs::remove_file(&git_file).unwrap();
+    index(&store, &home, vec![claude.clone()], now).await;
+    assert!(store.session(&claude_key).unwrap().is_none());
+    std::fs::write(&git_file, &binding).unwrap();
     git(
         &main,
         &["worktree", "remove", "--force", checkout.to_str().unwrap()],
