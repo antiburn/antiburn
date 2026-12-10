@@ -644,7 +644,8 @@ fn native_v2_claim_rejects_a_replacement_that_was_restored_after_sqlite_opened_i
 #[test]
 fn native_large_inactive_v2_history_does_not_exhaust_the_metadata_query_budget() {
     let directory = tempfile::tempdir().unwrap();
-    let connection = pinned_mixed_db(&directory.path().join("opencode.db"));
+    let path = directory.path().join("opencode.db");
+    let connection = pinned_mixed_db(&path);
     connection
         .execute_batch(
             "WITH RECURSIVE numbers(n) AS (
@@ -654,7 +655,7 @@ fn native_large_inactive_v2_history_does_not_exhaust_the_metadata_query_budget()
         )
         .unwrap();
     assert!(matches!(
-        query_recent_db_session_sources(directory.path(), 1_800_000_000),
+        query_recent_db_session_sources_without_deadline(&path, 1_800_000_000),
         DbSourceRead::Ready(logs) if logs.is_empty()
     ));
     connection
@@ -663,7 +664,11 @@ fn native_large_inactive_v2_history_does_not_exhaust_the_metadata_query_budget()
             [],
         )
         .unwrap();
-    let logs = recent_db_session_logs(directory.path(), 1_800_000_000);
+    let logs = match query_recent_db_session_sources_without_deadline(&path, 1_800_000_000) {
+        DbSourceRead::Ready(logs) => logs,
+        DbSourceRead::Failed(stage) => panic!("database discovery failed at {stage}"),
+        _ => panic!("expected a supported database"),
+    };
     assert_eq!(logs.len(), 1);
     assert!(matches!(&logs[0].source, SessionSource::ProviderDb {
         session_id, source_format: Some(SourceFormat::OpenCodeSqliteV2), ..
