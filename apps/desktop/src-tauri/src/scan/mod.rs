@@ -112,7 +112,7 @@ use crate::analysis;
 use crate::dto::{AgentFoundCount, ReadGateCounts, ReadProgress, ScanPhase, ScanStatus};
 use crate::repositories;
 use crate::session_lifecycle::{self, AnonymousCover, AnonymousGen};
-use crate::storage_health::{self, checked_scan_storage, sqlite_contention};
+use crate::storage_health::{self, StorageOperation, sqlite_contention};
 use crate::store::selected_source::OPENCODE_DATABASE_CURSOR_PREFIX;
 use crate::store::{
     SessionActivityKey, SessionCommitOutcome, SessionKey, SessionRecord, SessionWriteGuard, Store,
@@ -417,13 +417,17 @@ pub struct ScanController {
     /// One refresh bit per agent whose evidence reader rejected a stale claim.
     /// This stays separate from the coalesced one-shot trigger.
     source_refreshes: Mutex<SourceRefreshQueue>,
-    /// One batch of folder observations a scan could not publish.
-    pending_project_deferrals: Mutex<Option<Arc<owner::PendingProjectDeferrals>>>,
-    project_deferral_retry_due: Mutex<Option<tokio::time::Instant>>,
+    /// The folder batch and deadline exist together until publication ends.
+    pending_project_deferrals: Mutex<Option<ProjectDeferralRetry>>,
     /// Set once the first current-window pass finishes.
     first_current_pass_done: AtomicBool,
     /// A previous owner stopped before it could release all fingerprint claims.
     fingerprint_claims_interrupted: AtomicBool,
+}
+
+struct ProjectDeferralRetry {
+    batch: Arc<owner::PendingProjectDeferrals>,
+    due: tokio::time::Instant,
 }
 
 #[derive(Default)]
@@ -544,33 +548,25 @@ impl ScanController {
         }
     }
 
-    fn project_deferral_retry_due(&self) -> Option<tokio::time::Instant> {
-        *self
-            .project_deferral_retry_due
+    fn pending_project_deferrals(&self) -> std::sync::MutexGuard<'_, Option<ProjectDeferralRetry>> {
+        self.pending_project_deferrals
             .lock()
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    fn set_project_deferral_retry(&self, due: Option<tokio::time::Instant>) {
-        let mut pending = self
-            .project_deferral_retry_due
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if *pending != due {
-            *pending = due;
-            self.kick.notify_one();
-        }
+    fn project_deferral_retry_due(&self) -> Option<tokio::time::Instant> {
+        self.pending_project_deferrals()
+            .as_ref()
+            .map(|retry| retry.due)
     }
 
-    fn schedule_project_deferral_retry(&self) {
-        let due = tokio::time::Instant::now() + STORAGE_RETRY_DELAY;
-        let mut pending = self
-            .project_deferral_retry_due
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if pending.is_none_or(|current| current > due) {
-            *pending = Some(due);
-            self.kick.notify_one();
+    /// Wait for the active scan without changing a future deadline it set.
+    fn postpone_due_project_deferral_retry(&self) {
+        let now = tokio::time::Instant::now();
+        if let Some(retry) = self.pending_project_deferrals().as_mut()
+            && retry.due <= now
+        {
+            retry.due = now + scoped::SCOPED_RETRY;
         }
     }
 
@@ -864,9 +860,7 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
             if matches!(woke, Wake::ProjectDeferralRetry) {
                 match owner::replay_project_deferrals(&app).await {
                     Ok(true) => {}
-                    Ok(false) => controller.set_project_deferral_retry(Some(
-                        tokio::time::Instant::now() + scoped::SCOPED_RETRY,
-                    )),
+                    Ok(false) => controller.postpone_due_project_deferral_retry(),
                     Err(error) => {
                         ::tracing::warn!(event = "scan_folder_deferral_replay_failed", error = %error)
                     }
@@ -1559,8 +1553,8 @@ async fn pass(
                     store.record_scan_totals(&totals, || io.cancelled())
                 })
                 .await;
-            if checked_scan_storage(app, "The scan results", saved)? {
-                storage_health::note_ok(app);
+            if storage_health::checked(app, StorageOperation::ScanResults, saved)? {
+                storage_health::note_ok(app, StorageOperation::ScanResults);
             }
         }
     }
@@ -1791,6 +1785,7 @@ fn facets_between(
 
 /// What one scan pass learned: rows for the index, and previously indexable
 /// transcripts the sub-agent gate now refuses.
+#[derive(Default)]
 struct Described {
     records: Vec<SessionRecord>,
     rejected: Vec<SessionKey>,
@@ -1816,6 +1811,7 @@ enum AdmissionIo {
         reports: Arc<Mutex<Vec<session_lifecycle::Observation>>>,
         now: Arc<std::sync::atomic::AtomicI64>,
         cancel_after_report: bool,
+        storage_app: Option<AppHandle<tauri::test::MockRuntime>>,
     },
 }
 
@@ -1870,17 +1866,29 @@ impl AdmissionIo {
         }
     }
 
-    fn checked<T>(&self, result: anyhow::Result<T>) -> anyhow::Result<T> {
+    fn checked<T>(
+        &self,
+        operation: StorageOperation,
+        result: anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         match self {
-            Self::App(app, _) => checked_scan_storage(app, "The session index", result),
+            Self::App(app, _) => storage_health::checked(app, operation, result),
             #[cfg(test)]
-            Self::Test { .. } => result,
+            Self::Test { storage_app, .. } => match storage_app {
+                Some(app) => storage_health::checked(app, operation, result),
+                None => result,
+            },
         }
     }
 
-    fn note_written(&self) {
+    fn note_written(&self, operation: StorageOperation) {
         match self {
-            Self::App(app, _) => storage_health::note_ok(app),
+            Self::App(app, _) => storage_health::note_ok(app, operation),
+            #[cfg(test)]
+            Self::Test {
+                storage_app: Some(app),
+                ..
+            } => storage_health::note_ok(app, operation),
             #[cfg(test)]
             Self::Test { .. } => {}
         }
@@ -2149,7 +2157,10 @@ impl IncrementalAdmission<'_> {
             }
             None => Ok(None),
         };
-        let folder_evidence = match self.io.checked(folder_evidence) {
+        let folder_evidence = match self
+            .io
+            .checked(StorageOperation::SessionIndex, folder_evidence)
+        {
             Ok(evidence) => evidence,
             Err(error) => {
                 self.fail(error);
@@ -2175,7 +2186,7 @@ impl IncrementalAdmission<'_> {
                     store.accept_session_if_current(&write_guard)
                 })
                 .await;
-            return match self.io.checked(accepted) {
+            return match self.io.checked(StorageOperation::SessionIndex, accepted) {
                 Ok(true) => {
                     self.outcomes.insert(
                         record.key.clone(),
@@ -2257,14 +2268,15 @@ impl IncrementalAdmission<'_> {
                 .updated_at_epoch
                 .map(|at| unix_now().saturating_sub(at).max(0))
         );
-        let (membership_added, outcome) = match self.io.checked(committed) {
-            Ok(Some(result)) => result,
-            Ok(None) => return None,
-            Err(error) => {
-                self.fail(error);
-                return None;
-            }
-        };
+        let (membership_added, outcome) =
+            match self.io.checked(StorageOperation::SessionIndex, committed) {
+                Ok(Some(result)) => result,
+                Ok(None) => return None,
+                Err(error) => {
+                    self.fail(error);
+                    return None;
+                }
+            };
         let SessionCommitOutcome::Upserted((incarnations, revision)) = outcome else {
             ::tracing::warn!(
                 event = "scan_incremental_commit_stale",
@@ -2272,7 +2284,7 @@ impl IncrementalAdmission<'_> {
             );
             return None;
         };
-        self.io.note_written();
+        self.io.note_written(StorageOperation::SessionIndex);
         #[cfg(feature = "cloud")]
         {
             self.folder_counts_dirty |= checked_folder_evidence;
@@ -2329,10 +2341,10 @@ impl IncrementalAdmission<'_> {
                     .map(Some)
             })
             .await;
-        match self.io.checked(deleted) {
+        match self.io.checked(StorageOperation::SessionIndex, deleted) {
             Ok(Some(SessionCommitOutcome::Deleted(removed))) => {
-                self.io.note_written();
                 if let Some((incarnation, revision)) = removed {
+                    self.io.note_written(StorageOperation::SessionIndex);
                     self.list_changed = true;
                     self.io.wake_workers();
                     self.io

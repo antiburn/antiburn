@@ -80,7 +80,7 @@ describe("attentionBanners", () => {
     expect(banner?.message).toContain("could not write to its local database")
   })
 
-  it("puts storage first: everything else is downstream of it", () => {
+  it("shows the storage warning before the repository warning", () => {
     const banners = attentionBanners({
       repositories: [repository("widgets", "permission_denied")],
       storage: { failing: true, message: "The session index could not be written: disk full" },

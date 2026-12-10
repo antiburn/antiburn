@@ -70,6 +70,7 @@ use crate::dto::{
     LiveUsageMeter, LiveUsageResetCredits, LiveUsageSourceError, LiveUsageSummary,
     LiveUsageSupport, LiveUsageWindow,
 };
+use crate::storage_health::{self, StorageOperation};
 
 /// Whether a failed check keeps the last reading. Matches
 /// `liveFailureIsRecoverable` in `lib/presentation/liveUsage.ts`.
@@ -426,13 +427,12 @@ pub fn summarize_collected(
         );
     }
     if let Some(store) = store {
-        let result = store.record_provider_usage_snapshots(&collected.snapshots);
+        let result = store.save_provider_usage_snapshots(&collected.snapshots);
         if let Some(app) = storage_app {
-            if let Ok(changed_periods) =
-                crate::storage_health::checked(app, "Provider usage history", result)
-            {
-                if !changed_periods.is_empty() {
-                    crate::storage_health::note_ok(app);
+            let operation = StorageOperation::ProviderUsageHistory;
+            if let Ok(saved) = storage_health::checked(app, operation, result) {
+                if saved.wrote_observation {
+                    storage_health::note_ok(app, operation);
                 }
                 crate::usage_alerts::learn_limit_factors(app, store);
             }

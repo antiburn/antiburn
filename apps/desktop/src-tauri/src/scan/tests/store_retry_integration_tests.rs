@@ -38,6 +38,7 @@ async fn a_busy_session_write_recovers_after_an_earlier_session_commits() {
             reports: reports.clone(),
             now: Arc::new(AtomicI64::new(1_000)),
             cancel_after_report: false,
+            storage_app: None,
         },
         store: &store,
         previous_records: HashMap::new(),
@@ -53,6 +54,8 @@ async fn a_busy_session_write_recovers_after_an_earlier_session_commits() {
 
     let database = database_path(data.path());
     let fixture_store = store.clone();
+    let write_rolled_back = Arc::new(Notify::new());
+    let rollback_signal = write_rolled_back.clone();
     let (blocker, second, second_guard) = spawn_blocking(move || {
         let second = record("claude-code", "second", Some(1_001));
         let guard = fixture_store
@@ -60,6 +63,9 @@ async fn a_busy_session_write_recovers_after_an_earlier_session_commits() {
             .unwrap();
         let blocker = Connection::open(database).unwrap();
         blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        fixture_store
+            .lock()
+            .rollback_hook(Some(move || rollback_signal.notify_one()));
         (blocker, second, Arc::new(guard))
     })
     .await
@@ -67,19 +73,29 @@ async fn a_busy_session_write_recovers_after_an_earlier_session_commits() {
 
     let events = crate::trace_capture::LogCapture::default();
     let capture = tracing::subscriber::set_default(events.clone());
-    let (saved, ()) = tokio::join!(admission.commit(&second_guard, &second, true), async move {
-        // The paused clock advances only after the blocking write returns.
-        // Release the lock before the first retry starts.
-        tokio::time::sleep(BACKOFF[0] / 2).await;
+    let saved = {
+        let mut save = std::pin::pin!(admission.commit(&second_guard, &second, true));
+        // Wait for the failed write to roll back before releasing the writer lock.
+        tokio::select! {
+            biased;
+            () = write_rolled_back.notified() => {}
+            result = &mut save => panic!("session write finished before rollback: {result}"),
+        }
         spawn_blocking(move || blocker.execute_batch("ROLLBACK").unwrap())
             .await
             .unwrap();
-    });
+        save.await
+    };
     drop(capture);
     assert!(saved);
     let recoveries = events.events("scan_store_recovered");
     assert_eq!(recoveries.len(), 1);
     assert_eq!(recoveries[0].fields["stage"], "\"save_session\"");
+    assert_eq!(
+        recoveries[0].fields["sqlite_code"],
+        ffi::SQLITE_BUSY.to_string()
+    );
+    assert_eq!(recoveries[0].fields["retries"], "1");
     admission.finish().unwrap();
     spawn_blocking(move || {
         assert!(store.session(&first.key).unwrap().is_some());

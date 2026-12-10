@@ -345,18 +345,15 @@ export interface InsightsBacklog {
   active: boolean
 }
 
-/**
- * Whether the local database is still accepting writes. Mirrors Rust
- * `StorageHealthStatus`.
- *
- * A store that has stopped accepting writes looks exactly like a quiet machine
- * from the outside — the list keeps rendering, it just stops changing — so the
- * shell reports it and the popover surfaces it.
- */
+/** The active local database warning. Mirrors Rust `StorageHealthStatus`. */
 export interface StorageHealthPayload {
   failing: boolean
   /** What failed, in the store's own words. Present only while `failing`. */
   message: string | null
+  operation?:
+    "sessionIndex" | "folderPermissions" | "scanResults" | "providerUsageHistory" | null
+  /** Increases when the reported warning changes. An omitted revision counts as zero. */
+  revision?: number
 }
 
 /** One state in the update lifecycle. Mirrors Rust `UpdateStatus`. */

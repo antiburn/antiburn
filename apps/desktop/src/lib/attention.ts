@@ -25,9 +25,11 @@ import type { SettingsPane } from "./settingsPanes"
 /** Which problem a banner describes. Doubles as its dismissal key. */
 export type AttentionKind = "storage" | "sourceAccess"
 
-/** What pressing a banner's action does. `openSettingsPane` opens the
- *  Settings window on that pane. */
-type AttentionAction = { kind: "openSettingsPane"; pane: SettingsPane } | { kind: "rescan" }
+/** What pressing a banner's action does. */
+type AttentionAction =
+  | { kind: "openSettingsPane"; pane: SettingsPane }
+  | { kind: "rescan" }
+  | { kind: "refreshUsage" }
 
 export interface AttentionBanner {
   id: AttentionKind
@@ -57,14 +59,17 @@ export interface AttentionInput {
 export function attentionBanners({ repositories, storage }: AttentionInput): AttentionBanner[] {
   const banners: AttentionBanner[] = []
 
-  // Storage first: when nothing can be written, every other problem is
-  // downstream of this one.
   if (storage.failing) {
+    const providerUsageFailed = storage.operation === "providerUsageHistory"
+    const message = storage.message ?? "Antiburn could not write to its local database"
+    const sessionIndexFailed = storage.operation == null || storage.operation === "sessionIndex"
     banners.push({
       id: "storage",
-      message: `${storage.message ?? "antiburn could not write to its local database"}. Nothing already indexed is lost, but new sessions are not being recorded.`,
+      message: sessionIndexFailed
+        ? `${message}. Nothing already indexed is lost, but new sessions are not being recorded.`
+        : message,
       actionLabel: "Retry",
-      action: { kind: "rescan" },
+      action: { kind: providerUsageFailed ? "refreshUsage" : "rescan" },
       dismissLabel: "Dismiss the storage warning",
     })
   }

@@ -27,6 +27,7 @@ fn admission_writer(store: &Store, now: i64) -> IncrementalAdmission<'_> {
             reports: Arc::new(Mutex::new(Vec::new())),
             now: Arc::new(AtomicI64::new(now)),
             cancel_after_report: false,
+            storage_app: None,
         },
         store,
         previous_records: store.session_records().unwrap(),

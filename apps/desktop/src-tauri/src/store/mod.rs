@@ -1501,35 +1501,42 @@ impl Store {
         expected_generation: u64,
         changes: HashMap<SessionKey, (Incarnation, Option<DeferredProtectedPath>)>,
     ) -> Result<RepositoryPolicyPublishOutcome> {
-        self.publish_session_project_deferrals_if_current(expected_generation, changes, || true)?
+        self.publish_session_project_deferrals_if_current(expected_generation, &changes, || true)?
+            .map(|(outcome, _)| outcome)
             .context("test folder publication must not be cancelled")
     }
 
     /// Check scan ownership under the store lock before publishing folder observations.
     /// The transaction also checks the repository policy and session incarnations.
+    /// The second result reports whether the transaction wrote folder observations.
     pub(crate) fn publish_session_project_deferrals_if_current(
         &self,
         expected_generation: u64,
-        changes: HashMap<SessionKey, (Incarnation, Option<DeferredProtectedPath>)>,
+        changes: &HashMap<SessionKey, (Incarnation, Option<DeferredProtectedPath>)>,
         is_current: impl FnOnce() -> bool,
-    ) -> Result<Option<RepositoryPolicyPublishOutcome>> {
+    ) -> Result<Option<(RepositoryPolicyPublishOutcome, bool)>> {
         let mut connection = self.lock();
         if !is_current() {
             return Ok(None);
         }
         let tx = connection.transaction()?;
         if read_repository_policy_generation(&tx)? != expected_generation {
-            return Ok(Some(RepositoryPolicyPublishOutcome::Superseded));
+            return Ok(Some((RepositoryPolicyPublishOutcome::Superseded, false)));
         }
+        let mut wrote_observations = false;
         if !changes.is_empty() {
             let mut observations = ProjectDeferrals::read(&tx)?.unwrap_or_default();
             if observations.update_sessions(changes) {
                 observations.reconcile(&tx)?;
                 observations.write(&tx)?;
+                wrote_observations = true;
             }
         }
         tx.commit()?;
-        Ok(Some(RepositoryPolicyPublishOutcome::Published))
+        Ok(Some((
+            RepositoryPolicyPublishOutcome::Published,
+            wrote_observations,
+        )))
     }
 
     /// The protected directories the last pass declined to read.

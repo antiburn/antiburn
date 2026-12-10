@@ -197,11 +197,17 @@ export function PopoverView() {
                 message={banner.message}
                 actionLabel={banner.actionLabel}
                 onAction={() => {
-                  if (banner.action.kind === "rescan") {
-                    void session.rescan()
-                    return
+                  switch (banner.action.kind) {
+                    case "rescan":
+                      void session.rescan()
+                      break
+                    case "refreshUsage":
+                      void session.refreshUsage()
+                      break
+                    case "openSettingsPane":
+                      void openSettingsWindow(banner.action.pane)
+                      break
                   }
-                  void openSettingsWindow(banner.action.pane)
                 }}
                 onDismiss={() => session.dismissBanner(banner.id)}
                 dismissLabel={banner.dismissLabel}

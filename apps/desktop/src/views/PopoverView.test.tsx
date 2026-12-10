@@ -1,7 +1,8 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { PopoverView } from "./PopoverView"
+import type { StorageHealthPayload } from "../lib/ipc"
 import * as SnoozedBurnChecks from "../lib/snoozedBurnChecks"
 
 /**
@@ -1142,21 +1143,47 @@ describe("PopoverView — attention banners", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument()
   })
 
-  it("surfaces a storage failure with a retry that runs a scan", async () => {
+  it.each(["sessionIndex", "scanResults"] as const)(
+    "retries a %s storage failure with a scan",
+    async (operation) => {
+      mockCommands({
+        get_storage_health: {
+          failing: true,
+          operation,
+          message: "The scan could not save data: disk full",
+        },
+      })
+      render(<PopoverView />)
+
+      const banner = await screen.findByRole("status")
+      expect(banner).toHaveTextContent(/disk full/)
+      if (operation === "sessionIndex") {
+        expect(banner).toHaveTextContent(/Nothing already indexed is lost/)
+      }
+
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+      await waitFor(() => expect(invoke).toHaveBeenCalledWith("scan_now"))
+    },
+  )
+
+  it("shows the provider usage warning and retries it with a usage refresh", async () => {
+    const message = "Provider usage history could not be saved. Free some disk space and retry"
     mockCommands({
-      get_storage_health: {
-        failing: true,
-        message: "The session index could not be written: disk full",
-      },
+      get_storage_health: { failing: true, operation: "providerUsageHistory", message },
     })
     render(<PopoverView />)
 
-    const banner = await screen.findByRole("status")
-    expect(banner).toHaveTextContent(/disk full/)
-    expect(banner).toHaveTextContent(/Nothing already indexed is lost/)
+    expect(within(await screen.findByRole("status")).getByText(message)).toBeVisible()
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("refresh_live_usage", expect.anything()),
+    )
+    invoke.mockClear()
 
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("scan_now"))
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+    })
+    expect(invoke).toHaveBeenCalledWith("refresh_live_usage", expect.anything())
+    expect(invoke).not.toHaveBeenCalledWith("scan_now")
   })
 
   it("takes the storage banner away when the shell reports a recovery", async () => {
@@ -1196,6 +1223,67 @@ describe("PopoverView — attention banners", () => {
     })
 
     expect(await screen.findByRole("status")).toHaveTextContent(/database is locked/)
+  })
+
+  it("keeps the same warning dismissed and shows a different active warning", async () => {
+    const warning: StorageHealthPayload = {
+      failing: true,
+      operation: "sessionIndex",
+      message: "The session index could not be saved",
+      revision: 1,
+    }
+    mockCommands({ get_storage_health: warning })
+    render(<PopoverView />)
+
+    await screen.findByRole("status")
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss the storage warning" }))
+    emit("storage:health", warning)
+    expect(screen.queryByRole("status")).not.toBeInTheDocument()
+
+    // A recovery can arrive out of order. A later revision is a new warning.
+    emit("storage:health", { ...warning, revision: 3 })
+    expect(screen.getByRole("status")).toHaveTextContent("The session index could not be saved")
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss the storage warning" }))
+
+    emit("storage:health", {
+      failing: true,
+      operation: "providerUsageHistory",
+      message: "Provider usage history could not be saved",
+      revision: 4,
+    })
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Provider usage history could not be saved",
+    )
+  })
+
+  it("ignores older storage health reads and events", async () => {
+    let resolveInitialHealth!: (storage: StorageHealthPayload) => void
+    const initialHealth = new Promise<StorageHealthPayload>((resolve) => {
+      resolveInitialHealth = resolve
+    })
+    mockCommands({ get_storage_health: initialHealth })
+    render(<PopoverView />)
+
+    const warning: StorageHealthPayload = {
+      failing: true,
+      operation: "providerUsageHistory",
+      message: "Provider usage history could not be saved",
+      revision: 3,
+    }
+    emit("storage:health", warning)
+    await act(async () => {
+      resolveInitialHealth({ ...HEALTHY_STORAGE, revision: 1 })
+    })
+    await screen.findByText("Wire the tray popover")
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Provider usage history could not be saved",
+    )
+
+    emit("storage:health", { ...HEALTHY_STORAGE, revision: 2 })
+    emit("storage:health", HEALTHY_STORAGE)
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Provider usage history could not be saved",
+    )
   })
 })
 
