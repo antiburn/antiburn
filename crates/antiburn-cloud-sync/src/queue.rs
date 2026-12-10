@@ -648,10 +648,19 @@ impl Queue {
     }
 
     pub(crate) async fn release(&self, capture_id: &str) -> Result<()> {
-        self.update(
-            capture_id,
-            "UPDATE sync_deliveries SET spool_released = 1 WHERE capture_id = ?1 AND state = 'accepted'",
-        )
+        let capture_id = capture_id.to_owned();
+        self.write(move |tx| {
+            expect_one(tx.execute(
+                "UPDATE sync_deliveries SET spool_released = 1
+                 WHERE capture_id = ?1 AND state = 'accepted'",
+                [&capture_id],
+            )?)?;
+            tx.execute(
+                "DELETE FROM sync_finalization_replays WHERE capture_id = ?1",
+                [&capture_id],
+            )?;
+            Ok(())
+        })
         .await
     }
 

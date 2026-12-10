@@ -462,6 +462,7 @@ impl<T: TransportFactory> Worker<T> {
                 Ok(true) => {
                     result = claim.replay_finalization(reason, &mut transport);
                 }
+                // Cloud can finish a prior submission without another replay.
                 Ok(false) => {}
                 Err(error) => return Ok(Outcome::QueueFailed(error)),
             }

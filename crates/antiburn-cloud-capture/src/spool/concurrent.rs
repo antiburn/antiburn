@@ -120,8 +120,9 @@ impl SpoolClaim {
     }
 
     /// Freeze the selected source or retry its exact empty reservation. The
-    /// caller checks live authority and the original source version first. The
-    /// checkpoint runs after the spool saves the request and before dispatch.
+    /// caller checks live authority and the original source version first.
+    /// The transport must supply a complete [`Transport::reservation_request`].
+    /// The checkpoint runs after the spool saves the request and before dispatch.
     pub fn capture(
         &mut self,
         candidate: &Candidate,
