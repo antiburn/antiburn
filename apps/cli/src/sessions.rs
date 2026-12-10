@@ -69,6 +69,16 @@ impl SessionMatch {
                 cloud.workspace_id,
                 cloud.revision
             );
+            if let Some((kind, message_id, part_id)) = cloud.evidence_target() {
+                let _ = write!(text, "  Match: {}", safe_text(kind));
+                if let Some(id) = message_id {
+                    let _ = write!(text, " · message {}", safe_text(id));
+                }
+                if let Some(id) = part_id {
+                    let _ = write!(text, " · part {}", safe_text(id));
+                }
+                text.push('\n');
+            }
         }
     }
 }
@@ -308,6 +318,8 @@ pub(crate) async fn get(args: GetArgs, config: Config) -> Result<SessionOutput, 
         workspace,
         #[cfg(feature = "cloud")]
         matched_revision,
+        #[cfg(feature = "cloud")]
+            evidence: _,
         json,
     } = args;
     let response = match source {
@@ -321,13 +333,7 @@ pub(crate) async fn get(args: GetArgs, config: Config) -> Result<SessionOutput, 
             }
             let client = cloud_client(&config).await?;
             let workspace_id = workspace.unwrap_or_else(|| client.workspace_id());
-            let doc = cloud::get(&session_id, workspace_id, client).await?;
-            if let Some(expected) = matched_revision
-                && doc.cloud_revision() != Some(expected)
-            {
-                return Err("the matched revision changed; read the current document again without --matched-revision and locate the evidence before citing it".into());
-            }
-            doc
+            cloud::get(&session_id, workspace_id, matched_revision, client).await?
         }
     };
     Ok(SessionOutput {

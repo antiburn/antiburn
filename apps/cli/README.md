@@ -314,6 +314,7 @@ Cloud-only read. All supplied filters must match.
 | `--repo`, `--pr` | Sessions with a visible link to the repository or pull request. For example, `example/widgets` or `example/widgets#42`. |
 | `--parent-session-id` | Direct children of the readable session UUID. |
 | `--author-id`, `--author-name`, `--author-email` | Sessions recorded by one author. Use only one selector. |
+| `--tool`, `--outcome`, `--event-from`, `--event-before` | Recorded tool calls or events. The outcome is a fixed code, such as `failed`, `rate_limit`, or `context_compacted`. When combined, all filters must match the same call or event. |
 
 Time filters take RFC 3339 timestamps. A name or email needs access to the
 Team directory. The CLI resolves it to an exact account ID and sends no
@@ -326,14 +327,32 @@ On `session_query_unavailable`, use a Cloud version that supports flat
 queries. Keep filters and cursors together. Restart at the first page if
 the service rejects an old cursor.
 
-Open the result in its workspace and check its revision:
+Open a search match in its workspace. For a transcript match, use the
+revision and the message or part ID from the match target:
 
 ```sh
-antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' --matched-revision '<revision>' --json
+antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' \
+  --matched-revision '<revision>' --message-id '<message_id>' --part-id '<part_id>' --json
 ```
 
-If the revision changed, read the current document without `--matched-revision`,
-locate the evidence again, and cite the revision in that document.
+A title or author match identifies the summary. It does not identify a transcript
+passage. Use `--evidence` to page through the public evidence view. Pass its
+`continuation` to `--continuation` for the next page of that revision. Keep
+the same workspace and session. Omit the message and part selectors on a
+continuation. Also omit `--matched-revision`: the continuation pins the revision.
+A part ID requires its message ID. Use `--full`, or omit evidence options,
+for the full public document. The CLI never substitutes the full document for
+a requested evidence page.
+
+Evidence JSON puts public values in `content.document`. Use `content.ranges`
+to place array slices at the stated indices. Use `content.fragments` for large
+values. Join a field's fragments by byte offset and parse a JSON fragment
+only after you have the complete value. On the first targeted page, `events`
+reports the proved calls or events and their coverage.
+
+On `revision_changed`, read the current document without `--matched-revision`.
+Locate the evidence again and cite the current revision. If the evidence is
+missing or no longer readable, the CLI reports an error without returning content.
 
 Both sources return the same JSON envelope: `schema_version`, `source`,
 `session_id`, and `document`. A local read also returns `environment_key`.

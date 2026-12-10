@@ -158,6 +158,8 @@ fn local_document(
         environment_key: Some(environment_key),
         revision: None,
         stale: None,
+        #[cfg(feature = "cloud")]
+        summary: None,
         document: Document {
             version: SCHEMA_VERSION,
             header: Header {

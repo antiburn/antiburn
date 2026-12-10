@@ -16,7 +16,7 @@ use super::{CloudClient, Endpoint, MAX_PAGE_BYTES, members, read_body};
 
 impl SessionFilters {
     /// Keep URL and JSON selector names in step with the continuation flags.
-    pub(crate) fn selectors(&self) -> [(&'static str, Option<&str>); 7] {
+    pub(crate) fn selectors(&self) -> [(&'static str, Option<&str>); 11] {
         [
             ("active_from", self.active_from.as_deref()),
             ("active_before", self.active_before.as_deref()),
@@ -25,6 +25,10 @@ impl SessionFilters {
             ("agent", self.agent.as_deref()),
             ("repository", self.repo.as_deref()),
             ("pull_request", self.pr.as_deref()),
+            ("tool", self.tool.as_deref()),
+            ("outcome", self.outcome.as_deref()),
+            ("event_from", self.event_from.as_deref()),
+            ("event_before", self.event_before.as_deref()),
         ]
     }
 
@@ -96,8 +100,26 @@ struct Author {
 
 #[derive(Clone, Deserialize, Serialize)]
 struct TextMatch {
-    field: String,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    turn_ref: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<MatchTarget>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct MatchTarget {
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    part_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     turn_ref: Option<String>,
 }
 
@@ -237,6 +259,15 @@ fn read_present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 impl CloudSession {
     pub(super) fn source_key(&self) -> Option<&str> {
         self.source_key.as_ref()?.as_deref()
+    }
+
+    pub(crate) fn evidence_target(&self) -> Option<(&str, Option<&str>, Option<&str>)> {
+        let target = self.text_match.as_ref()?.as_ref()?.target.as_ref()?;
+        Some((
+            &target.kind,
+            target.message_id.as_deref(),
+            target.part_id.as_deref(),
+        ))
     }
 }
 

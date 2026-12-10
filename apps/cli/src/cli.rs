@@ -154,6 +154,18 @@ pub(crate) struct SessionFilters {
     /// Keep direct children of this readable session UUID.
     #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "UUID", value_parser = parse_workspace)]
     pub(crate) parent_session_id: Option<uuid::Uuid>,
+    /// Keep sessions with recorded evidence for this tool.
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_parser = parse_selector)]
+    pub(crate) tool: Option<String>,
+    /// Keep sessions with this recorded tool or event outcome.
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_parser = ["succeeded", "failed", "cancelled", "unknown", "rate_limit", "usage_limit", "overload", "context_compacted"])]
+    pub(crate) outcome: Option<String>,
+    /// Keep events recorded at or after this RFC 3339 time.
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "TIME", value_parser = parse_rfc3339)]
+    pub(crate) event_from: Option<String>,
+    /// Keep events recorded before this RFC 3339 time.
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "TIME", value_parser = parse_rfc3339)]
+    pub(crate) event_before: Option<String>,
 }
 
 #[cfg(feature = "cloud")]
@@ -205,11 +217,45 @@ pub struct GetArgs {
     pub(crate) workspace: Option<uuid::Uuid>,
     /// Check the current Cloud document against the revision returned by search.
     #[cfg(feature = "cloud")]
-    #[arg(long, hide = HIDE_CLOUD_HELP)]
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_parser = parse_workspace)]
     pub(crate) matched_revision: Option<uuid::Uuid>,
+    #[cfg(feature = "cloud")]
+    #[command(flatten)]
+    pub(crate) evidence: EvidenceArgs,
     /// Print structured JSON instead of a text summary.
     #[arg(long)]
     pub(crate) json: bool,
+}
+
+/// Select public Cloud evidence or keep the full-document read.
+#[cfg(feature = "cloud")]
+#[derive(Debug, Args)]
+pub(crate) struct EvidenceArgs {
+    /// Read a bounded page of public evidence.
+    #[arg(long, hide = HIDE_CLOUD_HELP, conflicts_with = "full")]
+    pub(crate) evidence: bool,
+    /// Read the complete public document. This is the default.
+    #[arg(long, hide = HIDE_CLOUD_HELP)]
+    pub(crate) full: bool,
+    /// Read a message ID from the cited publication.
+    #[arg(long, hide = HIDE_CLOUD_HELP, conflicts_with_all = ["full", "continuation"], requires = "matched_revision", value_parser = parse_evidence_id)]
+    pub(crate) message_id: Option<String>,
+    /// Read a part ID from the cited publication.
+    #[arg(long, hide = HIDE_CLOUD_HELP, conflicts_with_all = ["full", "continuation"], requires_all = ["matched_revision", "message_id"], value_parser = parse_evidence_id)]
+    pub(crate) part_id: Option<String>,
+    /// Continue an evidence page using its opaque continuation.
+    #[arg(long, hide = HIDE_CLOUD_HELP, conflicts_with_all = ["full", "matched_revision"], allow_hyphen_values = true, value_parser = parse_evidence_cursor)]
+    pub(crate) continuation: Option<String>,
+}
+
+#[cfg(feature = "cloud")]
+impl EvidenceArgs {
+    pub(crate) fn is_evidence(&self) -> bool {
+        self.evidence
+            || self.message_id.is_some()
+            || self.part_id.is_some()
+            || self.continuation.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -335,6 +381,28 @@ fn parse_rfc3339(value: &str) -> Result<String, String> {
 fn parse_after(value: &str) -> Result<String, String> {
     validate_search_cursor(value)?;
     Ok(value.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+fn parse_evidence_id(value: &str) -> Result<String, String> {
+    if value.is_empty() || value.len() > 1024 || value.chars().any(char::is_control) {
+        return Err("evidence ID must contain 1 to 1024 bytes without control characters".into());
+    }
+    Ok(value.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+fn parse_evidence_cursor(value: &str) -> Result<String, String> {
+    validate_evidence_cursor(value)?;
+    Ok(value.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+pub(crate) fn validate_evidence_cursor(value: &str) -> Result<(), String> {
+    if value.is_empty() || value.len() > 5500 || value.chars().any(char::is_control) {
+        return Err("continuation must contain 1 to 5500 bytes without control characters".into());
+    }
+    Ok(())
 }
 
 #[cfg(feature = "cloud")]
