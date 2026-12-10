@@ -89,7 +89,7 @@ export function SavedScanSettings({
   const [pending, setPending] = useState(false)
   const [error, setError] = useState("")
   const excluded = local.repositories.filter((folder) => !folder.enabled)
-  if (!excluded.length && !local.scanRoots.length && !error) return null
+  if (!excluded.length && !local.scanRoots.length && !local.folderError && !error) return null
 
   async function run(change: () => Promise<void>) {
     if (running.current) return
@@ -109,6 +109,19 @@ export function SavedScanSettings({
   return (
     <SectionGroup title="Saved scan settings">
       <Card>
+        {local.folderError && (
+          <Row
+            label={<span role="alert">{local.folderError}</span>}
+            trailing={
+              <PushButton
+                disabled={pending}
+                onClick={() => void run(sources.reloadScanSettings)}
+              >
+                Retry
+              </PushButton>
+            }
+          />
+        )}
         {excluded.map((folder) => {
           const name = folder.repoRoot ?? folder.suspectedPath ?? folder.fullName
           return (
