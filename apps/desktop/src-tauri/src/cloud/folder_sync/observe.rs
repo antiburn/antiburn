@@ -5,10 +5,12 @@ use super::{
     source_scan::matches_open_store,
     sources::{ListedSource, SourceRead, read_source},
 };
+#[cfg(not(windows))]
+use crate::cloud::repository_checkout::lookup_checkout_origin;
 use crate::cloud::{
     Controller,
     folder_catalog::{FolderAccess, inspect_folder, inspect_route_folders, missing_route_folder},
-    repository_checkout::lookup_checkout_origin,
+    repository_checkout::is_git_metadata_path,
     repository_origin::RepositoryOrigin,
     work::BlockingWork,
 };
@@ -17,6 +19,7 @@ use antiburn_cloud_sync::{
     policy::{
         Activity, CoverageGap, FolderEvidence, ObservationFence, PolicySnapshot, RepositoryId,
         RouteEvidence, Routing, SourceEvidence, historical_path_is_under, resolve,
+        route_paths_equal,
     },
     queue::{FolderProof, LiveOriginProof, Queue, SourceObservation},
 };
@@ -284,14 +287,22 @@ async fn cwd_route(
     saved: &SavedEditor,
     policy: &PolicySnapshot,
 ) -> Result<Option<CwdRoute>, ()> {
+    if cfg!(windows) && is_git_metadata_path(path) {
+        return Err(());
+    }
     let grants = HashSet::new();
     let folder = inspect_folder(path, &grants).await;
     match folder.access {
         FolderAccess::Missing => return Ok(None),
-        FolderAccess::Ready if folder.path == path => {}
+        FolderAccess::Ready if route_paths_equal(&folder.path, path) => {}
         _ => return Err(()),
     }
+    #[cfg(not(windows))]
     let (checkout, origin) = lookup_checkout_origin(path).await.route()?;
+    // Windows has no verified Git-origin lookup. Its folder proof still stops
+    // at a Git marker, so a parent approval cannot cross into a checkout.
+    #[cfg(windows)]
+    let (checkout, origin): (_, Option<RepositoryOrigin>) = (None, None);
     let proofs = inspect_route_folders(path.to_owned(), checkout)
         .await
         .ok_or(())?;
@@ -331,10 +342,9 @@ fn folder_key(
     saved: &SavedEditor,
     policy: &PolicySnapshot,
 ) -> Result<String, ()> {
-    let mut choices = saved
-        .folders
-        .iter()
-        .filter(|(id, folder)| folder.path == proof.path && policy.choices.contains_key(*id));
+    let mut choices = saved.folders.iter().filter(|(id, folder)| {
+        route_paths_equal(&folder.path, &proof.path) && policy.choices.contains_key(*id)
+    });
     let mut mismatched = false;
     for (id, folder) in &mut choices {
         if folder.directory_id.as_ref() == Some(&proof.directory_id) {

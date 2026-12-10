@@ -6,7 +6,7 @@ use super::super::{
     engine::SharedEngine,
     folder_catalog::{verify_delivery_folders, verify_delivery_live_origins},
 };
-use super::source_scan::{matches_open_store, matching_store};
+use super::source_scan::{is_ignored, matches_open_store, matching_store};
 use crate::store::{Store, read_repository_policy_generation};
 use antiburn_cloud_capture::{Candidate, CaptureSourceKind, TransportError};
 use antiburn_cloud_sync::{
@@ -302,30 +302,20 @@ fn current_source(
     let local = store
         .repository_policy_snapshot()
         .map_err(|_| TransportError::Offline)?;
-    let is_ignored = |path: &Path| {
-        local
-            .ignored_paths
-            .iter()
-            .any(|ignored| path.starts_with(Path::new(ignored)))
-    };
+    let excluded = |path: &Path| is_ignored(path, &local.ignored_paths);
     if !source_path_access(path).is_allowed()
-        || is_ignored(path)
+        || excluded(path)
         || (!delivery.approved_folders.is_empty() && delivery.recorded_cwds.is_none())
     {
         return Ok(None);
     }
     let check_folders = |delivery: &Delivery| {
-        !local.ignored_paths.iter().any(|ignored| {
-            let ignored = Path::new(ignored);
-            delivery
-                .folder_proofs
-                .iter()
-                .any(|folder| folder.path.starts_with(ignored))
-                || delivery
-                    .pi_origin_cwd
-                    .as_ref()
-                    .is_some_and(|cwd| cwd.starts_with(ignored))
-        }) && verify_delivery_folders(delivery, &local.granted_dirs)
+        !delivery
+            .folder_proofs
+            .iter()
+            .any(|folder| excluded(&folder.path))
+            && !delivery.pi_origin_cwd.as_deref().is_some_and(excluded)
+            && verify_delivery_folders(delivery, &local.granted_dirs)
     };
     let cwd = check_folders(delivery);
     let live_origins: Vec<_> = delivery
@@ -334,10 +324,9 @@ fn current_source(
         .filter(|origin| {
             let mut path_proof = delivery.clone();
             path_proof.approved_folders = vec![origin.cwd.clone()];
-            path_proof.folder_proofs.retain(|folder| {
-                origin.cwd.starts_with(&folder.path)
-                    && folder.path.starts_with(&origin.checkout.path)
-            });
+            path_proof
+                .folder_proofs
+                .retain(|folder| origin.includes_path(&folder.path));
             check_folders(&path_proof)
         })
         .cloned()

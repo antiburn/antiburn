@@ -917,6 +917,7 @@ impl Catalog {
     }
 }
 
+/// Format a path for the editor without changing the catalog's lookup path.
 fn display_path(path: &Path, home: Option<&Path>) -> String {
     if cfg!(any(target_os = "linux", target_os = "macos"))
         && let Some(home) = home.filter(|home| home.is_absolute())
@@ -928,12 +929,26 @@ fn display_path(path: &Path, home: Option<&Path>) -> String {
             Path::new("~").join(suffix).to_string_lossy().into_owned()
         };
     }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+
+        // Keep UNC and device paths out of the local-drive display conversion.
+        if matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))
+        ) {
+            return crate::commands::presentable(path.to_path_buf())
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
     path.to_string_lossy().into_owned()
 }
 
 fn path_name(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
+    path.file_name().map_or_else(
+        || display_path(path, None),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }

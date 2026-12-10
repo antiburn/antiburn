@@ -1,10 +1,11 @@
 use super::*;
 use antiburn_cloud_capture::{CaptureIdentity, CaptureSourceKind, SourceLocator};
-use antiburn_cloud_sync::{
-    policy::RepositoryId,
-    queue::{LiveOriginProof, Service},
-};
-use std::{fs, os::unix::fs::symlink, process::Command};
+use antiburn_cloud_sync::queue::Service;
+#[cfg(unix)]
+use antiburn_cloud_sync::{policy::RepositoryId, queue::LiveOriginProof};
+use std::fs;
+#[cfg(unix)]
+use std::{os::unix::fs::symlink, process::Command};
 
 fn delivery(path: &Path) -> Delivery {
     Delivery {
@@ -39,6 +40,7 @@ fn delivery(path: &Path) -> Delivery {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn saved_delivery_checks_identity_and_checkout_boundaries() {
     let temp = tempfile::tempdir().unwrap();
@@ -61,6 +63,7 @@ async fn saved_delivery_checks_identity_and_checkout_boundaries() {
     assert!(!verify_delivery_folders(&delivery, &grants));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn historical_cwd_must_be_missing_instead_of_a_link_or_a_replacement() {
     let temp = tempfile::tempdir().unwrap();
@@ -88,6 +91,7 @@ async fn historical_cwd_must_be_missing_instead_of_a_link_or_a_replacement() {
     assert!(verify_delivery_folders(&delivery, &grants));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn live_origin_verifier_rejects_a_changed_fetch_url() {
     let temp = tempfile::tempdir().unwrap();
@@ -129,4 +133,75 @@ async fn live_origin_verifier_rejects_a_changed_fetch_url() {
         "https://github.com/example/other.git",
     ]);
     assert!(!verify_delivery_live_origins(&delivery).await);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn ordinary_cwd_routes_with_canonical_proofs_and_rechecks_the_directory() {
+    use antiburn_cloud_sync::policy::{historical_path_is_under, route_path_is_under};
+    use std::{
+        ffi::OsString,
+        os::windows::ffi::{OsStrExt, OsStringExt},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let verbatim = temp.path().canonicalize().unwrap();
+    let units: Vec<_> = verbatim.as_os_str().encode_wide().collect();
+    let prefix: Vec<_> = r"\\?\".encode_utf16().collect();
+    let mut ordinary = units.strip_prefix(prefix.as_slice()).unwrap().to_vec();
+    ordinary[0] = u16::from(u8::try_from(ordinary[0]).unwrap().to_ascii_lowercase());
+    let root = PathBuf::from(OsString::from_wide(&ordinary));
+    let checkout = root.join("project");
+    let cwd = checkout.join("src");
+    let metadata = checkout.join(".git").join("objects");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&metadata).unwrap();
+    let canonical_checkout = checkout.canonicalize().unwrap();
+
+    let proofs = inspect_route_folders(cwd.clone(), None).await.unwrap();
+    assert_eq!(proofs.len(), 2);
+    assert_eq!(proofs[0].path, cwd.canonicalize().unwrap());
+    assert_eq!(proofs[1].path, canonical_checkout);
+    assert!(proofs[1].checkout_root);
+    let case_variant = root.join("Project");
+    assert!(!route_path_is_under(&proofs[0].path, &case_variant));
+    assert!(historical_path_is_under(&proofs[0].path, &case_variant));
+    let drive_exclusion = PathBuf::from(OsString::from_wide(&ordinary[..2]));
+    assert!(historical_path_is_under(&proofs[0].path, &drive_exclusion));
+    assert_eq!(
+        inspect_route_folders(cwd.clone(), Some(canonical_checkout)).await,
+        Some(proofs.clone())
+    );
+
+    assert!(
+        inspect_route_folders(metadata.clone(), None)
+            .await
+            .is_none()
+    );
+    let metadata_with_case_alias = checkout.join(".GIT").join("objects");
+    assert!(is_git_metadata_path(&metadata_with_case_alias));
+    assert!(
+        inspect_route_folders(metadata_with_case_alias, None)
+            .await
+            .is_none()
+    );
+    let opened = inspect_folder(&metadata, &HashSet::new()).await;
+    assert_eq!(opened.access, FolderAccess::Ready);
+    let mut saved_metadata = delivery(&metadata);
+    saved_metadata.folder_proofs.push(FolderProof {
+        path: opened.path,
+        directory_id: opened.id.as_str().into(),
+        checkout_root: false,
+    });
+    assert!(!verify_delivery_folders(&saved_metadata, &HashSet::new()));
+
+    let mut delivery = delivery(&cwd);
+    delivery.folder_proofs = proofs;
+    assert!(verify_delivery_folders(&delivery, &HashSet::new()));
+    delivery.folder_proofs[0].path = cwd.clone();
+    assert!(verify_delivery_folders(&delivery, &HashSet::new()));
+
+    fs::rename(&cwd, checkout.join("original")).unwrap();
+    fs::create_dir(&cwd).unwrap();
+    assert!(!verify_delivery_folders(&delivery, &HashSet::new()));
 }

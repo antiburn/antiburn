@@ -6,6 +6,7 @@
 
 mod progress;
 mod resolver;
+mod route_path;
 mod store;
 
 pub use progress::{
@@ -16,6 +17,7 @@ pub use resolver::{
     RetryPermission, RouteEvidence, Routing, SourceEvidence, historical_path_is_under, resolve,
     retry_permission,
 };
+pub use route_path::{route_path_is_under, route_paths_equal};
 pub use store::{
     CoverageScan, ObservationFence, PolicyError, PolicySnapshot, PolicyStore, SaveAuthority,
 };

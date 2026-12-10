@@ -2,7 +2,7 @@
 //! evidence, not proof of remote ownership or permission to upload.
 
 use crate::cloud::repository_origin::RepositoryOrigin;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -48,6 +48,7 @@ impl CheckoutOrigin {
 
     /// Route a plain directory or a verified checkout. An unknown Git layout
     /// cannot establish the folder boundary.
+    #[cfg(not(windows))]
     pub(super) fn route(self) -> Result<(Option<PathBuf>, Option<RepositoryOrigin>), ()> {
         match self {
             #[cfg(unix)]
@@ -107,6 +108,15 @@ pub(super) async fn lookup_checkout_origin(cwd: &Path) -> CheckoutOrigin {
     CheckoutOriginCache::default().lookup(cwd).await
 }
 
+/// Keep checkout metadata out of working-folder routes. On Windows a
+/// directory can be reached with a different case spelling.
+pub(super) fn is_git_metadata_path(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(component, Component::Normal(name)
+            if name == ".git" || (cfg!(windows) && name.eq_ignore_ascii_case(".git")))
+    })
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -124,7 +134,6 @@ mod unix {
         fs::Metadata,
         io::{self, Read},
         os::unix::fs::MetadataExt,
-        path::Component,
         time::Duration,
     };
     use tokio::time::{Instant, timeout_at};
@@ -271,10 +280,7 @@ mod unix {
 
     /// Stop at the first Git marker, even if it is broken or inaccessible.
     fn checkout(cwd: &Path, deadline: Instant) -> io::Result<Option<Checkout>> {
-        if cwd
-            .components()
-            .any(|component| matches!(component, Component::Normal(name) if name == ".git"))
-        {
+        if is_git_metadata_path(cwd) {
             return Err(invalid_checkout());
         }
         canonical_directory(cwd, deadline)?;

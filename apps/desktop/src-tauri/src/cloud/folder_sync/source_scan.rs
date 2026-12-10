@@ -356,10 +356,19 @@ fn current_account(app: &AppHandle, generation: u64) -> bool {
         == generation
 }
 
-fn is_ignored(path: &Path, ignored: &HashSet<String>) -> bool {
-    ignored
-        .iter()
-        .any(|excluded| path.starts_with(Path::new(excluded)))
+/// Apply the local path exclusions before reading a source or sending bytes.
+pub(super) fn is_ignored(path: &Path, ignored: &HashSet<String>) -> bool {
+    ignored.iter().any(|excluded| {
+        let excluded = Path::new(excluded);
+        #[cfg(windows)]
+        {
+            antiburn_cloud_sync::policy::historical_path_is_under(path, excluded)
+        }
+        #[cfg(not(windows))]
+        {
+            path.starts_with(excluded)
+        }
+    })
 }
 
 fn scope_id(owner: &PolicyOwner, source: &SourceSelection) -> Result<String, Error> {
