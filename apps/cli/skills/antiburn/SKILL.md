@@ -86,7 +86,7 @@ for an exact account ID or verified email. If the CLI rejects an author filter,
 resolve the author or stop the query.
 
 For a Team member lookup, the connected account must be an owner or admin
-of that Team. Pass its workspace ID. The device grant must include `members:read`.
+of that Team. Pass its workspace ID. The device connection needs `members:read`.
 Use the returned `user_id` with `--author-id` only after identifying the person.
 
 ```sh
