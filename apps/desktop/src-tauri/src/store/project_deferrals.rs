@@ -43,15 +43,16 @@ impl ProjectDeferrals {
             .and_then(|value| serde_json::from_str(&value).ok()))
     }
 
-    pub(super) fn write(&self, connection: &Connection) -> Result<()> {
-        connection.execute(
+    /// Save the observations and summary. Return true if either row changed.
+    pub(super) fn write(&self, connection: &Connection) -> Result<bool> {
+        let observations_changed = connection.execute(
             "INSERT INTO setting (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value
                WHERE setting.value <> excluded.value",
             params![OWNED_DEFERRALS_KEY, serde_json::to_string(self)?],
-        )?;
-        write_deferred_permission_dirs_in(connection, &self.summaries())?;
-        Ok(())
+        )? != 0;
+        let summary_changed = write_deferred_permission_dirs_in(connection, &self.summaries())?;
+        Ok(observations_changed || summary_changed)
     }
 
     pub(super) fn update_sessions(

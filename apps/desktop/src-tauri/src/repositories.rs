@@ -113,28 +113,29 @@ fn legacy_ignored_paths_for_index(state_dir: &Path) -> anyhow::Result<HashSet<St
     }
 }
 
-/// Re-derive the repository list and persist it.
-pub async fn refresh(app: &AppHandle) -> anyhow::Result<()> {
+/// Rebuild the repository list. Return true if the refresh wrote folder results.
+pub async fn refresh(app: &AppHandle) -> anyhow::Result<bool> {
     refresh_from_store(&app.state::<Store>()).await
 }
 
-async fn refresh_from_store(store: &Store) -> anyhow::Result<()> {
+async fn refresh_from_store(store: &Store) -> anyhow::Result<bool> {
     retry_repository_refresh(|| refresh_once(store)).await
 }
 
-async fn retry_repository_refresh<F>(mut refresh: impl FnMut() -> F) -> anyhow::Result<()>
+async fn retry_repository_refresh<F>(mut refresh: impl FnMut() -> F) -> anyhow::Result<bool>
 where
-    F: Future<Output = anyhow::Result<RepositoryPolicyPublishOutcome>>,
+    F: Future<Output = anyhow::Result<(RepositoryPolicyPublishOutcome, bool)>>,
 {
     for _ in 0..2 {
-        if refresh().await? == RepositoryPolicyPublishOutcome::Published {
-            return Ok(());
+        let (outcome, wrote_deferrals) = refresh().await?;
+        if outcome == RepositoryPolicyPublishOutcome::Published {
+            return Ok(wrote_deferrals);
         }
     }
     anyhow::bail!("repository refresh was superseded by a policy change");
 }
 
-async fn refresh_once(store: &Store) -> anyhow::Result<RepositoryPolicyPublishOutcome> {
+async fn refresh_once(store: &Store) -> anyhow::Result<(RepositoryPolicyPublishOutcome, bool)> {
     let read_store = store.clone();
     let guard = REPOSITORY_POLICY_LOCK.lock().await;
     let (policy, ignored, sessions, known, scan_roots, repository_exclusions) =

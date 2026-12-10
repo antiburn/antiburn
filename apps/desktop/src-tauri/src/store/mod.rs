@@ -1528,8 +1528,7 @@ impl Store {
             let mut observations = ProjectDeferrals::read(&tx)?.unwrap_or_default();
             if observations.update_sessions(changes) {
                 observations.reconcile(&tx)?;
-                observations.write(&tx)?;
-                wrote_observations = true;
+                wrote_observations = observations.write(&tx)?;
             }
         }
         tx.commit()?;
@@ -3886,14 +3885,14 @@ fn read_deferred_permission_dirs_in(connection: &Connection) -> Result<Vec<Defer
 fn write_deferred_permission_dirs_in(
     connection: &Connection,
     dirs: &[DeferredPermissionDir],
-) -> Result<()> {
-    connection.execute(
+) -> Result<bool> {
+    let changed = connection.execute(
         "INSERT INTO setting (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value
            WHERE setting.value <> excluded.value",
         params![DEFERRED_PERMISSION_DIRS_KEY, serde_json::to_string(dirs)?],
     )?;
-    Ok(())
+    Ok(changed != 0)
 }
 
 fn bump_repository_policy_generation_in(connection: &Connection) -> Result<()> {

@@ -170,28 +170,29 @@ impl Store {
 
     /// Publish repository and deferred-folder results only if the policy used
     /// to build them is still current. Both result sets share one commit.
+    /// The second result reports whether the folder observations or summary changed.
     pub(crate) fn publish_repository_refresh(
         &self,
         expected_generation: u64,
         records: &[RepositoryRecord],
         deferred: Vec<RepositoryDeferral>,
-    ) -> Result<RepositoryPolicyPublishOutcome> {
+    ) -> Result<(RepositoryPolicyPublishOutcome, bool)> {
         let mut connection = self.lock();
         let tx = connection.transaction()?;
         if read_repository_policy_generation(&tx)? != expected_generation {
-            return Ok(RepositoryPolicyPublishOutcome::Superseded);
+            return Ok((RepositoryPolicyPublishOutcome::Superseded, false));
         }
         replace_repositories_in(&tx, records)?;
         let mut observations = ProjectDeferrals::read(&tx)?.unwrap_or_default();
         observations.replace_repositories(deferred);
         observations.reconcile(&tx)?;
-        observations.write(&tx)?;
+        let wrote_deferrals = observations.write(&tx)?;
         let policy_changed = read_repository_policy_generation(&tx)? != expected_generation;
         tx.commit()?;
         if policy_changed {
             self.destructive_write_epoch.fetch_add(1, Ordering::Release);
         }
-        Ok(RepositoryPolicyPublishOutcome::Published)
+        Ok((RepositoryPolicyPublishOutcome::Published, wrote_deferrals))
     }
 
     /// Count standalone sessions by CWD. A listed repository owns the sessions

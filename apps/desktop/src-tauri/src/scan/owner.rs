@@ -1011,7 +1011,7 @@ async fn run_with_titles(
             result = finalizers.join_next(), if !finalizers.is_empty() => {
                 match result {
                     Some(Ok(Err(error))) => writer.fail(error),
-                    Some(Ok(Ok(()))) => writer.io.note_written(StorageOperation::FolderPermissions),
+                    Some(Ok(Ok(true))) => writer.io.note_written(StorageOperation::FolderPermissions),
                     Some(Err(error)) => writer.fail(anyhow::anyhow!("Repository refresh task failed: {error}")),
                     _ => {}
                 }

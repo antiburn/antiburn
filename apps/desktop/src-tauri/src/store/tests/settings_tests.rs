@@ -148,18 +148,29 @@ fn bounded_project_publication_preserves_deferrals_and_rejects_stale_results() {
     let generation = store.repository_policy_snapshot().unwrap().generation;
     assert_eq!(
         store
-            .publish_session_project_deferrals(
+            .publish_session_project_deferrals_if_current(
                 generation,
-                HashMap::from([(key.clone(), (*incarnation, Some(document.clone())))]),
+                &HashMap::from([(key.clone(), (*incarnation, Some(document.clone())))]),
+                || true,
             )
             .unwrap(),
-        RepositoryPolicyPublishOutcome::Published,
+        Some((RepositoryPolicyPublishOutcome::Published, true)),
     );
     assert_eq!(
         store
             .publish_repository_refresh(generation, &[], Vec::new())
             .unwrap(),
-        RepositoryPolicyPublishOutcome::Published,
+        (RepositoryPolicyPublishOutcome::Published, false),
+    );
+    assert_eq!(
+        store
+            .publish_session_project_deferrals_if_current(
+                generation,
+                &HashMap::from([(key.clone(), (*incarnation, Some(document.clone())))]),
+                || true,
+            )
+            .unwrap(),
+        Some((RepositoryPolicyPublishOutcome::Published, false)),
     );
     store
         .publish_session_project_deferrals(generation, HashMap::new())
