@@ -62,9 +62,14 @@ it.each(["disabled", "not_cloned"])(
 )
 
 it("keeps the local exclusion when no checkout is available", async () => {
-  mockCloud(false, false, {}, undefined, [projectGroup()], [
-    { ...localStudio, status: "not_cloned", enabled: false },
-  ])
+  mockCloud(
+    false,
+    false,
+    {},
+    undefined,
+    [projectGroup()],
+    [{ ...localStudio, status: "not_cloned", enabled: false }],
+  )
   render(<SessionsStepSettings />)
 
   expect(await screen.findByRole("button", { name: /Scan .* again/ })).toBeVisible()
