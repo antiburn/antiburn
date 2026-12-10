@@ -1423,7 +1423,10 @@ impl Spool {
 
     fn checked_part(&self, directory: &Directory, key: &ChunkKey, chunk: &Chunk) -> Result<File> {
         let mut buffer = [0; 64 * 1024];
-        let mut file = directory.file(&chunk_name(key), false)?;
+        let mut file = match directory.file(&chunk_name(key), false) {
+            Err(Error::Io(std::io::ErrorKind::NotFound)) => return Err(Error::CorruptSpool),
+            result => result?,
+        };
         if file.metadata()?.len() != chunk.compressed_bytes {
             return Err(Error::CorruptSpool);
         }
