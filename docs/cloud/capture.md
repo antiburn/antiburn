@@ -76,9 +76,11 @@ recorded working directories from the routing read. A move to a child folder
 requires a new routing read. A previously frozen folder capture without this
 proof cannot send new content. Desktop retains its saved bytes and can read
 its receipt if it already has a plan. Claude Code, Codex, OpenCode V2, and
-Cursor need proved source-owned working-directory (CWD) evidence. Pi can use
-an owned CWD or the pinned routing evidence below. Source access alone grants
-no upload consent.
+Cursor need proved source-owned working-directory (CWD) evidence. Pi can qualify
+without an approved CWD if a selected write or repository route still matches
+the saved proof and a surviving approval. The worker checks the proof against
+the reopened transcript and requires the same file generation before
+reservation. Source access alone grants no upload consent.
 
 Windows folder route checks accept ordinary and verbatim spellings of the
 same drive path. Drive letters ignore case. Folder names keep their case for
