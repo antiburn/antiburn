@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Semaphore, watch},
+    sync::{Notify, Semaphore, watch},
     task::JoinHandle,
 };
 
@@ -166,7 +166,7 @@ impl Tree {
                 service.clone(),
                 Arc::new(TestAuthority {
                     online,
-                    malformed_manifest_bearer: false,
+                    malformed_manifest_authorized: None,
                 }),
             )
             .unwrap(),
@@ -217,7 +217,7 @@ fn providers() -> Providers {
 
 struct TestAuthority {
     online: bool,
-    malformed_manifest_bearer: bool,
+    malformed_manifest_authorized: Option<Arc<Notify>>,
 }
 
 struct AllowRequest;
@@ -253,10 +253,12 @@ impl Authority for TestAuthority {
         } else {
             assert_eq!(delivery.approval_ids, [1].into());
         }
-        let bearer = if self.malformed_manifest_bearer && operation == Operation::Manifest {
-            "synthetic-access\n"
-        } else {
-            "synthetic-access"
+        let bearer = match (operation, &self.malformed_manifest_authorized) {
+            (Operation::Manifest, Some(authorized)) => {
+                authorized.notify_one();
+                "synthetic-access\n"
+            }
+            _ => "synthetic-access",
         };
         Ok(RequestAuthorization::new(bearer.into(), AllowRequest))
     }
@@ -339,7 +341,7 @@ impl Authority for SignOutAuthority {
     ) -> Result<(), TransportError> {
         TestAuthority {
             online: true,
-            malformed_manifest_bearer: false,
+            malformed_manifest_authorized: None,
         }
         .authorize_upload_target(delivery, origin, path)?;
         if self.sign_out_before == Operation::Put {
@@ -534,11 +536,12 @@ async fn a_malformed_request_does_not_mark_the_manifest_as_sent() {
     let (tree, delivery) = test_pi(&server.service, id, 1).await;
     let queue = Queue::open(tree.db_path()).await.unwrap();
     queue.enqueue(vec![delivery]).await.unwrap();
+    let malformed_manifest_authorized = Arc::new(Notify::new());
     let factory = HttpTransportFactory::new(
         server.service.clone(),
         Arc::new(TestAuthority {
             online: true,
-            malformed_manifest_bearer: true,
+            malformed_manifest_authorized: Some(malformed_manifest_authorized.clone()),
         }),
     )
     .unwrap();
@@ -552,9 +555,17 @@ async fn a_malformed_request_does_not_mark_the_manifest_as_sent() {
     .await
     .unwrap();
     let (stop, worker) = start(runtime);
-    until_checked(&server, async || test_failures(&queue, id).await > 0).await;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        malformed_manifest_authorized.notified(),
+    )
+    .await
+    .expect("worker did not authorize the manifest request");
+    // Stopping drains the active claim. Read its checkpoint after the worker exits.
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
+    server.check();
+    assert!(test_failures(&queue, id).await > 0);
     revoke_test_delivery(&queue, id).await;
 
     let (stop, worker) = start(
@@ -1983,7 +1994,7 @@ async fn windows_queue_rejects_linked_database_and_sidecar_before_migration() {
             server.service.clone(),
             Arc::new(TestAuthority {
                 online: true,
-                malformed_manifest_bearer: false,
+                malformed_manifest_authorized: None,
             }),
         )
         .unwrap(),

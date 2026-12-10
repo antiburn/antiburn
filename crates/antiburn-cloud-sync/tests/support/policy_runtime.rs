@@ -1185,7 +1185,7 @@ impl Authority for PolicyAuthority {
     ) -> Result<(), TransportError> {
         TestAuthority {
             online: true,
-            malformed_manifest_bearer: false,
+            malformed_manifest_authorized: None,
         }
         .authorize_upload_target(delivery, origin, path)
     }
