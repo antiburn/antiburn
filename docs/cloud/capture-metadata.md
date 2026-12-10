@@ -162,6 +162,40 @@ contains no raw remote URL, URL credentials, or local paths.
 }
 ```
 
+## Desktop session title
+
+Desktop can include `antiburn.session-title.v1` for a title stored outside
+the retained Codex or Cursor CLI transcript. Use `antiburn.session-title.v1`
+as both the section key and `schema`. Use `observed_at` and one
+`local_observation` with method `session-title`. The producer is
+`antiburn-desktop`.
+
+The UTF-8 JSON `data` object has two required fields:
+
+| Field | Rule |
+| --- | --- |
+| `native_session_id` | Exact native session ID from the admitted source. It must equal `CaptureMetadata.native_session_id`. |
+| `title` | A nonempty string of at most 1024 UTF-8 bytes, or `null` for a clear proved by the title source. |
+
+The compact JSON for the entire section value, including its envelope, must
+fit in 4096 bytes. Omit the section if the title source is missing, unreadable,
+unsupported, ambiguous, or outside the approved source root. An omitted
+section does not clear a title from a prior accepted capture of the same
+source. Use `null` only when the exact source record proves the clear.
+
+Read only a provider title bound to the approved source and exact native
+session. Do not use a local display label, prompt excerpt, related session's
+title, or a title lookup from another store. Do not upload the title store or
+its other fields. The observation time describes the read, not when the
+provider recorded the title. Pending retries keep the saved section bytes.
+
+The synthetic [recorded title][title-recorded] and [clear][title-cleared]
+fixtures contain complete section values. A capture with an unavailable title
+omits the map entry.
+
+[title-recorded]: ../../fixtures/cloud/session-title/recorded.json
+[title-cleared]: ../../fixtures/cloud/session-title/cleared.json
+
 ## Session billing evidence example
 
 Billing context belongs to the selected session and its proved observation
