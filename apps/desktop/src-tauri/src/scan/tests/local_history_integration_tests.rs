@@ -71,7 +71,10 @@ async fn index(store: &Store, home: &Path, logs: Vec<SessionLog>, now: i64) {
     let (sender, finite) = mpsc::channel(1);
     sender
         .send(DiscoveryBatch {
-            agent: AgentKind::Pi,
+            agent: logs
+                .first()
+                .expect("fixture supplies a candidate")
+                .agent_type,
             candidates: logs,
             complete: false,
         })
@@ -174,6 +177,110 @@ async fn pi_checkout_retries_after_git_can_read_the_recorded_directory() {
     index(&store, &home, vec![log], now).await;
     assert!(store.session(&key).unwrap().unwrap().project_root.is_some());
     assert!(!store.pi_checkout_pending(&key).unwrap());
+}
+
+#[tokio::test]
+async fn scan_keeps_an_exclusion_proved_after_the_initial_purge() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = crate::commands::presentable(temp.path().canonicalize().unwrap());
+    let main = home.join("main");
+    let checkout = home.join("checkout");
+    std::fs::create_dir(&main).unwrap();
+    git(&main, &["init", "-q"]);
+    git(
+        &main,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-qm",
+            "Initial commit",
+        ],
+    );
+    git(
+        &main,
+        &["worktree", "add", "--detach", checkout.to_str().unwrap()],
+    );
+
+    let git_file = checkout.join(".git");
+    let binding = std::fs::read(&git_file).unwrap();
+    std::fs::write(&git_file, "invalid gitfile").unwrap();
+    let now = unix_now();
+    let id = "019e61cd-1a2b-7bbb-8ccc-dddddddddddd";
+    let source = pi_session(&home, id, &checkout, now, now);
+    let log = SessionLog {
+        agent_type: AgentKind::Pi,
+        source: SessionSource::File(source.clone()),
+        updated_at: Some(now),
+        environment: DiscoveryEnvironment::Native,
+    };
+    let key = SessionKey::new("native", AgentKind::Pi.slug(), id);
+    let workspace = checkout.to_str().unwrap().replace(['/', '\\', ':'], "-");
+    let claude_dir = home
+        .join(".claude/projects")
+        .join(format!("-{}", workspace.trim_start_matches('-')));
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    let claude_source = claude_dir.join(format!("{id}.jsonl"));
+    std::fs::write(
+        &claude_source,
+        format!(
+            "{}\n",
+            json!({
+                "type": "user",
+                "sessionId": id,
+                "timestamp": crate::store::iso_from_epoch(Some(now)),
+                "message": {"role": "user", "content": "Inspect the fixture"},
+            })
+        ),
+    )
+    .unwrap();
+    let claude = SessionLog {
+        agent_type: AgentKind::Claude,
+        source: SessionSource::File(claude_source.clone()),
+        updated_at: Some(now),
+        environment: DiscoveryEnvironment::Native,
+    };
+    let claude_key = SessionKey::new("native", AgentKind::Claude.slug(), id);
+    let store = Store::open_in_memory(&home).unwrap();
+    index(&store, &home, vec![log.clone()], now).await;
+    assert!(store.pi_checkout_pending(&key).unwrap());
+    index(&store, &home, vec![claude.clone()], now).await;
+    let ungrouped = store.session(&claude_key).unwrap().unwrap();
+    assert!(ungrouped.cwd.is_none());
+    assert!(ungrouped.project_root.is_none());
+    assert_eq!(ungrouped.recorded_cwd.as_deref(), Some(""));
+    let excluded = HashSet::from([main.to_str().unwrap().to_owned()]);
+    assert_eq!(store.reconcile_ignored_sessions(&excluded).unwrap(), 0);
+
+    std::fs::write(&git_file, binding).unwrap();
+    index(&store, &home, vec![log.clone()], now).await;
+    index(&store, &home, vec![claude.clone()], now).await;
+    assert!(store.session(&key).unwrap().is_none());
+    assert!(store.session(&claude_key).unwrap().is_none());
+    let policy = store.repository_policy_snapshot().unwrap();
+    let group = &policy.excluded_session_groups[&claude_key];
+    assert_eq!(group.source_kind, "file");
+    assert_eq!(group.source_label, claude.source_label());
+    assert!(group.cwd.is_none());
+    assert_eq!(
+        repo_root_identity(Path::new(&group.project_root)),
+        repo_root_identity(&main)
+    );
+
+    git(
+        &main,
+        &["worktree", "remove", "--force", checkout.to_str().unwrap()],
+    );
+    index(&store, &home, vec![log], now).await;
+    index(&store, &home, vec![claude], now).await;
+    assert!(store.session(&key).unwrap().is_none());
+    assert!(store.session(&claude_key).unwrap().is_none());
+    assert!(source.is_file());
+    assert!(claude_source.is_file());
 }
 
 #[tokio::test]

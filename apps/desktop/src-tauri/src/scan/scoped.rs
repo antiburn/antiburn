@@ -587,6 +587,8 @@ async fn refresh_sessions_locked(
         error: None,
         outcomes: HashMap::new(),
         list_changed: false,
+        #[cfg(feature = "cloud")]
+        folder_counts_dirty: false,
     };
     let described = super::owner::refresh_logs(app, logs, &mut incremental).await?;
     incremental.finish()?;

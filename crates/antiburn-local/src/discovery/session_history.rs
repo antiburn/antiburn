@@ -169,6 +169,15 @@ fn parse_history(
         }
         if let Some(changes) = &mut thread {
             changes.observe(&record, session_id, records, observed_at);
+        } else if agent == AgentKind::Codex
+            && record["type"] == "event_msg"
+            && payload["type"] == "item_completed"
+            && payload["thread_id"] == session_id
+            && payload["item"]["type"] == "FileChange"
+        {
+            // An unsupported rollout can still contain owned edits. Their
+            // dates cannot prove activity or expiry without verified framing.
+            history.complete = false;
         }
         records += 1;
     }
