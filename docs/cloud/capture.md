@@ -84,6 +84,15 @@ the saved proof and a surviving approval. The worker checks the proof against
 the reopened transcript and requires the same file generation before
 reservation. Source access alone grants no upload consent.
 
+Codex and Cursor CLI can supply a [title observation](capture-metadata.md#desktop-session-title)
+from the exact session's approved companion. A newly observed title or clear
+can select another delivery for the same verified activity. It does not change
+the activity date or the transcript bytes. The worker checks the selected
+title again before export. If the metadata is unavailable, new activity can
+still upload without the section. If an upload already reserved a selected
+title, a temporary read failure keeps that reservation available for retry.
+Pending retries keep their saved bytes.
+
 Windows folder route checks accept ordinary and verbatim spellings of the
 same drive path. Drive letters ignore case. Folder names keep their case for
 approval, and exclusions block possible case aliases. Desktop rechecks

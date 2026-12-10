@@ -108,13 +108,21 @@ async fn observe(
             fingerprint,
         } = candidate.activity_evidence(&limits).unwrap()
         else {
-            panic!("expected owned Pi activity")
+            panic!("expected owned activity")
         };
+        #[cfg(unix)]
+        let title_fingerprint = observed_title(&delivery, &candidate).and_then(|section| {
+            antiburn_cloud_capture::title::fingerprint(&section, candidate.native_session_id())
+                .map(str::to_owned)
+        });
+        #[cfg(not(unix))]
+        let title_fingerprint = None;
         SourceObservation {
             fence,
             source_id: delivery.identity.source_id,
             locator: delivery.locator,
             source_version: candidate.capture_version(&limits).unwrap(),
+            title_fingerprint,
             evidence: SourceEvidence {
                 source_scope: SCOPE.into(),
                 read_at_ms,
@@ -134,6 +142,201 @@ async fn observe(
     })
     .await
     .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn title_changes_create_deliveries_without_changing_native_transcript() {
+    use serde_json::{Value, json};
+    use sha2::Digest;
+
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let owner = policy_owner(&server);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let format = CaptureSourceKind::CodexJsonl;
+    let root = tree.materialize("codex", format);
+    let id = "019b76da-a801-7000-8000-000000000002";
+    let path = root.join(format!("2026/01/01/rollout-2026-01-01T00-00-00-{id}.jsonl"));
+    let native = fs::read(&path).unwrap();
+    let index = root.parent().unwrap().join("session_index.jsonl");
+    let delivery = tree.delivery(
+        &server.service,
+        "unused",
+        1,
+        locator(format, path.clone(), id, SCOPE),
+    );
+    let revision = save(
+        &queue,
+        &owner,
+        0,
+        [folder(&owner, "reviewed", "synthetic-personal")].into(),
+    )
+    .await;
+    let mut manifests = Vec::new();
+    server.state.lock().unwrap().hold_integrity = true;
+    for (sequence, (title, expected_deliveries)) in [
+        (Some(json!("Plan the trail")), 1),
+        (None, 0),
+        (Some(json!("Map the trail")), 1),
+        (Some(Value::Null), 1),
+        (Some(json!("Plan the trail")), 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(title) = title {
+            let thread_name = title.as_str().unwrap_or("");
+            fs::write(
+                &index,
+                format!(
+                    "{}\n",
+                    json!({"id":id,"thread_name":thread_name,"updated_at":"2026-01-01T00:00:00Z"})
+                ),
+            )
+            .unwrap();
+        } else if index.exists() {
+            fs::remove_file(&index).unwrap();
+        }
+        let read = observe(&queue, &owner, &delivery, READ_AT, vec![cwd("reviewed")]).await;
+        assert_eq!(read.source_version, delivery.source_version);
+        assert_eq!(
+            read.title_fingerprint.is_some(),
+            expected_deliveries != 0,
+            "title lookup at step {sequence}",
+        );
+        let result = queue
+            .submit_source_page(page(&owner, revision, sequence as i64, read))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.new_deliveries, expected_deliveries,
+            "delivery selection at step {sequence}",
+        );
+        if expected_deliveries == 0 {
+            continue;
+        }
+        let capture_id: String = queue
+            .read(|tx| {
+                Ok::<_, QueueError>(tx.query_row(
+                    "SELECT capture_id FROM sync_deliveries WHERE state = 'selected'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        if sequence == 0 {
+            retry_title_after_lost_reservation(&tree, &server, &queue, &index, &capture_id).await;
+        }
+        let (stop, worker) = start(
+            tree.open(queue.clone(), &server.service, providers(), true)
+                .await,
+        );
+        until_checked(&server, async || {
+            server
+                .state
+                .lock()
+                .unwrap()
+                .finalizations
+                .contains(&capture_id)
+        })
+        .await;
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        let capture = tree.spool().join(&capture_id);
+        let saved: QueueEntry =
+            serde_json::from_slice(&fs::read(capture.join("record.json")).unwrap()).unwrap();
+        let manifest = saved.manifest.unwrap();
+        assert_eq!(manifest.streams[0].expanded_bytes, native.len() as u64);
+        let stream = manifest
+            .streams
+            .iter()
+            .find(|stream| stream.stream_id == "transcript")
+            .unwrap();
+        let expected = sha2::Sha256::digest(&native)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(stream.expanded_sha256, expected);
+        manifests.push(manifest.metadata_fingerprint);
+
+        if sequence == 0 {
+            // Retry with the companion gone and no source provider to reopen.
+            let metadata = capture.join("chunk-capture-metadata-00000.gz");
+            let bytes = fs::read(&metadata).unwrap();
+            fs::remove_file(&index).unwrap();
+            let before = server.state.lock().unwrap().status_reads.len();
+            let (stop, worker) = start(
+                tree.open(queue.clone(), &server.service, Providers::new(), true)
+                    .await,
+            );
+            until_checked(&server, async || {
+                server.state.lock().unwrap().status_reads.len() > before
+            })
+            .await;
+            assert_eq!(fs::read(&metadata).unwrap(), bytes);
+            stop.send(true).unwrap();
+            worker.await.unwrap().unwrap();
+        }
+        server.accept_integrity(&capture_id);
+        let (stop, worker) = start(
+            tree.open(queue.clone(), &server.service, Providers::new(), true)
+                .await,
+        );
+        until_checked(&server, async || released(&queue, &capture_id).await).await;
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+    }
+    assert_eq!(manifests.len(), 4);
+    assert_ne!(manifests[0], manifests[1]);
+    assert_ne!(manifests[1], manifests[2]);
+    assert_eq!(manifests[0], manifests[3]);
+}
+
+#[cfg(unix)]
+async fn retry_title_after_lost_reservation(
+    tree: &Tree,
+    server: &Loopback,
+    queue: &Queue,
+    index: &Path,
+    capture_id: &str,
+) {
+    server.state.lock().unwrap().lose_first_reservation = true;
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(server, async || {
+        server.state.lock().unwrap().reserves.len() == 1
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+
+    let bytes = fs::read(index).unwrap();
+    fs::remove_file(index).unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(server, async || {
+        server.state.lock().unwrap().reserves.len() == 2
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(
+        live_delivery_status(queue, capture_id).await.unwrap().state,
+        DeliveryState::Selected,
+    );
+    {
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.reserves[0], state.reserves[1]);
+        assert_eq!(state.manifests, 0);
+        assert!(state.cancellations.is_empty());
+    }
+    fs::write(index, bytes).unwrap();
 }
 
 fn page(

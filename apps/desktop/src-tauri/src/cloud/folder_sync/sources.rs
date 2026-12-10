@@ -480,6 +480,7 @@ pub(super) struct SourceRead {
     /// Capture's file generation format. SQLite sources use their scoped
     /// evidence and need a fresh capture snapshot.
     pub(super) file_generation: Option<String>,
+    pub(super) title_fingerprint: Option<String>,
 }
 
 /// Read the bounded facts for one listed source. `current` must check the
@@ -534,6 +535,7 @@ pub(super) fn read_source(
         activity,
         pi_routing,
         file_generation,
+        title_fingerprint: None,
     })
 }
 

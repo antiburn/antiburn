@@ -246,6 +246,14 @@ impl Authority for TestAuthority {
         delivery: &Delivery,
         candidate: &Candidate,
     ) -> antiburn_cloud_capture::MetadataSections {
+        #[cfg(unix)]
+        if delivery.selected_title_fingerprint().is_some() {
+            return observed_title(delivery, candidate)
+                .map(|section| {
+                    [(antiburn_cloud_capture::title::SECTION_KEY.into(), section)].into()
+                })
+                .unwrap_or_default();
+        }
         if delivery.identity.capture_id != "finalize" {
             return Default::default();
         }
@@ -315,6 +323,35 @@ impl Authority for TestAuthority {
             Err(TransportError::Unauthorized)
         }
     }
+}
+
+#[cfg(unix)]
+fn observed_title(
+    delivery: &Delivery,
+    candidate: &Candidate,
+) -> Option<antiburn_cloud_capture::MetadataSection> {
+    let (root, home) = match delivery.locator.format {
+        CaptureSourceKind::CodexJsonl => {
+            let root = delivery
+                .locator
+                .location
+                .ancestors()
+                .find(|p| p.ends_with("sessions"))?;
+            let identity = *candidate.store_identities(root).ok()?.first()?;
+            let home = antiburn_cloud_capture::title::CodexTitleHome::admit(root, identity).ok()?;
+            (root, Some(home))
+        }
+        CaptureSourceKind::CursorCliAgentJsonl => (delivery.locator.location.as_path(), None),
+        _ => return None,
+    };
+    candidate.observe_title(
+        root,
+        home.as_ref(),
+        &Limits::default(),
+        &|_| true,
+        "1.0.0",
+        1_767_225_600_000,
+    )
 }
 
 #[derive(Clone)]
@@ -2193,6 +2230,7 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
                 source_id,
                 locator,
                 source_version: candidate.capture_version(&limits).unwrap(),
+                title_fingerprint: None,
                 evidence: SourceEvidence {
                     source_scope,
                     read_at_ms: READ_AT,

@@ -278,8 +278,8 @@ historical truth, or provider billing semantics.
 
 Flexible JSON does not authorize reading billing accounts, extra files, or URLs.
 The host owns consent, source scope, reviewed data contracts, and minimal
-collection. Omit credentials, signed URLs, and unneeded paths. The capture library
-adds no billing collector, Git collector, network request, or extra source access.
+collection. Omit credentials, signed URLs, and unneeded paths. The envelope does
+not grant access to title companions, billing accounts, or Git repositories.
 
 ## Fingerprints and retries
 

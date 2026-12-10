@@ -94,6 +94,7 @@ impl Fixture {
                 source_scope_id: ROOT.into(),
             },
             source_version: "synthetic-version".into(),
+            title_fingerprint: None,
             evidence: SourceEvidence {
                 source_scope: ROOT.into(),
                 read_at_ms,

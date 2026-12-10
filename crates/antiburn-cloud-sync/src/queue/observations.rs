@@ -3,6 +3,7 @@
 use super::{
     Delivery, FolderProof, LiveOriginProof, MAX_BATCH_BYTES, MAX_BATCH_DELIVERIES,
     MAX_DELIVERY_BYTES, Queue, Service, now_ms, valid_folder_proofs, valid_recorded_cwds,
+    valid_title_fingerprint,
 };
 use crate::policy::{
     Activity, ApprovalRule, Coverage, CoverageGap, ObservationFence, PolicyError, PolicyOwner,
@@ -38,6 +39,9 @@ pub struct SourceObservation {
     pub source_id: String,
     pub locator: SourceLocator,
     pub source_version: String,
+    /// Digest of an exact provider title or clear. An unavailable read supplies
+    /// `None` and does not replace the last verified title state.
+    pub title_fingerprint: Option<String>,
     pub evidence: SourceEvidence,
     /// Exact CWD paths checked by the reader. These constrain the provider
     /// export, but only the resolver's saved approval IDs grant upload consent.
@@ -74,6 +78,8 @@ struct SavedObservation {
     source_id: String,
     locator: SourceLocator,
     source_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<TitleSelection>,
     evidence: SourceEvidence,
     capture_folders: Vec<PathBuf>,
     #[serde(default)]
@@ -84,6 +90,13 @@ struct SavedObservation {
     pi_origin_cwd: Option<PathBuf>,
     #[serde(default)]
     policy_revision: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct TitleSelection {
+    fingerprint: String,
+    sequence: i64,
+    available: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -598,7 +611,7 @@ impl Queue {
         self.publish_change();
         read.observed?;
         if !activity.is_some_and(|activity| {
-            activity.id == delivery.activity_key
+            activity.id == delivery.activity_and_title().0
                 && activity.unix_millis == delivery.activity_at_ms
                 && activity.verified_at(read.read_at_ms)
         }) {
@@ -728,7 +741,36 @@ fn stage_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<()>> {
     let mut sources = BTreeSet::new();
     let mut bytes = 0;
     for observation in page.observations {
-        let mut read = make_observation(tx, &page.owner, &page.root, page.revision, observation)?;
+        let mut read = make_observation(
+            tx,
+            &page.owner,
+            &page.root,
+            page.revision,
+            sequence,
+            observation,
+        )?;
+        if antiburn_cloud_capture::title::supports(read.locator.format) {
+            let previous: Option<String> = tx
+                .query_row(
+                    "SELECT json_extract(CAST(observation AS TEXT), '$.title')
+                   FROM sync_source_observations WHERE owner = ?1 AND source_id = ?2",
+                    params![owner, read.source_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(previous) = previous {
+                let mut previous: TitleSelection = serde_json::from_str(&previous)?;
+                if let Some(current) = &mut read.title {
+                    if current.fingerprint == previous.fingerprint {
+                        current.sequence = previous.sequence;
+                    }
+                } else {
+                    previous.available = false;
+                    read.title = Some(previous);
+                }
+            }
+        }
         let encoded = match super::try_encode_bounded(&read, MAX_DELIVERY_BYTES)? {
             Some(encoded) => encoded,
             None => {
@@ -909,7 +951,7 @@ fn delete_pending_page(tx: &Transaction<'_>, owner: &str, root: &str) -> Result<
 /// folder choices. Ignore tokens superseded by a newer reader.
 fn discard_page(tx: &Transaction<'_>, page: SourcePage, reason: PolicyError) -> Result<Result<()>> {
     for observation in page.observations {
-        match make_observation(tx, &page.owner, &page.root, page.revision, observation) {
+        match make_observation(tx, &page.owner, &page.root, page.revision, 0, observation) {
             Ok(_) | Err(PolicyError::StaleObservation) => {}
             Err(error) => return Err(error),
         }
@@ -922,6 +964,7 @@ fn make_observation(
     owner: &PolicyOwner,
     root: &str,
     policy_revision: i64,
+    sequence: i64,
     observation: SourceObservation,
 ) -> Result<SavedObservation> {
     let SourceObservation {
@@ -929,6 +972,7 @@ fn make_observation(
         source_id,
         locator,
         source_version,
+        title_fingerprint,
         mut evidence,
         capture_folders,
         recorded_cwds,
@@ -942,6 +986,10 @@ fn make_observation(
         || evidence.read_at_ms <= 0
         || evidence.read_at_ms > now_ms()
         || source_version.len() > 512
+        || title_fingerprint.as_ref().is_some_and(|fingerprint| {
+            !valid_title_fingerprint(fingerprint)
+                || !antiburn_cloud_capture::title::supports(locator.format)
+        })
         || capture_folders.len() > 100
         || capture_folders.iter().any(|path| !path.is_absolute())
         || !valid_folder_proofs(&folder_proofs)
@@ -955,11 +1003,17 @@ fn make_observation(
         return Err(PolicyError::InvalidActivity);
     }
     evidence.activity = record_activity(tx, &fence, evidence.activity.take(), evidence.read_at_ms)?;
+    let title = title_fingerprint.map(|fingerprint| TitleSelection {
+        fingerprint,
+        sequence,
+        available: true,
+    });
     PolicyStore::finish_observation(tx, &fence)?;
     Ok(SavedObservation {
         source_id,
         locator,
         source_version,
+        title,
         evidence,
         capture_folders,
         recorded_cwds,
@@ -1214,6 +1268,18 @@ fn prepare_delivery(
         .activity
         .as_ref()
         .ok_or(PolicyError::InvalidActivity)?;
+    let activity_key = match &read.title {
+        Some(title) if title.available => {
+            format!(
+                "{}:title-v1:{}:{}",
+                activity.id, title.sequence, title.fingerprint
+            )
+        }
+        Some(_) if has_started_title_delivery(tx, &workspace, &read.source_id, &activity.id)? => {
+            return Ok(None);
+        }
+        _ => activity.id.clone(),
+    };
     let saved: Option<(String, String, bool, bool)> = tx
         .query_row(
             "SELECT capture_id, state, export_started,
@@ -1227,7 +1293,7 @@ fn prepare_delivery(
                 workspace.owner.account_id,
                 workspace.id,
                 read.source_id,
-                activity.id,
+                activity_key,
                 read.source_version,
             ],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -1291,7 +1357,7 @@ fn prepare_delivery(
         membership_generation: workspace.membership_generation,
         locator: read.locator.clone(),
         source_version: read.source_version.clone(),
-        activity_key: activity.id.clone(),
+        activity_key,
         activity_at_ms: activity.unix_millis,
         approval_ids,
         approved_folders,
@@ -1313,6 +1379,39 @@ fn prepare_delivery(
         cancelled_id,
         insert,
     }))
+}
+
+/// A temporary title read failure must not recapture the same activity just
+/// to omit its title. A new activity can still upload without title evidence.
+fn has_started_title_delivery(
+    tx: &Transaction<'_>,
+    workspace: &Workspace,
+    source_id: &str,
+    activity_id: &str,
+) -> Result<bool> {
+    let prefix = format!("{activity_id}:title-v1:");
+    Ok(tx.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM sync_deliveries
+            WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
+              AND destination_id = ?4 AND source_id = ?5
+              AND substr(
+                    CASE WHEN json_valid(CAST(selection AS TEXT))
+                         THEN json_extract(CAST(selection AS TEXT), '$.activity_key')
+                         ELSE activity_key END, 1, length(?6)) = ?6
+              AND (state IN ('frozen', 'accepted')
+                   OR (export_started = 1 AND state IN ('selected', 'revoked', 'recovery_required')))
+        )",
+        params![
+            workspace.owner.issuer,
+            workspace.owner.resource,
+            workspace.owner.account_id,
+            workspace.id,
+            source_id,
+            prefix,
+        ],
+        |row| row.get(0),
+    )?)
 }
 
 fn save_delivery(

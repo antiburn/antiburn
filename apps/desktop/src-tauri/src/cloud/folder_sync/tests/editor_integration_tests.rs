@@ -132,9 +132,25 @@ async fn editor_revision_and_folder_approval_commit_together() {
         grant_id: "grant-1".into(),
         grant_expires_at: 123,
     };
+    #[cfg(unix)]
+    let title_homes = {
+        use antiburn_cloud_capture::title::CodexTitleHome;
+        use std::os::unix::fs::MetadataExt;
+        let root = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("codex/sessions");
+        std::fs::create_dir_all(&root).unwrap();
+        let metadata = root.metadata().unwrap();
+        let home = CodexTitleHome::admit(&root, (metadata.dev(), metadata.ino())).unwrap();
+        BTreeMap::from([("codex-store".to_owned(), home)])
+    };
+    #[cfg(not(unix))]
+    let title_homes = BTreeMap::new();
     let review = |path| {
         let id = "folder".to_owned();
-        let scope = "pi-store".to_owned();
+        let scope = "codex-store".to_owned();
         FolderReview {
             expected_revision: 0,
             policy_revision: 0,
@@ -173,6 +189,7 @@ async fn editor_revision_and_folder_approval_commit_together() {
                 folder_scopes: [(id, scope)].into(),
                 ..SaveAuthority::default()
             },
+            codex_title_homes: title_homes.clone(),
             onboarding: Some(binding.clone()),
         }
     };
@@ -253,6 +270,7 @@ async fn editor_revision_and_folder_approval_commit_together() {
     );
     let (policy, saved) = load(&queue, &owner).await.unwrap();
     assert_eq!(saved.revision, receipt.revision);
+    assert_eq!(saved.codex_title_homes, title_homes);
     assert!(!policy.approvals.is_empty());
     assert!(
         policy

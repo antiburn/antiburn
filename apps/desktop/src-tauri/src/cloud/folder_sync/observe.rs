@@ -54,6 +54,11 @@ pub(super) async fn observe(
     let app = app.clone();
     let generation = account.generation;
     let owner = account.owner.clone();
+    #[cfg(unix)]
+    let codex_title_home = saved
+        .codex_title_homes
+        .get(&source.locator.source_scope_id)
+        .cloned();
     let read = {
         let app = app.clone();
         let limits = limits.clone();
@@ -87,6 +92,27 @@ pub(super) async fn observe(
                     if !matches_open_store(&owner, &locator, &read.candidate) {
                         return Err(Some(read.activity));
                     }
+                    #[cfg(unix)]
+                    let read = {
+                        let mut read = read;
+                        read.title_fingerprint = super::source_scan::observe_title(
+                            &app,
+                            &owner,
+                            &locator,
+                            &read.candidate,
+                            codex_title_home.as_ref(),
+                            &limits,
+                            &current,
+                        )
+                        .and_then(|section| {
+                            antiburn_cloud_capture::title::fingerprint(
+                                &section,
+                                &locator.native_session_id,
+                            )
+                            .map(str::to_owned)
+                        });
+                        read
+                    };
                     let binding = binding.filter(|before| {
                         super::super::session_sync::indexed_binding(
                             &app.state::<crate::store::Store>(),
@@ -177,6 +203,7 @@ pub(super) async fn make_observation(
         activity,
         pi_routing,
         file_generation,
+        title_fingerprint,
     } = read;
     let activity = save_read_activity(queue, &fence, activity, read_at_ms).await?;
     let mut routes = Vec::new();
@@ -281,6 +308,7 @@ pub(super) async fn make_observation(
         source_id,
         locator,
         source_version,
+        title_fingerprint,
         evidence,
         capture_folders,
         recorded_cwds: Some(recorded_cwds),

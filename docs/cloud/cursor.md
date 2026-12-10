@@ -112,6 +112,14 @@ preserves exact bytes. Capture does not upload the sidecar, `store.db`, encrypte
 blobs, database keys, or external files. Legacy `chatSessions` JSON and
 unbound transcripts remain unsupported.
 
+If `store.db` exists beside the proved CLI `meta.json`, the worker can read one
+bounded [title observation](capture-metadata.md#desktop-session-title). It
+requires one `meta` row with key `sessionMeta` and a matching top-level
+`agentId`. Its `value` must be JSON text or ASCII hex that decodes to JSON.
+The worker requires a top-level `name`. Explicit `null` proves a clear; a
+missing, blank, unreadable, conflicting, or oversized value leaves the title
+unavailable. The worker does not read message blobs or upload the database.
+
 ## Bounds and fixtures
 
 Composer rows use the [typed SQLite format](sqlite-native.md). Unknown ordinary

@@ -604,6 +604,10 @@ struct SavedEditor {
     revision: i64,
     selection: Selection,
     folders: BTreeMap<String, SavedFolder>,
+    /// Local companion proofs. An existing source scope keeps the home that
+    /// was observed when it first gained title access.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    codex_title_homes: BTreeMap<String, antiburn_cloud_capture::title::CodexTitleHome>,
 }
 
 struct FolderReview {
@@ -613,6 +617,7 @@ struct FolderReview {
     folders: BTreeMap<String, SavedFolder>,
     choices: BTreeMap<String, FolderChoice>,
     authority: SaveAuthority,
+    codex_title_homes: BTreeMap<String, antiburn_cloud_capture::title::CodexTitleHome>,
     onboarding: Option<Binding>,
 }
 
@@ -640,7 +645,7 @@ impl FolderReview {
             .map(|(id, folder)| (id.clone(), folder.path.clone()))
             .collect();
         Queue::set_folder_paths_in(transaction, owner, &paths)?;
-        Queue::save_policy_in(
+        let policy = Queue::save_policy_in(
             transaction,
             owner,
             self.policy_revision,
@@ -648,6 +653,19 @@ impl FolderReview {
             &self.authority,
             approved_at_ms,
         )?;
+        let approved_scopes: BTreeSet<_> = policy
+            .approvals
+            .iter()
+            .map(|approval| approval.source_scope.as_str())
+            .collect();
+        saved
+            .codex_title_homes
+            .retain(|scope, _| approved_scopes.contains(scope.as_str()));
+        for (scope, home) in self.codex_title_homes {
+            if approved_scopes.contains(scope.as_str()) {
+                saved.codex_title_homes.entry(scope).or_insert(home);
+            }
+        }
         saved.revision = saved
             .revision
             .checked_add(1)
@@ -1114,14 +1132,14 @@ async fn save_confirmed(
     if !approve.is_empty() && account.review_revision(expected)? != confirmation.expected_revision {
         return Ok(SaveResult::Conflict);
     }
-    let scopes = if approve.is_empty() {
-        BTreeSet::new()
+    let (scopes, codex_title_homes) = if approve.is_empty() {
+        (BTreeSet::new(), BTreeMap::new())
     } else {
-        source_scan::inventory(app, account, &controller.sync_work)
-            .await?
-            .roots
-            .into_keys()
-            .collect()
+        let inventory = source_scan::inventory(app, account, &controller.sync_work).await?;
+        (
+            inventory.roots.into_keys().collect(),
+            inventory.codex_title_homes,
+        )
     };
     if !approve.is_empty() && scopes.is_empty() {
         return Ok(SaveResult::Blocked {
@@ -1217,6 +1235,7 @@ async fn save_confirmed(
         folders,
         choices,
         authority,
+        codex_title_homes,
         onboarding: onboarding.then(|| account.grant.clone()),
     };
     let admission = lock_reviewed_account(app, account).await?;
