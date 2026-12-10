@@ -219,7 +219,6 @@ describe("static app search", () => {
   )
   it("retains settings controls and agent filter targets", () => {
     for (const [control, entry] of Object.entries(SETTINGS_SEARCH_TARGETS)) {
-      if ("legacy" in entry) continue
       expect(searchApp(entry.label, "macos", true, [], true)).toContainEqual(
         expect.objectContaining({
           target: { kind: "setting", control },
@@ -274,7 +273,6 @@ describe("static app search", () => {
   it("opens the Agents, Sessions, and Checks controls in their Settings panes", () => {
     for (const [control, pane] of [
       ["sourceAgents", "agents"],
-      ["sessionFolders", "sessions"],
       ["recentDays", "sessions"],
       ["typeSafeApiKey", "checks"],
     ] as const) {
@@ -286,7 +284,7 @@ describe("static app search", () => {
         expect.objectContaining({ id: `settings:${pane}:${control}` }),
       )
     }
-    const groups = groupAppResults("scan folders", "macos")
+    const groups = groupAppResults("session retention", "macos")
     expect(groups.map((group) => group.label)).toEqual(["Best match"])
     expect(groups[0]!.results[0]!.detail).toBe("Settings · Sessions")
   })
@@ -308,7 +306,23 @@ it("excludes Cloud search controls unless the native feature is enabled", () => 
   expect(searchApp("Antiburn Cloud", "macos", true, [], true)).toContainEqual(
     expect.objectContaining({ id: "settings:sessions:cloudUpload" }),
   )
-  expect(searchApp("Cloud sources")).toContainEqual(
-    expect.objectContaining({ id: "settings:sessions:sessionFolders" }),
+  expect(searchApp("Cloud sources")).toEqual([])
+  expect(searchApp("Cloud sources", "macos", true, [], true)).toContainEqual(
+    expect.objectContaining({ id: "settings:sessions:cloudFolders" }),
+  )
+  expect(searchApp("session folders", "macos", true, [], true)).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ id: "settings:sessions:cloudFolders" }),
+      expect.objectContaining({ id: "settings:sessions:sourceScanning" }),
+    ]),
   )
 })
+
+it.each(["scan folders", "session folders", "saved scan settings"])(
+  "finds local scanning settings for %s without Cloud",
+  (query) => {
+    expect(searchApp(query)).toContainEqual(
+      expect.objectContaining({ id: "settings:sessions:sourceScanning" }),
+    )
+  },
+)

@@ -25,7 +25,6 @@ use antiburn_local::paths::scan_roots as engine_scan_roots;
 use antiburn_local::paths::{home_dir, protected};
 use antiburn_local::pricing::ModelTokens;
 use antiburn_local::repositories as repositories_engine;
-use antiburn_local::repositories::platform::{PlatformDiscovery as _, platform};
 use tauri::{Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
 
@@ -405,9 +404,9 @@ pub async fn set_onboarding_state(
     onboarding.check_renderer(generation).map_err(fail)?;
     let store = app.state::<Store>().inner().clone();
     #[cfg(feature = "cloud")]
-    if let Ok(true) = crate::cloud::onboarding_requires_cancel(app.clone(), state).await {
+    if let Ok(Some(attempt)) = crate::cloud::onboarding_requires_cancel(app.clone(), state).await {
         onboarding.check_renderer(generation).map_err(fail)?;
-        let _ = crate::cloud::cloud_cancel(app.clone()).await;
+        crate::cloud::cancel_onboarding_browser(app.clone(), attempt);
     }
     let record_app = app.clone();
     let (saved, completion) = run_blocking(move || {
@@ -616,12 +615,9 @@ fn apply_settings_transition(app: &tauri::AppHandle, previous: &AppSettings, sav
     }
     crate::app_presence::apply_transition(app, previous, saved);
 
-    // Widening the window past what the store holds,
-    // resuming discovery, and changing the folder gate all want fresh data
-    // immediately rather than at the next tick.
+    // Widening the activity window or resuming discovery requests a scan now.
     let wants_scan = saved.activity_window_days > previous.activity_window_days
-        || (previous.discovery_paused && !saved.discovery_paused)
-        || previous.include_non_repo_folders != saved.include_non_repo_folders;
+        || (previous.discovery_paused && !saved.discovery_paused);
     if wants_scan && !saved.discovery_paused {
         app.state::<ScanController>()
             .request(ScanTrigger::SettingsTransition);
@@ -714,10 +710,6 @@ fn record_settings_transition(app: &tauri::AppHandle, previous: &AppSettings, sa
             previous.discovery_paused != saved.discovery_paused,
             "discovery_paused",
         ),
-        (
-            previous.include_non_repo_folders != saved.include_non_repo_folders,
-            "include_non_repo_folders",
-        ),
     ] {
         if changed {
             crate::analytics::record(
@@ -798,7 +790,7 @@ pub(crate) fn recent_activity_entries(
     let repositories = store.repositories()?;
     sessions
         .into_iter()
-        .map(|session| activity_entry(store, &repositories, session, now))
+        .map(|session| activity_entry(store, &repositories, session, None, now))
         .collect()
 }
 
@@ -811,6 +803,7 @@ pub(crate) fn activity_entry(
     store: &Store,
     repositories: &[RepositoryRecord],
     session: SessionRecord,
+    _source_incarnation: Option<i64>,
     now: i64,
 ) -> anyhow::Result<ActivityEntry> {
     let analysis = store.analysis(&session.key)?;
@@ -841,7 +834,7 @@ pub(crate) fn activity_entry(
             } else {
                 repositories
             },
-            session.cwd.as_deref(),
+            session.project_root.as_deref().or(session.cwd.as_deref()),
         ),
         timestamp: iso_from_epoch(session.updated_at_epoch),
         is_active: session.key.remote_host_id().is_none()
@@ -850,9 +843,9 @@ pub(crate) fn activity_entry(
         wsl_distro: session.wsl_distro.clone(),
         remote_host_id: session.key.remote_host_id().map(str::to_owned),
         #[cfg(feature = "cloud")]
-        source_revision: crate::cloud::sync::session_sync::activity_source_revision(
-            store, &session,
-        )?,
+        source_revision: _source_incarnation.and_then(|incarnation| {
+            crate::cloud::session_sync::activity_source_revision(&session, incarnation)
+        }),
         title: session.title.clone(),
         has_fork_parent: session.fork_parent_session_id.is_some(),
         fork_child_count: store.fork_children(&session.key)?.len() as u32,
@@ -2250,43 +2243,30 @@ pub async fn list_session_folders(app: tauri::AppHandle) -> CommandResult<Vec<Re
         .map_err(fail)
 }
 
-/// Include or ignore one repository.
+/// Include or exclude one local session folder and refresh the session list.
 #[tauri::command]
 pub async fn set_repository_enabled(
     app: tauri::AppHandle,
     key: String,
     enabled: bool,
-) -> Result<Vec<RepositoryItem>, serde_json::Value> {
-    let revision = {
-        let store = app.state::<Store>();
-        // Propagate policy, file, and purge failures before reporting removal.
-        // A repeated request retries incomplete file and purge work.
-        repositories::set_enabled(&store, &key, enabled)
-            .await
-            .map_err(|error| {
-                if let Some(policy_error) =
-                    error.downcast_ref::<repositories::ScanFolderPolicyError>()
-                {
-                    serde_json::json!({
-                        "code": "scan_folder_policy",
-                        "message": policy_error.to_string()
-                    })
-                } else {
-                    serde_json::Value::String(fail(error))
-                }
-            })?;
-        // Read a revision that covers the completed purge before reporting the removal.
-        store.revision()
-    };
-    // A broad removal makes the registry check purged rows. The index invalidation
-    // refreshes lists. Re-enabling requests discovery.
-    if !enabled {
+) -> CommandResult<()> {
+    let store = app.state::<Store>();
+    if !repositories::set_enabled(&store, &key, enabled)
+        .await
+        .map_err(fail)?
+    {
+        return Err("This scan folder is no longer listed.".into());
+    }
+    if enabled {
+        app.state::<ScanController>()
+            .request(ScanTrigger::ScanFoldersChanged);
+    } else {
         crate::session_lifecycle::report(
             &app,
             crate::session_lifecycle::SyncObservation::Removed {
                 scope: crate::session_lifecycle::RemovalScope::Broad,
                 reason: crate::session_lifecycle::RemovalReason::Purged,
-                revision,
+                revision: store.revision(),
             },
         );
     }
@@ -2297,13 +2277,7 @@ pub async fn set_repository_enabled(
         },
     );
     crate::jev::settings::changed(&app);
-    if enabled {
-        app.state::<ScanController>()
-            .request(ScanTrigger::RepositoryToggle);
-    }
-    list_repositories(app)
-        .await
-        .map_err(serde_json::Value::String)
+    Ok(())
 }
 
 /// Only the projection bridge emits this lifecycle scope with canonical sequences.
@@ -2331,7 +2305,7 @@ pub async fn refresh_repositories(app: tauri::AppHandle) -> CommandResult<Vec<Re
 
 static SCAN_ROOT_EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// List the extra scan roots, including disabled roots.
+/// List saved search locations, including disabled ones.
 #[tauri::command]
 pub async fn list_scan_roots(
     app: tauri::AppHandle,
@@ -2340,30 +2314,7 @@ pub async fn list_scan_roots(
     sync_scan_root_mirror(app.state::<Store>().inner().clone()).await
 }
 
-/// List the default directories the engine searches.
-#[tauri::command]
-pub fn default_scan_roots() -> Vec<String> {
-    let Some(home) = antiburn_local::paths::home_dir() else {
-        return Vec::new();
-    };
-    platform()
-        .common_code_dirs()
-        .iter()
-        .map(|dir| home.join(dir).to_string_lossy().to_string())
-        .collect()
-}
-
-#[tauri::command]
-pub async fn add_scan_root(
-    app: tauri::AppHandle,
-    path: String,
-) -> CommandResult<Vec<crate::dto::ScanRootItem>> {
-    let roots = change_scan_roots(&app, move |store| store.add_scan_root(&path)).await?;
-    app.state::<ScanController>()
-        .request(ScanTrigger::ScanRootAdded);
-    Ok(roots)
-}
-
+/// Change whether the scanner uses a saved search location.
 #[tauri::command]
 pub async fn set_scan_root_enabled(
     app: tauri::AppHandle,
@@ -2376,11 +2327,12 @@ pub async fn set_scan_root_enabled(
     .await?;
     if enabled {
         app.state::<ScanController>()
-            .request(ScanTrigger::ScanRootAdded);
+            .request(ScanTrigger::ScanFoldersChanged);
     }
     Ok(roots)
 }
 
+/// Remove a saved search location.
 #[tauri::command]
 pub async fn remove_scan_root(
     app: tauri::AppHandle,
@@ -2389,6 +2341,7 @@ pub async fn remove_scan_root(
     change_scan_roots(&app, move |store| store.remove_scan_root(&path)).await
 }
 
+/// Serialize edits through the SQLite update and the retryable engine mirror.
 async fn change_scan_roots(
     app: &tauri::AppHandle,
     change: impl FnOnce(&Store) -> anyhow::Result<()> + Send + 'static,
@@ -2408,23 +2361,16 @@ async fn sync_scan_root_mirror(store: Store) -> CommandResult<Vec<crate::dto::Sc
         Ok((roots, mirror))
     })
     .await?;
-    if roots
-        .iter()
-        .filter(|root| root.enabled)
+    let enabled = roots.iter().filter(|root| root.enabled);
+    if !enabled
+        .clone()
         .map(|root| std::path::Path::new(&root.path))
         .eq(mirror.iter().map(|path| path.as_path()))
     {
-        return Ok(roots);
+        engine_scan_roots::replace_scan_roots(&state_dir, enabled.map(|root| root.path.as_str()))
+            .await
+            .map_err(fail)?;
     }
-    engine_scan_roots::replace_scan_roots(
-        &state_dir,
-        roots
-            .iter()
-            .filter(|root| root.enabled)
-            .map(|root| root.path.as_str()),
-    )
-    .await
-    .map_err(fail)?;
     Ok(roots)
 }
 
@@ -3557,6 +3503,7 @@ mod project_folder_tests {
     fn session_record(source_kind: &str, source_label: &str) -> SessionRecord {
         SessionRecord {
             recorded_cwd: Some(String::new()),
+            project_root: None,
             key: SessionKey::for_session("claude-code", "session-1", None),
             source_kind: source_kind.into(),
             source_label: source_label.into(),
@@ -3578,8 +3525,11 @@ mod project_folder_tests {
     fn session_project_folder_uses_stored_origin_and_cwd() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory(dir.path()).unwrap();
+        let historical = dir.path().join("historical");
+        std::fs::create_dir(&historical).unwrap();
         let mut local = SessionRecord {
             recorded_cwd: Some(String::new()),
+            project_root: Some(historical.to_string_lossy().into_owned()),
             key: SessionKey::new("native", "claude-code", "same"),
             source_kind: "file".into(),
             source_label: "/synthetic/local.jsonl".into(),
@@ -3623,6 +3573,14 @@ mod project_folder_tests {
         );
         assert!(session_project_directory(&store, &remote.key).is_err());
         assert!(session_project_directory(&store, &unknown.key).is_err());
+        local.cwd = Some(dir.path().join("missing").to_string_lossy().into_owned());
+        store
+            .upsert_sessions(
+                std::slice::from_ref(&local),
+                &crate::agents::evidence_cohort(),
+            )
+            .unwrap();
+        assert!(session_project_directory(&store, &local.key).is_err());
         store.delete_session(&local.key).unwrap();
         assert!(session_project_directory(&store, &local.key).is_err());
         wsl.cwd = Some(dir.path().join("missing").to_string_lossy().into_owned());

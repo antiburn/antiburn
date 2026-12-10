@@ -99,6 +99,57 @@ fn database() -> (tempfile::TempDir, std::path::PathBuf) {
     (directory, path)
 }
 
+#[tokio::test]
+async fn opencode_database_lookup_uses_the_admitted_store_for_a_duplicate_id() {
+    let (_first, first_path) = database();
+    let (_second, second_path) = database();
+    let first_path = first_path.canonicalize().unwrap();
+    let second_path = second_path.canonicalize().unwrap();
+    let session_id = "ses_parent";
+    let cursor_for = |path: &std::path::Path| {
+        let file = std::fs::File::open(path).unwrap();
+        let identity = SourceStat::from_open_std_file(&file)
+            .unwrap()
+            .identity
+            .unwrap();
+        format!(
+            "{OPENCODE_DATABASE_CURSOR_PREFIX}{}",
+            serde_json::json!([path, session_id, identity, "revision"])
+        )
+    };
+    let first_cursor = cursor_for(&first_path);
+    let second_cursor = cursor_for(&second_path);
+    for (path, cursor) in [(&first_path, &first_cursor), (&second_path, &second_cursor)] {
+        assert!(matches!(
+            locate_opencode_database(session_id, SourceFormat::OpenCodeSqliteV2, cursor).await,
+            Some(SessionSource::ProviderDb {
+                db_path,
+                session_id: raw_id,
+                source_format: Some(SourceFormat::OpenCodeSqliteV2),
+                ..
+            }) if db_path == *path && raw_id == session_id
+        ));
+    }
+    assert!(
+        locate_opencode_database("ses_child", SourceFormat::OpenCodeSqliteV2, &first_cursor)
+            .await
+            .is_none()
+    );
+    assert!(
+        locate_opencode_database(session_id, SourceFormat::OpenCodeSqliteV1, &first_cursor)
+            .await
+            .is_none()
+    );
+
+    std::fs::rename(&first_path, first_path.with_extension("moved")).unwrap();
+    std::fs::copy(&second_path, &first_path).unwrap();
+    assert!(
+        locate_opencode_database(session_id, SourceFormat::OpenCodeSqliteV2, &first_cursor)
+            .await
+            .is_none()
+    );
+}
+
 async fn publish_fixture(
     directory: &std::path::Path,
     path: std::path::PathBuf,
@@ -144,6 +195,7 @@ async fn publish_fixture_with_prompts(
                 title_source: None,
                 cwd: Some("/repo".to_owned()),
                 recorded_cwd: Some(String::new()),
+                project_root: None,
                 surface: "cli".to_owned(),
                 updated_at_epoch: Some(4),
                 activity_cursor: String::new(),

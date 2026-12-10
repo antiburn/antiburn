@@ -1,14 +1,5 @@
 import { beforeEach, expect, it, vi } from "vitest"
-import {
-  cloudProjectSelectionKey,
-  cloudProjectChoices,
-  cloudDisplayPath,
-  mergeCloudProjectGroups,
-  selectedCloudProjectPaths,
-  desktopCloudPort,
-  type CloudProjectGroup,
-  type DesktopCloudProjectGroup,
-} from "./cloud"
+import { desktopCloudPort, emptyCloudSnapshot } from "./cloud"
 import type { AppInfo, LocalToolsStatus } from "./ipcPayloads"
 
 const mocks = vi.hoisted(() => ({
@@ -32,28 +23,6 @@ beforeEach(() => {
   mocks.hasShell.mockReturnValue(true)
   mocks.appInfo.mockResolvedValue({ cloudEnabled: true })
   mocks.invoke.mockResolvedValue({ status: "unavailable" })
-})
-
-it.each([
-  ["/Users/avery/dev/Studio", "/Users/avery", "~/dev/Studio"],
-  ["/Users/avery", "/Users/avery/", "~"],
-  ["/Users/avery-other/dev/Studio", "/Users/avery", "/Users/avery-other/dev/Studio"],
-  ["/Users/jordan/dev/Studio", "/Users/avery", "/Users/jordan/dev/Studio"],
-  ["/Users/avery/dev/Studio", null, "/Users/avery/dev/Studio"],
-  ["C:\\Users\\Avery\\dev\\Studio", "C:\\Users\\Avery\\", "~\\dev\\Studio"],
-])("abbreviates only the current proved home in %s", (path, home, expected) => {
-  expect(cloudDisplayPath(path, home)).toBe(expected)
-})
-
-it("reads the display home from the shared desktop AppInfo contract", async () => {
-  expect(await desktopCloudPort.displayHome?.()).toBeNull()
-  mocks.appInfo.mockResolvedValue({
-    cloudEnabled: true,
-    homeDirectory: "/Users/avery",
-  })
-  expect(await desktopCloudPort.displayHome?.()).toBe("/Users/avery")
-  mocks.hasShell.mockReturnValue(false)
-  expect(await desktopCloudPort.displayHome?.()).toBeNull()
 })
 
 it.each(["onboarding", "settings"])(
@@ -104,23 +73,22 @@ it("opens the dashboard without passing a URL or account proof", async () => {
   expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("cloud_open_dashboard")
 })
 
-it("sends the exact grant only for the folder continuation draft", async () => {
+it("saves the onboarding screen with the exact grant", async () => {
   const binding = { accountId: "synthetic-account", destinationId: "synthetic-personal" }
-  const value = { screen: "folders" as const, folders: [] }
+  const value = { screen: "folders" as const }
   const expectedGrant = { grantId: "synthetic-grant", grantExpiresAt: 10_000 }
-  await desktopCloudPort.save(value, binding, false, expectedGrant)
+  await desktopCloudPort.save(value, binding, expectedGrant)
   expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_save_draft", {
     value,
     binding,
-    foldersEdited: false,
     expectedGrant,
   })
   const back = { ...value, screen: "identity" as const }
-  await desktopCloudPort.save(back, binding, false)
+  await desktopCloudPort.save(back, binding, expectedGrant)
   expect(mocks.invoke).toHaveBeenLastCalledWith("cloud_save_draft", {
     value: back,
     binding,
-    foldersEdited: false,
+    expectedGrant,
   })
 })
 
@@ -133,176 +101,84 @@ it("passes an access update only when starting a scoped reapproval", async () =>
   })
 })
 
+it("uses the exact folder commands and passes the grant binding to every operation", async () => {
+  const binding = {
+    accountId: "synthetic-account",
+    destinationId: "synthetic-personal",
+    grantId: "synthetic-grant",
+    grantExpiresAt: 10_000,
+  }
+  const confirmation = {
+    mode: "settings",
+    expectedRevision: "1:reviewed",
+    selection: { roots: [], reviewedIds: [] },
+    assignments: [],
+    approveFolderIds: [],
+  } as const
+  const folderSync = desktopCloudPort.folderSync!
+  await folderSync.watch(vi.fn())
+  await folderSync.watchStatus(vi.fn())
+  await folderSync.read(binding, true)
+  await folderSync.refreshWorkspaces(binding)
+  await folderSync.readStatus(binding)
+  await folderSync.pick(binding)
+  await folderSync.requestAccess(binding, "studio")
+  await folderSync.save(binding, confirmation)
+  await folderSync.setPaused(binding, 1, true)
+  await folderSync.syncNow(binding, 1)
+  expect(mocks.listen.mock.calls.map(([event]) => event)).toEqual([
+    "cloud:folder-sync-changed",
+    "session:folder-counts-changed",
+    "session:index-changed",
+    "scan:finished",
+    "cloud:folder-sync-status-changed",
+  ])
+  expect(mocks.invoke.mock.calls).toEqual([
+    ["cloud_folder_sync_read", { binding, refresh: true }],
+    ["cloud_folder_sync_refresh_workspaces", { binding }],
+    ["cloud_folder_sync_status", { binding }],
+    ["cloud_folder_sync_inspect", { binding }],
+    ["cloud_folder_sync_request_access", { binding, folderId: "studio" }],
+    ["cloud_folder_sync_save", { binding, confirmation }],
+    ["cloud_folder_sync_set_paused", { binding, revision: 1, paused: true }],
+    ["cloud_folder_sync_now", { binding, revision: 1 }],
+  ])
+})
+
+it("coalesces local count updates and stops the pending read when the editor closes", async () => {
+  vi.useFakeTimers()
+  try {
+    const changed = vi.fn()
+    const stop = await desktopCloudPort.folderSync!.watch(changed)
+    const localEvents = mocks.listen.mock.calls.slice(1)
+    for (const [, receive] of localEvents) receive({ payload: null })
+    expect(changed).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1000)
+    expect(changed).toHaveBeenCalledOnce()
+    localEvents[0]![1]({ payload: null })
+    stop()
+    vi.advanceTimersByTime(1000)
+    expect(changed).toHaveBeenCalledOnce()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 it.each(["browser", "ordinary build"])(
   "does not invoke capture or dashboard commands in %s",
   async (build) => {
     if (build === "browser") mocks.hasShell.mockReturnValue(false)
     else mocks.appInfo.mockResolvedValue({ cloudEnabled: false })
-    expect(await desktopCloudPort.ongoing.status()).toBeNull()
-    await expect(desktopCloudPort.ongoing.setEnabled(true)).rejects.toThrow(
-      "Cloud is unavailable",
-    )
+    expect(await desktopCloudPort.read()).toEqual(emptyCloudSnapshot)
     await expect(
-      desktopCloudPort.ongoing.groups(
-        {
-          accountId: "synthetic-account",
-          destinationId: "synthetic-personal",
-        },
-        null,
-      ),
-    ).resolves.toMatchObject({
-      groups: [],
-    })
+      desktopCloudPort.folderSync!.read({
+        accountId: "synthetic-account",
+        destinationId: "synthetic-personal",
+        grantId: "synthetic-grant",
+        grantExpiresAt: 10_000,
+      }),
+    ).rejects.toThrow("Cloud is unavailable")
     await expect(desktopCloudPort.openDashboard?.()).rejects.toThrow("Cloud is unavailable.")
     expect(mocks.invoke).not.toHaveBeenCalled()
   },
 )
-
-const projects: readonly CloudProjectGroup[] = [
-  {
-    id: "studio",
-    name: "Studio",
-    path: "/Example/Studio",
-    memberPaths: ["/Example/Studio", "/Example/worktrees/studio-fix"],
-    sessionCount: 8,
-    worktreeCount: 1,
-  },
-  {
-    id: "website",
-    name: "Website",
-    path: "/Example/Website",
-    memberPaths: ["/Example/Website"],
-    sessionCount: 3,
-    worktreeCount: 0,
-  },
-]
-
-it("caps merged repository paths in page order and keeps verified selection anchors", () => {
-  const path = "/Example/Studio"
-  const firstAnchor = {
-    sourceKind: "codex_jsonl" as const,
-    sourcePath: "/Example/codex/sessions",
-    projectPath: path,
-  }
-  const firstPaths = Array.from({ length: 511 }, (_, index) => `/worktrees/studio-${index}`)
-  const firstPage: DesktopCloudProjectGroup = {
-    id: "studio",
-    environment: "native",
-    path,
-    label: "Studio",
-    folderPaths: [...firstPaths, path],
-    worktreeCount: 511,
-    repositoryWide: true,
-    agents: ["codex"],
-    sessionCount: 1,
-    captureSessionCount: 1,
-    captureSupported: true,
-    groupingComplete: true,
-    projects: [firstAnchor],
-  }
-  const laterAnchor = {
-    ...firstAnchor,
-    sourcePath: "/Example/other-codex/sessions",
-    projectPath: "/elsewhere/studio",
-  }
-  const unverifiedAnchor = {
-    ...firstAnchor,
-    sourcePath: "/Example/unverified-codex/sessions",
-    projectPath: "/ignored/studio",
-  }
-  const laterPage = {
-    ...firstPage,
-    path: laterAnchor.projectPath,
-    folderPaths: [
-      ...firstPaths.slice(0, 510),
-      "/worktrees/studio-later",
-      laterAnchor.projectPath,
-    ],
-    projects: [laterAnchor, unverifiedAnchor],
-  }
-
-  const [merged] = mergeCloudProjectGroups([firstPage], [laterPage])
-
-  expect(merged?.path).toBe(path)
-  expect(merged?.folderPaths).toEqual([
-    ...firstPaths.slice(0, 510),
-    path,
-    laterAnchor.projectPath,
-  ])
-  expect(merged?.projects).toEqual([firstAnchor, laterAnchor, unverifiedAnchor])
-})
-
-it("selects new project groups in memory without saving or granting consent", () => {
-  const choices = Object.freeze({})
-  expect(selectedCloudProjectPaths(projects, choices)).toEqual([
-    "/Example/Studio",
-    "/Example/Website",
-    "/Example/worktrees/studio-fix",
-  ])
-  expect(choices).toEqual({})
-  expect(mocks.invoke).not.toHaveBeenCalled()
-})
-
-it("excludes a whole project and its worktrees after an explicit local opt-out", () => {
-  expect(selectedCloudProjectPaths(projects, { studio: false })).toEqual(["/Example/Website"])
-})
-
-it("keeps a confirmed group exclusion ahead of defaults until it is explicitly selected", () => {
-  const saved = { studio: false }
-  expect(cloudProjectChoices(projects, saved, {}).studio).toBe(false)
-  expect(cloudProjectChoices(projects, saved, { studio: true }).studio).toBe(true)
-})
-
-it("carries an old group opt-out without carrying an old opt-in", () => {
-  const updated = projects.map((project) => ({ ...project, legacyOptOutId: "old-id" }))
-  expect(cloudProjectChoices(updated, { "old-id": false }, {}).studio).toBe(false)
-  expect(cloudProjectChoices(updated, { "old-id": true }, {}, false).studio).toBe(false)
-  expect(cloudProjectChoices(updated, { "old-id": false, studio: true }, {}).studio).toBe(true)
-})
-
-it("freezes only current member paths and requires a new key for an external worktree", () => {
-  const selected = selectedCloudProjectPaths(projects, {})
-  const key = cloudProjectSelectionKey(projects, {})
-  const expanded = projects.map((project) =>
-    project.id === "studio"
-      ? {
-          ...project,
-          memberPaths: [...project.memberPaths, "/Example/external/studio-review"],
-          worktreeCount: 2,
-        }
-      : project,
-  )
-  expect(selected).not.toContain("/Example/external/studio-review")
-  expect(cloudProjectSelectionKey(expanded, {})).not.toBe(key)
-  expect(selectedCloudProjectPaths(expanded, {})).toContain("/Example/external/studio-review")
-})
-
-it("keeps confirmation keys stable when counts or display order change", () => {
-  const reordered = projects
-    .map((project) => ({
-      ...project,
-      sessionCount: 20,
-      memberPaths: [...project.memberPaths].reverse(),
-    }))
-    .reverse()
-  expect(cloudProjectSelectionKey(reordered, {})).toBe(cloudProjectSelectionKey(projects, {}))
-})
-
-it("includes multiple source-owned CWD paths without inferring files or sibling folders", () => {
-  const group: CloudProjectGroup = {
-    ...projects[0]!,
-    memberPaths: ["/Example/Studio", "/Example/Studio/packages/web"],
-  }
-  const before = cloudProjectSelectionKey([group], {})
-  const changedCwd = {
-    ...group,
-    memberPaths: [...group.memberPaths, "/Example/another-cwd"],
-  }
-  expect(selectedCloudProjectPaths([changedCwd], {})).toEqual([
-    "/Example/Studio",
-    "/Example/Studio/packages/web",
-    "/Example/another-cwd",
-  ])
-  expect(cloudProjectSelectionKey([changedCwd], {})).not.toBe(before)
-  expect(selectedCloudProjectPaths([{ ...group, memberPaths: [] }], {})).toEqual([])
-})

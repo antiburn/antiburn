@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { CloudSession } from "../../onboarding/CloudSession"
-import { cloudProjectFixture } from "../../onboarding/__tests__/cloudProjectFixtures"
+import { cloudAccountFixture } from "../../onboarding/__tests__/cloudAccountFixture"
 import { SettingsWindowSession } from "./SettingsWindowSession"
 
 const appInfo = vi.hoisted(() => vi.fn())
@@ -130,12 +130,12 @@ describe("SettingsWindowSession", () => {
     unsubscribe()
   })
 
-  it("preloads Cloud folders once and reuses the verified list on show", async () => {
+  it("preloads the Cloud account once and reuses the verified account on show", async () => {
     appInfo.mockResolvedValue({ cloudEnabled: true })
     isVisible.mockResolvedValue(false)
     takeSettingsPane.mockResolvedValue("sessions")
-    const { port, ongoing } = cloudProjectFixture()
-    const folders = new CloudSession(port, { analytics: false, projectMode: "automatic" })
+    const { port } = cloudAccountFixture()
+    const folders = new CloudSession(port, { analytics: false, localTools: false })
     const session = new SettingsWindowSession(folders)
     const unsubscribe = session.subscribe(() => {})
     const stopPane = folders.subscribeSnapshot(() => {})
@@ -145,9 +145,9 @@ describe("SettingsWindowSession", () => {
       expect(port.read).not.toHaveBeenCalled()
       session.setPane("general")
       setVisibility("visible")
-      await vi.waitFor(() => expect(folders.getSnapshot().projects?.loaded).toBe(true))
+      await vi.waitFor(() => expect(folders.getSnapshot().loaded).toBe(true))
       expect(session.getSnapshot().pane).toBe("general")
-      const verifiedFolders = folders.getSnapshot().projects
+      const verifiedAccount = folders.getSnapshot().cloud
       session.setPane("sessions")
 
       setVisibility("hidden")
@@ -157,29 +157,26 @@ describe("SettingsWindowSession", () => {
       setVisibility("visible")
       stopCloudChanges()
 
-      expect(folders.getSnapshot().projects).toBe(verifiedFolders)
+      expect(folders.getSnapshot().cloud).toBe(verifiedAccount)
       expect(onCloudChange).not.toHaveBeenCalled()
       expect(port.watch).toHaveBeenCalledOnce()
       expect(port.read).toHaveBeenCalledOnce()
-      expect(ongoing.groups).toHaveBeenCalledOnce()
-      expect(ongoing.enable).not.toHaveBeenCalled()
     } finally {
       stopPane()
       unsubscribe()
     }
   })
 
-  it("clears the former account's folders when the account changes while hidden", async () => {
+  it("updates the account when the account changes while hidden", async () => {
     appInfo.mockResolvedValue({ cloudEnabled: true })
     takeSettingsPane.mockResolvedValue("sessions")
-    const { port, ongoing, emit } = cloudProjectFixture()
-    const folders = new CloudSession(port, { analytics: false, projectMode: "automatic" })
+    const { port, emit } = cloudAccountFixture()
+    const folders = new CloudSession(port, { analytics: false, localTools: false })
     const session = new SettingsWindowSession(folders)
     const unsubscribe = session.subscribe(() => {})
 
     try {
-      await vi.waitFor(() => expect(folders.getSnapshot().projects?.loaded).toBe(true))
-      expect(folders.getSnapshot().projects?.groups).toHaveLength(1)
+      await vi.waitFor(() => expect(folders.getSnapshot().loaded).toBe(true))
       setVisibility("hidden")
       vi.mocked(port.read).mockRejectedValue(new Error("Cloud read unavailable"))
       emit({
@@ -192,16 +189,12 @@ describe("SettingsWindowSession", () => {
           identity: { id: "other-account" },
           destination: { id: "other-personal" },
         },
-        ongoing: null,
-        projects: null,
       })
-      expect(ongoing.groups).toHaveBeenCalledOnce()
 
       setVisibility("visible")
 
       expect(folders.getSnapshot().cloud.identity?.id).toBe("other-account")
       expect(folders.getSnapshot().cloud.destination?.id).toBe("other-personal")
-      expect(folders.getSnapshot().projects?.groups).toEqual([])
       expect(port.read).toHaveBeenCalledOnce()
     } finally {
       unsubscribe()
@@ -219,8 +212,8 @@ describe("SettingsWindowSession", () => {
       shown.current = handler
       return () => {}
     })
-    const { port } = cloudProjectFixture()
-    const folders = new CloudSession(port, { analytics: false, projectMode: "automatic" })
+    const { port } = cloudAccountFixture()
+    const folders = new CloudSession(port, { analytics: false, localTools: false })
     const session = new SettingsWindowSession(folders)
     const unsubscribeFirst = session.subscribe(() => {})
     try {

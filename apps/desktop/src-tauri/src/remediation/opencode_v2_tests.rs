@@ -79,6 +79,7 @@ pub(super) fn publish_evidence(store: &Store, evidence: &SessionEvidence) -> Ses
                 title_source: None,
                 cwd: None,
                 recorded_cwd: Some(String::new()),
+                project_root: None,
                 surface: "cli".into(),
                 updated_at_epoch: Some(SESSION_STARTED_AT_EPOCH),
                 activity_cursor: "cursor".into(),

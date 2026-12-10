@@ -22,8 +22,10 @@ message, tool path, or inferred fork cannot grant permission.
   It does not read bubble payload.
   An ambiguous composer index marks the page incomplete. Other proved
   composers and the continuation remain available.
-- `workspace.json` must record one absolute local `folder` URI without escaped
-  path characters. For chunked headers, the global `composerHeaders` table
+- `workspace.json` must record one absolute local `folder` URI. Unix paths
+  cannot use escapes. On Windows the capture library accepts drive URIs such
+  as `file:///C%3A/Users/avery/work`. Windows rejects network shares and
+  escaped path separators. For chunked headers, the global `composerHeaders` table
   must have exactly one row with the root's `composerId` and the directory's
   `workspaceId`. An inline composer can also match through its own
   `workspaceIdentifier` or through the workspace's `allComposers` list. A
@@ -85,8 +87,10 @@ root must have exactly one `chats/<workspace>/<session>/meta.json` for that
 ID. Its `schemaVersion` must be `1`, `hasConversation` must be true, and its
 top-level `cwd` must match an approved folder. In the observed
 `2026.11.22-e9042b2` sample, the chat workspace name is the lowercase MD5 of
-that exact CWD. The transcript project name is the absolute path without its
-initial slash, with the other slashes replaced by hyphens. Both bindings must
+that exact CWD. On Unix the transcript project name drops the leading slash
+and replaces remaining slashes with hyphens. The Windows library recognizes
+fixed-drive keys such as `C--Users-avery-work` for `C:\Users\avery\work`.
+Both bindings must
 match. The library rejects duplicate IDs across transcript project roots.
 Storage directory names and transcript contents do not grant permission. GUI
 transcript mirrors without same-ID CLI metadata do not qualify.
@@ -97,9 +101,10 @@ session. Skip it without marking the page incomplete.
 Ambiguous or oversized sidecars block only their own candidate and mark the
 page incomplete. Folder discovery and Save follow continuations within a shared
 budget. Save still needs valid evidence for each selected folder group.
-Capture pins the transcript before
-reservation and checks the sidecar after reservation and again before
-publication. Every record must be a bounded LF-terminated JSON object. The
+Capture pins the transcript before reservation. The candidate binds the
+sidecar's project and `updatedAtMs` at admission. Capture checks both fields
+after reservation and again before publication. A changed date needs a new
+source read. Every record must be a bounded LF-terminated JSON object. The
 first record must be a user record with the observed `message.content` array.
 Capture verifies framing without rewriting bytes. The transcript stream uses ID
 `transcript`, role `native_transcript`, and schema `cursor-cli-jsonl`. It
@@ -124,3 +129,5 @@ The [Cursor fixtures](../../fixtures/cloud/cursor) are synthetic. Tests create
 temporary stores and files and verify selected bytes, row order, project
 rechecks, and exclusion of unrelated inputs. The fixture shapes are not a
 release range claim.
+
+Desktop capture on Windows remains unavailable.

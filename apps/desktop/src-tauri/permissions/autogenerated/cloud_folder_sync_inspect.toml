@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cloud-folder-sync-inspect"
+description = "Enables the cloud_folder_sync_inspect command without any pre-configured scope."
+commands.allow = ["cloud_folder_sync_inspect"]
+
+[[permission]]
+identifier = "deny-cloud-folder-sync-inspect"
+description = "Denies the cloud_folder_sync_inspect command without any pre-configured scope."
+commands.deny = ["cloud_folder_sync_inspect"]

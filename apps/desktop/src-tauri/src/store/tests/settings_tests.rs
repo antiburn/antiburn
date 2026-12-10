@@ -16,7 +16,6 @@ fn upgraded_store_caps_sessions_and_preserves_provider_usage_retention() {
         let original = Store::open(directory.path()).unwrap();
         {
             let connection = original.lock();
-            connection.pragma_update(None, "user_version", 97).unwrap();
             connection
                 .execute(
                     "DELETE FROM setting WHERE key IN ('sessionDataRetentionDays', ?1)",
@@ -32,13 +31,32 @@ fn upgraded_store_caps_sessions_and_preserves_provider_usage_retention() {
                     .unwrap();
             }
         }
+        let mut boundary = session("boundary", NOW - 30 * DAY);
+        boundary.cwd = Some("/workspace/inferred-repository".into());
+        boundary.recorded_cwd = Some("/workspace".into());
         original
             .upsert_sessions(
-                &[
-                    session("expired", NOW - 30 * DAY - 1),
-                    session("boundary", NOW - 30 * DAY),
-                ],
+                &[session("expired", NOW - 30 * DAY - 1), boundary.clone()],
                 &crate::agents::evidence_cohort(),
+            )
+            .unwrap();
+        original
+            .lock()
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS temp.activity_session_update;
+                 DROP TRIGGER pending_pi_checkout_source_changed;
+                 DROP TRIGGER session_checkout_source_changed;
+                 DROP TRIGGER folder_session_source_changed;
+                 DROP TABLE pending_pi_checkout;
+                 DROP TABLE session_checkout_observation;
+                 DROP TABLE folder_session_evidence;
+                 DROP TABLE folder_session_revision;
+                 DROP TABLE opencode_legacy_database_key;
+                 DROP INDEX opencode_v2_selection_native_id;
+                 DROP TABLE excluded_session_group;
+                 ALTER TABLE session DROP COLUMN project_root;
+                 PRAGMA user_version = 97;
+                 INSERT INTO setting (key, value) VALUES ('includeNonRepoFolders', 'false');",
             )
             .unwrap();
         drop(original);
@@ -51,10 +69,11 @@ fn upgraded_store_caps_sessions_and_preserves_provider_usage_retention() {
         );
         assert_eq!(store.apply_session_retention(NOW).unwrap().0, 1);
         assert_eq!(store.apply_session_retention(NOW).unwrap().0, 0);
-        assert_eq!(
-            store.recent_sessions(0, 100).unwrap()[0].key.session_id,
-            "boundary"
-        );
+        let surviving = &store.recent_sessions(0, 100).unwrap()[0];
+        assert_eq!(surviving.key, boundary.key);
+        assert_eq!(surviving.cwd.as_deref(), Some("/workspace"));
+        assert!(surviving.project_root.is_none());
+        assert!(store.internal_value("includeNonRepoFolders").is_none());
         drop(store);
 
         let reopened = Store::open(directory.path()).unwrap();
@@ -356,8 +375,6 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
     // Off by default: the Focus-status check needs its own macOS
     // authorization prompt, so the reader opts in first.
     assert!(!defaults.nudges_respect_dnd);
-    // New settings include sessions from ordinary folders.
-    assert!(defaults.include_non_repo_folders);
     assert!(!defaults.cloud_upload_enabled);
 
     let saved = store
@@ -371,7 +388,6 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
             dock_icon_visible: true,
             auto_update: false,
             discovery_paused: true,
-            include_non_repo_folders: true,
             cloud_upload_enabled: true,
             notifications_enabled: false,
             notify_update_available: false,
@@ -437,7 +453,6 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
     // the limits section and opened the skills table.
     assert!(saved.skills_mcp_expanded);
     assert!(saved.discovery_paused);
-    assert!(saved.include_non_repo_folders);
     // Each notification preference is stored on its own key, so a reader who
     // silences the master switch keeps the per-kind choices they made.
     assert!(!saved.notifications_enabled);
@@ -571,7 +586,7 @@ fn settings_snapshot_ignores_failed_scale_preserving_write() {
 }
 
 #[test]
-fn settings_replace_wrappers_fence_only_folder_policy_changes() {
+fn settings_changes_leave_the_repository_policy_generation_alone() {
     let store = store();
     let generation = store.repository_policy_snapshot().unwrap().generation;
     let (_, mut settings) = store.replace_settings(&AppSettings::default()).unwrap();
@@ -587,208 +602,20 @@ fn settings_replace_wrappers_fence_only_folder_policy_changes() {
         generation
     );
 
-    settings.include_non_repo_folders = false;
-    store.replace_settings(&settings).unwrap();
-    assert_eq!(
-        store.repository_policy_snapshot().unwrap().generation,
-        generation + 1
-    );
-    store.save_settings(&settings).unwrap();
-    assert_eq!(
-        store.repository_policy_snapshot().unwrap().generation,
-        generation + 1
-    );
-
-    settings.include_non_repo_folders = true;
-    store.save_settings(&settings).unwrap();
-    assert_eq!(
-        store.repository_policy_snapshot().unwrap().generation,
-        generation + 2
-    );
     assert_eq!(store.settings().unwrap(), settings);
     assert_eq!(store.settings_snapshot(), settings);
 }
 
 #[test]
-fn settings_replace_with_fences_folder_policy_before_callback() {
-    let store = store();
-    let generation = store.repository_policy_snapshot().unwrap().generation;
-
-    for (include_non_repo_folders, expected_generation) in [
-        (false, generation + 1),
-        (false, generation + 1),
-        (true, generation + 2),
-    ] {
-        let (_, saved, observed_generation) = store
-            .replace_settings_with(
-                &AppSettings {
-                    include_non_repo_folders,
-                    ..AppSettings::default()
-                },
-                |transaction, saved| {
-                    assert_eq!(super::settings::read_settings(transaction)?, *saved);
-                    let observed_generation = read_repository_policy_generation(transaction)?;
-                    assert_eq!(observed_generation, expected_generation);
-                    Ok(observed_generation)
-                },
-            )
-            .unwrap();
-        assert_eq!(saved.include_non_repo_folders, include_non_repo_folders);
-        assert_eq!(observed_generation, expected_generation);
-        assert_eq!(
-            store.repository_policy_snapshot().unwrap().generation,
-            expected_generation
-        );
-    }
-}
-
-#[test]
-fn settings_transition_fences_folder_policy_before_callback() {
-    let store = store();
-    let generation = store.repository_policy_snapshot().unwrap().generation;
-    let (previous, saved, ()) = store
-        .replace_settings_with_transition(
-            &AppSettings {
-                include_non_repo_folders: false,
-                ..AppSettings::default()
-            },
-            |transaction, previous, saved| {
-                assert!(previous.include_non_repo_folders);
-                assert!(!saved.include_non_repo_folders);
-                assert_eq!(super::settings::read_settings(transaction)?, *saved);
-                assert_eq!(
-                    read_repository_policy_generation(transaction)?,
-                    generation + 1
-                );
-                Ok(())
-            },
-        )
-        .unwrap();
-
-    assert!(previous.include_non_repo_folders);
-    assert!(!saved.include_non_repo_folders);
-    assert_eq!(
-        store.repository_policy_snapshot().unwrap().generation,
-        generation + 1
-    );
-    assert_eq!(store.settings_snapshot(), saved);
-}
-
-#[test]
-fn settings_scale_preserving_writes_fence_only_folder_policy_changes() {
-    let store = store();
-    let generation = store.repository_policy_snapshot().unwrap().generation;
-    store
-        .update_settings(|settings| settings.interface_scale_percent = 175)
-        .unwrap();
-    assert_eq!(
-        store.repository_policy_snapshot().unwrap().generation,
-        generation
-    );
-
-    for (include_non_repo_folders, expected_generation) in [
-        (false, generation + 1),
-        (false, generation + 1),
-        (true, generation + 2),
-    ] {
-        let (_, saved, ()) = store
-            .replace_settings_preserving_interface_scale(
-                &AppSettings {
-                    include_non_repo_folders,
-                    interface_scale_percent: 100,
-                    ..AppSettings::default()
-                },
-                |transaction, previous, saved| {
-                    assert_eq!(previous.interface_scale_percent, 175);
-                    assert_eq!(saved.interface_scale_percent, 175);
-                    assert_eq!(super::settings::read_settings(transaction)?, *saved);
-                    assert_eq!(
-                        read_repository_policy_generation(transaction)?,
-                        expected_generation
-                    );
-                    Ok(())
-                },
-            )
-            .unwrap();
-        assert_eq!(saved.include_non_repo_folders, include_non_repo_folders);
-        assert_eq!(saved.interface_scale_percent, 175);
-        assert_eq!(store.settings_snapshot(), saved);
-        assert_eq!(
-            store.repository_policy_snapshot().unwrap().generation,
-            expected_generation
-        );
-    }
-}
-
-#[test]
-fn settings_update_wrappers_fence_only_folder_policy_changes() {
-    let store = store();
-    let generation = store.repository_policy_snapshot().unwrap().generation;
-
-    for (include_non_repo_folders, expected_generation) in [
-        (false, generation + 1),
-        (false, generation + 1),
-        (true, generation + 2),
-    ] {
-        let (_, saved, result) = store
-            .update_settings_with(|settings| {
-                settings.include_non_repo_folders = include_non_repo_folders;
-                settings.theme = ThemePreference::Dark;
-                Ok("updated")
-            })
-            .unwrap();
-        assert_eq!(result, "updated");
-        assert_eq!(saved.include_non_repo_folders, include_non_repo_folders);
-        assert_eq!(store.settings().unwrap(), saved);
-        assert_eq!(
-            store.repository_policy_snapshot().unwrap().generation,
-            expected_generation
-        );
-    }
-    for (include_non_repo_folders, expected_generation) in [
-        (false, generation + 3),
-        (false, generation + 3),
-        (true, generation + 4),
-    ] {
-        store
-            .update_settings(|settings| {
-                settings.include_non_repo_folders = include_non_repo_folders
-            })
-            .unwrap();
-        assert_eq!(
-            store.repository_policy_snapshot().unwrap().generation,
-            expected_generation
-        );
-    }
-
-    let before = store.settings().unwrap();
-    let result = store.update_settings_with(|settings| -> anyhow::Result<()> {
-        settings.include_non_repo_folders = true;
-        anyhow::bail!("invalid settings")
-    });
-    assert_eq!(result.unwrap_err().to_string(), "invalid settings");
-    assert_eq!(store.settings().unwrap(), before);
-    assert_eq!(store.settings_snapshot(), before);
-    assert_eq!(
-        store.repository_policy_snapshot().unwrap().generation,
-        generation + 4
-    );
-}
-
-#[test]
-fn settings_folder_policy_generation_rolls_back_with_transaction_callbacks() {
+fn settings_writes_roll_back_with_transaction_callbacks() {
     for preserve_interface_scale in [false, true] {
         let store = store();
         store
-            .update_settings(|settings| {
-                settings.interface_scale_percent = 175;
-                settings.include_non_repo_folders = true;
-            })
+            .update_settings(|settings| settings.interface_scale_percent = 175)
             .unwrap();
         let before = store.settings().unwrap();
-        let generation = store.repository_policy_snapshot().unwrap().generation;
         let requested = AppSettings {
-            include_non_repo_folders: false,
+            theme: ThemePreference::Dark,
             ..before.clone()
         };
         let apply = |transaction: &rusqlite::Transaction<'_>,
@@ -796,13 +623,9 @@ fn settings_folder_policy_generation_rolls_back_with_transaction_callbacks() {
                      saved: &AppSettings|
          -> anyhow::Result<()> {
             assert_eq!(*previous, before);
-            assert!(!saved.include_non_repo_folders);
+            assert_eq!(saved.theme, ThemePreference::Dark);
             assert_eq!(super::settings::read_settings(transaction)?, *saved);
-            assert_eq!(
-                read_repository_policy_generation(transaction)?,
-                generation + 1
-            );
-            anyhow::bail!("rollback folder policy")
+            anyhow::bail!("rollback preferences")
         };
         let result = if preserve_interface_scale {
             store.replace_settings_preserving_interface_scale(&requested, apply)
@@ -810,21 +633,16 @@ fn settings_folder_policy_generation_rolls_back_with_transaction_callbacks() {
             store.replace_settings_with_transition(&requested, apply)
         };
 
-        assert_eq!(result.unwrap_err().to_string(), "rollback folder policy");
+        assert_eq!(result.unwrap_err().to_string(), "rollback preferences");
         assert_eq!(store.settings().unwrap(), before);
         assert_eq!(store.settings_snapshot(), before);
-        assert_eq!(
-            store.repository_policy_snapshot().unwrap().generation,
-            generation
-        );
     }
 }
 
 #[test]
-fn settings_write_failure_rolls_back_folder_policy_generation() {
+fn settings_write_failure_rolls_back_preferences() {
     let store = store();
     let before = store.settings().unwrap();
-    let generation = store.repository_policy_snapshot().unwrap().generation;
     store
         .lock()
         .execute_batch(
@@ -835,7 +653,6 @@ fn settings_write_failure_rolls_back_folder_policy_generation() {
         .unwrap();
 
     let result = store.update_settings_with(|settings| {
-        settings.include_non_repo_folders = true;
         settings.theme = ThemePreference::Dark;
         Ok(())
     });
@@ -848,40 +665,6 @@ fn settings_write_failure_rolls_back_folder_policy_generation() {
     );
     assert_eq!(store.settings().unwrap(), before);
     assert_eq!(store.settings_snapshot(), before);
-    assert_eq!(
-        store.repository_policy_snapshot().unwrap().generation,
-        generation
-    );
-}
-
-#[test]
-fn settings_policy_generation_failure_rolls_back_preferences() {
-    let store = store();
-    let before = store.settings().unwrap();
-    let generation = store.repository_policy_snapshot().unwrap().generation;
-    store
-        .lock()
-        .execute_batch(&format!(
-            "CREATE TRIGGER reject_policy_generation BEFORE INSERT ON setting
-             WHEN NEW.key = '{REPOSITORY_POLICY_GENERATION_KEY}'
-             BEGIN SELECT RAISE(ABORT, 'policy generation failure'); END;"
-        ))
-        .unwrap();
-
-    let result = store.update_settings(|settings| settings.include_non_repo_folders = false);
-
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("policy generation failure")
-    );
-    assert_eq!(store.settings().unwrap(), before);
-    assert_eq!(store.settings_snapshot(), before);
-    assert_eq!(
-        store.repository_policy_snapshot().unwrap().generation,
-        generation
-    );
 }
 
 #[test]
@@ -1025,12 +808,11 @@ fn v72_leaves_an_empty_or_missing_disabled_list_alone() {
 }
 
 #[test]
-fn cloud_preference_defaults_off_and_preserves_saved_folder_opt_out() {
+fn cloud_preference_defaults_off_and_persists() {
     let store = store();
     assert!(!store.settings().unwrap().cloud_upload_enabled);
     let saved = AppSettings {
         cloud_upload_enabled: true,
-        include_non_repo_folders: false,
         ..AppSettings::default()
     };
     store.save_settings(&saved).unwrap();

@@ -2,7 +2,7 @@
 //! evidence, not proof of remote ownership or permission to upload.
 
 use crate::cloud::repository_origin::RepositoryOrigin;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -19,22 +19,15 @@ const MAX_CACHED_ORIGINS: usize = 64;
 #[derive(Clone, PartialEq, Eq)]
 struct OriginConfig {
     origin: Option<RepositoryOrigin>,
-    core_worktree: Option<PrimaryWorktree>,
-    primary_worktree: Option<PrimaryWorktree>,
-}
-
-#[cfg(unix)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PrimaryWorktree {
-    Checkout,
-    Bare,
-    Unknown,
+    direct_checkout_verified: bool,
 }
 
 /// Keep a plain directory separate from a directory whose Git proof failed.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CheckoutOrigin {
+    #[cfg(unix)]
     Plain,
+    #[cfg(unix)]
     Verified {
         checkout: PathBuf,
         origin: Option<RepositoryOrigin>,
@@ -42,7 +35,30 @@ pub(super) enum CheckoutOrigin {
     UnverifiedGit,
 }
 
-type CheckoutWithPrimary = (CheckoutOrigin, Option<PathBuf>);
+impl CheckoutOrigin {
+    /// Return the checkout and its optional fetch origin, or `None` when the
+    /// path has no verified Git checkout.
+    pub(super) fn verified_checkout(self) -> Option<(PathBuf, Option<RepositoryOrigin>)> {
+        match self {
+            #[cfg(unix)]
+            Self::Verified { checkout, origin } => Some((checkout, origin)),
+            _ => None,
+        }
+    }
+
+    /// Route a plain directory or a verified checkout. An unknown Git layout
+    /// cannot establish the folder boundary.
+    #[cfg(not(windows))]
+    pub(super) fn route(self) -> Result<(Option<PathBuf>, Option<RepositoryOrigin>), ()> {
+        match self {
+            #[cfg(unix)]
+            Self::Plain => Ok((None, None)),
+            #[cfg(unix)]
+            Self::Verified { checkout, origin } => Ok((Some(checkout), origin)),
+            Self::UnverifiedGit => Err(()),
+        }
+    }
+}
 
 /// Reuse only parsed origins within one request. Each lookup verifies the
 /// checkout and reads current bounded config bytes, including on a cache hit.
@@ -58,30 +74,10 @@ impl CheckoutOriginCache {
     /// Return fresh local checkout evidence without retaining paths, raw config,
     /// or permission to upload in the cache.
     pub(super) async fn lookup(&mut self, cwd: &Path) -> CheckoutOrigin {
-        self.lookup_evidence(cwd, None).await.0
-    }
-
-    /// Also return the primary path from the verified Git metadata. Listing
-    /// callers still check access to that path before displaying the checkout.
-    pub(super) async fn lookup_with_primary(
-        &mut self,
-        cwd: &Path,
-        deadline: tokio::time::Instant,
-    ) -> CheckoutWithPrimary {
-        self.lookup_evidence(cwd, Some(deadline)).await
-    }
-
-    async fn lookup_evidence(
-        &mut self,
-        cwd: &Path,
-        listing_deadline: Option<tokio::time::Instant>,
-    ) -> CheckoutWithPrimary {
         #[cfg(unix)]
         {
-            let Some((result, parsed)) =
-                unix::lookup(cwd, Arc::clone(&self.origins), listing_deadline).await
-            else {
-                return (CheckoutOrigin::UnverifiedGit, None);
+            let Some((result, parsed)) = unix::lookup(cwd, Arc::clone(&self.origins)).await else {
+                return CheckoutOrigin::UnverifiedGit;
             };
             if let Some((digest, config)) = parsed {
                 let origins = Arc::make_mut(&mut self.origins);
@@ -100,8 +96,8 @@ impl CheckoutOriginCache {
         }
         #[cfg(not(unix))]
         {
-            let _ = (cwd, listing_deadline);
-            (CheckoutOrigin::UnverifiedGit, None)
+            let _ = cwd;
+            CheckoutOrigin::UnverifiedGit
         }
     }
 }
@@ -112,19 +108,32 @@ pub(super) async fn lookup_checkout_origin(cwd: &Path) -> CheckoutOrigin {
     CheckoutOriginCache::default().lookup(cwd).await
 }
 
+/// Keep checkout metadata out of working-folder routes. On Windows a
+/// directory can be reached with a different case spelling.
+pub(super) fn is_git_metadata_path(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(component, Component::Normal(name)
+            if name == ".git" || (cfg!(windows) && name.eq_ignore_ascii_case(".git")))
+    })
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
+    use crate::cloud::folder_catalog::{
+        FolderAccess,
+        access::{AccessPolicy, EntryKind},
+        unix_paths,
+    };
     use antiburn_local::platform::process::{
         BoundedOutputOptions, BoundedOutputPolicy, bounded_headless_output_with_stdin_and_policy,
     };
     use sha2::{Digest, Sha256};
     use std::{
         ffi::OsStr,
-        fs::{self, Metadata, OpenOptions},
+        fs::Metadata,
         io::{self, Read},
-        os::unix::fs::{MetadataExt, OpenOptionsExt},
-        path::Component,
+        os::unix::fs::MetadataExt,
         time::Duration,
     };
     use tokio::time::{Instant, timeout_at};
@@ -134,8 +143,6 @@ mod unix {
     const MAX_POINTER_BYTES: usize = 8192;
     const MAX_CONFIG_BYTES: usize = 64 * 1024;
     const MAX_FETCH_OUTPUT: usize = 4097;
-    // Leave time to return the verified origin if the optional query times out.
-    const OPTIONAL_LOOKUP_MARGIN: Duration = Duration::from_millis(25);
     const LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
     static LOOKUP_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
@@ -179,10 +186,8 @@ mod unix {
     pub(super) async fn lookup(
         cwd: &Path,
         origins: Arc<ParsedOrigins>,
-        listing_deadline: Option<Instant>,
-    ) -> Option<(CheckoutWithPrimary, Option<ParsedOrigin>)> {
-        let lookup_deadline = Instant::now() + LOOKUP_TIMEOUT;
-        let deadline = listing_deadline.map_or(lookup_deadline, |limit| limit.min(lookup_deadline));
+    ) -> Option<(CheckoutOrigin, Option<ParsedOrigin>)> {
+        let deadline = Instant::now() + LOOKUP_TIMEOUT;
         let cwd = cwd.to_owned();
         // Let in-flight filesystem work finish with its permit held if the
         // caller times out. No further stage starts after the deadline.
@@ -191,7 +196,7 @@ mod unix {
                 .await
                 .ok()?
                 .ok()?;
-            inspect(&cwd, &origins, deadline, listing_deadline.is_some()).await
+            inspect(&cwd, &origins, deadline).await
         });
         timeout_at(deadline, task).await.ok()?.ok()?
     }
@@ -200,10 +205,9 @@ mod unix {
         cwd: &Path,
         origins: &ParsedOrigins,
         deadline: Instant,
-        include_primary: bool,
-    ) -> Option<(CheckoutWithPrimary, Option<ParsedOrigin>)> {
+    ) -> Option<(CheckoutOrigin, Option<ParsedOrigin>)> {
         let Some(first) = checkout_snapshot(cwd, deadline).await.ok()? else {
-            return Some(((CheckoutOrigin::Plain, None), None));
+            return Some((CheckoutOrigin::Plain, None));
         };
         if let Some(config) = &first.worktree_config
             && !worktree_config_preserves_origin(&config.bytes, deadline).await
@@ -223,26 +227,23 @@ mod unix {
             } else {
                 OriginConfig {
                     origin: fetch_origin(bytes, deadline).await?,
-                    core_worktree: None,
-                    primary_worktree: None,
+                    direct_checkout_verified: false,
                 }
             }
         } else {
             OriginConfig {
                 origin: None,
-                core_worktree: Some(PrimaryWorktree::Checkout),
-                primary_worktree: Some(PrimaryWorktree::Checkout),
+                direct_checkout_verified: true,
             }
         };
-        if direct_checkout {
-            if let Some((_, bytes)) = config_bytes
-                && config.core_worktree.is_none()
-            {
-                config.core_worktree = Some(core_worktree(bytes, deadline).await);
-            }
-            if config.core_worktree != Some(PrimaryWorktree::Checkout) {
+        if direct_checkout
+            && let Some((_, bytes)) = config_bytes
+            && !config.direct_checkout_verified
+        {
+            if !core_allows_checkout(bytes, deadline).await {
                 return None;
             }
+            config.direct_checkout_verified = true;
         }
         if checkout_snapshot(cwd, deadline)
             .await
@@ -253,37 +254,14 @@ mod unix {
         {
             return None;
         }
-        if include_primary
-            && config.primary_worktree.is_none()
-            && let Some((_, bytes)) = config_bytes
-            && let Some(optional_deadline) = deadline.checked_sub(OPTIONAL_LOOKUP_MARGIN)
-        {
-            let primary = timeout_at(
-                optional_deadline,
-                primary_worktree(bytes, config.core_worktree, optional_deadline),
-            )
-            .await
-            .unwrap_or(PrimaryWorktree::Unknown);
-            config.primary_worktree = Some(primary);
-        }
         let parsed = config_bytes.and_then(|(digest, _)| {
             (origins.get(&digest) != Some(&config)).then(|| (digest, config.clone()))
         });
-        let primary = match config.primary_worktree {
-            Some(PrimaryWorktree::Checkout) if first.common_path.ends_with(".git") => {
-                first.common_path.parent().map(Path::to_owned)
-            }
-            Some(PrimaryWorktree::Bare) => Some(first.common_path),
-            _ => None,
-        };
         Some((
-            (
-                CheckoutOrigin::Verified {
-                    checkout: first.path,
-                    origin: config.origin,
-                },
-                primary,
-            ),
+            CheckoutOrigin::Verified {
+                checkout: first.path,
+                origin: config.origin,
+            },
             parsed,
         ))
     }
@@ -302,19 +280,14 @@ mod unix {
 
     /// Stop at the first Git marker, even if it is broken or inaccessible.
     fn checkout(cwd: &Path, deadline: Instant) -> io::Result<Option<Checkout>> {
-        if cwd
-            .components()
-            .any(|component| matches!(component, Component::Normal(name) if name == ".git"))
-        {
+        if is_git_metadata_path(cwd) {
             return Err(invalid_checkout());
         }
         canonical_directory(cwd, deadline)?;
         for root in cwd.ancestors() {
             check_deadline(deadline)?;
-            match fs::symlink_metadata(root.join(".git")) {
-                Ok(marker) => return verify_checkout(root, marker, deadline).map(Some),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+            if let Some(marker) = guarded_kind(&root.join(".git"))? {
+                return verify_checkout(root, marker, deadline).map(Some);
             }
         }
         Ok(None)
@@ -322,17 +295,14 @@ mod unix {
 
     fn verify_checkout(
         root: &Path,
-        marker_metadata: Metadata,
+        marker_kind: EntryKind,
         deadline: Instant,
     ) -> io::Result<Checkout> {
         let marker = root.join(".git");
-        let (git_path, common_path) = if marker_metadata.is_dir() {
+        let (git_path, common_path) = if marker_kind == EntryKind::Directory {
             (marker.clone(), marker)
-        } else if marker_metadata.is_file() {
+        } else if marker_kind == EntryKind::File {
             let pointer = read_file(&marker, MAX_POINTER_BYTES, deadline)?;
-            if FileGeneration::from(marker_metadata) != pointer.generation {
-                return Err(invalid_checkout());
-            }
             let git_path = pointer_path(root, &pointer.bytes, b"gitdir: ")?;
             canonical_directory(&git_path, deadline)?;
             let registrations = git_path.parent().ok_or_else(invalid_checkout)?;
@@ -359,11 +329,11 @@ mod unix {
         ];
         verify_head(&git_path, deadline)?;
         check_deadline(deadline)?;
-        if !fs::symlink_metadata(common_path.join("objects"))?.is_dir() {
+        if guarded_kind(&common_path.join("objects"))? != Some(EntryKind::Directory) {
             return Err(invalid_checkout());
         }
         check_deadline(deadline)?;
-        if !fs::symlink_metadata(common_path.join("refs"))?.is_dir() {
+        if guarded_kind(&common_path.join("refs"))? != Some(EntryKind::Directory) {
             return Err(invalid_checkout());
         }
         let config = read_optional_config(&common_path.join("config"), MAX_CONFIG_BYTES, deadline)?;
@@ -441,51 +411,41 @@ mod unix {
             || text.len() > MAX_PATH_BYTES
             || text.chars().any(char::is_control)
             || components.as_os_str() != path.as_os_str()
+            || path.components().count() > MAX_DIRECTORY_DEPTH + 1
         {
             return Err(invalid_checkout());
         }
-        let mut directory = PathBuf::from("/");
         check_deadline(deadline)?;
-        let mut metadata = fs::symlink_metadata(&directory)?;
-        for (index, component) in path.components().skip(1).enumerate() {
-            let Component::Normal(name) = component else {
-                return Err(invalid_checkout());
-            };
-            if index == MAX_DIRECTORY_DEPTH {
-                return Err(invalid_checkout());
-            }
-            check_deadline(deadline)?;
-            directory.push(name);
-            metadata = fs::symlink_metadata(&directory)?;
-            if !metadata.is_dir() {
-                return Err(invalid_checkout());
-            }
-        }
+        no_prompt_access()
+            .lexical_check(path)
+            .map_err(|_| invalid_checkout())?;
+        let directory = unix_paths::open_directory(path)?;
         check_deadline(deadline)?;
-        if fs::canonicalize(path)?.as_os_str() != path.as_os_str() {
+        if unix_paths::opened_path(&directory)?.as_os_str() != path.as_os_str() {
             return Err(invalid_checkout());
         }
+        let metadata = directory.metadata()?;
         Ok((metadata.dev(), metadata.ino()))
     }
 
     /// Use the opened file's generation and length, not a path-only preflight.
     fn read_file(path: &Path, max_bytes: usize, deadline: Instant) -> io::Result<LocalFile> {
         check_deadline(deadline)?;
-        let named = fs::symlink_metadata(path)?;
-        if !named.is_file() || named.len() > max_bytes as u64 {
+        match guarded_kind(path)? {
+            Some(EntryKind::File) => {}
+            None => return Err(io::ErrorKind::NotFound.into()),
+            Some(_) => return Err(invalid_checkout()),
+        }
+        let mut file = unix_paths::open_file(path)?;
+        if unix_paths::opened_path(&file)?.as_os_str() != path.as_os_str() {
             return Err(invalid_checkout());
         }
-        check_deadline(deadline)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
         check_deadline(deadline)?;
         let metadata = file.metadata()?;
-        let generation = FileGeneration::from(named);
-        if !metadata.is_file() || FileGeneration::from(metadata) != generation {
+        if !metadata.is_file() || metadata.len() > max_bytes as u64 {
             return Err(invalid_checkout());
         }
+        let generation = FileGeneration::from(metadata);
         check_deadline(deadline)?;
         let mut bytes = Vec::new();
         (&mut file)
@@ -498,10 +458,23 @@ mod unix {
             return Err(invalid_checkout());
         }
         check_deadline(deadline)?;
-        if FileGeneration::from(fs::symlink_metadata(path)?) != generation {
+        if FileGeneration::from(unix_paths::open_file(path)?.metadata()?) != generation {
             return Err(invalid_checkout());
         }
         Ok(LocalFile { generation, bytes })
+    }
+
+    fn no_prompt_access() -> AccessPolicy {
+        AccessPolicy::new(antiburn_local::paths::home_dir(), Default::default())
+    }
+
+    fn guarded_kind(path: &Path) -> io::Result<Option<EntryKind>> {
+        no_prompt_access()
+            .kind(path)
+            .map_err(|access| match access {
+                FolderAccess::Missing => io::ErrorKind::NotFound.into(),
+                _ => invalid_checkout(),
+            })
     }
 
     fn check_deadline(deadline: Instant) -> io::Result<()> {
@@ -559,47 +532,15 @@ mod unix {
     }
 
     /// A bare repository or an override does not prove the parent of `.git`.
-    async fn core_worktree(bytes: &[u8], deadline: Instant) -> PrimaryWorktree {
+    async fn core_allows_checkout(bytes: &[u8], deadline: Instant) -> bool {
         let output = read_config(
             bytes,
-            &["--get-regexp", "^core\\.(bare|worktree)$"],
+            &["--type=bool", "--get-regexp", "^core\\.(bare|worktree)$"],
             1024,
             deadline,
         )
         .await;
-        match output.as_deref() {
-            Some(b"" | b"core.bare\nfalse\0") => PrimaryWorktree::Checkout,
-            Some(b"core.bare\ntrue\0") => PrimaryWorktree::Bare,
-            _ => PrimaryWorktree::Unknown,
-        }
-    }
-
-    /// Only an empty include query proves no includes. An oversized result or
-    /// a timeout leaves the primary unknown without changing the origin proof.
-    async fn primary_worktree(
-        bytes: &[u8],
-        core: Option<PrimaryWorktree>,
-        deadline: Instant,
-    ) -> PrimaryWorktree {
-        if !read_config(
-            bytes,
-            &[
-                "--name-only",
-                "--get-regexp",
-                "^(include\\.path|includeif\\..*\\.path)$",
-            ],
-            1,
-            deadline,
-        )
-        .await
-        .is_some_and(|output| output.is_empty())
-        {
-            return PrimaryWorktree::Unknown;
-        }
-        match core {
-            Some(core) => core,
-            None => core_worktree(bytes, deadline).await,
-        }
+        matches!(output.as_deref(), Some(b"" | b"core.bare\nfalse\0"))
     }
 
     /// Let Git parse the already bounded bytes. Do not permit ambient config,
@@ -698,6 +639,12 @@ mod tests {
         assert_eq!(lookup_checkout_origin(&root).await, CheckoutOrigin::Plain);
         let project = root.join("project");
         repo(&project).await;
+        git(&project, &["config", "--local", "core.bare", "no"]).await;
+        assert_origin(
+            lookup_checkout_origin(&project).await,
+            &project,
+            ORIGIN_LABEL,
+        );
         git(
             &project,
             &["config", "--local", "--unset", "remote.origin.url"],
@@ -728,7 +675,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn linked_checkout_keeps_a_bare_primary_named_dot_git() {
+    async fn linked_checkout_uses_the_origin_of_a_bare_repository_named_dot_git() {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().canonicalize().unwrap();
         let bare = root.join(".git");
@@ -740,14 +687,11 @@ mod tests {
             .await
             .expect("register linked checkout");
 
-        let (origin, primary) = CheckoutOriginCache::default()
-            .lookup_with_primary(
-                &linked,
-                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
-            )
-            .await;
-        assert_origin(origin, &linked, ORIGIN_LABEL);
-        assert_eq!(primary.as_deref(), Some(bare.as_path()));
+        assert_origin(lookup_checkout_origin(&linked).await, &linked, ORIGIN_LABEL);
+        assert_eq!(
+            lookup_checkout_origin(&root).await,
+            CheckoutOrigin::UnverifiedGit
+        );
     }
 
     #[tokio::test]
@@ -764,21 +708,12 @@ mod tests {
 
         let path = common.join("config");
         let mut config = async_fs::read_to_string(&path).await.unwrap();
-        // A Git regexp query prints this long subsection name for every path.
         config.push_str(&format!("\n[includeIf \"gitdir:/{}\"]\n", "x".repeat(5000)));
         config.push_str(&"\tpath = /synthetic-include\n".repeat(80));
         async_fs::write(path, config).await.unwrap();
 
         let mut cache = CheckoutOriginCache::default();
         assert_origin(cache.lookup(&linked).await, &linked, ORIGIN_LABEL);
-        let (origin, primary) = cache
-            .lookup_with_primary(
-                &linked,
-                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
-            )
-            .await;
-        assert_origin(origin, &linked, ORIGIN_LABEL);
-        assert_eq!(primary, None);
         assert_origin(cache.lookup(&project).await, &project, ORIGIN_LABEL);
         assert_eq!(cache.origin_parses, 1);
     }

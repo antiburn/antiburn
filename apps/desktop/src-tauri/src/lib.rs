@@ -79,6 +79,8 @@ pub use jev::client::evaluate_custom as evaluate_custom_system_one;
 pub use jev::config as jev_config;
 #[cfg(feature = "cloud")]
 mod cloud;
+#[cfg(feature = "cloud")]
+pub use cloud::folder_catalog;
 #[cfg(all(debug_assertions, feature = "cloud"))]
 mod cloud_dev;
 pub mod jev_cloudflare;
@@ -339,6 +341,8 @@ pub fn run() {
         });
         startup_registration::reconcile(app.handle(), settings.launch_at_login);
         app.manage(scan::ScanController::default());
+        #[cfg(feature = "cloud")]
+        cloud::folder_sync::preload(app.handle());
         app.manage(commands::session_stream::ActivityStreamState::default());
         app.manage(session_lifecycle::SessionEvents::default());
         app.manage(Schedulers::default());
@@ -825,14 +829,9 @@ mod tests {
             "allow-scan-history",
             "allow-cancel-scan",
             "allow-app-info",
-            "allow-add-scan-root",
-            "allow-remove-scan-root",
-            "allow-list-scan-roots",
             "allow-list-session-folders",
-            "allow-set-scan-root-enabled",
             "allow-list-repositories",
             "allow-refresh-repositories",
-            "allow-set-repository-enabled",
             "allow-get-folder-permissions",
             "allow-recheck-folder-permissions",
             "allow-get-consent-diagnostics",
@@ -944,17 +943,12 @@ mod tests {
             "\"allow-agent-session-locations\"",
             "\"allow-scan-now\"",
             "\"allow-open-folder-access-settings\"",
-            "\"allow-add-scan-root\"",
             "\"allow-get-consent-diagnostics\"",
             "\"allow-get-folder-permissions\"",
             "\"allow-list-repositories\"",
-            "\"allow-list-scan-roots\"",
             "\"allow-list-session-folders\"",
-            "\"allow-set-scan-root-enabled\"",
             "\"allow-recheck-folder-permissions\"",
             "\"allow-refresh-repositories\"",
-            "\"allow-remove-scan-root\"",
-            "\"allow-set-repository-enabled\"",
             "\"allow-app-info\"",
             "\"allow-scan-history\"",
             "\"allow-cancel-scan\"",
@@ -969,21 +963,20 @@ mod tests {
     }
 
     const CLOUD_ACCOUNT_COMMANDS: &[&str] = &[
-        "cloud_backfill_sync",
         "cloud_begin",
         "cloud_cancel",
-        "cloud_enable_sync",
+        "cloud_folder_sync_inspect",
+        "cloud_folder_sync_now",
+        "cloud_folder_sync_read",
+        "cloud_folder_sync_refresh_workspaces",
+        "cloud_folder_sync_request_access",
+        "cloud_folder_sync_save",
+        "cloud_folder_sync_set_paused",
+        "cloud_folder_sync_status",
         "cloud_open_dashboard",
-        "cloud_open_project_folder",
-        "cloud_project_groups",
-        "cloud_reapprove_team_sync",
-        "cloud_retry_sync",
         "cloud_save_draft",
-        "cloud_set_sync_enabled",
-        "cloud_set_sync_project",
         "cloud_sign_out",
         "cloud_status",
-        "cloud_sync_status",
         "cloud_workspaces",
     ];
 
@@ -1147,6 +1140,7 @@ mod tests {
                     title_source: None,
                     cwd: None,
                     recorded_cwd: Some(String::new()),
+                    project_root: None,
                     surface: "cli".into(),
                     updated_at_epoch: Some(100),
                     activity_cursor: String::new(),

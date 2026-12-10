@@ -32,10 +32,15 @@ export const SETTINGS_SEARCH_TARGETS = {
     feature: "cloud",
   },
   cloudFolders: {
-    legacy: true,
     pane: "sessions",
     label: "Cloud folders",
-    aliases: ["Cloud sources", "capture consent", "full-content capture"],
+    aliases: [
+      "Cloud sources",
+      "session folders",
+      "sync folders",
+      "capture consent",
+      "full-content capture",
+    ],
     feature: "cloud",
   },
   monitoring: {
@@ -46,7 +51,14 @@ export const SETTINGS_SEARCH_TARGETS = {
   sourceScanning: {
     pane: "sessions",
     label: "Recent sessions",
-    aliases: ["scanning", "discovery", "rescan"],
+    aliases: [
+      "scanning",
+      "discovery",
+      "rescan",
+      "scan folders",
+      "session folders",
+      "saved scan settings",
+    ],
   },
   sourceAgents: {
     pane: "agents",
@@ -60,35 +72,6 @@ export const SETTINGS_SEARCH_TARGETS = {
       "plugins",
       "extensions",
     ],
-  },
-  sourceFolders: {
-    legacy: true,
-    pane: "sessions",
-    label: "Scan folders",
-    aliases: ["directories", "folder access", "paths"],
-  },
-  sessionFolders: {
-    pane: "sessions",
-    label: "Session folders",
-    aliases: [
-      "Cloud folders",
-      "Cloud sources",
-      "scan folders",
-      "repositories",
-      "projects",
-      "folder access",
-    ],
-  },
-  sourceRepositories: {
-    legacy: true,
-    pane: "sessions",
-    label: "Repositories",
-    aliases: ["projects", "repo", "enabled repositories"],
-  },
-  sourceNonRepoFolders: {
-    pane: "sessions",
-    label: "Include folders without Git",
-    aliases: ["non-repo folders", "missing sessions", "not a repository"],
   },
   recentDays: {
     pane: "sessions",
@@ -372,7 +355,6 @@ export const SETTINGS_SEARCH_TARGETS = {
     aliases: readonly string[]
     platform?: "macos"
     feature?: "cloud"
-    legacy?: true
     platformLabels?: Partial<Record<Platform, string>>
   }
 >

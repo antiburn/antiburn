@@ -1,0 +1,545 @@
+//! Loopback server for the public capture protocol.
+
+use antiburn_cloud_capture::{
+    CHUNK_BYTES, CaptureManifest, ChunkDisposition, ChunkKey, PartReceipt, PlannedChunk,
+    ReservationRequest, ServerStatus, UploadPlan,
+};
+use antiburn_cloud_sync::queue::Service;
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+    task::{JoinHandle, JoinSet},
+};
+
+pub struct Loopback {
+    pub service: Service,
+    pub state: Arc<Mutex<State>>,
+    task: JoinHandle<()>,
+    failure: Arc<OnceLock<tokio::task::JoinError>>,
+}
+
+#[derive(Default)]
+pub struct State {
+    pub reserves: Vec<(ReservationRequest, Vec<u8>)>,
+    pub put_order: Vec<String>,
+    pub stalled: BTreeMap<String, Arc<Semaphore>>,
+    pub slow_bodies: BTreeSet<String>,
+    pub stalled_bodies: BTreeMap<String, Arc<Semaphore>>,
+    pub put_body_starts: Vec<String>,
+    pub in_flight: usize,
+    pub peak_puts: usize,
+    pub refuse_first_reservation: bool,
+    pub lose_first_reservation: bool,
+    pub reservation_failures: BTreeMap<String, (&'static str, &'static str)>,
+    pub refused_reservations: Vec<String>,
+    pub part_grant_requires_renewal: bool,
+    pub defer_first_finalization: bool,
+    pub renewals: usize,
+    pub attempt: Option<(&'static str, &'static str)>,
+    pub refuse_cancel: bool,
+    pub cancellations: Vec<String>,
+    pub confirmed_cancellations: Vec<String>,
+    pub stalled_finalizations: BTreeMap<String, Arc<Semaphore>>,
+    pub finalizations: Vec<String>,
+    pub finalization_requests: Vec<Vec<u8>>,
+    pub failed_finalizations: usize,
+    pub lose_first_finalization: bool,
+    pub hold_integrity: bool,
+    pub status_reads: Vec<String>,
+    pub attempt_expires_at: Option<String>,
+    pub pending_first_finalization: bool,
+    pub lose_next_finalization: bool,
+    pub refuse_first_part_grant: bool,
+    pub part_origin: Option<String>,
+    pub manifests: usize,
+    pub lose_first_manifest: bool,
+    pub stalled_manifest: Option<Arc<Semaphore>>,
+    pub limit: Option<u64>,
+    pub capabilities: usize,
+    requests: BTreeMap<String, Capture>,
+}
+
+#[derive(Default)]
+struct Capture {
+    manifest: Option<CaptureManifest>,
+    plan: Option<UploadPlan>,
+    parts: BTreeSet<ChunkKey>,
+    finalized: bool,
+}
+
+impl Loopback {
+    pub async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let service = Service {
+            issuer: origin.clone(),
+            resource: origin.clone(),
+        };
+        let state = Arc::new(Mutex::new(State::default()));
+        let server_state = state.clone();
+        let failure = Arc::new(OnceLock::new());
+        let server_failure = failure.clone();
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    client = listener.accept() => {
+                        let (stream, _) = client.unwrap();
+                        let state = server_state.clone();
+                        let origin = origin.clone();
+                        connections.spawn(async move { serve(stream, &origin, state).await });
+                    }
+                    Some(result) = connections.join_next() => {
+                        if let Err(error) = result {
+                            server_failure.set(error).unwrap();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            service,
+            state,
+            task,
+            failure,
+        }
+    }
+
+    pub fn check(&self) {
+        if let Some(error) = self.failure.get() {
+            panic!("loopback connection failed: {error}");
+        }
+    }
+
+    pub fn stall_first_put(&self, id: &str) -> Arc<Semaphore> {
+        let release = Arc::new(Semaphore::new(0));
+        self.state
+            .lock()
+            .unwrap()
+            .stalled
+            .insert(id.to_owned(), release.clone());
+        release
+    }
+
+    pub fn accept_integrity(&self, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        let capture = state.requests.get_mut(id).unwrap();
+        assert_eq!(
+            capture.parts.len(),
+            capture.plan.as_ref().unwrap().chunks.len()
+        );
+        capture.finalized = true;
+    }
+}
+
+impl Drop for Loopback {
+    fn drop(&mut self) {
+        self.task.abort();
+        if !std::thread::panicking() {
+            self.check();
+        }
+    }
+}
+
+struct Request {
+    method: String,
+    target: String,
+    body: Vec<u8>,
+}
+
+async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Request> {
+    let mut reader = BufReader::new(stream);
+    let mut first = String::new();
+    if reader.read_line(&mut first).await.unwrap() == 0 {
+        return None;
+    }
+    let mut fields = first.split_ascii_whitespace();
+    let method = fields.next().unwrap().to_owned();
+    let target = fields.next().unwrap().to_owned();
+    let mut content_length = 0;
+    let mut bearer = None;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        if line == "\r\n" {
+            break;
+        }
+        let (name, value) = line.trim().split_once(':').unwrap();
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.trim().parse().unwrap();
+        }
+        if name.eq_ignore_ascii_case("authorization") {
+            bearer = Some(value.trim().to_owned());
+        }
+    }
+    if method == "PUT" {
+        assert!(bearer.is_none());
+    } else {
+        assert_eq!(bearer.as_deref(), Some("Bearer synthetic-access"));
+    }
+    assert!(content_length <= 9 * 1024 * 1024);
+    let mut body = vec![0; content_length];
+    if method == "PUT" {
+        let id = target
+            .strip_prefix("/parts/")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        let (slow, stall) = {
+            let mut state = shared.lock().unwrap();
+            state.put_body_starts.push(id.into());
+            (
+                state.slow_bodies.contains(id),
+                state.stalled_bodies.remove(id),
+            )
+        };
+        let start = tokio::time::Instant::now();
+        let mut consumed = 0;
+        for (index, block) in body.chunks_mut(64 * 1024).enumerate() {
+            consumed += block.len();
+            if slow {
+                // Pace reads at 2 Mbit/s, including the final partial block.
+                tokio::time::sleep_until(start + Duration::from_micros(consumed as u64 * 4)).await;
+            }
+            reader.read_exact(block).await.ok()?;
+            if index == 0
+                && let Some(stall) = &stall
+            {
+                stall.acquire().await.ok()?.forget();
+            }
+        }
+    } else {
+        reader.read_exact(&mut body).await.unwrap();
+    }
+    Some(Request {
+        method,
+        target,
+        body,
+    })
+}
+
+async fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &impl Serialize,
+    attempt: Option<(&str, String)>,
+    retry_after: Option<&str>,
+) {
+    let body = if status == "204 No Content" {
+        Vec::new()
+    } else {
+        serde_json::to_vec(body).unwrap()
+    };
+    let mut headers = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some((id, expiry)) = attempt {
+        write!(
+            headers,
+            "Antiburn-Upload-Attempt: {id}\r\nAntiburn-Upload-Expires-At: {expiry}\r\n"
+        )
+        .unwrap();
+    }
+    if let Some(delay) = retry_after {
+        write!(headers, "Retry-After: {delay}\r\n").unwrap();
+    }
+    headers.push_str("\r\n");
+    if stream.write_all(headers.as_bytes()).await.is_ok() {
+        let _ = stream.write_all(&body).await;
+    }
+}
+
+async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
+    let Some(request) = request(&mut stream, &shared).await else {
+        return;
+    };
+    if request.method == "PUT" {
+        let (path, query) = request.target.split_once('?').unwrap();
+        let mut fields = path.strip_prefix("/parts/").unwrap().split('/');
+        let id = fields.next().unwrap();
+        let key = ChunkKey {
+            stream_id: fields.next().unwrap().into(),
+            index: fields.next().unwrap().parse().unwrap(),
+        };
+        assert_eq!(query, "partNumber=1&uploadId=synthetic-upload");
+        let release = {
+            let mut state = shared.lock().unwrap();
+            state.put_order.push(id.into());
+            state.in_flight += 1;
+            state.peak_puts = state.peak_puts.max(state.in_flight);
+            state.stalled.remove(id)
+        };
+        if let Some(release) = release {
+            release.acquire().await.unwrap().forget();
+        }
+        {
+            let mut state = shared.lock().unwrap();
+            state.in_flight -= 1;
+            let capture = state.requests.get_mut(id).unwrap();
+            let chunk = capture.manifest.as_ref().unwrap().chunk(&key).unwrap();
+            assert_eq!(request.body.len() as u64, chunk.compressed_bytes);
+            let mut digest = String::with_capacity(64);
+            for byte in Sha256::digest(request.body) {
+                write!(digest, "{byte:02x}").unwrap();
+            }
+            assert_eq!(digest, chunk.compressed_sha256);
+            capture.parts.insert(key);
+        }
+        write_response(&mut stream, "200 OK", &(), None, None).await;
+    } else {
+        if request.method == "POST" && request.target == "/v1/captures" {
+            let reservation: ReservationRequest = serde_json::from_slice(&request.body).unwrap();
+            let id = reservation.identity.capture_id;
+            let refusal = {
+                let mut state = shared.lock().unwrap();
+                let refusal = state.reservation_failures.get(&id).copied();
+                if refusal.is_some() {
+                    state.refused_reservations.push(id);
+                }
+                refusal
+            };
+            if let Some((status, retry_after)) = refusal {
+                write_response(&mut stream, status, &(), None, Some(retry_after)).await;
+                return;
+            }
+        }
+        let (response, release, attempt) = {
+            let mut state = shared.lock().unwrap();
+            let expiry = if request.target.ends_with("/part-urls")
+                || request.target.ends_with("/finalize")
+            {
+                None
+            } else {
+                state.attempt_expires_at.clone()
+            };
+            let release = request
+                .target
+                .strip_prefix("/v1/captures/")
+                .and_then(|target| target.strip_suffix("/finalize"))
+                .and_then(|id| state.stalled_finalizations.remove(id))
+                .or_else(|| {
+                    if request.target.ends_with("/manifest") {
+                        state.stalled_manifest.take()
+                    } else {
+                        None
+                    }
+                });
+            let response = api_request(request, origin, &mut state);
+            let attempt = state
+                .attempt
+                .map(|(id, expiry)| (id, expiry.to_owned()))
+                .or_else(|| expiry.map(|expiry| ("00000000-0000-4000-8000-000000000042", expiry)));
+            (response, release, attempt)
+        };
+        if let Some(release) = release {
+            release.acquire().await.unwrap().forget();
+        }
+        if let Some((status, body)) = response {
+            write_response(&mut stream, status, &body, attempt, None).await;
+        }
+    }
+}
+
+fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'static str, Value)> {
+    let target = request.target.as_str();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if path == "/v1/captures/capabilities" {
+        state.capabilities += 1;
+        assert_eq!(request.method, "GET");
+        return Some((
+            "200 OK",
+            json!({
+                "enabled": true,
+                "max_expanded_bytes": state.limit.unwrap_or(16 * 1024 * 1024),
+                "chunk_expanded_bytes": CHUNK_BYTES,
+                "source_formats": [
+                    "ClaudeJsonl", "CodexJsonl", "PiJsonl", "OpenCodeSqliteV2",
+                    "CursorIdeComposer", "CursorCliAgentJsonl"
+                ],
+            }),
+        ));
+    }
+    let body = || serde_json::from_slice::<Value>(&request.body).unwrap();
+    if path == "/v1/captures" {
+        assert_eq!(request.method, "POST");
+        let reservation: ReservationRequest = serde_json::from_slice(&request.body).unwrap();
+        assert!(reservation.maximum_expanded_bytes <= state.limit.unwrap_or(16 * 1024 * 1024));
+        let id = reservation.identity.capture_id.clone();
+        state.reserves.push((reservation, request.body));
+        if std::mem::take(&mut state.refuse_first_reservation) {
+            return Some(("409 Conflict", Value::Null));
+        }
+        state.requests.entry(id).or_default();
+        if state.lose_first_reservation {
+            state.lose_first_reservation = false;
+            return None;
+        }
+        return Some(("200 OK", json!({"reservation_id": "synthetic-reservation"})));
+    }
+
+    let capture_target = path.strip_prefix("/v1/captures/").unwrap();
+    let (id, operation) = capture_target
+        .split_once('/')
+        .unwrap_or((capture_target, ""));
+    let method = if operation.is_empty() { "GET" } else { "POST" };
+    assert_eq!(request.method, method, "wrong method for {path}");
+    let capture = state.requests.get_mut(id).unwrap();
+    if operation == "cancel" {
+        let body = body();
+        assert_eq!(body["reservation_id"], "synthetic-reservation");
+        match capture.plan.as_ref() {
+            Some(plan) => {
+                assert_eq!(body["plan_id"], plan.plan_id);
+                assert_eq!(body["manifest_sha256"], plan.manifest_sha256);
+            }
+            None => {
+                assert!(body["plan_id"].is_null());
+                assert!(body["manifest_sha256"].is_null());
+            }
+        }
+        state.cancellations.push(id.into());
+        if state.refuse_cancel || capture.finalized {
+            return Some(("409 Conflict", Value::Null));
+        }
+        state.confirmed_cancellations.push(id.into());
+        return Some(("204 No Content", Value::Null));
+    }
+    let plan = match operation {
+        "manifest" => {
+            let body = body();
+            assert_eq!(body["reservation_id"], "synthetic-reservation");
+            let manifest: CaptureManifest =
+                serde_json::from_value(body["manifest"].clone()).unwrap();
+            assert_eq!(manifest.identity.capture_id, id);
+            let mut required_transfer_bytes = 0;
+            let chunks = manifest
+                .chunks()
+                .map(|(key, chunk)| {
+                    required_transfer_bytes += chunk.compressed_bytes;
+                    PlannedChunk {
+                        key,
+                        disposition: ChunkDisposition::Upload,
+                        compressed_sha256: chunk.compressed_sha256.clone(),
+                    }
+                })
+                .collect();
+            let plan = UploadPlan {
+                identity: manifest.identity.clone(),
+                manifest_sha256: manifest.sha256().unwrap(),
+                plan_id: "synthetic-plan".into(),
+                chunks,
+                required_transfer_bytes,
+                reused_bytes: 0,
+            };
+            capture.manifest = Some(manifest);
+            capture.plan = Some(plan.clone());
+            state.manifests += 1;
+            if std::mem::take(&mut state.lose_first_manifest) {
+                return None;
+            }
+            return Some(("200 OK", json!(plan)));
+        }
+        _ => capture.plan.as_ref().unwrap(),
+    };
+    let expected_query = format!(
+        "plan_id={}&manifest_sha256={}",
+        plan.plan_id, plan.manifest_sha256
+    );
+    if operation.is_empty() {
+        assert_eq!(query, expected_query);
+        state.status_reads.push(id.into());
+        let result = ServerStatus {
+            identity: plan.identity.clone(),
+            manifest_sha256: plan.manifest_sha256.clone(),
+            plan_id: plan.plan_id.clone(),
+            uploaded_parts: capture
+                .parts
+                .iter()
+                .map(|key| PartReceipt {
+                    key: key.clone(),
+                    compressed_sha256: capture
+                        .manifest
+                        .as_ref()
+                        .unwrap()
+                        .chunk(key)
+                        .unwrap()
+                        .compressed_sha256
+                        .clone(),
+                })
+                .collect(),
+            integrity_accepted: capture.finalized,
+        };
+        return Some(("200 OK", json!(result)));
+    }
+    let body = body();
+    assert_eq!(body["reservation_id"], "synthetic-reservation");
+    assert_eq!(body["plan_id"], plan.plan_id);
+    assert_eq!(body["manifest_sha256"], plan.manifest_sha256);
+    match operation {
+        "part-urls" => {
+            if std::mem::take(&mut state.refuse_first_part_grant)
+                || (state.part_grant_requires_renewal && state.renewals == 0)
+            {
+                return Some(("409 Conflict", Value::Null));
+            }
+            let key: ChunkKey = serde_json::from_value(body["key"].clone()).unwrap();
+            let chunk = capture.manifest.as_ref().unwrap().chunk(&key).unwrap();
+            let origin = state.part_origin.as_deref().unwrap_or(origin);
+            let url = format!(
+                "{origin}/parts/{id}/{}/{}?partNumber=1&uploadId=synthetic-upload",
+                key.stream_id, key.index,
+            );
+            Some((
+                "200 OK",
+                json!({
+                    "url": url,
+                    "headers": {"content-length": chunk.compressed_bytes.to_string()},
+                    "part_number": 1,
+                }),
+            ))
+        }
+        "finalize" => {
+            assert_eq!(capture.parts.len(), plan.chunks.len());
+            state.finalizations.push(id.into());
+            state.finalization_requests.push(request.body);
+            if std::mem::take(&mut state.lose_first_finalization) {
+                return None;
+            }
+            if state.failed_finalizations != 0 {
+                state.failed_finalizations -= 1;
+                return Some(("503 Unavailable", Value::Null));
+            }
+            capture.finalized = !state.hold_integrity
+                && !std::mem::take(&mut state.pending_first_finalization)
+                && (!state.defer_first_finalization || state.finalizations.len() > 1);
+            if std::mem::take(&mut state.lose_next_finalization) {
+                return None;
+            }
+            Some((
+                "202 Accepted",
+                json!({
+                    "operation_id": "synthetic-operation",
+                    "status_url": format!("/v1/captures/{id}?{expected_query}"),
+                }),
+            ))
+        }
+        "renew-lease" => {
+            state.renewals += 1;
+            Some(("204 No Content", Value::Null))
+        }
+        _ => panic!("unexpected capture route: {operation}"),
+    }
+}

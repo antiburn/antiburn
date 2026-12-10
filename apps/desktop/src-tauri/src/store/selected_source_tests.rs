@@ -14,11 +14,17 @@ fn record(id: &str, format: SourceFormat) -> SessionRecord {
         title_source: None,
         cwd: Some("/synthetic".into()),
         recorded_cwd: Some(String::new()),
+        project_root: None,
         surface: "cli".into(),
         updated_at_epoch: Some(1000),
         activity_cursor: format!(
             "opencode-admission-v2:{}",
-            serde_json::json!(["/synthetic/opencode.db", id, "file-identity", "revision"])
+            serde_json::json!([
+                std::env::temp_dir().join("synthetic-opencode.db"),
+                id,
+                "file-identity",
+                "revision"
+            ])
         ),
         activity_source: "unknown".into(),
         subagent_count: 0,
@@ -280,6 +286,91 @@ fn v81_preserves_preexisting_exact_native_v2_selections() {
         &store,
         &record("wrong-id", SourceFormat::OpenCodeSqliteV1)
     ));
+}
+
+#[test]
+fn v99_preserves_only_proved_database_aliases_and_keeps_their_v2_selection() {
+    let directory = tempfile::tempdir().unwrap();
+    let connection = Connection::open_in_memory().unwrap();
+    for sql in &schema::MIGRATIONS[..98] {
+        connection.execute_batch(sql).unwrap();
+    }
+    let mut old = record("legacy", SourceFormat::OpenCodeSqliteV2);
+    old.activity_cursor = format!(
+        "{OPENCODE_DATABASE_CURSOR_PREFIX}{}",
+        serde_json::json!([
+            directory.path().join("first.db"),
+            "legacy",
+            "file-identity",
+            "revision"
+        ])
+    );
+    for (record, cursor) in [
+        (&old, old.activity_cursor.as_str()),
+        (&record("unknown", SourceFormat::OpenCodeSqliteV1), ""),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO session (environment_key, agent, session_id, source_kind,
+                source_label, activity_cursor, first_seen_at, last_seen_at)
+              VALUES ('native', 'opencode', ?1, 'providerDb', ?2, ?3, 'now', 'now')",
+                params![record.key.session_id, record.source_label, cursor],
+            )
+            .unwrap();
+    }
+    connection
+        .execute(
+            "INSERT INTO opencode_v2_selection VALUES ('native', 'opencode', 'legacy')",
+            [],
+        )
+        .unwrap();
+    connection.pragma_update(None, "user_version", 98).unwrap();
+    let store = Store::from_connection(connection, directory.path().to_path_buf()).unwrap();
+    let first =
+        OpenCodeDatabaseBinding::from_activity_cursor(&old.activity_cursor, "legacy").unwrap();
+    let second = OpenCodeDatabaseBinding {
+        database_path: directory.path().join("other.db"),
+        file_identity: "other".into(),
+    };
+    let first_key = store
+        .opencode_database_session_key(&first, "legacy")
+        .unwrap();
+    let second_key = store
+        .opencode_database_session_key(&second, "legacy")
+        .unwrap();
+    assert_eq!(first_key, old.key);
+    assert_ne!(first_key, second_key);
+    assert_eq!(second_key.provider_session_id(), "legacy");
+    assert_eq!(
+        store
+            .opencode_database_session_key(&first, "unknown")
+            .unwrap(),
+        first.session_key("unknown")
+    );
+    assert!(
+        store
+            .session(&SessionKey::new("native", "opencode", "unknown"))
+            .unwrap()
+            .is_some()
+    );
+
+    store.delete_session(&old.key).unwrap().unwrap();
+    assert_eq!(
+        store
+            .opencode_database_session_key(&first, "legacy")
+            .unwrap(),
+        first_key
+    );
+    assert!(
+        !store
+            .session_source_is_allowed(&first_key, SourceFormat::OpenCodeSqliteV1)
+            .unwrap()
+    );
+    assert!(
+        store
+            .session_source_is_allowed(&second_key, SourceFormat::OpenCodeSqliteV1)
+            .unwrap()
+    );
 }
 
 #[test]

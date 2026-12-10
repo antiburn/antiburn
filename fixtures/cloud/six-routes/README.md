@@ -16,7 +16,8 @@ historical producer release; see `docs/cloud/capture.md`, `docs/cloud/cursor.md`
 | Pi | `PiJsonl` | `PiJsonl` | `pi/2026-01-01T00-00-00-000Z_synthetic-pi-session.jsonl`. `<timestamp>_<id>.jsonl`, first line `type: "session"`, `version: 3`, `id`, `cwd`. |
 | OpenCode | `OpenCodeSqliteV2` | `OpenCodeSqliteV2` | `opencode/opencode.sql`. OpenCode 2.4.5 capture shapes with an approved child and a parent outside its folder. The source includes `session_inbox.wake_on_restart`, `blob_ref`, `blob`, and a populated `blob_v2` catalog. Apply to a SQLite database in a private temporary directory. |
 | Cursor IDE | `CursorIdeComposer` | `CursorIdeComposer` | `cursor-ide/workspace.sql`, `cursor-ide/global.sql`, `cursor-ide/workspace.json`. Seed `User/workspaceStorage/synthetic-workspace/state.vscdb`, `User/globalStorage/state.vscdb`, write `workspace.json`. `name` carries a synthetic title. |
-| Cursor CLI | `CursorCliAgentJsonl` | `CursorCliAgentJsonl` | `cursor-cli/synthetic-cli-session.jsonl`, `cursor-cli/meta.json`. Assemble `.cursor/projects/<project-key>/agent-transcripts/synthetic-cli-session/synthetic-cli-session.jsonl` and `.cursor/chats/<md5(cwd)>/synthetic-cli-session/meta.json`. `cwd` must match the approved folder. `<project-key>` is the canonical project path without its leading slash, slashes replaced by hyphens; `<md5(cwd)>` is the lowercase MD5 of the exact canonical `cwd`. |
+| Cursor Desktop | `CursorIdeComposer` | `CursorIdeComposer` | `cursor-desktop/workspace.sql` and `cursor-desktop/global.sql`. A second paired store uses the chunked `_v: 18` header layout and records its own workspace and composer IDs. |
+| Cursor CLI | `CursorCliAgentJsonl` | `CursorCliAgentJsonl` | `cursor-cli/synthetic-cli-session.jsonl`, `cursor-cli/meta.json`. Assemble `.cursor/projects/<project-key>/agent-transcripts/synthetic-cli-session/synthetic-cli-session.jsonl` and `.cursor/chats/<md5(cwd)>/synthetic-cli-session/meta.json`. The sidecar `cwd` must match the approved folder. The chat key is the lowercase MD5 of the exact `cwd`. |
 
 ## `__SYNTHETIC_PROJECT__`
 
@@ -25,6 +26,10 @@ temporary directory and replaces `__SYNTHETIC_PROJECT__` with the canonical
 absolute path of an existing approved project folder. It also seeds the SQLite
 databases and computes the Cursor CLI project and workspace keys. Both test
 suites use the same helper.
+
+See the [Cursor CLI contract](../../../docs/cloud/cursor.md#cli-transcript) for
+the project and chat key rules. The Windows IDE and Desktop fixtures use a
+local `file:///C%3A/...` folder URI.
 
 Folder selection uses
 `ProjectSelection::new(vec![project])` with canonical paths without symlinks,
@@ -49,16 +54,25 @@ The catalog-only hash does not select a row from `blob`.
 
 ## Run the checks
 
-Run these commands from the repository root on macOS or Linux:
+Run these commands from the repository root on macOS, Linux, or Windows:
 
 ```sh
 cargo nextest run --manifest-path crates/antiburn-cloud-capture/Cargo.toml --locked --features cloud --test six_capture_routes_integration_tests
-cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --features cloud -E 'test(six_route_fixtures_reach)'
+cargo nextest run --manifest-path crates/antiburn-cloud-sync/Cargo.toml --locked --features cloud --no-tests=fail --test runtime_integration_tests -E 'test(=all_source_setups_reach_exact_workspace_receipts)'
 ```
 
-The capture tests check the native streams. The Desktop test uses a saved
-folder policy and gets local acceptance receipts from a synthetic HTTP service.
-An unsupported catalog layout first blocks OpenCode. After the test restores
-the supported layout and restarts the scheduler, OpenCode syncs under the same
-folder approval. Claude's main session and child have separate receipts. The
-other five providers have one receipt each.
+The capture tests check the native streams. The standalone worker test saves a
+dated folder policy and submits eight observations with provider-owned activity.
+
+On macOS and Linux, also run the Desktop backend test:
+
+```sh
+cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --features cloud --lib --no-tests=fail -E 'test(=cloud::folder_sync::receipts::reviewed_desktop_folder_reaches_eight_provider_receipts)'
+```
+
+This test saves a reviewed folder with Desktop's approval code. Both worker
+tests require eight integrity receipts in one workspace. Claude's root and
+child each have a receipt. Cursor IDE and Cursor Desktop each have a separate
+composer receipt. Codex, Pi, OpenCode, and Cursor CLI each have one receipt.
+The tests use a local HTTP service. They do not exercise the native folder
+picker or contact hosted Cloud.

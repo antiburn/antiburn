@@ -2,7 +2,7 @@ use super::*;
 
 fn cursor_transcript(session_id: &str, count: usize) -> String {
     let mut records = vec![
-        json!({"cursor_source":"desktop_state_vscdb","cursor_scope_ordering":"recorded_headers","session_id":session_id,"local_fork_observation":null}),
+        json!({"cursor_source":"desktop_state_vscdb","cursor_scope_ordering":"recorded_headers","session_id":session_id,"isSubagent":false,"local_fork_observation":null}),
         json!({"role":"user","bubbleId":"user","content":"Fix the parser tests.","timestamp":"2026-01-01T00:00:00Z"}),
     ];
     for index in 0..count {
@@ -31,6 +31,7 @@ fn publish_cursor(fixture: &Fixture, count: usize) {
                 title_source: Some("explicit".into()),
                 cwd: Some(cwd.to_string_lossy().into_owned()),
                 recorded_cwd: Some(String::new()),
+                project_root: None,
                 surface: "desktop".into(),
                 updated_at_epoch: Some(time::OffsetDateTime::now_utc().unix_timestamp()),
                 activity_cursor: String::new(),

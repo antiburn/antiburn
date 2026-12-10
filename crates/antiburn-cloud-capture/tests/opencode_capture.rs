@@ -657,6 +657,44 @@ fn session_digest_rechecks_project_before_reading_changed_owned_content() {
 }
 
 #[test]
+fn routing_measurement_rejects_a_changed_cwd_inside_the_approved_tree() {
+    let (_temporary, database, connection) = fixture();
+    let root = database.parent().unwrap();
+    let approved = root.join("approved");
+    let nested = approved.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    connection
+        .execute(
+            "UPDATE session_v2 SET directory=?1 WHERE id='ses_main'",
+            [approved.to_str().unwrap()],
+        )
+        .unwrap();
+    let selection = ProjectSelection::new(vec![approved.clone()]).unwrap();
+    let source = selected(&database, "ses_main");
+    let limits = Limits::default();
+    let (mut admitted, routed) = selection
+        .admit_for_routing(&source, &limits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(routed, [approved]);
+    connection
+        .execute(
+            "UPDATE session_v2 SET directory=?1 WHERE id='ses_main'",
+            [nested.to_str().unwrap()],
+        )
+        .unwrap();
+    assert!(
+        selection
+            .matches(&source.project_evidence_with_limits(&limits).unwrap())
+            .unwrap()
+    );
+    assert!(matches!(
+        admitted.capture_version(&limits),
+        Err(Error::SourceChanged)
+    ));
+}
+
+#[test]
 fn separate_source_captures_keep_unknown_runtime_and_scoped_native_edges() {
     let (_temporary, database, _connection) = fixture();
     let directory = database.parent().unwrap().join("spool");
@@ -820,7 +858,8 @@ fn newly_unsupported_layout_stays_private_after_reservation() {
     let candidate = selected(&database, "ses_main");
     connection
         .execute_batch(
-            "CREATE TABLE future_session_payload(id TEXT PRIMARY KEY, session_id TEXT, data TEXT);",
+            "ALTER TABLE session_message RENAME TO saved_message;
+             CREATE VIEW session_message AS SELECT * FROM saved_message;",
         )
         .unwrap();
     let directory = database.parent().unwrap().join("spool");

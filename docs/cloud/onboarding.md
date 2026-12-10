@@ -1,8 +1,9 @@
 # Cloud onboarding in Desktop
 
-Cloud is optional. Standard builds do not include Cloud controls. In a
-Cloud-enabled build, you can finish onboarding locally without signing in,
-joining a workspace, or enabling sync.
+Cloud is optional and [waitlisted](https://antiburn.com/cloud/). Standard
+builds show the information screen. Select **Learn more** for the waitlist
+or **Done** to open Sessions. In a Cloud-enabled development build, you can
+finish locally without signing in, joining a workspace, or enabling sync.
 
 ## Sign in
 
@@ -27,42 +28,60 @@ destinations. Desktop needs folder approval before it can sync.
 
 ## Choose folders
 
-After you sign in, continue locally or review the folders you want to sync.
-Choose a destination for each folder you want to sync, even when Personal is
-your only destination. If a repository matches exactly one eligible Team's
-GitHub organization, Desktop shows the Team badge. It can preselect that
-Team for a verified folder when the scan finishes or pauses with more folders
-to check. If the scan stops after an error, Desktop can restore a suggestion
-that it verified again. Select **Check more folders** to continue the scan.
-Review the suggestions and leave the folders you want to keep local set to
-**Don't sync**.
+1. Select **Add folder** to pick a project folder, or **Add** next to a suggestion.
+   You can add a folder before it has any sessions.
+2. Choose **Personal** or an eligible Team. Review the subfolders under each
+   added folder. A subfolder can follow its parent's workspace, use another
+   workspace, or stay local. Folders found later need review before they can
+   gain approval.
+3. On macOS, select **Resolve access** if a chosen folder needs filesystem
+   access. If macOS has already denied access, allow it in **System Settings
+   > Privacy & Security > Files and Folders**, then check again in Desktop.
+   You can leave that folder out and sync other folders.
+4. Select **Start syncing** to approve your reviewed choices. Select **Back**
+   to return to account setup or **Continue locally** to finish without
+   approving the draft. Desktop saves the choices and the confirmation together.
+   If you close onboarding before **Done**, it opens on the confirmation again.
+   If a save reports a conflict, select **Reload saved folders** and review your
+   choices before trying again.
 
-On macOS, **More folders need access** appears when local sessions point to a
-folder Desktop could not read. Select **Allow access** beside Documents,
-Desktop, or Downloads. If macOS has already declined access, select **Open
-System Settings**, allow the location in **Privacy & Security > Files and
-Folders**, then select **Check access again**. Desktop checks for the missing
-folders after a grant. This does not approve uploads. You can continue locally
-or sync other folders without granting access.
+The count beside a folder shows local sessions active in the last 30 days.
+Collapsed parents include their subfolders. Expand a parent to see its own
+count. If Desktop cannot check all sources, it shows a known minimum or
+omits the count.
 
-Onboarding shows saved destinations next to new choices. To change a saved
-destination or turn it off, choose the new value and select **Save folder
-changes**. A folder with rules in multiple workspaces can keep one of its
-saved destinations or stop syncing. You can keep editing while a save runs.
-Desktop saves only the choices you confirmed. New changes need another save.
+Linked worktrees usually appear as a count on the primary checkout. Approve
+that checkout for a workspace to sync eligible sessions from worktrees with
+the same verified Git fetch `origin`. You do not need to add each worktree.
+Use the primary checkout's workspace control to change where the repository
+syncs.
+Without a verified `origin`, use **Add folder** to approve another checkout.
 
-Select **Back** to return to account setup. If a setup error or failed save
-blocks that action, Desktop returns to the Cloud introduction.
+Each Cloud approval has its own fixed 30-day cutoff. It covers verified
+activity at that cutoff and newer activity that matches the approval. A folder
+count does not authorize uploads. A matching upload includes the full session,
+which can contain private thinking, secrets, or file text. See the
+[folder consent rules](desktop-contract.md#destination-and-content-consent).
 
-Choose **Start syncing** to approve the selected folders. If Desktop cannot
-confirm a workspace's folders, review the remaining choices and try again.
-Desktop does not resubmit folders it has confirmed.
+Earlier prerelease folder selections do not carry over. Add and approve those
+folders again if you still want to sync them.
 
-You can select **Done** while Desktop checks the CLI. A green **Ready to
-continue** means you can finish without waiting. If the CLI needs repair,
-open **Settings > CLI** and select **Repair**. Your folders can still sync.
+## Finish setup and manage sync
 
-In **Settings > Sessions**, a discovered Cloud folder can show a local scan
-switch next to its sync control. Local-only folders and added search locations
-appear in **Session folders**. Changing local scanning leaves saved upload
-permissions as they are.
+Select **Done** after you save your choices. You do not need to wait for
+discovery, uploads, Cloud acceptance, or the CLI check. Onboarding stays open
+until Desktop shows Sessions. If the window does not open, select **Open
+Sessions** to retry without approving folders again. A green **Ready to
+continue** means you can finish. If Desktop reports a CLI problem, use
+**Repair** in **Settings > CLI**. The worker can sync while Desktop runs
+with onboarding and Settings closed.
+
+Open **Settings > Sessions** to change folders or workspaces in the same
+editor. Confirm each change in its dialog. If a saved row needs fresh
+approval, use **Sync folder**. **Sync now** checks for work under the current
+approvals when sync is idle. The button reads **Syncing..** while a sync is
+active. **Upload sessions to Antiburn Cloud** pauses or resumes the device.
+The [sync status](desktop-contract.md#sync-progress) reports sessions uploaded
+and sessions left. It also shows how much data is left when Desktop can measure
+it. The status appears below the upload switch. **Refresh workspaces** only
+checks which destinations you can use.

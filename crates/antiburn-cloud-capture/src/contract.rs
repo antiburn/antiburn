@@ -30,40 +30,42 @@ pub const FILE_GENERATION_PREFIX: &str = "file-generation-v1:";
 /// Hash metadata for one transcript and its optional companion, in that order.
 /// The spool repeats this check on the descriptors it pins before reservation.
 /// A key is a local version check, not upload permission or a content digest.
+/// This works on Unix only. On Windows use [`file_generation_key_from_handles`].
 pub fn file_generation_key(files: &[std::fs::Metadata]) -> Result<String> {
     #[cfg(unix)]
     {
-        use sha2::{Digest, Sha256};
-        use std::os::unix::fs::MetadataExt;
+        use crate::filesystem::FileGeneration;
 
-        if files.is_empty()
-            || files.len() > 2
-            || files
-                .iter()
-                .any(|file| !file.is_file() || file.nlink() != 1)
-        {
+        if files.is_empty() || files.len() > 2 {
             return Err(Error::InvalidSource);
         }
-        let mut digest = Sha256::new();
-        for file in files {
-            digest.update(file.dev().to_le_bytes());
-            digest.update(file.ino().to_le_bytes());
-            digest.update(file.len().to_le_bytes());
-            digest.update(file.mtime().to_le_bytes());
-            digest.update(file.mtime_nsec().to_le_bytes());
-            digest.update(file.ctime().to_le_bytes());
-            digest.update(file.ctime_nsec().to_le_bytes());
-        }
-        Ok(format!(
-            "{FILE_GENERATION_PREFIX}{}",
-            hex(&digest.finalize())
-        ))
+        let pins = files
+            .iter()
+            .map(FileGeneration::from_metadata)
+            .collect::<Result<Vec<_>>>()?;
+        FileGeneration::key(&pins)
     }
     #[cfg(not(unix))]
     {
         let _ = files;
         Err(Error::UnsupportedPlatform)
     }
+}
+
+/// Hash the current generation of one open transcript and its optional
+/// companion, in that order. On Windows, only an open handle supplies the
+/// full file identity. The caller must authorize and open each input first.
+pub fn file_generation_key_from_handles(files: &[&std::fs::File]) -> Result<String> {
+    use crate::filesystem::FileGeneration;
+
+    if files.is_empty() || files.len() > 2 {
+        return Err(Error::InvalidSource);
+    }
+    let pins = files
+        .iter()
+        .map(|file| FileGeneration::read(file))
+        .collect::<Result<Vec<_>>>()?;
+    FileGeneration::key(&pins)
 }
 
 fn deserialize_version<'de, D: serde::Deserializer<'de>>(
@@ -196,7 +198,7 @@ pub struct ReservationRequest {
 impl ReservationRequest {
     pub(crate) fn valid_for(&self, identity: &CaptureIdentity) -> bool {
         let valid_native_id = match (self.agent.as_str(), self.source_format.as_str()) {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             ("opencode", "OpenCodeSqliteV2") => {
                 crate::opencode::validate_id(&self.native_session_id).is_ok()
             }
@@ -779,6 +781,16 @@ pub enum TransportError {
 /// diagnostics. Errors can follow remote success, so retry and status must be
 /// safe under the same frozen inputs.
 pub trait Transport {
+    /// Request cancellation under the exact saved reservation and plan, when
+    /// present. Return success only for explicit service confirmation.
+    fn cancel_saved_with_spool_check(
+        &mut self,
+        _entry: &QueueEntry,
+        _check_spool: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        Err(TransportError::Rejected.into())
+    }
+
     /// Supply the local file generation for a new file capture or capacity retry.
     /// The spool checks it before reservation and never uses it on upload resume.
     fn expected_file_generation(&self) -> Option<&str> {
@@ -812,6 +824,16 @@ pub trait Transport {
         Err(TransportError::Rejected)
     }
 
+    /// Recheck spool ownership at dispatch if obtaining authority can wait.
+    fn reserve_saved_with_spool_check(
+        &mut self,
+        request: &ReservationRequest,
+        check_spool: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        check_spool()?;
+        Ok(self.reserve_saved(request)?)
+    }
+
     /// Return the last new attempt metadata received during the call, including
     /// a successful renewal followed by a lost reply. Never return a signed URL.
     fn take_upload_attempt(&mut self) -> Option<UploadAttempt> {
@@ -838,6 +860,18 @@ pub trait Transport {
         _plan: Option<&UploadPlan>,
     ) -> std::result::Result<(), TransportError> {
         Err(TransportError::Conflict)
+    }
+
+    /// Renew with a spool-owner check before dispatch.
+    fn renew_transfer_with_spool_check(
+        &mut self,
+        reservation: &str,
+        manifest: &CaptureManifest,
+        plan: Option<&UploadPlan>,
+        check_spool: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        check_spool()?;
+        Ok(self.renew_transfer(reservation, manifest, plan)?)
     }
 
     /// Reserve the fixed identity before full desktop capture reads source content.
@@ -970,6 +1004,28 @@ pub trait Transport {
         Ok(self.upload_part(reservation_id, manifest, plan, key, chunk, body)?)
     }
 
+    /// Send the checked spool file. The descriptor is at byte zero and has
+    /// exactly the expected length. An adapter can take ownership to stream it
+    /// over async HTTP. The default keeps the bounded synchronous reader.
+    fn upload_saved_part(
+        &mut self,
+        reservation_id: &str,
+        manifest: &CaptureManifest,
+        plan: &UploadPlan,
+        part: (&ChunkKey, &Chunk),
+        file: std::fs::File,
+        check_spool: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.upload_part_with_spool_check(
+            reservation_id,
+            manifest,
+            plan,
+            part,
+            &mut file.take(part.1.compressed_bytes),
+            check_spool,
+        )
+    }
+
     /// Submit completion only after all required uploads have confirmed receipts.
     ///
     /// The spool saves intent first. A failed or lost response may repeat this
@@ -993,6 +1049,23 @@ pub trait Transport {
         plan: &UploadPlan,
     ) -> std::result::Result<(), TransportError> {
         self.complete(reservation_id, manifest, plan)
+    }
+
+    /// Send finalization while the spool owner still holds its lock.
+    fn complete_with_spool_check(
+        &mut self,
+        reservation: &str,
+        manifest: &CaptureManifest,
+        plan: &UploadPlan,
+        after_conflict: bool,
+        check_spool: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        check_spool()?;
+        if after_conflict {
+            Ok(self.replay_finalization(reservation, manifest, plan)?)
+        } else {
+            Ok(self.complete(reservation, manifest, plan)?)
+        }
     }
 }
 
@@ -1048,7 +1121,7 @@ pub enum Error {
     NotAccepted,
     /// Accepted work cannot be cancelled; the host must acknowledge its receipt.
     AlreadyAccepted,
-    /// Desktop capture and private spooling require a supported Unix host.
+    /// The current host does not support this capture or spooling operation.
     UnsupportedPlatform,
     /// The saved manifest needs its original build; no migration is attempted.
     UnsupportedFormat,

@@ -94,9 +94,9 @@ Environment values cannot enable the feature. Builds without `cloud` omit Cloud
 account commands, account permissions, account controls, the callback scheme, and
 the Cloud Dev menu.
 When both build-time origins are absent, debug Cloud builds use
-`http://localhost:3000` for both issuer and resource. Standard release Cloud builds
-require explicit HTTPS origins. The desktop build capability enables the existing Cloud
-teaching and setup screens; runtime service availability does not hide them.
+`http://localhost:3000` for both issuer and resource. Cloud builds without
+debug assertions require HTTPS. The build feature enables the Cloud teaching
+and setup screens even when the service is unavailable.
 Setup can finish locally without choosing projects or enabling uploads.
 See the
 [Cloud desktop contract](../../docs/cloud/desktop-contract.md).
@@ -117,55 +117,43 @@ updates still require visual and motion comparisons against that reference.
 asset response. Explicit bundled asset URLs support opaque-origin frames on
 WKWebView without enabling same-origin access or network connections.
 
-Manual Cloud builds place the Cloud account controls in Settings → Sessions,
-above Repositories. Connecting remains available after the introduction.
-Complete sign-in in your browser, then select **Continue to folders** in
-Desktop onboarding. On supported Unix platforms, **Start syncing** approves
-background uploads for the selected folders and their chosen workspace.
-Desktop needs a Cloud account connection and upload access to that workspace.
-Signing in or granting source access does not approve a folder.
-In Settings, turning a folder on is the upload decision. Windows has no desktop
-capture fallback.
+Cloud-enabled builds keep account controls in **Settings > Sessions**. Complete
+sign-in in your browser, then select **Continue to folders** in onboarding.
+Use **Add folder** or add a suggestion, choose a workspace, and review its
+subfolders. **Start syncing** approves the reviewed choices. Settings uses the
+same editor and saves each confirmed change. Earlier prerelease folder
+selections do not carry over. Add and approve those folders again to sync them.
+See [Cloud onboarding](../../docs/cloud/onboarding.md).
 
-The project list uses bounded cached metadata from all discovered agents.
-Current local Git metadata can group a repository and its worktrees for display.
-Suggestions do not imply upload support. Desktop uploads only formats the service
-advertises for Claude Code, OpenCode V2, Codex, and Pi. Draft choices do not save
-consent or enable uploads. **Start syncing** approves the selected repositories
-and exact folders. Exact-folder approval does not extend to new worktrees
-outside those folders. Repository approval can cover later checkouts with the
-same verified Git origin.
+The folder count covers a rolling 30 days of local sessions. Each new Cloud
+approval has a fixed backfill cutoff 30 days before that approval, inclusive,
+and covers matching new activity. Desktop can sync advertised formats for
+Claude Code, Codex, OpenCode V2, Pi, and Cursor from exact approved provider
+source scopes. A working directory must belong to the source. Pi can also
+match an approved repository through [pinned Pi routing
+evidence](../../docs/cloud/capture.md#pinned-pi-routing). A match uploads the
+full session, including private thinking and tool results, which can contain
+secrets or file text. External attachment files and URL downloads are outside
+capture.
+The advertised expanded byte limit applies to the whole capture, including
+metadata and any companion. See the [capture limits](../../docs/cloud/desktop-contract.md#capture-limits).
 
-Sessions match when any proved source-owned project or working directory (CWD)
-falls inside an approved folder or its descendants. CWD changes are valid.
-Tool/file-touch paths, provider storage directories, and parent/fork links do not
-add permission.
-A match uploads the full session, not a redacted subset; content from other paths
-or CWDs in that session remains included. Full content can contain private
-thinking, secrets, or file text. OpenCode V2 includes proved session-owned in-store
-blobs. External attachment files and URL downloads remain excluded.
+The standalone worker runs while Desktop is open, even if onboarding and
+Settings are closed. **Done** does not wait for uploads. In Settings,
+**Sync now** checks current approvals for work. **Upload sessions to Antiburn
+Cloud** pauses or resumes uploads for this device. The worker reports
+remaining sessions, uploads, and compressed bytes to transfer from its queue.
+It shows **Up to date** only when discovery is complete and no delivery is owed.
+The worker keeps saved bytes until it can verify integrity acceptance or
+confirm cancellation. Local scanning and model-based Checks have separate
+controls.
 
-Project lookup can read bounded local transcript bytes without uploading them.
-Unknown or incomplete CWD evidence cannot authorize capture; a Claude record
-above 8 MiB makes the scan incomplete. Desktop applies the service's expanded
-byte limit to the whole capture, including metadata and any companion. A 1 GB
-advertisement means 1,000,000,000 bytes. Oversized sessions stay local. See
-the [Desktop capture limits](../../docs/cloud/desktop-contract.md#capture-limits) for the source
-allowance and the Desktop 0.13.0 limit.
-Settings provides explicit provider-source access when a supported source is missing.
-
-**Start syncing** does not wait for capture or upload to finish. **Done** remains
-available, and closing onboarding does not pause the saved background policy.
-In Settings → Sessions, **Upload sessions to Antiburn Cloud** pauses all
-destinations on this device. Turn off a folder to stop new work for that folder.
-**Retry saved uploads** retries work under its original bindings.
-Pausing, signing out, or changing accounts does not retarget saved capture bytes.
-Automatic spool release requires verified integrity acceptance, not a successful
-transfer or progress count. Interrupted captures need recovery rather than
-automatic recapture.
-
-Old one-time capture requests do not grant upload permission. Approve folders
-to enable uploads. Local sessions and model-based Checks keep their separate controls.
+The Desktop backend loopback test on macOS and Linux verifies eight synthetic
+receipts after saving a reviewed folder. CI also checks the standalone worker
+on Windows. Desktop capture stays disabled on Windows until the native host
+passes its receipt and filesystem access checks. Hosted and packaged Desktop
+receipts remain unverified. See the
+[worker receipt cases](../../docs/cloud/capture.md#standalone-sync-worker).
 
 ## Layout
 
@@ -262,8 +250,8 @@ not running, local sessions still work and Cloud requests report offline.
 The Cloud Dev menu offers separate simulated previews without a service.
 
 These launchers use the debug app identifier and its own data directory.
-Debug settings, folder consent, and Cloud state stay separate
-from the release app. Selections remain reusable within each app profile.
+Debug settings, current folder choices, and Cloud state stay separate
+from the release app.
 
 To override the local service, set both `ANTIBURN_CLOUD_ISSUER` and
 `ANTIBURN_CLOUD_RESOURCE` before rebuilding. Each value must be the service's exact

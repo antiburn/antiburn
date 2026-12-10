@@ -89,8 +89,28 @@ fn load_ignored_paths(state_dir: &Path) -> anyhow::Result<HashSet<String>> {
         .get(IGNORE_SCOPE)
         .into_iter()
         .flatten()
+        .filter(|entry| !entry.path.trim().is_empty())
         .map(|entry| ignored_paths::normalize(&entry.path))
+        .filter(|path| path != "/")
         .collect())
+}
+
+/// Apply saved exclusions before the local index is available to scans.
+pub(crate) fn reconcile_startup_exclusions(store: &Store) -> anyhow::Result<usize> {
+    let paths = legacy_ignored_paths_for_index(store.state_dir())?;
+    store.reconcile_ignored_sessions(&paths)
+}
+
+/// Keep SQLite exclusions in force if the legacy JSON cannot be parsed.
+/// Leave the legacy file in place so its contents can still be recovered.
+fn legacy_ignored_paths_for_index(state_dir: &Path) -> anyhow::Result<HashSet<String>> {
+    match load_ignored_paths(state_dir) {
+        Err(error) if error.downcast_ref::<serde_json::Error>().is_some() => {
+            tracing::warn!(event = "legacy_ignored_paths_invalid");
+            Ok(HashSet::new())
+        }
+        result => result,
+    }
 }
 
 /// Re-derive the repository list and persist it.
@@ -122,8 +142,8 @@ async fn refresh_once(store: &Store) -> anyhow::Result<RepositoryPolicyPublishOu
             let _guard = guard;
             let policy = read_store.repository_policy_snapshot()?;
             let mut ignored = policy.ignored_paths.clone();
-            // Import exclusions left by earlier versions.
-            ignored.extend(load_ignored_paths(read_store.state_dir())?);
+            // Include legacy exclusions when rebuilding the repository list.
+            ignored.extend(legacy_ignored_paths_for_index(read_store.state_dir())?);
             let sessions = read_store.recent_local_sessions_excluding(
                 0,
                 MAX_SESSIONS_CONSIDERED,
@@ -199,7 +219,7 @@ pub fn refresh_session_counts(store: &Store) -> anyhow::Result<()> {
             .map(|root| {
                 sessions
                     .iter()
-                    .filter(|session| session.cwd.as_deref().is_some_and(|cwd| under(cwd, root)))
+                    .filter(|session| session_belongs_to_repository(session, root))
                     .count() as u32
             })
             .unwrap_or(0);
@@ -393,21 +413,23 @@ async fn session_folder_listing(
                     .chain(&row.suspected_path)
                     .all(|path| !locations.is_managed(Path::new(path)))
         });
-        let standalone = if store.settings_snapshot().include_non_repo_folders {
-            let codex = home_dir().map(|home| home.join(".codex"));
-            store
-                .indexed_session_folders()?
-                .into_iter()
-                .filter(|(path, _, enabled)| {
-                    let folder = Path::new(path);
-                    !locations.is_managed(folder)
-                        && (!enabled || !SessionFolderPaths::is_hidden(folder))
-                        && !codex.as_ref().is_some_and(|root| folder.starts_with(root))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let listed_roots = rows
+            .iter()
+            .filter(|row| row.wsl_distro.is_none() && row.enabled)
+            .filter_map(|row| row.repo_root.as_deref())
+            .map(|root| repo_root_identity(Path::new(root)))
+            .collect();
+        let codex = home_dir().map(|home| home.join(".codex"));
+        let standalone: Vec<_> = store
+            .indexed_session_folders(&listed_roots)?
+            .into_iter()
+            .filter(|(path, _, enabled)| {
+                let folder = Path::new(path);
+                !locations.is_managed(folder)
+                    && (!enabled || !SessionFolderPaths::is_hidden(folder))
+                    && !codex.as_ref().is_some_and(|root| folder.starts_with(root))
+            })
+            .collect();
         Ok::<_, anyhow::Error>((rows, standalone, grants))
     })
     .await??;
@@ -659,27 +681,41 @@ async fn update_repository_policy(store: &Store, key: &str, enabled: bool) -> an
         let owned_store = store.clone();
         let path = path.to_owned();
         if enabled {
-            return tauri::async_runtime::spawn_blocking(move || {
+            let check_path = path.clone();
+            let mirrored = tauri::async_runtime::spawn_blocking(move || {
                 let mut exclusions = owned_store.excluded_session_folders()?;
-                if !exclusions.remove(&path) {
-                    return Ok(false);
+                if !exclusions.remove(&check_path) {
+                    return Ok(None);
                 }
-                exclusions.extend(load_ignored_paths(owned_store.state_dir())?);
+                let mut legacy = load_ignored_paths(owned_store.state_dir())?;
+                let mirrored = legacy.remove(&ignored_paths::normalize(&check_path));
+                exclusions.extend(legacy);
                 exclusions.extend(owned_store.repositories()?.into_iter().filter_map(|repo| {
                     (!repo.enabled)
                         .then_some(repo.repo_root.or(repo.suspected_path))
                         .flatten()
                 }));
                 anyhow::ensure!(
-                    !project_path_is_ignored(&exclusions, &path),
+                    !project_path_is_ignored(&exclusions, &check_path),
                     ScanFolderPolicyError(
                         "Another scan exclusion still covers this folder.".into()
                     )
                 );
-                owned_store.set_session_folder_enabled(&path, true, &[])?;
-                Ok(true)
+                Ok::<_, anyhow::Error>(Some(mirrored))
             })
-            .await?;
+            .await??;
+            let Some(mirrored) = mirrored else {
+                return Ok(false);
+            };
+            if mirrored {
+                ignored_paths::unignore_path(store.state_dir(), IGNORE_SCOPE, &path).await?;
+            }
+            let owned_store = store.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                owned_store.set_session_folder_enabled(&path, true, &[])
+            })
+            .await??;
+            return Ok(true);
         }
         let listing = session_folder_listing(store, true).await?;
         anyhow::ensure!(
@@ -703,25 +739,33 @@ async fn update_repository_policy(store: &Store, key: &str, enabled: bool) -> an
         .await?;
     }
     let owned_store = store.clone();
-    let key = key.to_owned();
+    let repository_key = key.to_owned();
     let (exists, path) = tauri::async_runtime::spawn_blocking(move || {
         let Some(record) = owned_store
             .repositories()?
             .into_iter()
-            .find(|record| record.key == key)
+            .find(|record| record.key == repository_key)
         else {
             return Ok((false, None));
         };
-        // Commit the policy and generation before the retryable mirror and purge.
-        let exists = owned_store.set_repository_enabled(&key, enabled)?;
+        // Keep scanning disabled until the legacy file also permits it.
+        let exists = enabled || owned_store.set_repository_enabled(&repository_key, false)?;
         let path = record
             .repo_root
             .or(record.suspected_path)
             .filter(|_| exists);
-        if path.is_some() {
+        if path.is_some()
+            && let Err(error) = load_ignored_paths(owned_store.state_dir())
+        {
             // The engine treats read errors as an empty file. Check first so a
             // failed read cannot discard exclusions or report a successful restore.
-            load_ignored_paths(owned_store.state_dir())?;
+            if enabled && error.is::<serde_json::Error>() {
+                return Err(error.context(format!(
+                    "Scanning stays off. Restore a valid copy of {} and try again.",
+                    ignored_paths::state_path(owned_store.state_dir()).display()
+                )));
+            }
+            return Err(error);
         }
         Ok::<_, anyhow::Error>((exists, path))
     })
@@ -736,13 +780,16 @@ async fn update_repository_policy(store: &Store, key: &str, enabled: bool) -> an
             ignored_paths::ignore_path(store.state_dir(), IGNORE_SCOPE, path).await?;
         }
     }
-    if !enabled {
-        // Excluded means excluded: rows already indexed for this repository
-        // leave the Store after the policy change commits.
-        let store = store.clone();
-        tauri::async_runtime::spawn_blocking(move || purge_ignored_sessions(&store)).await??;
+    let store = store.clone();
+    let key = key.to_owned();
+    if enabled {
+        return tauri::async_runtime::spawn_blocking(move || {
+            store.set_repository_enabled(&key, true)
+        })
+        .await?;
     }
-    Ok(exists)
+    tauri::async_runtime::spawn_blocking(move || purge_ignored_sessions(&store)).await??;
+    Ok(true)
 }
 
 /// Remove every stored session whose working directory the reader has opted
@@ -925,16 +972,20 @@ fn count_sessions(
             let root = repo.repo_root.to_string_lossy().to_string();
             repo.session_count = sessions
                 .iter()
-                .filter(|session| {
-                    session
-                        .cwd
-                        .as_deref()
-                        .is_some_and(|cwd| under(cwd, root.as_str()))
-                })
+                .filter(|session| session_belongs_to_repository(session, &root))
                 .count() as u32;
             (repo, root)
         })
         .collect()
+}
+
+/// Count verified groups by repository root. Old sessions fall back to the CWD.
+fn session_belongs_to_repository(session: &crate::store::SessionRecord, root: &str) -> bool {
+    if let Some(project_root) = &session.project_root {
+        repo_root_identity(Path::new(project_root)) == repo_root_identity(Path::new(root))
+    } else {
+        session.cwd.as_deref().is_some_and(|cwd| under(cwd, root))
+    }
 }
 
 /// The owners worth running the forward scan for, busiest first.
@@ -1022,12 +1073,7 @@ fn to_record(
     } else {
         sessions
             .iter()
-            .filter(|session| {
-                session
-                    .cwd
-                    .as_deref()
-                    .is_some_and(|cwd| under(cwd, root.as_str()))
-            })
+            .filter(|session| session_belongs_to_repository(session, &root))
             .count() as u32
     };
 
@@ -1107,6 +1153,10 @@ pub(crate) fn project_path_is_ignored(ignored: &HashSet<String>, path: &str) -> 
 mod policy_tests;
 
 #[cfg(test)]
+#[path = "repositories/tests/repository_counts_integration_tests.rs"]
+mod repository_counts_integration_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1123,7 +1173,7 @@ mod tests {
         )
     }
 
-    fn repo_record(key: &str, enabled: bool) -> RepositoryRecord {
+    pub(super) fn repo_record(key: &str, enabled: bool) -> RepositoryRecord {
         RepositoryRecord {
             key: key.to_string(),
             repo_name: key.to_string(),
@@ -1136,103 +1186,6 @@ mod tests {
             wsl_distro: None,
             enabled,
         }
-    }
-
-    fn crowded_remote_repository_fixture() -> (tempfile::TempDir, Store) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open_in_memory(dir.path()).unwrap();
-        let mut native_repo = repo_record("native", true);
-        native_repo.repo_root = Some(dir.path().join("native").to_string_lossy().into_owned());
-        std::fs::create_dir(native_repo.repo_root.as_ref().unwrap()).unwrap();
-        native_repo.session_count = 99;
-        let mut wsl_repo = repo_record("wsl", true);
-        wsl_repo.repo_root = Some(dir.path().join("wsl").to_string_lossy().into_owned());
-        std::fs::create_dir(wsl_repo.repo_root.as_ref().unwrap()).unwrap();
-        wsl_repo.wsl_distro = Some("Ubuntu".into());
-        wsl_repo.session_count = 99;
-        store
-            .replace_repositories(&[native_repo.clone(), wsl_repo.clone()])
-            .unwrap();
-        let session = |environment: &str, id: &str, cwd: &str, epoch| crate::store::SessionRecord {
-            key: crate::store::SessionKey::new(environment, "claude-code", id),
-            source_kind: "file".into(),
-            source_label: format!("file:{environment}:{id}"),
-            wsl_distro: (environment == "wsl:ubuntu").then(|| "Ubuntu".into()),
-            title: None,
-            title_source: None,
-            cwd: Some(cwd.into()),
-            recorded_cwd: Some(String::new()),
-            surface: "cli".into(),
-            updated_at_epoch: Some(epoch),
-            activity_cursor: String::new(),
-            activity_source: "mtime".into(),
-            subagent_count: 0,
-            fork_parent_session_id: None,
-            source_fingerprint: None,
-        };
-        let native_root = native_repo.repo_root.as_deref().unwrap();
-        let wsl_root = wsl_repo.repo_root.as_deref().unwrap();
-        let mut rows = (0..=MAX_SESSIONS_CONSIDERED)
-            .map(|index| {
-                session(
-                    "ssh:host",
-                    &format!("remote-{index}"),
-                    native_root,
-                    2000 + index as i64,
-                )
-            })
-            .collect::<Vec<_>>();
-        rows.extend([
-            session("native", "same-id", native_root, 1000),
-            session("wsl:ubuntu", "same-id", wsl_root, 1001),
-        ]);
-        store.upsert_sessions(&rows, &[]).unwrap();
-        assert!(
-            store
-                .recent_sessions(0, MAX_SESSIONS_CONSIDERED)
-                .unwrap()
-                .iter()
-                .all(|row| row.key.remote_host_id().is_some())
-        );
-
-        (dir, store)
-    }
-
-    #[test]
-    fn newer_remote_sessions_do_not_displace_local_repository_counts() {
-        let (_dir, store) = crowded_remote_repository_fixture();
-        refresh_session_counts(&store).unwrap();
-
-        let counts: HashMap<_, _> = store
-            .repositories()
-            .unwrap()
-            .into_iter()
-            .map(|repo| (repo.key, repo.session_count))
-            .collect();
-        assert_eq!(counts.get("native"), Some(&1));
-        assert_eq!(counts.get("wsl"), Some(&1));
-        assert_eq!(
-            store
-                .recent_sessions(0, MAX_SESSIONS_CONSIDERED)
-                .unwrap()
-                .len(),
-            MAX_SESSIONS_CONSIDERED
-        );
-    }
-
-    #[tokio::test]
-    async fn newer_remote_sessions_do_not_displace_local_repository_discovery() {
-        let (_dir, store) = crowded_remote_repository_fixture();
-        refresh_from_store(&store).await.unwrap();
-        let counts: HashMap<_, _> = store
-            .repositories()
-            .unwrap()
-            .into_iter()
-            .map(|repo| (repo.repo_name, repo.session_count))
-            .collect();
-        assert_eq!(counts.len(), 2);
-        assert_eq!(counts.get("native"), Some(&1));
-        assert_eq!(counts.get("wsl"), Some(&1));
     }
 
     #[tokio::test]
@@ -1350,6 +1303,7 @@ mod tests {
             title_source: None,
             cwd: Some(cwd.to_string()),
             recorded_cwd: Some(String::new()),
+            project_root: None,
             surface: "cli".to_string(),
             updated_at_epoch: Some(1_800_000_000),
             activity_cursor: String::new(),
@@ -1436,9 +1390,6 @@ mod tests {
             .unwrap();
         let base = dir.path().canonicalize().unwrap();
         let store = Store::open_in_memory(dir.path()).unwrap();
-        let mut settings = store.settings_snapshot();
-        settings.include_non_repo_folders = true;
-        store.save_settings(&settings).unwrap();
 
         for (id, path) in [
             ("claude", base.join(".claude")),
@@ -1467,9 +1418,6 @@ mod tests {
     async fn a_covered_standalone_exclusion_remains_visible_and_can_be_cleared_by_key() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory(dir.path()).unwrap();
-        let mut settings = store.settings_snapshot();
-        settings.include_non_repo_folders = true;
-        store.save_settings(&settings).unwrap();
 
         let parent = dir.path().join("project");
         let child = parent.join("notes");
@@ -1484,8 +1432,6 @@ mod tests {
         let rows = list_session_folders(&store).await.unwrap();
         assert!(rows.iter().any(|row| row.key == key && !row.enabled));
 
-        settings.include_non_repo_folders = false;
-        store.save_settings(&settings).unwrap();
         assert!(set_enabled(&store, &key, true).await.unwrap());
         assert!(store.excluded_session_folders().unwrap().is_empty());
     }
@@ -1562,6 +1508,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restoring_a_repository_keeps_its_exclusion_until_the_legacy_file_is_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory(dir.path()).unwrap();
+        let root = dir.path().join("widgets");
+        let path = root.to_str().unwrap();
+        let mut repository = repo_record("widgets", false);
+        repository.repo_root = Some(path.into());
+        store.replace_repositories(&[repository]).unwrap();
+        ignored_paths::ignore_path(store.state_dir(), IGNORE_SCOPE, path)
+            .await
+            .unwrap();
+        let legacy = ignored_paths::state_path(store.state_dir());
+        let saved = std::fs::read(&legacy).unwrap();
+        std::fs::write(&legacy, r#"{"orgs":"#).unwrap();
+
+        assert!(set_enabled(&store, "widgets", true).await.is_err());
+        assert!(!store.repositories().unwrap()[0].enabled);
+        std::fs::write(&legacy, saved).unwrap();
+        reconcile_startup_exclusions(&store).unwrap();
+        assert!(store.excluded_session_folders().unwrap().is_empty());
+        assert!(set_enabled(&store, "widgets", true).await.unwrap());
+        assert!(store.repositories().unwrap()[0].enabled);
+        assert!(load_ignored_paths(store.state_dir()).unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn retrying_exclusion_purges_sessions_left_after_an_interrupted_purge() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory(dir.path()).unwrap();
@@ -1578,6 +1550,7 @@ mod tests {
             title_source: None,
             cwd: Some("/home/avery/code/widgets".into()),
             recorded_cwd: Some(String::new()),
+            project_root: None,
             surface: "cli".into(),
             updated_at_epoch: Some(1),
             activity_cursor: String::new(),
@@ -1781,6 +1754,7 @@ mod tests {
             title_source: None,
             cwd: Some(cwd.to_string()),
             recorded_cwd: Some(String::new()),
+            project_root: None,
             surface: "cli".into(),
             updated_at_epoch: Some(1),
             activity_cursor: String::new(),

@@ -2317,25 +2317,6 @@ fn clear_local_index_reports_a_broad_deletion_before_the_pass() {
 }
 
 #[test]
-fn opt_out_reports_a_broad_purge_then_invalidated() {
-    let body = function_body(include_str!("../commands/mod.rs"), "set_repository_enabled");
-    let purge = body.find("RemovalScope::Broad").expect("a broad removal");
-    assert!(
-        body[..purge].contains("if !enabled {"),
-        "only disabling purges rows"
-    );
-    assert!(
-        body[..purge].contains("store.revision()"),
-        "the revision is read after the purge"
-    );
-    assert!(body[purge..].contains("RemovalReason::Purged,\n                revision,"));
-    let invalidated = body
-        .find("IndexChangeReason::Invalidated")
-        .expect("one invalidation");
-    assert!(purge < invalidated);
-}
-
-#[test]
 fn retention_reports_a_broad_purge_with_a_revision() {
     let source = include_str!("../retention.rs");
     let note = function_body(source, "note_removed");

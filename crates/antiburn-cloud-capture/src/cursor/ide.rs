@@ -1,5 +1,8 @@
 //! Cursor IDE workspace membership and exact global composer rows.
 
+#[path = "../activity/cursor_ide.rs"]
+mod activity;
+
 use super::headers::{HeaderLog, MAX_BUBBLES};
 use super::sqlite::{
     PROOF_BYTES, WorkspaceProof, composer_index, exact_row, indexed_workspace, proof_bytes, rowid,
@@ -7,8 +10,8 @@ use super::sqlite::{
 };
 use super::{SOURCE_TIME, safe_id};
 use crate::directory::Directory;
-use crate::filesystem::same_source;
-use crate::opencode::{AdmittedDatabase, check_deadline, sql_error};
+use crate::filesystem::FileGeneration;
+use crate::opencode::{AdmittedDatabase, Snapshot, check_deadline, sql_error};
 use crate::sqlite_native::SqliteNativeWriter;
 use crate::{Error, Limits, ProjectEvidence, ProjectSelection, Result};
 use rusqlite::{Connection, params};
@@ -250,10 +253,9 @@ impl Workspace {
     /// Read the current workspace file by its retained directory handle.
     fn folder(&self, limits: &Limits) -> Result<ProjectEvidence> {
         let file = self.directory.source_file("workspace.json")?;
-        let before = file.metadata()?;
-        if !same_source(&before, &before) {
-            return Err(Error::InvalidSource);
-        }
+        #[cfg(windows)]
+        let _read_pin = crate::windows::pin_source_read(&file)?;
+        let before = FileGeneration::read(&file)?;
         let maximum = limits.source_bytes.min(PROOF_BYTES);
         let mut bytes = Vec::new();
         let mut limited = file.take(maximum + 1);
@@ -261,7 +263,9 @@ impl Workspace {
         if bytes.len() as u64 > maximum {
             return Err(Error::Limit);
         }
-        if !same_source(&before, &limited.into_inner().metadata()?) {
+        if !before.matches(&limited.into_inner())?
+            || !before.matches(&self.directory.source_file("workspace.json")?)?
+        {
             return Err(Error::SourceChanged);
         }
         let folder: WorkspaceFolder =
@@ -269,13 +273,8 @@ impl Workspace {
         if folder.workspace.is_some() {
             return Err(Error::UnsupportedSource);
         }
-        let path = folder
-            .folder
-            .strip_prefix("file://")
-            .filter(|path| path.starts_with('/') && !path.starts_with("//"))
-            .filter(|path| !path.contains(['%', '?', '#', '\\']))
-            .ok_or(Error::UnsupportedSource)?;
-        Ok(ProjectEvidence::recorded(path))
+        let path = folder_uri_path(&folder.folder)?;
+        Ok(ProjectEvidence::recorded(&path))
     }
 }
 
@@ -336,6 +335,18 @@ pub(super) fn reopen(path: &Path, id: &str) -> Result<IdeSource> {
 }
 
 impl IdeSource {
+    /// Return the workspace directory, workspace database, and global database
+    /// identities pinned at admission, in that order.
+    #[cfg(unix)]
+    pub(super) fn store_identities(&self, root: &Path) -> Result<Vec<(u64, u64)>> {
+        self.workspace.database.ancestor_handle(root)?;
+        Ok(vec![
+            self.workspace.directory.physical_identity()?,
+            self.workspace.database.physical_identity(),
+            self.workspace.global.physical_identity(),
+        ])
+    }
+
     /// Resolve the exact global composer key, without reading its value.
     fn composer_row(&self, global: &Connection) -> Result<(&'static str, i64)> {
         let locator = rowid(global, "cursorDiskKV", "key", "value")?;
@@ -417,12 +428,7 @@ impl IdeSource {
                 .project_path()
                 .and_then(Path::to_str)
                 .ok_or(Error::SourceChanged)?;
-            if workspace.id != self.workspace.id
-                || workspace.uri.scheme != "file"
-                || workspace.uri.fs_path != path
-                || workspace.uri.path != path
-                || workspace.uri.external.strip_prefix("file://") != Some(path)
-            {
+            if workspace.id != self.workspace.id || !workspace.uri.matches_folder(path) {
                 return Err(Error::SourceChanged);
             }
             if !composer.has_chunked_headers {
@@ -486,7 +492,27 @@ impl IdeSource {
         if !identity.has_inline_headers_only && !identity.has_chunked_headers {
             return Err(Error::UnsupportedSource);
         }
-        let bytes = proof_bytes(&global, "cursorDiskKV", locator, row, limits.source_bytes)?;
+        let (rows, _) = self.conversation_rows(&global, locator, row, limits, deadline)?;
+        let mut writer = SqliteNativeWriter::new(&global, emit, limits.source_bytes, deadline)?;
+        writer.begin_table("cursorDiskKV", &["key"], &[])?;
+        for row in rows {
+            writer.write_row(row)?;
+        }
+        writer.finish()?;
+        self.verify_workspace(workspace, &global, &identity, &evidence, limits, deadline)
+    }
+
+    /// Resolve the exact composer, header chunks and bubbles in capture order.
+    /// The returned index separates header rows from bubble rows.
+    fn conversation_rows(
+        &self,
+        global: &Connection,
+        locator: &str,
+        row: i64,
+        limits: &Limits,
+        deadline: Instant,
+    ) -> Result<(Vec<i64>, usize)> {
+        let bytes = proof_bytes(global, "cursorDiskKV", locator, row, limits.source_bytes)?;
         let composer: Composer<'_> =
             serde_json::from_slice(&bytes).map_err(|_| Error::UnsupportedSource)?;
         if !empty_container(composer.conversation, true)
@@ -498,8 +524,8 @@ impl IdeSource {
             return Err(Error::Limit);
         }
         let mut rows = vec![row];
-        if let Some(log) = composer.header_log {
-            log.select_rows(&global, locator, &self.id, limits, deadline, &mut rows)?;
+        let bubbles_start = if let Some(log) = composer.header_log {
+            log.select_rows(global, locator, &self.id, limits, deadline, &mut rows)?
         } else {
             let mut seen = BTreeSet::new();
             for bubble in composer.full_conversation_headers_only {
@@ -508,23 +534,31 @@ impl IdeSource {
                     return Err(Error::UnsupportedSource);
                 }
                 let key = format!("bubbleId:{}:{}", self.id, bubble.bubble_id);
-                rows.push(exact_row(&global, "cursorDiskKV", locator, &key)?);
+                rows.push(exact_row(global, "cursorDiskKV", locator, &key)?);
             }
-        }
-        let mut writer = SqliteNativeWriter::new(&global, emit, limits.source_bytes, deadline)?;
-        writer.begin_table("cursorDiskKV", &["key"], &[])?;
-        for row in rows {
-            writer.write_row(row)?;
-        }
-        writer.finish()?;
+            1
+        };
+        Ok((rows, bubbles_start))
+    }
+
+    /// Recheck the paired workspace after using the selected global snapshot.
+    fn verify_workspace(
+        &self,
+        workspace: Snapshot,
+        global: &Snapshot,
+        identity: &ComposerIdentity,
+        evidence: &ProjectEvidence,
+        limits: &Limits,
+        deadline: Instant,
+    ) -> Result<()> {
         check_deadline(deadline)?;
-        self.workspace.global.verify(Some(&global))?;
+        self.workspace.global.verify(Some(global))?;
         self.workspace.database.verify(Some(&workspace))?;
         drop(workspace);
         let current = self.workspace.database.connect(deadline)?;
         let current_members = self.workspace.membership(&current, limits)?;
-        if self.workspace.folder(limits)? != evidence
-            || !self.verify_composer(&global, &identity, &current_members, &evidence)?
+        if &self.workspace.folder(limits)? != evidence
+            || !self.verify_composer(global, identity, &current_members, evidence)?
         {
             return Err(Error::SourceChanged);
         }
@@ -540,6 +574,127 @@ impl IdeSource {
         self.workspace.database.verify(Some(&current))?;
         check_deadline(deadline)?;
         Ok(())
+    }
+}
+
+impl WorkspaceUri {
+    /// Check every native spelling of the recorded folder without granting
+    /// access to another path when the URI and filesystem path disagree.
+    fn matches_folder(&self, path: &str) -> bool {
+        if self.scheme != "file" {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            let fs_path = crate::windows::normalized_drive_path(Path::new(&self.fs_path));
+            let uri_path = windows_decoded_uri_path(&self.path);
+            folder_uri_path(&self.external).is_ok_and(|value| value == path)
+                && fs_path.is_ok_and(|value| value.as_os_str() == path)
+                && uri_path.is_ok_and(|value| value == path)
+        }
+        #[cfg(unix)]
+        {
+            self.fs_path == path
+                && self.path == path
+                && self.external.strip_prefix("file://") == Some(path)
+        }
+    }
+}
+
+/// Accept only a local file URI in the supported workspace folder shape.
+fn folder_uri_path(uri: &str) -> Result<String> {
+    let path = uri
+        .strip_prefix("file://")
+        .filter(|path| path.starts_with('/') && !path.starts_with("//"))
+        .filter(|path| !path.contains(['?', '#', '\\']))
+        .ok_or(Error::UnsupportedSource)?;
+    #[cfg(windows)]
+    return windows_uri_path(path);
+
+    #[cfg(unix)]
+    {
+        if path.contains('%') {
+            return Err(Error::UnsupportedSource);
+        }
+        Ok(path.into())
+    }
+}
+
+#[cfg(windows)]
+fn windows_uri_path(path: &str) -> Result<String> {
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut bytes = path.bytes();
+    while let Some(byte) = bytes.next() {
+        let byte = if byte == b'%' {
+            let high = bytes.next().and_then(|byte| char::from(byte).to_digit(16));
+            let low = bytes.next().and_then(|byte| char::from(byte).to_digit(16));
+            let (Some(high), Some(low)) = (high, low) else {
+                return Err(Error::UnsupportedSource);
+            };
+            let value = ((high << 4) | low) as u8;
+            if matches!(value, b'/' | b'\\') {
+                return Err(Error::UnsupportedSource);
+            }
+            value
+        } else {
+            byte
+        };
+        decoded.push(byte);
+    }
+    let decoded = String::from_utf8(decoded).map_err(|_| Error::UnsupportedSource)?;
+    windows_decoded_uri_path(&decoded)
+}
+
+/// Convert the decoded VS Code URI path to a local drive path.
+#[cfg(windows)]
+fn windows_decoded_uri_path(path: &str) -> Result<String> {
+    let path = path
+        .strip_prefix('/')
+        .filter(|path| !path.contains('\\'))
+        .ok_or(Error::UnsupportedSource)?;
+    let decoded = path.replace('/', "\\");
+    crate::windows::normalized_drive_path(Path::new(&decoded))
+        .map_err(|_| Error::UnsupportedSource)?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| Error::UnsupportedSource)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_workspace_uri_does_not_decode_the_json_path_twice() {
+    for (name, encoded) in [("100%", "100%25"), ("50%20off", "50%2520off")] {
+        let path = format!(r"C:\{name}");
+        let mut uri = WorkspaceUri {
+            scheme: "file".into(),
+            fs_path: path.clone(),
+            path: format!("/c:/{name}"),
+            external: format!("file:///c%3A/{encoded}"),
+        };
+        assert!(uri.matches_folder(&path));
+        uri.path = format!("/c:/{encoded}");
+        assert!(!uri.matches_folder(&path));
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_workspace_uris_keep_drive_paths_and_refuse_aliases() {
+    assert_eq!(
+        folder_uri_path("file:///c%3A/Users/Avery%20Smith/work").unwrap(),
+        r"C:\Users\Avery Smith\work"
+    );
+    for uri in [
+        "file://server/share/work",
+        "file:////server/share/work",
+        "file:///C:/work%2fother",
+        "file:///C:/work/%2e%2e/other",
+        "file:///C:/work?query",
+    ] {
+        assert!(
+            matches!(folder_uri_path(uri), Err(Error::UnsupportedSource)),
+            "{uri}"
+        );
     }
 }
 

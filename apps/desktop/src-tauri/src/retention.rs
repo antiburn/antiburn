@@ -14,20 +14,26 @@ const CLEANUP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Delay the sweep and checkpoint until after launch.
 const STORAGE_UPKEEP_DELAY: Duration = Duration::from_secs(10 * 60);
 
-/// Open the store and try to expire the index before readers or workers start.
-/// On failure, open the last committed index. The scheduler tries again.
+/// Reconcile exclusions before readers and scans can start. The retention
+/// scheduler retries failed expiry work against the last committed index.
 pub(crate) async fn open_store(data_dir: PathBuf) -> Result<Store> {
     let store = crate::ssh_cleanup::open_store(data_dir).await?;
     let cleanup_store = store.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        match cleanup_store.apply_session_retention(unix_now()) {
-            Ok((removed, _)) if removed > 0 => refresh_repository_counts(&cleanup_store),
-            Ok(_) => {}
-            Err(error) => tracing::warn!(event = "session_retention_failed", error = %error),
+    tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+        let excluded = crate::repositories::reconcile_startup_exclusions(&cleanup_store)?;
+        let expired = match cleanup_store.apply_session_retention(unix_now()) {
+            Ok((removed, _)) => removed,
+            Err(error) => {
+                tracing::warn!(event = "session_retention_failed", error = %error);
+                0
+            }
+        };
+        if excluded > 0 || expired > 0 {
+            refresh_repository_counts(&cleanup_store);
         }
+        Ok(())
     })
-    .await
-    .unwrap_or_else(|error| tracing::warn!(event = "retention_task_failed", error = %error));
+    .await??;
     Ok(store)
 }
 

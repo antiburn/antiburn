@@ -325,10 +325,7 @@ export function OnboardingView({
   cloudEnabled = false,
 }: OnboardingViewProps) {
   // Fast Refresh reruns this factory when the controller changes.
-  const cloudSession = useMemo(
-    () => new CloudSession(undefined, { analytics: true, projectMode: "onboarding" }),
-    [],
-  )
+  const cloudSession = useMemo(() => new CloudSession(), [])
   const step =
     !cloudEnabled && (requestedStep === "cloud" || requestedStep === "cloudUnavailable")
       ? "checks"

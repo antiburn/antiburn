@@ -421,6 +421,10 @@ export class MainActivitySession {
 
   private update(patch: Partial<MainActivitySnapshot>): void {
     const previousEntries = this.snapshot.entries
+    if (patch.entries?.length === 0) {
+      patch.cloudSyncReading = false
+      patch.cloudSyncError = false
+    }
     this.snapshot = { ...this.snapshot, ...patch }
     if (patch.entries && this.snapshot.cloudSyncStatuses.size) {
       const loaded = new Set(patch.entries.map(cloudStatusKey))
@@ -477,7 +481,10 @@ export class MainActivitySession {
       const entries =
         mode === "all" ? loaded : loaded.filter((entry) => !previous.has(cloudStatusKey(entry)))
       if (!entries.length) {
-        this.update({ cloudSyncReading: false })
+        this.update({
+          cloudSyncReading: false,
+          ...(loaded.length === 0 && { cloudSyncError: false }),
+        })
         continue
       }
       const isCurrent = () => this.snapshot.active && this.cloudRevision === revision
@@ -505,7 +512,7 @@ export class MainActivitySession {
         this.update({
           cloudSyncStatuses: current,
           cloudSyncReading: reading && missing,
-          cloudSyncError: failed || checkPending,
+          cloudSyncError: checkPending || (failed && missing),
         })
       }
       if (entries.some((entry) => !statuses.has(cloudStatusKey(entry)))) {
@@ -599,8 +606,10 @@ export class MainActivitySession {
       ),
       this.listen(
         generation,
-        watchSessionCloudSync(() => {
-          if (generation === this.generation) this.refreshCloudSync()
+        watchSessionCloudSync((workspaceChanged) => {
+          if (generation !== this.generation) return
+          if (workspaceChanged) this.cloudRevision += 1
+          this.refreshCloudSync()
         }),
       ),
     ])

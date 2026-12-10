@@ -1,11 +1,15 @@
-use std::{collections::HashSet, sync::atomic::Ordering};
-
-use anyhow::Result;
-use rusqlite::params;
-
-use crate::repositories::{
-    ScanFolderPolicyError, is_project_descendant, project_path_identity, project_path_is_ignored,
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
+    sync::atomic::Ordering,
 };
+
+use antiburn_local::repositories::repo_root_identity;
+use anyhow::Result;
+use rusqlite::{Connection, params};
+
+use crate::repositories::project_path_is_ignored;
+use crate::repositories::{ScanFolderPolicyError, is_project_descendant, project_path_identity};
 
 use super::{
     ProjectDeferrals, RepositoryDeferral, RepositoryPolicyPublishOutcome, RepositoryRecord,
@@ -14,15 +18,71 @@ use super::{
     reconcile_project_deferrals,
 };
 
+/// A verified repository group saved only to enforce an exclusion after index deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExcludedSessionGroup {
+    pub source_kind: String,
+    pub source_label: String,
+    pub cwd: Option<String>,
+    pub project_root: String,
+}
+
+/// Load source bindings for one scan policy snapshot.
+pub(super) fn read_excluded_session_groups_in(
+    connection: &Connection,
+) -> Result<HashMap<SessionKey, ExcludedSessionGroup>> {
+    let mut statement = connection.prepare(
+        "SELECT environment_key, agent, session_id, source_kind, source_label, cwd, project_root
+           FROM excluded_session_group",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            SessionKey::new(
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ),
+            ExcludedSessionGroup {
+                source_kind: row.get(3)?,
+                source_label: row.get(4)?,
+                cwd: row.get(5)?,
+                project_root: row.get(6)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 impl Store {
-    /// Remove excluded sessions in one transaction. A failed purge can be retried.
+    /// Remove sessions that match the saved path exclusions.
     pub fn purge_ignored_sessions(&self) -> Result<usize> {
+        self.reconcile_ignored_sessions(&HashSet::new())
+    }
+
+    /// Save legacy exclusions and remove their indexed sessions in one transaction.
+    /// A missing checkout still excludes its path. Source files are left in place.
+    pub(crate) fn reconcile_ignored_sessions(&self, legacy: &HashSet<String>) -> Result<usize> {
         let mut connection = self.lock();
         let tx = connection.transaction()?;
-        let ignored = ignored_repository_paths_in(&tx)?;
-        let keys = {
+        let mut ignored = ignored_repository_paths_in(&tx)?;
+        let mut imported = false;
+        for path in legacy.difference(&ignored) {
+            tx.execute(
+                "INSERT INTO excluded_session_folder (path) VALUES (?1)",
+                [path],
+            )?;
+            imported = true;
+        }
+        if imported {
+            ignored.extend(legacy.iter().cloned());
+            bump_repository_policy_generation_in(&tx)?;
+        }
+        let keys = if ignored.is_empty() {
+            Vec::new()
+        } else {
             let mut statement = tx.prepare(
-                "SELECT environment_key, agent, session_id, cwd FROM session WHERE cwd IS NOT NULL",
+                "SELECT environment_key, agent, session_id, cwd, project_root FROM session
+                  WHERE cwd IS NOT NULL OR project_root IS NOT NULL",
             )?;
             let rows = statement.query_map([], |row| {
                 Ok((
@@ -31,17 +91,31 @@ impl Store {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                     ),
-                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             })?;
             let mut keys = Vec::new();
             for row in rows {
-                let (key, cwd) = row?;
-                if key.remote_host_id().is_none()
-                    && (antiburn_local::paths::ignored_paths::set_contains(&ignored, &cwd)
-                        || (key.environment_key == "native"
-                            && project_path_is_ignored(&ignored, &cwd)))
-                {
+                let (key, cwd, project_root) = row?;
+                if key.remote_host_id().is_some() {
+                    continue;
+                }
+                let excludes = |path: &str| {
+                    (key.environment_key == "native" && project_path_is_ignored(&ignored, path))
+                        || antiburn_local::paths::ignored_paths::set_contains(&ignored, path)
+                };
+                if cwd.as_deref().is_some_and(excludes) {
+                    keys.push(key);
+                } else if project_root.as_deref().is_some_and(excludes) {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO excluded_session_group
+                         SELECT environment_key, agent, session_id, source_kind, source_label, cwd,
+                                project_root, COALESCE(updated_at_epoch, unixepoch(last_seen_at))
+                           FROM session
+                          WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3",
+                        params![key.environment_key, key.agent, key.session_id],
+                    )?;
                     keys.push(key);
                 }
             }
@@ -50,14 +124,14 @@ impl Store {
         for key in &keys {
             delete_session_in(&tx, key)?;
         }
-        if !keys.is_empty() {
+        if imported || !keys.is_empty() {
             reconcile_project_deferrals(&tx)?;
         }
         tx.commit()?;
         for key in &keys {
             self.bump_session_key_fence(key);
         }
-        if !ignored.is_empty() {
+        if imported || !keys.is_empty() {
             self.destructive_write_epoch.fetch_add(1, Ordering::Release);
         }
         Ok(keys.len())
@@ -120,19 +194,43 @@ impl Store {
         Ok(RepositoryPolicyPublishOutcome::Published)
     }
 
-    pub fn indexed_session_folders(&self) -> Result<Vec<(String, u32, bool)>> {
+    /// Count standalone sessions by CWD. A listed repository owns the sessions
+    /// with its verified group, including sessions whose worktrees are gone.
+    pub fn indexed_session_folders(
+        &self,
+        listed_roots: &HashSet<String>,
+    ) -> Result<Vec<(String, u32, bool)>> {
         let connection = self.lock();
         let mut statement = connection.prepare(
-            "SELECT cwd, COUNT(*), 1 FROM session
+            "SELECT cwd, project_root, COUNT(*), 1 FROM session
               WHERE environment_key = 'native' AND cwd <> ''
                 AND length(CAST(cwd AS BLOB)) <= 4096
                 AND NOT EXISTS (SELECT 1 FROM excluded_session_folder WHERE path = cwd)
-              GROUP BY cwd
-             UNION ALL SELECT path, 0, 0 FROM excluded_session_folder
-             ORDER BY 1",
+              GROUP BY cwd, project_root
+             UNION ALL SELECT path, NULL, 0, 0 FROM excluded_session_folder",
         )?;
-        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, u32>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })?;
+        let mut counts = BTreeMap::<_, u32>::new();
+        for row in rows {
+            let (path, root, count, enabled) = row?;
+            if root.is_some_and(|root| listed_roots.contains(&repo_root_identity(Path::new(&root))))
+            {
+                continue;
+            }
+            let total = counts.entry((path, enabled)).or_default();
+            *total = total.saturating_add(count);
+        }
+        Ok(counts
+            .into_iter()
+            .map(|((path, enabled), count)| (path, count, enabled))
+            .collect())
     }
 
     pub fn excluded_session_folders(&self) -> Result<HashSet<String>> {

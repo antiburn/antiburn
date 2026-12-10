@@ -207,10 +207,8 @@ fn opencode_discovery_pages_use_binary_order_fresh_snapshots_and_current_cwd_evi
     connection
         .execute_batch("CREATE TABLE session_unknown(session_id TEXT);")
         .unwrap();
-    assert!(matches!(
-        discover_opencode_page(&path, second.next_cursor.as_deref(), &limits),
-        Err(Error::UnsupportedSource)
-    ));
+    let third = discover_opencode_page(&path, second.next_cursor.as_deref(), &limits).unwrap();
+    assert_eq!(third.candidates[0].native_session_id(), "a");
 }
 
 #[test]

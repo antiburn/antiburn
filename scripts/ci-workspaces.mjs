@@ -34,6 +34,7 @@ export const WORKSPACES = [
       "checks-store",
       "cli-runtime",
       "cloud-capture",
+      "cloud-sync",
       "engine",
       "nudge",
       "hud",
@@ -118,6 +119,12 @@ export const WORKSPACES = [
     directory: "crates/antiburn-cloud-capture",
     group: "engine",
     dependsOn: ["engine"],
+  },
+  {
+    id: "cloud-sync",
+    directory: "crates/antiburn-cloud-sync",
+    group: "engine",
+    dependsOn: ["cloud-capture", "engine"],
   },
 ];
 

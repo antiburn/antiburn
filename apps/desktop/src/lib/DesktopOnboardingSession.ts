@@ -171,13 +171,18 @@ export class DesktopOnboardingSession {
       this.publish({ ...this.snapshot, state: saved, busy: false, error: null })
     } catch {
       if (generation !== this.generation) return
+      const durable = state === "completed" ? await this.port.read().catch(() => null) : null
+      if (generation !== this.generation) return
       this.publish({
         ...this.snapshot,
+        state: durable === "completed" ? durable : this.snapshot.state,
         busy: false,
         error:
-          state === "completed"
-            ? "Could not finish the introduction. Try again."
-            : "Could not save your progress. Try again.",
+          durable === "completed"
+            ? "Could not open Sessions."
+            : state === "completed"
+              ? "Could not finish the introduction. Try again."
+              : "Could not save your progress. Try again.",
       })
     }
   }

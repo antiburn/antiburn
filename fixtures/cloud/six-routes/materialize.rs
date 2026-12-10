@@ -10,9 +10,29 @@ use std::{
 
 pub(super) const PROJECT_TOKEN: &str = "__SYNTHETIC_PROJECT__";
 pub(super) const CURSOR_CLI_SESSION_ID: &str = "synthetic-cli-session";
+pub(super) const CURSOR_DESKTOP_SESSION_ID: &str = "synthetic-desktop-composer";
+
+/// Build a second Cursor store with a Desktop composer that uses chunked headers.
+pub(super) fn materialize_cursor_desktop(package: &Path, root: &Path, project: &Path) -> PathBuf {
+    let project = project.to_str().unwrap();
+    let user = root.join("cursor-desktop/Cursor/User");
+    let source = user.join("workspaceStorage/synthetic-desktop");
+    seed_database(
+        &package.join("cursor-desktop/workspace.sql"),
+        &source.join("state.vscdb"),
+        project,
+    );
+    seed_database(
+        &package.join("cursor-desktop/global.sql"),
+        &user.join("globalStorage/state.vscdb"),
+        project,
+    );
+    seed_workspace_folder(package, &source, project);
+    source
+}
 
 /// Return the source root that the provider reader expects. The project must
-/// be an existing canonical Unix path, separate from the provider roots.
+/// be an existing canonical local path, separate from the provider roots.
 pub(super) fn materialize(
     package: &Path,
     root: &Path,
@@ -60,16 +80,15 @@ pub(super) fn materialize(
                 &user.join("globalStorage/state.vscdb"),
                 project,
             );
-            copy_source(
-                &package.join("cursor-ide/workspace.json"),
-                &source.join("workspace.json"),
-                json_project,
-            );
+            seed_workspace_folder(package, &source, project);
             source
         }
         CaptureSourceKind::CursorCliAgentJsonl => {
             let cursor = root.join(".cursor");
+            #[cfg(unix)]
             let project_key = project.strip_prefix('/').unwrap().replace('/', "-");
+            #[cfg(windows)]
+            let project_key = project.replace([':', '\\'], "-");
             let mut workspace_key = String::with_capacity(32);
             for byte in Md5::digest(project) {
                 write!(&mut workspace_key, "{byte:02x}").unwrap();
@@ -91,6 +110,29 @@ pub(super) fn materialize(
             source
         }
     }
+}
+
+fn seed_workspace_folder(package: &Path, directory: &Path, project: &str) {
+    #[cfg(windows)]
+    let project = {
+        let mut uri_path = String::from("/");
+        for byte in project.bytes() {
+            match byte {
+                b'\\' => uri_path.push('/'),
+                byte if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') => {
+                    uri_path.push(char::from(byte));
+                }
+                byte => write!(uri_path, "%{byte:02X}").unwrap(),
+            }
+        }
+        uri_path
+    };
+    let json = serde_json::to_string(&project).unwrap();
+    copy_source(
+        &package.join("cursor-ide/workspace.json"),
+        &directory.join("workspace.json"),
+        &json[1..json.len() - 1],
+    );
 }
 
 fn copy_source(source: &Path, target: &Path, json_project: &str) {

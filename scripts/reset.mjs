@@ -3,7 +3,6 @@ import fs from "node:fs";
 import { type } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
-import { addAbortSignal } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
   checkInterrupt,
@@ -17,6 +16,19 @@ const profiles = {
   dev: ["ai.antiburn.desktop.debug", "antiburn-debug"],
   release: ["ai.antiburn.desktop", "antiburn"],
 };
+const macosFolderServices = [
+  "SystemPolicyDocumentsFolder",
+  "SystemPolicyDesktopFolder",
+  "SystemPolicyDownloadsFolder",
+];
+const folderServiceStopGraceMs = 500;
+const missingBundleRecovery =
+  "Open the matching bundled app once, then quit it before retrying.";
+const macosTerminals = new Map([
+  ["Apple_Terminal", { name: "Terminal", id: "com.apple.Terminal" }],
+  ["iTerm.app", { name: "iTerm2", id: "com.googlecode.iterm2" }],
+  ["WezTerm", { name: "WezTerm", id: "com.github.wez.wezterm" }],
+]);
 const xdgDefaults = {
   XDG_DATA_HOME: ".local/share",
   XDG_CONFIG_HOME: ".config",
@@ -371,6 +383,79 @@ function checkAppClosed() {
   checkClosed("pgrep", ["-x", "antiburn"], "the antiburn process");
 }
 
+/** Use the shell's terminal hint only for an explicit user confirmation. */
+function macosTerminal() {
+  if (env.SSH_CONNECTION || env.SSH_TTY || env.TMUX || env.STY) return;
+  const terminal = macosTerminals.get(env.TERM_PROGRAM);
+  if (!terminal) return;
+  if (env.__CFBundleIdentifier && env.__CFBundleIdentifier !== terminal.id) return;
+  return terminal;
+}
+
+/** Reset three folder services for one app. Report a missing app separately. */
+async function resetMacosFolderAccess(id, signal) {
+  const failed = [];
+  let unknownBundles = 0;
+  for (const service of macosFolderServices) {
+    await checkInterrupt(signal);
+    checkAppClosed();
+    const timeout = AbortSignal.timeout(10_000);
+    const stopService = AbortSignal.any([signal, timeout]);
+    const child = spawn("/usr/bin/tccutil", ["reset", service, id], {
+      stdio: ["ignore", "ignore", "pipe"],
+      signal: stopService,
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.slice(0, 4096 - stderr.length);
+    });
+    const result = await new Promise((done) => {
+      let error;
+      let killTimer;
+      const allowGracePeriod = () => {
+        killTimer = setTimeout(() => {
+          // A child can ignore SIGTERM. Check for exit before escalating.
+          if (child.exitCode === null && child.signalCode === null)
+            child.kill("SIGKILL");
+        }, folderServiceStopGraceMs);
+      };
+      child.on("error", (failure) => {
+        error = failure;
+      });
+      if (stopService.aborted) allowGracePeriod();
+      else stopService.addEventListener("abort", allowGracePeriod, { once: true });
+      // Wait for the command to stop even if cancellation emits an error first.
+      child.once("close", (status, terminated) => {
+        clearTimeout(killTimer);
+        stopService.removeEventListener("abort", allowGracePeriod);
+        done({ status, terminated, error });
+      });
+    });
+    signal.throwIfAborted();
+    if (result.status !== 0 || result.error) {
+      if (
+        !result.error &&
+        !result.terminated &&
+        /no such bundle identifier/i.test(stderr)
+      )
+        unknownBundles++;
+      const reason = timeout.aborted
+        ? "ETIMEDOUT"
+        : (result.error?.code ?? result.terminated ?? `exit ${result.status}`);
+      failed.push(`${service} (${reason})`);
+    }
+  }
+  await checkInterrupt(signal);
+  if (failed.length) {
+    return {
+      message: `Could not reset macOS folder access for ${id}: ${failed.join(", ")}.`,
+      unknownBundle: unknownBundles === macosFolderServices.length,
+    };
+  }
+  console.log(`Reset macOS Files and Folders permissions for ${id}.`);
+}
+
 function checkReaders(target, macos) {
   checkClosed(
     "lsof",
@@ -497,21 +582,48 @@ function openKeychain(services, signal) {
   };
 }
 
-async function confirmReset(profile, signal) {
-  const confirmation = `reset ${profile}`;
+async function confirmReset(confirmation, signal) {
+  signal.throwIfAborted();
+  const input = process.stdin;
   const expected = Buffer.from(`${confirmation}\n`);
   process.stdout.write(`Type "${confirmation}" to continue: `);
-  let matched = 0;
-  // Only a line feed ends the record. A quoted carriage return is literal input.
-  for await (const chunk of addAbortSignal(signal, process.stdin)) {
-    const newline = chunk.indexOf(0x0a);
-    const part = newline === -1 ? chunk : chunk.subarray(0, newline + 1);
-    if (!part.equals(expected.subarray(matched, matched + part.length)))
-      return false;
-    matched += part.length;
-    if (matched === expected.length) return true;
-  }
-  return false;
+  if (input.readableEnded) return false;
+  return new Promise((resolve, reject) => {
+    let matched = 0;
+    function stopReading() {
+      input.off("data", read);
+      input.off("end", cancel);
+      input.off("error", fail);
+      signal.removeEventListener("abort", cancel);
+      // Keep the terminal flowing so input typed before the next prompt is discarded.
+    }
+    function cancel() {
+      stopReading();
+      resolve(false);
+    }
+    function fail(error) {
+      stopReading();
+      reject(error);
+    }
+    function read(chunk) {
+      // Only a line feed ends the record. A quoted carriage return is literal input.
+      const newline = chunk.indexOf(0x0a);
+      const part = newline === -1 ? chunk : chunk.subarray(0, newline + 1);
+      if (!part.equals(expected.subarray(matched, matched + part.length))) {
+        cancel();
+        return;
+      }
+      matched += part.length;
+      if (matched === expected.length) {
+        stopReading();
+        resolve(true);
+      }
+    }
+    input.on("data", read);
+    input.once("end", cancel);
+    input.once("error", fail);
+    signal.addEventListener("abort", cancel, { once: true });
+  });
 }
 
 async function reset(profile, signal) {
@@ -571,12 +683,40 @@ async function reset(profile, signal) {
     return existing;
   }
 
+  function storageStillExists(target) {
+    stop(
+      `Desktop storage still exists after removal: ${target.label}. Keep Desktop closed and stop any process that can recreate this storage.`,
+    );
+  }
+
+  async function verifyRemoval() {
+    const otherTargets = targets.slice(1);
+    const states = await walkTargets(otherTargets, false, signal);
+    // Desktop can reopen the database while the other checks or the data walk run.
+    checkAppClosed();
+    const [dataState] = await walkTargets([dataDirectory], false, signal);
+    checkAppClosed();
+    await checkInterrupt(signal);
+    let remaining = otherTargets[states.indexOf("present")];
+    // A process can recreate the database and exit during the last process check.
+    if (
+      !remaining &&
+      (dataState === "present" ||
+        fs.lstatSync(dataDirectory.path, { throwIfNoEntry: false }))
+    )
+      remaining = dataDirectory;
+    if (remaining) storageStillExists(remaining);
+    return states.includes("protected");
+  }
+
   console.log(
     "Quit both Desktop profiles and stop any running antiburn CLI commands.",
   );
   console.log(
     `This permanently deletes the ${profile} Desktop data, logs, and credentials.`,
   );
+  if (macos)
+    console.log(`This also resets macOS Files and Folders permissions for ${id}.`);
   console.log(`Database: ${database}`);
   console.log(
     "Match its folder with Settings > About > Data folder in Desktop.",
@@ -586,7 +726,7 @@ async function reset(profile, signal) {
       "The database is already absent. You can still reset the remaining profile data.",
     );
   }
-  const confirmed = await confirmReset(profile, signal);
+  const confirmed = await confirmReset(`reset ${profile}`, signal);
   await checkInterrupt(signal);
   if (!confirmed) {
     console.log("Reset cancelled.");
@@ -643,27 +783,37 @@ async function reset(profile, signal) {
           `The macOS preferences cleanup did not finish. Swift helper exited with status ${status}.`,
         );
     }
-    const otherTargets = targets.slice(1);
-    const states = await walkTargets(otherTargets, false, signal);
-    // Desktop can reopen the database while the other checks or the data walk run.
-    checkAppClosed();
-    const [dataState] = await walkTargets([dataDirectory], false, signal);
-    checkAppClosed();
-    await checkInterrupt(signal);
-    let remaining = otherTargets[states.indexOf("present")];
-    // A process can recreate the database and exit during the last process check.
-    if (
-      !remaining &&
-      (dataState === "present" ||
-        fs.lstatSync(dataDirectory.path, { throwIfNoEntry: false }))
-    )
-      remaining = dataDirectory;
-    if (remaining) {
-      stop(
-        `Desktop storage still exists after removal: ${remaining.label}. Keep Desktop closed and stop any process that can recreate this storage.`,
-      );
+    if (macos) {
+      // Check that the profile stays closed and its storage remains absent.
+      checkAppClosed();
+      const states = await walkTargets(targets, false, signal, { shallow: true });
+      const remaining = targets[states.indexOf("present")];
+      if (remaining) storageStillExists(remaining);
+      checkAppClosed();
+      const failure = await resetMacosFolderAccess(id, signal);
+      if (failure) {
+        if (!failure.unknownBundle) stop(failure.message);
+        const terminal = profile === "dev" ? macosTerminal() : undefined;
+        if (!terminal) {
+          stop(
+            `${failure.message} macOS did not find this bundle ID. ${missingBundleRecovery}`,
+          );
+        }
+        console.log(`${failure.message} macOS did not find the debug bundle.`);
+        console.log(
+          `Your shell reports ${terminal.name} (${terminal.id}). If macOS puts your Antiburn dev folder requests under this app, you can reset its Documents, Desktop, and Downloads access. This affects all commands that run in ${terminal.name}.`,
+        );
+        const confirmed = await confirmReset(`reset ${terminal.id}`, signal);
+        await checkInterrupt(signal);
+        if (!confirmed) {
+          stop(`Skipped the folder access reset for ${terminal.name}. ${missingBundleRecovery}`);
+        }
+        const terminalFailure = await resetMacosFolderAccess(terminal.id, signal);
+        if (terminalFailure) stop(terminalFailure.message);
+      }
     }
-    if (states.includes("protected")) {
+    const protectedCookies = await verifyRemoval();
+    if (protectedCookies) {
       console.error(
         `macOS denied access to ~/Library/Cookies/${id}.binarycookies. This legacy cookie may remain. Check that exact file from a terminal with access.`,
       );
@@ -728,6 +878,7 @@ if (process.geteuid?.() === 0 || env.SUDO_UID) {
     );
     process.exitCode = 1;
   } finally {
+    process.stdin.destroy();
     process.off("SIGINT", onInterrupt);
   }
 }

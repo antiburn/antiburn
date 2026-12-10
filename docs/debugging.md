@@ -175,8 +175,9 @@ files for reproduction and keep private session content out of shared logs.
 Claude usage recovery emits local `claude_credential_reread`,
 `claude_refresh_outcome`, and `claude_refresh_result` debug events. The
 outcome values distinguish changed credentials, cooldown, missing CLI,
-metadata failures, launch failures, verification timeouts, and settled
-refreshes. `claude_refresh_result` adds the trigger (`expired`, `pre_expiry`,
+metadata failures, launch failures, early process exits (`child_exited`),
+verification timeouts, and settled refreshes.
+`claude_refresh_result` adds the trigger (`expired`, `pre_expiry`,
 or `cannot_refresh`), the origin (`user` or `background`), and the result
 (`refreshed`, `pending`, `sign_in_required`, `cli_missing`, `unchanged`,
 `gated`, or `retry_failed`). Background checks run the CLI refresh, too, with a
@@ -260,6 +261,13 @@ The reset deletes the selected profile's database, settings, logs, and caches
 without a backup. It removes its credentials from the macOS Keychain or Linux
 Secret Service, including old workspace grants. Run without `sudo` from the
 same OS login as Desktop. Changing `HOME` does not select a different keychain.
+On macOS, the reset also clears the selected app's Files and Folders decisions
+for Documents, Desktop, and Downloads. It uses `ai.antiburn.desktop.debug` for
+debug and `ai.antiburn.desktop` for release. Rerun the same command if a service
+fails, even if the database has already been removed.
+If macOS cannot find the debug bundle, the dev reset may offer to clear the
+same folder decisions for the detected terminal app. This affects every
+command in that terminal and requires a separate typed confirmation.
 The reset leaves the other profile, original provider transcripts, and Cloud
 data alone. The separate login registration stays in place, including
 `autostart/antiburn.desktop` on Linux. To remove it, turn off **Start at login**

@@ -1,12 +1,7 @@
-import {
-  CloudSession,
-  cloudFolderSessionOptions,
-  cloudUploadStatusUnknown,
-} from "../../../../onboarding/CloudSession"
-import { changeFolderWithFocus } from "../../../../onboarding/cloudFolderFocus"
+import { CloudSession, cloudSettingsSessionOptions } from "../../../../onboarding/CloudSession"
 import { CloudAccount } from "../../../settings/CloudAccount"
 import { ArrowUpRight } from "lucide-react"
-import { useCallback, useId, useRef, useState, useSyncExternalStore } from "react"
+import { useCallback, useRef, useState, useSyncExternalStore } from "react"
 
 import { pluralize } from "../../../../lib/presentation/text"
 import { FolderPermissionNotice } from "../../../../components/repositories/FolderPermissionNotice"
@@ -19,10 +14,9 @@ import { openCloudWaitlist, openFolderAccessSettings, type AppInfo } from "../..
 import { byteLabel } from "../../../../lib/presentation/scanStatusCopy"
 import { SESSION_RETENTION_DESCRIPTION } from "../../../../lib/presentation/sessionRetentionCopy"
 import { useFolderPermissionFlow } from "../../../../lib/useFolderPermissionFlow"
-import { SettingsRow, SettingsToggleRow } from "../../../settings/SettingsSearchRows"
+import { SettingsRow } from "../../../settings/SettingsSearchRows"
 import { useAppSettings, type AppSettingsController } from "../../../settings/useAppSettings"
-import { MonitoringSection, ScanningSection } from "./SessionSourcesSections"
-import { SessionFoldersSection } from "./SessionFoldersSection"
+import { MonitoringSection, SavedScanSettings, ScanningSection } from "./SessionSourcesSections"
 import { SourcesSession } from "./SourcesSession"
 
 /**
@@ -144,72 +138,12 @@ function RetentionSection() {
 export function SessionsStepSettings({
   sharedCloudSession,
 }: { sharedCloudSession?: CloudSession } = {}) {
-  const { settings, update, loaded } = useAppSettings()
-  const [cloudSession] = useState(
-    () => sharedCloudSession ?? new CloudSession(undefined, cloudFolderSessionOptions),
-  )
-  const cloud = useSyncExternalStore(
-    sharedCloudSession ? cloudSession.subscribeSnapshot : cloudSession.subscribe,
-    cloudSession.getSnapshot,
-    cloudSession.getSnapshot,
-  )
-  const [uploadIntent, setUploadIntent] = useState<{
-    authority: number
-    grantId: string | null | undefined
-    enabled: boolean
-  }>()
-  const cloudUnavailable = !cloud.cloud.authEnabled || !cloud.cloud.captureEnabled
-  const cloudFolderRowId = useId()
-  const uploadRowId = useId()
-  const [workspaceProgressTarget, setWorkspaceProgressTarget] = useState<HTMLDivElement | null>(
-    null,
-  )
-  const canSetUpCloud =
-    cloud.cloud.status === "signed_in" && cloud.cloud.destination?.kind === "personal"
-  const hasSavedFolders = [cloud.ongoing, ...Object.values(cloud.teamStatuses ?? {})].some(
-    (policy) =>
-      policy?.consentVersion === "desktop-project-sync-v1" && policy.projects.length > 0,
-  )
-  const pendingUploadIntent =
-    uploadIntent &&
-    uploadIntent.authority === cloudSession.deviceUploadAuthority() &&
-    uploadIntent.grantId === cloud.cloud.grantId
-      ? uploadIntent
-      : undefined
-  const deviceUploadsEnabled =
-    pendingUploadIntent?.enabled ?? cloud.deviceUploadEnabled === true
-  const cloudStorageUnknown = cloudUploadStatusUnknown(cloud.ongoing)
-  const canPauseDuringSetupError =
-    !!cloud.cloud.setupError && cloud.deviceUploadEnabled === true
-  const uploadControlUnavailable =
-    !canSetUpCloud ||
-    (!canPauseDuringSetupError &&
-      (cloudStorageUnknown ||
-        cloudUnavailable ||
-        !!cloud.cloud.setupError ||
-        (hasSavedFolders && cloud.deviceUploadEnabled === undefined)))
-  const uploadControlReady = loaded && cloud.loaded && !uploadControlUnavailable
-  const showUploadSwitch = hasSavedFolders && uploadControlReady
-  const uploadDescription = !cloud.loaded
-    ? "Checking Cloud availability…"
-    : cloudStorageUnknown
-      ? "Could not check saved uploads on this device."
-      : cloudUnavailable || cloud.cloud.setupError
-        ? "Uploads are unavailable on this device."
-        : !canSetUpCloud
-          ? "Sign in to set up uploads."
-          : !hasSavedFolders
-            ? "Uploads have not started on this device."
-            : cloud.deviceUploadEnabled === undefined
-              ? "Checking whether uploads are on…"
-              : undefined
+  const { settings, update } = useAppSettings()
   const info = useSyncExternalStore(appInfoStore.subscribe, appInfoStore.getSnapshot)
-  const [session] = useState(() => new SourcesSession(cloudSession.recheckLocalFolders))
+  const [session] = useState(() => new SourcesSession())
   const local = useSyncExternalStore(session.subscribe, session.getSnapshot)
   const { permissions } = local
-  // Granting is the one path that can add repositories the reader is waiting
-  // for, so each grant refreshes the list rather than making them wait for the
-  // whole queue.
+  // A grant can change the local sources immediately.
   const permissionFlow = useFolderPermissionFlow(permissions.deferred, () => {
     void session.refresh()
   })
@@ -222,99 +156,6 @@ export function SessionsStepSettings({
   }, [session])
 
   const handleCopyDiagnostics = useCallback(() => session.copyDiagnostics(), [session])
-
-  const sections = (
-    <>
-      {info?.cloudEnabled ? (
-        <SectionGroup title="Antiburn Cloud">
-          <Card divided={false}>
-            <CloudAccount
-              session={cloudSession}
-              value={cloud}
-              folderRowId={cloudFolderRowId}
-              unifiedFolders
-              workspaceProgressTarget={workspaceProgressTarget}
-              uploadSwitchRowId={showUploadSwitch ? uploadRowId : undefined}
-            >
-              {showUploadSwitch ? (
-                <SettingsToggleRow
-                  searchId="cloudUpload"
-                  id={uploadRowId}
-                  aria-busy={!!pendingUploadIntent || undefined}
-                  description={
-                    pendingUploadIntent
-                      ? "Updating uploads…"
-                      : !deviceUploadsEnabled
-                        ? "Uploads are paused on this device."
-                        : undefined
-                  }
-                  checked={deviceUploadsEnabled}
-                  disabled={canPauseDuringSetupError && !deviceUploadsEnabled}
-                  onChange={(next) => {
-                    if (next && cloudSession.getSnapshot().cloud.setupError) return
-                    const intent = {
-                      authority: cloudSession.deviceUploadAuthority(),
-                      grantId: cloud.cloud.grantId,
-                      enabled: next,
-                    }
-                    setUploadIntent(intent)
-                    const row = document.getElementById(uploadRowId)
-                    const active = document.activeElement
-                    void changeFolderWithFocus(
-                      active?.matches('[role="switch"]') && row?.contains(active)
-                        ? active
-                        : null,
-                      uploadRowId,
-                      undefined,
-                      async () => {
-                        try {
-                          await cloudSession.controlSync(!next, cloud)
-                        } finally {
-                          setUploadIntent((current) =>
-                            current === intent ? undefined : current,
-                          )
-                        }
-                      },
-                      'button[role="switch"]',
-                    )
-                  }}
-                />
-              ) : (
-                <SettingsRow
-                  searchId="cloudUpload"
-                  id={uploadRowId}
-                  description={uploadDescription}
-                />
-              )}
-            </CloudAccount>
-          </Card>
-        </SectionGroup>
-      ) : null}
-
-      <SessionFoldersSection
-        id={cloudFolderRowId}
-        sources={session}
-        local={local}
-        cloud={cloudSession}
-        value={info?.cloudEnabled ? cloud : null}
-        includeNonRepoFolders={settings.includeNonRepoFolders}
-        onIncludeNonRepoFoldersChange={(next) => {
-          void update({ includeNonRepoFolders: next }).then(() => session.refresh())
-        }}
-      />
-
-      {info?.cloudEnabled && <div ref={setWorkspaceProgressTarget} className="empty:hidden" />}
-
-      <MonitoringSection settings={settings} update={update} />
-      <RecentDaysSection settings={settings} update={update} />
-
-      <RetentionSection />
-
-      <ScanningSection discoveryPaused={settings.discoveryPaused} />
-
-      <IndexedSessionsSection info={info} />
-    </>
-  )
 
   return (
     <>
@@ -333,8 +174,32 @@ export function SessionsStepSettings({
           rechecking={rechecking}
         />
       ) : null}
-
-      {sections}
+      {info?.cloudEnabled && <CloudSection sharedSession={sharedCloudSession} />}
+      <MonitoringSection settings={settings} update={update} />
+      <RecentDaysSection settings={settings} update={update} />
+      <RetentionSection />
+      <ScanningSection discoveryPaused={settings.discoveryPaused} />
+      <SavedScanSettings local={local} sources={session} />
+      <IndexedSessionsSection info={info} />
     </>
+  )
+}
+
+/** Only Cloud-enabled builds mount the account and editor. */
+function CloudSection({ sharedSession }: { sharedSession: CloudSession | undefined }) {
+  const [cloudSession] = useState(
+    () => sharedSession ?? new CloudSession(undefined, cloudSettingsSessionOptions),
+  )
+  const cloud = useSyncExternalStore(
+    sharedSession ? cloudSession.subscribeSnapshot : cloudSession.subscribe,
+    cloudSession.getSnapshot,
+    cloudSession.getSnapshot,
+  )
+  return (
+    <SectionGroup title="Antiburn Cloud">
+      <Card divided={false}>
+        <CloudAccount session={cloudSession} value={cloud} />
+      </Card>
+    </SectionGroup>
   )
 }

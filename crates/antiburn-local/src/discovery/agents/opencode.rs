@@ -41,6 +41,9 @@ mod wsl_v2;
 
 use wsl_v2::discover_recent_v2_api;
 
+pub use native_database::page::{
+    Checkpoint as DatabaseDiscoveryCheckpoint, Page as DatabaseDiscoveryPage, read_database_page,
+};
 #[cfg(test)]
 use native_database::{
     MAX_V2_CLUSTER_SESSIONS, OpenCodeSqliteSchema, db_fork_parent_blocking,
@@ -57,9 +60,7 @@ pub use native_database::{
     db_session_fingerprint_snapshot, db_session_fingerprint_snapshot_with_identity,
     db_session_metadata, db_session_source_format_connection, render_db_session,
 };
-use native_database::{
-    db_session_fingerprint_blocking, prefer_v2_session_sources, read_recent_db_session_sources,
-};
+use native_database::{db_session_fingerprint_blocking, read_recent_db_session_sources};
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(15);
 const CLI_METADATA_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -194,7 +195,7 @@ impl AgentExplorer for OpenCodeExplorer {
         discover_recent_in(&roots, now, since_secs).await
     }
 
-    /// Select one source per session and send database metadata before fragments.
+    /// Send bounded database metadata pages before reading legacy fragments.
     async fn discover_recent_batches(
         &self,
         agent: AgentKind,
@@ -422,7 +423,9 @@ pub fn native_database_paths() -> Vec<PathBuf> {
     native_database_paths_with_failures().0
 }
 
-fn native_database_paths_with_failures() -> (Vec<PathBuf>, bool) {
+/// List native store paths and report gaps caused by access errors or limits.
+/// A default path can name a missing store. Run this on a blocking worker.
+pub fn native_database_paths_with_failures() -> (Vec<PathBuf>, bool) {
     let mut paths = Vec::new();
     let mut failed = false;
     for root in data_roots() {
@@ -1515,38 +1518,49 @@ async fn discover_recent_batches_with_fragments<
     read_fragments: impl FnOnce(Vec<PathBuf>) -> F,
 ) {
     let cutoff = now.saturating_sub(since_secs.max(0));
-    let mut database_logs = Vec::new();
     let mut legacy_roots = Vec::new();
+    let mut sent_database_page = false;
+    let mut complete = true;
     for root in roots {
-        let result = tokio::select! {
+        let root_for_query = root.clone();
+        let paths = tokio::select! {
             biased;
             _ = sender.closed() => return,
-            result = read_recent_db_session_sources(root.clone(), cutoff) => result,
+            result = tokio::task::spawn_blocking(move || existing_database_paths(&root_for_query)) => result,
         };
-        match db_source_logs(result) {
-            Some(logs) => database_logs.extend(logs),
-            None => legacy_roots.push(root.clone()),
+        match paths {
+            Ok(Ok(paths)) if paths.is_empty() => legacy_roots.push(root.clone()),
+            Ok(Ok(paths)) => {
+                for path in paths {
+                    let Some((sent, store_complete)) =
+                        send_database_pages(path, cutoff, agent, batch_size, &sender).await
+                    else {
+                        return;
+                    };
+                    sent_database_page |= sent;
+                    complete &= store_complete;
+                }
+            }
+            Ok(Err(stage)) => {
+                complete = false;
+                tracing::warn!(event = "opencode_sqlite_paths_failed", stage);
+            }
+            Err(_) => {
+                complete = false;
+                tracing::warn!(event = "opencode_sqlite_discovery_worker_failed");
+            }
         }
     }
-    tokio::select! {
-        biased;
-        _ = sender.closed() => return,
-        _ = prefer_v2_session_sources(roots, &mut database_logs) => {}
-    }
-    crate::discovery::dedupe_environment_sessions(&mut database_logs);
-    let database_keys: HashSet<_> = database_logs.iter().map(SessionLog::dedupe_key).collect();
-    if !crate::discovery::send_discovery_batches(
-        agent,
-        &mut database_logs,
-        batch_size,
-        false,
-        &sender,
-    )
-    .await
+    if !sent_database_page
+        && sender
+            .send(crate::discovery::DiscoveryBatch {
+                agent,
+                candidates: Vec::new(),
+                complete: false,
+            })
+            .await
+            .is_err()
     {
-        return;
-    }
-    if sender.is_closed() {
         return;
     }
     let mut fragment_logs = tokio::select! {
@@ -1554,15 +1568,65 @@ async fn discover_recent_batches_with_fragments<
         _ = sender.closed() => return,
         logs = read_fragments(legacy_roots) => logs,
     };
-    tokio::select! {
-        biased;
-        _ = sender.closed() => return,
-        _ = prefer_v2_session_sources(roots, &mut fragment_logs) => {}
-    }
     crate::discovery::dedupe_environment_sessions(&mut fragment_logs);
-    fragment_logs.retain(|log| !database_keys.contains(&log.dedupe_key()));
-    crate::discovery::send_discovery_batches(agent, &mut fragment_logs, batch_size, true, &sender)
-        .await;
+    crate::discovery::send_discovery_batches(
+        agent,
+        &mut fragment_logs,
+        batch_size,
+        complete,
+        &sender,
+    )
+    .await;
+}
+
+fn existing_database_paths(root: &Path) -> Result<Vec<PathBuf>, &'static str> {
+    let mut paths = Vec::new();
+    for path in database_paths_for_root(root)? {
+        match crate::discovery::source_fs::try_exists(&path) {
+            Ok(false) => {}
+            Ok(true) | Err(_) => paths.push(path),
+        }
+    }
+    Ok(paths)
+}
+
+/// Backpressure also limits SQLite work. A closed receiver interrupts any active page read.
+async fn send_database_pages(
+    path: PathBuf,
+    cutoff: i64,
+    agent: AgentKind,
+    batch_size: usize,
+    sender: &tokio::sync::mpsc::Sender<crate::discovery::DiscoveryBatch>,
+) -> Option<(bool, bool)> {
+    let mut checkpoint = None;
+    let mut sent = false;
+    loop {
+        let permit = sender.reserve().await.ok()?;
+        let page = tokio::select! {
+            biased;
+            _ = sender.closed() => return None,
+            page = read_database_page(path.clone(), cutoff, batch_size, checkpoint) => page,
+        };
+        let page = match page {
+            Ok(page) => page,
+            Err(stage) => {
+                tracing::warn!(event = "opencode_sqlite_discovery_failed", stage);
+                return Some((sent, false));
+            }
+        };
+        if !page.logs.is_empty() {
+            sent = true;
+            permit.send(crate::discovery::DiscoveryBatch {
+                agent,
+                candidates: page.logs,
+                complete: false,
+            });
+        }
+        checkpoint = page.next;
+        if checkpoint.is_none() {
+            return Some((sent, true));
+        }
+    }
 }
 
 fn db_source_logs(result: Result<DbSourceRead, tokio::task::JoinError>) -> Option<Vec<SessionLog>> {
@@ -1718,9 +1782,6 @@ async fn discover_recent_in_impl(
     .await
     .unwrap_or_default();
     output.extend(file_logs);
-    if allow_sqlite {
-        prefer_v2_session_sources(roots, &mut output).await;
-    }
     crate::discovery::dedupe_environment_sessions(&mut output);
     output
 }

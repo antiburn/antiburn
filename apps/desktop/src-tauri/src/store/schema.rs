@@ -114,7 +114,194 @@ pub const MIGRATIONS: &[&str] = &[
     V96,
     V97,
     V98,
+    V99,
+    V100,
+    V101,
+    V102,
+    V103,
+    V104,
+    V105,
+    V106,
 ];
+
+/// Older rows without a checkout need one scan with the current grouping rules.
+const V106: &str = r#"
+INSERT OR IGNORE INTO pending_pi_checkout
+SELECT s.environment_key, s.agent, s.session_id
+  FROM session AS s
+ WHERE s.environment_key = 'native' AND s.agent = 'pi' AND s.source_kind = 'file'
+   AND s.project_root IS NULL AND s.recorded_cwd <> ''
+   AND NOT EXISTS (
+       SELECT 1 FROM session_checkout_observation AS o
+        WHERE o.environment_key = s.environment_key AND o.agent = s.agent
+          AND o.session_id = s.session_id
+   );
+"#;
+
+/// Keep a deferred Pi checkout check pending across a permission grant or restart.
+const V105: &str = r#"
+CREATE TABLE pending_pi_checkout (
+    environment_key TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    PRIMARY KEY (environment_key, agent, session_id),
+    FOREIGN KEY (environment_key, agent, session_id)
+        REFERENCES session(environment_key, agent, session_id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+WITH deferrals AS (
+    SELECT CASE WHEN d.type = 'object' THEN d.value ELSE '{}' END AS entry
+      FROM setting
+      CROSS JOIN json_each(
+          CASE WHEN json_valid(setting.value) THEN setting.value ELSE '{}' END, '$.sessions'
+      ) AS d
+     WHERE setting.key = 'internal:projectDeferralsV1'
+)
+INSERT OR IGNORE INTO pending_pi_checkout
+SELECT s.environment_key, s.agent, s.session_id
+  FROM deferrals
+  JOIN session AS s
+    ON s.environment_key = json_extract(deferrals.entry, '$.key.environment_key')
+   AND s.agent = json_extract(deferrals.entry, '$.key.agent')
+   AND s.session_id = json_extract(deferrals.entry, '$.key.session_id')
+   AND s.incarnation = json_extract(deferrals.entry, '$.incarnation')
+ WHERE s.environment_key = 'native' AND s.agent = 'pi' AND s.source_kind = 'file'
+   AND s.project_root IS NULL AND s.recorded_cwd <> ''
+   AND NOT EXISTS (
+       SELECT 1 FROM session_checkout_observation AS o
+        WHERE o.environment_key = s.environment_key AND o.agent = s.agent
+          AND o.session_id = s.session_id
+   );
+
+CREATE TRIGGER pending_pi_checkout_source_changed
+AFTER UPDATE OF source_kind, source_label, recorded_cwd ON session
+WHEN OLD.source_kind IS NOT NEW.source_kind OR OLD.source_label IS NOT NEW.source_label
+  OR OLD.recorded_cwd IS NOT NEW.recorded_cwd
+BEGIN
+    DELETE FROM pending_pi_checkout
+        WHERE environment_key = OLD.environment_key AND agent = OLD.agent
+          AND session_id = OLD.session_id;
+END;
+"#;
+
+/// Keep the first observed local checkout with the exact indexed session.
+const V104: &str = r#"
+CREATE TABLE session_checkout_observation (
+    environment_key TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    checkout_root TEXT NOT NULL,
+    checkout_identity TEXT NOT NULL,
+    main_root TEXT,
+    fetch_origin TEXT,
+    observed_at_epoch INTEGER NOT NULL,
+    PRIMARY KEY (environment_key, agent, session_id),
+    FOREIGN KEY (environment_key, agent, session_id)
+        REFERENCES session(environment_key, agent, session_id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER session_checkout_source_changed AFTER UPDATE OF source_kind, source_label ON session
+WHEN OLD.source_kind IS NOT NEW.source_kind OR OLD.source_label IS NOT NEW.source_label
+BEGIN
+    DELETE FROM session_checkout_observation
+        WHERE environment_key = OLD.environment_key AND agent = OLD.agent
+          AND session_id = OLD.session_id;
+END;
+"#;
+
+/// Rebuild file count evidence with the owned-turn and activity date rules.
+const V103: &str = r#"
+DELETE FROM folder_session_evidence WHERE source_version LIKE 'file-history-v1:%';
+"#;
+
+/// Store local folder evidence with the session that owns it.
+const V102: &str = r#"
+CREATE TABLE folder_session_evidence (
+    environment_key TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    source_version TEXT NOT NULL,
+    activity_epoch INTEGER,
+    directories TEXT NOT NULL,
+    complete INTEGER NOT NULL,
+    PRIMARY KEY (environment_key, agent, session_id),
+    FOREIGN KEY (environment_key, agent, session_id)
+        REFERENCES session (environment_key, agent, session_id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE INDEX folder_session_evidence_activity ON folder_session_evidence(activity_epoch)
+    WHERE environment_key = 'native' AND activity_epoch IS NOT NULL;
+
+CREATE TABLE folder_session_revision (value INTEGER NOT NULL) STRICT;
+INSERT INTO folder_session_revision VALUES (0);
+CREATE TRIGGER folder_session_insert AFTER INSERT ON folder_session_evidence
+BEGIN UPDATE folder_session_revision SET value = value + 1; END;
+CREATE TRIGGER folder_session_update AFTER UPDATE ON folder_session_evidence
+BEGIN UPDATE folder_session_revision SET value = value + 1; END;
+CREATE TRIGGER folder_session_delete AFTER DELETE ON folder_session_evidence
+BEGIN UPDATE folder_session_revision SET value = value + 1; END;
+CREATE TRIGGER folder_session_source_changed AFTER UPDATE OF source_kind, source_label ON session
+WHEN OLD.source_kind IS NOT NEW.source_kind OR OLD.source_label IS NOT NEW.source_label
+BEGIN
+    DELETE FROM folder_session_evidence
+        WHERE environment_key = OLD.environment_key AND agent = OLD.agent
+          AND session_id = OLD.session_id;
+END;
+"#;
+
+/// Keep the source binding when an excluded session loses its index row.
+const V101: &str = r#"
+CREATE TABLE excluded_session_group (
+    environment_key TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    source_label TEXT NOT NULL,
+    cwd TEXT,
+    project_root TEXT NOT NULL,
+    last_activity_epoch INTEGER NOT NULL,
+    PRIMARY KEY (environment_key, agent, session_id)
+) STRICT, WITHOUT ROWID;
+"#;
+
+/// Keep local repository grouping separate from the working directory.
+const V100: &str = r#"
+ALTER TABLE session ADD COLUMN project_root TEXT;
+UPDATE session SET cwd = recorded_cwd
+ WHERE recorded_cwd <> '' AND cwd IS NOT recorded_cwd;
+DELETE FROM setting WHERE key = 'includeNonRepoFolders';
+"#;
+
+/// Keep existing desktop IDs only where the recorded cursor proves the store.
+const V99: &str = r#"
+CREATE TABLE opencode_legacy_database_key (
+    native_id TEXT PRIMARY KEY,
+    database_path TEXT NOT NULL,
+    file_identity TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX opencode_v2_selection_native_id
+    ON opencode_v2_selection (substr(session_id, 78))
+    WHERE environment_key = 'native' AND agent = 'opencode'
+      AND substr(session_id, 1, 12) = 'opencode-db:';
+
+WITH legacy AS (
+    SELECT session_id, CASE WHEN json_valid(substr(activity_cursor, 23))
+        THEN substr(activity_cursor, 23) END AS binding
+    FROM session
+    WHERE environment_key = 'native' AND agent = 'opencode' AND wsl_distro IS NULL
+      AND source_kind = 'providerDb'
+      AND source_label IN ('opencode:' || session_id, 'opencode:' || session_id || ':open_code_v2_sqlite')
+      AND substr(activity_cursor, 1, 22) = 'opencode-admission-v2:'
+)
+INSERT INTO opencode_legacy_database_key
+SELECT session_id, json_extract(binding, '$[0]'), json_extract(binding, '$[2]')
+FROM legacy
+WHERE json_type(binding) = 'array' AND json_array_length(binding) = 4
+  AND json_type(binding, '$[0]') = 'text'
+  AND json_extract(binding, '$[1]') = session_id
+  AND json_type(binding, '$[2]') = 'text'
+  AND length(json_extract(binding, '$[2]')) BETWEEN 1 AND 512
+  AND json_type(binding, '$[3]') = 'text' AND length(json_extract(binding, '$[3]')) > 0;
+"#;
 
 /// Preserve the legacy provider usage policy before fixing session retention.
 const V98: &str = r#"

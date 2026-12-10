@@ -35,7 +35,8 @@ table holds scheduler state and does not contribute capture rows or project
 evidence. The verified OpenCode 2.4.5 `blob_v2` catalog uses session labels
 and separate files. Neither the catalog nor those files enter capture.
 Owned `blob_ref` rows and proved in-store `blob` values remain available.
-Unknown session-linked tables remain unsupported. See the
+Capture skips unknown tables and logs a warning. It still validates the
+supported tables and does not read rows from unknown tables. See the
 [OpenCode capture guide](cloud/opencode.md) for the public source pin and limits.
 This contract is separate from local parsing.
 
@@ -48,10 +49,67 @@ does not expand local parsing, normalized evidence, or Burn Check support below.
 
 ## Project access and transcript indexing
 
-A transcript's project path is metadata, not authorization to read the project.
-Usable sessions can enter the index while repository enrichment is deferred,
-including with the repository-only preference enabled. Existing explicit
-exclusions still apply. Accessible projects retain normal repository admission.
+Native Pi discovery checks the default store and distinct absolute stores named
+by `PI_AGENT_DIR` and `PI_CODING_AGENT_DIR`. Oh My Pi keeps ownership of stores
+under its configuration root. Codex discovery checks the default store and
+`CODEX_HOME`. An old folder or file date does not rule out recent activity.
+Both readers send bounded locator batches to the local scanner without
+collecting all matching files first. File dates help order the reads.
+A failed store or entry read leaves enumeration incomplete. Native Claude
+Code also pages parent transcripts and checks each parent's child activity.
+The local scanner can skip a previously checked, expired Pi file if its file
+identity, size, and filesystem change times still match. Codex parent activity
+can change when a separate child file changes, so this skip does not apply.
+
+Native Pi and Codex records in configured stores use a store-scoped local ID
+when the default store's raw ID does not apply. The header must match the native
+ID before a new scoped row enters the index. An existing raw row or exclusion
+keeps its exact recorded transcript path. Desktop does not transfer that key
+to a different file in the same store. Store keys use the configured path.
+They do not prove that the physical store at that path is unchanged.
+
+When Desktop first indexes a native Pi session, it can record the checkout at
+its original working directory, its filesystem identity, the verified main
+root, a supported configured fetch origin, and the observation time. This
+records what the scanner saw then. It does not infer the origin of a checkout
+that was already missing. Desktop does not check for a replacement while it
+keeps the session's completed checkout check. Clearing the local index deletes
+checkout checks and observations. A later scan can observe the checkout
+present at that time.
+If folder access delays the first check, Desktop keeps it pending and checks the
+recorded working directory after access is granted.
+
+OpenCode's native SQLite batch reader pages by activity and native ID within
+each database. Desktop keeps separate rows for the same native ID in different
+databases. A read uses the database path and file identity recorded at
+discovery. Selecting V2 hides the V1 copy of the same session in that database.
+Cursor's local composer
+reader recognizes inline headers and the characterized v18 chunked headers
+used by Cursor IDE and Desktop. Cursor CLI uses separate transcript and store
+readers.
+
+The local index stores folder evidence from native Claude, Codex, and Pi
+transcripts and native OpenCode databases. An owned event or OpenCode's own
+session update field supplies the activity date. Pi `bashExecution` messages
+count as activity. The evidence does not use filesystem modification times
+or child activity. Claude, Pi, and OpenCode contribute recorded working
+folders. Codex 0.160.1 paginated root rollouts also contribute paths from
+completed `FileChange` items with a matching thread and turn. A relative edit
+needs the turn's recorded working directory. A confirmed move can contribute
+two folders.
+An unverified rollout with owned edit records cannot prove that the session
+has expired.
+Incomplete reads can still provide evidence for directories they verify.
+This evidence does not change Burn Check coverage or Cloud upload eligibility.
+
+The Cloud folder editor counts indexed sessions with activity in the last 30
+days. Counts can be lower bounds when evidence is incomplete. Counts are
+unavailable when the read exceeds 8,192 sessions or 16 MiB of directory data.
+
+A transcript's project path is metadata. It does not grant read access to the
+project. Usable sessions can enter the index while repository verification is
+deferred. Saved scan locations guide repository discovery. Explicit source
+exclusions still apply to local history.
 
 Automatic project operations classify paths before probing them. Known protected
 folders require recorded grants; unsupported protection domains and uncertain
@@ -1767,22 +1825,34 @@ Execution success, failure, or interruption releases unfinished V2 steps and
 calls, including retry steps without a step terminal. This cleanup creates no
 tool result and keeps accepted evidence.
 
-Before a production session enters the local index, its CWD must resolve to a
-Git repository. When a file transcript's CWD is a parent folder of
-repositories, the scan reads the first 2 MB of the transcript, probes at most
-eight folders below that CWD, and uses the repository that holds the most
-distinct touched folders as the session CWD. The count is folders, not edits.
-The scan maps linked worktrees to the canonical main root and rejects missing
-or unresolved CWDs. The Sources setting "Include folders without git"
-(`includeNonRepoFolders`, off by default) keeps a session whose CWD resolves to
-no repository under its recorded CWD, with no repository root. The inference
-and this setting apply only when Git reports that the CWD is not in a
-repository; any other Git failure rejects the session. The ignored-path
-set still applies to that CWD. A disabled repository is rejected when either its CWD or
-its canonical root is in the existing ignored-path set. A scan pass that
-rejects a session, or keeps one as a folder, writes a `scan_repo_gate` debug
-event with the count for each reason.
-Newly discovered repositories remain enabled by default.
+The desktop scan indexes eligible sessions within the 30-day retention window,
+including sessions without Git or a working directory. The scan keeps the
+working directory separate from its optional repository grouping. For a session
+started above a checkout, the bounded transcript lookup may identify the
+repository that holds the most distinct touched folders. For a linked worktree,
+the scan uses Git to identify the main root. When a checkout disappears, the
+same session can keep its previously verified grouping. A session first seen
+after the checkout disappears has no verified grouping. The saved grouping
+does not give access to files or authorize edits. Explicit local path exclusions
+still apply to the working directory and to the associated repository. At
+startup, the desktop imports older file-based exclusions and removes matching
+index rows even if the checkout is gone. The original transcripts stay on disk.
+For an indexed session, Desktop can keep a verified repository exclusion for
+the same transcript within the retention window. This keeps a rescan from
+restoring the session after its worktree is removed, even after the user
+clears the local index. Desktop does not save a group for a transcript it
+never indexed.
+Use Saved scan settings to restore an excluded folder, turn a saved repository
+search location on or off, or remove it. If an older exclusion file contains
+invalid JSON, the desktop leaves it in place and still applies the exclusions
+saved in SQLite.
+
+For Pi files, discovery uses file modification time to find candidates. When
+the scan finds a timestamped user, assistant, tool-result, or `bashExecution`
+message, it uses the message time to determine the session's age. The scan
+retries the checkout check when access or a Git error prevents it from
+checking the recorded working directory. For Codex, a bounded read can prove
+recent activity. An older date in an incomplete read cannot prove expiry.
 
 Before it runs Git, antiburn checks up to 4,096 entries in each `refs` or
 `worktrees` metadata tree. Directories count toward the limit. If entries

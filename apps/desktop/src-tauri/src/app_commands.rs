@@ -10,8 +10,6 @@ macro_rules! with_app_commands {
             #[cfg(feature = "cloud")]
             cloud::cloud_open_dashboard => "cloud_open_dashboard",
             #[cfg(feature = "cloud")]
-            cloud::projects::cloud_open_project_folder => "cloud_open_project_folder",
-            #[cfg(feature = "cloud")]
             #[cfg(feature = "cloud")]
             cloud::cloud_begin => "cloud_begin",
             #[cfg(feature = "cloud")]
@@ -22,23 +20,23 @@ macro_rules! with_app_commands {
             #[cfg(feature = "cloud")]
             cloud::cloud_save_draft => "cloud_save_draft",
             #[cfg(feature = "cloud")]
-            cloud::projects::cloud_project_groups => "cloud_project_groups",
+            cloud::folder_sync::cloud_folder_sync_read => "cloud_folder_sync_read",
             #[cfg(feature = "cloud")]
-            cloud::sync::cloud_sync_status => "cloud_sync_status",
+            cloud::folder_sync::cloud_folder_sync_refresh_workspaces => "cloud_folder_sync_refresh_workspaces",
             #[cfg(feature = "cloud")]
-            cloud::sync::session_sync::cloud_session_sync => "cloud_session_sync",
+            cloud::session_sync::cloud_session_sync => "cloud_session_sync",
             #[cfg(feature = "cloud")]
-            cloud::sync::cloud_enable_sync => "cloud_enable_sync",
+            cloud::folder_sync::status::cloud_folder_sync_status => "cloud_folder_sync_status",
             #[cfg(feature = "cloud")]
-            cloud::sync::cloud_reapprove_team_sync => "cloud_reapprove_team_sync",
+            cloud::folder_sync::cloud_folder_sync_inspect => "cloud_folder_sync_inspect",
             #[cfg(feature = "cloud")]
-            cloud::sync::cloud_set_sync_project => "cloud_set_sync_project",
+            cloud::folder_sync::cloud_folder_sync_request_access => "cloud_folder_sync_request_access",
             #[cfg(feature = "cloud")]
-            cloud::sync::cloud_set_sync_enabled => "cloud_set_sync_enabled",
+            cloud::folder_sync::cloud_folder_sync_save => "cloud_folder_sync_save",
             #[cfg(feature = "cloud")]
-            cloud::sync::cloud_retry_sync => "cloud_retry_sync",
+            cloud::folder_sync::status::cloud_folder_sync_set_paused => "cloud_folder_sync_set_paused",
             #[cfg(feature = "cloud")]
-            cloud::sync::cloud_backfill_sync => "cloud_backfill_sync",
+            cloud::folder_sync::status::cloud_folder_sync_now => "cloud_folder_sync_now",
 
             cli_install::get_cli_install_state => "get_cli_install_state",
             cli_install::test_cli_installation => "test_cli_installation",
@@ -47,7 +45,6 @@ macro_rules! with_app_commands {
             agent_integrations::desktop::get_agent_integrations => "get_agent_integrations",
             agent_integrations::desktop::repair_agent_integration => "repair_agent_integration",
             agent_integrations::desktop::remove_agent_integration => "remove_agent_integration",
-            commands::add_scan_root => "add_scan_root",
             commands::memories::count_agent_memories => "count_agent_memories",
             commands::memories::list_agent_memories => "list_agent_memories",
             commands::memories::archive_agent_memory => "archive_agent_memory",
@@ -66,7 +63,6 @@ macro_rules! with_app_commands {
             commands::copy_prompt_fix_burn_check_target => "copy_prompt_fix_burn_check_target",
             commands::copy_prompt_fix_burn_check => "copy_prompt_fix_burn_check",
             commands::copy_prompt_fix_burn_check_targets => "copy_prompt_fix_burn_check_targets",
-            commands::default_scan_roots => "default_scan_roots",
             commands::delete_session_data => "delete_session_data",
             commands::engine_catalog_version => "engine_catalog_version",
             commands::end_popover_hold => "end_popover_hold",
@@ -126,7 +122,6 @@ macro_rules! with_app_commands {
             installed_checks::directories::list_installed_check_directories => "list_installed_check_directories",
             commands::list_scan_roots => "list_scan_roots",
             commands::list_session_folders => "list_session_folders",
-            commands::set_scan_root_enabled => "set_scan_root_enabled",
             commands::main_window_content_ready => "main_window_content_ready",
             commands::main_window_ready => "main_window_ready",
             main_window::acknowledge_main_window_navigation_target => "acknowledge_main_window_navigation_target",
@@ -179,6 +174,7 @@ macro_rules! with_app_commands {
             commands::set_onboarding_state => "set_onboarding_state",
             commands::set_popover_height => "set_popover_height",
             commands::set_repository_enabled => "set_repository_enabled",
+            commands::set_scan_root_enabled => "set_scan_root_enabled",
             commands::set_settings => "set_settings",
             commands::patch_sidebar_usage => "patch_sidebar_usage",
             jev::settings::set_typesafe_api_key => "set_typesafe_api_key",

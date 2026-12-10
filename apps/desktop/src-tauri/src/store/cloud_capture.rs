@@ -2,18 +2,15 @@
 
 use antiburn_cloud_capture::CaptureSourceKind;
 use serde::{Deserialize, Serialize};
+use std::path::{Component, Path};
 
 #[path = "cloud_projects.rs"]
 pub(crate) mod projects;
-#[path = "cloud_sync.rs"]
-pub(crate) mod sync;
 
-/// Original provider source format, not an installed runtime or live permission.
-/// Only absent legacy fields default to Claude; unknown values remain errors.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// Original provider source format. It does not grant source access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SourceKind {
-    #[default]
     ClaudeJsonl,
     #[serde(rename = "opencode_sqlite_v2")]
     OpenCodeSqliteV2,
@@ -25,16 +22,6 @@ pub(crate) enum SourceKind {
 }
 
 impl SourceKind {
-    /// Keep the existing serialized form of Claude roots.
-    pub(crate) fn is_claude(&self) -> bool {
-        *self == Self::ClaudeJsonl
-    }
-
-    /// Whether the source binding is a provider directory rather than a database file.
-    pub(crate) fn is_directory(self) -> bool {
-        self != Self::OpenCodeSqliteV2
-    }
-
     /// Public API agent and format strings for this source.
     pub(crate) fn upload_names(self) -> (&'static str, &'static str) {
         match self {
@@ -47,14 +34,9 @@ impl SourceKind {
         }
     }
 
-    /// New file exporters require an explicit service capability.
+    /// These providers use bounded transcript tree scans.
     pub(crate) fn is_codex_or_pi(self) -> bool {
         matches!(self, Self::CodexJsonl | Self::PiJsonl)
-    }
-
-    /// These providers require a source root returned by project discovery.
-    pub(crate) fn is_project_only(self) -> bool {
-        self.is_codex_or_pi() || matches!(self, Self::CursorIdeComposer | Self::CursorCliAgentJsonl)
     }
 }
 
@@ -71,7 +53,7 @@ impl From<CaptureSourceKind> for SourceKind {
     }
 }
 
-/// Exact approved source. Provider and path bind consent, not current access.
+/// Exact provider and local source path. This pair does not grant upload consent.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SourceSelection {
@@ -80,12 +62,25 @@ pub(crate) struct SourceSelection {
 }
 
 /// Stable account/local-root identity, separate from replaceable access grants.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RootScope {
     pub path: String,
     pub source_scope_id: String,
-    #[serde(default, skip_serializing_if = "SourceKind::is_claude")]
     pub source_kind: SourceKind,
+}
+
+/// Validate a historical recorded path without opening any project files.
+pub(crate) fn valid_project_path(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 4096
+        && !value.chars().any(char::is_control)
+        && Path::new(value).is_absolute()
+        && (value == "/" || !value.ends_with('/'))
+        && !value.contains("//")
+        && !value.split('/').any(|part| part == "." || part == "..")
+        && Path::new(value)
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
 }
 
 #[cfg(test)]

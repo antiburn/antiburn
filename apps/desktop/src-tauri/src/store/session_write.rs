@@ -88,6 +88,36 @@ pub(crate) struct SessionTitleRefreshGuard {
 }
 
 impl Store {
+    /// Remove an earlier count proof when this source's new version cannot
+    /// enter the active window. Keep the local session and its cached display.
+    pub(crate) fn discard_stale_folder_evidence(
+        &self,
+        guard: &SessionWriteGuard,
+        source_version: &str,
+    ) -> Result<bool> {
+        let connection = self.lock();
+        if self.session_write_rejection(&connection, guard)?.is_some()
+            || guard.stored_binding.as_ref().is_none_or(|binding| {
+                binding.source_kind != "file" || binding.source_label != guard.source_label
+            })
+        {
+            return Ok(false);
+        }
+        let removed = connection.execute(
+            "DELETE FROM folder_session_evidence
+               WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+                 AND source_version IS NOT ?4",
+            params![
+                guard.key.environment_key,
+                guard.key.agent,
+                guard.key.session_id,
+                source_version
+            ],
+        )?;
+        guard.completed.store(true, Ordering::Release);
+        Ok(removed > 0)
+    }
+
     /// Capture the clear, deletion, and policy fence before discovery.
     pub fn capture_destructive_write_epoch(&self) -> u64 {
         let _connection = self.lock();
@@ -183,6 +213,26 @@ impl Store {
         evidence_agents: &[&str],
         source_confirmed: bool,
     ) -> Result<SessionCommitOutcome> {
+        self.upsert_scanned_session_if_current(
+            guard,
+            record,
+            evidence_agents,
+            source_confirmed,
+            None,
+            None,
+        )
+    }
+
+    /// Write local count and checkout evidence in the session's fenced transaction.
+    pub(crate) fn upsert_scanned_session_if_current(
+        &self,
+        guard: &SessionWriteGuard,
+        record: &SessionRecord,
+        evidence_agents: &[&str],
+        source_confirmed: bool,
+        folder_evidence: Option<&folder_session_evidence::FolderSessionEvidence>,
+        checkout: Option<&model::PiCheckoutCheck>,
+    ) -> Result<SessionCommitOutcome> {
         let mut connection = self.lock();
         if guard.key != record.key || guard.source_label != record.source_label {
             return Ok(SessionCommitOutcome::Rejected(
@@ -197,6 +247,8 @@ impl Store {
             std::slice::from_ref(record),
             evidence_agents,
             source_confirmed,
+            folder_evidence,
+            checkout,
         )?;
         if let Some(physical_source) = &guard.physical_source {
             self.session_write_state
@@ -218,10 +270,12 @@ impl Store {
         Ok(SessionCommitOutcome::Upserted(result))
     }
 
-    /// Delete one session only while its source read remains current.
-    pub fn delete_session_if_current(
+    /// Delete one session only while its source read remains current. Save a
+    /// verified repository exclusion for the indexed source in the same commit.
+    pub(crate) fn delete_session_if_current(
         &self,
         guard: &SessionWriteGuard,
+        excluded_group: Option<&repositories::ExcludedSessionGroup>,
     ) -> Result<SessionCommitOutcome> {
         let mut connection = self.lock();
         if let Some(rejection) = self.session_write_rejection(&connection, guard)? {
@@ -238,6 +292,25 @@ impl Store {
             ));
         }
         let tx = connection.transaction()?;
+        if let Some(group) = excluded_group {
+            tx.execute(
+                "INSERT OR REPLACE INTO excluded_session_group
+                 SELECT environment_key, agent, session_id, source_kind, source_label, ?1, ?2,
+                        COALESCE(updated_at_epoch, unixepoch(last_seen_at))
+                   FROM session
+                  WHERE environment_key = ?3 AND agent = ?4 AND session_id = ?5
+                    AND source_kind = ?6 AND source_label = ?7",
+                params![
+                    group.cwd,
+                    group.project_root,
+                    guard.key.environment_key,
+                    guard.key.agent,
+                    guard.key.session_id,
+                    group.source_kind,
+                    group.source_label,
+                ],
+            )?;
+        }
         let removed = delete_session_in(&tx, &guard.key)?;
         if removed.is_some() && guard.key.environment_key == "native" {
             reconcile_project_deferrals(&tx)?;
@@ -328,6 +401,7 @@ impl Store {
             "SELECT environment_key, agent, session_id, source_label, incarnation, source_kind
                FROM session
               WHERE environment_key = 'native' AND agent = ?1
+                AND NOT (agent = 'opencode' AND source_kind = 'providerDb')
               ORDER BY session_id",
         )?;
         let rows = statement.query_map(params![agent], |row| {

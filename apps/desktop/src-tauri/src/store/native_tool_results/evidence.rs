@@ -551,7 +551,7 @@ pub(crate) fn reconcile_evidence_in(
         if let NativeEvidenceFact::AdmissionFailure(failure) = &event.fact {
             ensure!(
                 failure.source_format == batch.source_format
-                    && failure.session_id == session.session_id,
+                    && failure.session_id == session.provider_session_id(),
                 "unsafe admission source mismatch"
             );
             unsafe_reason =
@@ -632,7 +632,7 @@ pub(crate) fn reconcile_evidence_in(
             NativeEvidenceFact::AdmissionFailure(failure) => {
                 ensure!(
                     failure.source_format == batch.source_format
-                        && failure.session_id == session.session_id,
+                        && failure.session_id == session.provider_session_id(),
                     "unsafe admission source mismatch"
                 );
                 let reason = super::admission::reason(failure.reason).ok_or_else(|| {
@@ -665,7 +665,7 @@ pub(crate) fn reconcile_evidence_in(
             NativeEvidenceFact::Activity(activity) => {
                 ensure!(
                     activity.source_format == batch.source_format
-                        && activity.session_id == session.session_id,
+                        && activity.session_id == session.provider_session_id(),
                     "activity source mismatch"
                 );
                 if event.live_eligible && after_baseline(activity.position, policy.baseline) {
@@ -676,7 +676,7 @@ pub(crate) fn reconcile_evidence_in(
             NativeEvidenceFact::SessionSelection(selection) => {
                 ensure!(
                     selection.source_format == batch.source_format
-                        && selection.session_id == session.session_id,
+                        && selection.session_id == session.provider_session_id(),
                     "selection source mismatch"
                 );
                 super::observers::selection_in(tx, session, selection)?;
@@ -684,7 +684,7 @@ pub(crate) fn reconcile_evidence_in(
             NativeEvidenceFact::MessageRemoval(removal) => {
                 ensure!(
                     removal.source_format == batch.source_format
-                        && removal.session_id == session.session_id,
+                        && removal.session_id == session.provider_session_id(),
                     "removal source mismatch"
                 );
                 let remaining = budget.count_limit.saturating_sub(budget.count);
@@ -754,7 +754,7 @@ pub(crate) fn reconcile_evidence_in(
                 let payload = message_payload(message);
                 ensure!(
                     payload.source_format() == batch.source_format
-                        && payload.session() == session.session_id,
+                        && payload.session() == session.provider_session_id(),
                     "native message source mismatch"
                 );
                 if super::admission::source_reason_in(tx, session)?.is_some() {
@@ -792,7 +792,7 @@ pub(crate) fn reconcile_evidence_in(
             NativeEvidenceFact::ResponseCycle(cycle) => {
                 ensure!(
                     cycle.source_format == batch.source_format
-                        && cycle.session_id == session.session_id,
+                        && cycle.session_id == session.provider_session_id(),
                     "native cycle source mismatch"
                 );
                 if super::admission::source_reason_in(tx, session)?.is_some() {
@@ -886,7 +886,7 @@ fn upsert_in(
     live: bool,
 ) -> Result<super::trace_effects::InvalidationEffects> {
     ensure!(
-        payload.session() == session.session_id,
+        payload.session() == session.provider_session_id(),
         "evidence session mismatch"
     );
     let identity = payload.identity()?;

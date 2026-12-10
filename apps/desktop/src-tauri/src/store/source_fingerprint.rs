@@ -78,6 +78,21 @@ impl Store {
             .optional()?)
     }
 
+    /// Check if discovery needs to restore the source path for this exact revision.
+    pub(crate) fn source_fingerprint_path_is_missing(
+        &self,
+        key: &SessionKey,
+        revision: &str,
+    ) -> Result<bool> {
+        Ok(self.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM session
+              WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+                AND admission_revision = ?4 AND fingerprint_source_path IS NULL)",
+            params![key.environment_key, key.agent, key.session_id, revision],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn complete_source_fingerprint(
         &self,
         pending: &PendingSourceFingerprint,
@@ -216,7 +231,10 @@ impl Store {
         pending: &PendingSourceFingerprint,
     ) -> Result<()> {
         self.lock().execute(
-            "UPDATE session SET fingerprint_source_path = NULL, source_fingerprint = NULL,
+            "UPDATE session SET fingerprint_source_path = NULL,
+                     source_fingerprint = CASE
+                         WHEN admission_revision LIKE 'opencode-admission-v1:%'
+                         THEN source_fingerprint END,
                     strict_fingerprint_pending = 0, fingerprint_in_flight = 0,
                     fingerprint_next_attempt_at_epoch = NULL, fingerprint_retry_count = 0
               WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3

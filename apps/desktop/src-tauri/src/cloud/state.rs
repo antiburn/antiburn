@@ -3,13 +3,17 @@
 //! Synchronous file operations require admitted blocking work.
 
 use super::auth::{Failure, random};
+#[cfg(windows)]
+use antiburn_cloud_capture::windows::PrivateDirectory;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
+#[cfg(not(windows))]
+use std::fs::{self, OpenOptions};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -109,40 +113,73 @@ impl<'de> Deserialize<'de> for StateFields {
 }
 
 /// One owner serializes all local grants for this application profile.
+#[derive(Clone)]
 pub struct StateStore {
     profile: PathBuf,
-    owner: Mutex<Option<Arc<File>>>,
+    owner: Arc<Mutex<Option<Arc<Owner>>>>,
+}
+
+struct Owner {
+    #[cfg(not(windows))]
+    directory: PathBuf,
+    #[cfg(windows)]
+    directory: PrivateDirectory,
+    _lock: File,
 }
 
 impl StateStore {
     pub fn new(profile: &Path) -> Self {
         Self {
             profile: profile.to_owned(),
-            owner: Mutex::default(),
+            owner: Arc::default(),
         }
     }
 
     pub fn lock(&self) -> Result<Guard, Failure> {
         let mut owner = self.owner.lock().map_err(|_| Failure::Unavailable)?;
-        let cloud = self.profile.join("cloud");
-        let directory = cloud.join("auth");
-        let lock = match &*owner {
-            Some(lock) => Arc::clone(lock),
+        let guard = match &*owner {
+            Some(owner) => Arc::clone(owner),
             None => {
-                private_directory(&cloud)?;
-                private_directory(&directory)?;
-                let lock = Arc::new(lock_file(&directory.join("owner.lock"))?);
-                *owner = Some(Arc::clone(&lock));
-                lock
+                let guard = Arc::new(Owner::open(&self.profile)?);
+                *owner = Some(Arc::clone(&guard));
+                guard
             }
         };
-        Ok(Guard {
-            directory,
-            _owner: lock,
-        })
+        Ok(Guard { owner: guard })
     }
 }
 
+impl Owner {
+    fn open(profile: &Path) -> Result<Self, Failure> {
+        #[cfg(windows)]
+        {
+            let directory =
+                PrivateDirectory::open_auth(profile).map_err(|_| Failure::CredentialFailed)?;
+            let lock = directory
+                .owner_file("owner.lock")
+                .map_err(|_| Failure::CredentialFailed)?;
+            lock.try_lock().map_err(|_| Failure::Unavailable)?;
+            Ok(Self {
+                directory,
+                _lock: lock,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let cloud = profile.join("cloud");
+            let directory = cloud.join("auth");
+            private_directory(&cloud)?;
+            private_directory(&directory)?;
+            let lock = lock_file(&directory.join("owner.lock"))?;
+            Ok(Self {
+                directory,
+                _lock: lock,
+            })
+        }
+    }
+}
+
+#[cfg(not(windows))]
 fn lock_file(path: &Path) -> Result<File, Failure> {
     let file = private_options()
         .read(true)
@@ -157,6 +194,7 @@ fn lock_file(path: &Path) -> Result<File, Failure> {
 }
 
 /// Do not follow links or share auth directories with another user.
+#[cfg(not(windows))]
 fn private_directory(path: &Path) -> Result<(), Failure> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -185,11 +223,11 @@ fn private_directory(path: &Path) -> Result<(), Failure> {
 
 /// Hold the profile lock while reading or replacing the committed generation.
 pub struct Guard {
-    directory: PathBuf,
-    _owner: Arc<File>,
+    owner: Arc<Owner>,
 }
 
 /// Apply private creation permissions and reject Unix symlink traversal.
+#[cfg(not(windows))]
 fn private_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     #[cfg(unix)]
@@ -201,6 +239,7 @@ fn private_options() -> OpenOptions {
 }
 
 /// Reject nonprivate, foreign-owned, linked, or nonregular state/lock files on Unix.
+#[cfg(not(windows))]
 fn verify_file(file: &File) -> Result<(), Failure> {
     let metadata = file.metadata().map_err(|_| Failure::CredentialFailed)?;
     if !metadata.is_file() {
@@ -220,6 +259,7 @@ fn verify_file(file: &File) -> Result<(), Failure> {
 }
 
 /// Flush Unix directory entries after lock creation or atomic state replacement.
+#[cfg(not(windows))]
 fn sync_directory(directory: &Path) -> Result<(), Failure> {
     #[cfg(unix)]
     File::open(directory)
@@ -231,6 +271,15 @@ fn sync_directory(directory: &Path) -> Result<(), Failure> {
 }
 
 impl Guard {
+    /// Admit the credential directory under the same pinned auth owner.
+    #[cfg(windows)]
+    pub(super) fn credentials(&self) -> Result<PrivateDirectory, Failure> {
+        self.owner
+            .directory
+            .private_child("credentials")
+            .map_err(|_| Failure::CredentialFailed)
+    }
+
     /// Read only the current bounded, credential-free state format.
     pub fn read(&mut self) -> Result<Record, Failure> {
         self.read_record(false)
@@ -242,16 +291,20 @@ impl Guard {
     }
 
     fn read_record(&self, closing: bool) -> Result<Record, Failure> {
-        let file = match private_options()
+        #[cfg(windows)]
+        let file = self.owner.directory.file("state.json", false);
+        #[cfg(not(windows))]
+        let file = private_options()
             .read(true)
-            .open(self.directory.join("state.json"))
-        {
+            .open(self.owner.directory.join("state.json"));
+        let file = match file {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Record::default());
             }
             Err(_) => return Err(Failure::CredentialFailed),
         };
+        #[cfg(not(windows))]
         verify_file(&file)?;
         let mut bytes = Vec::new();
         file.take(4097)
@@ -285,7 +338,19 @@ impl Guard {
     /// must leave the engine closed; it cannot establish successful credential cleanup.
     pub fn write(&mut self, value: &Record) -> Result<(), Failure> {
         let bytes = serde_json::to_vec(value).map_err(|_| Failure::CredentialFailed)?;
-        let temporary = self.directory.join("state.tmp");
+        self.write_bytes(&bytes)
+    }
+
+    #[cfg(windows)]
+    fn write_bytes(&self, bytes: &[u8]) -> Result<(), Failure> {
+        replace_private_file(&self.owner.directory, "state.tmp", "state.json", bytes)
+            .map_err(|_| Failure::CredentialFailed)
+    }
+
+    #[cfg(not(windows))]
+    fn write_bytes(&self, bytes: &[u8]) -> Result<(), Failure> {
+        let directory = &self.owner.directory;
+        let temporary = directory.join("state.tmp");
         // The owner lock excludes other writers. Discard any uncommitted write.
         match fs::remove_file(&temporary) {
             Ok(()) => (),
@@ -298,12 +363,13 @@ impl Guard {
                 .create_new(true)
                 .open(&temporary)
                 .map_err(|_| Failure::CredentialFailed)?;
-            file.write_all(&bytes)
+            file.write_all(bytes)
                 .and_then(|()| file.sync_all())
                 .map_err(|_| Failure::CredentialFailed)?;
-            fs::rename(&temporary, self.directory.join("state.json"))
+            drop(file);
+            fs::rename(&temporary, directory.join("state.json"))
                 .map_err(|_| Failure::CredentialFailed)?;
-            sync_directory(&self.directory)
+            sync_directory(directory)
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
@@ -320,5 +386,37 @@ impl Guard {
         };
         self.write(&value)?;
         Ok(value)
+    }
+}
+
+/// Flush a replacement under the auth owner lock before replacing the live file.
+/// On failure, keep the live file and discard the temporary file if possible.
+#[cfg(windows)]
+pub(super) fn replace_private_file(
+    directory: &PrivateDirectory,
+    temporary: &str,
+    name: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    remove_private_file(directory, temporary)?;
+    let result = (|| {
+        let mut file = directory.file(temporary, true)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        directory.replace(temporary, name)
+    })();
+    if result.is_err() {
+        let _ = remove_private_file(directory, temporary);
+    }
+    result
+}
+
+/// Remove a private auth file if it exists. The caller holds the auth owner lock.
+#[cfg(windows)]
+pub(super) fn remove_private_file(directory: &PrivateDirectory, name: &str) -> std::io::Result<()> {
+    match directory.remove_file(name) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }

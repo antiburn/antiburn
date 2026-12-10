@@ -22,12 +22,16 @@ use super::claude_transcript_index::{TranscriptIndex, is_cli_session_id};
 use crate::discovery::scanner;
 use crate::discovery::scanner::AgentKind;
 use crate::discovery::{
-    AgentExplorer, DirectSessionSource, SessionLog, SessionSource, SurfacePaths, TitleLookupKind,
-    WatchRoot, app_config_dir_in, collect_dirs_with_exts, extract_json_string_field, home_dir,
-    recent_files_with_exts,
+    AgentExplorer, DirectSessionSource, DiscoveryBatch, SessionLog, SessionSource, SurfacePaths,
+    TitleLookupKind, WatchRoot, app_config_dir_in, collect_dirs_with_exts,
+    extract_json_string_field, home_dir, recent_files_with_exts, send_discovery_batches,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
+use tokio::sync::mpsc;
+
+#[path = "claude_pages.rs"]
+mod pages;
 
 pub struct ClaudeExplorer;
 
@@ -78,6 +82,23 @@ impl AgentExplorer for ClaudeExplorer {
         discover_recent_in(&home, now, since_secs).await
     }
 
+    /// Read transcript locators in bounded pages. Resolve desktop manifests and
+    /// fork jobs before delivery so their file bindings are emitted once.
+    async fn discover_recent_batches(
+        &self,
+        agent: AgentKind,
+        now: i64,
+        since_secs: i64,
+        batch_size: usize,
+        sender: mpsc::Sender<DiscoveryBatch>,
+    ) {
+        let Some(home) = home_dir() else {
+            send_discovery_batches(agent, &mut Vec::new(), batch_size, true, &sender).await;
+            return;
+        };
+        pages::send_recent(&home, agent, now, since_secs, batch_size, sender).await;
+    }
+
     /// Claude is the fallback agent: `infer_agent_type` returns
     /// `AgentKind::Claude` when no other explorer matches. We don't claim
     /// `.claude` paths here so the dispatcher's default-Claude semantics
@@ -123,7 +144,7 @@ impl AgentExplorer for ClaudeExplorer {
     // write transcripts under the same `~/.claude/projects/**` tree, so
     // path alone is insufficient there. Only Claude Desktop writes the
     // desktop session trees, so a path in those trees (or the inline
-    // `claude-desktop:` label from `desktop_manifest_session_log`) gives
+    // `claude-desktop:` manifest label) gives
     // IDE/Desktop, whatever the marker says. Desktop runs an embedded Claude
     // Code that can write an SDK or CLI marker. For other paths, prefer the
     // in-file `entrypoint` marker emitted on each user message
@@ -305,7 +326,7 @@ fn desktop_session_trees_in(home: &Path) -> Vec<PathBuf> {
 /// Whether `path` is a Claude Desktop audit log (`audit.jsonl`,
 /// `audit1.jsonl`, ...). An audit log repeats the `message.usage` objects of
 /// the transcript, so discovery must never read it as a session.
-pub(super) fn is_audit_log(path: &Path) -> bool {
+pub fn is_audit_log(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .map(str::to_ascii_lowercase)
@@ -391,16 +412,32 @@ async fn locate_transcript_in(home: &Path, session_id: &str) -> Option<PathBuf> 
 /// The result holds the project directories of `~/.claude/projects` and of
 /// each nested Claude Desktop root (see [`nested_projects_roots_blocking`]).
 async fn all_log_dirs_in(home: &Path) -> Vec<PathBuf> {
+    project_dirs_in_roots(log_roots_in(home).await).await
+}
+
+/// List the project directories in root lookup order for point queries and
+/// companion lookups. The transcript page reader walks these roots directly.
+async fn project_dirs_in_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    tokio::task::spawn_blocking(move || {
+        roots
+            .iter()
+            .flat_map(|root| project_dirs_blocking(root))
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Find the roots in lookup order. Enumerate their projects only when needed.
+async fn log_roots_in(home: &Path) -> Vec<PathBuf> {
     let projects_dir = home.join(".claude").join("projects");
     let trees = desktop_session_trees_in(home);
     tokio::task::spawn_blocking(move || {
-        let mut dirs = project_dirs_blocking(&projects_dir);
+        let mut roots = vec![projects_dir];
         for tree in &trees {
-            for root in nested_projects_roots_blocking(tree) {
-                dirs.extend(project_dirs_blocking(&root));
-            }
+            roots.extend(nested_projects_roots_blocking(tree));
         }
-        dirs
+        roots
     })
     .await
     .unwrap_or_default()
@@ -410,7 +447,10 @@ async fn all_log_dirs_in(home: &Path) -> Vec<PathBuf> {
 /// a whole tree walk into one `spawn_blocking` task, so these do plain
 /// `std::fs` work instead of spawning a blocking micro-task per fs op.
 fn file_mtime_epoch_blocking(path: &Path) -> Option<i64> {
-    let metadata = crate::discovery::source_fs::metadata(path).ok()?;
+    metadata_file_mtime(crate::discovery::source_fs::metadata(path).ok()?)
+}
+
+fn metadata_file_mtime(metadata: std::fs::Metadata) -> Option<i64> {
     if !metadata.is_file() {
         return None;
     }
@@ -673,24 +713,24 @@ async fn discover_recent_including_subagent_parents(
     update_discovered_with_subagent_mtimes(&mut discovered).await;
     merge_recent_subagent_parent_logs(&mut discovered, &project_dirs, now - since_secs).await;
 
-    // One index serves every manifest and fork job in this scan, so each
-    // project directory is listed one time, not one time per id.
     let transcripts = TranscriptIndex::new(&project_dirs);
-    let manifest_dirs = desktop_manifest_dirs_in(home).await;
-    for manifest in recent_files_with_exts(&manifest_dirs, now, since_secs, &["json"]).await {
-        if let Some(log) =
-            desktop_manifest_session_log(home, &transcripts, manifest.path, manifest.mtime_epoch)
-                .await
-        {
-            merge_session_log(&mut discovered, log);
+    for file in recent_desktop_manifest_files(home, now, since_secs).await {
+        if let Some(manifest) = read_desktop_manifest(home, file.path, file.mtime_epoch).await {
+            let transcript = transcripts.resolve(&manifest.session_id).await;
+            merge_session_log(&mut discovered, manifest.into_session_log(transcript));
         }
     }
 
-    for log in interactive_fork_job_logs(home, &transcripts, now - since_secs).await {
-        // The job adapter enriches a title-only transcript with the explicit
-        // parent and CWD, so it must replace the plain file candidate even when
-        // both files have the same one-second mtime.
-        discovered.insert(log.source_label(), log);
+    for job in interactive_fork_jobs(home).await {
+        let transcript = transcripts.resolve(&job.session_id).await;
+        let fork = ForkJobLog { job, transcript };
+        let updated_at = fork
+            .job
+            .state_mtime
+            .max(file_mtime(fork.transcript.as_deref()).await);
+        if updated_at >= now - since_secs {
+            discovered.insert(fork.label(), fork.into_session_log(updated_at).await);
+        }
     }
 
     let mut logs = discovered.into_values().collect::<Vec<_>>();
@@ -701,6 +741,16 @@ async fn discover_recent_including_subagent_parents(
             .then_with(|| a.source_label().cmp(&b.source_label()))
     });
     logs
+}
+
+/// Find recent desktop JSON files before checking their manifest fields.
+async fn recent_desktop_manifest_files(
+    home: &Path,
+    now: i64,
+    since_secs: i64,
+) -> Vec<crate::discovery::DiscoveredFile> {
+    let manifest_dirs = desktop_manifest_dirs_in(home).await;
+    recent_files_with_exts(&manifest_dirs, now, since_secs, &["json"]).await
 }
 
 fn valid_claude_session_id(value: &str) -> bool {
@@ -718,11 +768,56 @@ fn valid_claude_job_cwd(value: &str) -> bool {
         && (Path::new(value).is_absolute() || value.starts_with('/'))
 }
 
-async fn interactive_fork_job_logs(
-    home: &Path,
-    transcripts: &TranscriptIndex,
-    cutoff: i64,
-) -> Vec<SessionLog> {
+/// The job metadata can remain valid after its own modification time is stale.
+struct ForkJob {
+    session_id: String,
+    header: serde_json::Value,
+    state_mtime: i64,
+}
+
+/// Keep only the job metadata and transcript path until delivery.
+struct ForkJobLog {
+    job: ForkJob,
+    transcript: Option<PathBuf>,
+}
+
+impl ForkJobLog {
+    fn label(&self) -> String {
+        self.transcript
+            .as_deref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("claude-fork-job:{}", self.job.session_id))
+    }
+
+    /// Add the job's explicit parent, title, and CWD to the original records.
+    /// A job without a readable transcript still has a session header.
+    async fn into_session_log(self, updated_at: i64) -> SessionLog {
+        let transcript = match self.transcript.as_deref() {
+            Some(path) => crate::discovery::source_fs::asynchronous::read_to_string(path)
+                .await
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        let content = if transcript.is_empty() {
+            self.job.header.to_string()
+        } else {
+            format!("{}\n{transcript}", self.job.header)
+        };
+        SessionLog {
+            environment: Default::default(),
+            agent_type: AgentKind::Claude,
+            source: SessionSource::Inline {
+                label: self.label(),
+                content,
+                source_format: None,
+            },
+            updated_at: Some(updated_at),
+        }
+    }
+}
+
+/// Keep valid jobs until the caller can check the current transcript time.
+async fn interactive_fork_jobs(home: &Path) -> Vec<ForkJob> {
     let jobs_root = home.join(".claude").join("jobs");
     let Ok(mut entries) = crate::discovery::source_fs::asynchronous::read_dir(&jobs_root).await
     else {
@@ -762,22 +857,7 @@ async fn interactive_fork_job_logs(
             continue;
         }
 
-        let transcript_path = transcripts.resolve(child_id).await;
-        let transcript_mtime = transcript_path
-            .as_deref()
-            .and_then(file_mtime_epoch_blocking)
-            .unwrap_or_default();
-        let state_mtime = file_mtime_epoch_blocking(&state_path).unwrap_or_default();
-        let updated_at = transcript_mtime.max(state_mtime);
-        if updated_at < cutoff {
-            continue;
-        }
-        let transcript = match transcript_path.as_deref() {
-            Some(path) => crate::discovery::source_fs::asynchronous::read_to_string(path)
-                .await
-                .unwrap_or_default(),
-            None => String::new(),
-        };
+        let state_mtime = file_mtime(Some(&state_path)).await;
         let title = state
             .name
             .as_deref()
@@ -791,31 +871,29 @@ async fn interactive_fork_job_logs(
             "aiTitle": title,
             "forkedFrom": { "sessionId": parent_id }
         });
-        let content = if transcript.is_empty() {
-            header.to_string()
-        } else {
-            format!("{header}\n{transcript}")
-        };
-        let label = transcript_path
-            .as_deref()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|| format!("claude-fork-job:{child_id}"));
-        logs.push(SessionLog {
-            environment: Default::default(),
-            agent_type: AgentKind::Claude,
-            source: SessionSource::Inline {
-                label,
-                content,
-                source_format: None,
-            },
-            updated_at: Some(updated_at),
+        logs.push(ForkJob {
+            session_id: child_id.to_owned(),
+            header,
+            state_mtime,
         });
     }
     logs
 }
 
+/// Return the file time used for fork recency. Missing files have no activity.
+async fn file_mtime(path: Option<&Path>) -> i64 {
+    let Some(path) = path else {
+        return 0;
+    };
+    crate::discovery::source_fs::asynchronous::metadata(path)
+        .await
+        .ok()
+        .and_then(metadata_file_mtime)
+        .unwrap_or_default()
+}
+
 /// The label prefix of an inline source that holds only a Claude Desktop
-/// session manifest. [`desktop_manifest_session_log`] makes these labels.
+/// session manifest.
 const CLAUDE_DESKTOP_LABEL_PREFIX: &str = "claude-desktop:";
 
 /// Tell if a source label names a Claude Desktop manifest-only session.
@@ -827,20 +905,27 @@ pub fn is_claude_desktop_manifest_label(label: &str) -> bool {
     label.starts_with(CLAUDE_DESKTOP_LABEL_PREFIX)
 }
 
-/// Build a session from one Claude desktop session manifest.
-///
-/// The manifest must be a JSON object that names a CLI transcript in
-/// `cliSessionId`. The `claude-code-sessions` tree also holds sidecar files
-/// that are not sessions, such as the `scheduled-tasks.json` task
-/// configuration. A manifest without `cliSessionId` has no transcript and
-/// therefore no token records. Both give a session that analysis can never
-/// assess, so this function returns `None` for them.
-async fn desktop_manifest_session_log(
+/// Keep the manifest-only fallback until the caller resolves its transcript.
+struct DesktopManifest {
+    session_id: String,
+    fallback: SessionLog,
+}
+
+impl DesktopManifest {
+    fn into_session_log(mut self, transcript: Option<PathBuf>) -> SessionLog {
+        if let Some(path) = transcript {
+            self.fallback.source = SessionSource::File(path);
+        }
+        self.fallback
+    }
+}
+
+/// Read one desktop manifest. Sidecars without `cliSessionId` are not sessions.
+async fn read_desktop_manifest(
     home: &Path,
-    transcripts: &TranscriptIndex,
     manifest_path: PathBuf,
     manifest_mtime_epoch: i64,
-) -> Option<SessionLog> {
+) -> Option<DesktopManifest> {
     let content = crate::discovery::source_fs::asynchronous::read_to_string(&manifest_path)
         .await
         .ok()?;
@@ -850,15 +935,6 @@ async fn desktop_manifest_session_log(
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())?
         .to_owned();
-
-    if let Some(transcript_path) = transcripts.resolve(&cli_session_id).await {
-        return Some(SessionLog {
-            environment: Default::default(),
-            agent_type: AgentKind::Claude,
-            source: SessionSource::File(transcript_path),
-            updated_at: Some(manifest_mtime_epoch),
-        });
-    }
 
     let label = format!(
         "{CLAUDE_DESKTOP_LABEL_PREFIX}{}",
@@ -872,18 +948,21 @@ async fn desktop_manifest_session_log(
     if let Some(object) = manifest.as_object_mut() {
         object.insert(
             "sessionId".to_string(),
-            serde_json::Value::String(cli_session_id),
+            serde_json::Value::String(cli_session_id.clone()),
         );
     }
-    Some(SessionLog {
-        environment: Default::default(),
-        agent_type: AgentKind::Claude,
-        source: SessionSource::Inline {
-            label,
-            content: manifest.to_string(),
-            source_format: None,
+    Some(DesktopManifest {
+        session_id: cli_session_id,
+        fallback: SessionLog {
+            environment: Default::default(),
+            agent_type: AgentKind::Claude,
+            source: SessionSource::Inline {
+                label,
+                content: manifest.to_string(),
+                source_format: None,
+            },
+            updated_at: Some(manifest_mtime_epoch),
         },
-        updated_at: Some(manifest_mtime_epoch),
     })
 }
 
@@ -965,12 +1044,7 @@ mod tests {
         set_file_mtime(&transcript, 1_700_000_000);
         set_file_mtime(&state, 1_700_000_000);
 
-        let logs = interactive_fork_job_logs(
-            home.path(),
-            &TranscriptIndex::new(&[project]),
-            1_699_999_999,
-        )
-        .await;
+        let logs = discover_recent_in(home.path(), 1_700_000_000, 1).await;
 
         assert_eq!(logs.len(), 1);
         let SessionSource::Inline { content, .. } = &logs[0].source else {
@@ -1008,8 +1082,7 @@ mod tests {
         .unwrap();
         set_file_mtime(&state, 1_700_000_000);
 
-        let logs =
-            interactive_fork_job_logs(home.path(), &TranscriptIndex::new(&[]), 1_699_999_999).await;
+        let logs = interactive_fork_jobs(home.path()).await;
 
         assert!(logs.is_empty());
     }

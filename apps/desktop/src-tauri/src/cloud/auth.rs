@@ -7,6 +7,9 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, ffi::OsStr, io::Read, time::Duration};
 use url::Url;
 
+#[cfg(windows)]
+mod windows_vault;
+
 const DEFAULT_DEVICE_NAME: &str = "Antiburn Desktop";
 
 /// Returns display metadata for the browser consent page, not a device ID.
@@ -160,7 +163,7 @@ impl Config {
 }
 
 /// Accept an exact origin, not a route, a credential, or a redirect target.
-fn canonical_origin(value: &str) -> Option<Url> {
+pub(super) fn canonical_origin(value: &str) -> Option<Url> {
     let url = Url::parse(value).ok()?;
     ((url.scheme() == "https" || debug_loopback_http(&url))
         && url.host_str().is_some()
@@ -638,14 +641,21 @@ pub trait Vault: Send + Sync {
 }
 
 /// OS credential storage bound to the app identifier and state-directory namespace.
-/// Synchronous keyring calls require admitted blocking work and have no plaintext fallback.
+/// Use the platform keyring or Windows DPAPI on an admitted blocking worker.
 pub struct KeyringVault {
     service: String,
     account: String,
+    #[cfg(windows)]
+    windows: windows_vault::WindowsVault,
 }
 impl KeyringVault {
     /// Derive the namespace in memory without opening the keyring during UI setup.
-    pub fn new(service: String, directory: &std::path::Path, config: Option<&Config>) -> Self {
+    pub fn new(
+        service: String,
+        directory: &std::path::Path,
+        config: Option<&Config>,
+        #[cfg(windows)] state: super::state::StateStore,
+    ) -> Self {
         let mut hash = Sha256::new();
         hash.update(directory.as_os_str().as_encoded_bytes());
         if let Some(config) = config {
@@ -654,50 +664,88 @@ impl KeyringVault {
             hash.update([0]);
             hash.update(&config.resource);
         }
+        let account = format!("cloud-grant-{}", URL_SAFE_NO_PAD.encode(hash.finalize()));
         Self {
+            #[cfg(windows)]
+            windows: windows_vault::WindowsVault::new(state, &service, &account),
             service,
-            account: format!("cloud-grant-{}", URL_SAFE_NO_PAD.encode(hash.finalize())),
+            account,
         }
     }
-}
 
-impl Vault for KeyringVault {
-    fn read(&self) -> Result<Option<Credential>, Failure> {
+    fn read_keyring(&self) -> Result<Option<Vec<u8>>, Failure> {
         let entry = keyring::Entry::new(&self.service, &self.account)
             .map_err(|_| Failure::CredentialFailed)?;
         match entry.get_password() {
-            Ok(value) => {
-                let credential: Credential =
-                    serde_json::from_str(&value).map_err(|_| Failure::CredentialFailed)?;
-                if credential.version != 1
-                    || !bounded(&credential.refresh_token, 16_384)
-                    || credential
-                        .replacement
-                        .as_ref()
-                        .is_some_and(|replacement| !bounded(&replacement.refresh_token, 16_384))
-                {
-                    return Err(Failure::CredentialFailed);
-                }
-                Ok(Some(credential))
-            }
+            Ok(value) => Ok(Some(value.into_bytes())),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(_) => Err(Failure::CredentialFailed),
         }
     }
-    fn write(&self, credential: Option<&Credential>) -> Result<(), Failure> {
+
+    fn write_keyring(&self, value: Option<&str>) -> Result<(), Failure> {
         let entry = keyring::Entry::new(&self.service, &self.account)
             .map_err(|_| Failure::CredentialFailed)?;
-        match credential {
-            Some(credential) => entry
-                .set_password(
-                    &serde_json::to_string(credential).map_err(|_| Failure::CredentialFailed)?,
-                )
+        match value {
+            Some(value) => entry
+                .set_password(value)
                 .map_err(|_| Failure::CredentialFailed),
             None => match entry.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
                 Err(_) => Err(Failure::CredentialFailed),
             },
         }
+    }
+}
+
+impl Vault for KeyringVault {
+    fn read(&self) -> Result<Option<Credential>, Failure> {
+        #[cfg(windows)]
+        let (data, legacy) = match self.windows.read()? {
+            Some(data) => {
+                self.windows.retire_legacy(|| self.write_keyring(None))?;
+                (Some(data), false)
+            }
+            // A readable or damaged DPAPI file never falls back to an older proof.
+            None if self.windows.legacy_allowed()? => (self.read_keyring()?, true),
+            None => (None, false),
+        };
+        #[cfg(not(windows))]
+        let data = self.read_keyring()?;
+        let Some(data) = data else { return Ok(None) };
+        let credential: Credential =
+            serde_json::from_slice(&data).map_err(|_| Failure::CredentialFailed)?;
+        if credential.version != 1
+            || !bounded(&credential.refresh_token, 16_384)
+            || credential
+                .replacement
+                .as_ref()
+                .is_some_and(|replacement| !bounded(&replacement.refresh_token, 16_384))
+        {
+            return Err(Failure::CredentialFailed);
+        }
+        #[cfg(windows)]
+        if legacy {
+            // Keep the legacy proof until DPAPI has a durable copy. Do not
+            // return the proof for refresh until legacy lookup is closed.
+            self.windows.write(Some(&data))?;
+            self.windows.retire_legacy(|| self.write_keyring(None))?;
+        }
+        Ok(Some(credential))
+    }
+
+    fn write(&self, credential: Option<&Credential>) -> Result<(), Failure> {
+        let value = credential
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| Failure::CredentialFailed)?;
+        #[cfg(windows)]
+        {
+            self.windows.retire_legacy(|| self.write_keyring(None))?;
+            self.windows.write(value.as_deref().map(str::as_bytes))
+        }
+        #[cfg(not(windows))]
+        self.write_keyring(value.as_deref())
     }
 }
 

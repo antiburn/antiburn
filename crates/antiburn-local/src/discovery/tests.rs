@@ -824,6 +824,21 @@ fn opencode_duplicate_selection_keeps_wsl_environments_separate() {
     assert_eq!(native.dedupe_key(), logs[1].dedupe_key());
 }
 
+#[test]
+fn opencode_duplicate_selection_keeps_independent_stores_separate() {
+    use crate::analysis::SourceFormat::OpenCodeSqliteV2;
+
+    let home = opencode_db_log("ses_same", OpenCodeSqliteV2);
+    let mut profile = home.clone();
+    let SessionSource::ProviderDb { db_path, .. } = &mut profile.source else {
+        unreachable!("test log is a database source");
+    };
+    *db_path = PathBuf::from("/another/opencode.db");
+    let mut logs = vec![home, profile];
+    dedupe_environment_sessions(&mut logs);
+    assert_eq!(logs.len(), 2);
+}
+
 /// Synthetic home that anchors the `/Users/x/...` paths used by these
 /// tests. Build IDE/desktop paths via `app_config_dir_in` so they
 /// resolve to the current platform's bucket (macOS:
@@ -1224,7 +1239,7 @@ fn surface_label_normalizes_windows_separators() {
 
 #[test]
 fn surface_paths_each_agent_returns_expected_shape() {
-    let home = PathBuf::from("/home/tester");
+    let home = absolute_test_home();
 
     // Bi-modal agents — both surfaces populated.
     for ty in [
@@ -1374,9 +1389,17 @@ fn codex_session_roots_helper_adds_the_codex_home_override() {
     assert_eq!(deduped, vec![home.join(".codex").join("sessions")]);
 }
 
+fn absolute_test_home() -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(r"C:\Users\tester")
+    } else {
+        PathBuf::from("/home/tester")
+    }
+}
+
 #[test]
 fn pi_watch_roots_cover_the_sessions_root() {
-    let home = PathBuf::from("/home/tester");
+    let home = absolute_test_home();
     let roots = Explorers::DISK.watch_roots_for(&AgentKind::Pi, &home);
     assert_eq!(roots.len(), 1);
     assert!(roots[0].recursive);

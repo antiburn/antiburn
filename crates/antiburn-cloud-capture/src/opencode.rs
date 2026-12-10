@@ -7,18 +7,33 @@
 //! UI or async runtime threads.
 //! See `docs/cloud/opencode.md` for supported source shapes and limits.
 
+#[path = "activity/opencode.rs"]
+mod activity;
 mod references;
 mod selection;
+#[cfg(windows)]
+mod windows_database;
+#[cfg(windows)]
+pub(crate) use windows_database::{AdmittedDatabase, Snapshot};
 
 use crate::{Error, Limits, ProjectEvidence, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+#[cfg(unix)]
+use rusqlite::OpenFlags;
+use rusqlite::{Connection, OptionalExtension, params};
+#[cfg(unix)]
 use std::ffi::{CString, OsStr};
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,6 +42,10 @@ pub(super) const MAX_REFERENCES: usize = 16_384;
 pub(super) const MAX_SCHEMA_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_ID_BYTES: usize = 128;
 const EXPORT_TIME: Duration = Duration::from_secs(30);
+
+/// Own the SQLite read transaction and any pins it needs on the current OS.
+#[cfg(unix)]
+pub(crate) type Snapshot = Connection;
 
 /// An admitted identity, not a saved source snapshot or continuing authorization.
 ///
@@ -44,6 +63,15 @@ pub(crate) struct OpenCodeSource {
 }
 
 impl OpenCodeSource {
+    /// Return the database identity admitted by the bounded discovery reader.
+    #[cfg(unix)]
+    pub(crate) fn store_identity(&self, path: &Path) -> Result<(u64, u64)> {
+        if self.source_path() != path {
+            return Err(Error::IdentityMismatch);
+        }
+        Ok(self.database.physical_identity())
+    }
+
     /// Display locator only. Export verifies it against the admitted handles.
     pub(crate) fn source_path(&self) -> &Path {
         &self.database.path
@@ -271,6 +299,7 @@ where
     Ok(relationships)
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 /// A read-only SQLite source bound to one file identity and its parent entries.
 ///
@@ -283,12 +312,14 @@ pub(crate) struct AdmittedDatabase {
     ancestors: Vec<(PathBuf, File)>,
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileIdentity {
     device: u64,
     inode: u64,
 }
 
+#[cfg(unix)]
 impl FileIdentity {
     fn of_handle(file: &File) -> Result<Self> {
         let metadata = file.metadata()?;
@@ -299,12 +330,14 @@ impl FileIdentity {
     }
 }
 
+#[cfg(unix)]
 struct SourceMetadata {
     identity: FileIdentity,
     mode: libc::mode_t,
     links: libc::nlink_t,
 }
 
+#[cfg(unix)]
 impl SourceMetadata {
     fn require_regular(&self) -> Result<()> {
         if self.mode & libc::S_IFMT != libc::S_IFREG || self.links != 1 {
@@ -314,8 +347,13 @@ impl SourceMetadata {
     }
 }
 
+#[cfg(unix)]
 impl AdmittedDatabase {
-    #[cfg(unix)]
+    /// Return the admitted database identity without opening a raw descriptor.
+    pub(crate) fn physical_identity(&self) -> (u64, u64) {
+        (self.identity.device, self.identity.inode)
+    }
+
     /// Pin the database and directory entry identities without opening a raw database handle.
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let parent = path.parent().ok_or(Error::InvalidSource)?;
@@ -350,7 +388,7 @@ impl AdmittedDatabase {
 
     /// Open a read-only transaction with the current SQLite sidecars and a deadline.
     /// Allow temporary sorts to spill to a private file on large sources.
-    pub(crate) fn connect(&self, deadline: Instant) -> Result<Connection> {
+    pub(crate) fn connect(&self, deadline: Instant) -> Result<Snapshot> {
         check_deadline(deadline)?;
         self.verify(None)?;
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -359,20 +397,7 @@ impl AdmittedDatabase {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let connection = Connection::open_with_flags(&self.path, flags).map_err(sql_error)?;
         self.verify(Some(&connection))?;
-        connection
-            .busy_timeout(Duration::from_millis(250))
-            .map_err(sql_error)?;
-        connection.progress_handler(1000, Some(move || Instant::now() >= deadline));
-        connection
-            .execute_batch(
-                "PRAGMA query_only=ON;
-                 PRAGMA trusted_schema=OFF;
-                 PRAGMA read_uncommitted=OFF;
-                 PRAGMA temp_store=FILE;
-                 PRAGMA cache_size=-2048;
-                 BEGIN;",
-            )
-            .map_err(sql_error)?;
+        begin_snapshot(&connection, deadline)?;
         Ok(connection)
     }
 
@@ -395,9 +420,8 @@ impl AdmittedDatabase {
         Ok(())
     }
 
-    #[cfg(unix)]
     /// Check current directory entries and, when available, SQLite's open file.
-    pub(crate) fn verify(&self, connection: Option<&Connection>) -> Result<()> {
+    pub(crate) fn verify(&self, connection: Option<&Snapshot>) -> Result<()> {
         let (root_path, root) = self.ancestors.last().ok_or(Error::InvalidSource)?;
         let current = std::fs::symlink_metadata(root_path).map_err(|_| Error::SourceChanged)?;
         if !current.is_dir()
@@ -453,10 +477,29 @@ impl AdmittedDatabase {
     }
 }
 
+/// Apply the same SQLite safety settings and limits for each source platform.
+fn begin_snapshot(connection: &Connection, deadline: Instant) -> Result<()> {
+    connection
+        .busy_timeout(Duration::from_millis(250))
+        .map_err(sql_error)?;
+    connection.progress_handler(1000, Some(move || Instant::now() >= deadline));
+    connection
+        .execute_batch(
+            "PRAGMA query_only=ON;
+         PRAGMA trusted_schema=OFF;
+         PRAGMA read_uncommitted=OFF;
+         PRAGMA temp_store=FILE;
+         PRAGMA cache_size=-2048;
+         BEGIN;",
+        )
+        .map_err(sql_error)
+}
+
 /// Inspect one directory entry without opening or closing the source file.
 ///
 /// Closing any raw DB or SHM descriptor could cancel SQLite's POSIX locks for
 /// this process, including locks owned by another host connection.
+#[cfg(unix)]
 fn metadata_at(directory: &File, name: &OsStr) -> Result<SourceMetadata> {
     let name = CString::new(name.as_bytes()).map_err(|_| Error::InvalidSource)?;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();

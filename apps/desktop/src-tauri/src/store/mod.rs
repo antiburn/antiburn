@@ -40,6 +40,7 @@ pub(crate) mod memories;
 pub(crate) mod native_tool_results;
 pub use native_tool_results::{ToolResultBatch, ToolResultPublishOptions};
 pub(crate) mod burn_checks;
+pub(crate) mod folder_session_evidence;
 mod leftover_rows;
 mod maintenance;
 pub mod model;
@@ -51,6 +52,7 @@ use project_deferrals::{ProjectDeferrals, reconcile_stored as reconcile_project_
 pub(crate) use project_deferrals::{RepositoryDeferral, RepositoryDeferralSource};
 mod remediation;
 mod repositories;
+pub(crate) use repositories::ExcludedSessionGroup;
 mod retired_checks_migration;
 pub(crate) mod revision_sql;
 mod schema;
@@ -253,6 +255,8 @@ pub struct RepositoryPolicySnapshot {
     pub ignored_paths: HashSet<String>,
     pub granted_dirs: HashSet<String>,
     pub deferred_dirs: Vec<DeferredPermissionDir>,
+    pub(crate) excluded_session_groups:
+        Arc<HashMap<SessionKey, repositories::ExcludedSessionGroup>>,
 }
 
 /// A repository refresh either publishes as one policy snapshot or loses to a
@@ -656,7 +660,8 @@ impl Store {
             "WITH legacy AS (
                 SELECT rowid, session_id, CASE WHEN json_valid(substr(admission_revision, ?1))
                     THEN json_extract(substr(admission_revision, ?1), '$[0]') END AS physical
-                  FROM session WHERE fingerprint_source_path IS NULL
+                   FROM session WHERE fingerprint_source_path IS NULL
+                     AND strict_fingerprint_pending = 1
                     AND environment_key = 'native' AND agent = 'opencode'
                     AND admission_revision LIKE 'opencode-admission-v1:%'
              ) UPDATE session SET fingerprint_source_path = (
@@ -854,49 +859,6 @@ impl Store {
         self.connection
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Flush a Cloud commit before advancing discovery or releasing retry bytes.
-    /// `EXTRA` syncs each WAL commit like `FULL`. It also syncs journal deletion
-    /// if SQLite uses a rollback journal. `fullfsync` requests the drive flush on
-    /// macOS. Restore the original settings before releasing the writer lock.
-    /// A restore failure is logged and does not change the transaction result.
-    /// The operation must use the supplied transaction and must not lock the store.
-    #[cfg(feature = "cloud")]
-    pub(crate) fn durable_cloud_transaction<T>(
-        &self,
-        operation: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
-    ) -> Result<T> {
-        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-
-        let mut connection = self.lock();
-        let synchronous: i64 =
-            connection.pragma_query_value(None, "synchronous", |row| row.get(0))?;
-        let fullfsync: bool = connection.pragma_query_value(None, "fullfsync", |row| row.get(0))?;
-        let result = catch_unwind(AssertUnwindSafe(|| -> Result<T> {
-            connection.pragma_update(None, "fullfsync", true)?;
-            connection.pragma_update(None, "synchronous", "EXTRA")?;
-            let transaction = connection.transaction()?;
-            let value = operation(&transaction)?;
-            transaction.commit()?;
-            Ok(value)
-        }));
-        // A failed operation or commit drops and rolls back the transaction
-        // before either pragma changes. Attempt both restores on every path.
-        let sync_restored = connection.pragma_update(None, "synchronous", synchronous);
-        let flush_restored = connection.pragma_update(None, "fullfsync", fullfsync);
-        drop(connection);
-        if sync_restored.is_err() || flush_restored.is_err() {
-            tracing::error!(
-                event = "cloud_sqlite_sync_settings_restore_failed",
-                synchronous_failed = sync_restored.is_err(),
-                fullfsync_failed = flush_restored.is_err(),
-            );
-        }
-        match result {
-            Ok(value) => value,
-            Err(panic) => resume_unwind(panic),
-        }
     }
 
     /// Start one shared limit-factor learning pass, or skip work another
@@ -1156,6 +1118,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// List saved scan roots, including disabled roots.
     pub fn scan_root_entries(&self) -> Result<Vec<crate::dto::ScanRootItem>> {
         let connection = self.lock();
         let mut statement =
@@ -1169,6 +1132,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Update a saved scan root and invalidate scans that use the old policy.
     pub fn set_scan_root_enabled(&self, path: &str, enabled: bool) -> Result<()> {
         let mut connection = self.lock();
         let tx = connection.transaction()?;
@@ -1190,6 +1154,7 @@ impl Store {
     }
 
     /// Enable a scan root. An empty path leaves the scan roots unchanged.
+    #[cfg(test)]
     pub fn add_scan_root(&self, path: &str) -> Result<()> {
         let path = path.trim_end_matches(['/', '\\']);
         if path.is_empty() {
@@ -1305,6 +1270,9 @@ impl Store {
             ignored_paths,
             granted_dirs,
             deferred_dirs,
+            excluded_session_groups: Arc::new(repositories::read_excluded_session_groups_in(
+                &connection,
+            )?),
         })
     }
 
@@ -1573,7 +1541,7 @@ impl Store {
         evidence_agents: &[&str],
     ) -> Result<SessionUpsertResult> {
         let mut connection = self.lock();
-        upsert_sessions_locked(&mut connection, records, evidence_agents, false)
+        upsert_sessions_locked(&mut connection, records, evidence_agents, false, None, None)
     }
 
     /// Sessions whose activity falls at or after `since_epoch`, newest first.
@@ -1592,7 +1560,14 @@ impl Store {
         limit: usize,
         excluded_agents: &DisabledAgents,
     ) -> Result<Vec<SessionRecord>> {
-        self.recent_sessions_with_origin(since_epoch, limit, excluded_agents, false, None)
+        self.recent_sessions_with_origin(
+            since_epoch,
+            limit,
+            excluded_agents,
+            false,
+            None,
+            session_from_row,
+        )
     }
 
     /// Filter local origins before the row limit so remote rows cannot hide them.
@@ -1602,7 +1577,14 @@ impl Store {
         limit: usize,
         excluded_agents: &DisabledAgents,
     ) -> Result<Vec<SessionRecord>> {
-        self.recent_sessions_with_origin(since_epoch, limit, excluded_agents, true, None)
+        self.recent_sessions_with_origin(
+            since_epoch,
+            limit,
+            excluded_agents,
+            true,
+            None,
+            session_from_row,
+        )
     }
 
     /// List the agents with sessions in the activity window without loading summaries.
@@ -1734,18 +1716,26 @@ impl Store {
         limit: usize,
         excluded_agents: &DisabledAgents,
         after: Option<&ActiveCursor>,
-    ) -> Result<Vec<SessionRecord>> {
-        self.recent_sessions_with_origin(since_epoch, limit, excluded_agents, false, after)
+    ) -> Result<Vec<(SessionRecord, i64)>> {
+        self.recent_sessions_with_origin(
+            since_epoch,
+            limit,
+            excluded_agents,
+            false,
+            after,
+            session_persistence::activity_session_from_row,
+        )
     }
 
-    fn recent_sessions_with_origin(
+    fn recent_sessions_with_origin<T>(
         &self,
         since_epoch: i64,
         limit: usize,
         excluded_agents: &DisabledAgents,
         local_only: bool,
         after: Option<&ActiveCursor>,
-    ) -> Result<Vec<SessionRecord>> {
+        read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
         let excluded = excluded_agents.slugs();
         let origin_filter = if local_only {
             " AND (environment_key = 'native' OR environment_key LIKE 'wsl:%')"
@@ -1786,7 +1776,7 @@ impl Store {
                 ":agent": after.agent,
             ]);
         }
-        let rows = statement.query_map(bindings.as_slice(), session_from_row)?;
+        let rows = statement.query_map(bindings.as_slice(), read)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -2027,6 +2017,22 @@ impl Store {
         &self,
         keys: &[SessionKey],
     ) -> Result<Vec<SessionRecord>> {
+        self.session_records_for_keys(keys, session_from_row)
+    }
+
+    /// Read exact activity rows together with their source incarnation.
+    pub(crate) fn activity_records_for_session_keys(
+        &self,
+        keys: &[SessionKey],
+    ) -> Result<Vec<(SessionRecord, i64)>> {
+        self.session_records_for_keys(keys, session_persistence::activity_session_from_row)
+    }
+
+    fn session_records_for_keys<T>(
+        &self,
+        keys: &[SessionKey],
+        mut read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
         let connection = self.lock();
         let mut records = Vec::with_capacity(keys.len());
         for keys in keys.chunks(SCAN_HISTORY_KEY_BATCH_SIZE) {
@@ -2049,7 +2055,7 @@ impl Store {
             }
             let mut statement =
                 connection.prepare(&format!("{SESSION_SELECT_SQL}\n WHERE {predicates}"))?;
-            let rows = statement.query_map(params_from_iter(values.iter()), session_from_row)?;
+            let rows = statement.query_map(params_from_iter(values.iter()), &mut read)?;
             records.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
         }
         Ok(records)
@@ -2495,6 +2501,7 @@ impl Store {
     /// clear must get a higher incarnation than its cleared row.
     /// `evidence_claim_fence_seq` is kept for the same reason: a pass that
     /// started before the clear must not share a fence with a new claim.
+    /// Keep source bindings that enforce explicit exclusions after a rescan.
     ///
     /// Returns how many sessions it removed and the revision after the
     /// commit. Every session row is absent at that revision.
@@ -2525,6 +2532,7 @@ impl Store {
         tx.execute("DELETE FROM provider_usage_period", [])?;
         tx.execute("DELETE FROM opencode_v2_capture", [])?;
         tx.execute("DELETE FROM opencode_v2_selection", [])?;
+        tx.execute("DELETE FROM opencode_legacy_database_key", [])?;
         let sessions = tx.execute("DELETE FROM session", [])?;
         native_tool_results::clear_local_data_in(&tx)?;
         Store::clear_burn_check_session_data_in(&tx)?;
@@ -2550,7 +2558,8 @@ impl Store {
     }
 
     /// Delete local content and analysis for one session. Keep native V2 selection
-    /// history so retained V1 migration copies stay hidden.
+    /// history so retained V1 migration copies stay hidden. Keep explicit
+    /// exclusion bindings so a later scan still applies the saved policy.
     ///
     /// Local records only. The provider's transcript is never touched — see
     /// [`crate::commands::delete_session_data`].

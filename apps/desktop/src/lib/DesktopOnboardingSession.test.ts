@@ -57,6 +57,34 @@ describe("DesktopOnboardingSession", () => {
     expect(telemetry.action).not.toHaveBeenCalled()
     stop()
   })
+  it("keeps the confirmation during handoff and reads durable completion after a failure", async () => {
+    const storage = port("cloudUnavailable")
+    vi.mocked(storage.read)
+      .mockResolvedValueOnce("cloudUnavailable")
+      .mockResolvedValueOnce("completed")
+    let fail!: (error: Error) => void
+    vi.mocked(storage.write).mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          fail = reject
+        }),
+    )
+    const session = new DesktopOnboardingSession(storage)
+    const stop = session.subscribe(vi.fn())
+    await settle()
+    const done = session.change("completed")
+    expect(session.getSnapshot()).toMatchObject({ state: "cloudUnavailable", busy: true })
+    fail(new Error("renderer did not acknowledge Sessions"))
+    await done
+    expect(session.getSnapshot()).toMatchObject({
+      state: "completed",
+      busy: false,
+      error: "Could not open Sessions.",
+    })
+    await session.change("completed")
+    expect(session.getSnapshot()).toMatchObject({ state: "completed", error: null })
+    stop()
+  })
   it("serializes saves and ignores responses after unmount", async () => {
     let resolve!: (state: OnboardingState) => void
     const storage = port()

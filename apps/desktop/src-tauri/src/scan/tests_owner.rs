@@ -7,6 +7,8 @@ use tokio::sync::Semaphore;
 mod historical_source_recovery;
 #[path = "tests/live_admission.rs"]
 mod live_admission;
+#[path = "tests/local_history_integration_tests.rs"]
+mod local_history;
 #[path = "tests/source_refresh_integration_tests.rs"]
 mod source_refresh;
 
@@ -68,6 +70,8 @@ fn writer(store: &Store) -> IncrementalAdmission<'_> {
         error: None,
         outcomes: HashMap::new(),
         list_changed: false,
+        #[cfg(feature = "cloud")]
+        folder_counts_dirty: false,
     }
 }
 
@@ -113,7 +117,7 @@ async fn missing_file_is_requeued_only_after_verified_return() {
         );
         assert!(
             admission
-                .commit_with_incarnation(&guard, &record, false, Some(&log.source))
+                .commit_with_incarnation(&guard, &record, false, Some(&log.source), None)
                 .await
                 .is_some()
         );
@@ -132,7 +136,7 @@ async fn missing_file_is_requeued_only_after_verified_return() {
         );
         assert!(
             admission
-                .commit_with_incarnation(&guard, &record, false, Some(&log.source))
+                .commit_with_incarnation(&guard, &record, false, Some(&log.source), None)
                 .await
                 .is_some()
         );
@@ -206,7 +210,7 @@ async fn missing_inline_source_stays_failed_across_scans() {
         );
         assert!(
             admission
-                .commit_with_incarnation(&guard, &record, false, Some(&inline))
+                .commit_with_incarnation(&guard, &record, false, Some(&inline), None)
                 .await
                 .is_some()
         );
@@ -279,7 +283,6 @@ fn policy(
         home: home.to_path_buf(),
         repository_policy: store.repository_policy_snapshot().unwrap(),
         cutoff: Some(0),
-        include_non_repo_folders: true,
         progress: false,
         refresh_repositories: false,
         preparation_profile: PreparationProfile::Standard,
@@ -328,8 +331,7 @@ async fn deferred_project_indexes_transcript_without_invoking_git() {
         serde_json::from_slice(&std::fs::read(transcript).unwrap()).unwrap();
     event["cwd"] = serde_json::json!(alias);
     std::fs::write(transcript, format!("{event}\n")).unwrap();
-    let mut policy = policy(&store, home.path(), None);
-    policy.include_non_repo_folders = false;
+    let policy = policy(&store, home.path(), None);
     let mut writer = writer(&store);
     let (sender, finite) = mpsc::channel(1);
     let (_live_sender, live) = mpsc::channel(1);
@@ -343,7 +345,6 @@ async fn deferred_project_indexes_transcript_without_invoking_git() {
 
     assert!(events.events("git_command_started").is_empty());
     assert!(described.rejected.is_empty());
-    assert_eq!(described.gate.no_repo, 0);
     assert_eq!(described.records.len(), 1);
     let key = SessionKey::new("native", AgentKind::Claude.slug(), "deferred-project");
     let record = store.session(&key).unwrap().unwrap();
@@ -491,12 +492,32 @@ async fn opencode_admission_barrier(
         .unwrap();
     let store = Store::open(state.path()).unwrap();
     SyntheticJournal::enable_live(&store, cwd);
+    let log = SessionLog {
+        agent_type: AgentKind::OpenCode,
+        source: source.source(),
+        updated_at: Some(now),
+        environment: DiscoveryEnvironment::Native,
+    };
     let mut old = source.record(cwd);
     old.updated_at_epoch = Some(now - 420);
     old.activity_source = "unknown".into();
+    let revision = fingerprint::admission_revision(&log).await.unwrap();
+    let prefix = crate::store::selected_source::OPENCODE_DATABASE_CURSOR_PREFIX;
+    let mut binding: serde_json::Value =
+        serde_json::from_str(revision.strip_prefix(prefix).unwrap()).unwrap();
+    binding[3] = serde_json::json!("previous-snapshot");
+    old.activity_cursor = format!("{prefix}{binding}");
+    old.source_fingerprint = None;
+    let key = old.key.clone();
     store
         .upsert_sessions(&[old], &agents::evidence_cohort())
         .unwrap();
+    let pending = store.pending_source_fingerprint(&key).unwrap().unwrap();
+    assert!(
+        store
+            .complete_source_fingerprint(&pending, "old-fingerprint", now)
+            .unwrap()
+    );
     store
         .claim_next_opencode_journal(now - 420, 60)
         .unwrap()
@@ -521,12 +542,6 @@ async fn opencode_admission_barrier(
             .unwrap()
             .is_none()
     );
-    let log = SessionLog {
-        agent_type: AgentKind::OpenCode,
-        source: source.source(),
-        updated_at: Some(now),
-        environment: DiscoveryEnvironment::Native,
-    };
     let (entered, mut arrivals) = mpsc::unbounded_channel();
     let hooks = Arc::new(PreparationHooks {
         stage: if replace_before_completion {
@@ -833,21 +848,15 @@ async fn recover_early_v80_source_at(now: i64, recent: bool) {
     let store = Store::open(state.path()).unwrap();
     assert_eq!(store.next_source_fingerprint_attempt().unwrap(), Some(0));
     recover_at(&store, state.path(), now).await;
-    assert!(store.pending_source_fingerprint(&key).unwrap().is_some());
+    let legacy = store.session(&key).unwrap().unwrap();
+    assert!(legacy.activity_cursor.starts_with("opencode-admission-v1:"));
+    assert!(legacy.source_fingerprint.is_none());
+    let scoped_key = opencode_database_test_key(&source.path, "native-session");
     if !recent {
-        let indexed = store.session(&key).unwrap().unwrap();
-        assert!(
-            indexed
-                .activity_cursor
-                .starts_with("opencode-admission-v1:")
-        );
-        assert!(indexed.source_fingerprint.is_none());
+        assert!(store.session(&scoped_key).unwrap().is_none());
         return;
     }
-    assert_eq!(store.next_source_fingerprint_attempt().unwrap(), Some(0));
-    recover_at(&store, state.path(), now).await;
-    assert!(store.pending_source_fingerprint(&key).unwrap().is_none());
-    let recovered = store.session(&key).unwrap().unwrap();
+    let recovered = store.session(&scoped_key).unwrap().unwrap();
     assert!(
         recovered
             .activity_cursor

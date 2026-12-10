@@ -4,24 +4,18 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { emptyCloudSnapshot } from "../../../../lib/cloud"
 import { DEFAULT_SETTINGS } from "../../../../lib/ipc"
 import { SessionsStepSettings } from "./SessionsStepSettings"
-import { localToolsStatus } from "../../../../onboarding/__tests__/cloudProjectFixtures"
+import { localToolsStatus } from "../../../../onboarding/__tests__/cloudAccountFixture"
 
 /**
- * The Sessions step owns the activity window, monitoring, scanning, folders,
- * repositories, indexed sessions, and
- * retention now that the General, Privacy, and Sources panes are gone: this
- * file keeps the coverage those panes' tests used to hold, plus the coverage
- * `AgentsStepSettings.test.tsx` held for the sections that moved here.
+ * The Sessions step owns the activity window, monitoring, scanning, and retention.
  */
 
 const invoke = vi.hoisted(() => vi.fn())
-const openDialog = vi.hoisted(() => vi.fn())
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri: () => true }))
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async () => () => {}),
 }))
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: openDialog }))
 
 const SCAN_STATUS = {
   running: false,
@@ -37,6 +31,7 @@ const SCAN_STATUS = {
 const INFO = {
   appVersion: "0.1.0",
   debugBuild: false,
+  cloudEnabled: false,
   arch: "aarch64",
   pricingCatalogVersion: "2026-08-12",
   schemaVersion: 1,
@@ -81,11 +76,94 @@ function mockCommands(overrides: Record<string, unknown> = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  openDialog.mockReset()
   mockCommands()
 })
 
 describe("SessionsStepSettings scanning and indexing", () => {
+  it.each(["list_session_folders", "list_scan_roots"])(
+    "shows a local error when %s fails and retries without changing settings",
+    async (command) => {
+      const path = "/Example/Projects"
+      let unavailable = true
+      mockCommands({
+        [command]: () => {
+          if (unavailable) return Promise.reject("Unavailable")
+          return command === "list_scan_roots" ? [{ path, enabled: true }] : []
+        },
+      })
+      render(<SessionsStepSettings />)
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Could not load saved scan settings.",
+      )
+      unavailable = false
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+      await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument())
+      if (command === "list_scan_roots") {
+        expect(
+          screen.getByRole("switch", { name: `Scan search location ${path}` }),
+        ).toBeChecked()
+      }
+      expect(invoke).not.toHaveBeenCalledWith("refresh_repositories")
+    },
+  )
+
+  it("blocks a pending search-location change without moving focus", async () => {
+    const path = "/Example/Projects"
+    let finish!: (roots: { path: string; enabled: boolean }[]) => void
+    const change = new Promise<{ path: string; enabled: boolean }[]>((resolve) => {
+      finish = resolve
+    })
+    mockCommands({
+      list_scan_roots: [{ path, enabled: true }],
+      set_scan_root_enabled: change,
+    })
+    render(<SessionsStepSettings />)
+
+    const root = await screen.findByRole("switch", { name: `Scan search location ${path}` })
+    root.focus()
+    fireEvent.click(root)
+    expect(root).toHaveAttribute("aria-disabled", "true")
+    expect(root).toHaveFocus()
+    fireEvent.click(root)
+    expect(
+      invoke.mock.calls.filter(([command]) => command === "set_scan_root_enabled"),
+    ).toHaveLength(1)
+    await act(async () => finish([{ path, enabled: false }]))
+    expect(root).not.toHaveAttribute("aria-disabled")
+    expect(root).not.toBeChecked()
+  })
+
+  it.each([true, false])(
+    "reconciles the exclusion after a restore, including a failed save (%s)",
+    async (saved) => {
+      const path = "/Example/Studio"
+      let attempted = false
+      mockCommands({
+        list_session_folders: () => {
+          if (!attempted) return [{ key: "studio", repoRoot: path, enabled: false }]
+          return saved ? Promise.reject("Read failed") : []
+        },
+        set_repository_enabled: () => {
+          attempted = true
+          return saved ? undefined : Promise.reject("This scan folder is no longer listed.")
+        },
+      })
+      render(<SessionsStepSettings />)
+
+      fireEvent.click(await screen.findByRole("button", { name: `Scan ${path} again` }))
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        saved ? "Could not load saved scan settings." : "This scan folder is no longer listed.",
+      )
+      expect(
+        screen.queryByRole("button", { name: `Scan ${path} again` }),
+      ).not.toBeInTheDocument()
+      expect(
+        invoke.mock.calls.filter(([command]) => command === "list_session_folders"),
+      ).toHaveLength(2)
+    },
+  )
+
   it("reports what the index holds and offers only a recent rescan", async () => {
     render(<SessionsStepSettings />)
 
@@ -94,6 +172,44 @@ describe("SessionsStepSettings scanning and indexing", () => {
     expect(screen.getByRole("button", { name: "Rescan" })).toBeInTheDocument()
     expect(screen.queryByText("Older sessions")).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Scan now" })).not.toBeInTheDocument()
+    expect(screen.queryByText("Saved scan settings")).not.toBeInTheDocument()
+  })
+
+  it("lets readers restore excluded folders and manage saved search locations without Cloud", async () => {
+    const path = "/Example/Projects"
+    const folder = "/Example/Projects/Studio"
+    let restored = false
+    mockCommands({
+      list_scan_roots: [{ path, enabled: true }],
+      list_session_folders: () =>
+        restored
+          ? []
+          : [{ key: "studio", fullName: "Studio", repoRoot: folder, enabled: false }],
+      set_repository_enabled: () => {
+        restored = true
+      },
+      set_scan_root_enabled: [{ path, enabled: false }],
+      remove_scan_root: [],
+    })
+    render(<SessionsStepSettings />)
+
+    fireEvent.click(await screen.findByRole("button", { name: `Scan ${folder} again` }))
+    await waitFor(() => expect(screen.queryByText("Scan again")).not.toBeInTheDocument())
+    expect(invoke).toHaveBeenCalledWith("set_repository_enabled", {
+      key: "studio",
+      enabled: true,
+    })
+
+    const root = screen.getByRole("switch", { name: `Scan search location ${path}` })
+    fireEvent.click(root)
+    await waitFor(() => expect(root).not.toBeChecked())
+    expect(invoke).toHaveBeenCalledWith("set_scan_root_enabled", { path, enabled: false })
+
+    fireEvent.click(screen.getByRole("button", { name: `Remove search location ${path}` }))
+    await waitFor(() =>
+      expect(screen.queryByText("Saved scan settings")).not.toBeInTheDocument(),
+    )
+    expect(invoke).toHaveBeenCalledWith("remove_scan_root", { path })
   })
 
   it("persists the activity window", async () => {
@@ -207,12 +323,7 @@ describe("SessionsStepSettings scanning", () => {
     render(<SessionsStepSettings />)
 
     expect(await screen.findByText("Scanned 2m ago")).toBeInTheDocument()
-    // Show folder access guidance before the repository settings.
-    const warning = await screen.findByText("antiburn can’t read Documents yet.")
-    const folders = screen.getByRole("heading", { name: "Session folders" })
-    expect(
-      warning.compareDocumentPosition(folders) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).not.toBe(0)
+    expect(await screen.findByText("antiburn can’t read Documents yet.")).toBeVisible()
 
     fireEvent.click(screen.getByRole("button", { name: "Rescan" }))
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("scan_now"))
@@ -235,45 +346,6 @@ describe("SessionsStepSettings scanning", () => {
 
     const button = await screen.findByRole("button", { name: /scanning/i })
     expect(button).toBeDisabled()
-  })
-})
-
-describe("SessionsStepSettings folders without Git", () => {
-  it("saves the switch and defaults on and persists an explicit opt-out", async () => {
-    let stored = { ...DEFAULT_SETTINGS }
-    invoke.mockImplementation((command: string, args?: { settings?: typeof stored }) => {
-      switch (command) {
-        case "get_settings":
-          return Promise.resolve(stored)
-        case "set_settings":
-          stored = args?.settings ?? stored
-          return Promise.resolve(stored)
-        case "get_scan_status":
-          return Promise.resolve(SCAN_STATUS)
-        case "app_info":
-          return Promise.resolve(INFO)
-        case "list_scan_roots":
-        case "list_session_folders":
-        case "list_repositories":
-          return Promise.resolve([])
-        case "get_folder_permissions":
-          return Promise.resolve({ supported: false, deferred: [], granted: [] })
-        default:
-          return Promise.resolve(null)
-      }
-    })
-    render(<SessionsStepSettings />)
-
-    const toggle = await screen.findByRole("switch", { name: "Include folders without Git" })
-    expect(toggle).toBeChecked()
-
-    fireEvent.click(toggle)
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("set_settings", {
-        settings: expect.objectContaining({ includeNonRepoFolders: false }),
-      }),
-    )
-    await waitFor(() => expect(toggle).not.toBeChecked())
   })
 })
 
@@ -320,88 +392,13 @@ describe("SessionsStepSettings monitoring", () => {
   })
 })
 
-describe("SessionsStepSettings scan folders", () => {
-  it("keeps a folder-add error visible without refreshing", async () => {
-    mockCommands({
-      add_scan_root: () => Promise.reject(new Error("Could not add folder")),
-    })
-    openDialog.mockResolvedValue("/home/avery/work")
-    render(<SessionsStepSettings />)
-
-    fireEvent.click(await screen.findByRole("button", { name: "Add a folder…" }))
-
-    expect(await screen.findByText("Could not update scan folders. Try again.")).toBeVisible()
-    expect(invoke).not.toHaveBeenCalledWith("refresh_repositories")
-  })
-
-  it("adds a scan folder through the directory picker", async () => {
-    let roots: { path: string; enabled: boolean }[] = []
-    invoke.mockImplementation(
-      (command: string, args?: { path?: string; enabled?: boolean }) => {
-        switch (command) {
-          case "get_settings":
-            return Promise.resolve(DEFAULT_SETTINGS)
-          case "get_scan_status":
-            return Promise.resolve(SCAN_STATUS)
-          case "app_info":
-            return Promise.resolve(INFO)
-          case "list_session_folders":
-          case "list_repositories":
-          case "refresh_repositories":
-            return Promise.resolve([])
-          case "list_scan_roots":
-            return Promise.resolve(roots)
-          case "add_scan_root":
-            roots = [...roots, { path: args!.path!, enabled: true }]
-            return Promise.resolve(roots)
-          case "set_scan_root_enabled":
-            roots = roots.map((root) =>
-              root.path === args?.path ? { ...root, enabled: args.enabled! } : root,
-            )
-            return Promise.resolve(roots)
-          case "remove_scan_root":
-            roots = roots.filter((root) => root.path !== args?.path)
-            return Promise.resolve(roots)
-          case "get_folder_permissions":
-            return Promise.resolve({ supported: false, deferred: [], granted: [] })
-          default:
-            return Promise.resolve(null)
-        }
-      },
-    )
-    openDialog.mockResolvedValue("/home/avery/work")
-    render(<SessionsStepSettings />)
-
-    fireEvent.click(await screen.findByRole("button", { name: "Add a folder…" }))
-
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith("add_scan_root", { path: "/home/avery/work" }),
-    )
-    expect(await screen.findByTitle("/home/avery/work")).toHaveTextContent("/home/avery/work")
-    expect(screen.getByText("Added by you")).toBeInTheDocument()
-    const toggle = screen.getByRole("switch", { name: "Scan search location /home/avery/work" })
-    expect(toggle).toBeChecked()
-    fireEvent.click(toggle)
-    await waitFor(() => expect(toggle).not.toBeChecked())
-    const remove = screen.getByRole("button", { name: "Remove folder /home/avery/work" })
-    fireEvent.focus(remove)
-    expect(await screen.findByRole("tooltip")).toHaveTextContent("Remove folder")
-    fireEvent.click(remove)
-    await waitFor(() => expect(remove).not.toBeInTheDocument())
-    expect(invoke).toHaveBeenCalledWith("remove_scan_root", { path: "/home/avery/work" })
-    expect(screen.getByRole("button", { name: "Add a folder…" })).toBeVisible()
-    expect(
-      screen.queryByRole("combobox", { name: /sync destination/i }),
-    ).not.toBeInTheDocument()
-  })
-})
-
 describe("SessionsStepSettings Cloud preference", () => {
   it("omits Cloud controls and commands in ordinary builds", async () => {
     mockCommands({ app_info: { ...INFO, cloudEnabled: false } })
     render(<SessionsStepSettings />)
     await screen.findByText("42 sessions · 3.5 MB")
     expect(screen.queryByText("Antiburn Cloud")).not.toBeInTheDocument()
+    expect(screen.queryByRole("group", { name: "Session folders" })).not.toBeInTheDocument()
     expect(invoke.mock.calls.some(([command]) => String(command).startsWith("cloud_"))).toBe(
       false,
     )
@@ -430,7 +427,9 @@ describe("SessionsStepSettings Cloud preference", () => {
     expect(screen.queryByText(/Saved preference only/)).not.toBeInTheDocument()
     fireEvent.click(learnMore)
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cloud_begin"))
-    expect(invoke.mock.calls.some(([command]) => command === "cloud_enable_sync")).toBe(false)
+    expect(invoke.mock.calls.some(([command]) => command === "cloud_folder_sync_save")).toBe(
+      false,
+    )
     expect(invoke.mock.calls.some(([command]) => command === "set_settings")).toBe(false)
   })
 
@@ -448,5 +447,89 @@ describe("SessionsStepSettings Cloud preference", () => {
     fireEvent.click(signIn)
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cloud_begin"))
     expect(await screen.findByRole("button", { name: "Cancel sign-in" })).toBeVisible()
+  })
+
+  it("keeps the Cloud folder editor separate from local exclusion recovery", async () => {
+    const destination = { id: "synthetic-personal", name: "Personal", kind: "personal" }
+    const folder = "/Example/Studio"
+    let restored = false
+    mockCommands({
+      app_info: { ...INFO, cloudEnabled: true },
+      cloud_status: {
+        ...emptyCloudSnapshot,
+        authEnabled: true,
+        status: "signed_in",
+        identity: { id: "synthetic-account", login: "Example" },
+        grantId: "synthetic-grant",
+        grantExpiresAt: 10_000,
+        destination,
+      },
+      cloud_workspaces: [destination],
+      cloud_folder_sync_read: {
+        sequence: 1,
+        revision: "initial",
+        inputs: {
+          folders: [],
+          suggestionIds: [],
+          workspaces: [{ ...destination, label: destination.name }],
+        },
+        saved: { roots: [], reviewedIds: [] },
+        needsApprovalIds: [],
+        availability: "ready",
+        deviceUploadEnabled: true,
+        hasApprovals: false,
+        status: { state: "idle" },
+      },
+      list_session_folders: () => [
+        { key: "studio", fullName: "Studio", repoRoot: folder, enabled: restored },
+      ],
+      set_repository_enabled: () => {
+        restored = true
+      },
+    })
+    render(<SessionsStepSettings />)
+
+    const add = await screen.findByRole("button", { name: "Add folder" })
+    expect(screen.queryByRole("group", { name: "Session folders" })).not.toBeInTheDocument()
+    fireEvent.click(await screen.findByRole("button", { name: `Scan ${folder} again` }))
+    await waitFor(() => {
+      expect(
+        invoke.mock.calls.filter(([command]) => command === "list_session_folders"),
+      ).toHaveLength(2)
+      expect(screen.queryByText("Saved scan settings")).not.toBeInTheDocument()
+    })
+    expect(screen.getByRole("button", { name: "Add folder" })).toBe(add)
+    expect(invoke).toHaveBeenCalledWith("set_repository_enabled", {
+      key: "studio",
+      enabled: true,
+    })
+    expect(invoke.mock.calls.some(([command]) => command === "cloud_folder_sync_save")).toBe(
+      false,
+    )
+  })
+
+  it("keeps a signed-in Team user signed in while workspace verification is unavailable", async () => {
+    const destination = { id: "synthetic-team", name: "Team", kind: "team" }
+    mockCommands({
+      app_info: { ...INFO, cloudEnabled: true },
+      cloud_status: {
+        ...emptyCloudSnapshot,
+        authEnabled: true,
+        status: "signed_in",
+        identity: { id: "synthetic-account", login: "Example" },
+        grantId: "synthetic-grant",
+        grantExpiresAt: 10_000,
+        destination,
+      },
+      cloud_workspaces: [destination],
+    })
+    render(<SessionsStepSettings />)
+
+    expect(await screen.findByText("Could not verify your Cloud workspaces.")).toBeVisible()
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeVisible()
+    expect(
+      screen.queryByRole("button", { name: "Sign in with GitHub" }),
+    ).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Add folder" })).not.toBeInTheDocument()
   })
 })

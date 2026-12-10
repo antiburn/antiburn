@@ -1,0 +1,309 @@
+use super::*;
+
+const NOW: i64 = 1_800_000_000;
+
+fn global_store(home: &Path) -> (PathBuf, Connection) {
+    let folder = app_config_dir_in("Cursor", home).join("User/globalStorage");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("state.vscdb");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE cursorDiskKV (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);
+         CREATE TABLE composerHeaders (
+             composerId TEXT PRIMARY KEY, workspaceId TEXT, createdAt INTEGER,
+             lastUpdatedAt INTEGER, isArchived INTEGER, isSubagent INTEGER, recency INTEGER);
+         CREATE INDEX idx_composerHeaders_0
+             ON composerHeaders (workspaceId, isSubagent, isArchived, recency);
+         CREATE INDEX idx_composerHeaders_1 ON composerHeaders (recency, composerId);",
+    )
+    .unwrap();
+    (path, db)
+}
+
+fn synthetic_cwd(name: &str) -> PathBuf {
+    let root = if cfg!(windows) {
+        r"C:\synthetic"
+    } else {
+        "/synthetic"
+    };
+    Path::new(root).join(name)
+}
+
+fn set_workspace(home: &Path, id: &str, cwd: &Path, focused: &[&str]) {
+    let folder = app_config_dir_in("Cursor", home)
+        .join("User/workspaceStorage")
+        .join(id);
+    std::fs::create_dir_all(&folder).unwrap();
+    let uri = url::Url::from_file_path(cwd).unwrap();
+    std::fs::write(
+        folder.join("workspace.json"),
+        json!({"folder": uri.as_str()}).to_string(),
+    )
+    .unwrap();
+    let db = Connection::open(folder.join("state.vscdb")).unwrap();
+    db.execute_batch("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB)")
+        .unwrap();
+    db.execute(
+        "INSERT INTO ItemTable VALUES ('composer.composerData', ?1)",
+        [json!({"hasMigratedComposerData": true, "selectedComposerIds": focused}).to_string()],
+    )
+    .unwrap();
+}
+
+fn composer_index_row(db: &Connection, composer: &str, workspace: &str) {
+    db.execute(
+        "INSERT INTO composerHeaders (composerId, workspaceId, createdAt, lastUpdatedAt, isSubagent)
+         VALUES (?1, ?2, ?3, ?3, 0)",
+        params![composer, workspace, NOW * 1000],
+    )
+    .unwrap();
+}
+
+fn kv(db: &Connection, key: &str, value: Value) {
+    db.execute(
+        "INSERT INTO cursorDiskKV VALUES (?1, ?2)",
+        params![key, value.to_string()],
+    )
+    .unwrap();
+}
+
+fn bubbles(db: &Connection, composer: &str) {
+    kv(
+        db,
+        &format!("bubbleId:{composer}:z-user"),
+        json!({
+            "bubbleId": "z-user", "type": 1, "text": "Synthetic user prompt"
+        }),
+    );
+    kv(
+        db,
+        &format!("bubbleId:{composer}:a-assistant"),
+        json!({
+            "bubbleId": "a-assistant", "type": 2, "text": "Synthetic assistant reply"
+        }),
+    );
+}
+
+#[tokio::test]
+async fn ide_inline_and_desktop_chunked_composers_use_the_shared_local_store() {
+    let home = tempfile::tempdir().unwrap();
+    let (_, db) = global_store(home.path());
+    set_workspace(home.path(), "ide", &synthetic_cwd("ide"), &[]);
+    set_workspace(
+        home.path(),
+        "desktop",
+        &synthetic_cwd("desktop"),
+        &["desktop-composer"],
+    );
+    set_workspace(
+        home.path(),
+        "focused",
+        &synthetic_cwd("unrelated"),
+        &["desktop-composer"],
+    );
+    composer_index_row(&db, "ide-composer", "ide");
+    composer_index_row(&db, "desktop-composer", "desktop");
+    db.execute(
+        "UPDATE composerHeaders SET isSubagent = 1 WHERE composerId = 'desktop-composer'",
+        [],
+    )
+    .unwrap();
+    kv(
+        &db,
+        "composerData:ide-composer",
+        json!({
+            "composerId": "ide-composer",
+            "workspaceId": "ide",
+            "fullConversationHeadersOnly": [{"bubbleId":"z-user"},{"bubbleId":"a-assistant"}]
+        }),
+    );
+    kv(
+        &db,
+        "composerData:desktop-composer",
+        json!({
+            "_v": 18,
+            "composerId": "desktop-composer",
+            "workspaceIdentifier": {"id": "desktop"},
+            "lastUpdatedAt":NOW * 1000,
+            "fullConversationHeadersOnly": [],
+            "headerLog": {"count": 2, "chunkSize": 256, "chunkCount": 2, "generation": "synthetic"}
+        }),
+    );
+    kv(
+        &db,
+        "composerConvHeaders:desktop-composer:000000",
+        json!([{"bubbleId":"z-user","type":1}]),
+    );
+    kv(
+        &db,
+        "composerConvHeaders:desktop-composer:000001",
+        json!([{"bubbleId":"a-assistant","type":2}]),
+    );
+    bubbles(&db, "ide-composer");
+    bubbles(&db, "desktop-composer");
+
+    let logs = discover_recent_in(home.path(), NOW, 60, None).await;
+    assert_eq!(logs.len(), 2);
+    for surface in ["desktop", "ide"] {
+        let expected = format!("cursor-desktop:{surface}:{surface}-composer");
+        let log = logs
+            .iter()
+            .find(|log| log.source_label() == expected)
+            .unwrap();
+        let SessionSource::Inline { content, .. } = &log.source else {
+            panic!("expected an inline composer")
+        };
+        let records = content
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let cwd = Path::new(records[0]["cwd"].as_str().unwrap());
+        assert!(cwd.is_absolute());
+        assert_eq!(cwd, synthetic_cwd(surface));
+        assert_eq!(records[0]["cursor_scope_ordering"], "recorded_headers");
+        assert_eq!(records[0]["isSubagent"], surface == "desktop");
+        assert_eq!(records[1]["bubbleId"], "z-user");
+        assert_eq!(records[2]["bubbleId"], "a-assistant");
+    }
+
+    // With a missing chunk the remaining bubble rows cannot prove the message order.
+    db.execute(
+        "DELETE FROM cursorDiskKV WHERE key = 'composerConvHeaders:desktop-composer:000001'",
+        [],
+    )
+    .unwrap();
+    let logs = discover_recent_in(home.path(), NOW, 60, None).await;
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].source_label(), "cursor-desktop:ide:ide-composer");
+
+    kv(
+        &db,
+        "composerConvHeaders:desktop-composer:000001",
+        json!([{"bubbleId":"a-assistant","type":2}]),
+    );
+    db.execute(
+        "DELETE FROM composerHeaders WHERE composerId = 'desktop-composer'",
+        [],
+    )
+    .unwrap();
+    let logs = discover_recent_in(home.path(), NOW, 60, None).await;
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].source_label(), "cursor-desktop:ide:ide-composer");
+}
+
+#[tokio::test]
+async fn composer_index_checkpoint_resumes_and_a_new_sweep_skips_bad_keys() {
+    let home = tempfile::tempdir().unwrap();
+    let (path, db) = global_store(home.path());
+    composer_index_row(&db, "c-first", "test");
+    composer_index_row(&db, &"z".repeat(512), "test");
+    composer_index_row(&db, "d-last", "test");
+    let first = read_composer_index_page(path.clone(), NOW * 1000, 1, None)
+        .await
+        .unwrap();
+    assert_eq!(first.locators[0].composer_id, "c-first");
+    let saved = serde_json::to_string(&first.next.unwrap()).unwrap();
+    composer_index_row(&db, "a-late", "test");
+    let skipped = read_composer_index_page(
+        path.clone(),
+        NOW * 1000,
+        1,
+        Some(serde_json::from_str(&saved).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert!(skipped.locators.is_empty());
+    let resumed = read_composer_index_page(path.clone(), NOW * 1000, 1, skipped.next)
+        .await
+        .unwrap();
+    assert_eq!(resumed.locators[0].composer_id, "d-last");
+    assert!(resumed.next.is_none());
+    let fresh = read_composer_index_page(path.clone(), NOW * 1000, 64, None)
+        .await
+        .unwrap();
+    assert_eq!(fresh.locators[2].composer_id, "a-late");
+    db.execute("CREATE TABLE new_schema (id INTEGER)", [])
+        .unwrap();
+    assert_eq!(
+        read_composer_index_page(
+            path,
+            NOW * 1000,
+            1,
+            Some(serde_json::from_str(&saved).unwrap())
+        )
+        .await
+        .err(),
+        Some("database_checkpoint_changed"),
+    );
+}
+
+#[tokio::test]
+async fn composer_batches_bound_payload_and_write_the_default_model_once() {
+    let home = tempfile::tempdir().unwrap();
+    let (_, db) = global_store(home.path());
+    set_workspace(home.path(), "ide", &synthetic_cwd("ide"), &[]);
+    composer_index_row(&db, "ide-composer", "ide");
+    let ids = (0..20)
+        .map(|index| format!("bubble-{index}"))
+        .collect::<Vec<_>>();
+    kv(
+        &db,
+        "composerData:ide-composer",
+        json!({
+            "modelConfig": {"modelName":"synthetic-default-model"},
+            "fullConversationHeadersOnly": ids.iter().map(|id| json!({"bubbleId":id})).collect::<Vec<_>>(),
+        }),
+    );
+    let text = "x".repeat(1024 * 1024);
+    for id in ids {
+        kv(
+            &db,
+            &format!("bubbleId:ide-composer:{id}"),
+            json!({"bubbleId":id,"type":1,"text":text}),
+        );
+    }
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let discovery = discover_cursor_batches(
+        home.path(),
+        NOW,
+        60,
+        ProjectAccessSnapshot::new(HashSet::new(), || true),
+        None,
+        (AgentKind::Cursor, 64, sender),
+    );
+    let read = async {
+        let batch = receiver.recv().await.unwrap();
+        assert_eq!(batch.candidates.len(), 1);
+        let SessionSource::Inline { content, .. } = &batch.candidates[0].source else {
+            panic!("expected composer transcript");
+        };
+        assert!(content.len() <= MAX_CURSOR_STORE_BYTES);
+        assert_eq!(content.matches("synthetic-default-model").count(), 1);
+        assert!(content.contains("__composer_byte_limit__"));
+        assert!(receiver.recv().await.unwrap().complete);
+    };
+    tokio::join!(discovery, read);
+}
+
+#[tokio::test]
+async fn cli_store_keeps_readable_records_and_marks_an_oversized_blob() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = home.path().join(".cursor/chats/workspace/cli-session");
+    std::fs::create_dir_all(&folder).unwrap();
+    let db = Connection::open(folder.join("store.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+         CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);
+         INSERT INTO meta VALUES ('session', '{\"agentId\":\"cli-session\",\"cwd\":\"/synthetic/cli\"}');
+         INSERT INTO blobs VALUES ('prompt','{\"role\":\"user\",\"content\":\"Synthetic prompt\"}');
+         INSERT INTO blobs VALUES ('large', zeroblob(2097153));",
+    ).unwrap();
+    let logs = discover_recent_in(home.path(), NOW, i64::MAX, None).await;
+    assert_eq!(logs.len(), 1);
+    let SessionSource::Inline { label, content, .. } = &logs[0].source else {
+        panic!("expected a CLI store transcript")
+    };
+    assert!(label.starts_with("cursor-store:"));
+    assert!(content.contains("Synthetic prompt"));
+    assert!(content.contains("__unreadable_blob__"));
+}

@@ -1183,6 +1183,7 @@ pub(crate) mod tests {
             title_source: None,
             cwd: None,
             recorded_cwd: Some(String::new()),
+            project_root: None,
             surface: "cli".to_owned(),
             updated_at_epoch: Some(updated_at_epoch),
             activity_cursor: String::new(),
@@ -1904,6 +1905,18 @@ pub(crate) mod tests {
             "gpt-5.5",
         );
         let key = SessionKey::new("native", agent.slug(), "old-model");
+        let workspace = home.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        store
+            .replace_repositories(&[trusted_repository(&workspace, "workspace")])
+            .unwrap();
+        store
+            .lock()
+            .execute(
+                "UPDATE session SET cwd = ?1 WHERE agent = ?2 AND session_id = 'old-model'",
+                params![workspace.to_str().unwrap(), agent.slug()],
+            )
+            .unwrap();
         let evidence_json: String = store
             .lock()
             .query_row(
@@ -2032,6 +2045,70 @@ pub(crate) mod tests {
                 .unwrap()
                 .contains("gpt-5.6-sol")
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn missing_cwd_keeps_the_finding_and_prompt_but_blocks_auto_fix_with_legacy_attribution() {
+        use crate::remediation::{
+            AutoFixAvailability, AutoFixUnavailableReason, BurnCheckTargetContext,
+            PromptFixAvailability,
+        };
+
+        let data_dir = TempDir::new().unwrap();
+        let config = r#"{"defaultProvider":"openai","defaultModel":"gpt-5.5"}"#;
+        let (store, controller, _, config_path) = old_model_controller_fixture(
+            data_dir.path(),
+            RoutedModelFixture {
+                agent: AgentKind::Pi,
+                capabilities: SourceCapabilities::pi(),
+                api: "openai-responses",
+            },
+            ".pi/agent/settings.json",
+            config,
+        );
+        let list_target = || {
+            let mut report = controller
+                .list_burn_check_targets_with_home(
+                    &store,
+                    DetectorId::OldModelUsage,
+                    BurnCheckTargetContext {
+                        environment_key: "native".into(),
+                        window: ReportWindow {
+                            start_epoch: 1_900_000_000,
+                            end_epoch: 2_100_000_000,
+                        },
+                    },
+                    &data_dir.path().join("home"),
+                )
+                .unwrap();
+            assert_eq!(report.targets.len(), 1);
+            report.targets.pop().unwrap()
+        };
+        store
+            .lock()
+            .execute("UPDATE session SET cwd = NULL", [])
+            .unwrap();
+        let legacy_attribution = list_target();
+        assert_eq!(
+            legacy_attribution.prompt_fix,
+            PromptFixAvailability::Available
+        );
+        let unavailable =
+            AutoFixAvailability::Unavailable(AutoFixUnavailableReason::UnsupportedOrUnprovenTarget);
+        assert_eq!(legacy_attribution.auto_fix, unavailable);
+        store
+            .lock()
+            .execute(
+                "UPDATE session_evidence SET effective_model_target_hash = NULL",
+                [],
+            )
+            .unwrap();
+        let unbound = list_target();
+        assert_eq!(unbound.finding, legacy_attribution.finding);
+        assert_eq!(unbound.prompt_fix, PromptFixAvailability::Available);
+        assert_eq!(unbound.auto_fix, unavailable);
+        assert_eq!(std::fs::read_to_string(config_path).unwrap(), config);
     }
 
     #[test]
@@ -2431,6 +2508,11 @@ pub(crate) mod tests {
         fixture: &ReasoningFixture,
         session_id: &str,
     ) {
+        let workspace = home.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        store
+            .replace_repositories(&[trusted_repository(&workspace, "workspace")])
+            .unwrap();
         publish_evidence_for_agent(
             store,
             EvidenceFixture {
@@ -2441,7 +2523,7 @@ pub(crate) mod tests {
                 status: PublishedEvidence::Ready,
                 turn_count: 0,
             },
-            |_| {},
+            |session| session.cwd = Some(workspace.to_string_lossy().into_owned()),
             |evidence| {
                 evidence.time_range = EvidenceValue::Complete(SessionTimeRange {
                     first_ts_ms: 120_000,

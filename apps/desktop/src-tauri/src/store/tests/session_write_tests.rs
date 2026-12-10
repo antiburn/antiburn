@@ -30,7 +30,7 @@ fn unchanged_acceptance_is_once_only_and_binds_the_database_path() {
         SessionCommitOutcome::Rejected(_)
     ));
     assert!(matches!(
-        store.delete_session_if_current(&guard).unwrap(),
+        store.delete_session_if_current(&guard, None).unwrap(),
         SessionCommitOutcome::Rejected(_)
     ));
     assert_eq!(store.revision(), revision);
@@ -38,7 +38,9 @@ fn unchanged_acceptance_is_once_only_and_binds_the_database_path() {
     let other_database = source_guard(&store, &record, "sqlite:/two/opencode.db");
     assert!(!store.accept_session_if_current(&other_database).unwrap());
     assert_eq!(
-        store.delete_session_if_current(&other_database).unwrap(),
+        store
+            .delete_session_if_current(&other_database, None)
+            .unwrap(),
         SessionCommitOutcome::Rejected(SessionCommitRejection::SourceChanged)
     );
     let repeated = source_guard(&store, &record, "sqlite:/one/opencode.db");
@@ -151,7 +153,7 @@ fn retention_preserves_physical_bindings_for_surviving_sessions() {
     assert_eq!(store.apply_session_retention(NOW).unwrap().0, 1);
     assert_ne!(store.capture_destructive_write_epoch(), epoch);
     assert_eq!(
-        store.delete_session_if_current(&pending).unwrap(),
+        store.delete_session_if_current(&pending, None).unwrap(),
         SessionCommitOutcome::Rejected(SessionCommitRejection::GlobalFenceChanged)
     );
     assert_eq!(
@@ -170,7 +172,9 @@ fn retention_preserves_physical_bindings_for_surviving_sessions() {
     let other_database = source_guard(&store, &recent, "sqlite:/two/opencode.db");
     assert!(!store.accept_session_if_current(&other_database).unwrap());
     assert_eq!(
-        store.delete_session_if_current(&other_database).unwrap(),
+        store
+            .delete_session_if_current(&other_database, None)
+            .unwrap(),
         SessionCommitOutcome::Rejected(SessionCommitRejection::SourceChanged)
     );
     assert_eq!(store.session(&recent.key).unwrap(), Some(recent.clone()));
@@ -202,7 +206,7 @@ fn physical_replacement_fences_old_rejection_and_indexed_title() {
         SessionCommitOutcome::Upserted(_)
     ));
     assert!(matches!(
-        store.delete_session_if_current(&old).unwrap(),
+        store.delete_session_if_current(&old, None).unwrap(),
         SessionCommitOutcome::Rejected(_)
     ));
     assert!(!store.accept_session_if_current(&old).unwrap());
@@ -219,9 +223,7 @@ fn stale_discovery_does_not_supersede_a_current_dispatch() {
     let store = store();
     let record = session("stale-discovery", 1000);
     let epoch = store.capture_destructive_write_epoch();
-    store
-        .update_settings(|settings| settings.include_non_repo_folders = false)
-        .unwrap();
+    store.grant_dir("Documents").unwrap();
     let current = source_guard(&store, &record, "file:/current");
     let stale = store
         .begin_session_write_for_source_at(epoch, &record.key, &record.source_label, "file:/old")
@@ -233,70 +235,6 @@ fn stale_discovery_does_not_supersede_a_current_dispatch() {
             .unwrap(),
         SessionCommitOutcome::Upserted(_)
     ));
-}
-
-#[test]
-fn every_settings_transaction_path_fences_discovery_only_after_commit() {
-    for path in 0..6 {
-        let store = store();
-        let record = session("settings-transaction", 1000);
-        let epoch = store.capture_destructive_write_epoch();
-        let guard = source_guard(&store, &record, "file:/session");
-        let mut settings = store.settings().unwrap();
-        settings.include_non_repo_folders = false;
-        match path {
-            0 => {
-                store.replace_settings(&settings).unwrap();
-            }
-            1 => {
-                store
-                    .replace_settings_with(&settings, |_, _| Ok(()))
-                    .unwrap();
-            }
-            2 => {
-                store
-                    .replace_settings_with_transition(&settings, |_, _, _| Ok(()))
-                    .unwrap();
-            }
-            3 => {
-                store
-                    .replace_settings_preserving_interface_scale(&settings, |_, _, _| Ok(()))
-                    .unwrap();
-            }
-            4 => {
-                store
-                    .update_settings(|saved| saved.include_non_repo_folders = false)
-                    .unwrap();
-            }
-            _ => {
-                store
-                    .update_settings_with(|saved| {
-                        saved.include_non_repo_folders = false;
-                        Ok(())
-                    })
-                    .unwrap();
-            }
-        }
-        assert_ne!(
-            store.capture_destructive_write_epoch(),
-            epoch,
-            "path {path}"
-        );
-        assert!(!store.accept_session_if_current(&guard).unwrap());
-        assert_eq!(
-            store
-                .upsert_session_if_current(&guard, &record, &[])
-                .unwrap(),
-            SessionCommitOutcome::Rejected(SessionCommitRejection::GlobalFenceChanged)
-        );
-        let epoch = store.capture_destructive_write_epoch();
-        settings.include_non_repo_folders = true;
-        let failed = store
-            .replace_settings_with_transition::<()>(&settings, |_, _, _| anyhow::bail!("rollback"));
-        assert!(failed.is_err());
-        assert_eq!(store.capture_destructive_write_epoch(), epoch);
-        assert!(!store.settings_snapshot().include_non_repo_folders);
-    }
 }
 
 #[test]
@@ -324,14 +262,14 @@ fn failed_guarded_delete_preserves_binding_and_can_retry() {
          BEGIN SELECT RAISE(ABORT, 'delete failed'); END;",
         )
         .unwrap();
-    assert!(store.delete_session_if_current(&guard).is_err());
+    assert!(store.delete_session_if_current(&guard, None).is_err());
     assert_eq!(store.session(&record.key).unwrap(), Some(record.clone()));
     store
         .lock()
         .execute_batch("DROP TRIGGER reject_guarded_delete")
         .unwrap();
     assert!(matches!(
-        store.delete_session_if_current(&guard).unwrap(),
+        store.delete_session_if_current(&guard, None).unwrap(),
         SessionCommitOutcome::Deleted(Some(_))
     ));
     assert!(store.session(&record.key).unwrap().is_none());
@@ -361,7 +299,7 @@ fn unchanged_acceptance_rejects_a_changed_incarnation() {
         .unwrap();
     assert!(!store.accept_session_if_current(&guard).unwrap());
     assert_eq!(
-        store.delete_session_if_current(&guard).unwrap(),
+        store.delete_session_if_current(&guard, None).unwrap(),
         SessionCommitOutcome::Rejected(SessionCommitRejection::SourceChanged)
     );
 }

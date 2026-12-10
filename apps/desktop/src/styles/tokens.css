@@ -725,8 +725,6 @@
   --cloud-character-interval: 30ms;
   --cloud-character-duration: 1ms;
   --cloud-status-first: 400ms;
-  --cloud-status-second: 1000ms;
-  --cloud-sync-pulse-duration: 2000ms;
   --shadow-cloud-prompt: 0 2px 4px rgb(0 0 0 / 0.04), 0 10px 24px -6px rgb(0 0 0 / 0.12);
 }
 :root[data-theme="dark"] {

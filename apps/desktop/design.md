@@ -5,6 +5,7 @@ description: "antiburn desktop design system (native-feeling, Tauri; ships macOS
 sources:
   - src/onboarding/onboarding.css
   - src/onboarding/cloud.css
+  - src/onboarding/folder-sync-step.css
   - src/onboarding/cloud-loopback.css
   - src/components/providerUsage/sidebar-usage.css
   - src/styles/tokens.css
@@ -567,8 +568,6 @@ motion:
   --cloud-character-interval: 30ms
   --cloud-character-duration: 1ms
   --cloud-status-first: 400ms
-  --cloud-status-second: 1000ms
-  --cloud-sync-pulse-duration: 2000ms
   # Recipes, for the timings the tokens above do not carry. Animation timings
   # stay with the keyframes that own them.
   button: "opacity 120ms ease-out; :active opacity 0.85, no transform"
@@ -1085,50 +1084,18 @@ Notes for what isn't expressible as a token:
   before completing search focus. When Model usage has no visible content, its
   search result focuses the Model-based checks group without selecting a control.
   Keep the standard separation between groups.
-- **Cloud folder settings**: Show a matching local scan control on the Cloud
-  folder row. Keep local-only folders and explicit search locations in the
-  session folder list while Cloud loads or is unavailable. Local scan controls
-  do not grant upload consent.
-  Keep the primary action in a compact footer. Use the
-  space beside it for status and recovery actions. Align a single line of status
-  or error text with the button. Align the alert icon with the first line when
-  text wraps. Keep the button at the top of its column as the text grows.
-  Reuse the existing Skeleton and push button components, semantic colors,
-  `type-*` scale, `rounded-control`, and motion tokens. Change no tokens for
-  loading or progress. Use the push button's short background and opacity
-  transition with the global reduced-motion limit.
-  Show skeletons for content that awaits the first account or sync-status read.
-  Announce one `Loading Cloud settings` status, not each skeleton. Do not guess
-  account, switch, folder, or counter values. Keep verified account and folder
-  content visible during background refreshes in the same scope. End loading
-  on failure and pair the error with a supported recovery action.
-  Show compact progress such as `Syncing 1 of 5 sessions (12 MB transferred)`.
-  Use `sessions found` when the denominator is a discovery lower bound.
-  Use `session uploads` across workspaces. Do not present known workspace
-  subtotals as a complete total when another member is unknown. Transfer bytes
-  are confirmed compressed bytes, not session acceptance. Omit missing
-  measurements and guessed totals, percentages, or time remaining. With no
-  counts, show `Checking folders` for discovery or `Syncing sessions` for
-  transfer or automatic recovery.
-  If active work has no scan measurements, show the number of pending saved
-  uploads when known. Label bytes for a single job `Current upload`.
-  Mark retained explicit results `Last full scan` when sync is idle.
-  Use indexed folder counts until a verified sync scan can attribute sessions
-  to that saved row. Label sync counts `sessions found`. Keep verified choices
-  usable if later folder pages fail. Retry on return without showing an alert.
-  Do not claim `Up to date` without complete, successful scan evidence.
-  Keep the same footer button location and size. Show **Syncing** with native
-  `disabled` while a scan, upload, or automatic recovery is active, even after
-  the command response completes. Use `surface-tertiary` fill and
-  `label-secondary` text without reducing opacity. Return to **Sync now** when
-  activity ends.
-  If disabling removes keyboard focus and a save fails, restore the same
-  enabled retry button. Do not move focus back after the user chooses another
-  control or window.
-  Load later folder pages in the background without a separate paging button.
-  Use a short status if workspace verification blocks new selections.
-  Do not show a spinner or advisory warning while a partial read or refresh
-  leaves usable folders. Offer **Check again** if the read fails after retries.
+- **Cloud folder settings**: Use the same folder editor as onboarding. Keep
+  saved folders visible while the app rechecks status and workspace access.
+  Show one short sync status above the editor. Put sessions uploaded before
+  sessions left. Use a lower bound for remaining work while discovery runs.
+  Show exact remaining counts and bytes only when the worker supplies them.
+  Show `Up to date` only after the worker reports complete coverage and no
+  remaining work. Offer a retry when the first read or a refresh fails. Keep
+  the upload switch separate from folder consent.
+  Show the switch only after approval and when it can change the setting.
+  Keep refresh, sync and folder actions in place during a background read.
+  Disable **Sync now** and label it **Syncing..** during both automatic and
+  manual syncs. Keep manual check results below the live status.
 - **CLI settings pane** — present the CLI as an internal runtime managed by antiburn.
   Add the purpose-led pane description: “Helps antiburn share check findings with
   your coding agents.” The card explains automatic management by antiburn.
@@ -2131,125 +2098,73 @@ The previews and footers keep their existing live announcements.
 These layouts are for development builds. Antiburn Cloud is not live, and public
 builds keep it disabled. The public Cloud page is a [waiting-list signup](https://antiburn.com/cloud/).
 
-The separate Cloud setup uses the onboarding semantic palette, existing control and
-popover radii, and existing motion durations. The badge reserves the desktop title
-bar area. The centered handoff and identity cards lead to an in-memory folder
-selection and truthful sync and local tools status. Reduced motion removes entrances.
-Explicit failures use `text-system-red-text` for the failure message or outcome label.
-Loading, cancellation, and feature availability keep neutral text. The folder footer
-keeps counts neutral. The initial folder check has one inline live status with a decorative
-shimmer. Later pages use the inline loading row and footer fallback.
-Folder row and card geometry is local to `src/onboarding/cloud.css`; no data or
-authentication state comes from the teaching iframe.
+Cloud setup uses the onboarding palette, controls, and motion tokens. The
+handoff and identity screens keep local completion available. After sign-in,
+**Continue to folders** checks workspace access before opening the editor.
+Keep the identity screen and the same action if the check fails. Explicit
+failures use `text-system-red-text`. Loading and cancellation use neutral text.
+
+The folder editor displays Added and Suggested folders. Suggestions do not
+approve uploads. The user can choose a workspace, resolve folder access, or
+remove a folder. Back keeps unconfirmed choices in memory for the current grant.
+**Start syncing** confirms those choices. The editor opens completion when the
+save succeeds, without waiting for an upload. Report worker status in Settings.
 
 Cloud completion uses the 360/180/80 baseline layout, 600px prompt container,
-20px card gap, promotion radius, and staged copy/status/card/character motion.
-The prompt stage can shrink when narrow layouts need more footer height. Tool
-status, failure recovery text, and Done stay fully visible.
-The full question occupies its final layout and has one accessible label.
-`--shadow-cloud-prompt` is `0 2px 4px rgb(0 0 0 / 0.04), 0 10px 24px -6px rgb(0 0 0 / 0.12)` in Light and
-`0 2px 5px rgb(0 0 0 / 0.16), 0 12px 26px -6px rgb(0 0 0 / 0.3)` in Dark.
-Folder destination pickers show the team name without a prefix. A team named Personal
-uses a “(Team)” suffix to distinguish it from the personal workspace. Long selected
-names truncate on one line and retain their full names in the option and tooltip.
-Settings shows a plain checking label in the destination column until the first result.
-A verified or saved picker keeps its label during a recheck. Local-only rows provide a
-reason on hover and keyboard focus.
-In onboarding, a folder that awaits another check keeps its destination picker
-editable. The folder byline shows verification status. Start waits for selected
-folders to pass verification. If the verified folder paths change, show a prompt
-to choose again. Show a status in place of the picker when a folder is unavailable.
-The folder footer has no separator. Hidden windows pause Cloud entrances;
-reduced motion shows all text immediately.
+20px card gap, promotion radius, and staged copy, status, card and character
+motion. The stage can shrink at narrow widths so the local tools status and
+**Done** stay visible. The full question occupies its final layout and has one
+accessible label. Hidden windows pause entrances. Reduced motion shows the text
+immediately. `--shadow-cloud-prompt` is `0 2px 4px rgb(0 0 0 / 0.04), 0 10px 24px -6px rgb(0 0 0 / 0.12)`
+in Light and `0 2px 5px rgb(0 0 0 / 0.16), 0 12px 26px -6px rgb(0 0 0 / 0.3)` in Dark.
 
-When local sessions point to folders that need macOS access, show “More folders
-need access” after the project rows in the same scroll area. Group actions by
-protected location. Use a small lock icon, muted copy, and text buttons. Hide
-the section when no session folder needs access. A saved denial shows a
-System Settings link and an explicit access recheck for that location.
-Keep the footer in place during permission requests and folder rechecks.
-
-Cloud completion uses a 6px green dot in a 10px icon column and an 8px text gap.
-Active background sync pulses opacity from 1 to 0.4 with
-`--cloud-sync-pulse-duration`; hidden windows pause it and reduced motion disables
-it. The inactive dot uses onboarding-muted. Terminal sync states do not pulse.
-The completion heading and footer report the observed sync state, not upload
-acceptance. A green 12px tick marks a verified CLI installation. A skill
-conflict or a terminal PATH issue does not remove the tick. When setup is
-pending or the status check is inconclusive, show the same tick with
-"Ready to continue". Reserve repair guidance for a confirmed CLI problem.
-The user can open CLI settings or select Done.
-
-Grouped Cloud folder rows use a 72px minimum height, 16px folder icon, session
-count, and a switch. Onboarding selects new groups by default. Its list fills the available height and
-scrolls above pinned actions. It has no per-row remove button or Not now footer
-action. Desktop counts use known repository metadata; unavailable counts are
-explicit. Start syncing moves directly to completion without waiting for
-acceptance. Done stays available during background preparation, submission and
-reconciliation; no separate sync or recovery screen is shown.
-
-Project selection uses one row and one selection control per desktop project group.
-The row shows its name, main path, distinct-session count, and worktree count.
-The main path and counts share one plain metadata line aligned with the title.
-Rows have no chevrons, expansion controls, or hidden member lists. Only the trusted
-current home prefix becomes "~" for display; approval keeps exact raw paths.
-Desktop evidence owns
-grouping and recorded project/CWD paths, including CWD changes during a session;
-provider database paths and file paths in tool calls are not project membership.
-Desktop captures preserve the provider's native session format, such as Claude JSONL.
-New onboarding groups show as selected without saving that default. Start requires
-separate full-content confirmation for the selected groups. Exact-folder approval
-does not extend to a later worktree outside the approved folders. Repository
-approval can cover later checkouts when Desktop verifies the same Git origin.
-Counts and display order do not change the selection.
-
-Start saves confirmed group choices, including exclusions, with the desktop sync
-policy. Unconfirmed onboarding edits stay in memory. Restoring these choices never uses
-provider-file preferences or grants access to new paths. A policy without saved
-choice history requires one review before the user updates it.
-
-Project discovery reads one bounded page at a time. "Load more folders" adds the
-next page without saving defaults or granting approval. Start approves the
-selected repositories and exact folders for confirmed, supported session sources.
-For exact-folder approval, this includes only the displayed selected paths.
-Other agents can appear as folder suggestions without upload support. Settings
-uses automatic provider discovery without source pickers. The Upload sessions
-switch pauses or resumes the saved ongoing policy; the old local upload preference
-does not grant consent. Settings shows brief current failures and their recovery
-actions. Partial or paged empty discovery does not become a complete empty
-result. Folder content can scroll without moving the completion action out of
-the footer.
-
-The folder list does not shrink to make room for consent paragraphs. A short
-subtitle states full-session scope. The account and destination share a compact
-chip; the selected group count sits above the list. Back, underlined Continue
-locally, and Start syncing are the folder footer's only content.
-Normal Settings shows the account, folder choices, and a short sync status.
-Show workspace names when they distinguish active destinations, not as a
-separate Personal status section. After sign-in, onboarding waits for
-**Continue to folders** and checks current destinations before showing folder
-choices. Keep the signed-in screen and the same action if the check fails.
-Do not show old remote sign-out warnings.
-The folder footer has one primary action: **Start syncing** for the first
-approval and **Sync now** after approval. A failure can change the action in
-place to **Try again**, **Review folders**, or **Check Cloud**. Do not add a
-second button for the same step. Show an upload switch only when it can pause
-or resume uploads.
-Use the Cloud folder settings rules above for initial skeletons, independent
-session and transfer progress, and the disabled **Syncing** action. Keep folder
-switches and workspace dropdowns in place while they are disabled.
-Keep repository approval in the same folder picker. Use one short scope note
-for pending Git choices. Do not add separate worktree or migration controls.
-The folder list shows existing directories. Keep exact saved rules that are
-not in that list removable under **Manage other saved folders**.
-With Personal only, folder switches reflect saved permission. Turning a saved
-switch off applies immediately. Add folders with the primary sync action.
-With Personal and Team, keep a workspace dropdown for folders that can change
-destination. Use the same primary action to apply the change. An explicit
-global pause remains in effect after folder changes.
-Read and upload failures use an inline alert with a recovery action when available.
+A green 12px tick marks a verified CLI installation. A skill conflict or a
+terminal PATH issue does not remove the tick. If setup is pending or the check
+is inconclusive, show the same tick with **Ready to continue**. Show repair
+guidance for a confirmed CLI problem. The user can open CLI settings or select
+**Done**.
 
 The Cloud sign-in card uses an 88px app image, symmetric 36px vertical padding, and an 18px reserved status line to match the prototype. Auth handoff has the prototype footer separator; Learn more keeps its approved plain footer. Identity uses a circular 64px image and a 24px green badge with a 3px paper border and contrasting action ink.
+
+### Folder sync editor
+
+The folder editor uses `src/onboarding/folder-sync-step.css`. **Add folder**
+opens the platform folder picker. The standalone debug preview uses the same
+editor with synthetic access and save outcomes.
+
+Keep the heading and 80px minimum footer pinned around one scroll region for
+Added and Suggested. Use type-title-3 for the Suggested heading. Use 39px horizontal
+body insets, an 8px heading gap, a 26px section gap, a bottom-only fade, and a stable
+scrollbar gutter. Rows have a 44px minimum height, 22px indentation per level, an
+8px trailing inset, a 20px folder glyph and a 12px identity gap. Reserve the
+privacy, workspace and removal columns as labels wrap. Center the disclosure
+chevron vertically with the folder icon even when the metadata wraps. Disclosure
+and removal targets measure 40px. Fine-pointer hover fills measure 16px by 24px
+for disclosure and 24px square for removal. Suggested Add has a 40px target and
+28px hover fill.
+
+Settings uses a 12px gap between the folder list and suggestions. Long paths
+use an ellipsis and show the full label on hover. Counts stay together as they
+wrap. Below a 420px list width, move actions below the name and stop adding
+indent after the second level. Keep the upload status on the left under the
+switch and align **Sync now** with the right edge. Show the linked worktree
+count as text on the primary checkout.
+
+Workspace controls use Personal and the supplied Team label. The workspace menu
+mixes onboarding paper with 6% onboarding ink for its surface and uses accent-fill
+for the highlighted item. Menu items reserve the same leading glyph, label and
+trailing check columns in every state. The fine-pointer menu reveal uses
+duration-fast and ease-out-quart to scale from
+the trigger and fade in. Closing, keyboard opening and reduced-motion opening
+are immediate. Explicit Team assignments show a separate privacy tooltip.
+Organization badges explain repository ownership. Blocked folders retain a
+Resolve access action and removal control. Parent removal with explicit
+descendants offers Remove all or Keep all subfolders in one native dialog.
+
+Pointer disclosure uses duration-medium and ease-out-quart for linked height,
+opacity and chevron transitions. Keyboard reveals and dialogs are immediate.
+Button presses use duration-fast and a 0.96 scale. Reduced motion removes these
+transitions and scaling. Keep collapsed content inert and maintain visible focus.
 
 ## Session sources
 

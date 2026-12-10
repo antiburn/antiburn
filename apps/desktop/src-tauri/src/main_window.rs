@@ -1075,8 +1075,9 @@ pub(crate) fn sample_payloads_with_keys_from_store(
             let record = records
                 .remove(&sample_key(sample))
                 .ok_or("session metadata is unavailable")?;
-            let activity = crate::commands::activity_entry(store, repositories, record, now_epoch)
-                .map_err(|error| error.to_string())?;
+            let activity =
+                crate::commands::activity_entry(store, repositories, record, None, now_epoch)
+                    .map_err(|error| error.to_string())?;
             let navigation_handle = match sample.incarnation {
                 Some(incarnation) => state.issue_sample_handle_for_incarnation(
                     sample.agent.clone(),
@@ -2292,6 +2293,7 @@ mod tests {
             title_source: None,
             cwd: None,
             recorded_cwd: Some(String::new()),
+            project_root: None,
             surface: "cli".to_owned(),
             updated_at_epoch: Some(1),
             activity_cursor: String::new(),
@@ -2930,6 +2932,7 @@ mod tests {
                 title_source: Some("explicit".to_owned()),
                 cwd: Some("/synthetic/demo".to_owned()),
                 recorded_cwd: Some(String::new()),
+                project_root: None,
                 surface: "cli".to_owned(),
                 updated_at_epoch: Some(10),
                 activity_cursor: String::new(),
@@ -3102,6 +3105,7 @@ mod tests {
             title_source: None,
             cwd: None,
             recorded_cwd: Some(String::new()),
+            project_root: None,
             surface: "cli".into(),
             updated_at_epoch: Some(1),
             activity_cursor: "first".into(),

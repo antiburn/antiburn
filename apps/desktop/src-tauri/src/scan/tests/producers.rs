@@ -35,6 +35,8 @@ fn admission_writer(store: &Store, now: i64) -> IncrementalAdmission<'_> {
         error: None,
         outcomes: std::collections::HashMap::new(),
         list_changed: false,
+        #[cfg(feature = "cloud")]
+        folder_counts_dirty: false,
     }
 }
 
@@ -83,7 +85,6 @@ async fn describe_admitted(
     logs: Vec<SessionLog>,
     home: &std::path::Path,
     now: i64,
-    include_non_repo_folders: bool,
 ) -> (Described, Vec<Observation>, bool) {
     let previous = store.session_records().unwrap();
     let ignored = HashSet::new();
@@ -96,7 +97,6 @@ async fn describe_admitted(
             ignored: &ignored,
             previous_records: &previous,
             precomputed: &precomputed,
-            include_non_repo_folders,
             probe_app: None,
             incremental: Some(&mut writer),
         },
@@ -143,7 +143,6 @@ async fn admission_reports_follow_real_new_unchanged_and_appended_sources() {
         vec![log(AgentKind::Claude, path.clone(), 1_800_000_000)],
         home.path(),
         fixture_now(),
-        true,
     )
     .await;
     assert_eq!(first.records.len(), 1);
@@ -168,7 +167,6 @@ async fn admission_reports_follow_real_new_unchanged_and_appended_sources() {
         vec![log(AgentKind::Claude, path.clone(), 1_800_000_000)],
         home.path(),
         fixture_now(),
-        true,
     )
     .await;
     assert_eq!(second.records.len(), 1);
@@ -187,7 +185,6 @@ async fn admission_reports_follow_real_new_unchanged_and_appended_sources() {
         vec![log(AgentKind::Claude, path, 1_800_000_100)],
         home.path(),
         fixture_now() + 240,
-        true,
     )
     .await;
     assert_eq!(third.records.len(), 1);
@@ -259,7 +256,6 @@ async fn admission_reports_only_successful_rejected_deletions_with_store_evidenc
             vec![log(AgentKind::Claude, path.clone(), 1_800_000_050)],
             home.path(),
             1_800_000_050,
-            true,
         )
         .await;
         assert_eq!(described.rejected.len(), 1);
@@ -300,7 +296,6 @@ async fn assert_parsed_file_identity_is_admitted(
         vec![log(AgentKind::Claude, path.clone(), 1_800_000_000)],
         home,
         fixture_now(),
-        true,
     )
     .await;
     assert_eq!(described.records.len(), 1);
@@ -332,7 +327,6 @@ async fn assert_parsed_file_identity_is_admitted(
         vec![log(AgentKind::Claude, path, 1_800_000_000)],
         home,
         fixture_now(),
-        true,
     )
     .await;
     assert_eq!(unchanged.records, described.records);
@@ -366,8 +360,16 @@ async fn admission_uses_the_parsed_file_session_id_without_a_recoverable_filenam
     // stems always supply a fallback ID, even when no vendor ID is present.
     source.source = SessionSource::File(PathBuf::from(std::path::MAIN_SEPARATOR_STR));
     assert_eq!(recovered_id(&source), None);
-    let outcome =
-        describe_one_with_activity(source.clone(), home.path(), None, None, None, Some(read)).await;
+    let outcome = describe_one_with_activity(
+        source.clone(),
+        home.path(),
+        None,
+        None,
+        None,
+        Some(read),
+        None,
+    )
+    .await;
     let DescribeOutcome::Session(row) = outcome else {
         panic!("the cached read supplies the parsed session identity")
     };
@@ -401,7 +403,6 @@ async fn admission_detects_a_new_identity_behind_a_reused_label() {
         vec![log(AgentKind::Claude, path, 1_800_000_000)],
         home.path(),
         fixture_now(),
-        true,
     )
     .await;
     assert_eq!(described.records.len(), 1);
@@ -505,7 +506,7 @@ async fn admission_latest_rejection_replaces_an_accepted_attempt() {
 
     let guard =
         session_write_guard(&store, &admission_log(&row), &row.key, writer.write_fence).unwrap();
-    assert!(writer.delete_rejected(&guard, &row.key).await);
+    assert!(writer.delete_rejected(&guard, &row.key, None).await);
     assert!(matches!(
         writer.outcomes.get(&row.key),
         Some(AttemptOutcome::Rejected)
@@ -551,7 +552,7 @@ async fn admission_latest_acceptance_replaces_a_rejected_attempt() {
     let mut writer = admission_writer(&store, 1_001);
     let guard =
         session_write_guard(&store, &admission_log(&row), &row.key, writer.write_fence).unwrap();
-    assert!(writer.delete_rejected(&guard, &row.key).await);
+    assert!(writer.delete_rejected(&guard, &row.key, None).await);
     assert!(matches!(
         writer.outcomes.get(&row.key),
         Some(AttemptOutcome::Rejected)
@@ -750,7 +751,7 @@ async fn admission_rejects_delete_clear_and_policy_races_without_reports() {
             "{mutation} commit must fail the pass"
         );
         assert!(
-            !writer.delete_rejected(&guard, &row.key).await,
+            !writer.delete_rejected(&guard, &row.key, None).await,
             "{mutation}"
         );
         assert!(
@@ -784,7 +785,7 @@ async fn admission_rejects_a_stale_physical_source_without_reports() {
     let mut stale = row.clone();
     stale.source_label = "/tmp/rebound.jsonl".into();
     assert!(!writer.commit(&old, &stale, true).await);
-    assert!(!writer.delete_rejected(&old, &row.key).await);
+    assert!(!writer.delete_rejected(&old, &row.key, None).await);
     assert!(
         writer.finish().is_err(),
         "a stale final attempt must fail the pass"

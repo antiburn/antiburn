@@ -9,8 +9,9 @@ attachment files, or download URLs. See [desktop capture](capture.md) for consen
 private spooling, fixed chunks, and saved retries, and
 [SQLite native format](sqlite-native.md) for the row stream.
 
-The explicit non-default `cloud` feature enables this library path. Capture is
-Unix-only. The library has no network client and does not enable desktop uploads.
+The explicit non-default `cloud` feature enables this library path on Unix and
+Windows. The library has no network client. Windows Desktop capture remains
+unavailable.
 
 ## Source selection
 
@@ -26,8 +27,10 @@ an error, not a complete-looking partial list.
 
 Native keys contain `opencode`, the database filename, and the exact session ID.
 Filename and ID components use unpadded URL-safe base64 to prevent ambiguous path
-separators. The host adds its stable account and authorized-root scope. The
-database file's inode is an admission fence, not a logical session key.
+separators. Desktop adds an account and store scope that binds the authorized
+database path to its file identity and birth time. Ordinary WAL writes keep the
+same scope. A replacement database or a saved path-only scope needs new review.
+Desktop keeps existing capture records and receipts.
 
 Discovery and capture are synchronous blocking operations. Hosts must run them
 on bounded blocking workers, not UI or async runtime threads. A saved desktop-host
@@ -54,9 +57,9 @@ current project permission before new capture. Capture freezes that approved roo
 policy and checks it in the native export snapshot, after reservation. A changed
 directory still matches when it remains in an approved folder tree. An unknown
 or nonmatching CWD cannot publish an uploadable capture.
-The native stream still contains the full selected session, including stored
-content that names files outside the selected folder. Selection does not change
-SQLite types, native bytes, stream versions, or saved retry bytes.
+The native stream contains the selected session's supported rows, including
+stored content that names files outside the selected folder. Folder selection
+does not change SQLite types, native bytes, stream versions, or saved retry bytes.
 
 Local metadata reads are separate from full capture and ongoing upload consent.
 An authorized local Claude metadata scan can read bounded transcript content
@@ -76,9 +79,14 @@ Known optional tables enter capture when present and valid. Absence is different
 from a present malformed table. Unknown record kinds and unknown JSON fields
 remain opaque source; their text is not parsed and reserialized.
 
-Unknown session-linked tables stop capture with `UnsupportedSource`. Detection
-uses schema names, apparent ownership columns, and declared links into known
-source tables. Detection does not grant permission to export those tables.
+Discovery and capture skip unrecognized tables within the schema limits.
+They do not read or export rows from those tables, even when a column or
+foreign key links to the selected session. Capture logs one warning per process
+without table names, paths, or row values. Supported tables still require valid
+schema and ownership proof. A capture can publish the supported rows while
+unrecognized tables remain local. The capture does not claim a complete copy
+of the database or identify excluded tables in the uploaded metadata.
+
 Schedules, the verified `automation` layout, and retained V1 `session`,
 `message`, and `part` tables are explicit exclusions. Capture never falls back
 to them. An automation stores independent scheduler state. Its optional
@@ -216,8 +224,8 @@ transaction for schema, relationships, ownership, dependencies, and values.
 All BLOB handles, the transaction, and the connection close before export
 returns to spool publication or transfer.
 
-Retained directory handles and recorded device/inode identity pin the source
-path. Metadata checks use no-follow directory-relative lookups without opening
+On Unix, retained directory handles and recorded device and inode identity pin
+the source path. Metadata checks use no-follow directory-relative lookups without opening
 the database or its sidecars. Closing a raw database or SHM descriptor could
 clear SQLite's process-wide POSIX locks, including another host connection's
 locks. The provider therefore retains directory handles only.
@@ -233,6 +241,18 @@ remain outside that capture. Read-only WAL access can involve shared-memory
 coordination; it is not a promise of zero filesystem activity. Capture never
 uses `immutable=1`, changes journal mode, checkpoints, migrates, repairs, attaches
 databases, enables extensions, or executes source DDL.
+
+The Windows capture library accepts fixed local drive paths. It verifies the
+main database filename before it derives sidecar names and rejects short-name
+aliases. It denies replacement of the directory chain and admitted files during
+a read. A sharing conflict defers the read.
+
+The bundled SQLite adapter opens existing files without following reparse points.
+It checks the database, open journal, and shared-memory handles against their
+admitted file IDs. It does not create Windows sidecars. A checkpointed WAL-mode
+database with no sidecars can qualify when the library can block writers during
+the read. A live WAL that needs shared-memory initialization cannot qualify
+until the producer prepares it. Desktop capture on Windows remains unavailable.
 
 | Bound | Limit |
 | --- | --- |
@@ -307,6 +327,11 @@ about every historical producer.
   The [six-route fixture](../../fixtures/cloud/six-routes/README.md) covers a
   populated catalog, selected inbox rows, and a parent outside the approved
   folder.
+- OpenCode `v2.4.6`, commit
+  [`9f376361`](https://github.com/anomalyco/opencode/tree/9f37636147b5426080bb14cac524cca7ca71f116):
+  the [published schema](https://github.com/anomalyco/opencode/blob/9f37636147b5426080bb14cac524cca7ca71f116/packages/core/src/database/schema.gen.ts#L40-L125)
+  adds an artifact publishing catalog and three Code Mode REPL tables.
+  Capture skips these tables under the same rule as other unrecognized tables.
 
 Focused checks:
 

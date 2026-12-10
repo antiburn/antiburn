@@ -17,6 +17,7 @@ type Surface =
   | "icons"
   | "onboarding"
   | "cloud"
+  | "folder-sync"
 
 const SURFACES: readonly Surface[] = [
   "main",
@@ -29,6 +30,7 @@ const SURFACES: readonly Surface[] = [
   "icons",
   "onboarding",
   "cloud",
+  "folder-sync",
 ]
 
 function querySurface(): Surface {
@@ -66,6 +68,14 @@ function configureDocument(): void {
 
 async function loadSurface(surface: Surface): Promise<ComponentType> {
   switch (surface) {
+    case "folder-sync": {
+      const { CloudFolderSyncPreview } =
+        await import("../../src/onboarding/CloudFolderSyncPreview")
+      const requested = new URLSearchParams(window.location.search).get("state")
+      return function FolderSyncFixture() {
+        return <CloudFolderSyncPreview scenario={requested} />
+      }
+    }
     case "cloud":
       return (await import("./CloudFixture")).CloudFixture
     case "onboarding":

@@ -21,13 +21,6 @@ async fn cloud_changes_wait_off_thread_and_reads_can_finish_first() {
             .await
     });
     start.await.unwrap();
-    assert_eq!(
-        changes
-            .try_run::<(), _>(|| panic!("the sync worker is still running"))
-            .await
-            .unwrap(),
-        None
-    );
     let second = tokio::spawn(async move { changes.run(|| Ok("saved")).await });
     assert_eq!(reads.run(|| Ok("read")).await.unwrap(), "read");
     assert!(!second.is_finished());
@@ -70,16 +63,13 @@ async fn cloud_lazy_sqlite_setup_runs_off_runtime_and_retries_failed_initializat
             let store = crate::store::Store::open_in_memory(directory.path()).unwrap();
             let ready = AtomicBool::new(false);
             assert!(store.cloud_draft("account", "personal").is_err());
-            store
-                .lock()
-                .execute_batch("CREATE TABLE cloud_sync_job (invalid INTEGER);")
-                .unwrap();
+            store.lock().execute_batch("PRAGMA query_only=ON;").unwrap();
             assert!(super::super::ensure_cloud_setup(&ready, &store).is_err());
             assert!(!ready.load(Ordering::Acquire));
             assert!(store.cloud_draft("account", "personal").is_err());
             store
                 .lock()
-                .execute_batch("DROP TABLE cloud_sync_job;")
+                .execute_batch("PRAGMA query_only=OFF;")
                 .unwrap();
             super::super::ensure_cloud_setup(&ready, &store)?;
             assert!(ready.load(Ordering::Acquire));

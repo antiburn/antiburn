@@ -28,24 +28,6 @@ fn cloud_reports_browser_return_before_exchanging_the_code() {
 }
 
 #[test]
-fn cloud_source_preferences_keep_legacy_shapes_and_reject_unknown_providers() {
-    let raw = r#"{"path":"/Example/claude/projects/project","selected":true}"#;
-    let legacy: Folder = serde_json::from_str(raw).unwrap();
-    assert!(legacy.source_kind.is_claude());
-    assert_eq!(serde_json::to_string(&legacy).unwrap(), raw);
-    let database: Folder = serde_json::from_str(
-        r#"{"path":"/Example/opencode/opencode.db","selected":true,"sourceKind":"opencode_sqlite_v2"}"#
-    ).unwrap();
-    assert_eq!(database.source_kind, SourceKind::OpenCodeSqliteV2);
-    assert!(
-        serde_json::from_str::<Folder>(
-            r#"{"path":"/Example/source","selected":false,"sourceKind":"unknown"}"#
-        )
-        .is_err()
-    );
-}
-
-#[test]
 fn cloud_startup_and_onboarding_prereads_use_the_worker_boundary() {
     let source = include_str!("mod.rs");
     let setup = source
@@ -86,8 +68,10 @@ fn cloud_startup_and_onboarding_prereads_use_the_worker_boundary() {
         .unwrap()
         .0;
     assert!(onboarding.contains(
-        "if let Ok(true) = crate::cloud::onboarding_requires_cancel(app.clone(), state).await"
+        "if let Ok(Some(attempt)) = crate::cloud::onboarding_requires_cancel(app.clone(), state).await"
     ));
+    assert!(onboarding.contains("crate::cloud::cancel_onboarding_browser(app.clone(), attempt)"));
+    assert!(!preread.contains("engine.try_lock()"));
     assert!(!onboarding.contains("onboarding_requires_cancel(app.clone(), state).await?"));
     assert!(!onboarding.contains(".onboarding_state()"));
 }
@@ -102,7 +86,7 @@ fn cloud_snapshot_fences_account_changes_after_blocking_store_reads() {
         .split_once("\n}")
         .unwrap()
         .0;
-    let read = snapshot.find(".cloud_sync_policy_for_origins(").unwrap();
+    let read = snapshot.find("match draft(app, session)").unwrap();
     let fence = snapshot.find("let current = current();").unwrap();
     let identity = snapshot.find("identity: session.map(").unwrap();
     assert!(read < fence && fence < identity);
@@ -434,7 +418,7 @@ fn engine(directory: &Path, vault: Arc<MemoryVault>, transport: Arc<FakeTranspor
 }
 
 #[test]
-fn folder_listing_authority_ends_with_the_access_token() {
+fn cached_account_access_ends_with_the_access_token() {
     let mut fixture = Fixture::new();
     let clock = Arc::new(std::sync::atomic::AtomicI64::new(100));
     let engine_clock = clock.clone();
@@ -445,10 +429,10 @@ fn folder_listing_authority_ends_with_the_access_token() {
     )
     .with_clock(move || engine_clock.load(Ordering::Acquire));
     fixture.sign_in();
-    let expires_at = fixture.engine.listing_expiry().unwrap();
-    assert!(expires_at < fixture.engine.session().unwrap().expires_at);
-    clock.store(expires_at, Ordering::Release);
-    assert!(fixture.engine.listing_expiry().is_none());
+    let session = fixture.engine.session().unwrap();
+    assert!(session.access_expires_at < session.expires_at);
+    clock.store(session.access_expires_at, Ordering::Release);
+    assert!(fixture.engine.session().is_none());
 }
 
 struct Fixture {
@@ -2097,6 +2081,18 @@ fn interrupted_state_write_leaves_the_committed_generation_in_control() {
     let mut guard = store.lock().unwrap();
     let committed = guard.replace(state::Phase::Pending).unwrap();
     let temporary = profile.path().join("cloud/auth/state.tmp");
+    #[cfg(windows)]
+    {
+        use antiburn_cloud_capture::windows::PrivateDirectory;
+        use std::io::Write;
+
+        let auth = PrivateDirectory::open_auth(profile.path()).unwrap();
+        auth.file("state.tmp", true)
+            .unwrap()
+            .write_all(b"partial replacement")
+            .unwrap();
+    }
+    #[cfg(not(windows))]
     std::fs::write(&temporary, b"partial replacement").unwrap();
     drop(guard);
     drop(store);
@@ -2181,7 +2177,7 @@ fn cloud_snapshot_includes_grant_identifier_without_credentials() {
         access_update_available: false,
         access_update: None,
         capture_enabled: true,
-        sync_enabled: false,
+        folder_sync_version: 1,
         status: AuthStatus::SignedIn,
         identity: Some(Identity::from(&session())),
         expires_at: None,

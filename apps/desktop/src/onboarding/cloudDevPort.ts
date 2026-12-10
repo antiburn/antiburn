@@ -1,14 +1,18 @@
-/** Isolated preview data and timers. This module never uses desktop credentials or source I/O. */
+/** Simulated Cloud onboarding. This port never reads credentials or local source files. */
+import { open } from "@tauri-apps/plugin-dialog"
 import avatar from "../assets/cloud-dev-avatar.jpg"
 import {
   emptyCloudSnapshot,
   type CloudPort,
   type CloudSnapshot,
   type CloudStatus,
-  type CloudOngoingStatus,
-  type DesktopCloudProjectGroup,
 } from "../lib/cloud"
-/** Closed desktop-menu scenarios; unknown values must not select a preview. */
+import type { CloudFolderSyncSnapshot, CloudFolderSyncStatus } from "../lib/cloudFolderSync"
+import { mergePickedFolders } from "./folderSyncCatalog"
+import { createFolderSyncFixture, personalWorkspaceId } from "./folderSyncFixtures"
+import { inspectPreviewFolder } from "./folderSyncPicker"
+
+/** Closed desktop menu scenarios. */
 export const cloudDevScenarios = [
   "walkthrough",
   "marketing",
@@ -30,240 +34,205 @@ export const cloudDevScenarios = [
   "complete-unavailable",
   "complete-failed",
 ] as const
-/** One synthetic scenario, not a service response or desktop account state. */
 export type CloudDevScenario = (typeof cloudDevScenarios)[number]
-/** Validate desktop preview selection before reading it as a scenario. */
+
+/** Reject unknown preview names. */
 export function isCloudDevScenario(value: unknown): value is CloudDevScenario {
   return typeof value === "string" && cloudDevScenarios.some((scenario) => scenario === value)
 }
-/** Create a separate in-memory preview. The last observer stops its timers. */
-export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
+
+/** Use isolated synthetic account and folder state for each preview. */
+export function createCloudDevPort(
+  scenario: CloudDevScenario,
+  pickFolder = () => open({ title: "Choose a folder", directory: true, multiple: false }),
+): CloudPort {
   const completion = scenario.startsWith("complete-")
   const signedIn =
     completion || ["identity", "folders", "empty", "unavailable"].includes(scenario)
   const identity = { id: "cloud-dev-account", login: "example", avatarUrl: avatar }
+  const grant = {
+    grantId: "cloud-dev-grant",
+    grantExpiresAt: 10_000,
+    destination: { id: personalWorkspaceId, name: "Personal", kind: "personal" as const },
+  }
   let value: CloudSnapshot = {
     ...emptyCloudSnapshot,
     authEnabled: scenario !== "marketing",
-    syncEnabled: completion,
-    captureEnabled: !["unavailable", "marketing"].includes(scenario),
     status: signedIn
       ? "signed_in"
       : ["walkthrough", "auth", "marketing"].includes(scenario)
         ? "idle"
         : (scenario as CloudStatus),
-    identity: signedIn ? identity : null,
-    grantId: signedIn ? "cloud-dev-grant" : null,
-    grantExpiresAt: signedIn ? 10_000 : null,
-    destination: {
-      id: "cloud-dev-personal",
-      name: "Example personal workspace",
-      kind: "personal",
-    },
+    ...(signedIn && { identity, ...grant }),
     draft: {
       screen: completion
         ? "complete"
-        : signedIn
-          ? scenario === "identity"
-            ? "identity"
-            : "folders"
-          : "handoff",
-      folders: [],
+        : scenario === "identity"
+          ? "identity"
+          : signedIn
+            ? "folders"
+            : "handoff",
     },
   }
-  const listeners = new Set<(snapshot: CloudSnapshot) => void>()
-  const syncListeners = new Set<(status: CloudOngoingStatus) => void>()
-  const groups: DesktopCloudProjectGroup[] =
-    scenario === "empty"
-      ? []
-      : [
-          ["Studio", 128],
-          ["Website", 64],
-        ].map(([name, count]) => ({
-          id: `cloud-dev-${name}`,
-          environment: "native",
-          path: `/Example/${name}`,
-          label: String(name),
-          folderPaths: [`/Example/${name}`],
-          worktreeCount: 0,
-          agents: ["claude"],
-          sessionCount: Number(count),
-          captureSessionCount: Number(count),
-          captureSupported: true,
-          groupingComplete: true,
-          projects: [
-            {
-              sourceKind: "claude_jsonl",
-              sourcePath: `/Example/Sources/${name}`,
-              projectPath: `/Example/${name}`,
-            },
-          ],
-        }))
-  let devicePreference: boolean | undefined
-  let ongoing: CloudOngoingStatus = {
-    storageKnown: completion,
-    status: completion ? "ready" : "consent_required",
-    accountId: identity.id,
-    destinationId: "cloud-dev-personal",
-    consentVersion: completion ? "desktop-project-sync-v1" : null,
-    policyRevision: "preview-policy",
-    deviceUploadEnabled: completion,
+  const fixture = createFolderSyncFixture("empty")
+  let folders: CloudFolderSyncSnapshot = {
+    sequence: 0,
+    revision: "0:preview",
+    inputs:
+      scenario === "empty"
+        ? { ...fixture.inputs, folders: [], suggestionIds: [] }
+        : fixture.inputs,
+    saved: { ...fixture.seed, reviewedIds: [] },
+    needsApprovalIds: [],
+    availability: scenario === "unavailable" ? "capture-unavailable" : "ready",
+    workspaceCount: fixture.inputs.workspaces.length,
+  }
+  let status: CloudFolderSyncStatus = {
+    sequence: 0,
+    savedRevision: 0,
     paused: false,
-    selectedSources: completion
-      ? groups.flatMap((group) =>
-          group.projects.map((project) => ({
-            sourceKind: project.sourceKind,
-            path: project.sourcePath,
-          })),
-        )
-      : [],
-    projects: completion ? groups.flatMap((group) => group.projects) : [],
-    projectChoices: completion
-      ? Object.fromEntries(groups.map((group) => [group.id, true]))
-      : {},
-    queuedCount: 0,
-    interruptedCount: 0,
-    fencedCount: 0,
-    acceptedCount: 0,
-    suppressedCount: 0,
-    progress: {
-      negotiated: false,
-      totalCompressedBytes: 0,
-      requiredTransferBytes: 0,
-      reusedBytes: 0,
-      confirmedUploadBytes: 0,
-    },
+    hasApprovals: false,
+    workerReady: scenario !== "unavailable",
+    deviceAccess: true,
+    coverageComplete: false,
+    coveragePending: false,
+    coverageGaps: [],
+    syncing: false,
+    discovering: false,
+    preparing: false,
+    waitingForCloud: false,
+    sessionsUploaded: 0,
+    uploading: 0,
+    lastCheckedAt: null,
+    check: null,
+    sessionsLeft: 0,
+    measuredBytesLeft: null,
+    bytesComplete: false,
+    onboardingComplete: completion,
   }
-  const timers = new Set<ReturnType<typeof setTimeout>>()
-  const clear = () => {
-    timers.forEach(clearTimeout)
-    timers.clear()
+  const accountListeners = new Set<(snapshot: CloudSnapshot) => void>()
+  const folderListeners = new Set<() => void>()
+  const statusListeners = new Set<() => void>()
+  let approval: ReturnType<typeof setTimeout> | undefined
+  const updateFolders = (patch: Partial<CloudFolderSyncSnapshot>) => {
+    folders = { ...folders, ...patch, sequence: folders.sequence + 1 }
+    folderListeners.forEach((listener) => listener())
+    return folders
   }
-  const publish = () => listeners.forEach((listener) => listener(value))
-  const publishSync = () => syncListeners.forEach((listener) => listener(ongoing))
-  const later = (action: () => void, delay: number) => {
-    const timer = setTimeout(() => {
-      timers.delete(timer)
-      action()
-    }, delay)
-    timers.add(timer)
+  const updateStatus = (patch: Partial<CloudFolderSyncStatus>) => {
+    status = { ...status, ...patch, sequence: status.sequence + 1 }
+    statusListeners.forEach((listener) => listener())
   }
-  const ongoingProgress = () => {
-    later(() => {
-      ongoing = { ...ongoing, status: "syncing", queuedCount: 2 }
-      publishSync()
-    }, 1500)
-    if (scenario !== "walkthrough")
-      later(() => {
-        ongoing = { ...ongoing, status: "ready", queuedCount: 0, acceptedCount: 2 }
-        publishSync()
-      }, 3500)
-  }
+
   return {
-    workspaces: async () => (value.destination ? [value.destination] : null),
-    ongoing: {
-      groups: async () => ({
-        groups,
-        sourceRoots: groups.flatMap((group) =>
-          group.projects.map((project) => ({
-            sourceKind: project.sourceKind,
-            path: project.sourcePath,
-          })),
-        ),
-        nextCursor: null,
-        partial: false,
-      }),
-      status: async () => ongoing,
+    workspaces: async () =>
+      value.identity
+        ? folders.inputs.workspaces.map(({ id, kind, label }) => ({ id, kind, name: label }))
+        : null,
+    folderSync: {
+      read: async () => folders,
       watch: async (listener) => {
-        syncListeners.add(listener)
+        folderListeners.add(listener)
         return () => {
-          syncListeners.delete(listener)
-          if (!listeners.size && !syncListeners.size) clear()
+          folderListeners.delete(listener)
         }
       },
-      enable: async (consent) => {
-        clear()
-        const enabled = devicePreference ?? true
-        ongoing = {
-          ...ongoing,
-          storageKnown: true,
-          status: enabled ? "ready" : "paused",
-          deviceUploadEnabled: enabled,
-          consentVersion: consent.version,
-          selectedSources: consent.selectedSources,
-          projects: consent.projects,
-          projectChoices: consent.projectChoices,
-          paused: !enabled,
+      refreshWorkspaces: async () => {},
+      readStatus: async () => status,
+      watchStatus: async (listener) => {
+        statusListeners.add(listener)
+        return () => {
+          statusListeners.delete(listener)
         }
-        value = { ...value, syncEnabled: enabled }
-        publish()
-        publishSync()
-        if (enabled) ongoingProgress()
-        return ongoing
       },
-      setProject: async ({ groupId, selected, projects }) => {
-        const paths = new Set(groups.find((group) => group.id === groupId)?.folderPaths)
-        const next = ongoing.projects.filter((project) => !paths.has(project.projectPath))
-        ongoing = {
-          ...ongoing,
-          projects: selected ? [...next, ...projects] : next,
-          projectChoices: { ...ongoing.projectChoices, [groupId]: selected },
-        }
-        publishSync()
-        return ongoing
+      pick: async () => {
+        const path = await pickFolder()
+        if (typeof path !== "string") return null
+        const picked = await inspectPreviewFolder(folders.inputs.folders, path)
+        if (picked.changes)
+          updateFolders({
+            inputs: {
+              ...folders.inputs,
+              folders: mergePickedFolders(folders.inputs.folders, picked.changes),
+            },
+          })
+        return { folderId: picked.folderId, snapshot: folders }
       },
-      setEnabled: async (enabled) => {
-        clear()
-        devicePreference = enabled
-        ongoing = {
-          ...ongoing,
-          deviceUploadEnabled: enabled,
-          status: !ongoing.consentVersion ? "consent_required" : enabled ? "ready" : "paused",
-          paused: !!ongoing.consentVersion && !enabled,
-        }
-        value = { ...value, syncEnabled: enabled && !!ongoing.consentVersion }
-        publish()
-        publishSync()
-        if (value.syncEnabled) ongoingProgress()
-        return ongoing
+      requestAccess: async (_binding, folderId) =>
+        updateFolders({
+          inputs: {
+            ...folders.inputs,
+            folders: folders.inputs.folders.map((entry) =>
+              entry.id === folderId ? { ...entry, access: "ready" } : entry,
+            ),
+          },
+        }),
+      save: async (_binding, confirmation) => {
+        if (confirmation.expectedRevision !== folders.revision) return { outcome: "conflict" }
+        if (folders.availability !== "ready")
+          return { outcome: "blocked", reason: folders.availability }
+        const { mode, selection } = confirmation
+        const savedRevision = status.savedRevision + 1
+        const revision = `${savedRevision}:preview`
+        if (mode === "onboarding") value = { ...value, draft: { screen: "complete" } }
+        updateFolders({
+          revision,
+          saved: selection,
+        })
+        updateStatus({
+          savedRevision,
+          hasApprovals: selection.roots.length > 0,
+          sessionsUploaded: 0,
+          onboardingComplete: value.draft.screen === "complete",
+        })
+        return { outcome: "saved", revision, saved: selection }
       },
-      retry: async () => {
-        if (!value.syncEnabled) throw new Error("Enable uploads before retrying.")
-        ongoing = { ...ongoing, status: "ready", paused: false }
-        value = { ...value, syncEnabled: true }
-        publish()
-        publishSync()
-        ongoingProgress()
-        return ongoing
+      setPaused: async (_binding, _revision, paused) => updateStatus({ paused }),
+      syncNow: async () => {
+        if (status.syncing || status.paused) return null
+        const id = (status.check?.id ?? 0) + 1
+        const now = Math.floor(Date.now() / 1000)
+        updateStatus({
+          check: {
+            id,
+            phase: "finished",
+            acceptedAt: now,
+            startedAt: now,
+            finishedAt: now,
+            result: { coveragePending: false, coverageGaps: [], sessionsLeft: 0 },
+          },
+          lastCheckedAt: now,
+          coverageComplete: true,
+        })
+        return id
       },
     },
     read: async () => value,
     watch: async (listener) => {
-      listeners.add(listener)
+      accountListeners.add(listener)
       return () => {
-        listeners.delete(listener)
-        if (!listeners.size) clear()
+        accountListeners.delete(listener)
+        if (!accountListeners.size) clearTimeout(approval)
       }
     },
     begin: async () => {
-      clear()
+      clearTimeout(approval)
       if (scenario === "marketing") return value
       value = { ...value, status: "waiting", identity: null }
-      later(() => {
+      approval = setTimeout(() => {
         value = {
           ...value,
           status: "signed_in",
           identity,
-          grantId: "cloud-dev-grant",
-          grantExpiresAt: 10_000,
-          draft: { ...value.draft, screen: "identity" },
+          ...grant,
+          draft: { screen: "identity" },
         }
-        publish()
+        accountListeners.forEach((listener) => listener(value))
       }, 1800)
       return value
     },
     cancel: async () => {
-      clear()
+      clearTimeout(approval)
       value = { ...value, status: "cancelled" }
       return value
     },
@@ -272,8 +241,8 @@ export function createCloudDevPort(scenario: CloudDevScenario): CloudPort {
       return value
     },
     signOut: async () => {
-      clear()
-      value = { ...value, status: "signed_out", identity: null }
+      clearTimeout(approval)
+      value = { ...emptyCloudSnapshot, authEnabled: value.authEnabled, status: "signed_out" }
       return value
     },
     localTools: {

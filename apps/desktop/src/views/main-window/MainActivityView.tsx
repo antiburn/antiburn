@@ -370,12 +370,24 @@ export function MainActivityView({
                 (entry) =>
                   !hasUnresolvedCheckEvidence(hygiene.get(hygieneKey(entry))?.evidenceState),
               )
+        const resultMatches =
+          latestFilters.result === "all"
+            ? null
+            : new Set(filterSessionEntries(potential, hygiene, otherFilters, currentSnoozes))
         if (
           cloudSync &&
-          (match ? potential.slice(0, potential.indexOf(match)) : potential).some(
-            ({ cloudSync }) =>
-              !cloudSync || (cloudSync.copy === "unknown" && cloudSync.workspaceCheckPending),
-          )
+          (match ? potential.slice(0, potential.indexOf(match)) : potential).some((entry) => {
+            const status = entry.cloudSync
+            if (status && !(status.copy === "unknown" && status.workspaceCheckPending))
+              return false
+            const badge = hygiene.get(hygieneKey(entry))
+            return (
+              !resultMatches ||
+              resultMatches.has(entry) ||
+              !badge ||
+              hasUnresolvedCheckEvidence(badge.evidenceState)
+            )
+          })
         ) {
           if (checkedCloud) {
             setAdjacentStatus({

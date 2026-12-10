@@ -15,10 +15,12 @@
 //! `Spool::acknowledge_accepted`. Stopping an executor never cancels its entries.
 
 #[cfg(feature = "cloud")]
+pub mod activity;
+#[cfg(feature = "cloud")]
 mod codex;
 #[cfg(feature = "cloud")]
 mod contract;
-#[cfg(all(feature = "cloud", unix))]
+#[cfg(all(feature = "cloud", any(unix, windows)))]
 mod cursor;
 #[cfg(feature = "cloud")]
 mod directory;
@@ -30,7 +32,7 @@ mod filesystem;
 mod header_file;
 #[cfg(feature = "cloud")]
 mod metadata;
-#[cfg(all(feature = "cloud", unix))]
+#[cfg(all(feature = "cloud", any(unix, windows)))]
 mod opencode;
 #[cfg(feature = "cloud")]
 mod pi;
@@ -39,17 +41,23 @@ mod project;
 #[cfg(feature = "cloud")]
 mod protocol;
 #[cfg(feature = "cloud")]
+mod provider;
+#[cfg(feature = "cloud")]
+pub mod routing;
+#[cfg(feature = "cloud")]
 mod spool;
-#[cfg(all(feature = "cloud", unix))]
+#[cfg(all(feature = "cloud", any(unix, windows)))]
 mod sqlite_native;
 #[cfg(feature = "cloud")]
 mod stream;
+#[cfg(all(feature = "cloud", windows))]
+pub mod windows;
 
 #[cfg(feature = "cloud")]
 pub use codex::{CodexHeaderPolicy, reopen_codex, reopen_codex_with_policy};
 #[cfg(feature = "cloud")]
 pub use contract::*;
-#[cfg(all(feature = "cloud", unix))]
+#[cfg(all(feature = "cloud", any(unix, windows)))]
 pub use cursor::{
     CursorCliDiscoveryPage, CursorIdeDiscoveryPage, discover_cursor_cli_page,
     discover_cursor_ide_page, reopen_cursor_cli, reopen_cursor_ide,
@@ -73,4 +81,6 @@ pub use pi::reopen_pi;
 #[cfg(feature = "cloud")]
 pub use project::{PROJECT_RECORD_BYTES, ProjectEvidence, ProjectSelection};
 #[cfg(feature = "cloud")]
-pub use spool::Spool;
+pub use provider::{BuiltinProvider, CaptureProvider, SourceLocator};
+#[cfg(feature = "cloud")]
+pub use spool::{ConcurrentSpool, Spool, SpoolClaim};

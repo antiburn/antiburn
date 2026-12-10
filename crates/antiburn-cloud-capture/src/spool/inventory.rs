@@ -18,8 +18,10 @@ impl Spool {
         for name in self.directories()? {
             let Some(name) = name.to_str() else { continue };
             if let Some(id) = name.strip_prefix(".delete-").filter(|id| safe_id(id)) {
-                // If deletion is still blocked, leave the marker for the next inventory.
-                let _ = self.recover_marker(name, id, false);
+                if !self.require_named_root {
+                    // If deletion is still blocked, leave the marker for the next inventory.
+                    let _ = self.recover_marker(name, id, false, None);
+                }
                 continue;
             }
             if !safe_id(name) {
@@ -29,7 +31,7 @@ impl Spool {
                 Ok(Some(entry)) => entries.push(entry),
                 Ok(None) => {}
                 Err(_) => {
-                    let mut damaged = self.damaged_entries.borrow_mut();
+                    let mut damaged = lock_state(&self.damaged_entries)?;
                     let checked_at = damaged.entry(name.into()).or_insert(now);
                     *checked_at = (*checked_at).max(now);
                 }
@@ -60,12 +62,12 @@ impl Spool {
     /// List IDs present in the spool but omitted because validation failed.
     /// The host uses them to look up terminal proof. They cannot authorize work.
     pub fn damaged_capture_ids(&self) -> Result<Vec<String>> {
-        let damaged = self.damaged_entries.borrow();
-        if damaged.is_empty() {
+        if lock_state(&self.damaged_entries)?.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(self
-            .directories()?
+        let names = self.directories()?;
+        let damaged = lock_state(&self.damaged_entries)?;
+        Ok(names
             .into_iter()
             .filter_map(|name| name.into_string().ok())
             .filter(|id| damaged.contains_key(id))
@@ -108,7 +110,7 @@ impl Spool {
         self.check_lock()?;
         if directory.finish_record_write(&expected, prefix.len())? {
             self.release_entry(id)?;
-            self.damaged_entries.get_mut().remove(id);
+            lock_state(&self.damaged_entries)?.remove(id);
         }
         Ok(())
     }
@@ -149,6 +151,9 @@ impl Spool {
     }
 
     pub(super) fn check_lock(&self) -> Result<()> {
+        if self.require_named_root {
+            self.root.verify_path(&self.root_path)?;
+        }
         // The path must still name the private file whose lock we hold.
         let lock = self.root.file("queue.lock", false)?;
         #[cfg(unix)]
@@ -160,11 +165,15 @@ impl Spool {
                 return Err(Error::Busy);
             }
         }
+        #[cfg(windows)]
+        if !crate::windows::same_file(&lock, &self._lock)? {
+            return Err(Error::Busy);
+        }
         drop(lock);
         Ok(())
     }
 
-    fn directories(&self) -> Result<Vec<OsString>> {
+    pub(super) fn directories(&self) -> Result<Vec<OsString>> {
         self.check_lock()?;
         let mut names = self.root.source_names(self.limits.queue_entries + 2)?;
         names.retain(|name| name != "queue.lock" && name != LEGACY_CODEX_EXCLUSIONS);
@@ -178,14 +187,22 @@ impl Spool {
     /// Refuse admission if private handles cannot measure the complete spool.
     pub(super) fn usage(&self) -> Result<(u64, usize)> {
         let names = self.directories()?;
+        match self.measure_usage(&names) {
+            // A transfer can rename a directory or replace a record during this scan.
+            Err(Error::Io(ErrorKind::NotFound)) => self.measure_usage(&self.directories()?),
+            result => result,
+        }
+        .map_err(|_| Error::SpoolCapacity)
+    }
+
+    fn measure_usage(&self, names: &[OsString]) -> Result<(u64, usize)> {
         let mut used = 0u64;
-        for name in &names {
+        for name in names {
             let name = name.to_str().ok_or(Error::SpoolCapacity)?;
             let size = self
                 .root
                 .open_dir(name)
-                .and_then(|directory| entry_bytes(&directory))
-                .map_err(|_| Error::SpoolCapacity)?;
+                .and_then(|directory| entry_bytes(&directory))?;
             used = used.checked_add(size).ok_or(Error::SpoolCapacity)?;
         }
         Ok((used, names.len()))
@@ -202,7 +219,55 @@ impl Spool {
             directory,
             entry,
             entry.state == CaptureState::Accepted || pending_acceptance(entry),
+            false,
         )
+    }
+
+    /// Check a published preparation with a temporary record. It can only
+    /// reconcile or release after confirmed cancellation, never export again.
+    /// Only terminal acknowledgment can accept an exact cancelled record
+    /// written before a reservation was known.
+    pub(super) fn check_preparation_write(
+        &self,
+        directory: &Directory,
+        entry: &QueueEntry,
+        confirmed_cancelled: bool,
+    ) -> Result<()> {
+        if entry.state != CaptureState::Preparing {
+            return Err(Error::InterruptedCapture);
+        }
+        let bytes = directory.read_bounded("record.next", RECORD_BYTES)?;
+        let identity = encode_bounded(&entry.identity, RECORD_BYTES)?;
+        let prefix = [br#"{"identity":"#.as_slice(), &identity, br#","state":"#].concat();
+        if !bytes.starts_with(&prefix) && !prefix.starts_with(&bytes) {
+            return Err(Error::CorruptSpool);
+        }
+        match serde_json::from_slice::<QueueEntry>(&bytes) {
+            Ok(next) if confirmed_cancelled && next.state == CaptureState::Cancelled => {
+                let mut cancelled = entry.clone();
+                cancelled.state = CaptureState::Cancelled;
+                if bytes != encode_bounded(&cancelled, RECORD_BYTES)? {
+                    return Err(Error::CorruptSpool);
+                }
+            }
+            Ok(next)
+                if next.identity == entry.identity
+                    && next.reservation_request == entry.reservation_request
+                    && entry
+                        .reservation_id
+                        .as_ref()
+                        .is_none_or(|id| next.reservation_id.as_ref() == Some(id))
+                    && (entry.reservation_id.is_some()
+                        || next.state == CaptureState::Preparing)
+                    && matches!(
+                        next.state,
+                        CaptureState::Preparing | CaptureState::Queued | CaptureState::Cancelled
+                    )
+                    && next.server_status.is_none() => {}
+            Err(error) if error.is_eof() => {}
+            _ => return Err(Error::CorruptSpool),
+        }
+        check_files(directory, entry, false, true)
     }
 
     pub(super) fn recover_terminal_entries(&mut self) -> Result<()> {
@@ -211,9 +276,12 @@ impl Spool {
             let Some(name) = name.to_str() else { continue };
             let (id, result) = if let Some(id) = name.strip_prefix(".new-").filter(|id| safe_id(id))
             {
-                (id, self.recover_marker(name, id, true))
+                (id, self.recover_marker(name, id, true, None))
             } else if let Some(id) = name.strip_prefix(".delete-").filter(|id| safe_id(id)) {
-                (id, self.recover_marker(name, id, false))
+                if self.require_named_root {
+                    continue;
+                }
+                (id, self.recover_marker(name, id, false, None))
             } else if safe_id(name) {
                 (
                     name,
@@ -225,7 +293,7 @@ impl Spool {
                 continue;
             };
             if result.is_err() {
-                self.damaged_entries.get_mut().insert(id.into(), now);
+                lock_state(&self.damaged_entries)?.insert(id.into(), now);
             }
         }
         Ok(())
@@ -238,19 +306,15 @@ impl Spool {
         directory: &Directory,
         entry: &mut QueueEntry,
     ) -> Result<bool> {
-        let Some(checked_at) = self
-            .damaged_entries
-            .borrow()
+        let checked_at = lock_state(&self.damaged_entries)?
             .get(&entry.identity.capture_id)
-            .copied()
-        else {
+            .copied();
+        let Some(checked_at) = checked_at else {
             return Ok(true);
         };
         self.recover_entry(directory, entry, checked_at.max(SystemTime::now()))?;
-        self.damaged_entries
-            .borrow_mut()
-            .remove(&entry.identity.capture_id);
-        Ok(entry.state != CaptureState::Cancelled)
+        lock_state(&self.damaged_entries)?.remove(&entry.identity.capture_id);
+        Ok(self.require_named_root || entry.state != CaptureState::Cancelled)
     }
 
     fn recover_entry(
@@ -261,18 +325,36 @@ impl Spool {
     ) -> Result<()> {
         self.check_entry_layout(directory, entry)?;
         if entry.state == CaptureState::Cancelled {
+            if self.require_named_root {
+                return Ok(());
+            }
             return self.release_entry(&entry.identity.capture_id);
         }
         if pending_acceptance(entry) {
             entry.state = CaptureState::Accepted;
         } else if !Self::retire_if_due(entry, now) {
-            self.remember_deadline(entry);
-            return Ok(());
+            return self.remember_deadline(entry);
         }
         self.save(directory, entry)
     }
 
-    fn recover_marker(&self, name: &str, id: &str, unpublished: bool) -> Result<()> {
+    pub(super) fn resume_accepted_deletion(&self, identity: &CaptureIdentity) -> Result<()> {
+        let id = &identity.capture_id;
+        let name = format!(".delete-{id}");
+        match self.root.kind(&name) {
+            Ok(_) => self.recover_marker(&name, id, false, Some(identity)),
+            Err(Error::Io(ErrorKind::NotFound)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn recover_marker(
+        &self,
+        name: &str,
+        id: &str,
+        unpublished: bool,
+        accepted_identity: Option<&CaptureIdentity>,
+    ) -> Result<()> {
         self.check_lock()?;
         // Publication and deletion use atomic renames. Two names for one ID
         // cannot result from an interrupted rename.
@@ -304,6 +386,14 @@ impl Spool {
         }
         if !files.is_empty() {
             let entry = self.read_directory_entry(&directory, id)?;
+            if let Some(identity) = accepted_identity {
+                if entry.identity != *identity {
+                    return Err(Error::IdentityMismatch);
+                }
+                if entry.state != CaptureState::Accepted {
+                    return Err(Error::NotAccepted);
+                }
+            }
             let empty_preparation = entry.state == CaptureState::Preparing
                 && !entry.can_replay_reservation()
                 && entry.manifest.is_none()
@@ -316,7 +406,7 @@ impl Spool {
             {
                 return Ok(());
             }
-            check_files(&directory, &entry, true)?;
+            check_files(&directory, &entry, true, false)?;
         }
         self.remove_entry(name)
     }
@@ -353,7 +443,12 @@ fn pending_acceptance(entry: &QueueEntry) -> bool {
         .is_some_and(|status| status.integrity_accepted)
 }
 
-fn check_files(directory: &Directory, entry: &QueueEntry, allow_missing: bool) -> Result<()> {
+fn check_files(
+    directory: &Directory,
+    entry: &QueueEntry,
+    allow_missing: bool,
+    allow_preparation_write: bool,
+) -> Result<()> {
     if entry.manifest.is_some()
         && (entry.reservation_id.is_none() || entry.state == CaptureState::Preparing)
         || entry.state == CaptureState::Cancelled
@@ -373,7 +468,10 @@ fn check_files(directory: &Directory, entry: &QueueEntry, allow_missing: bool) -
     for name in directory.names(MAX_DIRECTORY_FILES)? {
         // Rewriting a preparation would unlink this possible next record and
         // make an interrupted capture appear safe to retry from the source.
-        if name == "record.next" && entry.state == CaptureState::Preparing {
+        if name == "record.next"
+            && entry.state == CaptureState::Preparing
+            && !allow_preparation_write
+        {
             return Err(Error::CorruptSpool);
         }
         let size = directory.file(&name, false)?.metadata()?.len();

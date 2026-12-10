@@ -1,0 +1,521 @@
+//! Discover scoped provider roots and commit bounded source pages.
+
+use super::{
+    Access, SavedEditor,
+    observe::observe,
+    sources::{ProviderScan, RootDiscovery},
+};
+use crate::{
+    cloud::{Controller, work::BlockingWork},
+    store::{
+        Store,
+        cloud_capture::{RootScope, SourceKind, SourceSelection},
+    },
+};
+use antiburn_cloud_capture::{Candidate, Error, Limits, SourceLocator};
+use antiburn_cloud_sync::{
+    policy::{Coverage, CoverageGap, PolicyOwner, PolicySnapshot},
+    queue::{Queue, SourceCursor, SourcePage},
+};
+#[cfg(unix)]
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+#[cfg(unix)]
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+use tauri::{AppHandle, Manager};
+
+const INVENTORY_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_ROOTS: usize = 512;
+const PAGE_SOURCES: usize = 8;
+const ACTIVE_TREE_SCANS: usize = 8;
+
+/// Root IDs bind the account to the provider's exact native store identity.
+/// Exclusions use the saved local paths.
+pub(super) struct Inventory {
+    pub(super) roots: BTreeMap<String, RootScope>,
+    pub(super) coverage: Coverage,
+    ignored: Arc<HashSet<String>>,
+}
+
+/// Commit interrupted routing before opening new provider pages. A missing
+/// provider can still have a saved page that needs no more source reads.
+pub(super) async fn resume_staged_pages(
+    app: &AppHandle,
+    queue: &Queue,
+    account: &Access,
+    revision: i64,
+) -> bool {
+    let Ok(scopes) = queue
+        .pending_approved_source_scopes(&account.owner, revision)
+        .await
+    else {
+        return false;
+    };
+    let mut complete = true;
+    for scope in scopes {
+        if !current_account(app, account.generation)
+            || !queue
+                .source_scan_is_current(&account.owner, revision)
+                .await
+                .unwrap_or(false)
+        {
+            return false;
+        }
+        complete &= queue
+            .resume_source_page(&account.owner, &scope)
+            .await
+            .is_ok();
+    }
+    complete
+}
+
+/// List a bounded inventory. If the OS stalls, the blocking lane stays owned
+/// until the filesystem call returns.
+pub(super) async fn inventory(
+    app: &AppHandle,
+    account: &Access,
+    reads: &BlockingWork,
+) -> Result<Inventory, String> {
+    let app = app.clone();
+    let owner = account.owner.clone();
+    let generation = account.generation;
+    let deadline = tokio::time::Instant::now() + INVENTORY_TIMEOUT;
+    tokio::time::timeout_at(
+        deadline,
+        reads.run(move || {
+            let store = app.state::<Store>();
+            let policy = store
+                .repository_policy_snapshot()
+                .map_err(|_| "Could not read saved source access.")?;
+            let home =
+                antiburn_local::paths::home_dir().ok_or("Could not find the home directory.")?;
+            let mut discovery = RootDiscovery::new(&home);
+            let current =
+                || current_account(&app, generation) && tokio::time::Instant::now() < deadline;
+            let mut roots = BTreeMap::new();
+            let mut coverage = Coverage {
+                discovering: false,
+                gaps: BTreeSet::new(),
+            };
+            let mut scope_for = |root: &SourceSelection| {
+                let path = Path::new(&root.path);
+                if is_ignored(path, &policy.ignored_paths) {
+                    return Ok(None);
+                }
+                if !antiburn_local::discovery::source_path_access(path).is_allowed() {
+                    return Err(Error::InvalidSource);
+                }
+                scope_id(&owner, root).map(Some)
+            };
+            loop {
+                let page = discovery
+                    .next_page(&BTreeSet::new(), &current, &mut scope_for)
+                    .map_err(|_| "Could not list the session stores.")?;
+                if page.partial {
+                    coverage.gaps.insert(CoverageGap::SourceAccess);
+                }
+                for root in page.roots {
+                    if roots.len() == MAX_ROOTS && !roots.contains_key(&root.source_scope_id) {
+                        coverage.gaps.insert(CoverageGap::IncompleteEvidence);
+                        return Ok(Inventory {
+                            roots,
+                            coverage,
+                            ignored: Arc::new(policy.ignored_paths),
+                        });
+                    }
+                    roots.insert(root.source_scope_id.clone(), root);
+                }
+                if page.complete {
+                    return Ok(Inventory {
+                        roots,
+                        coverage,
+                        ignored: Arc::new(policy.ignored_paths),
+                    });
+                }
+            }
+        }),
+    )
+    .await
+    .map_err(|_| "Could not finish listing the session stores.".to_owned())?
+}
+
+/// Rotate one page at a time across approved stores. Tree scans hold directory
+/// handles between pages, so admit only a fixed number of them at a time.
+pub(super) async fn scan_roots(
+    app: &AppHandle,
+    queue: &Queue,
+    account: &Access,
+    saved: &SavedEditor,
+    policy: &PolicySnapshot,
+    inventory: &Inventory,
+    scopes: BTreeSet<&str>,
+) -> Result<Coverage, String> {
+    let mut coverage = inventory.coverage.clone();
+    let mut pending_trees = VecDeque::new();
+    let mut ready = VecDeque::new();
+    for scope in scopes {
+        match inventory.roots.get(scope) {
+            Some(root) if root.source_kind.is_codex_or_pi() => pending_trees.push_back(root),
+            Some(root) => ready.push_back((root, None)),
+            None => {
+                coverage.gaps.insert(CoverageGap::SourceAccess);
+            }
+        }
+    }
+    ready.extend(
+        (0..ACTIVE_TREE_SCANS)
+            .filter_map(|_| pending_trees.pop_front())
+            .map(|root| (root, None)),
+    );
+    while let Some((root, state)) = ready.pop_front() {
+        if !current_account(app, account.generation) {
+            return Err("The Cloud account changed.".into());
+        }
+        match queue
+            .source_scan_is_current(&account.owner, policy.revision)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return Err("Cloud discovery was interrupted.".into()),
+            Err(_) => {
+                coverage.gaps.insert(CoverageGap::StorageUnavailable);
+                break;
+            }
+        }
+        let scan = match state {
+            Some(state) => Ok(state),
+            None => RootScan::load(queue, &account.owner, root)
+                .await
+                .map_err(|_| CoverageGap::StorageUnavailable),
+        };
+        let turn = match scan {
+            Ok(scan) => {
+                scan.page(app, queue, account, saved, policy, inventory)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match turn {
+            Ok(Some(scan)) => ready.push_back((root, Some(scan))),
+            _ => {
+                if let Err(gap) = turn {
+                    coverage.gaps.insert(gap);
+                }
+                if root.source_kind.is_codex_or_pi()
+                    && let Some(root) = pending_trees.pop_front()
+                {
+                    ready.push_back((root, None));
+                }
+            }
+        }
+    }
+    Ok(coverage)
+}
+
+struct RootScan<'a> {
+    root: &'a RootScope,
+    scan: ProviderScan,
+    checkpoint: SourceCursor,
+}
+
+impl<'a> RootScan<'a> {
+    async fn load(queue: &Queue, owner: &PolicyOwner, root: &'a RootScope) -> Result<Self, String> {
+        let scan =
+            ProviderScan::new(root.clone()).map_err(|_| "Could not open the session store.")?;
+        let checkpoint = queue
+            .load_source_cursor(owner, &root.source_scope_id)
+            .await
+            .map_err(|_| "Could not read Cloud discovery progress.")?;
+        Ok(Self {
+            root,
+            scan,
+            checkpoint,
+        })
+    }
+
+    /// A busy source leaves the cursor on this page until the next pass.
+    async fn page(
+        self,
+        app: &AppHandle,
+        queue: &Queue,
+        account: &Access,
+        saved: &SavedEditor,
+        policy: &PolicySnapshot,
+        inventory: &Inventory,
+    ) -> Result<Option<Self>, CoverageGap> {
+        let reads = &app.state::<Controller>().sync_work;
+        let Self {
+            root,
+            mut scan,
+            checkpoint,
+        } = self;
+        let mut gaps = if checkpoint.coverage.discovering {
+            checkpoint.coverage.gaps.clone()
+        } else {
+            BTreeSet::new()
+        };
+        let limits = Limits {
+            discovery_sessions: PAGE_SOURCES,
+            ..Limits::default()
+        };
+        let worker_app = app.clone();
+        let generation = account.generation;
+        let owner = account.owner.clone();
+        let scan_root = root.clone();
+        let cursor = checkpoint.cursor.clone();
+        let ignored = Arc::clone(&inventory.ignored);
+        let page_limits = limits.clone();
+        let result = reads
+            .run(move || {
+                let current = || current_account(&worker_app, generation);
+                let check_store = || {
+                    scope_at(&owner, scan_root.source_kind, Path::new(&scan_root.path))
+                        .is_ok_and(|scope| scope == scan_root.source_scope_id)
+                };
+                if !current() || !check_store() {
+                    return Err("The session store changed.".into());
+                }
+                let page =
+                    scan.read_page(cursor.as_deref(), &page_limits, &current, &|locator, _| {
+                        is_ignored(&locator.location, &ignored)
+                    });
+                if !current() || !check_store() {
+                    return Err("The session store changed.".into());
+                }
+                Ok(page.map(|page| (scan, page)))
+            })
+            .await
+            .map_err(|_| CoverageGap::SourceAccess)?;
+        let (next_scan, page) = result.map_err(|error| {
+            tracing::debug!(
+                event = "cloud_source_scan_deferred",
+                format = root.source_kind.upload_names().1,
+                ?error,
+                "Cloud session store check deferred"
+            );
+            match error {
+                Error::UnsupportedSource | Error::UnsupportedFormat => {
+                    CoverageGap::UnsupportedSource
+                }
+                _ => CoverageGap::SourceAccess,
+            }
+        })?;
+        scan = next_scan;
+        if page.partial {
+            gaps.insert(CoverageGap::SourceAccess);
+        }
+        let mut observations = Vec::with_capacity(page.sources.len());
+        let mut defer = false;
+        for source in page.sources {
+            match observe(
+                app,
+                queue,
+                account,
+                saved,
+                policy,
+                (source, Path::new(&root.path)),
+                limits.clone(),
+            )
+            .await
+            {
+                Ok(Some(observation)) => observations.push(observation),
+                Ok(None) => defer = true,
+                Err(gap) => {
+                    gaps.insert(gap);
+                }
+            }
+        }
+        let complete = page.complete && !defer;
+        let page = SourcePage {
+            owner: account.owner.clone(),
+            revision: policy.revision,
+            root: root.source_scope_id.clone(),
+            expected_sequence: checkpoint.sequence,
+            next_cursor: if defer {
+                checkpoint.cursor.clone()
+            } else {
+                page.next_cursor
+            },
+            coverage: Coverage {
+                discovering: !complete,
+                gaps,
+            },
+            observations,
+        };
+        let result = queue
+            .submit_source_page(page)
+            .await
+            .map_err(|_| CoverageGap::StorageUnavailable)?;
+        Ok((!complete && !defer).then_some(Self {
+            root,
+            scan,
+            checkpoint: result.cursor,
+        }))
+    }
+}
+
+fn current_account(app: &AppHandle, generation: u64) -> bool {
+    app.state::<Controller>()
+        .account_generation
+        .load(Ordering::Acquire)
+        == generation
+}
+
+/// Apply the local path exclusions before reading a source or sending bytes.
+pub(super) fn is_ignored(path: &Path, ignored: &HashSet<String>) -> bool {
+    ignored.iter().any(|excluded| {
+        let excluded = Path::new(excluded);
+        #[cfg(windows)]
+        {
+            antiburn_cloud_sync::policy::historical_path_is_under(path, excluded)
+        }
+        #[cfg(not(windows))]
+        {
+            path.starts_with(excluded)
+        }
+    })
+}
+
+fn scope_id(owner: &PolicyOwner, source: &SourceSelection) -> Result<String, Error> {
+    scope_at(owner, source.source_kind, Path::new(&source.path))
+}
+
+/// Find the original store behind a saved locator. File locators contain the
+/// transcript path, so identify their granted ancestor by its exact scope ID.
+/// A path-only scope cannot prove continuity after an upgrade.
+pub(super) fn matching_store(owner: &PolicyOwner, locator: &SourceLocator) -> Option<PathBuf> {
+    const SCOPE_PREFIX: &str = "source-v2-";
+    if !locator.source_scope_id.starts_with(SCOPE_PREFIX) {
+        return None;
+    }
+    let kind = SourceKind::from(locator.format);
+    let matches = |path| scope_at(owner, kind, path).is_ok_and(|id| id == locator.source_scope_id);
+    if kind.is_codex_or_pi() {
+        locator
+            .location
+            .ancestors()
+            .skip(1)
+            .take(64)
+            .find(|path| matches(path))
+            .map(Path::to_owned)
+    } else {
+        matches(&locator.location).then(|| locator.location.clone())
+    }
+}
+
+/// Check the actual candidate binding against the originally approved store.
+/// A temporary replacement cannot pass just because the original path is
+/// visible again when discovery or reopen finishes.
+pub(super) fn matches_open_store(
+    owner: &PolicyOwner,
+    locator: &SourceLocator,
+    candidate: &Candidate,
+) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(root) = matching_store(owner, locator) else {
+            return false;
+        };
+        let kind = SourceKind::from(locator.format);
+        scope_with_identities(owner, kind, &root).is_ok_and(|(scope, opened)| {
+            scope == locator.source_scope_id
+                && candidate
+                    .store_identities(&root)
+                    .is_ok_and(|ids| ids == opened)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (owner, locator, candidate);
+        false
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn scope_at(
+    owner: &PolicyOwner,
+    kind: SourceKind,
+    path: &Path,
+) -> Result<String, Error> {
+    scope_with_identities(owner, kind, path).map(|(scope, _)| scope)
+}
+
+#[cfg(unix)]
+type StoreFileIds = Vec<(u64, u64)>;
+
+#[cfg(unix)]
+fn scope_with_identities(
+    owner: &PolicyOwner,
+    kind: SourceKind,
+    path: &Path,
+) -> Result<(String, StoreFileIds), Error> {
+    use std::os::unix::fs::MetadataExt;
+
+    fn identity(path: &Path, directory: bool) -> Result<(u64, u64, std::time::SystemTime), Error> {
+        if !antiburn_local::discovery::source_path_access(path).is_allowed()
+            || path.ancestors().skip(1).any(|parent| {
+                !parent
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_dir())
+            })
+        {
+            return Err(Error::InvalidSource);
+        }
+        let metadata = path.symlink_metadata()?;
+        if (directory && !metadata.is_dir())
+            || (!directory && (!metadata.is_file() || metadata.nlink() != 1))
+        {
+            return Err(Error::InvalidSource);
+        }
+        // Birth time rejects inode reuse without changing on normal store writes.
+        Ok((metadata.dev(), metadata.ino(), metadata.created()?))
+    }
+
+    let mut identities = vec![identity(path, kind != SourceKind::OpenCodeSqliteV2)?];
+    match kind {
+        SourceKind::CursorIdeComposer => {
+            let user = path
+                .parent()
+                .and_then(Path::parent)
+                .ok_or(Error::InvalidSource)?;
+            identities.push(identity(&path.join("state.vscdb"), false)?);
+            identities.push(identity(&user.join("globalStorage/state.vscdb"), false)?);
+        }
+        SourceKind::CursorCliAgentJsonl => {
+            let cursor = path.ancestors().nth(3).ok_or(Error::InvalidSource)?;
+            identities.push(identity(&cursor.join("chats"), true)?);
+        }
+        _ => {}
+    }
+    let input = serde_json::to_vec(&(owner, kind, path, &identities))
+        .map_err(|_| Error::InvalidIdentity)?;
+    let scope = format!(
+        "source-v2-{}",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(input))
+    );
+    Ok((
+        scope,
+        identities
+            .into_iter()
+            .map(|(dev, ino, _)| (dev, ino))
+            .collect(),
+    ))
+}
+
+#[cfg(not(unix))]
+pub(super) fn scope_at(
+    _owner: &PolicyOwner,
+    _kind: SourceKind,
+    _path: &Path,
+) -> Result<String, Error> {
+    Err(Error::UnsupportedPlatform)
+}
+
+#[cfg(all(test, unix))]
+#[path = "tests/source_scan_integration_tests.rs"]
+mod tests;

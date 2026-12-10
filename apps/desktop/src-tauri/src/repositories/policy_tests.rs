@@ -31,6 +31,7 @@ fn repository_policy_fixture() -> (tempfile::TempDir, Store) {
                 title_source: None,
                 cwd: Some(format!("{REPOSITORY_ROOT}/src")),
                 recorded_cwd: Some(String::new()),
+                project_root: None,
                 surface: "cli".into(),
                 updated_at_epoch: Some(1),
                 activity_cursor: String::new(),
@@ -123,12 +124,14 @@ async fn retrying_enable_repairs_a_malformed_ignored_path_file() {
 
     let error = set_enabled(&store, "widgets", true).await.unwrap_err();
 
-    assert!(error.to_string().contains("failed to parse"));
+    assert!(error.to_string().contains("Scanning stays off."));
+    assert!(error.to_string().contains("Restore a valid copy of"));
+    assert!(error.is::<serde_json::Error>());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), malformed);
     let policy = store.repository_policy_snapshot().unwrap();
-    assert!(policy.generation > before);
-    assert!(policy.ignored_paths.is_empty());
-    assert!(store.repositories().unwrap()[0].enabled);
+    assert_eq!(policy.generation, before);
+    assert!(policy.ignored_paths.contains(REPOSITORY_ROOT));
+    assert!(!store.repositories().unwrap()[0].enabled);
 
     std::fs::write(&file, &saved).unwrap();
     assert!(set_enabled(&store, "widgets", true).await.unwrap());
@@ -136,10 +139,10 @@ async fn retrying_enable_repairs_a_malformed_ignored_path_file() {
     assert!(
         !ignored_paths::load_ignored(store.state_dir(), IGNORE_SCOPE).contains(REPOSITORY_ROOT)
     );
-    assert_eq!(
-        store.repository_policy_snapshot().unwrap().generation,
-        policy.generation
-    );
+    let restored = store.repository_policy_snapshot().unwrap();
+    assert!(restored.generation > policy.generation);
+    assert!(restored.ignored_paths.is_empty());
+    assert!(store.repositories().unwrap()[0].enabled);
 }
 
 #[tokio::test]
@@ -241,9 +244,9 @@ async fn retrying_repository_toggle_repairs_a_failed_ignored_path_write() {
         #[cfg(windows)]
         assert!(error.contains("failed to atomically replace"), "{error}");
         let policy = store.repository_policy_snapshot().unwrap();
-        assert!(policy.generation > before);
-        assert_eq!(policy.ignored_paths.contains(REPOSITORY_ROOT), !enabled);
-        assert_eq!(store.repositories().unwrap()[0].enabled, enabled);
+        assert_eq!(policy.generation > before, !enabled);
+        assert!(policy.ignored_paths.contains(REPOSITORY_ROOT));
+        assert!(!store.repositories().unwrap()[0].enabled);
         assert_eq!(store.recent_sessions(0, 10).unwrap().len(), 1);
         assert_eq!(fs::read(&file).unwrap(), saved);
 
@@ -253,10 +256,10 @@ async fn retrying_repository_toggle_repairs_a_failed_ignored_path_write() {
             ignored_paths::load_ignored(store.state_dir(), IGNORE_SCOPE).contains(REPOSITORY_ROOT),
             !enabled
         );
-        assert_eq!(
-            store.repository_policy_snapshot().unwrap().generation,
-            policy.generation
-        );
+        let restored = store.repository_policy_snapshot().unwrap();
+        assert_eq!(restored.generation > policy.generation, enabled);
+        assert_eq!(restored.ignored_paths.contains(REPOSITORY_ROOT), !enabled);
+        assert_eq!(store.repositories().unwrap()[0].enabled, enabled);
         assert_eq!(
             store.recent_sessions(0, 10).unwrap().len(),
             usize::from(enabled)

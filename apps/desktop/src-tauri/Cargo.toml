@@ -42,7 +42,7 @@ path = "src/lib.rs"
 [features]
 default = []
 # Manual development builds only. Distribution builds do not select Cloud.
-cloud = ["tauri/dynamic-acl", "dep:antiburn-cloud-capture", "dep:hostname", "tokio/net"]
+cloud = ["tauri/dynamic-acl", "dep:antiburn-cloud-capture", "dep:antiburn-cloud-sync", "dep:hostname", "tokio/net", "windows-sys/Win32_Security_Cryptography"]
 # Set only by packaged distribution builds. Release-profile development runs
 # deliberately omit it so they cannot change the machine's login items.
 distribution = []
@@ -67,6 +67,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 antiburn-cloud-capture = { path = "../../../crates/antiburn-cloud-capture", optional = true, features = ["cloud"] }
+antiburn-cloud-sync = { path = "../../../crates/antiburn-cloud-sync", optional = true, features = ["cloud"] }
 antiburn-cli-runtime = { path = "../../../crates/antiburn-cli-runtime" }
 # Strict installed-check parsing, runtime selection, and decision contracts.
 antiburn-checks = { path = "../../../crates/antiburn-checks" }
@@ -190,6 +191,7 @@ notify = "8"
 # can allocate a PTY, and the Claude CLI refreshes its token only when it runs
 # interactively — see that module's doc for the crate choice.
 portable-pty = "0.9.0"
+tempfile = "3"
 tauri-plugin-clipboard-manager = "2.4.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -294,8 +296,6 @@ tauri = { version = "2", features = ["test"] }
 antiburn-local = { path = "../../../crates/antiburn-local", features = [
   "test-instrumentation",
 ] }
-# Synthetic agent stores for the scan-pipeline tests.
-tempfile = "3"
 # `tokio::time::pause`/`advance`, for the watcher's debounce tests
 # (`src/scan/watch.rs`). Test builds only: this feature never reaches the
 # release binary.

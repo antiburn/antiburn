@@ -170,6 +170,32 @@ asked for.
 
 The grant store implements the engine's public trait.
 
+## Cloud folder selection
+
+Cloud-enabled builds use the same folder editor in onboarding and
+**Settings > Sessions**. The automatic catalog skips Documents, Desktop,
+Downloads, and their descendants, even when macOS already allows access.
+It also skips worktrees whose Git metadata points into a protected folder.
+
+Select **Add folder** to choose a protected folder. Antiburn checks the
+exact selection with the editor in front. If the folder opens, choose a
+workspace and review the listed repositories. If the row needs permission,
+select **Allow access**. If macOS refuses access, select **Open System Settings**
+and allow access under **Privacy & Security > Files and Folders**. Then select
+**Check again** in Antiburn. If the directory moved or a different directory
+now uses its path, select **Choose folder again**.
+
+Files and Folders permission allows a local read. A separate Cloud
+confirmation approves uploads. A saved folder can be removed without
+opening it.
+
+Rust keeps the path returned by the folder picker. The worker does not have a verified
+way to reopen a protected selection without prompting after the editor closes
+or the app restarts. The worker holds protected-folder deliveries. A saved
+Files and Folders decision does not grant the worker access. Packaged
+macOS tests must verify reopening, revocation, and a receipt in the selected
+workspace before protected background sync can be enabled.
+
 ## Testing it
 
 Automated tests cover the logic — the blocked-resolution truth table, partitioning,
@@ -177,17 +203,23 @@ eviction, the timing classification, and the request flow's sequencing. They can
 cover the operating system's behaviour, so the manual pass below is the only proof
 that the permission machinery actually works.
 
-**Use a bundled build.** `tauri dev` runs unbundled, so the permission subject is
-your terminal, not antiburn, and every result is meaningless.
+**Launch the bundled app from Finder.** Build with
+`pnpm --filter @antiburn/desktop dev:bundle`. An unbundled `tauri dev` run can
+attribute permission requests to the terminal.
 
-**Build under a throwaway identifier.** Debug and release currently share
-`ai.antiburn.desktop`, so resetting permissions during development also clears them
-for an installed copy:
-
-```
-pnpm exec tauri build --debug --bundles app \
-  --config '{"identifier":"ai.antiburn.tccverify","productName":"antiburn-tccverify"}'
-```
+**Use a disposable macOS login or virtual machine for the reset test.** An
+alternate data directory does not separate macOS permissions for the same bundle
+ID. Quit Desktop, then run `scripts/reset.sh dev` and confirm. It clears the
+debug profile and resets Documents, Desktop, and Downloads decisions for
+`ai.antiburn.desktop.debug`. `scripts/reset.sh release` targets
+`ai.antiburn.desktop`. If macOS cannot find the debug bundle, the `dev` reset
+can offer to reset the terminal app's folder access for an unbundled run. It
+uses the local shell's hints for Terminal, iTerm2, and WezTerm. Confirm only if
+macOS attributes your Antiburn dev folder requests to the named terminal app.
+This resets those folder decisions for all commands that run in that app.
+Quit and reopen the terminal before testing the next folder request. The
+`release` reset only targets the release app. If a folder service fails, resolve
+the reported error and rerun the same command.
 
 Seed a git repository under `~/Documents` and an agent session whose working
 directory points at it, then:
@@ -220,5 +252,3 @@ prompts — from a background pass, with nothing on screen. This is inherent to
 trusting a cached grant: the only way to avoid it is to verify grants eagerly,
 which reintroduces the worse bug. Switching a folder off in System Settings, which
 is what users actually do, records a refusal and is handled silently.
-
-**Debug and release share a permission identity.** See above; tracked separately.

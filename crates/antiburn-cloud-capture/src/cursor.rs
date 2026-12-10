@@ -1,5 +1,7 @@
 //! Capture independently authorized Cursor composer rows and CLI transcripts.
 
+#[path = "activity/cursor.rs"]
+mod activity;
 mod cli;
 mod headers;
 mod ide;
@@ -30,9 +32,9 @@ impl CursorPin {
         self.0.len()
     }
 
-    /// Return the metadata for comparing the scheduler's expected generation.
-    pub(crate) fn metadata(&self) -> &std::fs::Metadata {
-        self.0.metadata()
+    /// Return the generation for comparison with the scheduler's observation.
+    pub(crate) fn generation(&self) -> &crate::filesystem::FileGeneration {
+        self.0.generation()
     }
 }
 
@@ -43,6 +45,15 @@ enum CursorProvider {
 }
 
 impl CursorSource {
+    /// Return the identity of each store part used by this candidate.
+    #[cfg(unix)]
+    pub(crate) fn store_identities(&self, root: &Path) -> Result<Vec<(u64, u64)>> {
+        match &self.0 {
+            CursorProvider::Ide(source) => source.store_identities(root),
+            CursorProvider::Cli(source) => source.store_identities(root),
+        }
+    }
+
     /// Identify the native store layout without reading its payload.
     pub(crate) fn kind(&self) -> CaptureSourceKind {
         match &self.0 {

@@ -4,8 +4,8 @@ This directory vendors the complete crates.io `libsqlite3-sys 0.30.1` source
 (MIT; see LICENSE), excluding Cargo cache metadata. SQLite is public domain;
 SQLCipher retains its license in `sqlcipher/LICENSE`.
 
-The only upstream source edits are in `sqlite3/sqlite3.c` and
-`sqlcipher/sqlite3.c`: the exact `sqlite3WalReadFrame` change from
+Both `sqlite3/sqlite3.c` and `sqlcipher/sqlite3.c` include the exact
+`sqlite3WalReadFrame` change from
 https://github.com/sqlite/sqlite/commit/e5bf119821f25be1d7f10ef0a2edbe175289166e.
 It zeroes the unread suffix before reading a shorter WAL frame. The normal
 read length, error result, ABI, bindings, build flags, and version remain unchanged.
@@ -15,6 +15,12 @@ Addresses RUSTSEC-2026-0459 / CVE-2026-119375 in these bundled sources only.
 This is not a claim that SQLite 3.46.0 has every fix from SQLite 3.54.0.
 The SQLCipher copy receives the same fix but its encrypted build is not covered
 by the standard SQLite regression executable.
+
+The bundled SQLite copy also recognizes a private capture URI option on
+Windows. It opens the main file and its WAL and SHM files without following
+reparse points or creating sidecars. A private file-control operation lets the
+capture library verify the actual SHM handle. Normal connections do not select
+this option.
 
 ## Regression
 

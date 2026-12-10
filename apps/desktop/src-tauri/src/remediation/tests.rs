@@ -170,6 +170,22 @@ fn publication_attribution_covers_supported_vendor_sources_and_settings() {
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(config_path, case.config).unwrap();
         let store = Store::open(&directory.path().join("store")).unwrap();
+        let cwd = home.join("workspace");
+        std::fs::create_dir(&cwd).unwrap();
+        store
+            .replace_repositories(&[crate::store::RepositoryRecord {
+                key: "workspace".into(),
+                repo_name: "workspace".into(),
+                full_name: "workspace".into(),
+                status: "accessible".into(),
+                repo_root: Some(cwd.to_string_lossy().into_owned()),
+                suspected_path: None,
+                worktree_count: 1,
+                session_count: 1,
+                wsl_distro: None,
+                enabled: true,
+            }])
+            .unwrap();
         let key = SessionKey::new("native", case.agent.slug(), "session");
         store
             .upsert_sessions(
@@ -180,8 +196,9 @@ fn publication_attribution_covers_supported_vendor_sources_and_settings() {
                     wsl_distro: None,
                     title: None,
                     title_source: None,
-                    cwd: None,
+                    cwd: Some(cwd.to_string_lossy().into_owned()),
                     recorded_cwd: Some(String::new()),
+                    project_root: None,
                     surface: "cli".into(),
                     updated_at_epoch: Some(1),
                     activity_cursor: "cursor".into(),
@@ -258,6 +275,21 @@ fn publication_attribution_covers_supported_vendor_sources_and_settings() {
                 && record.expected_value_json.starts_with('"')
                 && record.precedence_hash.len() == 64
         }));
+        store
+            .lock()
+            .execute("UPDATE session SET cwd = NULL", [])
+            .unwrap();
+        let without_cwd = publication_config_attribution_with_home(
+            &store,
+            &key,
+            PublishedEvidence::Ready,
+            &serde_json::to_string(&evidence).unwrap(),
+            &home,
+        )
+        .unwrap();
+        assert!(without_cwd.records.is_empty());
+        assert!(without_cwd.model.is_none());
+        assert!(without_cwd.reasoning.is_none());
     }
 }
 
@@ -1391,6 +1423,7 @@ fn representative_path_resolution_omits_non_file_and_relative_sources() {
         title_source: None,
         cwd: None,
         recorded_cwd: Some(String::new()),
+        project_root: None,
         surface: "cli".into(),
         updated_at_epoch: Some(1),
         activity_cursor: String::new(),
