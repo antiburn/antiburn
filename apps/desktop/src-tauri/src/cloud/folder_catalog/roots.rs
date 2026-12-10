@@ -10,6 +10,13 @@ use super::{FILESYSTEM_SLOTS, STALL_TIME, access::AccessPolicy};
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const MAX_GHQ_ROOTS: usize = 32;
 
+fn home_hint() -> Option<PathBuf> {
+    let variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
 /// Local hints. A catalog still checks every path before it uses a hint.
 #[derive(Clone, Default)]
 pub struct FolderRoots {
@@ -39,11 +46,8 @@ impl FolderRoots {
     /// Git or opening the directories named in configuration.
     /// Skip Git includes and symlinked configs, and report an incomplete scan.
     pub async fn from_desktop<R: Runtime>(app: &AppHandle<R>) -> Self {
-        let home_variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
         let fallback = Self {
-            home: std::env::var_os(home_variable)
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute()),
+            home: home_hint(),
             protected: protected_locations().to_vec(),
             ghq_incomplete: true,
             retry_config: true,

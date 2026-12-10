@@ -4,7 +4,7 @@ use super::*;
 
 /// Share one process owner across distinct capture claims. At most one claim
 /// can write new chunk files, so admission uses the same spool quota as before.
-/// A claim keeps the owner lock without holding an in-process mutex during I/O.
+/// Claim I/O holds the owner lock and releases the in-process mutex.
 pub struct ConcurrentSpool {
     spool: Spool,
     active: Arc<Mutex<ActiveClaims>>,
@@ -38,6 +38,7 @@ impl ConcurrentSpool {
     }
 
     /// Retire due attempts on a blocking worker. Release all claims first.
+    /// Hold the claim mutex during the sweep so it cannot race a new claim.
     pub fn retire_expired_attempts(&self, now: SystemTime) -> Result<()> {
         let active = lock_state(&self.active)?;
         if !active.capture_ids.is_empty() {
