@@ -36,6 +36,7 @@ mod policy_runtime;
 mod upload_recovery;
 
 use loopback::Loopback;
+use rusqlite::OptionalExtension;
 
 const PACKAGE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -1376,10 +1377,12 @@ async fn retry_hints_hold_the_delivery_or_its_destination_after_restart() {
                     [],
                     |row| Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?)),
                 )
+                .optional()
                 .map_err(QueueError::from)
         })
         .await
-        .unwrap();
+        .unwrap()
+        .expect("worker did not save both service retry deadlines");
     assert!((50_000.0..=60_000.0).contains(&denied));
     assert!((290_000.0..=300_000.0).contains(&limited));
     for id in ["denied", "rate-limited"] {
@@ -2003,6 +2006,41 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
         assert!(receipt.status.integrity_accepted);
     }
     assert!(expected.is_empty());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_queue_reopens_while_sidecar_handles_outlive_the_last_connection() {
+    let tree = Tree::new();
+    let database = tree.db_path();
+    let queue = Queue::open(database.clone()).await.unwrap();
+    let (wal, shm) = queue
+        .write::<_, QueueError>(move |tx| {
+            tx.execute_batch(
+                "CREATE TABLE sidecar_test (value INTEGER NOT NULL);
+                 INSERT INTO sidecar_test VALUES (42);",
+            )?;
+            // File::open allows delete sharing on Windows, as does the queue's
+            // sidecar probe. Keep both handles past the last SQLite close.
+            let wal = fs::File::open(database.with_file_name("cloud.sqlite-wal")).unwrap();
+            let shm = fs::File::open(database.with_file_name("cloud.sqlite-shm")).unwrap();
+            Ok((wal, shm))
+        })
+        .await
+        .unwrap();
+
+    let wal_size_after_close = wal.metadata().unwrap().len();
+    let value = queue
+        .read::<_, QueueError>(|tx| {
+            Ok(tx.query_row("SELECT value FROM sidecar_test", [], |row| {
+                row.get::<_, i64>(0)
+            })?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(value, 42);
+    assert_eq!(wal_size_after_close, 0);
+    drop((wal, shm));
 }
 
 #[cfg(windows)]
