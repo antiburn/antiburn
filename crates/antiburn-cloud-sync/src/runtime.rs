@@ -199,6 +199,7 @@ impl<T: TransportFactory> Runtime<T> {
             .map_err(RuntimeError::Spool)?
         {
             if !exports.is_empty() || !transfers.is_empty() {
+                // Let active claims finish so retirement can update the spool.
                 return Ok(());
             }
             let worker = self.worker.clone();
@@ -430,8 +431,10 @@ impl<T: TransportFactory> Worker<T> {
     ) -> Result<Outcome, CaptureError> {
         let mut claim = self.spool.claim_saved(delivery.identity.clone())?;
         let saved = claim.entry()?.ok_or(CaptureError::InterruptedCapture)?;
-        if saved.state == CaptureState::Accepted {
-            return Ok(saved_outcome(saved, Duration::ZERO));
+        match saved.state {
+            CaptureState::Accepted => return Ok(saved_outcome(saved, Duration::ZERO)),
+            CaptureState::Cancelled => return Err(CaptureError::InterruptedCapture),
+            _ => {}
         }
         let mut transport = self.transport.connect(delivery)?;
         let mut result = claim.resume_step_without_finalization_replay(&mut transport);
@@ -466,6 +469,9 @@ impl<T: TransportFactory> Worker<T> {
         *wait = self.transport.retry_wait(&transport);
         let step = match result {
             Ok(step) => step,
+            Err(error @ (CaptureError::InterruptedCapture | CaptureError::CorruptSpool)) => {
+                return Err(error);
+            }
             Err(_) => {
                 // Negotiation and a replacement attempt can commit before a
                 // later request fails. Read the current spool progress again.

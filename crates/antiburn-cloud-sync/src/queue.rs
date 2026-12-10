@@ -155,6 +155,7 @@ pub enum DeliveryState {
     /// A fresh selection for this activity can replace this row.
     Stale,
     /// Export or transfer was interrupted and the saved state cannot resume.
+    /// The worker keeps any saved bytes and does not retry or replace this row.
     Blocked,
 }
 
