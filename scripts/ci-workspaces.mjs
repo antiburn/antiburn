@@ -34,6 +34,7 @@ export const WORKSPACES = [
       "checks-store",
       "cli-runtime",
       "cloud-capture",
+      "cloud-sync",
       "engine",
       "nudge",
       "hud",

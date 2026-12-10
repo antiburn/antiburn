@@ -5,7 +5,10 @@ use antiburn_cloud_capture::routing::{
     RecordedGitOrigin, RepositoryActionTarget, RoutingEvidence, SuccessfulWrite,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 const BACKFILL_MILLIS: i64 = 30 * 86_400 * 1_000;
 
@@ -72,6 +75,68 @@ pub struct FolderEvidence {
     pub checkout_origin: Option<RepositoryId>,
 }
 
+/// A directory the host must recheck before a saved folder route can send.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct FolderProof {
+    pub path: PathBuf,
+    pub directory_id: String,
+    /// The route stops here if the directory has a Git marker.
+    pub checkout_root: bool,
+}
+
+/// A live Git checkout that qualifies the source's exact owned CWD.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct LiveOriginProof {
+    pub cwd: PathBuf,
+    pub checkout: FolderProof,
+    pub repository: RepositoryId,
+}
+
+impl LiveOriginProof {
+    /// Match only the directory names between this CWD and its checkout root.
+    /// The caller still checks the saved directory identities and Git origin.
+    pub fn includes_path(&self, path: &Path) -> bool {
+        super::route_path_is_under(&self.cwd, path)
+            && super::route_path_is_under(path, &self.checkout.path)
+    }
+}
+
+/// Compare paths to enforce an exclusion or restrict historical fallback.
+/// A possible spelling match can block a route. It cannot grant access.
+pub fn historical_path_is_under(cwd: &Path, folder: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        fn normalize(path: &Path) -> PathBuf {
+            let folded = PathBuf::from(path.to_string_lossy().to_lowercase());
+            for alias in ["/etc", "/tmp", "/var"] {
+                if let Ok(suffix) = folded.strip_prefix(alias) {
+                    return Path::new("/private").join(&alias[1..]).join(suffix);
+                }
+            }
+            folded
+        }
+        let cwd = normalize(cwd);
+        let folder = normalize(folder);
+        let mut path = cwd.components();
+        folder.components().all(|component| {
+            path.next().is_some_and(|part| {
+                // The file system can treat distinct Unicode spellings as equal.
+                part == component
+                    || !part.as_os_str().to_string_lossy().is_ascii()
+                    || !component.as_os_str().to_string_lossy().is_ascii()
+            })
+        })
+    }
+    #[cfg(windows)]
+    {
+        cwd.starts_with(folder) || super::route_path::windows_path_may_be_under(cwd, folder)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        cwd.starts_with(folder)
+    }
+}
+
 /// Routing facts the adapter proved for the selected source version.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum RouteEvidence {
@@ -79,6 +144,11 @@ pub enum RouteEvidence {
     SuccessfulWrite(FolderEvidence),
     /// A historical checkout association with a verified fetch origin.
     VerifiedCheckoutOrigin(FolderEvidence),
+    /// A live checkout with an exact directory identity and current fetch origin.
+    LiveCheckoutOrigin {
+        folders: Vec<String>,
+        proof: LiveOriginProof,
+    },
     /// The adapter verified the repository and exact PR link in owned content.
     PullRequest(RepositoryId),
     /// Owned recorded activity names this exact repository.
@@ -92,20 +162,29 @@ pub enum RouteEvidence {
 }
 
 impl RouteEvidence {
-    pub(crate) fn is_pinned_pi(&self) -> bool {
-        match self {
-            Self::PiOrigin(_, origin) => origin.recorded_cwd.is_some(),
-            Self::PiWrite(_, write) => write.recorded_target.is_some(),
-            Self::PiRepositoryAction(..) => true,
-            _ => false,
-        }
+    /// A live origin can qualify within the controlling folder's workspace.
+    /// An exclusion or blocked folder prevents that origin match.
+    pub(crate) fn live_origin<'a>(
+        &self,
+        policy: &'a PolicySnapshot,
+    ) -> Option<(&LiveOriginProof, Option<&'a Workspace>)> {
+        let Self::LiveCheckoutOrigin { folders, proof } = self else {
+            return None;
+        };
+        let workspace = match folders.iter().find_map(|id| policy.choices.get(id)) {
+            Some(folder) => match &folder.decision {
+                FolderDecision::Approved { workspace, .. } => Some(workspace),
+                _ => return None,
+            },
+            None => None,
+        };
+        Some((proof, workspace))
     }
 
     pub(crate) fn matches_pi(&self, read: &RoutingEvidence) -> bool {
         match self {
             Self::PiOrigin(_, origin) => read.git_origin.as_ref() == Some(origin),
             Self::PiRepositoryAction(_, action) => read.repository_actions.contains(action),
-            Self::PiWrite(_, write) => read.successful_writes.contains(write),
             _ => false,
         }
     }
@@ -153,15 +232,11 @@ pub fn resolve(policy: &PolicySnapshot, source: &SourceEvidence) -> Routing {
     let mut rules = BTreeSet::new();
     for evidence in &source.routes {
         match evidence {
-            RouteEvidence::PiOrigin(..) | RouteEvidence::PiWrite(..)
-                if !evidence.is_pinned_pi() =>
-            {
-                continue;
-            }
+            RouteEvidence::PiOrigin(_, origin) if origin.recorded_cwd.is_none() => continue,
+            RouteEvidence::PiWrite(_, write) if write.recorded_target.is_none() => continue,
             RouteEvidence::OwnedCwd(path)
             | RouteEvidence::SuccessfulWrite(path)
             | RouteEvidence::VerifiedCheckoutOrigin(path)
-            | RouteEvidence::PiOrigin(path, _)
             | RouteEvidence::PiWrite(path, _) => {
                 let reviewed = path.folders.iter().find_map(|id| policy.choices.get(id));
                 let workspace = match reviewed {
@@ -190,6 +265,29 @@ pub fn resolve(policy: &PolicySnapshot, source: &SourceEvidence) -> Routing {
                 };
                 if let Some(origin) = &path.checkout_origin {
                     rules.insert((ApprovalRule::Origin(origin.clone()), workspace));
+                }
+            }
+            RouteEvidence::PiOrigin(path, _) => {
+                let mut choices = path.folders.iter().filter_map(|id| policy.choices.get(id));
+                let workspace = match choices.next().map(|choice| &choice.decision) {
+                    None => None,
+                    Some(FolderDecision::Approved { workspace, .. })
+                        if choices.all(|choice| {
+                            matches!(&choice.decision,
+                                FolderDecision::Approved { workspace: other, .. } if other == workspace)
+                        }) =>
+                    {
+                        Some(workspace)
+                    }
+                    _ => continue,
+                };
+                if let Some(origin) = &path.checkout_origin {
+                    rules.insert((ApprovalRule::Origin(origin.clone()), workspace));
+                }
+            }
+            RouteEvidence::LiveCheckoutOrigin { .. } => {
+                if let Some((proof, workspace)) = evidence.live_origin(policy) {
+                    rules.insert((ApprovalRule::Origin(proof.repository.clone()), workspace));
                 }
             }
             RouteEvidence::PullRequest(repo)

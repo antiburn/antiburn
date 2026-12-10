@@ -101,6 +101,10 @@ has expired.
 Incomplete reads can still provide evidence for directories they verify.
 This evidence does not change Burn Check coverage or Cloud upload eligibility.
 
+The Cloud folder editor counts indexed sessions with activity in the last 30
+days. Counts can be lower bounds when evidence is incomplete. Counts are
+unavailable when the read exceeds 8,192 sessions or 16 MiB of directory data.
+
 A transcript's project path is metadata. It does not grant read access to the
 project. Usable sessions can enter the index while repository verification is
 deferred. Saved scan locations guide repository discovery. Explicit source

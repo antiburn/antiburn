@@ -20,11 +20,13 @@ use std::{
     pin::{Pin, pin},
     sync::Arc,
     task::{Context, Poll, ready},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, ReadBuf, Take},
     runtime::Handle,
+    sync::watch,
+    time::Instant,
 };
 use tokio_util::io::ReaderStream;
 
@@ -32,7 +34,8 @@ mod signed;
 
 const MAX_API_BYTES: usize = 2 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
-const PART_BYTES_PER_SECOND: u64 = 64 * 1024;
+const PUT_STALL: Duration = Duration::from_secs(15);
+const PUT_BUDGET_BYTES_PER_SECOND: u64 = 128 * 1024;
 const MAX_CAPTURE_BYTES: u64 = 1_000_000_000;
 
 /// Host authorization purpose. Object storage never receives an API bearer.
@@ -60,8 +63,27 @@ pub enum Operation {
 /// then return `Ok(())`. If access is invalid or busy, return an error without
 /// calling `start`. The callback polls once and never waits for I/O.
 pub trait RequestFence: Send + Sync {
-    /// Admit one poll against the account access that issued this authorization.
+    /// Recheck saved host policy in the existing queue transaction before the
+    /// first poll. Read only through `tx`. Do not acquire another store lock.
+    fn check_dispatch(&self, _: &rusqlite::Transaction<'_>) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    /// Admit the first poll against the account that issued this authorization.
     fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError>;
+
+    /// Check the account before polling the body of an admitted PUT. A host
+    /// can use an atomic account check here so other authorized work does not
+    /// interrupt the admitted request.
+    fn admit_body(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
+        self.admit(start)
+    }
+
+    /// Observe a signed PUT only after its body supplies bytes to HTTP.
+    /// The adapter drops the guard when the body ends or the request stops.
+    fn part_body_started(&self) -> Option<Box<dyn Send>> {
+        None
+    }
 }
 
 /// A bearer and the host fence for the same account access and operation.
@@ -88,6 +110,16 @@ pub trait Authority: Send + Sync {
     /// Check the current source grant and content permission without network I/O.
     fn check_source(&self, delivery: &Delivery) -> Result<(), TransportError>;
 
+    /// Check the provider's admitted source against any host store binding.
+    /// Use the actual handles or native identity, not just a display path.
+    fn check_open_source(
+        &self,
+        _: &Delivery,
+        _: &antiburn_cloud_capture::Candidate,
+    ) -> Result<(), TransportError> {
+        Ok(())
+    }
+
     /// Supply the bearer and request fence after checking this operation for
     /// the saved delivery. For `Put`, the adapter uses only the fence.
     /// Do not hold a database transaction while refreshing credentials.
@@ -105,6 +137,11 @@ pub trait Authority: Send + Sync {
         origin: &str,
         path: &str,
     ) -> Result<(), TransportError>;
+
+    /// Report a running export for the exact saved delivery.
+    fn preparing(&self, _delivery: &Delivery) -> Option<Box<dyn Send>> {
+        None
+    }
 }
 
 /// Connect the scheduler's saved requests to one explicit service binding.
@@ -144,11 +181,26 @@ impl HttpTransportFactory {
 impl TransportFactory for HttpTransportFactory {
     type Adapter = HttpTransport;
 
+    fn preparing(&self, delivery: &Delivery) -> Option<Box<dyn Send>> {
+        self.authority.preparing(delivery)
+    }
+
     fn check_source(&self, delivery: &Delivery) -> Result<(), TransportError> {
         if self.service != delivery.service {
             return Err(TransportError::Unauthorized);
         }
         self.authority.check_source(delivery)
+    }
+
+    fn check_open_source(
+        &self,
+        delivery: &Delivery,
+        candidate: &antiburn_cloud_capture::Candidate,
+    ) -> Result<(), TransportError> {
+        if self.service != delivery.service {
+            return Err(TransportError::Unauthorized);
+        }
+        self.authority.check_open_source(delivery, candidate)
     }
 
     fn connect(
@@ -170,7 +222,6 @@ impl TransportFactory for HttpTransportFactory {
             latest_attempt: None,
             finalization_intent: false,
             retry_wait: None,
-            finalization_started: Cell::new(false),
         })
     }
 
@@ -211,10 +262,6 @@ impl TransportFactory for HttpTransportFactory {
     fn tracks_manifest_dispatch(&self) -> bool {
         true
     }
-
-    fn finalization_never_started(&self, transport: &HttpTransport) -> bool {
-        !transport.finalization_started.get()
-    }
 }
 
 /// Bridge the capture library's synchronous checkpoint API to Tokio HTTP.
@@ -231,7 +278,6 @@ pub struct HttpTransport {
     latest_attempt: Option<UploadAttempt>,
     finalization_intent: bool,
     retry_wait: Option<RetryWait>,
-    finalization_started: Cell<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -366,40 +412,45 @@ impl HttpTransport {
             .bearer_auth(bearer)
             .build()
             .map_err(|_| TransportError::Offline)?;
-        let restore_manifest_if_unsent = if route == Route::Manifest {
-            check_spool()?;
-            self.dispatch.mark_manifest_dispatch(&self.delivery)?
-        } else {
-            false
+        let recovery_operation = match route {
+            Route::Renew => Some("renew"),
+            Route::Finalize => Some("finalize"),
+            _ => None,
         };
-        let renewal_attempt = self
+        let manifest = route == Route::Manifest;
+        if manifest || recovery_operation.is_some() {
+            check_spool()?;
+        }
+        let restore_manifest_if_unsent =
+            manifest && self.dispatch.mark_manifest_dispatch(&self.delivery)?;
+        let attempt = self
             .known_attempt
             .as_ref()
             .map(|attempt| attempt.id.as_str());
-        let renewal = if route == Route::Renew {
-            Some(
+        let recovery = recovery_operation
+            .map(|operation| {
                 self.dispatch
-                    .permit_renewal(&self.delivery, renewal_attempt)?,
-            )
-        } else {
-            None
-        };
+                    .permit_recovery(&self.delivery, attempt, operation)
+                    .map(|charge| (operation, charge))
+            })
+            .transpose()?;
         let request_started = Cell::new(false);
-        let started_flag = match route {
-            Route::Renew | Route::Manifest => Some(&request_started),
-            Route::Finalize => Some(&self.finalization_started),
-            _ => None,
-        };
-        let response = self.send(request, fence.as_ref(), check_spool, started_flag);
-        if restore_manifest_if_unsent && !request_started.get() {
+        let response = self.send(
+            request,
+            fence.as_ref(),
+            check_spool,
+            None,
+            Some(&request_started),
+        );
+        if !request_started.get() && (restore_manifest_if_unsent || recovery.is_some()) {
             check_spool()?;
-            self.dispatch.restore_unsent_manifest(&self.delivery)?;
-        }
-        if let Some(previous_send) = renewal
-            && !request_started.get()
-        {
-            self.dispatch
-                .refund_renewal(&self.delivery, renewal_attempt, previous_send)?;
+            if restore_manifest_if_unsent {
+                self.dispatch.restore_unsent_manifest(&self.delivery)?;
+            }
+            if let Some((operation, charge)) = recovery {
+                self.dispatch
+                    .refund_recovery(&self.delivery, attempt, operation, charge)?;
+            }
         }
         let response = self
             .runtime
@@ -415,23 +466,32 @@ impl HttpTransport {
         request: Request,
         fence: &dyn RequestFence,
         check_spool: &dyn Fn() -> Result<(), E>,
+        put: Option<(Instant, watch::Receiver<Instant>)>,
         started_flag: Option<&Cell<bool>>,
     ) -> Result<Response, E> {
         self.runtime.block_on(async {
             let mut response = pin!(async move { self.client.execute(request).await });
             let mut started = false;
-            poll_fn(|context| {
+            let absolute_deadline = put.as_ref().map(|(deadline, _)| *deadline);
+            let network = poll_fn(|context| {
                 let progress = if started {
                     response.as_mut().poll(context)
                 } else {
-                    match self.dispatch.admit(&self.delivery, || {
+                    match self.dispatch.admit_with_transaction(&self.delivery, |tx| {
                         check_spool()?;
-                        Ok(poll_admitted(fence, || {
-                            if let Some(flag) = started_flag {
-                                flag.set(true);
-                            }
-                            response.as_mut().poll(context)
-                        })?)
+                        if absolute_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                            return Err(TransportError::Offline.into());
+                        }
+                        fence.check_dispatch(tx)?;
+                        Ok(poll_admitted(
+                            |start| fence.admit(start),
+                            || {
+                                if let Some(flag) = started_flag {
+                                    flag.set(true);
+                                }
+                                response.as_mut().poll(context)
+                            },
+                        )?)
                     }) {
                         Ok(progress) => {
                             started = true;
@@ -441,8 +501,15 @@ impl HttpTransport {
                     }
                 };
                 progress.map(|response| response.map_err(|_| TransportError::Offline.into()))
-            })
-            .await
+            });
+            if let Some((deadline, updates)) = put {
+                tokio::select! {
+                    result = network => result,
+                    _ = wait_for_put_timeout(deadline, updates) => Err(TransportError::Offline.into()),
+                }
+            } else {
+                network.await
+            }
         })
     }
 
@@ -613,36 +680,54 @@ impl HttpTransport {
         if response.status != 200 {
             return Err(TransportError::Rejected.into());
         }
-        if response.attempt != self.known_attempt {
+        // Cloud can omit attempt headers on the signed part grant. A grant
+        // cannot replace the attempt that the worker checked through status.
+        if response.attempt.is_some() && response.attempt != self.known_attempt {
             return Err(TransportError::Offline.into());
         }
         let part = serde_json::from_slice(&response.body).map_err(|_| TransportError::Rejected)?;
         let (url, headers) = signed::request(part, chunk, self.resource.scheme() == "http")?;
+        let expires_at = signed::expires_at(&url)?
+            .into_iter()
+            .chain(
+                self.known_attempt
+                    .as_ref()
+                    .map(|attempt| attempt.expires_at),
+            )
+            .min();
         let RequestAuthorization { fence, .. } = self.authorize(Operation::Put)?;
         self.authority.authorize_upload_target(
             &self.delivery,
             &url.origin().ascii_serialization(),
             url.path(),
         )?;
+        let budget = put_budget(chunk.compressed_bytes, expires_at, SystemTime::now())?;
+        let start = Instant::now();
+        let (progress, updates) = watch::channel(start);
         let stream = ReaderStream::with_capacity(
             FencedReader {
                 reader,
                 fence: fence.clone(),
+                progress,
+                body_activity: None,
             },
             64 * 1024,
         );
         let request = self
             .client
             .request(Method::PUT, url)
-            .timeout(
-                TIMEOUT
-                    + Duration::from_secs(chunk.compressed_bytes.div_ceil(PART_BYTES_PER_SECOND)),
-            )
             .headers(headers)
+            .timeout(budget)
             .body(reqwest::Body::wrap_stream(stream))
             .build()
             .map_err(|_| TransportError::Offline)?;
-        let response = self.send(request, fence.as_ref(), check_spool, None)?;
+        let response = self.send(
+            request,
+            fence.as_ref(),
+            check_spool,
+            Some((start + budget, updates)),
+            None,
+        )?;
         self.dispatch.check_owner()?;
         if !response.status().is_success() {
             return Err(TransportError::Offline.into());
@@ -944,12 +1029,12 @@ fn read_part_body(
 
 /// Poll once while the host holds the fence. A successful fence must call back.
 fn poll_admitted<T>(
-    fence: &dyn RequestFence,
+    admit: impl FnOnce(&mut dyn FnMut()) -> Result<(), TransportError>,
     poll: impl FnOnce() -> T,
 ) -> Result<T, TransportError> {
     let mut poll = Some(poll);
     let mut progress = None;
-    fence.admit(&mut || {
+    admit(&mut || {
         if let Some(poll) = poll.take() {
             progress = Some(poll());
         }
@@ -962,6 +1047,8 @@ fn poll_admitted<T>(
 struct FencedReader<R> {
     reader: R,
     fence: Arc<dyn RequestFence>,
+    progress: watch::Sender<Instant>,
+    body_activity: Option<Box<dyn Send>>,
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for FencedReader<R> {
@@ -970,12 +1057,59 @@ impl<R: AsyncRead + Unpin> AsyncRead for FencedReader<R> {
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let Self { reader, fence } = self.get_mut();
-        match poll_admitted(fence.as_ref(), || {
-            Pin::new(reader).poll_read(context, buffer)
-        }) {
-            Ok(progress) => progress,
+        let Self {
+            reader,
+            fence,
+            progress,
+            body_activity,
+        } = self.get_mut();
+        let previous = buffer.filled().len();
+        match poll_admitted(
+            |start| fence.admit_body(start),
+            || Pin::new(reader).poll_read(context, buffer),
+        ) {
+            Ok(Poll::Ready(Ok(()))) if buffer.filled().len() > previous => {
+                progress.send_replace(Instant::now());
+                if body_activity.is_none() {
+                    *body_activity = fence.part_body_started();
+                }
+                Poll::Ready(Ok(()))
+            }
+            Ok(read) => read,
             Err(_) => Poll::Ready(Err(io::ErrorKind::PermissionDenied.into())),
+        }
+    }
+}
+
+fn put_budget(
+    bytes: u64,
+    expiry: Option<SystemTime>,
+    now: SystemTime,
+) -> Result<Duration, TransportError> {
+    let budget = TIMEOUT + Duration::from_secs(bytes.div_ceil(PUT_BUDGET_BYTES_PER_SECOND));
+    let Some(expiry) = expiry else {
+        return Ok(budget);
+    };
+    let remaining = expiry
+        .duration_since(now)
+        .map_err(|_| TransportError::Offline)?;
+    if remaining.is_zero() {
+        return Err(TransportError::Offline);
+    }
+    Ok(budget.min(remaining))
+}
+
+/// Body reads indicate transport progress only. Cloud status confirms bytes.
+async fn wait_for_put_timeout(deadline: Instant, mut progress: watch::Receiver<Instant>) {
+    loop {
+        let stall = *progress.borrow_and_update() + PUT_STALL;
+        match tokio::time::timeout_at(deadline.min(stall), progress.changed()).await {
+            Ok(Ok(())) if Instant::now() < deadline => {}
+            Ok(Err(_)) => {
+                tokio::time::sleep_until(deadline.min(stall)).await;
+                return;
+            }
+            _ => return,
         }
     }
 }
@@ -1151,15 +1285,28 @@ fn upload_attempt(headers: &HeaderMap) -> Result<Option<UploadAttempt>, Transpor
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
     use tokio::io::AsyncWriteExt as _;
 
-    struct AccountFence(Mutex<bool>);
+    struct AccountFence {
+        admission: Mutex<()>,
+        current: AtomicBool,
+    }
 
     impl RequestFence for AccountFence {
         fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
-            let signed_in = self.0.try_lock().map_err(|_| TransportError::Offline)?;
-            if !*signed_in {
+            let _admission = self
+                .admission
+                .try_lock()
+                .map_err(|_| TransportError::Backpressure)?;
+            self.admit_body(start)
+        }
+
+        fn admit_body(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
+            if !self.current.load(Ordering::Acquire) {
                 return Err(TransportError::Unauthorized);
             }
             start();
@@ -1167,17 +1314,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn puts_use_the_earliest_fixed_deadline() {
+        let url =
+            Url::parse("https://example.test/part?X-Amz-Date=20261209T120000Z&X-Amz-Expires=65")
+                .unwrap();
+        let expiry = signed::expires_at(&url).unwrap().unwrap();
+        let start = expiry - Duration::from_secs(65);
+        let bytes = 8 * 1024 * 1024;
+        let budget = put_budget(bytes, None, start).unwrap();
+        assert_eq!(budget, Duration::from_secs(79));
+        assert_eq!(
+            put_budget(bytes, Some(expiry), start),
+            Ok(Duration::from_secs(65))
+        );
+        assert_eq!(
+            put_budget(bytes, Some(expiry), expiry),
+            Err(TransportError::Offline)
+        );
+
+        let duplicate = Url::parse(
+            "https://example.test/part?X-Amz-Date=20261209T120000Z&X-Amz-Expires=65&X-Amz-Expires=90",
+        ).unwrap();
+        assert_eq!(
+            signed::expires_at(&duplicate),
+            Err(TransportError::Rejected)
+        );
+    }
+
     #[tokio::test]
     async fn put_reader_rechecks_account_access_after_pending() {
-        let fence = Arc::new(AccountFence(Mutex::new(true)));
+        let fence = Arc::new(AccountFence {
+            admission: Mutex::new(()),
+            current: AtomicBool::new(true),
+        });
         let (reader, mut writer) = tokio::io::duplex(8);
         let mut reader = FencedReader {
             reader,
             fence: fence.clone(),
+            progress: watch::channel(Instant::now()).0,
+            body_activity: None,
         };
         let mut byte = [0];
         writer.write_all(&[1]).await.unwrap();
-        reader.read_exact(&mut byte).await.unwrap();
+        let progress = poll_fn(|context| {
+            let _held = fence.admission.lock().unwrap();
+            let mut buffer = ReadBuf::new(&mut byte);
+            assert_eq!(
+                fence.admit(&mut || panic!("first poll must wait for admission")),
+                Err(TransportError::Backpressure)
+            );
+            Poll::Ready(Pin::new(&mut reader).poll_read(context, &mut buffer))
+        })
+        .await;
+        assert!(matches!(progress, Poll::Ready(Ok(()))));
         assert_eq!(byte, [1]);
 
         let progress = poll_fn(|context| {
@@ -1186,7 +1376,7 @@ mod tests {
         })
         .await;
         assert!(progress.is_pending());
-        *fence.0.try_lock().unwrap() = false;
+        fence.current.store(false, Ordering::Release);
         writer.write_all(&[2]).await.unwrap();
         let error = reader.read_exact(&mut byte).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);

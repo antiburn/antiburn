@@ -97,9 +97,10 @@ session. Skip it without marking the page incomplete.
 Ambiguous or oversized sidecars block only their own candidate and mark the
 page incomplete. Folder discovery and Save follow continuations within a shared
 budget. Save still needs valid evidence for each selected folder group.
-Capture pins the transcript before
-reservation and checks the sidecar after reservation and again before
-publication. Every record must be a bounded LF-terminated JSON object. The
+Capture pins the transcript before reservation. The candidate binds the
+sidecar's project and `updatedAtMs` at admission. Capture checks both fields
+after reservation and again before publication. A changed date needs a new
+source read. Every record must be a bounded LF-terminated JSON object. The
 first record must be a user record with the observed `message.content` array.
 Capture verifies framing without rewriting bytes. The transcript stream uses ID
 `transcript`, role `native_transcript`, and schema `cursor-cli-jsonl`. It

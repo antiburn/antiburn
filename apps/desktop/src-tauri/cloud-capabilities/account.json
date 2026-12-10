@@ -7,18 +7,17 @@
     "allow-cloud-status",
     "allow-cloud-workspaces",
     "allow-cloud-open-dashboard",
-    "allow-cloud-open-project-folder",
     "allow-cloud-begin",
     "allow-cloud-cancel",
     "allow-cloud-sign-out",
     "allow-cloud-save-draft",
-    "allow-cloud-project-groups",
-    "allow-cloud-sync-status",
-    "allow-cloud-enable-sync",
-    "allow-cloud-reapprove-team-sync",
-    "allow-cloud-set-sync-project",
-    "allow-cloud-set-sync-enabled",
-    "allow-cloud-retry-sync",
-    "allow-cloud-backfill-sync"
+    "allow-cloud-folder-sync-inspect",
+    "allow-cloud-folder-sync-now",
+    "allow-cloud-folder-sync-read",
+    "allow-cloud-folder-sync-refresh-workspaces",
+    "allow-cloud-folder-sync-request-access",
+    "allow-cloud-folder-sync-save",
+    "allow-cloud-folder-sync-set-paused",
+    "allow-cloud-folder-sync-status"
   ]
 }

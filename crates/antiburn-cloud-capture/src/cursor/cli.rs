@@ -34,7 +34,7 @@ pub(super) struct CliSource {
     pub(super) id: String,
     root: Arc<CliRoot>,
     directory: Arc<Directory>,
-    metadata_workspace: String,
+    metadata: ChatProof,
 }
 
 #[derive(Deserialize)]
@@ -47,7 +47,7 @@ struct ChatMetadata {
     updated_at_ms: serde_json::Value,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ChatProof {
     workspace: String,
     project: ProjectEvidence,
@@ -155,7 +155,7 @@ impl CliRoot {
             id: id.into(),
             root: self.clone(),
             directory: Arc::new(directory),
-            metadata_workspace: proof.workspace,
+            metadata: proof,
         }))
     }
 
@@ -274,6 +274,22 @@ impl CliRoot {
 }
 
 impl CliSource {
+    /// Return the transcript directory and paired chat store identities.
+    #[cfg(unix)]
+    pub(super) fn store_identities(&self, root: &Path) -> Result<Vec<(u64, u64)>> {
+        if self.root.path != root {
+            return Err(Error::IdentityMismatch);
+        }
+        let projects = root.ancestors().nth(2).ok_or(Error::InvalidSource)?;
+        self.root.projects.verify_path(projects)?;
+        self.directory
+            .verify_path(self.path.parent().ok_or(Error::InvalidSource)?)?;
+        Ok(vec![
+            self.root.transcripts.physical_identity()?,
+            self.root.chats.physical_identity()?,
+        ])
+    }
+
     /// Check the current exact sidecar without opening the transcript.
     pub(super) fn project_evidence(
         &self,
@@ -283,13 +299,13 @@ impl CliSource {
         Ok(self.chat_proof(limits, deadline)?.project)
     }
 
-    /// Recheck the sidecar's workspace binding before using any of its fields.
+    /// Recheck the activity date and project from admission before using them.
     fn chat_proof(&self, limits: &Limits, deadline: Instant) -> Result<ChatProof> {
         let proof = self
             .root
             .metadata(&self.id, limits, deadline)?
             .ok_or(Error::UnsupportedSource)?;
-        if proof.workspace != self.metadata_workspace {
+        if proof != self.metadata {
             return Err(Error::SourceChanged);
         }
         Ok(proof)
@@ -318,8 +334,8 @@ impl CliSource {
         pinned: PinnedTranscript,
         mut emit: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
-        let evidence = self.project_evidence(limits, deadline)?;
-        if !selection.matches(&evidence)? {
+        let proof = self.chat_proof(limits, deadline)?;
+        if !selection.matches(&proof.project)? {
             return Err(Error::SourceChanged);
         }
         let PinnedTranscript { mut file, before } = pinned;
@@ -337,7 +353,7 @@ impl CliSource {
         )?;
         if !same_source(&before, &file.metadata()?)
             || !same_source(&before, &self.directory.source_file(&filename)?.metadata()?)
-            || self.project_evidence(limits, deadline)? != evidence
+            || self.chat_proof(limits, deadline)? != proof
         {
             return Err(Error::SourceChanged);
         }

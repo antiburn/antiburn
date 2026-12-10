@@ -160,7 +160,7 @@ impl Config {
 }
 
 /// Accept an exact origin, not a route, a credential, or a redirect target.
-fn canonical_origin(value: &str) -> Option<Url> {
+pub(super) fn canonical_origin(value: &str) -> Option<Url> {
     let url = Url::parse(value).ok()?;
     ((url.scheme() == "https" || debug_loopback_http(&url))
         && url.host_str().is_some()

@@ -339,6 +339,18 @@ pub(super) fn reopen(path: &Path, id: &str) -> Result<IdeSource> {
 }
 
 impl IdeSource {
+    /// Return the workspace directory, workspace database, and global database
+    /// identities pinned at admission, in that order.
+    #[cfg(unix)]
+    pub(super) fn store_identities(&self, root: &Path) -> Result<Vec<(u64, u64)>> {
+        self.workspace.database.ancestor_handle(root)?;
+        Ok(vec![
+            self.workspace.directory.physical_identity()?,
+            self.workspace.database.physical_identity(),
+            self.workspace.global.physical_identity(),
+        ])
+    }
+
     /// Resolve the exact global composer key, without reading its value.
     fn composer_row(&self, global: &Connection) -> Result<(&'static str, i64)> {
         let locator = rowid(global, "cursorDiskKV", "key", "value")?;

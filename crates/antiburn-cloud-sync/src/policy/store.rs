@@ -168,17 +168,22 @@ impl PolicyStore {
         Ok(())
     }
 
-    /// Read policy and grants within the caller's queue or status transaction.
-    pub fn load(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<PolicySnapshot> {
-        let owner = encode(owner)?;
-        let revision = tx
+    /// Read the account's policy revision without loading its grants.
+    pub fn revision(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<i64> {
+        Ok(tx
             .query_row(
                 "SELECT revision FROM cloud_policy_account WHERE owner = ?1",
-                [&owner],
+                [encode(owner)?],
                 |row| row.get(0),
             )
             .optional()?
-            .unwrap_or_default();
+            .unwrap_or_default())
+    }
+
+    /// Read policy and grants within the caller's queue or status transaction.
+    pub fn load(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<PolicySnapshot> {
+        let revision = Self::revision(tx, owner)?;
+        let owner = encode(owner)?;
         let mut choices = BTreeMap::new();
         let mut select =
             tx.prepare("SELECT choice FROM cloud_policy_choice WHERE owner = ?1 ORDER BY folder")?;

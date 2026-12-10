@@ -1,24 +1,18 @@
 use super::{Page, open_listed, read_codex_exclusions};
 use crate::store::cloud_capture::SourceKind;
 use antiburn_cloud_capture::{
-    Candidate, EntryKind, Error, Limits, SourceDirectoryEntries, SourceDirectoryGeneration,
+    EntryKind, Error, Limits, SourceDirectoryEntries, SourceDirectoryGeneration,
 };
 use antiburn_local::discovery::{
     AgentExplorer,
     agents::{codex::CodexExplorer, pi::PiExplorer},
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     time::Instant,
 };
-
-#[cfg(test)]
-thread_local! {
-    pub(in crate::cloud) static ENTRY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(in crate::cloud) static HEADER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
 
 struct DirectoryFrame {
     path: PathBuf,
@@ -46,11 +40,11 @@ pub(in crate::cloud) struct TreeScan {
     missing_names: bool,
 }
 
-/// Header-proved folder evidence only. Before completion a later file may
-/// identify the same native session. Never authorize upload with a preview.
+/// Progress toward a settled inventory. Read candidates with `unique_page`
+/// after `complete` is true.
 pub(in crate::cloud) struct ScanTurn {
-    pub(in crate::cloud) preview: Vec<Candidate>,
     /// Directory opens, entry reads, header checks, and directory validations.
+    #[cfg(test)]
     pub(in crate::cloud) visited: usize,
     pub(in crate::cloud) complete: bool,
     pub(in crate::cloud) partial: bool,
@@ -89,15 +83,7 @@ impl TreeScan {
     }
 
     /// Spend at most `budget` units. Keep the next unread directory entry or
-    /// pending header in memory, including when this turn proves no folder.
-    pub(in crate::cloud) fn turn(
-        &mut self,
-        budget: usize,
-        limits: &Limits,
-    ) -> Result<ScanTurn, Error> {
-        self.turn_until(budget, limits, None, &|| true)
-    }
-
+    /// pending header for the next turn when the deadline or budget expires.
     pub(in crate::cloud) fn turn_until(
         &mut self,
         budget: usize,
@@ -109,7 +95,6 @@ impl TreeScan {
         // A SQLite error can leave a name unrecorded. Discard the inventory on
         // error so a later turn cannot settle IDs from an incomplete listing.
         let mut inventory = self.inventory.take().ok_or(Error::InvalidSource)?;
-        let mut preview = Vec::new();
         let mut visited = 0;
         while visited < budget
             && !self.complete()
@@ -118,11 +103,8 @@ impl TreeScan {
         {
             visited += 1;
             if let Some((id, path)) = self.next_header.take() {
-                #[cfg(test)]
-                HEADER_READS.set(HEADER_READS.get() + 1);
                 match open_listed(self.kind, Some(&path), &id, limits, &excluded) {
-                    Ok(candidate) => preview.push(candidate),
-                    Err(Error::SourceExcluded) => (),
+                    Ok(_) | Err(Error::SourceExcluded) => (),
                     Err(_) => self.partial = true,
                 }
                 continue;
@@ -171,14 +153,11 @@ impl TreeScan {
                         self.validation_cursor = 0;
                         self.partial = false;
                         self.missing_names = false;
-                        preview.clear();
                     }
                     _ => self.missing_names = true,
                 }
                 continue;
             };
-            #[cfg(test)]
-            ENTRY_READS.set(ENTRY_READS.get() + 1);
             match directory.entries.next_entry() {
                 Ok(Some(entry)) => {
                     let Ok(kind) = entry.kind else {
@@ -202,7 +181,7 @@ impl TreeScan {
         }
         self.inventory = Some(inventory);
         Ok(ScanTurn {
-            preview,
+            #[cfg(test)]
             visited,
             complete: self.complete(),
             partial: self.partial || self.missing_names,
@@ -240,7 +219,6 @@ impl TreeScan {
                     .map_err(inventory_error)?;
                 self.partial = true;
             }
-            // Each file can prove its own folder, including a conflicting file.
             self.next_header = Some((id, path));
         }
         Ok(())
@@ -255,23 +233,6 @@ impl TreeScan {
             return Err(Error::InvalidSource);
         }
         Ok(inventory)
-    }
-
-    /// Recheck the owned header at the only matching path in the settled inventory.
-    pub(in crate::cloud) fn reopen(&self, id: &str, limits: &Limits) -> Result<Candidate, Error> {
-        let inventory = self.check_inventory()?;
-        let excluded = self.exclusions(None)?;
-        let path = inventory
-            .query_row(
-                "SELECT path FROM sessions WHERE id = ?1 AND path IS NOT NULL",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(inventory_error)?
-            .map(decode_path)
-            .transpose()?;
-        open_listed(self.kind, path.as_deref(), id, limits, &excluded)
     }
 
     /// Page in descending native ID order, as the upload cursor requires.

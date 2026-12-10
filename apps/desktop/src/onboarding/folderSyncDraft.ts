@@ -1,6 +1,9 @@
 /** Stable catalog identities and destination identities. */
 export type FolderId = string
 export type WorkspaceId = string
+/** The desktop distinguishes permission, path, and temporary failures. */
+export type FolderAccessState =
+  "ready" | "requires-access" | "denied" | "missing" | "unsupported" | "unavailable"
 /** A host folder. The path is a display label, never a filesystem input. */
 export type Folder = {
   id: FolderId
@@ -9,11 +12,29 @@ export type Folder = {
   displayPath: string
   kind: "folder" | "repository"
   access: "ready" | "requires-access"
+  accessState?: FolderAccessState
+  /** Display grouping only. This ID does not change ancestry or approval. */
+  primaryCheckoutId?: FolderId
+  /** Both checkouts report the same unambiguous fetch origin. The worker verifies it again. */
+  sameOriginAsPrimary?: boolean
+  /** The host has not resolved grouping for this checkout. Keep explicit choices available. */
+  checkoutPending?: boolean
   organizationLabel?: string
   counts?: { sessions?: number; clones?: number; worktrees?: number }
+  sessionCount?: {
+    status: "current" | "last-checked" | "lower-bound"
+    exact: number
+    subtree: number
+    expiresAtEpoch?: number
+  }
 }
 /** A destination supplied by the host. */
-export type Workspace = { id: WorkspaceId; kind: "personal" | "team"; label: string }
+export type Workspace = {
+  id: WorkspaceId
+  kind: "personal" | "team"
+  label: string
+  unavailableReason?: "workspace-access"
+}
 /** The standalone step's catalog and suggestion inputs. */
 export type FolderSyncInputs = {
   folders: readonly Folder[]
@@ -23,6 +44,10 @@ export type FolderSyncInputs = {
 /** Ordered explicit roots used to initialize a draft. */
 export type FolderSyncSeed = {
   roots: readonly { folderId: FolderId; workspaceId: WorkspaceId }[]
+  assignments?: Readonly<Record<FolderId, WorkspaceId>>
+  excludedIds?: readonly FolderId[]
+  /** Once set, only the reviewed folder IDs can inherit an assignment. */
+  reviewedIds?: readonly FolderId[]
 }
 /** Catalog changes based on the folder list passed to the picker. */
 export type FolderPickerChanges = {
@@ -35,8 +60,18 @@ export type FolderPickerChanges = {
 }
 /** A picker selects a folder and can return changes to the catalog. */
 export type PickerOutcome =
-  { kind: "picked"; folderId: FolderId; changes?: FolderPickerChanges } | { kind: "cancelled" }
-export type AccessOutcome = "granted" | "denied"
+  | {
+      kind: "picked"
+      folderId: FolderId
+      folders?: readonly Folder[]
+      changes?: FolderPickerChanges
+    }
+  | { kind: "cancelled" }
+export type AccessOutcome =
+  | FolderAccessState
+  | "granted"
+  | "cancelled"
+  | { state: FolderAccessState; folders: readonly Folder[] }
 /** One ready assignment for the Start callback. */
 export type ReadyFolder = {
   folderId: FolderId
@@ -47,7 +82,8 @@ export type ReadyFolder = {
 export type FolderSyncActions = {
   pickFolder(folders: readonly Folder[]): PickerOutcome | Promise<PickerOutcome>
   requestAccess(folderId: FolderId): AccessOutcome | Promise<AccessOutcome>
-  startSync(ready: readonly ReadyFolder[]): void | Promise<void>
+  openAccessSettings?(): void | Promise<void>
+  startSync?(ready: readonly ReadyFolder[]): void | Promise<void>
   onBack(): void
   onContinueLocally(): void
 }
@@ -56,7 +92,9 @@ export type FolderSyncDraft = {
   roots: readonly { folderId: FolderId; workspaceId: WorkspaceId }[]
   assignments: Readonly<Record<FolderId, WorkspaceId>>
   excludedIds: readonly FolderId[]
-  retainedExclusionScopes: Readonly<Record<FolderId, FolderId>>
+  /** Preview only. Map an excluded folder to the former root that still has retained children. */
+  retainedExclusionScopes?: Readonly<Record<FolderId, FolderId>>
+  reviewedIds?: readonly FolderId[] | undefined
   grantedAccessIds: readonly FolderId[]
   expansion: Readonly<Record<FolderId, boolean>>
 }
@@ -68,6 +106,7 @@ export type FolderSyncRow = {
   blockedBy: FolderId | null
   expanded: boolean
   children: readonly FolderSyncRow[]
+  reviewableChildren: readonly Folder[]
 }
 /** Structural membership remains detectable under a protected ancestor. */
 export type FolderSyncMembership = {
@@ -95,10 +134,31 @@ function hasWorkspace(inputs: FolderSyncInputs, workspaceId: WorkspaceId): boole
 function indexFolders(inputs: FolderSyncInputs): Index {
   const byId = new Map(inputs.folders.map((folder) => [folder.id, folder]))
   const children = new Map<FolderId, Folder[]>()
-  for (const folder of inputs.folders)
-    if (folder.parentId !== null)
-      children.set(folder.parentId, [...(children.get(folder.parentId) ?? []), folder])
+  for (const folder of inputs.folders) {
+    if (folder.parentId === null) continue
+    const siblings = children.get(folder.parentId)
+    if (siblings) siblings.push(folder)
+    else children.set(folder.parentId, [folder])
+  }
   return { byId, children }
+}
+
+/** Read the typed result when the desktop supplies it. Older fixtures use the legacy gate. */
+export function folderAccessState(folder: Folder): FolderAccessState {
+  return folder.accessState ?? folder.access
+}
+
+function blockingFolder(index: Index, draft: FolderSyncDraft, chain: readonly FolderId[]) {
+  return (
+    chain.find((id) => {
+      const folder = index.byId.get(id)
+      if (!folder) return false
+      return (
+        folderAccessState(folder) !== "ready" &&
+        (folder.accessState !== undefined || !draft.grantedAccessIds.includes(id))
+      )
+    }) ?? null
+  )
 }
 function ancestry(index: Index, folderId: FolderId): FolderId[] {
   const ids: FolderId[] = []
@@ -119,19 +179,24 @@ export function isFolderAncestor(
 ): boolean {
   return ancestry(indexFolders(inputs), folderId).includes(ancestorId)
 }
-/** Start an independent draft from a host seed. */
+/** Start an independent draft. Only previews track exclusions under removed roots. */
 export function createFolderSyncDraft(
-  _inputs: FolderSyncInputs,
+  inputs: FolderSyncInputs,
   seed?: FolderSyncSeed,
+  { preview = false } = {},
 ): FolderSyncDraft {
-  return {
+  const draft: FolderSyncDraft = {
     roots: seed?.roots.map((root) => ({ ...root })) ?? [],
-    assignments: {},
-    excludedIds: [],
-    retainedExclusionScopes: {},
+    assignments: seed?.assignments ?? {},
+    excludedIds: seed?.excludedIds ?? [],
+    ...(preview ? { retainedExclusionScopes: {} } : {}),
+    reviewedIds: seed?.reviewedIds ?? [],
     grantedAccessIds: [],
     expansion: {},
   }
+  if (seed?.reviewedIds !== undefined || !draft.roots.length) return draft
+  const index = indexFolders(inputs)
+  return draft.roots.reduce((next, { folderId }) => reviewBranch(index, next, folderId), draft)
 }
 function membership(
   index: Index,
@@ -146,13 +211,9 @@ function membership(
   const relevant = chain.slice(chain.indexOf(rootId))
   const excludedBy = relevant.find((id) => draft.excludedIds.includes(id)) ?? null
   if (excludedBy) return { covered: false, rootId, excludedBy, blockedBy: null }
-  const blockedBy =
-    chain.find(
-      (id) =>
-        index.byId.get(id)?.access === "requires-access" &&
-        !draft.grantedAccessIds.includes(id),
-    ) ?? null
-  return { covered: true, rootId, excludedBy: null, blockedBy }
+  const blockedBy = blockingFolder(index, draft, chain)
+  const covered = draft.reviewedIds === undefined || draft.reviewedIds.includes(folderId)
+  return { covered, rootId, excludedBy: null, blockedBy: covered ? blockedBy : null }
 }
 /** Locate included, excluded, and blocked folders without relying on visible rows. */
 export function getFolderSyncMembership(
@@ -195,6 +256,47 @@ export function getFolderSyncWorkspace(
 function isFolderExpanded(draft: FolderSyncDraft, folderId: FolderId): boolean {
   return draft.expansion[folderId] ?? draft.roots.some((root) => root.folderId === folderId)
 }
+
+/** A later catalog row can sit between two reviewed folders without joining their selection. */
+function includedChildren(index: Index, draft: FolderSyncDraft, folderId: FolderId): Folder[] {
+  return (index.children.get(folderId) ?? []).flatMap((child) => {
+    const member = membership(index, draft, child.id)
+    if (member.rootId === child.id || member.excludedBy) return []
+    return member.covered ? [child] : includedChildren(index, draft, child.id)
+  })
+}
+
+/** Keep an unreviewed clone out of the display when its origin is already represented. */
+function hasReviewedCheckout(
+  index: Index,
+  draft: FolderSyncDraft,
+  folder: Folder,
+  workspaceId: WorkspaceId,
+) {
+  if (!folder.primaryCheckoutId || !folder.sameOriginAsPrimary || index.children.has(folder.id))
+    return false
+  const primaryId = folder.primaryCheckoutId
+  const representsOrigin = (id: FolderId) => {
+    const member = membership(index, draft, id)
+    return (
+      member.covered &&
+      !member.blockedBy &&
+      effective(index, draft, id)?.workspaceId === workspaceId
+    )
+  }
+  if (representsOrigin(primaryId)) return true
+  for (const peer of index.byId.values()) {
+    if (
+      peer.id !== folder.id &&
+      peer.primaryCheckoutId === primaryId &&
+      peer.sameOriginAsPrimary &&
+      representsOrigin(peer.id)
+    )
+      return true
+  }
+  return false
+}
+
 /** Derive the list tree. Access hides a blocked branch's children. */
 export function getFolderSyncRows(
   inputs: FolderSyncInputs,
@@ -206,24 +308,17 @@ export function getFolderSyncRows(
     workspaceId: WorkspaceId,
     assignment: ReadyFolder["assignment"],
   ): FolderSyncRow {
-    const blockedBy =
-      ancestry(index, folder.id).find(
-        (id) =>
-          index.byId.get(id)?.access === "requires-access" &&
-          !draft.grantedAccessIds.includes(id),
-      ) ?? null
+    const blockedBy = blockingFolder(index, draft, ancestry(index, folder.id))
     const children = blockedBy
       ? []
-      : (index.children.get(folder.id) ?? [])
-          .filter((child) => !draft.excludedIds.includes(child.id))
-          .map((child) => {
-            const explicit = draft.assignments[child.id]
-            return build(
-              child,
-              explicit ?? workspaceId,
-              explicit === undefined ? "inherited" : "explicit",
-            )
-          })
+      : includedChildren(index, draft, folder.id).map((child) => {
+          const explicit = draft.assignments[child.id]
+          return build(
+            child,
+            explicit ?? workspaceId,
+            explicit === undefined ? "inherited" : "explicit",
+          )
+        })
     return {
       folder,
       workspaceId,
@@ -231,6 +326,19 @@ export function getFolderSyncRows(
       blockedBy,
       expanded: isFolderExpanded(draft, folder.id),
       children,
+      reviewableChildren: blockedBy
+        ? []
+        : (index.children.get(folder.id) ?? []).filter((child) => {
+            const state = membership(index, draft, child.id)
+            return (
+              child.kind === "repository" &&
+              folderAccessState(child) === "ready" &&
+              !child.checkoutPending &&
+              !state.covered &&
+              !state.excludedBy &&
+              !hasReviewedCheckout(index, draft, child, workspaceId)
+            )
+          }),
     }
   }
   return draft.roots.flatMap((root) => {
@@ -246,8 +354,119 @@ export function getFolderSyncSuggestions(
   const index = indexFolders(inputs)
   return inputs.suggestionIds.flatMap((id) => {
     const folder = index.byId.get(id)
+    const checkouts = index.children
+      .get(id)
+      ?.filter((child) => child.kind === "repository" && folderAccessState(child) === "ready")
+    if (
+      folder?.checkoutPending ||
+      (checkouts?.length && checkouts.every((child) => child.checkoutPending))
+    )
+      return []
     return folder && !membership(index, draft, id).covered ? [folder] : []
   })
+}
+
+/** Preview only the readable, direct repositories supplied for this suggestion. */
+export function getSuggestedCheckouts(
+  inputs: FolderSyncInputs,
+  parentId: FolderId,
+  representedCheckoutIds: ReadonlySet<FolderId>,
+) {
+  return inputs.folders.filter(
+    (folder) =>
+      folder.parentId === parentId &&
+      folder.kind === "repository" &&
+      folderAccessState(folder) === "ready" &&
+      !folder.checkoutPending &&
+      (!folder.sameOriginAsPrimary ||
+        !folder.primaryCheckoutId ||
+        !representedCheckoutIds.has(folder.primaryCheckoutId)),
+  )
+}
+
+/** Hide redundant inherited rows. A visible peer can represent a group for display only. */
+export function getFolderSyncWorktreeDuplicates(
+  roots: readonly FolderSyncRow[],
+  keepVisibleIds: readonly FolderId[] = [],
+  { useVisiblePeers = false } = {},
+) {
+  const byId = new Map<FolderId, FolderSyncRow>()
+  const visibleIds = new Set<FolderId>()
+  function visit(rows: readonly FolderSyncRow[], visible: boolean) {
+    for (const row of rows) {
+      byId.set(row.folder.id, row)
+      if (visible) visibleIds.add(row.folder.id)
+      visit(row.children, visible && row.expanded)
+    }
+  }
+  visit(roots, true)
+  const primaryByWorktree = new Map<FolderId, FolderId>()
+  const keepVisible = new Set(keepVisibleIds)
+  const peersByPrimary = new Map<FolderId, FolderSyncRow[]>()
+  if (useVisiblePeers) {
+    for (const row of byId.values()) {
+      const { primaryCheckoutId, sameOriginAsPrimary } = row.folder
+      if (
+        !primaryCheckoutId ||
+        !sameOriginAsPrimary ||
+        row.blockedBy ||
+        row.folder.checkoutPending
+      )
+        continue
+      const peers = peersByPrimary.get(primaryCheckoutId)
+      if (peers) peers.push(row)
+      else peersByPrimary.set(primaryCheckoutId, [row])
+    }
+  }
+  for (const [id, row] of byId) {
+    const primaryId = row.folder.primaryCheckoutId
+    if (
+      !primaryId ||
+      !row.folder.sameOriginAsPrimary ||
+      row.assignment !== "inherited" ||
+      row.blockedBy ||
+      row.children.length ||
+      row.reviewableChildren.length ||
+      keepVisible.has(id)
+    )
+      continue
+    const primary = byId.get(primaryId)
+    const needsVisiblePeer = useVisiblePeers && visibleIds.has(id)
+    const representative =
+      primary &&
+      !primary.folder.primaryCheckoutId &&
+      !primary.folder.checkoutPending &&
+      !primary.blockedBy &&
+      primary.workspaceId === row.workspaceId &&
+      (!needsVisiblePeer || visibleIds.has(primaryId))
+        ? primary
+        : peersByPrimary
+            .get(primaryId)
+            ?.find(
+              (peer) =>
+                peer.workspaceId === row.workspaceId &&
+                (!needsVisiblePeer || visibleIds.has(peer.folder.id)),
+            )
+    if (representative && representative.folder.id !== id)
+      primaryByWorktree.set(id, representative.folder.id)
+  }
+  return primaryByWorktree
+}
+
+/** Leave existing selections intact and omit new inherited worktree rules covered by the primary. */
+export function omitRedundantWorktreeReviews(
+  inputs: FolderSyncInputs,
+  draft: FolderSyncDraft,
+  savedReviewedIds: readonly FolderId[] = [],
+): FolderSyncDraft {
+  if (!draft.reviewedIds) return draft
+  const duplicates = getFolderSyncWorktreeDuplicates(getFolderSyncRows(inputs, draft))
+  if (!duplicates.size) return draft
+  const saved = new Set(savedReviewedIds)
+  return {
+    ...draft,
+    reviewedIds: draft.reviewedIds.filter((id) => !duplicates.has(id) || saved.has(id)),
+  }
 }
 /** Find the roots that can move under a new or restored parent without clearing other exclusions. */
 export function getFolderSyncOverlap(
@@ -281,13 +500,33 @@ function reveal(index: Index, draft: FolderSyncDraft, folderId: FolderId): Folde
   for (const id of ancestry(index, folderId).slice(0, -1)) expansion[id] = true
   return { ...draft, expansion }
 }
+
+/** Add the known branch at the time of the edit. Later catalog entries stay unapproved. */
+function reviewBranch(
+  index: Index,
+  draft: FolderSyncDraft,
+  folderId: FolderId,
+): FolderSyncDraft {
+  if (draft.reviewedIds === undefined) return draft
+  const reviewed = new Set(draft.reviewedIds)
+  function visit(id: FolderId) {
+    if (draft.excludedIds.includes(id)) return
+    reviewed.add(id)
+    for (const child of index.children.get(id) ?? []) {
+      if (!child.checkoutPending || reviewed.has(child.id)) visit(child.id)
+    }
+  }
+  visit(folderId)
+  return { ...draft, reviewedIds: [...reviewed] }
+}
 /** Add a root, restore its exclusion, or reveal its existing row. Confirm overlaps separately. */
 export function addFolderToDraft(
   inputs: FolderSyncInputs,
   draft: FolderSyncDraft,
   folderId: FolderId,
-  workspaceId = inputs.workspaces.find((item) => item.kind === "personal")?.id ??
-    inputs.workspaces[0]?.id,
+  workspaceId = inputs.workspaces.find(
+    (item) => item.kind === "personal" && !item.unavailableReason,
+  )?.id ?? inputs.workspaces.find((item) => !item.unavailableReason)?.id,
 ): FolderSyncDraft {
   const index = indexFolders(inputs)
   if (!index.byId.has(folderId)) return draft
@@ -296,23 +535,25 @@ export function addFolderToDraft(
   if (getFolderSyncOverlap(inputs, draft, folderId).affectedRoots.length) return draft
   if (state.excludedBy === folderId) return restoreFolderInDraft(inputs, draft, folderId)
   if (!workspaceId || !hasWorkspace(inputs, workspaceId)) return draft
-  return {
-    ...clearFolderExclusion(draft, folderId),
-    roots: [...draft.roots, { folderId, workspaceId }],
-  }
+  return reviewBranch(
+    index,
+    {
+      ...clearFolderExclusion(draft, folderId),
+      roots: [...draft.roots, { folderId, workspaceId }],
+    },
+    folderId,
+  )
 }
-
 function clearFolderExclusion(draft: FolderSyncDraft, folderId: FolderId): FolderSyncDraft {
   if (!draft.excludedIds.includes(folderId)) return draft
-  const retainedExclusionScopes = { ...draft.retainedExclusionScopes }
-  delete retainedExclusionScopes[folderId]
-  return {
-    ...draft,
-    excludedIds: draft.excludedIds.filter((id) => id !== folderId),
-    retainedExclusionScopes,
+  const next = { ...draft, excludedIds: draft.excludedIds.filter((id) => id !== folderId) }
+  if (draft.retainedExclusionScopes?.[folderId] !== undefined) {
+    const retainedExclusionScopes = { ...draft.retainedExclusionScopes }
+    delete retainedExclusionScopes[folderId]
+    next.retainedExclusionScopes = retainedExclusionScopes
   }
+  return next
 }
-
 /** Clear one exclusion while preserving unrelated excluded branches. */
 export function restoreFolderInDraft(
   inputs: FolderSyncInputs,
@@ -321,7 +562,11 @@ export function restoreFolderInDraft(
 ): FolderSyncDraft {
   const index = indexFolders(inputs)
   if (membership(index, draft, folderId).excludedBy !== folderId) return draft
-  return reveal(index, clearFolderExclusion(draft, folderId), folderId)
+  return reveal(
+    index,
+    reviewBranch(index, clearFolderExclusion(draft, folderId), folderId),
+    folderId,
+  )
 }
 /** Absorb existing roots in one update and make their choices explicit. */
 export function confirmFolderOverlap(
@@ -346,6 +591,7 @@ export function confirmFolderOverlap(
     roots,
     assignments,
   }
+  next = reviewBranch(index, next, folderId)
   for (const root of overlap.affectedRoots) next = reveal(index, next, root.folderId)
   return next
 }
@@ -400,7 +646,7 @@ function includedBranch(index: Index, draft: FolderSyncDraft, folderId: FolderId
   if (!membership(index, draft, folderId).covered) return []
   return [
     folderId,
-    ...(index.children.get(folderId) ?? []).flatMap((child) =>
+    ...includedChildren(index, draft, folderId).flatMap((child) =>
       includedBranch(index, draft, child.id),
     ),
   ]
@@ -413,7 +659,7 @@ export function getFolderSyncRemoval(
 ): FolderSyncRemoval {
   const index = indexFolders(inputs)
   const included = includedBranch(index, draft, folderId)
-  const immediateChildren = (index.children.get(folderId) ?? []).flatMap((child) => {
+  const immediateChildren = includedChildren(index, draft, folderId).flatMap((child) => {
     const value = effective(index, draft, child.id)
     return value ? [value] : []
   })
@@ -445,46 +691,90 @@ export function removeFolderFromDraft(
   if (isRoot) roots.splice(at, 1, ...inserted)
   else if (inserted.length) roots.splice(at + 1, 0, ...inserted)
   const assignments = { ...draft.assignments }
-  const exclusions = isRoot
-    ? [...draft.excludedIds]
-    : [...new Set([...draft.excludedIds, folderId])]
+  const reviewed = draft.reviewedIds && new Set(draft.reviewedIds)
+  const previewScopes = draft.retainedExclusionScopes
+  const parentRoot = membership(index, { ...draft, roots }, folderId).rootId
+  const needsExclusion = !isRoot || parentRoot !== null
+  if (isRoot) {
+    delete assignments[folderId]
+    if (!needsExclusion) reviewed?.delete(folderId)
+  }
+  let excludedIds = needsExclusion
+    ? [...new Set([...draft.excludedIds, folderId])]
+    : [...draft.excludedIds]
+  if (isRoot && choice === "all")
+    for (const folder of inputs.folders) {
+      const chain = ancestry(index, folder.id)
+      if (!chain.includes(folderId) || roots.some((root) => chain.includes(root.folderId)))
+        continue
+      delete assignments[folder.id]
+      reviewed?.delete(folder.id)
+      const excludedAt = excludedIds.indexOf(folder.id)
+      if (excludedAt >= 0 && !previewScopes?.[folder.id]) excludedIds.splice(excludedAt, 1)
+    }
+  for (const child of retained) delete assignments[child.folderId]
   const retainedExclusionScopes: Record<FolderId, FolderId> = {}
-  const rootIds = new Set(roots.map((root) => root.folderId))
-  const remainingBranches = new Set(roots.flatMap((root) => ancestry(index, root.folderId)))
-  const discardedBranches = new Set<FolderId>()
-  if (isRoot && !retained.length) discardedBranches.add(folderId)
-  const excludedIds = exclusions.filter((id) => {
-    const chain = ancestry(index, id)
-    const priorScope = draft.retainedExclusionScopes[id]
-    if (chain.some((ancestor) => rootIds.has(ancestor))) {
-      if (priorScope) retainedExclusionScopes[id] = priorScope
-      return true
-    }
-
-    // Keep exclusions from the removed branch while it still has retained roots.
-    const scope = isRoot && retained.length && chain.includes(folderId) ? folderId : priorScope
-    if (!scope || !remainingBranches.has(scope)) {
-      discardedBranches.add(id)
-      return false
-    }
-    retainedExclusionScopes[id] = scope
-    return true
-  })
-  if (discardedBranches.size) {
-    for (const id of Object.keys(assignments)) {
+  if (previewScopes) {
+    const remainingBranches = new Set(roots.flatMap((root) => ancestry(index, root.folderId)))
+    const rootIds = new Set(roots.map((root) => root.folderId))
+    const discardedBranches = new Set<FolderId>()
+    if (isRoot && retained.length === 0) discardedBranches.add(folderId)
+    excludedIds = excludedIds.filter((id) => {
       const chain = ancestry(index, id)
-      if (chain.some((ancestor) => rootIds.has(ancestor))) continue
-      if (
-        discardedBranches.has(id) ||
-        chain.some((ancestor) => discardedBranches.has(ancestor))
-      )
-        delete assignments[id]
+      const priorScope = previewScopes[id]
+      if (chain.some((ancestor) => rootIds.has(ancestor))) {
+        if (priorScope) retainedExclusionScopes[id] = priorScope
+        return true
+      }
+      const scope =
+        isRoot && retained.length && chain.includes(folderId) ? folderId : priorScope
+      if (!scope) return true
+      if (remainingBranches.has(scope)) {
+        retainedExclusionScopes[id] = scope
+        return true
+      }
+      discardedBranches.add(id)
+      reviewed?.delete(id)
+      return false
+    })
+    if (discardedBranches.size) {
+      for (const id of Object.keys(assignments)) {
+        const chain = ancestry(index, id)
+        if (chain.some((ancestor) => rootIds.has(ancestor))) continue
+        if (
+          discardedBranches.has(id) ||
+          chain.some((ancestor) => discardedBranches.has(ancestor))
+        )
+          delete assignments[id]
+      }
     }
   }
-  for (const child of retained) delete assignments[child.folderId]
-  return { ...draft, roots, assignments, excludedIds, retainedExclusionScopes }
+  const reviewedIds = reviewed && [...reviewed]
+  return {
+    ...draft,
+    roots,
+    assignments,
+    excludedIds,
+    reviewedIds,
+    ...(previewScopes ? { retainedExclusionScopes } : {}),
+  }
 }
-/** Return accessible assignments to current workspaces in display order. */
+
+/** Return the effective assignments that the user reviewed, including blocked folders. */
+export function getReviewedFolderAssignments(
+  inputs: FolderSyncInputs,
+  draft: FolderSyncDraft,
+): readonly (ReadyFolder & { blockedBy: FolderId | null })[] {
+  const index = indexFolders(inputs)
+  return inputs.folders.flatMap((folder) => {
+    const assignment = effective(index, draft, folder.id)
+    return assignment
+      ? [{ ...assignment, blockedBy: membership(index, draft, folder.id).blockedBy }]
+      : []
+  })
+}
+
+/** Traverse included folders with current folder and workspace access. Counts do not matter. */
 export function getFolderSyncReady(
   inputs: FolderSyncInputs,
   draft: FolderSyncDraft,
@@ -500,15 +790,17 @@ export function getFolderSyncReady(
     if (
       !folder ||
       draft.excludedIds.includes(folderId) ||
-      ancestry(index, folderId).some(
-        (id) =>
-          index.byId.get(id)?.access === "requires-access" &&
-          !draft.grantedAccessIds.includes(id),
-      )
+      (draft.reviewedIds !== undefined && !draft.reviewedIds.includes(folderId)) ||
+      blockingFolder(index, draft, ancestry(index, folderId))
     )
       return
-    if (hasWorkspace(inputs, workspaceId)) ready.push({ folderId, workspaceId, assignment })
-    for (const child of index.children.get(folderId) ?? []) {
+    if (
+      inputs.workspaces.some(
+        (workspace) => workspace.id === workspaceId && !workspace.unavailableReason,
+      )
+    )
+      ready.push({ folderId, workspaceId, assignment })
+    for (const child of includedChildren(index, draft, folderId)) {
       const explicit = draft.assignments[child.id]
       visit(
         child.id,

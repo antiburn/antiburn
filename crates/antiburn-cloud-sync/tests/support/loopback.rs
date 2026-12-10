@@ -12,6 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     sync::{Arc, Mutex, OnceLock},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -32,8 +33,12 @@ pub struct State {
     pub reserves: Vec<(ReservationRequest, Vec<u8>)>,
     pub put_order: Vec<String>,
     pub stalled: BTreeMap<String, Arc<Semaphore>>,
+    pub slow_bodies: BTreeSet<String>,
+    pub stalled_bodies: BTreeMap<String, Arc<Semaphore>>,
+    pub put_body_starts: Vec<String>,
     pub in_flight: usize,
     pub peak_puts: usize,
+    pub refuse_first_reservation: bool,
     pub lose_first_reservation: bool,
     pub reservation_failures: BTreeMap<String, (&'static str, &'static str)>,
     pub refused_reservations: Vec<String>,
@@ -46,13 +51,21 @@ pub struct State {
     pub confirmed_cancellations: Vec<String>,
     pub stalled_finalizations: BTreeMap<String, Arc<Semaphore>>,
     pub finalizations: Vec<String>,
+    pub finalization_requests: Vec<Vec<u8>>,
+    pub failed_finalizations: usize,
+    pub lose_first_finalization: bool,
+    pub hold_integrity: bool,
+    pub status_reads: Vec<String>,
+    pub attempt_expires_at: Option<String>,
     pub pending_first_finalization: bool,
     pub lose_next_finalization: bool,
     pub refuse_first_part_grant: bool,
+    pub part_origin: Option<String>,
     pub manifests: usize,
     pub lose_first_manifest: bool,
     pub stalled_manifest: Option<Arc<Semaphore>>,
     pub limit: Option<u64>,
+    pub capabilities: usize,
     requests: BTreeMap<String, Capture>,
 }
 
@@ -118,6 +131,16 @@ impl Loopback {
             .insert(id.to_owned(), release.clone());
         release
     }
+
+    pub fn accept_integrity(&self, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        let capture = state.requests.get_mut(id).unwrap();
+        assert_eq!(
+            capture.parts.len(),
+            capture.plan.as_ref().unwrap().chunks.len()
+        );
+        capture.finalized = true;
+    }
 }
 
 impl Drop for Loopback {
@@ -135,7 +158,7 @@ struct Request {
     body: Vec<u8>,
 }
 
-async fn request(stream: &mut TcpStream) -> Option<Request> {
+async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Request> {
     let mut reader = BufReader::new(stream);
     let mut first = String::new();
     if reader.read_line(&mut first).await.unwrap() == 0 {
@@ -167,7 +190,39 @@ async fn request(stream: &mut TcpStream) -> Option<Request> {
     }
     assert!(content_length <= 9 * 1024 * 1024);
     let mut body = vec![0; content_length];
-    reader.read_exact(&mut body).await.unwrap();
+    if method == "PUT" {
+        let id = target
+            .strip_prefix("/parts/")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        let (slow, stall) = {
+            let mut state = shared.lock().unwrap();
+            state.put_body_starts.push(id.into());
+            (
+                state.slow_bodies.contains(id),
+                state.stalled_bodies.remove(id),
+            )
+        };
+        let start = tokio::time::Instant::now();
+        let mut consumed = 0;
+        for (index, block) in body.chunks_mut(64 * 1024).enumerate() {
+            consumed += block.len();
+            if slow {
+                // Pace reads at 2 Mbit/s, including the final partial block.
+                tokio::time::sleep_until(start + Duration::from_micros(consumed as u64 * 4)).await;
+            }
+            reader.read_exact(block).await.ok()?;
+            if index == 0
+                && let Some(stall) = &stall
+            {
+                stall.acquire().await.ok()?.forget();
+            }
+        }
+    } else {
+        reader.read_exact(&mut body).await.unwrap();
+    }
     Some(Request {
         method,
         target,
@@ -175,31 +230,40 @@ async fn request(stream: &mut TcpStream) -> Option<Request> {
     })
 }
 
-async fn write_response(stream: &mut TcpStream, status: &str, body: &impl Serialize) {
-    write_response_with_headers(stream, status, body, "").await;
-}
-
-async fn write_response_with_headers(
+async fn write_response(
     stream: &mut TcpStream,
     status: &str,
     body: &impl Serialize,
-    extra: &str,
+    attempt: Option<(&str, String)>,
+    retry_after: Option<&str>,
 ) {
     let body = if status == "204 No Content" {
         Vec::new()
     } else {
         serde_json::to_vec(body).unwrap()
     };
-    let headers = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n{extra}\r\n",
+    let mut headers = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n",
         body.len()
     );
-    stream.write_all(headers.as_bytes()).await.unwrap();
-    stream.write_all(&body).await.unwrap();
+    if let Some((id, expiry)) = attempt {
+        write!(
+            headers,
+            "Antiburn-Upload-Attempt: {id}\r\nAntiburn-Upload-Expires-At: {expiry}\r\n"
+        )
+        .unwrap();
+    }
+    if let Some(delay) = retry_after {
+        write!(headers, "Retry-After: {delay}\r\n").unwrap();
+    }
+    headers.push_str("\r\n");
+    if stream.write_all(headers.as_bytes()).await.is_ok() {
+        let _ = stream.write_all(&body).await;
+    }
 }
 
 async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
-    let Some(request) = request(&mut stream).await else {
+    let Some(request) = request(&mut stream, &shared).await else {
         return;
     };
     if request.method == "PUT" {
@@ -234,7 +298,7 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             assert_eq!(digest, chunk.compressed_sha256);
             capture.parts.insert(key);
         }
-        write_response(&mut stream, "200 OK", &()).await;
+        write_response(&mut stream, "200 OK", &(), None, None).await;
     } else {
         if request.method == "POST" && request.target == "/v1/captures" {
             let reservation: ReservationRequest = serde_json::from_slice(&request.body).unwrap();
@@ -248,13 +312,19 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                 refusal
             };
             if let Some((status, retry_after)) = refusal {
-                let headers = format!("Retry-After: {retry_after}\r\n");
-                write_response_with_headers(&mut stream, status, &(), &headers).await;
+                write_response(&mut stream, status, &(), None, Some(retry_after)).await;
                 return;
             }
         }
         let (response, release, attempt) = {
             let mut state = shared.lock().unwrap();
+            let expiry = if request.target.ends_with("/part-urls")
+                || request.target.ends_with("/finalize")
+            {
+                None
+            } else {
+                state.attempt_expires_at.clone()
+            };
             let release = request
                 .target
                 .strip_prefix("/v1/captures/")
@@ -267,22 +337,18 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                         None
                     }
                 });
-            (
-                api_request(request, origin, &mut state),
-                release,
-                state.attempt,
-            )
+            let response = api_request(request, origin, &mut state);
+            let attempt = state
+                .attempt
+                .map(|(id, expiry)| (id, expiry.to_owned()))
+                .or_else(|| expiry.map(|expiry| ("00000000-0000-4000-8000-000000000042", expiry)));
+            (response, release, attempt)
         };
         if let Some(release) = release {
             release.acquire().await.unwrap().forget();
         }
         if let Some((status, body)) = response {
-            let headers = attempt.map_or_else(String::new, |(id, expires_at)| {
-                format!(
-                    "Antiburn-Upload-Attempt: {id}\r\nAntiburn-Upload-Expires-At: {expires_at}\r\n"
-                )
-            });
-            write_response_with_headers(&mut stream, status, &body, &headers).await;
+            write_response(&mut stream, status, &body, attempt, None).await;
         }
     }
 }
@@ -291,6 +357,7 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
     let target = request.target.as_str();
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if path == "/v1/captures/capabilities" {
+        state.capabilities += 1;
         assert_eq!(request.method, "GET");
         return Some((
             "200 OK",
@@ -311,8 +378,11 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
         let reservation: ReservationRequest = serde_json::from_slice(&request.body).unwrap();
         assert!(reservation.maximum_expanded_bytes <= state.limit.unwrap_or(16 * 1024 * 1024));
         let id = reservation.identity.capture_id.clone();
-        state.requests.entry(id).or_default();
         state.reserves.push((reservation, request.body));
+        if std::mem::take(&mut state.refuse_first_reservation) {
+            return Some(("409 Conflict", Value::Null));
+        }
+        state.requests.entry(id).or_default();
         if state.lose_first_reservation {
             state.lose_first_reservation = false;
             return None;
@@ -390,6 +460,7 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
     );
     if operation.is_empty() {
         assert_eq!(query, expected_query);
+        state.status_reads.push(id.into());
         let result = ServerStatus {
             identity: plan.identity.clone(),
             manifest_sha256: plan.manifest_sha256.clone(),
@@ -426,6 +497,7 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
             }
             let key: ChunkKey = serde_json::from_value(body["key"].clone()).unwrap();
             let chunk = capture.manifest.as_ref().unwrap().chunk(&key).unwrap();
+            let origin = state.part_origin.as_deref().unwrap_or(origin);
             let url = format!(
                 "{origin}/parts/{id}/{}/{}?partNumber=1&uploadId=synthetic-upload",
                 key.stream_id, key.index,
@@ -442,7 +514,16 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
         "finalize" => {
             assert_eq!(capture.parts.len(), plan.chunks.len());
             state.finalizations.push(id.into());
-            capture.finalized = !std::mem::take(&mut state.pending_first_finalization)
+            state.finalization_requests.push(request.body);
+            if std::mem::take(&mut state.lose_first_finalization) {
+                return None;
+            }
+            if state.failed_finalizations != 0 {
+                state.failed_finalizations -= 1;
+                return Some(("503 Unavailable", Value::Null));
+            }
+            capture.finalized = !state.hold_integrity
+                && !std::mem::take(&mut state.pending_first_finalization)
                 && (!state.defer_first_finalization || state.finalizations.len() > 1);
             if std::mem::take(&mut state.lose_next_finalization) {
                 return None;

@@ -56,6 +56,30 @@ impl Directory {
         Ok((metadata.dev(), metadata.ino()))
     }
 
+    /// Prove an admitted directory still belongs to this exact provider root.
+    /// Walk down from one open root without following links.
+    pub(crate) fn source_root_identity(
+        &self,
+        root: &Path,
+        directory_path: &Path,
+    ) -> Result<(u64, u64)> {
+        let relative = directory_path
+            .strip_prefix(root)
+            .map_err(|_| Error::InvalidSource)?;
+        let mut directory = Self::source(root)?;
+        let root_identity = directory.physical_identity()?;
+        for part in relative.components() {
+            let std::path::Component::Normal(name) = part else {
+                return Err(Error::InvalidSource);
+            };
+            directory = directory.source_dir(name.to_str().ok_or(Error::InvalidSource)?)?;
+        }
+        if directory.physical_identity()? != self.physical_identity()? {
+            return Err(Error::SourceChanged);
+        }
+        Ok(root_identity)
+    }
+
     /// Open a source child directory without following a symlink.
     pub fn source_dir(&self, name: &str) -> Result<Self> {
         Ok(Self {

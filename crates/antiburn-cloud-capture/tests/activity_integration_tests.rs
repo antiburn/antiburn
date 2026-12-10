@@ -173,21 +173,22 @@ fn opencode_activity_uses_message_owner_and_ignores_wal_and_extras() {
     let limits = Limits::default();
     let candidate = reopen_opencode(&path, "synthetic-opencode-session", &limits).unwrap();
     let first = verified(&candidate);
-    assert_eq!(first.0, 2);
+    assert_eq!(first.0, JANUARY_FIRST + 2_000);
     db.execute_batch(
-        "UPDATE session_v2 SET time_updated = 670, title = 'changed';
-         UPDATE session_message SET time_updated = 680 WHERE session_id = 'synthetic-opencode-parent';
-         UPDATE session_message SET data = json_set(data, '$.time.completed', 680, '$.metadata.new', 1)
+        "UPDATE session_v2 SET time_updated = 1767225667000, title = 'changed';
+         UPDATE session_message SET time_updated = 1767225668000 WHERE session_id = 'synthetic-opencode-parent';
+         UPDATE session_message SET data = json_set(data, '$.time.completed', 1767225668000, '$.metadata.new', 1)
            WHERE id = 'synthetic-msg-2';
-         UPDATE session_inbox SET time_created = 690;
-         UPDATE blob_v2 SET time_updated = 700;
+         UPDATE session_inbox SET time_created = 1767225669000;
+         UPDATE blob_v2 SET time_updated = 1767225670000;
          INSERT INTO global_state VALUES ('unrelated new WAL frame');",
     )
     .unwrap();
     assert_eq!(verified(&candidate), first);
-    db.execute_batch(
+    db.execute(
         "INSERT INTO session_message VALUES
-           ('synthetic-msg-3', 'synthetic-opencode-session', 'user', 3, 2, 2, '{\"text\":\"next\"}');",
+           ('synthetic-msg-3', 'synthetic-opencode-session', 'user', 3, ?1, ?1, '{\"text\":\"next\"}');",
+        [first.0],
     )
     .unwrap();
     let next = verified(&candidate);
@@ -278,8 +279,14 @@ fn cursor_cli_uses_the_bound_sidecar_date_and_conversation_fingerprint() {
         content.replace("\"updatedAtMs\":1767225601000", "\"updatedAtMs\":null"),
     )
     .unwrap();
+    let limits = Limits::default();
+    assert!(matches!(
+        cli.activity_evidence(&limits),
+        Err(antiburn_cloud_capture::Error::SourceChanged)
+    ));
+    let updated = reopen_cursor_cli(&root, id, &limits).unwrap();
     assert_eq!(
-        cli.activity_evidence(&Limits::default()).unwrap(),
+        updated.activity_evidence(&limits).unwrap(),
         ActivityEvidence::Unknown
     );
 }
@@ -289,11 +296,17 @@ fn cursor_ide_fingerprints_referenced_bubbles_and_checks_their_identity() {
     let (_directory, root) = materialize(CaptureSourceKind::CursorIdeComposer);
     let limits = Limits::default();
     let composer = reopen_cursor_ide(&root, "synthetic-ide-composer", &limits).unwrap();
+    let db = Connection::open(composer.source_path()).unwrap();
+    db.execute_batch(
+        "UPDATE cursorDiskKV SET value = json_remove(value, '$.createdAt')
+           WHERE key IN ('bubbleId:synthetic-ide-composer:synthetic-user',
+                         'bubbleId:synthetic-ide-composer:synthetic-assistant');",
+    )
+    .unwrap();
     assert_eq!(
         composer.activity_evidence(&limits).unwrap(),
         ActivityEvidence::Unknown
     );
-    let db = Connection::open(composer.source_path()).unwrap();
     db.execute_batch(
         "UPDATE cursorDiskKV
            SET value = json_set(value, '$.lastUpdatedAt', 1767225605000)
@@ -328,33 +341,37 @@ fn cursor_ide_fingerprints_referenced_bubbles_and_checks_their_identity() {
 
 #[test]
 fn cursor_desktop_uses_exact_chunked_headers() {
-    let (_directory, root) = materialize(CaptureSourceKind::CursorIdeComposer);
-    let global = root
-        .ancestors()
-        .nth(2)
-        .unwrap()
-        .join("globalStorage/state.vscdb");
-    let db = Connection::open(global).unwrap();
-    db.execute_batch(include_str!(
-        "../../../fixtures/cloud/cursor/ide-chunked.sql"
-    ))
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+    let workspace = fixtures::materialize_cursor_desktop(Path::new(PACKAGE), &root, &project);
+    let composer = reopen_cursor_ide(
+        &workspace,
+        fixtures::CURSOR_DESKTOP_SESSION_ID,
+        &Limits::default(),
+    )
     .unwrap();
-    let composer = reopen_cursor_ide(&root, "synthetic-chunked", &Limits::default()).unwrap();
+    let db = Connection::open(composer.source_path()).unwrap();
     db.execute_batch(
         "UPDATE cursorDiskKV SET value = json_set(value, '$.createdAt', '2026-01-01t00:00:13.12345678901z')
-           WHERE key LIKE 'bubbleId:synthetic-chunked:%';",
+           WHERE key IN (
+             'bubbleId:synthetic-desktop-composer:desktop-user',
+             'bubbleId:synthetic-desktop-composer:desktop-reply'
+           );",
     )
     .unwrap();
     let first = verified(&composer);
     assert_eq!(first.0, JANUARY_FIRST + 13_123);
     db.execute_batch(
         "UPDATE cursorDiskKV SET value = json_set(value, '$.headerLog.generation', 'later-generation')
-           WHERE key = 'composerData:synthetic-chunked';",
+           WHERE key = 'composerData:synthetic-desktop-composer';",
     )
     .unwrap();
     assert_eq!(verified(&composer), first);
     db.execute_batch(
-        "DELETE FROM cursorDiskKV WHERE key = 'composerConvHeaders:synthetic-chunked:000001';",
+        "DELETE FROM cursorDiskKV
+           WHERE key = 'composerConvHeaders:synthetic-desktop-composer:000000';",
     )
     .unwrap();
     assert!(composer.activity_evidence(&Limits::default()).is_err());

@@ -341,6 +341,8 @@ pub fn run() {
         });
         startup_registration::reconcile(app.handle(), settings.launch_at_login);
         app.manage(scan::ScanController::default());
+        #[cfg(feature = "cloud")]
+        cloud::folder_sync::preload(app.handle());
         app.manage(commands::session_stream::ActivityStreamState::default());
         app.manage(session_lifecycle::SessionEvents::default());
         app.manage(Schedulers::default());
@@ -961,21 +963,20 @@ mod tests {
     }
 
     const CLOUD_ACCOUNT_COMMANDS: &[&str] = &[
-        "cloud_backfill_sync",
         "cloud_begin",
         "cloud_cancel",
-        "cloud_enable_sync",
+        "cloud_folder_sync_inspect",
+        "cloud_folder_sync_now",
+        "cloud_folder_sync_read",
+        "cloud_folder_sync_refresh_workspaces",
+        "cloud_folder_sync_request_access",
+        "cloud_folder_sync_save",
+        "cloud_folder_sync_set_paused",
+        "cloud_folder_sync_status",
         "cloud_open_dashboard",
-        "cloud_open_project_folder",
-        "cloud_project_groups",
-        "cloud_reapprove_team_sync",
-        "cloud_retry_sync",
         "cloud_save_draft",
-        "cloud_set_sync_enabled",
-        "cloud_set_sync_project",
         "cloud_sign_out",
         "cloud_status",
-        "cloud_sync_status",
         "cloud_workspaces",
     ];
 

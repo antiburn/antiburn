@@ -87,8 +87,10 @@ it("recognizes a picked folder and updates its parent across successive picks", 
   expect(screen.getByRole("button", { name: "Remove Child" })).toBeVisible()
 
   pickFolder("C:\\Projects\\Division")
+  const divisionDialog = await screen.findByRole("dialog", { name: "Add Division?" })
+  fireEvent.click(within(divisionDialog).getByRole("button", { name: "Add Division" }))
   const division = await screen.findByRole("button", { name: "Subfolders of Division" })
-  fireEvent.click(division)
+  if (division.getAttribute("aria-expanded") === "false") fireEvent.click(division)
   const children = document.getElementById(division.getAttribute("aria-controls")!)!
   expect(within(children).getByRole("button", { name: "Remove Child" })).toBeVisible()
   expect(screen.getAllByRole("button", { name: "Remove Child" })).toHaveLength(1)

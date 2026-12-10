@@ -8,7 +8,10 @@ use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, SystemTime},
+};
 
 pub(super) const MAX_PART_BYTES: u64 = 9 * 1024 * 1024;
 
@@ -100,4 +103,50 @@ pub(super) fn request(
         return Err(TransportError::Rejected);
     }
     Ok((url, headers))
+}
+
+/// Read an explicit SigV4 deadline without interpreting opaque upload tokens.
+/// Other signed URLs still use the local size and stall bounds.
+pub(super) fn expires_at(url: &Url) -> Result<Option<SystemTime>, TransportError> {
+    let mut date = None;
+    let mut seconds = None;
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "X-Amz-Date" if date.is_none() => date = Some(value),
+            "X-Amz-Expires" if seconds.is_none() => seconds = Some(value),
+            "X-Amz-Date" | "X-Amz-Expires" => return Err(TransportError::Rejected),
+            _ => {}
+        }
+    }
+    let (date, seconds) = match (date, seconds) {
+        (None, None) => return Ok(None),
+        (Some(date), Some(seconds)) => (date, seconds),
+        _ => return Err(TransportError::Rejected),
+    };
+    if !date.is_ascii() || date.len() != 16 || !date.ends_with('Z') || &date[8..9] != "T" {
+        return Err(TransportError::Rejected);
+    }
+    let rfc3339 = format!(
+        "{}-{}-{}T{}:{}:{}Z",
+        &date[..4],
+        &date[4..6],
+        &date[6..8],
+        &date[9..11],
+        &date[11..13],
+        &date[13..15]
+    );
+    let issued: SystemTime =
+        time::OffsetDateTime::parse(&rfc3339, &time::format_description::well_known::Rfc3339)
+            .map_err(|_| TransportError::Rejected)?
+            .into();
+    let seconds = seconds
+        .parse::<u64>()
+        .map_err(|_| TransportError::Rejected)?;
+    if !(1..=604_800).contains(&seconds) {
+        return Err(TransportError::Rejected);
+    }
+    issued
+        .checked_add(Duration::from_secs(seconds))
+        .map(Some)
+        .ok_or(TransportError::Rejected)
 }

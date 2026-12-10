@@ -1,5 +1,4 @@
 const retryDelays = [150, 400]
-const extendedRetryDelays = [...retryDelays, 1000, 2000]
 
 /** Map only closed desktop errors. Never show raw command errors. */
 export function cloudReadScopeMessage(error: unknown) {
@@ -16,44 +15,18 @@ export function cloudReadScopeMessage(error: unknown) {
   }
 }
 
-/** A local listing can miss authority that a concurrent workspace check renews. */
-export function cloudReadNeedsVerifiedScope(error: unknown) {
-  const message = error instanceof Error ? error.message : error
-  return message === "Cloud account changed." || message === "Cloud workspace sign-in required."
-}
-
 /** Retry incomplete reads. A caller can stop retries without cancelling a read already sent. */
 export async function retryCloudRead<T>(
   read: () => Promise<T>,
   signal: AbortSignal,
-  retryResult: (value: T) => boolean = () => false,
-  onExtendedRetry?: () => void,
-  retryError?: (error: unknown) => boolean,
-  canRetry: () => boolean = () => true,
+  incomplete: (value: T) => boolean,
 ): Promise<T> {
-  const delays = onExtendedRetry ? extendedRetryDelays : retryDelays
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted()
-    const delay = delays[attempt]
-    let result: { value: T } | { error: unknown }
-    try {
-      result = { value: await read() }
-    } catch (error) {
-      result = { error }
-    }
-    if (
-      delay !== undefined &&
-      canRetry() &&
-      ("error" in result ? retryError?.(result.error) : retryResult(result.value))
-    ) {
-      signal.throwIfAborted()
-      if (attempt === retryDelays.length) onExtendedRetry?.()
-      await waitForReadRetry(delay, signal)
-      signal.throwIfAborted()
-      if (canRetry()) continue
-    }
-    if ("error" in result) throw result.error
-    return result.value
+    const value = await read()
+    const delay = retryDelays[attempt]
+    if (delay === undefined || !incomplete(value)) return value
+    await waitForReadRetry(delay, signal)
   }
 }
 

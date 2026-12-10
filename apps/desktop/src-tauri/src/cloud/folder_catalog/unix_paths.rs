@@ -16,15 +16,17 @@ const DIR_SEARCH: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
 #[cfg(target_os = "macos")]
 const DIR_SEARCH: libc::c_int = libc::O_SEARCH;
 
-pub(super) fn open_directory(path: &Path) -> io::Result<File> {
+pub(in crate::cloud) fn open_directory(path: &Path) -> io::Result<File> {
     open_path(path, libc::O_RDONLY | libc::O_DIRECTORY)
 }
 
-pub(super) fn open_file(path: &Path) -> io::Result<File> {
+pub(in crate::cloud) fn open_file(path: &Path) -> io::Result<File> {
     open_path(path, libc::O_RDONLY)
 }
 
 fn open_path(path: &Path, flags: libc::c_int) -> io::Result<File> {
+    #[cfg(target_os = "macos")]
+    check_mount_boundary(path)?;
     let path = expand_system_alias(path)?;
     let mut parts = path.components();
     if parts.next() != Some(Component::RootDir) {
@@ -63,6 +65,84 @@ fn open_path(path: &Path, flags: libc::c_int) -> io::Result<File> {
     Ok(directory)
 }
 
+/// Use the kernel mount table before any path probe. `MNT_NOWAIT` does not
+/// ask mounted file systems for current data. A custom mount can sit under
+/// any local folder, not only under `/Volumes`.
+#[cfg(target_os = "macos")]
+pub(super) fn check_mount_boundary(path: &Path) -> io::Result<()> {
+    use std::{cell::RefCell, mem::MaybeUninit};
+
+    const MAX_MOUNTS: usize = 256;
+    thread_local! {
+        static MOUNTS: RefCell<Vec<MaybeUninit<libc::statfs>>> =
+            RefCell::new(vec![MaybeUninit::uninit(); MAX_MOUNTS]);
+    }
+    MOUNTS.with_borrow_mut(|mounts| {
+        let byte_len = (MAX_MOUNTS * size_of::<libc::statfs>()) as libc::c_int;
+        // SAFETY: The buffer holds MAX_MOUNTS statfs records and the call
+        // gets its exact size. The kernel writes only to this buffer.
+        let count =
+            unsafe { libc::getfsstat(mounts.as_mut_ptr().cast(), byte_len, libc::MNT_NOWAIT) };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if count as usize >= MAX_MOUNTS {
+            return Err(io::Error::other(
+                "Mount table exceeded the folder access limit",
+            ));
+        }
+        let path = local_spelling(path);
+        for mount in &mounts[..count as usize] {
+            // SAFETY: getfsstat initialized every record in this slice.
+            let mount = unsafe { mount.assume_init_ref() };
+            let name = &mount.f_mntonname;
+            // SAFETY: c_char and u8 both hold one byte. The slice covers the
+            // same initialized array and lives no longer than that array.
+            let name = unsafe { std::slice::from_raw_parts(name.as_ptr().cast(), name.len()) };
+            let name = CStr::from_bytes_until_nul(name).map_err(io::Error::other)?;
+            let name = Path::new(OsStr::from_bytes(name.to_bytes()));
+            if crosses_mount(&path, name) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn local_spelling(path: &Path) -> PathBuf {
+    let mut path = PathBuf::from(path.to_string_lossy().to_lowercase());
+    if let Ok(suffix) = path.strip_prefix("/system/volumes/data") {
+        // Finder uses the root spelling for locations on the Data volume.
+        path = Path::new("/").join(suffix);
+    }
+    for alias in ["/var", "/tmp", "/etc"] {
+        if let Ok(suffix) = path.strip_prefix(alias) {
+            return Path::new("/private").join(&alias[1..]).join(suffix);
+        }
+    }
+    path
+}
+
+#[cfg(target_os = "macos")]
+fn crosses_mount(path: &Path, mount: &Path) -> bool {
+    let mount = local_spelling(mount);
+    if mount == Path::new("/") {
+        return false;
+    }
+    if path.components().count() < mount.components().count() {
+        return false;
+    }
+    path.components()
+        .zip(mount.components())
+        .all(|(part, root)| {
+            let part = part.as_os_str().as_bytes();
+            let root = root.as_os_str().as_bytes();
+            // Treat a possible Unicode spelling of the mount as uncertain.
+            part == root || !part.is_ascii() || !root.is_ascii()
+        })
+}
+
 fn expand_system_alias(path: &Path) -> io::Result<PathBuf> {
     if cfg!(target_os = "macos") {
         for alias in ["/var", "/tmp", "/etc"] {
@@ -83,12 +163,12 @@ fn c_name(name: &OsStr) -> io::Result<CString> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn opened_path(file: &File) -> io::Result<PathBuf> {
+pub(in crate::cloud) fn opened_path(file: &File) -> io::Result<PathBuf> {
     fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn opened_path(file: &File) -> io::Result<PathBuf> {
+pub(in crate::cloud) fn opened_path(file: &File) -> io::Result<PathBuf> {
     let mut path = [0; libc::MAXPATHLEN as usize];
     // SAFETY: F_GETPATH writes at most MAXPATHLEN bytes to this buffer.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } != 0 {
@@ -135,7 +215,7 @@ impl DirectoryStream {
         Ok(Self(stream))
     }
 
-    pub(super) fn next(&mut self) -> io::Result<Option<(PathBuf, libc::mode_t)>> {
+    pub(super) fn next(&mut self) -> io::Result<Option<(PathBuf, u8)>> {
         loop {
             // SAFETY: The thread owns errno and this directory stream.
             unsafe { *errno() = 0 };
@@ -157,25 +237,9 @@ impl DirectoryStream {
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
-            let kind = match entry.d_type {
-                libc::DT_DIR => libc::S_IFDIR,
-                libc::DT_REG => libc::S_IFREG,
-                libc::DT_LNK => libc::S_IFLNK,
-                libc::DT_UNKNOWN => {
-                    // SAFETY: The stream owns an open directory descriptor.
-                    let fd = unsafe { libc::dirfd(self.0.as_ptr()) };
-                    match stat_entry(fd, name) {
-                        Ok(mode) => mode,
-                        // Count this visit, but ignore an entry that disappeared.
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-                        Err(error) => return Err(error),
-                    }
-                }
-                _ => 0,
-            };
             return Ok(Some((
                 PathBuf::from(OsStr::from_bytes(name.to_bytes())),
-                kind,
+                entry.d_type,
             )));
         }
     }
@@ -192,3 +256,34 @@ impl Drop for DirectoryStream {
 use libc::__errno_location as errno;
 #[cfg(target_os = "macos")]
 use libc::__error as errno;
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_custom_mounts_before_probing_their_paths() {
+        let crosses_mount = |path: &Path, mount| super::crosses_mount(&local_spelling(path), mount);
+        let mount = Path::new("/System/Volumes/Data/Users/example/dev/shared");
+        for path in [
+            "/Users/example/dev/shared",
+            "/users/EXAMPLE/dev/SHARED/repo",
+            "/System/Volumes/Data/Users/example/dev/shared/repo/.git",
+        ] {
+            assert!(crosses_mount(Path::new(path), mount));
+        }
+        assert!(!crosses_mount(
+            Path::new("/Users/example/dev/shared-other"),
+            mount
+        ));
+        assert!(!crosses_mount(Path::new("/Users/example/dev"), mount));
+        assert!(!crosses_mount(
+            Path::new("/Users/example"),
+            Path::new("/System/Volumes/Data")
+        ));
+        assert!(crosses_mount(
+            Path::new("/var/synthetic/repo"),
+            Path::new("/private/var/synthetic")
+        ));
+    }
+}

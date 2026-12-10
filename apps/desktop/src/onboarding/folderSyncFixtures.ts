@@ -58,7 +58,10 @@ const folders: readonly Folder[] = [
     organizationLabel: "Studio Team",
     counts: { sessions: 34, worktrees: 2 },
   }),
-  folder("studio-brand", "studio", "Brand", "~/Studio/Brand", { counts: { sessions: 12 } }),
+  folder("studio-brand", "studio", "Brand", "~/Studio/Brand", {
+    kind: "repository",
+    counts: { sessions: 12 },
+  }),
   folder("studio-campaigns", "studio", "Campaigns", "~/Studio/Campaigns", {
     counts: { sessions: 8 },
   }),

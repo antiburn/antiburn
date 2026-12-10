@@ -1,13 +1,15 @@
 //! Apply folder policy and dispatch fences to the durable delivery queue.
 
-use super::{Delivery, DeliveryState, Queue, QueueError, open};
+use super::{Delivery, DeliveryState, FolderProof, LiveOriginProof, Queue, QueueError, open};
 use crate::policy::{
     BytesLeft, FolderChoice, PolicyError, PolicyOwner, PolicySnapshot, PolicyStore,
-    RetryPermission, SaveAuthority, SourceEvidence, SyncProgress, Workspace, retry_permission,
+    RetryPermission, RouteEvidence, SaveAuthority, SourceEvidence, SyncProgress, Workspace,
+    historical_path_is_under, retry_permission,
 };
 use antiburn_cloud_capture::TransportError;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, PolicyError>;
@@ -34,6 +36,10 @@ pub(super) fn migrate(connection: &mut Connection) -> Result<()> {
              resource TEXT NOT NULL,
              account_id TEXT NOT NULL,
              PRIMARY KEY (issuer, resource, account_id)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS sync_policy_folder_paths (
+             owner TEXT PRIMARY KEY NOT NULL,
+             paths BLOB NOT NULL
          ) STRICT;
          CREATE TABLE IF NOT EXISTS sync_transfer_replays (
             capture_id TEXT NOT NULL,
@@ -70,6 +76,13 @@ pub struct DispatchGuard {
     reconcile: bool,
 }
 
+/// The row before and after charging one recovery request. The count can
+/// stay at eight when the charge updates only the next retry time.
+pub(crate) struct RecoveryCharge {
+    previous: Option<(i64, i64)>,
+    charged: (i64, i64),
+}
+
 impl DispatchGuard {
     /// True only for a revoked delivery. The adapter may only reconcile the
     /// saved reservation, read its status, or request its cancellation.
@@ -99,6 +112,20 @@ impl DispatchGuard {
     where
         E: From<TransportError>,
     {
+        self.admit_with_transaction(delivery, |_| start())
+    }
+
+    /// Give the first-poll caller the existing dispatch transaction for
+    /// additional revision reads. The caller must not write or open another
+    /// connection while this transaction holds the SQLite writer lock.
+    pub(crate) fn admit_with_transaction<T, E>(
+        &self,
+        delivery: &Delivery,
+        start: impl FnOnce(&Transaction<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E>
+    where
+        E: From<TransportError>,
+    {
         self.check_owner()?;
         let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
         let tx = connection
@@ -106,7 +133,7 @@ impl DispatchGuard {
             .map_err(|_| TransportError::Offline)?;
         self.check_owner()?;
         self.check_in(&tx, delivery)?;
-        start()
+        start(&tx)
     }
 
     /// Check database ownership without dropping replies to revoked requests.
@@ -121,6 +148,13 @@ impl DispatchGuard {
         delivery: &Delivery,
         read: &antiburn_cloud_capture::routing::RoutingEvidence,
     ) -> std::result::Result<(), TransportError> {
+        if delivery
+            .pi_origin_cwd
+            .as_ref()
+            .is_some_and(|cwd| cwd != &read.recorded_cwd)
+        {
+            return Err(TransportError::Unauthorized);
+        }
         self.check_owner()?;
         let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
         let tx = connection
@@ -139,7 +173,9 @@ impl DispatchGuard {
         evidence.routes.retain(|route| route.matches_pi(read));
         let policy =
             PolicyStore::load(&tx, &owner(delivery)).map_err(|_| TransportError::Offline)?;
-        if permission(&policy, delivery, &evidence) == RetryPermission::Send {
+        if permission(&tx, &policy, delivery, &evidence).map_err(|_| TransportError::Offline)?
+            == RetryPermission::Send
+        {
             Ok(())
         } else {
             Err(TransportError::Unauthorized)
@@ -183,7 +219,7 @@ impl DispatchGuard {
             match evidence {
                 Some(evidence) => {
                     let evidence = serde_json::from_slice(&evidence)?;
-                    Ok(permission(&policy, delivery, &evidence) == RetryPermission::Send)
+                    Ok(permission(tx, &policy, delivery, &evidence)? == RetryPermission::Send)
                 }
                 None => Ok(!has_policy(tx, &owner)?),
             }
@@ -230,13 +266,14 @@ impl DispatchGuard {
         tx.commit().map_err(|_| TransportError::Offline)
     }
 
-    /// Charge one renewal before dispatch and return the previous send time.
-    /// Keep the charge if a request may have reached the service.
-    pub(crate) fn permit_renewal(
+    /// Space recovery sends for the saved attempt. After eight sends, allow
+    /// one send per five minutes. Commit the charge before dispatch.
+    pub(crate) fn permit_recovery(
         &self,
         delivery: &Delivery,
         attempt: Option<&str>,
-    ) -> std::result::Result<Option<i64>, TransportError> {
+        operation: &str,
+    ) -> std::result::Result<RecoveryCharge, TransportError> {
         let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -244,37 +281,43 @@ impl DispatchGuard {
         self.check_owner()?;
         let id = &delivery.identity.capture_id;
         let attempt = attempt.unwrap_or("legacy");
-        let previous_send = tx
+        let previous = tx
             .query_row(
-                "SELECT last_sent_at_ms FROM sync_transfer_replays
-                 WHERE capture_id = ?1 AND attempt = ?2 AND operation = 'renew'",
-                params![id, attempt],
-                |row| row.get(0),
+                "SELECT sent, last_sent_at_ms FROM sync_transfer_replays
+                 WHERE capture_id = ?1 AND attempt = ?2 AND operation = ?3",
+                params![id, attempt, operation],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|_| TransportError::Offline)?;
-        let changed = tx.execute(
-            "INSERT INTO sync_transfer_replays (capture_id, attempt, operation, sent, last_sent_at_ms)
-             VALUES (?1, ?2, 'renew', 1, ?3)
-             ON CONFLICT (capture_id, attempt, operation) DO UPDATE
-             SET sent = sent + 1, last_sent_at_ms = excluded.last_sent_at_ms
-             WHERE sent < 8",
-            params![id, attempt, super::now_ms()],
-        ).map_err(|_| TransportError::Offline)?;
-        if changed == 0 {
-            return Err(TransportError::Backpressure);
-        }
+        let charged = tx
+            .query_row(
+                "INSERT INTO sync_transfer_replays (capture_id, attempt, operation, sent, last_sent_at_ms)
+                 VALUES (?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT (capture_id, attempt, operation) DO UPDATE
+                 SET sent = min(sent + 1, 8), last_sent_at_ms = excluded.last_sent_at_ms
+                 WHERE last_sent_at_ms + CASE
+                           WHEN sent >= 8 THEN 300000 ELSE 2000 << (sent - 1)
+                        END <= ?4
+                 RETURNING sent, last_sent_at_ms",
+                params![id, attempt, operation, super::now_ms()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| TransportError::Offline)?
+            .ok_or(TransportError::Backpressure)?;
         tx.commit().map_err(|_| TransportError::Offline)?;
-        Ok(previous_send)
+        Ok(RecoveryCharge { previous, charged })
     }
 
-    /// Restore the prior allowance only if the adapter did not poll the renewal.
+    /// Restore the prior retry state only if the adapter did not poll the request.
     /// The adapter still holds its exclusive claim on the capture.
-    pub(crate) fn refund_renewal(
+    pub(crate) fn refund_recovery(
         &self,
         delivery: &Delivery,
         attempt: Option<&str>,
-        previous_send: Option<i64>,
+        operation: &str,
+        charge: RecoveryCharge,
     ) -> std::result::Result<(), TransportError> {
         let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
         let tx = connection
@@ -283,16 +326,27 @@ impl DispatchGuard {
         self.check_owner()?;
         let id = &delivery.identity.capture_id;
         let attempt = attempt.unwrap_or("legacy");
-        let changed = match previous_send {
-            Some(previous_send) => tx.execute(
-                "UPDATE sync_transfer_replays SET sent = sent - 1, last_sent_at_ms = ?3
-                 WHERE capture_id = ?1 AND attempt = ?2 AND operation = 'renew' AND sent > 1",
-                params![id, attempt, previous_send],
+        let (charged_count, charged_at) = charge.charged;
+        let changed = match charge.previous {
+            Some((previous_count, previous_at)) => tx.execute(
+                "UPDATE sync_transfer_replays SET sent = ?6, last_sent_at_ms = ?7
+                 WHERE capture_id = ?1 AND attempt = ?2 AND operation = ?3
+                   AND sent = ?4 AND last_sent_at_ms = ?5",
+                params![
+                    id,
+                    attempt,
+                    operation,
+                    charged_count,
+                    charged_at,
+                    previous_count,
+                    previous_at
+                ],
             ),
             None => tx.execute(
                 "DELETE FROM sync_transfer_replays
-                 WHERE capture_id = ?1 AND attempt = ?2 AND operation = 'renew' AND sent = 1",
-                params![id, attempt],
+                 WHERE capture_id = ?1 AND attempt = ?2 AND operation = ?3
+                   AND sent = ?4 AND last_sent_at_ms = ?5",
+                params![id, attempt, operation, charged_count, charged_at],
             ),
         }
         .map_err(|_| TransportError::Offline)?;
@@ -304,6 +358,54 @@ impl DispatchGuard {
 }
 
 impl Queue {
+    /// Check the original grants against the physical proofs the host could
+    /// reverify. Return the policy revision to fence request admission.
+    pub fn verified_routes_in(
+        tx: &Transaction<'_>,
+        delivery: &Delivery,
+        cwd_current: bool,
+        origins_current: &[LiveOriginProof],
+    ) -> Result<Option<i64>> {
+        let policy = PolicyStore::load(tx, &owner(delivery))?;
+        let evidence: Vec<u8> = tx.query_row(
+            "SELECT evidence FROM sync_delivery_policy WHERE capture_id = ?1",
+            [&delivery.identity.capture_id],
+            |row| row.get(0),
+        )?;
+        let mut evidence: SourceEvidence = serde_json::from_slice(&evidence)?;
+        evidence.routes.retain(|route| match route {
+            RouteEvidence::OwnedCwd(_) => cwd_current,
+            RouteEvidence::LiveCheckoutOrigin { proof, .. } => origins_current.contains(proof),
+            _ => true,
+        });
+        Ok(
+            (permission(tx, &policy, delivery, &evidence)? == RetryPermission::Send)
+                .then_some(policy.revision),
+        )
+    }
+
+    /// Bind the editor's current folder locators to the same transaction as
+    /// the policy. Call before saving choices so dispatch and revocation see
+    /// the exact paths that restrict historical Pi origin fallback.
+    pub fn set_folder_paths_in(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+        paths: &BTreeMap<String, PathBuf>,
+    ) -> Result<()> {
+        if paths.len() > 512 || paths.values().any(|path| !path.is_absolute()) {
+            return Err(PolicyError::InvalidChoice);
+        }
+        tx.execute(
+            "INSERT INTO sync_policy_folder_paths (owner, paths) VALUES (?1, ?2)
+             ON CONFLICT (owner) DO UPDATE SET paths = excluded.paths",
+            params![
+                serde_json::to_string(owner)?,
+                super::encode_bounded(paths, 512 * 1024)?
+            ],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn dispatch_guard(
         &self,
         owner_lock: Arc<super::QueueOwner>,
@@ -424,7 +526,7 @@ impl Queue {
     /// Read coverage and owed work beside the host's saved selection. Use the
     /// same read transaction so a reply never mixes different policy revisions.
     pub fn policy_progress_in(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<SyncProgress> {
-        let coverage = super::observations::coverage(tx, owner)?;
+        let (coverage, routing_pending) = super::observations::coverage(tx, owner)?;
         let counts = Self::outstanding_in(
             tx,
             &super::Service {
@@ -442,12 +544,24 @@ impl Queue {
         };
         Ok(SyncProgress {
             coverage,
+            routing_pending,
             sessions_left: usize::try_from(counts.sessions)
                 .map_err(|_| PolicyError::InvalidRecord)?,
             uploads_left: usize::try_from(counts.uploads)
                 .map_err(|_| PolicyError::InvalidRecord)?,
             bytes_left,
         })
+    }
+
+    /// Check whether the scheduler can reevaluate saved observations now.
+    /// Staged source pages require the Desktop scan and may be waiting for access.
+    pub fn routing_ready_in(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<bool> {
+        let key = serde_json::to_string(owner)?;
+        Ok(tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sync_policy_reevaluation WHERE owner = ?1)",
+            [key],
+            |row| row.get(0),
+        )?)
     }
 }
 
@@ -495,15 +609,17 @@ fn fence_revoked(tx: &Transaction<'_>, owner: &PolicyOwner, policy: &PolicySnaps
             return Ok(());
         }
         for (id, selection, evidence) in page {
-            let delivery: Delivery = serde_json::from_slice(&selection)?;
-            let allowed = match evidence {
-                Some(evidence) => {
-                    let evidence = serde_json::from_slice(&evidence)?;
-                    permission(policy, &delivery, &evidence) == RetryPermission::Send
+            let delivery = serde_json::from_slice::<Delivery>(&selection);
+            let evidence = evidence.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            // An unreadable record cannot keep permission to send after a policy edit.
+            let allowed = match (delivery, evidence) {
+                (Ok(delivery), Some(evidence)) if delivery.identity.capture_id == id => {
+                    permission(tx, policy, &delivery, &evidence)? != RetryPermission::Revoked
+                        && !accepted_activity_delivery(tx, &delivery)?
                 }
-                None => false,
+                _ => false,
             };
-            if !allowed || accepted_activity_delivery(tx, &delivery)? {
+            if !allowed {
                 tx.execute(
                     "UPDATE sync_deliveries SET state = ?2, ready_at_ms = 0,
                         activity_key = char(0) || capture_id WHERE capture_id = ?1",
@@ -595,23 +711,194 @@ fn accepted_activity_delivery(tx: &Transaction<'_>, delivery: &Delivery) -> Resu
 }
 
 fn permission(
+    tx: &Transaction<'_>,
     policy: &PolicySnapshot,
     delivery: &Delivery,
     evidence: &SourceEvidence,
-) -> RetryPermission {
+) -> Result<RetryPermission> {
     let pinned_pi = delivery.approved_folders.is_empty();
     if pinned_pi && delivery.locator.format != antiburn_cloud_capture::CaptureSourceKind::PiJsonl {
-        return RetryPermission::Revoked;
+        return Ok(RetryPermission::Revoked);
     }
-    // Older selections saved routes that their export did not check. Apply
-    // the same route limit before they can start another content request.
-    let evidence = super::observations::export_evidence(evidence, pinned_pi);
     let workspace = Workspace {
         owner: owner(delivery),
         id: delivery.identity.destination_id.clone(),
         membership_generation: delivery.membership_generation.clone(),
     };
-    retry_permission(policy, &workspace, &evidence, &delivery.approval_ids, true)
+    if !delivery.approved_folders.is_empty() && delivery.folder_proofs.is_empty() {
+        // A standalone folder export can recheck its CWD, but it has no
+        // checkout proof that can authorize an origin grant.
+        let mut evidence = evidence.clone();
+        evidence.routes.retain_mut(|route| {
+            if let RouteEvidence::OwnedCwd(folder) = route {
+                folder.checkout_origin = None;
+                true
+            } else {
+                false
+            }
+        });
+        return Ok(retry_permission(
+            policy,
+            &workspace,
+            &evidence,
+            &delivery.approval_ids,
+            true,
+        ));
+    }
+    let owner_key = serde_json::to_string(&workspace.owner)?;
+    let paths = if delivery.approved_folders.is_empty() {
+        None
+    } else {
+        folder_paths(tx, &owner_key)?
+    };
+    let cwd_current = paths.as_ref().is_none_or(|paths| {
+        !unknown_folder_paths(
+            policy,
+            paths,
+            delivery.folder_proofs.iter(),
+            recorded_folder_ids(evidence),
+        )
+    });
+    let mut evidence = evidence.clone();
+    let mut available = true;
+    if !delivery.live_origins.is_empty() {
+        evidence.routes.retain(|route| match route {
+            RouteEvidence::OwnedCwd(_) => cwd_current,
+            RouteEvidence::LiveCheckoutOrigin { folders, proof } => {
+                delivery.live_origins.contains(proof)
+                    && paths.as_ref().is_none_or(|paths| {
+                        !unknown_folder_paths(
+                            policy,
+                            paths,
+                            live_origin_folders(&delivery.folder_proofs, proof),
+                            folders.iter(),
+                        )
+                    })
+            }
+            _ => false,
+        });
+    } else if !delivery.approved_folders.is_empty() {
+        evidence
+            .routes
+            .retain(|route| cwd_current && matches!(route, RouteEvidence::OwnedCwd(_)));
+    } else if let Some(cwd) = &delivery.pi_origin_cwd {
+        evidence
+            .routes
+            .retain(|route| matches!(route, RouteEvidence::PiOrigin(..)));
+        let paths = folder_paths(tx, &owner_key)?;
+        if let Some(paths) =
+            paths.filter(|paths| policy.choices.keys().all(|id| paths.contains_key(id)))
+        {
+            let folders: Vec<_> = policy
+                .choices
+                .keys()
+                .filter(|id| historical_path_is_under(cwd, &paths[*id]))
+                .cloned()
+                .collect();
+            for route in &mut evidence.routes {
+                if let RouteEvidence::PiOrigin(folder, _) = route {
+                    folder.folders.clone_from(&folders);
+                }
+            }
+        } else {
+            available = delivery.pi_origin_revision == Some(policy.revision);
+        }
+    } else {
+        evidence
+            .routes
+            .retain(|route| matches!(route, RouteEvidence::PiRepositoryAction(..)));
+    }
+    for route in &mut evidence.routes {
+        if let RouteEvidence::OwnedCwd(folder) = route {
+            folder.checkout_origin = None;
+        }
+    }
+    Ok(retry_permission(
+        policy,
+        &workspace,
+        &evidence,
+        &delivery.approval_ids,
+        available,
+    ))
+}
+
+/// A new editor ID can identify an ancestor recorded under its raw directory
+/// ID. Do not let that older evidence skip the choice. Let discovery rebuild it.
+pub(super) fn unknown_reviewed_folders(
+    tx: &Transaction<'_>,
+    owner_key: &str,
+    policy: &PolicySnapshot,
+    proofs: &[FolderProof],
+    evidence: &SourceEvidence,
+) -> Result<bool> {
+    if proofs.is_empty() {
+        return Ok(false);
+    }
+    let Some(paths) = folder_paths(tx, owner_key)? else {
+        return Ok(false);
+    };
+    Ok(unknown_folder_paths(
+        policy,
+        &paths,
+        proofs.iter(),
+        recorded_folder_ids(evidence),
+    ))
+}
+
+fn recorded_folder_ids(evidence: &SourceEvidence) -> impl Iterator<Item = &String> {
+    evidence
+        .routes
+        .iter()
+        .filter_map(|route| match route {
+            RouteEvidence::OwnedCwd(folder) => Some(&folder.folders),
+            RouteEvidence::LiveCheckoutOrigin { folders, .. } => Some(folders),
+            _ => None,
+        })
+        .flatten()
+}
+
+/// Recheck policy paths only along the checkout proof used by this origin.
+fn live_origin_folders<'a>(
+    proofs: &'a [FolderProof],
+    origin: &'a LiveOriginProof,
+) -> impl Iterator<Item = &'a FolderProof> + Clone {
+    proofs
+        .iter()
+        .filter(|folder| origin.includes_path(&folder.path))
+}
+
+fn unknown_folder_paths<'a>(
+    policy: &PolicySnapshot,
+    paths: &BTreeMap<String, PathBuf>,
+    proofs: impl Iterator<Item = &'a FolderProof> + Clone,
+    ids: impl Iterator<Item = &'a String>,
+) -> bool {
+    let recorded: std::collections::BTreeSet<_> = ids.collect();
+    policy.choices.keys().any(|id| {
+        !recorded.contains(id)
+            && paths.get(id).is_some_and(|path| {
+                proofs.clone().any(|proof| {
+                    historical_path_is_under(&proof.path, path)
+                        && historical_path_is_under(path, &proof.path)
+                })
+            })
+    })
+}
+
+fn folder_paths(
+    tx: &Transaction<'_>,
+    owner_key: &str,
+) -> Result<Option<BTreeMap<String, PathBuf>>> {
+    let paths: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT paths FROM sync_policy_folder_paths WHERE owner = ?1",
+            [owner_key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    paths
+        .map(|paths| serde_json::from_slice(&paths).map_err(PolicyError::from))
+        .transpose()
 }
 
 #[cfg(all(test, unix))]

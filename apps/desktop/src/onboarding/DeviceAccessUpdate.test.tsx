@@ -9,11 +9,9 @@ const connection: CloudSnapshot = {
   authEnabled: true,
   dashboardAvailable: true,
   accessUpdateAvailable: true,
-  captureEnabled: true,
-  syncEnabled: false,
   status: "signed_in",
   identity: { id: "synthetic-account", login: "Example" },
-  draft: { screen: "identity", folders: [] },
+  draft: { screen: "identity" },
 }
 
 test("requests the release access update once", () => {

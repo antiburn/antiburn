@@ -1,4 +1,5 @@
 use super::*;
+use antiburn_cloud_capture::Candidate;
 use std::fs;
 
 const SESSION: &str = "12345678-1234-1234-1234-123456789abc";
@@ -26,37 +27,29 @@ fn inventory_uses_disk_storage_with_a_bounded_page_cache() {
 }
 
 #[test]
-fn a_header_can_prove_a_folder_before_duplicate_ids_are_settled() {
+fn a_page_waits_for_the_inventory_and_withholds_conflicting_ids() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     journal(&root, "2026-11-01T00-00-00Z", SESSION);
     journal(&root, "2026-11-02T00-00-00Z", SESSION);
     let mut scan = TreeScan::new(SourceKind::PiJsonl, &root).unwrap();
     let limits = Limits::default();
-    let mut previews = 0;
     loop {
-        let turn = scan.turn(1, &limits).unwrap();
+        let turn = scan.turn_until(1, &limits, None, &|| true).unwrap();
         assert_eq!(turn.visited, 1);
-        for candidate in turn.preview {
-            assert_eq!(candidate.native_session_id(), SESSION);
-            assert!(!turn.complete);
-            assert!(matches!(scan.reopen(SESSION, &limits), Err(Error::Busy)));
-            previews += 1;
-        }
         if turn.complete {
             assert!(turn.partial);
             break;
         }
+        assert!(matches!(
+            scan.unique_page(None, 1, &limits),
+            Err(Error::Busy)
+        ));
     }
-    assert_eq!(previews, 2);
     let page = scan.unique_page(None, 1, &limits).unwrap();
     assert_eq!(page.visited, 1);
     assert!(page.candidates.is_empty());
     assert!(page.next_cursor.is_none());
-    assert!(matches!(
-        scan.reopen(SESSION, &limits),
-        Err(Error::SourceChanged)
-    ));
 }
 
 #[test]
@@ -67,20 +60,26 @@ fn a_later_turn_reads_the_pending_header_and_keeps_unrelated_sources() {
     let limits = Limits::default();
     let mut scan = TreeScan::new(SourceKind::PiJsonl, &root).unwrap();
     // One directory open and one entry read exhaust this turn before header I/O.
-    let turn = scan.turn(2, &limits).unwrap();
+    let turn = scan.turn_until(2, &limits, None, &|| true).unwrap();
     assert_eq!(turn.visited, 2);
-    assert!(turn.preview.is_empty());
     assert!(!turn.partial && !turn.complete);
     fs::write(file, b"invalid\n").unwrap();
-    let turn = scan.turn(1, &limits).unwrap();
-    assert!(turn.preview.is_empty());
+    let turn = scan.turn_until(1, &limits, None, &|| true).unwrap();
     assert!(turn.partial);
-    assert!(scan.turn(2, &limits).unwrap().complete);
+    assert!(
+        scan.turn_until(2, &limits, None, &|| true)
+            .unwrap()
+            .complete
+    );
 
     let other_id = "22345678-1234-1234-1234-123456789abc";
     journal(&root, "2026-11-02T00-00-00Z", other_id);
     let mut next = TreeScan::new(SourceKind::PiJsonl, &root).unwrap();
-    while !next.turn(1, &limits).unwrap().complete {}
+    while !next
+        .turn_until(1, &limits, None, &|| true)
+        .unwrap()
+        .complete
+    {}
     let page = next.unique_page(None, 1, &limits).unwrap();
     assert_eq!(page.candidates[0].native_session_id(), other_id);
     assert_eq!(page.next_cursor.as_deref(), Some(other_id));
@@ -99,7 +98,9 @@ fn unrelated_files_do_not_grow_the_retained_inventory() {
     }
     let mut scan = TreeScan::new(SourceKind::PiJsonl, &root).unwrap();
     loop {
-        let turn = scan.turn(16, &Limits::default()).unwrap();
+        let turn = scan
+            .turn_until(16, &Limits::default(), None, &|| true)
+            .unwrap();
         assert!(turn.visited <= 16);
         assert!(scan.validation_cursor <= 1 && scan.directories.len() <= 1);
         if turn.complete {
@@ -125,8 +126,7 @@ fn a_changed_child_directory_restarts_the_inventory() {
     journal(&child, "2026-11-01T00-00-00Z", SESSION);
     let limits = Limits::default();
     let mut scan = TreeScan::new(SourceKind::PiJsonl, &root).unwrap();
-    let turn = scan.turn(9, &limits).unwrap();
-    assert_eq!(turn.preview.len(), 2);
+    let turn = scan.turn_until(9, &limits, None, &|| true).unwrap();
     assert!(scan.directories.is_empty());
     assert!(!turn.complete);
     journal(&child, "2026-11-02T00-00-00Z", SESSION);
@@ -134,19 +134,22 @@ fn a_changed_child_directory_restarts_the_inventory() {
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH)
         .unwrap();
-    let turn = scan.turn(1, &limits).unwrap();
+    let turn = scan.turn_until(1, &limits, None, &|| true).unwrap();
     assert!(!turn.complete);
-    assert!(matches!(scan.reopen(SESSION, &limits), Err(Error::Busy)));
-    while !scan.turn(1, &limits).unwrap().complete {}
-    assert_eq!(scan.restarts, 1);
     assert!(matches!(
-        scan.reopen(SESSION, &limits),
-        Err(Error::SourceChanged)
+        scan.unique_page(None, 1, &limits),
+        Err(Error::Busy)
     ));
-    assert_eq!(
-        scan.reopen(healthy_id, &limits).unwrap().source_path(),
-        healthy_file
-    );
+    while !scan
+        .turn_until(1, &limits, None, &|| true)
+        .unwrap()
+        .complete
+    {}
+    assert_eq!(scan.restarts, 1);
+    let page = scan.unique_page(None, 2, &limits).unwrap();
+    assert!(page.partial);
+    assert_eq!(page.candidates.len(), 1);
+    assert_eq!(page.candidates[0].source_path(), healthy_file);
 }
 
 #[test]
@@ -163,7 +166,11 @@ fn pages_count_an_ambiguous_id_once_and_continue_in_binary_order() {
     fs::write(root.join("2026-11-04T00-00-00Z_z.jsonl"), b"invalid\n").unwrap();
     let limits = Limits::default();
     let mut scan = TreeScan::new(SourceKind::PiJsonl, &root).unwrap();
-    while !scan.turn(2, &limits).unwrap().complete {}
+    while !scan
+        .turn_until(2, &limits, None, &|| true)
+        .unwrap()
+        .complete
+    {}
 
     let first = scan.unique_page(None, 1, &limits).unwrap();
     assert!(first.partial && first.candidates.is_empty());
@@ -191,7 +198,9 @@ fn a_write_failure_discards_the_inventory_with_unsettled_ids() {
     journal(&root, "2026-11-02T00-00-00Z", SESSION);
     let limits = Limits::default();
     let mut scan = TreeScan::new(SourceKind::PiJsonl, &root).unwrap();
-    assert_eq!(scan.turn(3, &limits).unwrap().preview.len(), 1);
+    let turn = scan.turn_until(3, &limits, None, &|| true).unwrap();
+    assert_eq!(turn.visited, 3);
+    assert!(!turn.complete);
 
     scan.inventory
         .as_ref()
@@ -199,10 +208,13 @@ fn a_write_failure_discards_the_inventory_with_unsettled_ids() {
         .execute_batch("PRAGMA query_only=ON;")
         .unwrap();
 
-    assert!(matches!(scan.turn(1, &limits), Err(Error::InvalidSource)));
+    assert!(matches!(
+        scan.turn_until(1, &limits, None, &|| true),
+        Err(Error::InvalidSource)
+    ));
     assert!(scan.inventory.is_none());
     assert!(matches!(
-        scan.reopen(SESSION, &limits),
+        scan.unique_page(None, 1, &limits),
         Err(Error::InvalidSource)
     ));
 }
@@ -226,8 +238,11 @@ fn session_paths_and_directory_validation_preserve_non_utf8_bytes() {
     let path = journal(&child, "2026-11-01T00-00-00Z", SESSION);
     let limits = Limits::default();
     let mut scan = TreeScan::new(SourceKind::PiJsonl, &root).unwrap();
-    while !scan.turn(2, &limits).unwrap().complete {}
-    assert_eq!(scan.reopen(SESSION, &limits).unwrap().source_path(), path);
+    while !scan
+        .turn_until(2, &limits, None, &|| true)
+        .unwrap()
+        .complete
+    {}
     let page = scan.unique_page(None, 1, &limits).unwrap();
     assert_eq!(page.candidates[0].source_path(), path);
 }

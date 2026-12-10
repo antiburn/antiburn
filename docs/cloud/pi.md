@@ -78,6 +78,10 @@ version and consent before they use saved evidence.
   the requested repository target. It cannot prove the checkout's origin.
   A remote nickname, package metadata, task link, or unbound shell text proves
   neither value.
+- A successful `gh pr view <url> --json url` records a GitHub pull request
+  target when the response contains the exact requested URL. The reader
+  requires the full HTTPS URL with owner, repository, and pull request number.
+  The link cannot prove the checkout's origin.
 
 The reader follows the core Bash, write, and edit tool shapes in
 [Pi commit `b79e4cc`](https://github.com/badlogic/pi-mono/tree/b79e4cc834970cca69daebffab7df1da7d1e52c4/packages/coding-agent/src/core/tools).

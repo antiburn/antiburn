@@ -101,6 +101,7 @@ dependencies = [
  "antiburn-checks-store",
  "antiburn-cli-runtime",
  "antiburn-cloud-capture",
+ "antiburn-cloud-sync",
  "antiburn-hud",
  "antiburn-local",
  "antiburn-main-window",
@@ -221,6 +222,24 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+]
+
+[[package]]
+name = "antiburn-cloud-sync"
+version = "0.1.0"
+dependencies = [
+ "antiburn-cloud-capture",
+ "async-trait",
+ "base64 0.22.1",
+ "reqwest",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tokio-util",
+ "url",
 ]
 
 [[package]]

@@ -23,6 +23,7 @@ export function ToggleRow({
   dimmed?: boolean
   disabled?: boolean
   disabledTooltip?: ReactNode
+  children?: ReactNode
 } & Omit<HTMLAttributes<HTMLDivElement>, "title" | "onChange" | "children">) {
   const id = useId()
   const descriptionId = description ? id : undefined

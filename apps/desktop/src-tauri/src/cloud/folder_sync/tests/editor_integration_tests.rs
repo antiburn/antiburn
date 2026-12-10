@@ -1,0 +1,236 @@
+use super::*;
+use antiburn_cloud_sync::policy::FolderRoutes;
+
+#[test]
+fn workspace_checks_keep_the_latest_verified_membership() {
+    let owner = PolicyOwner {
+        issuer: "https://auth.example.test".into(),
+        resource: "https://api.example.test".into(),
+        account_id: "account".into(),
+    };
+    let team = Workspace {
+        owner: owner.clone(),
+        id: "team".into(),
+        membership_generation: Some("old-membership".into()),
+    };
+    let mut account = Access {
+        owner,
+        generation: 1,
+        grant: Binding {
+            account_id: "account".into(),
+            destination_id: "personal".into(),
+            grant_id: "grant".into(),
+            grant_expires_at: 100,
+        },
+        availability: Availability::Ready,
+        workspaces: vec![
+            EligibleWorkspace {
+                workspace: crate::cloud::auth::Workspace {
+                    id: "personal".into(),
+                    name: "Personal".into(),
+                    kind: WorkspaceKind::Personal,
+                },
+                membership_generation: None,
+                github_organization: None,
+            },
+            EligibleWorkspace {
+                workspace: crate::cloud::auth::Workspace {
+                    id: team.id.clone(),
+                    name: "Team".into(),
+                    kind: WorkspaceKind::Team,
+                },
+                membership_generation: team.membership_generation.clone(),
+                github_organization: None,
+            },
+        ],
+    };
+
+    let mut editor = EditorAccess::default();
+    let older = editor.start();
+    let newer = editor.start();
+    let previous_membership = account.clone();
+    assert!(!previous_membership.has_destination_gap([&team]));
+    account.workspaces[1].membership_generation = Some("new-membership".into());
+    assert!(editor.finish(newer, &account));
+    assert!(!editor.finish(older, &previous_membership));
+    assert!(
+        editor
+            .cached(&account)
+            .unwrap()
+            .has_destination_gap([&team])
+    );
+
+    let failed = editor.start();
+    account.availability = Availability::WorkspaceAccess;
+    account.workspaces.clear();
+    assert!(!account.has_destination_gap([&team]));
+    assert!(!editor.finish(failed, &account));
+    assert!(
+        editor
+            .cached(&account)
+            .unwrap()
+            .has_destination_gap([&team])
+    );
+    account.grant.grant_id = "replacement".into();
+    assert!(editor.cached(&account).is_none());
+}
+
+#[tokio::test]
+async fn editor_revision_and_folder_approval_commit_together() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path().join("empty");
+    tokio::fs::create_dir(&folder).await.unwrap();
+    let database = crate::store::database_path(directory.path());
+    let store = crate::store::Store::open(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    store
+        .update_cloud_draft("account", "personal", |_| {
+            Ok(Some(r#"{"screen":"folders"}"#.into()))
+        })
+        .unwrap();
+    let queue = open_queue(database.clone()).await.unwrap();
+    let owner = PolicyOwner {
+        issuer: "https://auth.example.test".into(),
+        resource: "https://api.example.test".into(),
+        account_id: "account".into(),
+    };
+    let workspace = Workspace {
+        owner: owner.clone(),
+        id: "personal".into(),
+        membership_generation: None,
+    };
+    let binding = Binding {
+        account_id: owner.account_id.clone(),
+        destination_id: workspace.id.clone(),
+        grant_id: "grant-1".into(),
+        grant_expires_at: 123,
+    };
+    let review = |path| {
+        let id = "folder".to_owned();
+        let scope = "pi-store".to_owned();
+        FolderReview {
+            expected_revision: 0,
+            policy_revision: 0,
+            selection: Selection {
+                roots: vec![selection::Root {
+                    folder_id: id.clone(),
+                    workspace_id: workspace.id.clone(),
+                }],
+                reviewed_ids: [id.clone()].into(),
+                ..Selection::default()
+            },
+            folders: [(
+                id.clone(),
+                SavedFolder {
+                    path,
+                    directory_id: Some(id.clone()),
+                },
+            )]
+            .into(),
+            choices: [(
+                id.clone(),
+                FolderChoice {
+                    id: id.clone(),
+                    parent: None,
+                    decision: FolderDecision::Approved {
+                        workspace: workspace.clone(),
+                        source_scopes: [scope.clone()].into(),
+                        inherited: false,
+                        routes: FolderRoutes::Full { origin: None },
+                    },
+                },
+            )]
+            .into(),
+            authority: SaveAuthority {
+                workspaces: [workspace.clone()].into(),
+                folder_scopes: [(id, scope)].into(),
+                ..SaveAuthority::default()
+            },
+            onboarding: Some(binding.clone()),
+        }
+    };
+    let approved_at = 1_800_000_000_000;
+    let mut invalid = review(folder.clone());
+    invalid.folders.get_mut("folder").unwrap().directory_id = Some("x".repeat(512 * 1024));
+    let account = owner.clone();
+    assert!(
+        queue
+            .write(move |tx| invalid.commit(tx, &account, approved_at))
+            .await
+            .is_err()
+    );
+    let (policy, saved) = load(&queue, &owner).await.unwrap();
+    assert_eq!(saved.revision, 0);
+    assert!(policy.approvals.is_empty());
+    assert_eq!(
+        store.cloud_draft("account", "personal").unwrap().as_deref(),
+        Some(r#"{"screen":"folders"}"#)
+    );
+
+    // A failed completion write rolls back the earlier selection and approval.
+    let account = owner.clone();
+    let first = review(folder.clone());
+    queue
+        .write(move |tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER reject_completion BEFORE UPDATE ON cloud_onboarding_draft
+             BEGIN SELECT RAISE(ABORT, 'synthetic completion failure'); END;",
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        queue
+            .write(move |tx| first.commit(tx, &account, approved_at))
+            .await
+            .is_err()
+    );
+    let (policy, saved) = load(&queue, &owner).await.unwrap();
+    assert_eq!(saved.revision, 0);
+    assert!(policy.approvals.is_empty());
+    queue
+        .write(move |tx| {
+            tx.execute_batch("DROP TRIGGER reject_completion")?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    let first = review(folder.clone());
+    let account = owner.clone();
+    let receipt = queue
+        .write(move |tx| first.commit(tx, &account, approved_at))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.revision, 1);
+    assert_eq!(receipt.selection.roots[0].folder_id, "folder");
+    let complete = SavedDraft::decode(store.cloud_draft("account", "personal").unwrap()).unwrap();
+    assert!(complete.screen_for(&binding.draft_grant()) == Screen::Complete);
+    let replacement = DraftGrantBinding {
+        grant_id: "grant-2".into(),
+        grant_expires_at: 123,
+    };
+    assert!(complete.screen_for(&replacement) == Screen::Identity);
+
+    let queue = open_queue(database).await.unwrap();
+    let stale = review(folder);
+    let account = owner.clone();
+    assert!(
+        queue
+            .write(move |tx| stale.commit(tx, &account, approved_at + 1000))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (policy, saved) = load(&queue, &owner).await.unwrap();
+    assert_eq!(saved.revision, receipt.revision);
+    assert!(!policy.approvals.is_empty());
+    assert!(
+        policy
+            .approvals
+            .iter()
+            .all(|entry| entry.approved_at_ms == approved_at)
+    );
+}

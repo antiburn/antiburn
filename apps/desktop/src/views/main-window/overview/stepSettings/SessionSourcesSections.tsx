@@ -88,7 +88,7 @@ export function SavedScanSettings({
   const running = useRef(false)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState("")
-  const excluded = local.repositories.filter((folder) => !folder.enabled)
+  const excluded = local.excludedFolders
   if (!excluded.length && !local.scanRoots.length && !local.folderError && !error) return null
 
   async function run(change: () => Promise<void>) {

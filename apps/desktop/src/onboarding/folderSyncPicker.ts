@@ -19,7 +19,14 @@ export async function pickFolderSyncDirectory(
 ): Promise<PickerOutcome> {
   const path = await open({ title: "Choose a folder", directory: true, multiple: false })
   if (path === null) return { kind: "cancelled" }
+  return inspectPreviewFolder(folders, path)
+}
 
+/** Describe a preview path without reading the chosen directory. */
+export async function inspectPreviewFolder(
+  folders: readonly Folder[],
+  path: string,
+): Promise<Extract<PickerOutcome, { kind: "picked" }>> {
   const home = (await homeDir()).replace(/[\\/]+$/, "")
   const key = pathKey(path, home)
   const paths = folders.map((folder) => ({ folder, key: pathKey(folder.displayPath, home) }))

@@ -4,10 +4,12 @@ mod observations;
 mod owner;
 mod policy;
 
+pub use crate::policy::{FolderProof, LiveOriginProof};
 pub use observations::{SourceCursor, SourceObservation, SourcePage, SourcePageResult};
 pub(crate) use owner::{QueueOwner, WorkerOwner};
 pub use policy::DispatchGuard;
 
+use crate::runtime::{DeliveryActivity, SyncObserver};
 use antiburn_cloud_capture::{
     AcceptedSourceFingerprint, CaptureIdentity, CaptureState, QueueEntry, ServerStatus,
     SourceLocator,
@@ -22,13 +24,20 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, watch};
+
+const CLOUD_WAIT_MIN_MS: i64 = 5_000;
 
 /// Bound each page a producer can submit to the delivery queue.
 pub const MAX_BATCH_DELIVERIES: usize = 64;
 /// Bound the serialized locators and routing evidence in one submitted page.
 pub const MAX_BATCH_BYTES: usize = 1024 * 1024;
 const MAX_DELIVERY_BYTES: usize = 64 * 1024;
+const MALFORMED_WORK_RETRY: Duration = Duration::from_secs(300);
+
+#[cfg(test)]
+pub(crate) static DATABASE_OPENS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Closed errors. These values contain no source paths or database contents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +97,40 @@ pub struct Delivery {
     pub approval_ids: BTreeSet<i64>,
     /// Folder roots that must still match the owned evidence at export.
     pub approved_folders: Vec<PathBuf>,
+    /// Full sorted CWD set used to route this version. Older selections may
+    /// lack this proof. Hosts can require it before dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_cwds: Option<Vec<PathBuf>>,
+    /// Exact live directories and checkout boundaries behind the saved routes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folder_proofs: Vec<FolderProof>,
+    /// Live origin routes that the host verifies again before content dispatch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_origins: Vec<LiveOriginProof>,
+    /// The missing recorded directory for a historical Pi origin route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_origin_cwd: Option<PathBuf>,
+    /// Policy revision used by the observation. A host without saved folder
+    /// paths can reuse this proof only within that revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_origin_revision: Option<i64>,
+}
+
+const MAX_FOLDER_PROOFS: usize = 128;
+
+fn valid_folder_proofs(proofs: &[FolderProof]) -> bool {
+    proofs.len() <= MAX_FOLDER_PROOFS
+        && proofs.iter().all(|proof| {
+            proof.path.is_absolute()
+                && !proof.directory_id.is_empty()
+                && proof.directory_id.len() <= 128
+        })
+}
+
+fn valid_recorded_cwds(paths: &[PathBuf]) -> bool {
+    paths.len() <= 256
+        && paths.iter().all(|path| path.is_absolute())
+        && paths.windows(2).all(|pair| pair[0] < pair[1])
 }
 
 impl Delivery {
@@ -120,6 +163,26 @@ impl Delivery {
             || self.approval_ids.iter().any(|id| *id <= 0)
             || self.approved_folders.len() > 100
             || self.approved_folders.iter().any(|path| !path.is_absolute())
+            || !valid_folder_proofs(&self.folder_proofs)
+            || self.recorded_cwds.as_ref().is_some_and(|paths| {
+                !valid_recorded_cwds(paths)
+                    || self.approved_folders.iter().any(|cwd| !paths.contains(cwd))
+            })
+            || self.live_origins.len() > self.approved_folders.len()
+            || self.live_origins.iter().any(|origin| {
+                !self.approved_folders.contains(&origin.cwd)
+                    || !origin.includes_path(&origin.checkout.path)
+                    || !origin.checkout.checkout_root
+                    || !self.folder_proofs.contains(&origin.checkout)
+                    || origin.repository.0.is_empty()
+            })
+            || self.pi_origin_cwd.is_some() != self.pi_origin_revision.is_some()
+            || self.pi_origin_cwd.as_ref().is_some_and(|cwd| {
+                !cwd.is_absolute()
+                    || self.locator.format != antiburn_cloud_capture::CaptureSourceKind::PiJsonl
+                    || !self.approved_folders.is_empty()
+                    || !self.folder_proofs.is_empty()
+            })
             || self
                 .membership_generation
                 .as_ref()
@@ -216,6 +279,70 @@ pub struct Outstanding {
     pub measured_bytes: u64,
 }
 
+/// Owed deliveries backed by a finalization reply or scheduled retry.
+pub struct UploadProgress {
+    pub awaiting_confirmation: u64,
+    /// At least one owed finalization can be checked without a service delay.
+    pub confirming: bool,
+    pub retrying: u64,
+    /// Owed work has a saved service-directed retry deadline.
+    pub waiting_for_cloud: bool,
+}
+
+/// Evidence from the committed acceptance of an owed delivery.
+pub struct AcceptedSource {
+    pub source_id: String,
+    /// This worker observed a new acceptance after finalization started.
+    pub newly_uploaded: bool,
+    capture_ids: Option<Vec<String>>,
+}
+
+impl AcceptedSource {
+    /// Return true when this acceptance settled the last known owed delivery.
+    pub fn settled(&self) -> bool {
+        self.capture_ids.is_some()
+    }
+
+    /// Check for late routing, including a new delivery that was already canceled.
+    /// Use the same snapshot to rule out pending routing for this source and
+    /// pending policy reevaluation. The proof covers only routes found so far.
+    pub fn is_current_in(
+        &self,
+        tx: &Transaction<'_>,
+        owner: &crate::policy::PolicyOwner,
+    ) -> Result<bool> {
+        Ok(self.settled() && source_deliveries_in(tx, owner, &self.source_id)? == self.capture_ids)
+    }
+
+    /// Check whether an active read or staged page can still add a delivery.
+    pub fn routing_pending_in(
+        &self,
+        tx: &Transaction<'_>,
+        owner: &crate::policy::PolicyOwner,
+    ) -> Result<bool> {
+        let key = serde_json::to_string(owner).map_err(|_| QueueError::InvalidState)?;
+        let source_key = observations::observation_key(owner, &self.source_id)
+            .map_err(|_| QueueError::InvalidState)?;
+        Ok(tx
+            .prepare_cached(
+                "SELECT EXISTS (
+                 SELECT 1 FROM sync_pending_source_pages AS page
+                 CROSS JOIN json_each(page.work, '$.sources') AS source
+                 WHERE page.owner = ?1
+                   AND json_extract(page.work, '$.revision') = (
+                       SELECT revision FROM cloud_policy_account WHERE owner = ?1
+                   )
+                   AND source.value = ?2
+                   AND source.key >= json_extract(page.work, '$.next_source')
+              ) OR EXISTS (
+                  SELECT 1 FROM cloud_policy_observation
+                  WHERE source_key = ?3 AND active = 1
+              )",
+            )?
+            .query_row(params![key, self.source_id, source_key], |row| row.get(0))?)
+    }
+}
+
 /// Access the Cloud database through one bounded blocking lane. Only the worker
 /// with the spool owner lock changes delivery state. Readers and selection
 /// producers can use clones while uploads are in progress.
@@ -224,6 +351,7 @@ pub struct Queue {
     path: Arc<PathBuf>,
     blocking: Arc<Semaphore>,
     pub(crate) wake: Arc<Notify>,
+    changes: watch::Sender<u64>,
     pending_activity: Arc<std::sync::Mutex<Option<observations::PendingActivityRead>>>,
 }
 
@@ -239,6 +367,170 @@ pub(crate) struct Work {
     pub export_started: bool,
     pub failures: u32,
     pub evidence: Option<crate::policy::SourceEvidence>,
+    pub activity: Option<Box<dyn DeliveryActivity>>,
+}
+
+/// Claims and the next times that can change lane readiness or receipt credit.
+#[derive(Default)]
+pub(crate) struct Schedule {
+    pub export: Option<Work>,
+    pub transfers: Vec<Work>,
+    pub ready_at_ms: Option<i64>,
+    pub expires_at_ms: Option<i64>,
+}
+
+impl Lane {
+    /// Probe a bounded priority prefix for dense queues. Sparse queues and
+    /// priority misses use the deadline index. The caller loads the winner's payload.
+    fn next_id(
+        self,
+        tx: &Transaction<'_>,
+        now: i64,
+        active: &[String; 3],
+        spool_ids: Option<&str>,
+    ) -> Result<(Option<String>, Option<i64>)> {
+        const ORDER: &str =
+            "activity_at_ms DESC, source_id, destination_id, issuer, resource, capture_id";
+        const ELIGIBLE: &str = "capture_id NOT IN (?2, ?3, ?4)
+            AND (state NOT IN ('selected', 'frozen') OR NOT EXISTS (
+                SELECT 1 FROM sync_paused_accounts AS paused
+                WHERE (paused.issuer, paused.resource, paused.account_id) =
+                      (jobs.issuer, jobs.resource, jobs.account_id)
+            ))";
+        const SERVICE_READY_AT: &str = "CASE WHEN state IN ('accepted', 'cancelled') THEN 0
+            ELSE max(
+                coalesce((SELECT ready_at_ms FROM sync_delivery_retries
+                          WHERE capture_id = jobs.capture_id), 0),
+                coalesce((SELECT retry.ready_at_ms FROM sync_destination_retries AS retry
+                          WHERE (retry.issuer, retry.resource, retry.account_id, retry.destination_id) =
+                                (jobs.issuer, jobs.resource, jobs.account_id, jobs.destination_id)), 0)
+            ) END";
+        let (states, ready, priority) = match self {
+            Self::Export => (
+                "state = 'selected'",
+                "sync_export_ready",
+                "sync_export_priority",
+            ),
+            Self::Transfer => (
+                "state IN ('accepted', 'frozen', 'revoked', 'recovery_required', 'cancelled')",
+                "sync_transfer_ready",
+                "sync_transfer_priority",
+            ),
+        };
+        let filter = format!("{states} AND spool_released = 0");
+        let (candidates, spool_filter) = if spool_ids.is_some() {
+            ("json_each(?5) CROSS JOIN sync_deliveries AS jobs ON jobs.capture_id = json_each.value".to_owned(), "")
+        } else {
+            (
+                format!("sync_deliveries AS jobs INDEXED BY {ready}"),
+                "AND ?5 IS NULL",
+            )
+        };
+        let args = params![now, active[0], active[1], active[2], spool_ids];
+        // A lone ready job needs no sort. If several jobs are ready, the
+        // priority index can find the newest without reading all ready rows.
+        let mut sample = tx.prepare(&format!(
+            "SELECT capture_id FROM {candidates} WHERE {filter} {spool_filter}
+                 AND ready_at_ms <= ?1 AND {ELIGIBLE} AND ({SERVICE_READY_AT}) <= ?1 LIMIT 2"
+        ))?;
+        let mut rows = sample.query(args)?;
+        let Some(first) = rows
+            .next()?
+            .map(|row| row.get::<_, String>(0))
+            .transpose()?
+        else {
+            let deadline = tx.query_row(
+                &format!(
+                    "SELECT min(max(jobs.ready_at_ms, ({SERVICE_READY_AT})))
+                     FROM {candidates} WHERE {filter} {spool_filter}
+                     AND {ELIGIBLE} AND (jobs.ready_at_ms > ?1 OR ({SERVICE_READY_AT}) > ?1)"
+                ),
+                args,
+                |row| row.get(0),
+            )?;
+            return Ok((None, deadline));
+        };
+        let id = if rows.next()?.is_none() {
+            first
+        } else {
+            let newest = if spool_ids.is_none() {
+                tx.query_row(
+                    &format!(
+                        "SELECT capture_id FROM (
+                            SELECT capture_id, state, account_id, ready_at_ms, activity_at_ms,
+                                   source_id, destination_id, issuer, resource
+                            FROM sync_deliveries INDEXED BY {priority}
+                            WHERE {filter} ORDER BY {ORDER} LIMIT 16
+                         ) AS jobs WHERE ready_at_ms <= ?1 AND {ELIGIBLE}
+                         AND ({SERVICE_READY_AT}) <= ?1
+                         ORDER BY {ORDER} LIMIT 1"
+                    ),
+                    params![now, active[0], active[1], active[2]],
+                    |row| row.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            match newest {
+                Some(id) => id,
+                None => tx.query_row(
+                    &format!(
+                        "SELECT capture_id FROM {candidates} WHERE {filter} {spool_filter}
+                         AND ready_at_ms <= ?1 AND {ELIGIBLE}
+                         AND ({SERVICE_READY_AT}) <= ?1 ORDER BY {ORDER} LIMIT 1"
+                    ),
+                    args,
+                    |row| row.get(0),
+                )?,
+            }
+        };
+        Ok((Some(id), None))
+    }
+}
+
+impl Work {
+    /// Read the payload only after the scheduler picks its capture ID.
+    fn load(tx: &Transaction<'_>, id: &str) -> Result<Self> {
+        let (selection, state, export_started, failures, evidence): (
+            Vec<u8>,
+            String,
+            bool,
+            u32,
+            Option<Vec<u8>>,
+        ) = tx.query_row(
+            "SELECT selection, state, export_started, failures, evidence
+                 FROM sync_deliveries LEFT JOIN sync_delivery_policy USING (capture_id)
+                 WHERE capture_id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
+        let deserialize_evidence =
+            |bytes: Vec<u8>| serde_json::from_slice(&bytes).map_err(|_| QueueError::InvalidState);
+        let delivery: Delivery =
+            serde_json::from_slice(&selection).map_err(|_| QueueError::InvalidState)?;
+        if delivery.identity.capture_id != id {
+            return Err(QueueError::InvalidState);
+        }
+        Ok(Self {
+            delivery,
+            state: DeliveryState::parse(&state)?,
+            export_started,
+            failures,
+            evidence: evidence.map(deserialize_evidence).transpose()?,
+            activity: None,
+        })
+    }
 }
 
 impl Queue {
@@ -249,6 +541,7 @@ impl Queue {
             path: Arc::new(path),
             blocking: Arc::new(Semaphore::new(1)),
             wake: Arc::new(Notify::new()),
+            changes: watch::channel(0).0,
             pending_activity: Default::default(),
         };
         queue
@@ -258,10 +551,6 @@ impl Queue {
                      CREATE TABLE IF NOT EXISTS sync_spool (
                          id INTEGER PRIMARY KEY CHECK (id = 1),
                          path TEXT NOT NULL
-                     ) STRICT;
-                     CREATE TABLE IF NOT EXISTS sync_finalization_replays (
-                         capture_id TEXT PRIMARY KEY NOT NULL,
-                         replays INTEGER NOT NULL
                      ) STRICT;
                      CREATE TABLE IF NOT EXISTS sync_spool_identity (
                          id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -275,6 +564,12 @@ impl Queue {
                          ready_at_ms INTEGER NOT NULL,
                          PRIMARY KEY (issuer, resource, account_id, destination_id)
                      ) STRICT;
+                     CREATE TABLE IF NOT EXISTS sync_delivery_retries (
+                         capture_id TEXT PRIMARY KEY NOT NULL,
+                         ready_at_ms INTEGER NOT NULL
+                     ) STRICT;
+                     CREATE INDEX IF NOT EXISTS sync_delivery_retry_deadline
+                     ON sync_delivery_retries (ready_at_ms);
                      CREATE TABLE IF NOT EXISTS sync_deliveries (
                          capture_id TEXT PRIMARY KEY NOT NULL,
                          issuer TEXT NOT NULL,
@@ -301,6 +596,9 @@ impl Queue {
                          capture_id TEXT PRIMARY KEY NOT NULL,
                          started INTEGER NOT NULL
                      ) STRICT;
+                     CREATE TABLE IF NOT EXISTS sync_pending_integrity (
+                         capture_id TEXT PRIMARY KEY NOT NULL
+                     ) STRICT;
                      DROP INDEX IF EXISTS sync_delivery_ready;
                      DROP INDEX IF EXISTS sync_delivery_unreleased;
                      CREATE INDEX IF NOT EXISTS sync_delivery_credit_expiry
@@ -313,10 +611,26 @@ impl Queue {
                      ON sync_deliveries (ready_at_ms)
                      WHERE state IN ('accepted', 'frozen', 'revoked', 'recovery_required', 'cancelled')
                        AND spool_released = 0;
-                     DROP INDEX IF EXISTS sync_outstanding;
-                     CREATE INDEX IF NOT EXISTS sync_outstanding_with_blocked
-                     ON sync_deliveries (issuer, resource, account_id, source_id)
+                     CREATE INDEX IF NOT EXISTS sync_export_priority
+                     ON sync_deliveries (
+                         activity_at_ms DESC, source_id, destination_id, issuer, resource, capture_id,
+                         ready_at_ms, account_id, state
+                     ) WHERE state = 'selected' AND spool_released = 0;
+                     CREATE INDEX IF NOT EXISTS sync_transfer_priority
+                     ON sync_deliveries (
+                         activity_at_ms DESC, source_id, destination_id, issuer, resource, capture_id,
+                         ready_at_ms, account_id, state
+                     ) WHERE state IN ('accepted', 'frozen', 'revoked', 'recovery_required', 'cancelled')
+                         AND spool_released = 0;
+                      DROP INDEX IF EXISTS sync_outstanding;
+                      CREATE INDEX IF NOT EXISTS sync_outstanding_with_blocked
+                      ON sync_deliveries (issuer, resource, account_id, source_id)
                       WHERE state IN ('selected', 'frozen', 'blocked');
+                      CREATE INDEX IF NOT EXISTS sync_source_history
+                      ON sync_deliveries (issuer, resource, account_id, source_id, capture_id, state);
+                     CREATE INDEX IF NOT EXISTS sync_retry_status
+                     ON sync_deliveries (issuer, resource, account_id, ready_at_ms)
+                     WHERE state IN ('selected', 'frozen') AND failures > 0;
                      CREATE INDEX IF NOT EXISTS sync_accepted_activity
                      ON sync_deliveries (
                          issuer, resource, account_id, destination_id, source_id,
@@ -473,18 +787,29 @@ impl Queue {
         T: Send + 'static,
         E: From<QueueError> + Send + 'static,
     {
-        let result = self
-            .run::<_, E>(move |connection| {
-                let transaction = connection
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(QueueError::from)?;
-                let result = work(&transaction)?;
-                transaction.commit().map_err(QueueError::from)?;
-                Ok(result)
-            })
-            .await?;
-        self.wake.notify_one();
-        Ok(result)
+        let queue = self.clone();
+        self.run::<_, E>(move |connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(QueueError::from)?;
+            let result = work(&transaction)?;
+            transaction.commit().map_err(QueueError::from)?;
+            queue.publish_change();
+            queue.wake.notify_one();
+            Ok(result)
+        })
+        .await
+    }
+
+    /// Subscribe to committed queue changes and receipt expiry. Read a fresh
+    /// snapshot after a change. Several commits can produce one notification.
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    pub(crate) fn publish_change(&self) {
+        self.changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
     /// Read queue and approval data in one SQLite snapshot. Do not write in
@@ -497,8 +822,11 @@ impl Queue {
         T: Send + 'static,
         E: From<QueueError> + Send + 'static,
     {
+        let queue = self.clone();
         self.run::<_, E>(move |connection| {
-            retire_expired_credit(connection, now_ms()).map_err(QueueError::from)?;
+            if retire_expired_credit(connection, now_ms()).map_err(QueueError::from)? {
+                queue.publish_change();
+            }
             let transaction = connection.transaction().map_err(QueueError::from)?;
             work(&transaction)
         })
@@ -515,17 +843,89 @@ impl Queue {
     ) -> Result<Outstanding> {
         Ok(transaction.query_row(
             "SELECT count(DISTINCT source_id), count(*), count(required_bytes),
-                    coalesce(sum(required_bytes - confirmed_bytes), 0)
+                    coalesce(sum(required_bytes -
+                      CASE WHEN attempt_expires_at_ms <= ?4 THEN 0 ELSE confirmed_bytes END), 0)
              FROM sync_deliveries
              WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
                AND state IN ('selected', 'frozen', 'blocked')",
-            params![service.issuer, service.resource, account_id],
+            params![service.issuer, service.resource, account_id, now_ms()],
             |row| {
                 Ok(Outstanding {
                     sessions: row.get(0)?,
                     uploads: row.get(1)?,
                     measured_uploads: row.get(2)?,
                     measured_bytes: row.get(3)?,
+                })
+            },
+        )?)
+    }
+
+    /// Read owed deliveries with verified finalization or a retry deadline.
+    /// Use the same snapshot as the outstanding counters.
+    /// A part lease expiry removes byte credit but does not undo finalization.
+    pub fn upload_progress_in(
+        transaction: &Transaction<'_>,
+        service: &Service,
+        account_id: &str,
+    ) -> Result<UploadProgress> {
+        let now = now_ms();
+        Ok(transaction.query_row(
+            "SELECT (
+                 SELECT count(*)
+                 FROM sync_pending_integrity AS pending
+                 CROSS JOIN sync_deliveries AS job USING (capture_id)
+                 WHERE job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
+                   AND job.state IN ('selected', 'frozen')
+             ), (
+                 SELECT count(*) FROM (
+                     SELECT capture_id FROM sync_deliveries
+                     WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
+                       AND state IN ('selected', 'frozen') AND failures > 0 AND ready_at_ms > ?4
+                     UNION
+                     SELECT job.capture_id FROM sync_delivery_retries AS retry
+                     CROSS JOIN sync_deliveries AS job USING (capture_id)
+                     WHERE retry.ready_at_ms > ?4
+                       AND job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
+                       AND job.state IN ('selected', 'frozen')
+                 )
+               ), EXISTS (
+                   SELECT 1 FROM sync_deliveries AS job
+                  WHERE job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
+                    AND job.state IN ('selected', 'frozen')
+                    AND (
+                        EXISTS (SELECT 1 FROM sync_delivery_retries
+                                   WHERE capture_id = job.capture_id AND ready_at_ms >= ?5)
+                        OR EXISTS (SELECT 1 FROM sync_destination_retries AS retry
+                                   WHERE (retry.issuer, retry.resource, retry.account_id, retry.destination_id) =
+                                         (job.issuer, job.resource, job.account_id, job.destination_id)
+                                      AND retry.ready_at_ms >= ?5)
+                    )
+               ), EXISTS (
+                   SELECT 1
+                   FROM sync_pending_integrity AS pending
+                   CROSS JOIN sync_deliveries AS job USING (capture_id)
+                   WHERE job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
+                     AND job.state IN ('selected', 'frozen')
+                     AND NOT EXISTS (SELECT 1 FROM sync_delivery_retries
+                                     WHERE capture_id = job.capture_id AND ready_at_ms > ?4)
+                     AND NOT EXISTS (SELECT 1 FROM sync_destination_retries AS retry
+                                     WHERE (retry.issuer, retry.resource, retry.account_id, retry.destination_id) =
+                                           (job.issuer, job.resource, job.account_id, job.destination_id)
+                                       AND retry.ready_at_ms > ?4)
+               )",
+            params![
+                service.issuer,
+                service.resource,
+                account_id,
+                now,
+                now.saturating_add(CLOUD_WAIT_MIN_MS),
+            ],
+            |row| {
+                Ok(UploadProgress {
+                    awaiting_confirmation: row.get(0)?,
+                    retrying: row.get(1)?,
+                    waiting_for_cloud: row.get(2)?,
+                    confirming: row.get(3)?,
                 })
             },
         )?)
@@ -556,61 +956,117 @@ impl Queue {
         .await
     }
 
-    /// Select the newest ready delivery across all workspaces. For paused
-    /// accounts, select only reconciliation and terminal cleanup. Exclude
-    /// current claims and check spool ownership.
-    pub(crate) async fn next(
+    /// Retire due receipt credit and get the next deadline without selecting work.
+    pub(crate) async fn next_receipt_expiry(
         &self,
-        lane: Lane,
-        active: [String; 3],
-        owner: WorkerOwner,
-    ) -> Result<Option<Work>> {
-        self.run(move |connection| {
-            owner.check()?;
-            let now = now_ms();
-            retire_expired_credit(connection, now)?;
-            let states = match lane {
-                Lane::Export => "state = 'selected'",
-                Lane::Transfer => "state IN ('accepted', 'frozen', 'revoked', 'recovery_required', 'cancelled')",
-            };
-            let query = format!(
-                "SELECT selection, state, export_started, failures, evidence
-                  FROM sync_deliveries LEFT JOIN sync_delivery_policy USING (capture_id)
-                  WHERE {states} AND ready_at_ms <= ?1
-                    AND capture_id NOT IN (?2, ?3, ?4) AND spool_released = 0
-                    AND (state NOT IN ('selected', 'frozen') OR NOT EXISTS (
-                        SELECT 1 FROM sync_paused_accounts AS paused
-                        WHERE (paused.issuer, paused.resource, paused.account_id) =
-                              (sync_deliveries.issuer, sync_deliveries.resource, sync_deliveries.account_id)
-                    ))
-                    AND (state IN ('accepted', 'cancelled') OR NOT EXISTS (
-                        SELECT 1 FROM sync_destination_retries AS retry
-                        WHERE (retry.issuer, retry.resource, retry.account_id, retry.destination_id) =
-                              (sync_deliveries.issuer, sync_deliveries.resource,
-                               sync_deliveries.account_id, sync_deliveries.destination_id)
-                          AND retry.ready_at_ms > ?1
-                    ))
-                 ORDER BY activity_at_ms DESC, source_id, destination_id, issuer, resource, capture_id
-                 LIMIT 1"
-            );
-            type SelectedRow = (Vec<u8>, String, bool, u32, Option<Vec<u8>>);
-            let row: Option<SelectedRow> = connection
-                .query_row(&query, params![now, active[0], active[1], active[2]], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
-                })
-                .optional()?;
-            row.map(|(selection, state, export_started, failures, evidence)| {
-                Ok(Work {
-                    delivery: serde_json::from_slice(&selection).map_err(|_| QueueError::InvalidState)?,
-                    state: DeliveryState::parse(&state)?,
-                    export_started,
-                    failures,
-                    evidence: evidence.map(|bytes| serde_json::from_slice(&bytes).map_err(|_| QueueError::InvalidState)).transpose()?,
-                })
-            })
-            .transpose()
+        notified_through_ms: i64,
+    ) -> Result<Option<i64>> {
+        self.read(move |tx| {
+            Ok(next_receipt_expiry_in(
+                tx,
+                notified_through_ms.min(now_ms()),
+            )?)
         })
         .await
+    }
+
+    /// Take the newest ready jobs in one snapshot. When all spool slots are
+    /// used, only check existing spool IDs in the export lane.
+    /// Include receipt deadlines that passed since the last notification.
+    /// Defer malformed selections or evidence without changing capture state.
+    pub(crate) async fn schedule(
+        &self,
+        can_export: bool,
+        full_spool: Option<Vec<String>>,
+        mut active: [String; 3],
+        expiry_notified_through_ms: i64,
+        owner: WorkerOwner,
+        observer: Option<Arc<dyn SyncObserver>>,
+    ) -> Result<Schedule> {
+        let read_owner = owner.clone();
+        let (mut schedule, malformed) = self
+            .read::<_, QueueError>(move |tx| {
+                read_owner.check()?;
+                let now = now_ms();
+                let mut schedule = Schedule::default();
+                let mut malformed = Vec::new();
+                let mut load = |id: &str| match Work::load(tx, id) {
+                    Ok(mut work) => {
+                        if let Some(observer) = &observer
+                            && matches!(work.state, DeliveryState::Selected | DeliveryState::Frozen)
+                        {
+                            work.activity = observer.claim(
+                                tx,
+                                &work.delivery,
+                                work.state == DeliveryState::Selected,
+                            );
+                        }
+                        Ok(Some(work))
+                    }
+                    Err(QueueError::InvalidState) => {
+                        malformed.push(id.to_owned());
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                };
+                if can_export {
+                    let ids = full_spool
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()
+                        .map_err(|_| QueueError::InvalidState)?;
+                    let (id, deadline) = Lane::Export.next_id(tx, now, &active, ids.as_deref())?;
+                    if let Some(id) = id {
+                        schedule.export = load(&id)?;
+                        active[2] = id;
+                    }
+                    schedule.ready_at_ms = deadline;
+                }
+                for index in 0..2 {
+                    if active[index].is_empty() {
+                        let (id, deadline) = Lane::Transfer.next_id(tx, now, &active, None)?;
+                        let Some(id) = id else {
+                            schedule.ready_at_ms =
+                                schedule.ready_at_ms.into_iter().chain(deadline).min();
+                            break;
+                        };
+                        if let Some(work) = load(&id)? {
+                            schedule.transfers.push(work);
+                        }
+                        active[index] = id;
+                    }
+                }
+                schedule.expires_at_ms =
+                    next_receipt_expiry_in(tx, expiry_notified_through_ms.min(now))?;
+                Ok((schedule, malformed))
+            })
+            .await?;
+        if !malformed.is_empty() {
+            self.run(move |connection| {
+                let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                owner.check()?;
+                let retry_at_ms = due_at(MALFORMED_WORK_RETRY);
+                for id in malformed {
+                    // The discovery worker can repair selection or evidence after the read.
+                    match Work::load(&tx, &id) {
+                        Ok(_) => {}
+                        Err(QueueError::InvalidState) => {
+                            tx.execute(
+                                "UPDATE sync_deliveries SET ready_at_ms = max(ready_at_ms, ?2)
+                                 WHERE capture_id = ?1 AND spool_released = 0",
+                                params![id, retry_at_ms],
+                            )?;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+            schedule.ready_at_ms = Some(now_ms());
+        }
+        Ok(schedule)
     }
 
     /// Keep the exact unstarted selection stable until local discard finishes.
@@ -668,52 +1124,15 @@ impl Queue {
         Ok(())
     }
 
-    /// Charge a recovery turn before replay. A process restart cannot restore
-    /// the budget after a request may have reached the service.
-    pub(crate) fn claim_finalization_replay(
-        &self,
-        capture_id: &str,
-        limit: u32,
-        owner: &WorkerOwner,
-    ) -> Result<bool> {
-        let mut connection = open(&self.path)?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        owner.check()?;
-        let permitted = tx.execute(
-            "INSERT INTO sync_finalization_replays (capture_id, replays)
-             SELECT capture_id, 1 FROM sync_deliveries WHERE capture_id = ?1 AND state = 'frozen'
-             ON CONFLICT (capture_id) DO UPDATE SET replays = replays + 1 WHERE replays < ?2",
-            params![capture_id, limit],
-        )? == 1;
-        tx.commit()?;
-        Ok(permitted)
-    }
-
-    /// Refund this turn only after the adapter proves no replay poll ran.
-    pub(crate) fn refund_finalization_replay(
-        &self,
-        capture_id: &str,
-        owner: &WorkerOwner,
-    ) -> Result<()> {
-        let mut connection = open(&self.path)?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        owner.check()?;
-        expect_one(tx.execute(
-            "UPDATE sync_finalization_replays SET replays = replays - 1
-             WHERE capture_id = ?1 AND replays > 0",
-            [capture_id],
-        )?)?;
-        tx.commit()?;
-        Ok(())
-    }
-
     pub(crate) async fn save_entry(
         &self,
         entry: QueueEntry,
         delay: Duration,
-        failed: bool,
+        service_wait: Option<Duration>,
+        backoff: bool,
         owner: WorkerOwner,
-    ) -> Result<()> {
+        observe: Option<bool>,
+    ) -> Result<Option<AcceptedSource>> {
         let progress = entry.progress().map_err(|_| QueueError::InvalidState)?;
         let (state, receipt) = match entry.state {
             CaptureState::Queued | CaptureState::AwaitingIntegrity => (DeliveryState::Frozen, None),
@@ -742,10 +1161,31 @@ impl Queue {
                 deadline
             }
         });
+        let awaiting_confirmation =
+            entry.state == CaptureState::AwaitingIntegrity && entry.completion_submitted;
+        let observe = observe.filter(|_| state == DeliveryState::Accepted);
+        let queue = self.clone();
         self.run(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             owner.check()?;
             let id = &entry.identity.capture_id;
+            let completion_owner = if observe.is_some() {
+                tx.query_row(
+                    "SELECT issuer, resource, account_id FROM sync_deliveries
+                     WHERE capture_id = ?1 AND state IN ('selected', 'frozen')",
+                    [id],
+                    |row| {
+                        Ok(crate::policy::PolicyOwner {
+                            issuer: row.get(0)?,
+                            resource: row.get(1)?,
+                            account_id: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()?
+            } else {
+                None
+            };
             if state == DeliveryState::Frozen && !progress.negotiated {
                 tx.execute(
                     "INSERT INTO sync_manifest_dispatch (capture_id, started)
@@ -762,7 +1202,9 @@ impl Queue {
                       confirmed_bytes = CASE
                           WHEN ?2 = 'frozen' AND (?8 < 0 OR attempt_expires_at_ms = -1 - ?8)
                           THEN 0 ELSE ?5 END,
-                      reused_bytes = ?6, ready_at_ms = ?7,
+                       reused_bytes = ?6,
+                       ready_at_ms = CASE WHEN state IN ('revoked', 'recovery_required')
+                                          THEN 0 ELSE ?7 END,
                       attempt_expires_at_ms = CASE
                           WHEN ?2 = 'frozen' AND ?8 >= 0 AND attempt_expires_at_ms = -1 - ?8
                           THEN -1 - ?8 ELSE ?8 END,
@@ -777,12 +1219,21 @@ impl Queue {
                         .then_some(progress.required_transfer_bytes),
                     progress.confirmed_upload_bytes,
                     progress.reused_bytes,
-                    due_at(delay),
+                    clamp_to_expiry(due_at(delay), attempt_deadline),
                     attempt_deadline,
-                    failed,
+                    backoff,
                 ],
             )?;
             expect_one(updated)?;
+            record_delivery_retry(&tx, id, service_wait)?;
+            if awaiting_confirmation {
+                tx.execute(
+                    "INSERT OR IGNORE INTO sync_pending_integrity (capture_id) VALUES (?1)",
+                    [id],
+                )?;
+            } else {
+                tx.execute("DELETE FROM sync_pending_integrity WHERE capture_id = ?1", [id])?;
+            }
             if state == DeliveryState::Accepted {
                 // A later approval may have selected this activity while this
                 // original ID was still reconciling. Keep the old receipt and
@@ -799,8 +1250,18 @@ impl Queue {
                     [id],
                 )?;
             }
+            // Progress evidence cannot prevent the receipt from committing.
+            let completed = completion_owner.zip(observe).and_then(|(owner, newly_uploaded)| {
+                if Self::paused_in(&tx, &owner).ok()? {
+                    return None;
+                }
+                let source_id = entry.identity.source_id;
+                let capture_ids = source_deliveries_in(&tx, &owner, &source_id).ok()?;
+                Some(AcceptedSource { source_id, newly_uploaded, capture_ids })
+            });
             tx.commit()?;
-            Ok(())
+            queue.publish_change();
+            Ok(completed)
         })
         .await
     }
@@ -860,22 +1321,34 @@ impl Queue {
             .map_err(Into::into)
     }
 
+    /// Apply local backoff only while the claim's state matches. Keep any
+    /// service wait for the original capture even after a policy change.
     pub(crate) async fn defer(
         &self,
         capture_id: &str,
+        claimed_state: DeliveryState,
         delay: Duration,
+        service_wait: Option<Duration>,
         owner: WorkerOwner,
     ) -> Result<()> {
         let capture_id = capture_id.to_owned();
+        let queue = self.clone();
         self.run(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             owner.check()?;
-            expect_one(tx.execute(
+            let updated = tx.execute(
                 "UPDATE sync_deliveries
-                 SET ready_at_ms = ?2, failures = min(failures + 1, 20) WHERE capture_id = ?1",
-                params![capture_id, due_at(delay)],
-            )?)?;
+                 SET ready_at_ms = CASE WHEN attempt_expires_at_ms > ?3
+                                        THEN min(?2, attempt_expires_at_ms) ELSE ?2 END,
+                     failures = min(failures + 1, 20)
+                 WHERE capture_id = ?1 AND state = ?4 AND spool_released = 0",
+                params![capture_id, due_at(delay), now_ms(), claimed_state.as_str(),],
+            )?;
+            let retry_saved = record_delivery_retry(&tx, &capture_id, service_wait)?;
             tx.commit()?;
+            if updated != 0 || retry_saved {
+                queue.publish_change();
+            }
             Ok(())
         })
         .await
@@ -911,15 +1384,15 @@ impl Queue {
 
     pub(crate) async fn release(&self, capture_id: &str, owner: WorkerOwner) -> Result<()> {
         let capture_id = capture_id.to_owned();
-        self.write(move |tx| {
+        self.write(move |transaction| {
             owner.check()?;
-            expect_one(tx.execute(
+            expect_one(transaction.execute(
                 "UPDATE sync_deliveries SET spool_released = 1
                  WHERE capture_id = ?1 AND state IN ('accepted', 'cancelled')",
                 [&capture_id],
             )?)?;
-            tx.execute(
-                "DELETE FROM sync_finalization_replays WHERE capture_id = ?1",
+            transaction.execute(
+                "DELETE FROM sync_transfer_replays WHERE capture_id = ?1",
                 [&capture_id],
             )?;
             Ok(())
@@ -983,16 +1456,20 @@ impl Queue {
     /// A dated source page may replace this selection while export checks it.
     /// Leave a newer selection or policy decision in place.
     pub(crate) async fn mark_stale(&self, delivery: Delivery, owner: WorkerOwner) -> Result<()> {
+        let queue = self.clone();
         self.run(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             owner.check()?;
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE sync_deliveries SET state = 'stale'
                  WHERE capture_id = ?1 AND selection = ?2
                    AND state = 'selected' AND export_started = 0",
                 params![delivery.identity.capture_id, delivery.encode()?],
             )?;
             tx.commit()?;
+            if changed != 0 {
+                queue.publish_change();
+            }
             Ok(())
         })
         .await
@@ -1000,15 +1477,19 @@ impl Queue {
 
     pub(crate) async fn mark_blocked(&self, capture_id: &str, owner: WorkerOwner) -> Result<()> {
         let capture_id = capture_id.to_owned();
+        let queue = self.clone();
         self.run(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             owner.check()?;
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE sync_deliveries SET state = 'blocked', confirmed_bytes = 0
                  WHERE capture_id = ?1 AND state IN ('selected', 'frozen')",
                 [capture_id],
             )?;
             tx.commit()?;
+            if changed != 0 {
+                queue.publish_change();
+            }
             Ok(())
         })
         .await
@@ -1021,11 +1502,13 @@ impl Queue {
         statement: &'static str,
     ) -> Result<()> {
         let capture_id = capture_id.to_owned();
+        let queue = self.clone();
         self.run(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             owner.check()?;
             expect_one(tx.execute(statement, [capture_id])?)?;
             tx.commit()?;
+            queue.publish_change();
             Ok(())
         })
         .await
@@ -1063,6 +1546,8 @@ impl Queue {
 }
 
 fn open(path: &Path) -> rusqlite::Result<Connection> {
+    #[cfg(test)]
+    DATABASE_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(5))?;
     connection.pragma_update(None, "synchronous", "FULL")?;
@@ -1070,9 +1555,67 @@ fn open(path: &Path) -> rusqlite::Result<Connection> {
     Ok(connection)
 }
 
+/// Keep server waits separate from local readiness, which a selection or
+/// policy update can reset without changing the capture ID.
+fn source_deliveries_in(
+    tx: &Transaction<'_>,
+    owner: &crate::policy::PolicyOwner,
+    source_id: &str,
+) -> Result<Option<Vec<String>>> {
+    let mut statement = tx.prepare_cached(
+        "SELECT capture_id, state IN ('selected', 'frozen', 'blocked') FROM sync_deliveries
+         WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3 AND source_id = ?4
+         ORDER BY capture_id",
+    )?;
+    let mut rows = statement.query(params![
+        owner.issuer,
+        owner.resource,
+        owner.account_id,
+        source_id
+    ])?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        if row.get::<_, bool>(1)? {
+            return Ok(None);
+        }
+        ids.push(row.get(0)?);
+    }
+    Ok(Some(ids))
+}
+
+fn record_delivery_retry(
+    tx: &Transaction<'_>,
+    capture_id: &str,
+    delay: Option<Duration>,
+) -> rusqlite::Result<bool> {
+    let Some(delay) = delay else {
+        return Ok(false);
+    };
+    tx.execute(
+        "DELETE FROM sync_delivery_retries WHERE ready_at_ms <= ?1",
+        [now_ms()],
+    )?;
+    Ok(tx.execute(
+        "INSERT INTO sync_delivery_retries (capture_id, ready_at_ms) VALUES (?1, ?2)
+         ON CONFLICT (capture_id)
+         DO UPDATE SET ready_at_ms = excluded.ready_at_ms
+         WHERE excluded.ready_at_ms > sync_delivery_retries.ready_at_ms",
+        params![capture_id, due_at(delay)],
+    )? > 0)
+}
+
+fn next_receipt_expiry_in(tx: &Transaction<'_>, after_ms: i64) -> rusqlite::Result<Option<i64>> {
+    tx.query_row(
+        "SELECT min(attempt_expires_at_ms) FROM sync_deliveries
+         WHERE state = 'frozen' AND confirmed_bytes > 0 AND attempt_expires_at_ms > ?1",
+        [after_ms],
+        |row| row.get(0),
+    )
+}
+
 /// Keep a retired deadline as `-deadline - 1`. An older checkpoint for the
 /// same attempt cannot restore its provisional credit after a clock change.
-fn retire_expired_credit(connection: &Connection, now: i64) -> rusqlite::Result<()> {
+fn retire_expired_credit(connection: &Connection, now: i64) -> rusqlite::Result<bool> {
     const DUE: &str = "state = 'frozen' AND confirmed_bytes > 0
                        AND attempt_expires_at_ms BETWEEN 0 AND ?1";
     let due: bool = connection.query_row(
@@ -1080,17 +1623,18 @@ fn retire_expired_credit(connection: &Connection, now: i64) -> rusqlite::Result<
         [now],
         |row| row.get(0),
     )?;
-    if due {
-        connection.execute(
-            &format!(
-                "UPDATE sync_deliveries
-                 SET confirmed_bytes = 0, attempt_expires_at_ms = -attempt_expires_at_ms - 1
-                 WHERE {DUE}"
-            ),
-            [now],
-        )?;
+    if !due {
+        return Ok(false);
     }
-    Ok(())
+    let retired = connection.execute(
+        &format!(
+            "UPDATE sync_deliveries
+             SET confirmed_bytes = 0, attempt_expires_at_ms = -attempt_expires_at_ms - 1
+             WHERE {DUE}"
+        ),
+        [now],
+    )?;
+    Ok(retired > 0)
 }
 
 fn expect_one(rows: usize) -> Result<()> {
@@ -1115,6 +1659,12 @@ fn unix_ms(time: SystemTime) -> i64 {
 
 fn due_at(delay: Duration) -> i64 {
     now_ms().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn clamp_to_expiry(ready_at: i64, expiry: Option<i64>) -> i64 {
+    expiry
+        .filter(|deadline| *deadline > now_ms())
+        .map_or(ready_at, |deadline| ready_at.min(deadline))
 }
 
 /// Stop before an oversized selection or API message can grow the buffer.

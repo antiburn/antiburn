@@ -10,7 +10,11 @@ import {
   getFolderSyncRows,
   getFolderSyncSuggestions,
   getFolderSyncWorkspace,
+  getFolderSyncWorktreeDuplicates,
+  getReviewedFolderAssignments,
+  getSuggestedCheckouts,
   isFolderAncestor,
+  omitRedundantWorktreeReviews,
   removeFolderFromDraft,
   restoreFolderInDraft,
   setFolderAccess,
@@ -63,6 +67,238 @@ it("uses exact catalog ancestry and prevents duplicates under collapsed and bloc
   draft = addFolderToDraft(inputs, draft, "protected-child")
   expect(ids(draft.roots)).toEqual(["projects", "protected-parent"])
   expect(getFolderSyncRows(inputs, draft).at(-1)?.children).toEqual([])
+})
+
+it("keeps new descendants outside a reviewed branch until explicitly added", () => {
+  const { inputs } = createFolderSyncFixture("empty")
+  const seed = { roots: [], reviewedIds: [] }
+  const draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs, seed), "projects")
+  const latest = {
+    ...inputs,
+    folders: [
+      ...inputs.folders,
+      {
+        id: "new-child",
+        parentId: "projects",
+        name: "New child",
+        displayPath: "~/Projects/New child",
+        kind: "folder" as const,
+        access: "ready" as const,
+      },
+    ],
+    suggestionIds: ["new-child"],
+  }
+  expect(ids(getReviewedFolderAssignments(latest, draft))).not.toContain("new-child")
+  expect(getFolderSyncSuggestions(latest, draft).map(({ id }) => id)).toEqual(["new-child"])
+  const added = addFolderToDraft(latest, draft, "new-child", teamWorkspaceId)
+  expect(
+    getFolderSyncReady(latest, added).filter(({ folderId }) => folderId === "new-child"),
+  ).toEqual([{ folderId: "new-child", workspaceId: teamWorkspaceId, assignment: "explicit" }])
+
+  const removed = removeFolderFromDraft(latest, added, "new-child")
+  expect(removed.excludedIds).toContain("new-child")
+  expect(removed.reviewedIds).toContain("new-child")
+  expect(getFolderSyncMembership(latest, removed, "new-child").excludedBy).toBe("new-child")
+})
+
+it("does not create a separate folder approval for a worktree represented by its primary", () => {
+  const { inputs } = createFolderSyncFixture("empty")
+  const catalog = {
+    ...inputs,
+    folders: [
+      ...inputs.folders,
+      {
+        id: "worktree",
+        parentId: "projects",
+        primaryCheckoutId: "antiburn",
+        sameOriginAsPrimary: true,
+        name: "Antiburn hotfix",
+        displayPath: "~/Projects/Antiburn hotfix",
+        kind: "repository" as const,
+        access: "ready" as const,
+      },
+    ],
+  }
+  const empty = createFolderSyncDraft(catalog)
+  const draft = addFolderToDraft(catalog, empty, "projects")
+  const added = omitRedundantWorktreeReviews(catalog, draft)
+  expect(ids(getFolderSyncReady(catalog, added))).toContain("antiburn")
+  expect(ids(getReviewedFolderAssignments(catalog, added))).not.toContain("worktree")
+  expect(getFolderSyncRows(catalog, added)[0]?.reviewableChildren).not.toContainEqual(
+    expect.objectContaining({ id: "worktree" }),
+  )
+  const originless = {
+    ...catalog,
+    folders: catalog.folders.map((folder) =>
+      folder.id === "worktree" ? { ...folder, sameOriginAsPrimary: false } : folder,
+    ),
+  }
+  expect(
+    ids(getFolderSyncReady(originless, omitRedundantWorktreeReviews(originless, draft))),
+  ).toContain("worktree")
+  expect(
+    ids(
+      getFolderSyncReady(catalog, omitRedundantWorktreeReviews(catalog, draft, ["worktree"])),
+    ),
+  ).toContain("worktree")
+  expect(
+    ids(getFolderSyncReady(catalog, addFolderToDraft(catalog, empty, "worktree"))),
+  ).toEqual(["worktree"])
+})
+
+it("keeps pending checkouts out of a new review without changing saved approvals", () => {
+  const { inputs } = createFolderSyncFixture("empty")
+  const clone = {
+    id: "clone",
+    parentId: "projects",
+    name: "Antiburn clone",
+    displayPath: "~/Projects/Antiburn clone",
+    kind: "repository",
+    access: "ready",
+    checkoutPending: true,
+  } as const
+  const pending = { ...inputs, folders: [...inputs.folders, clone] }
+  expect(getSuggestedCheckouts(pending, "projects", new Set())).not.toContain(clone)
+  const draft = addFolderToDraft(pending, createFolderSyncDraft(pending), "projects")
+  expect(draft.reviewedIds).not.toContain(clone.id)
+  const saved = createFolderSyncDraft(pending, {
+    roots: draft.roots,
+    reviewedIds: [...(draft.reviewedIds ?? []), clone.id],
+  })
+  expect(ids(getReviewedFolderAssignments(pending, saved))).toContain(clone.id)
+
+  const grouped = {
+    ...inputs,
+    folders: [
+      ...inputs.folders,
+      {
+        ...clone,
+        checkoutPending: false,
+        primaryCheckoutId: "antiburn",
+        sameOriginAsPrimary: true,
+      },
+    ],
+  }
+  expect(ids(getReviewedFolderAssignments(grouped, draft))).not.toContain(clone.id)
+  expect(getFolderSyncRows(grouped, draft)[0]?.reviewableChildren).toEqual([])
+})
+
+it("groups automatic clones and worktrees without hiding separate folder choices", () => {
+  const { inputs } = createFolderSyncFixture("empty")
+  const clone = {
+    id: "stack-rebase",
+    parentId: "projects",
+    primaryCheckoutId: "antiburn",
+    sameOriginAsPrimary: true,
+    name: "antiburn-stack-rebase",
+    displayPath: "~/Work/Projects/antiburn-stack-rebase",
+    kind: "repository",
+    access: "ready",
+  } as const
+  const worktree = {
+    ...clone,
+    id: "stack-routing",
+    name: "antiburn-stack-routing",
+    displayPath: "~/Work/Projects/antiburn-stack-routing",
+  }
+  const catalog = { ...inputs, folders: [...inputs.folders, clone, worktree] }
+  const suggestions = getSuggestedCheckouts(catalog, "projects", new Set(["antiburn"]))
+  expect(suggestions.map(({ id }) => id)).toEqual(["antiburn", "website"])
+
+  const draft = addFolderToDraft(catalog, createFolderSyncDraft(catalog), "projects")
+  const rows = getFolderSyncRows(catalog, draft)
+  expect(getFolderSyncWorktreeDuplicates(rows)).toEqual(
+    new Map([
+      [clone.id, "antiburn"],
+      [worktree.id, "antiburn"],
+    ]),
+  )
+  expect(getFolderSyncWorktreeDuplicates(rows, [clone.id])).toEqual(
+    new Map([[worktree.id, "antiburn"]]),
+  )
+  const selected = omitRedundantWorktreeReviews(catalog, draft, [clone.id])
+  expect(ids(getFolderSyncReady(catalog, selected))).toContain(clone.id)
+  expect(ids(getFolderSyncReady(catalog, selected))).not.toContain(worktree.id)
+
+  const manual = addFolderToDraft(catalog, createFolderSyncDraft(catalog), worktree.id)
+  const combined = confirmFolderOverlap(catalog, manual, "projects", personalWorkspaceId)
+  const teamChoice = setFolderWorkspace(catalog, combined, worktree.id, teamWorkspaceId)
+  for (const choice of [combined, teamChoice]) {
+    expect(
+      getFolderSyncWorktreeDuplicates(getFolderSyncRows(catalog, choice)).has(worktree.id),
+    ).toBe(false)
+  }
+
+  const laterCatalog = {
+    ...catalog,
+    folders: [
+      ...catalog.folders,
+      { ...clone, id: "nested", parentId: worktree.id, name: "Nested repository" },
+    ],
+  }
+  const added = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "projects")
+  expect(getFolderSyncRows(laterCatalog, added)[0]?.reviewableChildren).toEqual([worktree])
+})
+
+it("keeps a selected checkout group together when the catalog finds a primary elsewhere", () => {
+  const { inputs } = createFolderSyncFixture("empty")
+  const original = inputs.folders.find(({ id }) => id === "antiburn")!
+  const primary = {
+    ...original,
+    id: "new-primary",
+    parentId: "other-projects",
+    displayPath: "~/Other/antiburn",
+  }
+  const member = { primaryCheckoutId: primary.id, sameOriginAsPrimary: true } as const
+  const clone = { ...original, ...member, id: "clone", displayPath: "~/Work/Projects/clone" }
+  const catalog = {
+    ...inputs,
+    folders: [
+      ...inputs.folders.map((folder) =>
+        folder.id === original.id ? { ...folder, ...member } : folder,
+      ),
+      clone,
+      primary,
+      {
+        ...original,
+        id: "other-projects",
+        name: "Other",
+        kind: "folder" as const,
+        parentId: null,
+        displayPath: "~/Other",
+      },
+    ],
+  }
+  const draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "projects")
+  expect(getFolderSyncRows(catalog, draft)[0]?.reviewableChildren).toEqual([])
+  const saved = { ...draft, reviewedIds: [...(draft.reviewedIds ?? []), clone.id] }
+  const rows = getFolderSyncRows(catalog, saved)
+  expect(getFolderSyncWorktreeDuplicates(rows, [], { useVisiblePeers: true })).toEqual(
+    new Map([[clone.id, original.id]]),
+  )
+  expect(omitRedundantWorktreeReviews(catalog, saved).reviewedIds).toContain(clone.id)
+
+  const extraRoot = addFolderToDraft(catalog, saved, "other-projects", personalWorkspaceId)
+  const collapsed = setFolderExpanded(extraRoot, "other-projects", false)
+  expect(
+    getFolderSyncWorktreeDuplicates(getFolderSyncRows(catalog, collapsed), [], {
+      useVisiblePeers: true,
+    }),
+  ).toEqual(new Map([[clone.id, original.id]]))
+})
+
+it("keeps a reviewed child visible when the catalog finds an intermediate folder", () => {
+  const { inputs } = createFolderSyncFixture("empty")
+  const draft = createFolderSyncDraft(inputs, {
+    roots: [{ folderId: "projects", workspaceId: personalWorkspaceId }],
+    assignments: { app: teamWorkspaceId },
+    reviewedIds: ["projects", "app"],
+  })
+  expect(getFolderSyncRows(inputs, draft)[0]?.children.map(({ folder }) => folder.id)).toEqual([
+    "app",
+  ])
+  expect(ids(getFolderSyncReady(inputs, draft))).toEqual(["projects", "app"])
+  expect(getFolderSyncRemoval(inputs, draft, "projects").requiresChoice).toBe(true)
 })
 
 describe("workspace inheritance", () => {
@@ -296,6 +532,32 @@ describe("removal and restoration", () => {
     )
   })
 
+  it.each(["preview", "reloaded saved choices"] as const)(
+    "clears an orphaned sibling exclusion only in the preview: %s",
+    (mode) => {
+      const { inputs } = createFolderSyncFixture("empty")
+      const preview = mode === "preview"
+      let draft = addFolderToDraft(
+        inputs,
+        createFolderSyncDraft(inputs, undefined, { preview }),
+        "projects",
+      )
+      draft = removeFolderFromDraft(inputs, draft, "website")
+      draft = setFolderWorkspace(inputs, draft, "antiburn", teamWorkspaceId)
+      draft = removeFolderFromDraft(inputs, draft, "projects", "keep")
+      if (!preview) {
+        const { roots, assignments, excludedIds, reviewedIds = [] } = draft
+        draft = createFolderSyncDraft(inputs, { roots, assignments, excludedIds, reviewedIds })
+      }
+      draft = removeFolderFromDraft(inputs, draft, "antiburn")
+      expect(draft.excludedIds).toContain("website")
+      draft = removeFolderFromDraft(inputs, draft, "experiments")
+      expect(draft.excludedIds.includes("website")).toBe(!preview)
+      draft = addFolderToDraft(inputs, draft, "work")
+      expect(ids(getFolderSyncReady(inputs, draft)).includes("website")).toBe(preview)
+    },
+  )
+
   it("keeps a retained exclusion when an unrelated removal occurs under a temporary root", () => {
     const { inputs } = createFolderSyncFixture("empty")
     const app = inputs.folders.find((folder) => folder.id === "app")!
@@ -312,7 +574,11 @@ describe("removal and restoration", () => {
         },
       ],
     }
-    let draft = addFolderToDraft(catalog, createFolderSyncDraft(catalog), "projects")
+    let draft = addFolderToDraft(
+      catalog,
+      createFolderSyncDraft(catalog, undefined, { preview: true }),
+      "projects",
+    )
     draft = removeFolderFromDraft(catalog, draft, "app-child")
     draft = removeFolderFromDraft(catalog, draft, "antiburn")
     draft = removeFolderFromDraft(catalog, draft, "projects", "keep")
@@ -335,7 +601,11 @@ describe("removal and restoration", () => {
     "clears excluded descendant overrides when %s leaves no retained root",
     (choice) => {
       const { inputs } = createFolderSyncFixture("empty")
-      let draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "projects")
+      let draft = addFolderToDraft(
+        inputs,
+        createFolderSyncDraft(inputs, undefined, { preview: true }),
+        "projects",
+      )
       draft = setFolderWorkspace(inputs, draft, "app", teamWorkspaceId)
       draft = removeFolderFromDraft(inputs, draft, "antiburn")
       draft = removeFolderFromDraft(inputs, draft, "projects", choice)
@@ -355,19 +625,6 @@ describe("removal and restoration", () => {
       })
     },
   )
-
-  it("includes a previously excluded sibling after the last retained root is removed", () => {
-    const { inputs } = createFolderSyncFixture("empty")
-    let draft = addFolderToDraft(inputs, createFolderSyncDraft(inputs), "projects")
-    draft = removeFolderFromDraft(inputs, draft, "website")
-    draft = setFolderWorkspace(inputs, draft, "antiburn", teamWorkspaceId)
-    draft = removeFolderFromDraft(inputs, draft, "projects", "keep")
-    draft = removeFolderFromDraft(inputs, draft, "antiburn")
-    draft = removeFolderFromDraft(inputs, draft, "experiments")
-    expect(draft.excludedIds).not.toContain("website")
-    draft = addFolderToDraft(inputs, draft, "work")
-    expect(ids(getFolderSyncReady(inputs, draft))).toContain("website")
-  })
 
   it("keeps nested children outside an excluded parent and restores through overlap", () => {
     const { inputs } = createFolderSyncFixture("empty")

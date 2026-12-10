@@ -5,8 +5,9 @@ use antiburn_cloud_capture::{
     Error as CaptureError, Limits, ProjectSelection, QueueEntry, SourceLocator, TransportError,
 };
 use antiburn_cloud_sync::{
-    queue::{Delivery, DeliveryState, Queue, QueueError, Service},
-    runtime::{Providers, Runtime, RuntimeError},
+    policy::PolicyOwner,
+    queue::{AcceptedSource, Delivery, DeliveryState, Queue, QueueError, Service},
+    runtime::{DeliveryActivity, Providers, Runtime, RuntimeError, SyncObserver},
     transport::{Authority, HttpTransportFactory, Operation, RequestAuthorization, RequestFence},
 };
 use async_trait::async_trait;
@@ -30,6 +31,8 @@ mod fixtures;
 mod loopback;
 #[path = "support/policy_runtime.rs"]
 mod policy_runtime;
+#[path = "support/upload_recovery.rs"]
+mod upload_recovery;
 
 use loopback::Loopback;
 
@@ -114,6 +117,11 @@ impl Tree {
                 [1].into()
             },
             approved_folders,
+            recorded_cwds: None,
+            folder_proofs: Vec::new(),
+            live_origins: Vec::new(),
+            pi_origin_cwd: None,
+            pi_origin_revision: None,
         }
     }
 
@@ -881,9 +889,17 @@ async fn renews_a_part_grant_and_keeps_replay_budget_after_admission_denial() {
     worker.await.unwrap().unwrap();
     queue
         .write(|transaction| {
-            transaction.execute_batch(
-                "INSERT INTO sync_finalization_replays (capture_id, replays) VALUES ('recovery', 2);
-                 UPDATE sync_deliveries SET ready_at_ms = 0 WHERE capture_id = 'recovery';",
+            assert_eq!(
+                transaction.execute(
+                    "UPDATE sync_transfer_replays SET sent = 8, last_sent_at_ms = 0
+                     WHERE capture_id = 'recovery' AND operation = 'finalize'",
+                    [],
+                )?,
+                1
+            );
+            transaction.execute(
+                "UPDATE sync_deliveries SET ready_at_ms = 0 WHERE capture_id = 'recovery'",
+                [],
             )?;
             Ok::<_, QueueError>(())
         })
@@ -916,15 +932,16 @@ async fn renews_a_part_grant_and_keeps_replay_budget_after_admission_denial() {
         queue
             .read(|transaction| {
                 Ok::<_, QueueError>(transaction.query_row(
-                    "SELECT replays FROM sync_finalization_replays WHERE capture_id = 'recovery'",
+                    "SELECT sent, last_sent_at_ms FROM sync_transfer_replays
+                     WHERE capture_id = 'recovery' AND operation = 'finalize'",
                     [],
-                    |row| row.get::<_, i64>(0),
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
                 )?)
             })
             .await
             .unwrap()
     };
-    assert_eq!(replays().await, 2);
+    assert_eq!(replays().await, (8, 0));
     assert_eq!(server.state.lock().unwrap().finalizations.len(), 1);
     server.state.lock().unwrap().lose_next_finalization = true;
 
@@ -935,23 +952,61 @@ async fn renews_a_part_grant_and_keeps_replay_budget_after_admission_denial() {
     until_checked(&server, async || released(&queue, "recovery").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
-    let retained_replay = queue
+    let retained_replays = queue
         .read(|transaction| {
             Ok::<_, QueueError>(transaction.query_row(
-                "SELECT EXISTS (
-                    SELECT 1 FROM sync_finalization_replays WHERE capture_id = 'recovery'
-                )",
+                "SELECT count(*) FROM sync_transfer_replays WHERE capture_id = 'recovery'",
                 [],
-                |row| row.get::<_, bool>(0),
+                |row| row.get::<_, u32>(0),
             )?)
         })
         .await
         .unwrap();
-    assert!(!retained_replay);
+    assert_eq!(retained_replays, 0);
     let state = server.state.lock().unwrap();
     assert_eq!(state.renewals, 1);
     assert_eq!(state.finalizations.len(), 2);
     assert_eq!(state.reserves.len(), 1);
+}
+
+#[tokio::test]
+async fn an_expired_part_lease_loses_byte_credit_but_keeps_finalization_evidence() {
+    let tree = Tree::new();
+    let service = Service {
+        issuer: "http://127.0.0.1:38123".into(),
+        resource: "http://127.0.0.1:38123".into(),
+    };
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let delivery = tree.pi(&service, "awaiting-confirmation", 1);
+    let capture_id = delivery.identity.capture_id.clone();
+    let account = delivery.identity.account_id.clone();
+    queue.enqueue(vec![delivery]).await.unwrap();
+    queue
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE sync_deliveries SET state = 'frozen', required_bytes = 100,
+                   confirmed_bytes = 40, attempt_expires_at_ms = ?2 WHERE capture_id = ?1",
+                rusqlite::params![capture_id, i64::MAX],
+            )?;
+            tx.execute(
+                "INSERT INTO sync_pending_integrity (capture_id) VALUES (?1)",
+                [&capture_id],
+            )?;
+            let sending = Queue::outstanding_in(tx, &service, &account)?;
+            assert_eq!(sending.measured_bytes, 60);
+
+            tx.execute(
+                "UPDATE sync_deliveries SET attempt_expires_at_ms = 0 WHERE capture_id = ?1",
+                [&capture_id],
+            )?;
+            let expired = Queue::outstanding_in(tx, &service, &account)?;
+            assert_eq!(expired.measured_bytes, 100);
+            let progress = Queue::upload_progress_in(tx, &service, &account)?;
+            assert_eq!(progress.awaiting_confirmation, 1);
+            Ok::<_, antiburn_cloud_sync::queue::QueueError>(())
+        })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1119,6 +1174,112 @@ async fn lost_reservation_replays_exact_request_after_restart() {
 }
 
 #[tokio::test]
+async fn new_capture_retries_when_an_earlier_upload_releases_the_source() {
+    #[derive(Clone, Default)]
+    struct AcceptanceLog(Arc<Mutex<Vec<AcceptedSource>>>);
+
+    impl SyncObserver for AcceptanceLog {
+        fn claim(
+            &self,
+            _: &rusqlite::Transaction<'_>,
+            _: &Delivery,
+            _: bool,
+        ) -> Option<Box<dyn DeliveryActivity>> {
+            Some(Box::new(self.clone()))
+        }
+    }
+
+    impl DeliveryActivity for AcceptanceLog {
+        fn accepted(&self, source: AcceptedSource) {
+            self.0.lock().unwrap().push(source);
+        }
+    }
+
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    server.state.lock().unwrap().refuse_first_reservation = true;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let delivery = tree.pi(&server.service, "reinstall", 1);
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    let log = AcceptanceLog::default();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await
+            .with_observer(Arc::new(log.clone())),
+    );
+
+    until(async || released(&queue, "reinstall").await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+
+    let receipt = queue
+        .status("reinstall")
+        .await
+        .unwrap()
+        .unwrap()
+        .receipt
+        .unwrap();
+    assert_eq!(receipt.status.identity, delivery.identity);
+    assert!(receipt.status.integrity_accepted);
+    let acceptance = {
+        let mut log = log.0.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        log.pop().unwrap()
+    };
+    assert!(acceptance.newly_uploaded && acceptance.settled());
+    assert_eq!(acceptance.source_id, delivery.identity.source_id);
+    let owner = PolicyOwner {
+        issuer: delivery.service.issuer.clone(),
+        resource: delivery.service.resource.clone(),
+        account_id: delivery.identity.account_id.clone(),
+    };
+    let mut late = delivery;
+    late.identity.capture_id = "late-team".into();
+    late.identity.destination_id = "team".into();
+    queue
+        .write::<_, QueueError>(move |tx| {
+            assert!(acceptance.is_current_in(tx, &owner)?);
+            assert_eq!(Queue::enqueue_in(tx, vec![late])?, 1);
+            let key = serde_json::to_string(&owner).unwrap();
+            let page = serde_json::json!({
+                "revision": 1,
+                "sources": ["different-source", acceptance.source_id],
+                "next_source": 1,
+            });
+            tx.execute(
+                "INSERT INTO cloud_policy_account (owner, revision) VALUES (?1, 1)",
+                [&key],
+            )?;
+            tx.execute(
+                "INSERT INTO sync_pending_source_pages (owner, root, work) VALUES (?1, 'test', ?2)",
+                rusqlite::params![key, page.to_string()],
+            )?;
+            assert!(acceptance.routing_pending_in(tx, &owner)?);
+            tx.execute(
+                "UPDATE sync_pending_source_pages SET work = json_set(work, '$.next_source', 2)",
+                [],
+            )?;
+            assert!(!acceptance.routing_pending_in(tx, &owner)?);
+            tx.execute(
+                "UPDATE sync_deliveries SET state = 'blocked' WHERE capture_id = 'late-team'",
+                [],
+            )?;
+            assert!(!acceptance.is_current_in(tx, &owner)?);
+            tx.execute(
+                "UPDATE sync_deliveries SET state = 'cancelled' WHERE capture_id = 'late-team'",
+                [],
+            )?;
+            assert!(!acceptance.is_current_in(tx, &owner)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.reserves.len(), 2);
+    assert_eq!(state.reserves[0], state.reserves[1]);
+}
+
+#[tokio::test]
 async fn retry_hints_hold_the_delivery_or_its_destination_after_restart() {
     let tree = Tree::new();
     let server = Loopback::start().await;
@@ -1149,7 +1310,7 @@ async fn retry_hints_hold_the_delivery_or_its_destination_after_restart() {
                     "SELECT retry.ready_at_ms - unixepoch('subsec') * 1000,
                             delivery.ready_at_ms - unixepoch('subsec') * 1000
                      FROM sync_destination_retries AS retry
-                     CROSS JOIN sync_deliveries AS delivery
+                     CROSS JOIN sync_delivery_retries AS delivery
                      WHERE retry.destination_id = 'synthetic-team'
                        AND delivery.capture_id = 'rate-limited'",
                     [],
@@ -1602,19 +1763,8 @@ fn all_source_deliveries(service: &Service) -> (Tree, Vec<Delivery>) {
     let codex = tree
         .materialize("codex", CodexJsonl)
         .join("2026/01/01/rollout-2026-01-01T00-00-00-019b76da-a801-7000-8000-000000000002.jsonl");
-    let cursor_desktop = tree.materialize("cursor-desktop", CursorIdeComposer);
-    let desktop_global = cursor_desktop
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("globalStorage/state.vscdb");
-    rusqlite::Connection::open(desktop_global)
-        .unwrap()
-        .execute_batch(include_str!(
-            "../../../fixtures/cloud/cursor/ide-chunked.sql"
-        ))
-        .unwrap();
+    let cursor_desktop =
+        fixtures::materialize_cursor_desktop(Path::new(PACKAGE), &tree.root, &tree.project);
     let cases = [
         ("claude", claude_root),
         ("claude-child", claude_child),
@@ -1650,7 +1800,7 @@ fn all_source_deliveries(service: &Service) -> (Tree, Vec<Delivery>) {
             locator(
                 CursorIdeComposer,
                 cursor_desktop,
-                "synthetic-chunked",
+                fixtures::CURSOR_DESKTOP_SESSION_ID,
                 "cursor-desktop",
             ),
         ),

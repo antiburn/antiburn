@@ -256,6 +256,23 @@ impl PolicyStore {
         })
     }
 
+    /// Mark the read as complete once its activity result is durable. A crash
+    /// during later routing must not make the next unseen event ambiguous.
+    pub(crate) fn mark_read_complete(tx: &Transaction<'_>, fence: &ObservationFence) -> Result<()> {
+        let changed = tx.execute(
+            "UPDATE cloud_policy_observation_timing SET started_at_ms = -1
+             WHERE source_key = ?1 AND EXISTS (
+                 SELECT 1 FROM cloud_policy_observation
+                 WHERE source_key = ?1 AND generation = ?2 AND active = 1
+             )",
+            params![fence.source_key, fence.generation],
+        )?;
+        if changed != 1 {
+            return Err(PolicyError::StaleObservation);
+        }
+        Ok(())
+    }
+
     /// An immutable fingerprint conflict already has a saved read boundary.
     pub(crate) fn has_recorded_activity(
         tx: &Transaction<'_>,
@@ -280,6 +297,24 @@ impl PolicyStore {
         Ok(())
     }
 
+    /// Release a failed reader without losing the earliest time of a read
+    /// whose activity could not be saved. Roll back on a stale token.
+    pub(crate) fn interrupt_observation(
+        tx: &Transaction<'_>,
+        fence: &ObservationFence,
+    ) -> Result<()> {
+        Self::finish_observation(tx, fence)?;
+        tx.execute(
+            "UPDATE cloud_policy_observation_timing
+             SET interrupted_before_ms = min(
+                 coalesce(interrupted_before_ms, started_at_ms), started_at_ms
+             )
+             WHERE source_key = ?1 AND started_at_ms >= 0",
+            [&fence.source_key],
+        )?;
+        Ok(())
+    }
+
     /// Release interrupted tokens at restart. Call only after taking exclusive
     /// ownership of the database and before starting any source readers.
     pub fn recover_observations(tx: &Transaction<'_>) -> Result<()> {
@@ -290,7 +325,7 @@ impl PolicyStore {
              SELECT o.source_key, coalesce(t.started_at_ms, 0),
                  min(coalesce(t.interrupted_before_ms, t.started_at_ms, 0), coalesce(t.started_at_ms, 0))
              FROM cloud_policy_observation o LEFT JOIN cloud_policy_observation_timing t USING (source_key)
-             WHERE o.active = 1
+             WHERE o.active = 1 AND coalesce(t.started_at_ms, 0) >= 0
              ON CONFLICT (source_key) DO UPDATE SET interrupted_before_ms = excluded.interrupted_before_ms",
             [],
         )?;

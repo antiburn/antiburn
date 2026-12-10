@@ -5,34 +5,31 @@
 //! socket waiting runs separately and must recheck generations after admission.
 
 mod auth;
-mod capture;
 #[cfg(unix)]
 mod device_broker;
 mod engine;
 mod file_sources;
 pub mod folder_catalog;
+pub(crate) mod folder_sync;
 #[cfg(test)]
 #[cfg(debug_assertions)]
 mod http_tests;
 mod loopback;
-pub(crate) mod projects;
 mod repository_checkout;
 pub(crate) mod repository_origin;
 mod state;
-pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
 mod upload;
 mod work;
 
-use crate::store::cloud_capture::SourceKind;
 use auth::{Config, EligibleWorkspace, Failure, HttpTransport, Identity, KeyringVault, Workspace};
 use engine::{Engine, RequestAuthority, SharedEngine};
 use serde::{Deserialize, Serialize};
 use std::{
     path::Path,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -92,20 +89,6 @@ impl From<Failure> for AuthStatus {
     }
 }
 
-/// An explicit native source-root preference. Display counts do not bind consent.
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Folder {
-    path: String,
-    selected: bool,
-    #[serde(default, skip_serializing_if = "SourceKind::is_claude")]
-    source_kind: SourceKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    session_count: Option<u32>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    session_count_is_partial: bool,
-}
-
 /// Persisted nested setup position, separate from the host onboarding step.
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -122,9 +105,6 @@ pub enum Screen {
 #[serde(rename_all = "camelCase")]
 pub struct Draft {
     screen: Screen,
-    folders: Vec<Folder>,
-    #[serde(default = "existing_folder_choices")]
-    folders_initialized: bool,
 }
 
 /// Untrusted renderer intent that must match the engine's current personal grant.
@@ -147,11 +127,45 @@ impl DestinationBinding {
 }
 
 /// Expected device grant for an internal onboarding draft write.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DraftGrantBinding {
     grant_id: String,
     grant_expires_at: i64,
+}
+
+/// Keep a completion bound to its grant. Older drafts have no grant binding.
+#[derive(Default, Deserialize, Serialize)]
+struct SavedDraft {
+    screen: Screen,
+    #[serde(default)]
+    grant: Option<DraftGrantBinding>,
+}
+
+impl SavedDraft {
+    fn decode(value: Option<String>) -> anyhow::Result<Self> {
+        Ok(value
+            .map(|value| serde_json::from_str(&value))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    fn screen_for(&self, grant: &DraftGrantBinding) -> Screen {
+        if self.grant.as_ref().is_none_or(|saved| saved == grant) {
+            self.screen
+        } else {
+            Screen::Identity
+        }
+    }
+}
+
+impl DraftGrantBinding {
+    fn for_session(session: &auth::Session) -> Self {
+        Self {
+            grant_id: session.grant_id.clone(),
+            grant_expires_at: session.expires_at,
+        }
+    }
 }
 
 /// Reject a result from a replaced grant before any draft or policy write.
@@ -171,11 +185,6 @@ fn validate_draft_grant(
     Ok(())
 }
 
-/// Preserve the stored draft's legacy initialization default when its field is absent.
-fn existing_folder_choices() -> bool {
-    true
-}
-
 /// Renderer state for one current account. `auth_enabled` describes configured
 /// service availability, not the binary's `cloud` feature or upload authority.
 #[derive(Clone, Serialize)]
@@ -186,7 +195,7 @@ pub struct Snapshot {
     access_update_available: bool,
     access_update: Option<AccessUpdateStatus>,
     capture_enabled: bool,
-    sync_enabled: bool,
+    folder_sync_version: u8,
     status: AuthStatus,
     identity: Option<Identity>,
     expires_at: Option<i64>,
@@ -205,15 +214,11 @@ pub(crate) struct Controller {
     reads: BlockingWork,
     setup_ready: AtomicBool,
     engine: Mutex<Engine>,
-    capture: Mutex<capture::Host>,
-    sync: sync::Scheduler,
-    project_cache: Mutex<projects::Cache>,
-    project_listing: BlockingWork,
-    project_listing_cache: Mutex<projects::Cache>,
-    project_listing_authority: Mutex<Option<projects::ListingAuthority>>,
-    onboarding_locations: Mutex<Option<projects::OnboardingLocations>>,
+    folder_sync: folder_sync::Host,
     attempt_generation: AtomicU64,
+    sign_in_generation: AtomicU64,
     account_generation: AtomicU64,
+    account_admission: Arc<tokio::sync::Mutex<()>>,
     recorded_status: Mutex<AuthStatus>,
 }
 
@@ -243,11 +248,11 @@ fn draft(app: &tauri::AppHandle, session: Option<&auth::Session>) -> Result<Draf
     ensure_cloud_setup(&app.state::<Controller>().setup_ready, &store)?;
     let saved = store
         .cloud_draft(&session.user.id, &session.workspace.id)
-        .map_err(|_| "Could not read Cloud setup.")?
-        .map(|value| serde_json::from_str::<Draft>(&value))
-        .transpose()
+        .and_then(SavedDraft::decode)
         .map_err(|_| "Could not read Cloud setup.")?;
-    Ok(saved.unwrap_or_default())
+    Ok(Draft {
+        screen: saved.screen_for(&DraftGrantBinding::for_session(session)),
+    })
 }
 
 /// Build safe view state in a blocking worker. Account generations hide stale
@@ -268,61 +273,11 @@ fn snapshot(app: &tauri::AppHandle, engine: &Engine) -> Snapshot {
     if session.is_none() {
         draft.screen = Screen::Handoff;
     }
-    let sync_enabled = session
-        .filter(|_| setup_error.is_none())
-        .is_some_and(|session| {
-            let store = app.state::<crate::store::Store>();
-            let result = (|| {
-                if !app
-                    .state::<Controller>()
-                    .sync
-                    .device_upload_enabled(&store)?
-                {
-                    return Ok(false);
-                }
-                store
-                    .cloud_sync_policy_for_origins(
-                        &session.user.id,
-                        &session.workspace.id,
-                        &session.resource,
-                        &session.iss,
-                    )
-                    .map(|policy| policy.is_some_and(|policy| !policy.paused))
-                    .map_err(|_| "Could not read Cloud sync consent.".to_owned())
-            })();
-            match result {
-                Ok(enabled) => enabled,
-                Err(_) => {
-                    setup_error = Some("Could not read Cloud sync consent.".into());
-                    false
-                }
-            }
-        });
-    if session.is_some() && !cfg!(unix) {
-        setup_error = Some("Desktop capture is not supported on this platform.".into());
-    }
     let current = current();
     let session = session.filter(|_| current && engine.session().is_some());
     if !current || session.is_none() {
         draft = Draft::default();
         setup_error = None;
-    }
-    if let Ok(mut authority) = app.state::<Controller>().project_listing_authority.lock() {
-        // Listing uses this proof without holding the engine during local scans.
-        // A stale snapshot cannot extend the grant or authorize uploads.
-        *authority = session
-            .filter(|session| {
-                setup_error.is_none() && session.workspace.kind == auth::WorkspaceKind::Personal
-            })
-            .zip(engine.listing_expiry())
-            .map(|(session, expires_at)| projects::ListingAuthority {
-                binding: DestinationBinding {
-                    account_id: session.user.id.clone(),
-                    destination_id: session.workspace.id.clone(),
-                },
-                generation: engine.generation,
-                expires_at,
-            });
     }
     Snapshot {
         auth_enabled: engine.config.is_some(),
@@ -337,7 +292,7 @@ fn snapshot(app: &tauri::AppHandle, engine: &Engine) -> Snapshot {
         capture_enabled: cfg!(unix)
             && setup_error.is_none()
             && session.is_some_and(|session| session.allows(auth::DeviceAction::CaptureWrite)),
-        sync_enabled: sync_enabled && current && session.is_some(),
+        folder_sync_version: 1,
         status: if !current {
             AuthStatus::Cancelled
         } else if engine.status == AuthStatus::SignedIn && session.is_none() {
@@ -420,26 +375,22 @@ pub fn initialize(
         sync_work: BlockingWork::default(),
         reads: BlockingWork::new(4),
         setup_ready: AtomicBool::new(false),
-        capture: Mutex::new(capture::Host::new(directory)),
-        sync: sync::Scheduler::default(),
-        project_cache: Mutex::new(projects::Cache::default()),
-        project_listing: BlockingWork::default(),
-        project_listing_cache: Mutex::new(projects::Cache::default()),
-        project_listing_authority: Mutex::new(None),
-        onboarding_locations: Mutex::new(None),
+        folder_sync: folder_sync::Host::new(directory),
         engine: Mutex::new(Engine::new(
-            config,
+            config.clone(),
             Box::new(vault),
             Box::new(HttpTransport),
             state::StateStore::new(directory),
         )),
         attempt_generation: AtomicU64::new(0),
+        sign_in_generation: AtomicU64::new(0),
         account_generation: AtomicU64::new(0),
+        account_admission: Arc::default(),
         recorded_status: Mutex::new(AuthStatus::Idle),
     });
     #[cfg(unix)]
     device_broker::start(app.clone(), directory.to_path_buf());
-    sync::start(app.clone());
+    folder_sync::start(app.clone(), config);
     Ok(())
 }
 
@@ -610,11 +561,7 @@ pub async fn cloud_begin(
         let account_generation = if attempt.upgrade.is_some() {
             account_generation
         } else {
-            if !advance_account_generation(
-                &controller.account_generation,
-                &mut engine,
-                account_generation,
-            ) {
+            if !advance_account_generation(&controller, &mut engine, account_generation) {
                 return Ok(snapshot(&app, &engine));
             }
             engine.generation
@@ -634,6 +581,9 @@ pub async fn cloud_begin(
         }
         if attempt.upgrade.is_none() {
             engine.status = AuthStatus::Waiting;
+            controller
+                .sign_in_generation
+                .store(generation, Ordering::Release);
         }
         let config = engine.config.clone().ok_or("Cloud is unavailable.")?;
         let result = publish(&app, &engine);
@@ -685,12 +635,14 @@ pub async fn cloud_begin(
                         }
                         false
                     };
+                    let _ = controller.sign_in_generation.compare_exchange(
+                        generation,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
                     if (replaced
-                        && advance_account_generation(
-                            &controller.account_generation,
-                            &mut engine,
-                            account_generation,
-                        ))
+                        && advance_account_generation(&controller, &mut engine, account_generation))
                         || (!replaced && current())
                     {
                         publish(&callback_app, &engine);
@@ -736,12 +688,10 @@ fn claim_browser_attempt(
     Ok(generation)
 }
 
-fn advance_account_generation(
-    account_generation: &AtomicU64,
-    engine: &mut Engine,
-    current: u64,
-) -> bool {
-    if account_generation
+fn advance_account_generation(controller: &Controller, engine: &mut Engine, current: u64) -> bool {
+    let _admission = controller.account_admission.blocking_lock();
+    if controller
+        .account_generation
         .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
@@ -837,6 +787,13 @@ pub async fn cloud_cancel(app: tauri::AppHandle) -> Result<Snapshot, String> {
         .attempt_generation
         .fetch_add(1, Ordering::AcqRel)
         + 1;
+    cancel_browser_attempt(app, generation).await
+}
+
+async fn cancel_browser_attempt(
+    app: tauri::AppHandle,
+    generation: u64,
+) -> Result<Snapshot, String> {
     let work = app.state::<Controller>().auth_changes.clone();
     work.run(move || {
         let controller = app.state::<Controller>();
@@ -861,12 +818,12 @@ pub async fn cloud_cancel(app: tauri::AppHandle) -> Result<Snapshot, String> {
 #[tauri::command]
 pub async fn cloud_sign_out(app: tauri::AppHandle) -> Result<Snapshot, String> {
     invalidate_pending(&app);
-    let generation = app
-        .state::<Controller>()
-        .account_generation
-        .fetch_add(1, Ordering::AcqRel)
-        + 1;
-    let work = app.state::<Controller>().auth_changes.clone();
+    let controller = app.state::<Controller>();
+    let generation = {
+        let _admission = controller.account_admission.lock().await;
+        controller.account_generation.fetch_add(1, Ordering::AcqRel) + 1
+    };
+    let work = controller.auth_changes.clone();
     work.run(move || {
         let controller = app.state::<Controller>();
         let mut engine = controller
@@ -892,33 +849,24 @@ pub async fn cloud_sign_out(app: tauri::AppHandle) -> Result<Snapshot, String> {
     .await
 }
 
-/// Save account-bound preferences in admitted blocking work. Counts are display
-/// data, and no preference write creates content consent or retargets requests.
-/// Entering folders requires the grant that verified destinations. Hold the engine
-/// lock across the grant check and write so a browser approval cannot replace it.
+/// Save the onboarding screen. This never changes a folder choice or grants
+/// permission to upload. Entering the editor requires the reviewed device grant.
 #[tauri::command]
 pub async fn cloud_save_draft(
     app: tauri::AppHandle,
-    mut value: Draft,
+    value: Draft,
     binding: DestinationBinding,
-    folders_edited: Option<bool>,
     expected_grant: Option<DraftGrantBinding>,
 ) -> Result<Snapshot, String> {
+    if value.screen == Screen::Complete {
+        return Err("Start syncing to complete Cloud setup.".into());
+    }
     let folder_step = expected_grant.is_some() && value.screen == Screen::Folders;
     let started = std::time::Instant::now();
     let controller = app.state::<Controller>();
     let generation = controller.account_generation.load(Ordering::Acquire);
     let work = controller.sync_work.clone();
     let save = work.run(move || {
-        if value.folders.len() > 100
-            || value.folders.iter().any(|folder| {
-                folder.path.is_empty()
-                    || folder.path.len() > 4096
-                    || !Path::new(&folder.path).is_absolute()
-            })
-        {
-            return Err("Choose valid local folders.".to_owned());
-        }
         let controller = app.state::<Controller>();
         let engine = controller
             .engine
@@ -934,35 +882,25 @@ pub async fn cloud_save_draft(
             return Err("Cloud account changed. Choose folders again.".to_owned());
         }
         let store = app.state::<crate::store::Store>();
+        ensure_cloud_setup(&controller.setup_ready, &store)?;
         let previous = draft(&app, Some(session))?;
         validate_draft_grant(
             session,
             expected_grant.as_ref(),
             value.screen == Screen::Folders && previous.screen != Screen::Folders,
         )?;
-        value.folders_initialized = folders_edited.unwrap_or(true) || previous.folders_initialized;
-        for folder in &mut value.folders {
-            folder.session_count = None;
-            folder.session_count_is_partial = false;
-        }
-        if capture::selected_roots(&previous.folders) != capture::selected_roots(&value.folders)
-            && let Some(policy) = store
-                .cloud_sync_policy_for_origins(
-                    &session.user.id,
-                    &session.workspace.id,
-                    &session.resource,
-                    &session.iss,
-                )
-                .map_err(|_| "Could not read Cloud sync consent.")?
-        {
-            controller.sync.generation.fetch_add(1, Ordering::AcqRel);
-            store
-                .set_cloud_sync_paused(&policy, true)
-                .map_err(|_| "Could not pause Cloud sync for the changed sources.")?;
-        }
-        let encoded = serde_json::to_string(&value).map_err(|_| "Could not save Cloud setup.")?;
+        let grant = DraftGrantBinding::for_session(session);
         store
-            .save_cloud_draft(&session.user.id, &session.workspace.id, &encoded)
+            .update_cloud_draft(&session.user.id, &session.workspace.id, |stored| {
+                let previous = SavedDraft::decode(stored)?;
+                if previous.screen_for(&grant) == Screen::Complete {
+                    return Ok(None);
+                }
+                Ok(Some(serde_json::to_string(&SavedDraft {
+                    screen: value.screen,
+                    grant: Some(grant),
+                })?))
+            })
             .map_err(|_| "Could not save Cloud setup.")?;
         Ok(publish(&app, &engine))
     });
@@ -977,21 +915,47 @@ pub async fn cloud_save_draft(
     result
 }
 
-/// Read whether leaving onboarding must cancel its browser attempt.
+/// Read the exact pending sign-in generation while leaving Cloud onboarding.
+/// The token exchange can hold the engine lock, so this read uses the generation
+/// that native sign-in published when it opened the browser.
 pub(crate) async fn onboarding_requires_cancel(
     app: tauri::AppHandle,
     requested: crate::store::OnboardingState,
-) -> Result<bool, String> {
+) -> Result<Option<u64>, String> {
     if requested == crate::store::OnboardingState::CloudUnavailable {
-        return Ok(false);
+        return Ok(None);
     }
     let work = app.state::<Controller>().reads.clone();
-    let store = app.state::<crate::store::Store>().inner().clone();
     work.run(move || {
-        store
+        let controller = app.state::<Controller>();
+        let generation = controller.sign_in_generation.load(Ordering::Acquire);
+        if generation == 0 || generation != controller.attempt_generation.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        app.state::<crate::store::Store>()
             .onboarding_state()
-            .map(|state| state == crate::store::OnboardingState::CloudUnavailable)
+            .map(|state| {
+                (state == crate::store::OnboardingState::CloudUnavailable).then_some(generation)
+            })
             .map_err(|_| "Could not read onboarding progress.".to_owned())
     })
     .await
+}
+
+/// Invalidate this handoff before local completion. Browser cleanup can wait
+/// for the token exchange without holding up the Sessions window.
+pub(crate) fn cancel_onboarding_browser(app: tauri::AppHandle, generation: u64) {
+    let controller = app.state::<Controller>();
+    if controller
+        .attempt_generation
+        .compare_exchange(
+            generation,
+            generation + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        tauri::async_runtime::spawn(cancel_browser_attempt(app, generation + 1));
+    }
 }

@@ -861,49 +861,6 @@ impl Store {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Flush a Cloud commit before advancing discovery or releasing retry bytes.
-    /// `EXTRA` syncs each WAL commit like `FULL`. It also syncs journal deletion
-    /// if SQLite uses a rollback journal. `fullfsync` requests the drive flush on
-    /// macOS. Restore the original settings before releasing the writer lock.
-    /// A restore failure is logged and does not change the transaction result.
-    /// The operation must use the supplied transaction and must not lock the store.
-    #[cfg(feature = "cloud")]
-    pub(crate) fn durable_cloud_transaction<T>(
-        &self,
-        operation: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
-    ) -> Result<T> {
-        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-
-        let mut connection = self.lock();
-        let synchronous: i64 =
-            connection.pragma_query_value(None, "synchronous", |row| row.get(0))?;
-        let fullfsync: bool = connection.pragma_query_value(None, "fullfsync", |row| row.get(0))?;
-        let result = catch_unwind(AssertUnwindSafe(|| -> Result<T> {
-            connection.pragma_update(None, "fullfsync", true)?;
-            connection.pragma_update(None, "synchronous", "EXTRA")?;
-            let transaction = connection.transaction()?;
-            let value = operation(&transaction)?;
-            transaction.commit()?;
-            Ok(value)
-        }));
-        // A failed operation or commit drops and rolls back the transaction
-        // before either pragma changes. Attempt both restores on every path.
-        let sync_restored = connection.pragma_update(None, "synchronous", synchronous);
-        let flush_restored = connection.pragma_update(None, "fullfsync", fullfsync);
-        drop(connection);
-        if sync_restored.is_err() || flush_restored.is_err() {
-            tracing::error!(
-                event = "cloud_sqlite_sync_settings_restore_failed",
-                synchronous_failed = sync_restored.is_err(),
-                fullfsync_failed = flush_restored.is_err(),
-            );
-        }
-        match result {
-            Ok(value) => value,
-            Err(panic) => resume_unwind(panic),
-        }
-    }
-
     /// Start one shared limit-factor learning pass, or skip work another
     /// clone already owns.
     pub(crate) fn try_begin_limit_factor_learn(&self) -> Option<std::sync::MutexGuard<'_, ()>> {

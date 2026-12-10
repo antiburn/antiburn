@@ -86,6 +86,26 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// Return physical identities from the provider's admitted handles. The
+    /// host compares them with the exact store it authorized. For transcripts,
+    /// verify the path from the provider root to the admitted directory first.
+    #[cfg(unix)]
+    pub fn store_identities(&self, root: &Path) -> Result<Vec<(u64, u64)>> {
+        match &self.source {
+            CandidateSource::Claude(source) => {
+                Ok(vec![source.directory.source_root_identity(
+                    root,
+                    source.path.parent().ok_or(Error::InvalidSource)?,
+                )?])
+            }
+            CandidateSource::Codex(source, _) | CandidateSource::Pi(source) => {
+                Ok(vec![source.source_root_identity(root)?])
+            }
+            CandidateSource::OpenCode(source) => Ok(vec![source.store_identity(root)?]),
+            CandidateSource::Cursor(source) => source.store_identities(root),
+        }
+    }
+
     /// Bind a queued selection to its current file generation or its measured
     /// SQLite export digest. SQLite requires a previously admitted project.
     /// Capture compares the same generation or digest against its own pins.

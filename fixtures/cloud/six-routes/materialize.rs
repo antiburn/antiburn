@@ -10,6 +10,31 @@ use std::{
 
 pub(super) const PROJECT_TOKEN: &str = "__SYNTHETIC_PROJECT__";
 pub(super) const CURSOR_CLI_SESSION_ID: &str = "synthetic-cli-session";
+pub(super) const CURSOR_DESKTOP_SESSION_ID: &str = "synthetic-desktop-composer";
+
+/// Build a second Cursor store with a Desktop composer that uses chunked headers.
+pub(super) fn materialize_cursor_desktop(package: &Path, root: &Path, project: &Path) -> PathBuf {
+    let project = project.to_str().unwrap();
+    let json = serde_json::to_string(project).unwrap();
+    let user = root.join("cursor-desktop/Cursor/User");
+    let source = user.join("workspaceStorage/synthetic-desktop");
+    seed_database(
+        &package.join("cursor-desktop/workspace.sql"),
+        &source.join("state.vscdb"),
+        project,
+    );
+    seed_database(
+        &package.join("cursor-desktop/global.sql"),
+        &user.join("globalStorage/state.vscdb"),
+        project,
+    );
+    copy_source(
+        &package.join("cursor-ide/workspace.json"),
+        &source.join("workspace.json"),
+        &json[1..json.len() - 1],
+    );
+    source
+}
 
 /// Return the source root that the provider reader expects. The project must
 /// be an existing canonical Unix path, separate from the provider roots.

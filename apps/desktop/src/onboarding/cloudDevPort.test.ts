@@ -1,23 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { cloudFolderSyncBinding } from "../lib/cloudFolderSync"
 import { cloudDevScenarios, createCloudDevPort } from "./cloudDevPort"
+
+vi.mock("@tauri-apps/api/path", () => ({ homeDir: async () => "/Users/fixture" }))
+
 describe("Cloud Dev simulation", () => {
   afterEach(() => vi.useRealTimers())
   it("loads every menu scenario without selecting local folders", async () => {
     for (const scenario of cloudDevScenarios) {
       const port = createCloudDevPort(scenario)
       const value = await port.read()
-      expect(value.draft.folders.every((folder) => folder.path.startsWith("/Example/"))).toBe(
-        true,
-      )
-      const projects = await port.ongoing!.groups(
-        { accountId: "cloud-dev-account", destinationId: "cloud-dev-personal" },
-        null,
-      )
-      expect(
-        projects.groups.every((group) =>
-          group.folderPaths.every((path) => path.startsWith("/Example/")),
-        ),
-      ).toBe(true)
+      const binding = cloudFolderSyncBinding(value)
+      if (binding) expect((await port.folderSync!.read(binding)).saved.roots).toEqual([])
       if (scenario.startsWith("complete-"))
         expect((await port.localTools.read()).phase).toBe(scenario.slice(9))
     }
@@ -47,34 +41,32 @@ describe("Cloud Dev simulation", () => {
   })
   it("simulates auth, progress, cancellation and recovery without persistence", async () => {
     vi.useFakeTimers()
-    const port = createCloudDevPort("walkthrough")
+    const port = createCloudDevPort("walkthrough", async () => "/Example/Studio")
     const stop = await port.watch(() => {})
     await port.begin()
     await vi.advanceTimersByTimeAsync(1800)
     expect((await port.read()).identity?.login).toBe("example")
-    const groups = await port.ongoing!.groups(
-      { accountId: "cloud-dev-account", destinationId: "cloud-dev-personal" },
-      null,
-    )
-    await port.ongoing!.enable({
-      version: "desktop-project-sync-v1",
-      accountId: "cloud-dev-account",
-      destinationId: "cloud-dev-personal",
-      fullContent: true,
-      attachments: false,
-      ongoing: true,
-      selectedSources: groups.sourceRoots,
-      projects: groups.groups.flatMap((group) => group.projects),
-      projectChoices: Object.fromEntries(groups.groups.map((group) => [group.id, true])),
+    const binding = cloudFolderSyncBinding(await port.read())!
+    const editor = port.folderSync!
+    const checked = (await editor.pick(binding))!
+    const assignment = { folderId: checked.folderId, workspaceId: binding.destinationId }
+    const saved = await editor.save(binding, {
+      mode: "onboarding",
+      expectedRevision: checked.snapshot.revision,
+      selection: { roots: [assignment], reviewedIds: [checked.folderId] },
+      assignments: [{ ...assignment, assignment: "explicit", blockedBy: null }],
+      approveFolderIds: [checked.folderId],
     })
-    await vi.advanceTimersByTimeAsync(1500)
-    expect((await port.ongoing!.status())?.status).toBe("syncing")
-    await port.ongoing!.setEnabled(false)
-    await vi.runAllTimersAsync()
-    expect((await port.ongoing!.status())?.status).toBe("paused")
-    await port.ongoing!.setEnabled(true)
-    await vi.runAllTimersAsync()
-    expect((await port.ongoing!.status())?.status).toBe("syncing")
+    expect(saved.outcome).toBe("saved")
+    expect((await port.read()).draft.screen).toBe("complete")
+    const status = await editor.readStatus(binding)
+    expect(status).toMatchObject({ hasApprovals: true, onboardingComplete: true })
+    await editor.setPaused(binding, status.savedRevision, true)
+    expect((await editor.readStatus(binding)).paused).toBe(true)
+    await editor.setPaused(binding, status.savedRevision, false)
+    expect((await editor.readStatus(binding)).paused).toBe(false)
+    const id = await editor.syncNow(binding, status.savedRevision)
+    expect((await editor.readStatus(binding)).check).toMatchObject({ id, phase: "finished" })
     stop()
     expect((await createCloudDevPort("walkthrough").read()).identity).toBeNull()
   })

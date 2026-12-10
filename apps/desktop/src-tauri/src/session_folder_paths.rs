@@ -1,23 +1,17 @@
-//! Shared eligibility rules for session folders shown by local and Cloud UI.
+//! Filter hidden paths and provider-managed storage from the session folder list.
 
-#[cfg(feature = "cloud")]
-use antiburn_local::paths::protected;
 use std::{
     collections::HashSet,
     path::{Component, Path, PathBuf},
 };
 
-pub(crate) struct SessionFolderPaths<'a> {
+pub(crate) struct SessionFolderPaths {
     homes: Vec<PathBuf>,
     managed_roots: Vec<PathBuf>,
-    #[cfg(feature = "cloud")]
-    grants: &'a HashSet<String>,
-    #[cfg(not(feature = "cloud"))]
-    marker: std::marker::PhantomData<&'a ()>,
 }
 
-impl<'a> SessionFolderPaths<'a> {
-    pub(crate) fn new(_grants: &'a HashSet<String>) -> Self {
+impl SessionFolderPaths {
+    pub(crate) fn new(_grants: &HashSet<String>) -> Self {
         let homes = native_project_homes();
         let managed_roots: Vec<PathBuf> = homes
             .iter()
@@ -38,10 +32,6 @@ impl<'a> SessionFolderPaths<'a> {
         Self {
             homes,
             managed_roots,
-            #[cfg(feature = "cloud")]
-            grants: _grants,
-            #[cfg(not(feature = "cloud"))]
-            marker: std::marker::PhantomData,
         }
     }
 
@@ -51,54 +41,11 @@ impl<'a> SessionFolderPaths<'a> {
         })
     }
 
-    #[cfg(feature = "cloud")]
-    pub(crate) fn includes(&self, environment: &str, cwd: &str) -> bool {
-        if environment != "native" {
-            return true;
-        }
-        crate::store::cloud_capture::sync::valid_project_path(cwd)
-            && self.includes_path(Path::new(cwd))
-    }
-
-    #[cfg(feature = "cloud")]
-    pub(crate) fn includes_path(&self, path: &Path) -> bool {
-        path.is_absolute() && self.access_allowed(path) && !self.is_managed(path)
-    }
-
-    #[cfg(feature = "cloud")]
-    pub(crate) fn access_allowed(&self, path: &Path) -> bool {
-        !protected::cwd_resolution_blocked(path, self.grants)
-            && !self
-                .homes
-                .iter()
-                .any(|home| protected::cwd_resolution_blocked_in(home, path, self.grants))
-    }
-
     pub(crate) fn is_managed(&self, path: &Path) -> bool {
         self.homes
             .iter()
             .any(|home| codex_generated_project(path, home))
             || self.managed_roots.iter().any(|root| path.starts_with(root))
-    }
-
-    #[cfg(feature = "cloud")]
-    pub(crate) fn allows_upload<'p>(
-        &self,
-        path: &Path,
-        approved: impl Iterator<Item = &'p Path> + Clone,
-    ) -> bool {
-        !self.is_managed(path)
-            && !protected::cwd_resolution_blocked(path, self.grants)
-            && self.homes.iter().all(|home| {
-                !protected::cwd_resolution_blocked_in(home, path, self.grants)
-                    && protected::protected_dir_name_in(home, path).is_none_or(|dir| {
-                        approved.clone().any(|folder| {
-                            path.starts_with(folder)
-                                && protected::protected_dir_name_in(home, folder).as_ref()
-                                    == Some(&dir)
-                        })
-                    })
-            })
     }
 }
 

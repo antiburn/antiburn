@@ -4,17 +4,16 @@ import type { LocalToolsStatus } from "../lib/ipcPayloads"
 import { CloudDev } from "./CloudDev"
 import { CloudOnboarding } from "./CloudOnboarding"
 import { CloudSession } from "./CloudSession"
-import { cloudProjectFixture, localToolsStatus } from "./__tests__/cloudProjectFixtures"
+import { cloudAccountFixture, localToolsStatus } from "./__tests__/cloudAccountFixture"
 
 const missingCli = { ...localToolsStatus("failed"), reason: "cli_unavailable" }
 
 function renderCompletion(readTools: () => Promise<LocalToolsStatus>) {
-  const fixture = cloudProjectFixture()
-  fixture.emit({ syncEnabled: true, draft: { screen: "complete", folders: [] } })
+  const fixture = cloudAccountFixture()
+  fixture.emit({ draft: { screen: "complete" } })
   vi.mocked(fixture.port.localTools.read).mockImplementation(readTools)
   const session = new CloudSession(fixture.port, {
     analytics: false,
-    projectMode: "onboarding",
   })
   const onOpenSettings = vi.fn<(pane: "cli") => Promise<void>>().mockResolvedValue(undefined)
   const onComplete = vi.fn()
@@ -178,10 +177,8 @@ it("shows manual repair steps and Done in the read-only Cloud Dev preview", asyn
 })
 
 it("settles tool setup from events without account or folder refreshes", async () => {
-  const { port, ongoing, emitLocalTools } = renderCompletion(async () =>
-    localToolsStatus("pending"),
-  )
-  await waitFor(() => expect(ongoing.groups).toHaveBeenCalledOnce())
+  const { port, emitLocalTools } = renderCompletion(async () => localToolsStatus("pending"))
+  await screen.findByRole("heading", { name: "Your folder choices are saved" })
   await expectGreenTitle("Ready to continue")
   act(() => emitLocalTools(localToolsStatus("ready", 1)))
   act(() => emitLocalTools(localToolsStatus("pending", 0)))
@@ -193,8 +190,6 @@ it("settles tool setup from events without account or folder refreshes", async (
   expect(screen.getByText("CLI needs repair")).toBeVisible()
   expect(port.read).toHaveBeenCalledOnce()
   expect(port.localTools.read).toHaveBeenCalledOnce()
-  expect(ongoing.groups).toHaveBeenCalledOnce()
-  expect(ongoing.enable).not.toHaveBeenCalled()
   expect(screen.queryByRole("button", { name: "Refresh folders" })).not.toBeInTheDocument()
   expect(screen.getByRole("button", { name: "Done" })).toBeEnabled()
 })

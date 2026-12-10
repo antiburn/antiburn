@@ -46,6 +46,15 @@ pub(crate) struct OpenCodeSource {
 }
 
 impl OpenCodeSource {
+    /// Return the database identity admitted by the bounded discovery reader.
+    #[cfg(unix)]
+    pub(crate) fn store_identity(&self, path: &Path) -> Result<(u64, u64)> {
+        if self.source_path() != path {
+            return Err(Error::IdentityMismatch);
+        }
+        Ok(self.database.physical_identity())
+    }
+
     /// Display locator only. Export verifies it against the admitted handles.
     pub(crate) fn source_path(&self) -> &Path {
         &self.database.path
@@ -317,8 +326,14 @@ impl SourceMetadata {
 }
 
 impl AdmittedDatabase {
+    /// Return the admitted database identity without opening a raw descriptor.
     #[cfg(unix)]
+    pub(crate) fn physical_identity(&self) -> (u64, u64) {
+        (self.identity.device, self.identity.inode)
+    }
+
     /// Pin the database and directory entry identities without opening a raw database handle.
+    #[cfg(unix)]
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let parent = path.parent().ok_or(Error::InvalidSource)?;
         let filename = path

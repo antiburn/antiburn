@@ -45,6 +45,27 @@ fn restart_keeps_an_interrupted_read_as_the_first_possible_observation() {
     assert!(!later_future.verified_at(START + 10));
 }
 
+#[test]
+fn restart_does_not_cap_new_activity_after_a_durable_read() {
+    let mut db = database();
+    let tx = db.transaction().unwrap();
+    let fence = PolicyStore::begin_observation_at(&tx, "source", START)
+        .unwrap()
+        .unwrap();
+    let known = PolicyStore::record_activity(&tx, &fence, "known", START, START + 1).unwrap();
+    assert!(known.verified_at(START + 1));
+    PolicyStore::mark_read_complete(&tx, &fence).unwrap();
+    tx.commit().unwrap();
+
+    let tx = db.transaction().unwrap();
+    PolicyStore::recover_observations(&tx).unwrap();
+    let next = PolicyStore::begin_observation_at(&tx, "source", START + 3)
+        .unwrap()
+        .unwrap();
+    let later = PolicyStore::record_activity(&tx, &next, "later", START + 2, START + 3).unwrap();
+    assert!(later.verified_at(START + 3));
+}
+
 fn workspace(id: &str) -> Workspace {
     Workspace {
         owner: PolicyOwner {

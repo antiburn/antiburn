@@ -1,19 +1,25 @@
 //! Durable source pages and revision-checked reevaluation behind the cursor.
 
 use super::{
-    Delivery, MAX_BATCH_BYTES, MAX_BATCH_DELIVERIES, MAX_DELIVERY_BYTES, Queue, Service, now_ms,
+    Delivery, FolderProof, LiveOriginProof, MAX_BATCH_BYTES, MAX_BATCH_DELIVERIES,
+    MAX_DELIVERY_BYTES, Queue, Service, now_ms, valid_folder_proofs, valid_recorded_cwds,
 };
 use crate::policy::{
-    Activity, Coverage, CoverageGap, ObservationFence, PolicyError, PolicyOwner, PolicySnapshot,
-    PolicyStore, RouteEvidence, Routing, SourceEvidence, Workspace, resolve,
+    Activity, ApprovalRule, Coverage, CoverageGap, ObservationFence, PolicyError, PolicyOwner,
+    PolicySnapshot, PolicyStore, RouteEvidence, Routing, SourceEvidence, Workspace, resolve,
 };
 use antiburn_cloud_capture::activity::ActivityEvidence;
 use antiburn_cloud_capture::{CaptureIdentity, CaptureSourceKind, SourceLocator};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 type Result<T> = std::result::Result<T, PolicyError>;
+// Each workspace can write one bounded selection and one bounded evidence row.
+const WORKSPACES_PER_TRANSACTION: usize = MAX_BATCH_BYTES / (2 * MAX_DELIVERY_BYTES);
 
 /// Durable progress for one provider store. Advance `sequence` on every
 /// committed page, including an empty last page.
@@ -36,6 +42,12 @@ pub struct SourceObservation {
     /// Exact CWD paths checked by the reader. These constrain the provider
     /// export, but only the resolver's saved approval IDs grant upload consent.
     pub capture_folders: Vec<PathBuf>,
+    /// Full sorted CWD set from provider evidence, including unrouted paths.
+    pub recorded_cwds: Option<Vec<PathBuf>>,
+    /// The complete directory identities and boundaries checked for owned CWDs.
+    pub folder_proofs: Vec<FolderProof>,
+    /// The CWD whose absence the host verified for a historical Pi origin.
+    pub pi_origin_cwd: Option<PathBuf>,
 }
 
 /// One ordered source page for one current policy revision and scoped root.
@@ -64,6 +76,37 @@ struct SavedObservation {
     source_version: String,
     evidence: SourceEvidence,
     capture_folders: Vec<PathBuf>,
+    #[serde(default)]
+    recorded_cwds: Option<Vec<PathBuf>>,
+    #[serde(default)]
+    folder_proofs: Vec<FolderProof>,
+    #[serde(default)]
+    pi_origin_cwd: Option<PathBuf>,
+    #[serde(default)]
+    policy_revision: Option<i64>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PendingPage {
+    revision: i64,
+    sequence: i64,
+    next_cursor: Option<String>,
+    coverage: Coverage,
+    sources: Vec<String>,
+    next_source: usize,
+    routing: RoutingPosition,
+    new_deliveries: usize,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct RoutingPosition {
+    next_workspace: usize,
+    incomplete: bool,
+}
+
+struct RoutingTurn {
+    added: usize,
+    complete: bool,
 }
 
 /// Own the exact generation until `begin_observation` returns it to its caller.
@@ -84,8 +127,7 @@ impl Drop for UndeliveredObservation {
     }
 }
 
-/// The export lane owns at most one unpublished read. Keep its exact result
-/// and fence until a transaction saves the boundary and releases the fence.
+/// One export read whose exact activity has not committed yet.
 pub(super) struct PendingActivityRead {
     fence: ObservationFence,
     read_at_ms: i64,
@@ -94,12 +136,11 @@ pub(super) struct PendingActivityRead {
 
 impl PendingActivityRead {
     fn finish(&self, tx: &Transaction<'_>) -> Result<Option<Activity>> {
-        let activity = if let Ok(ActivityEvidence::Verified {
-            latest_unix_millis,
-            fingerprint,
-        }) = &self.observed
-        {
-            match PolicyStore::record_activity(
+        let activity = match &self.observed {
+            Ok(ActivityEvidence::Verified {
+                latest_unix_millis,
+                fingerprint,
+            }) => match PolicyStore::record_activity(
                 tx,
                 &self.fence,
                 fingerprint,
@@ -110,14 +151,11 @@ impl PendingActivityRead {
                 Err(PolicyError::InvalidActivity)
                     if PolicyStore::has_recorded_activity(tx, &self.fence, fingerprint)? =>
                 {
-                    // A timestamp edit did not change this fingerprint. Keep its
-                    // saved boundary and reject the edited time.
                     None
                 }
                 Err(error) => return Err(error),
-            }
-        } else {
-            None
+            },
+            _ => None,
         };
         PolicyStore::finish_observation(tx, &self.fence)?;
         Ok(activity)
@@ -125,7 +163,8 @@ impl PendingActivityRead {
 }
 
 pub(super) fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
-    db.execute_batch(
+    let tx = db.transaction()?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS sync_source_cursors (
              owner TEXT NOT NULL, root TEXT NOT NULL, sequence INTEGER NOT NULL,
              cursor TEXT, coverage TEXT NOT NULL, PRIMARY KEY (owner, root)
@@ -140,13 +179,84 @@ pub(super) fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS sync_policy_reevaluation (
              owner TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL, after_source TEXT NOT NULL
          ) STRICT;
-         CREATE TABLE IF NOT EXISTS sync_pending_routes (
-             owner TEXT NOT NULL, source_id TEXT NOT NULL, PRIMARY KEY (owner, source_id)
+         CREATE TABLE IF NOT EXISTS sync_pending_source_pages (
+             owner TEXT NOT NULL, root TEXT NOT NULL, work TEXT NOT NULL,
+             PRIMARY KEY (owner, root)
          ) STRICT;",
-    )
+    )?;
+    let scoped = tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM pragma_table_info('sync_source_observations')
+             WHERE name = 'source_scope'
+         )",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !scoped {
+        tx.execute_batch(
+            "ALTER TABLE sync_source_observations ADD COLUMN source_scope TEXT;
+             ALTER TABLE sync_source_observations ADD COLUMN seen_sequence INTEGER NOT NULL DEFAULT 0;
+             UPDATE sync_source_observations
+             SET source_scope = json_extract(CAST(observation AS TEXT), '$.locator.source_scope_id');
+             ALTER TABLE sync_source_cursors ADD COLUMN sweep_start INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE sync_source_cursors ADD COLUMN complete_start INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    let reevaluation_routing = tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM pragma_table_info('sync_policy_reevaluation') WHERE name = 'routing'
+         )",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !reevaluation_routing {
+        tx.execute_batch("ALTER TABLE sync_policy_reevaluation ADD COLUMN routing TEXT;")?;
+    }
+    let legacy_routes: bool = tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sync_pending_routes'
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    if legacy_routes {
+        // Older builds could commit the provider cursor before all destinations
+        // were selected. Route their saved observations under current policy.
+        tx.execute_batch(
+            "INSERT INTO sync_policy_reevaluation (owner, revision, after_source)
+             SELECT DISTINCT p.owner, a.revision, ''
+             FROM sync_pending_routes p JOIN cloud_policy_account a USING (owner)
+             WHERE true
+             ON CONFLICT (owner) DO UPDATE
+             SET revision = excluded.revision, after_source = '', routing = NULL;
+             DELETE FROM sync_pending_routes
+             WHERE owner IN (SELECT owner FROM cloud_policy_account);",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS sync_current_source_gaps
+         ON sync_source_observations (owner, source_scope, seen_sequence, gap)
+         WHERE gap IS NOT NULL;",
+    )?;
+    tx.commit()
 }
 
 impl Queue {
+    /// Check whether this discovery pass can read another provider page.
+    pub async fn source_scan_is_current(&self, owner: &PolicyOwner, revision: i64) -> Result<bool> {
+        let owner = owner.clone();
+        self.read(move |tx| {
+            let current = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM cloud_policy_account
+                 WHERE owner = ?1 AND revision = ?2)",
+                params![serde_json::to_string(&owner)?, revision],
+                |row| row.get::<_, bool>(0),
+            )?;
+            Ok(current && !Queue::paused_in(tx, &owner)?)
+        })
+        .await
+    }
+
     /// Read the durable cursor for one scoped store. A new policy revision does
     /// not reset this cursor. The queue separately reevaluates saved sources.
     pub async fn load_source_cursor(
@@ -159,10 +269,10 @@ impl Queue {
         self.read(move |tx| load_cursor(tx, &owner, &root)).await
     }
 
-    /// Acquire a source read fence before inspecting activity. Defer if another
-    /// read owns the fence or the last observation still has pending routes.
+    /// Acquire a source read fence before inspecting activity. Defer the read
+    /// while a reader owns the fence or reevaluation is routing this source.
     /// Release any committed fence if the caller stops waiting before receipt.
-    /// Keep the source cursor unchanged when a read is deferred.
+    /// Leave the source cursor unchanged when a read is deferred.
     pub async fn begin_observation(
         &self,
         owner: &PolicyOwner,
@@ -178,15 +288,7 @@ impl Queue {
             .run::<_, PolicyError>(move |connection| {
                 let tx =
                     connection.transaction_with_behavior(super::TransactionBehavior::Immediate)?;
-                let pending: bool = tx.query_row(
-                    "SELECT EXISTS (
-                    SELECT 1 FROM sync_pending_routes
-                    WHERE owner = ?1 AND source_id = ?2
-                 )",
-                    params![owner, source_id],
-                    |row| row.get(0),
-                )?;
-                if pending {
+                if reevaluating_source(&tx, &owner)?.as_deref() == Some(source_id.as_str()) {
                     return Ok(None);
                 }
                 let fence = PolicyStore::begin_observation(&tx, &key)?;
@@ -207,6 +309,30 @@ impl Queue {
     pub async fn abandon_observation(&self, fence: ObservationFence) -> Result<()> {
         self.write(move |tx| PolicyStore::finish_observation(tx, &fence))
             .await
+    }
+
+    /// Release a reader whose result could not be saved. Later observations
+    /// retain the earliest time at which the failed reader could have seen it.
+    pub async fn interrupt_observation(&self, fence: ObservationFence) -> Result<()> {
+        self.write(move |tx| PolicyStore::interrupt_observation(tx, &fence))
+            .await
+    }
+
+    /// Record the observed date before route checks or export sizing. Keep the
+    /// fence active so no later reader can publish ahead of this source page.
+    pub async fn record_observed_activity(
+        &self,
+        fence: &ObservationFence,
+        activity: Option<Activity>,
+        read_at_ms: i64,
+    ) -> Result<Option<Activity>> {
+        let fence = fence.clone();
+        self.write(move |tx| {
+            let activity = record_activity(tx, &fence, activity, read_at_ms)?;
+            PolicyStore::mark_read_complete(tx, &fence)?;
+            Ok(activity)
+        })
+        .await
     }
 
     /// Retry SQLite lock contention. If release still fails, leave the fence
@@ -230,6 +356,7 @@ impl Queue {
                 })
                 .await;
             if matches!(result, Ok(Ok(true))) {
+                self.publish_change();
                 self.wake.notify_one();
             }
             if !matches!(
@@ -242,13 +369,101 @@ impl Queue {
         }
     }
 
-    /// Commit first-read times, routing, and cursor advancement in one write.
-    /// If selections exceed the transaction limit, reuse the saved observation
-    /// to continue routing. `new_deliveries` counts only selections made here.
-    /// If the revision or cursor is stale, resubmit the unchanged evidence with
-    /// the current revision or cursor if it still applies.
+    /// Save observations, route them in bounded writes, then advance the cursor.
+    /// A stale page only records first-read times and releases read tokens.
+    /// A failed stage releases its tokens without advancing the cursor.
     pub async fn submit_source_page(&self, page: SourcePage) -> Result<SourcePageResult> {
-        self.write(move |tx| submit_page(tx, page)).await
+        let owner = page.owner.clone();
+        let root = page.root.clone();
+        let fences: Vec<_> = page
+            .observations
+            .iter()
+            .map(|observation| observation.fence.clone())
+            .collect();
+        match self.write(move |tx| stage_page(tx, page)).await {
+            Ok(result) => result?,
+            Err(error) => {
+                self.write(move |tx| {
+                    for fence in fences {
+                        match PolicyStore::interrupt_observation(tx, &fence) {
+                            Ok(()) | Err(PolicyError::StaleObservation) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Ok(())
+                })
+                .await?;
+                return Err(error);
+            }
+        }
+        self.resume_source_page(&owner, &root)
+            .await?
+            .ok_or(PolicyError::StaleCursor)
+    }
+
+    /// Finish any page interrupted after its observations committed. Call before
+    /// reading the provider. A different revision leaves the cursor unchanged.
+    pub async fn resume_source_page(
+        &self,
+        owner: &PolicyOwner,
+        root: &str,
+    ) -> Result<Option<SourcePageResult>> {
+        let owner_key = serde_json::to_string(owner)?;
+        let root = root.to_owned();
+        let pending = {
+            let owner_key = owner_key.clone();
+            let root = root.clone();
+            self.read(move |tx| {
+                Ok::<_, PolicyError>(tx.query_row(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM sync_pending_source_pages WHERE owner = ?1 AND root = ?2
+                     )",
+                    params![owner_key, root],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .await?
+        };
+        if !pending {
+            return Ok(None);
+        }
+        loop {
+            let (owner, owner_key, root) = (owner.clone(), owner_key.clone(), root.clone());
+            match self
+                .write(move |tx| resume_page(tx, &owner, &owner_key, &root))
+                .await?
+            {
+                PageTurn::Pending => continue,
+                PageTurn::Finished(result) => return Ok(result),
+            }
+        }
+    }
+
+    /// Find staged pages for approved scopes even when provider inventory
+    /// cannot reopen them. The host can finish them without new source reads.
+    pub async fn pending_approved_source_scopes(
+        &self,
+        owner: &PolicyOwner,
+        revision: i64,
+    ) -> Result<Vec<String>> {
+        let owner = owner.clone();
+        self.read(move |tx| {
+            if PolicyStore::revision(tx, &owner)? != revision || Queue::paused_in(tx, &owner)? {
+                return Ok(Vec::new());
+            }
+            let mut select = tx.prepare(
+                "SELECT p.root FROM sync_pending_source_pages p
+                 WHERE p.owner = ?1 AND EXISTS (
+                     SELECT 1 FROM cloud_policy_approval a
+                     WHERE a.owner = p.owner AND a.scope = p.root
+                 )
+                 ORDER BY p.root",
+            )?;
+            Ok(select
+                .query_map([serde_json::to_string(&owner)?], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .await
     }
 
     /// Report whether the host has enumerated all readable roots for this
@@ -271,8 +486,8 @@ impl Queue {
         }).await
     }
 
-    /// Continue pending routes or reevaluate saved observations after a policy
-    /// change. Run one bounded transaction and return whether work advanced.
+    /// Reevaluation uses only saved evidence. Run one bounded page and report
+    /// whether work advanced. The runtime calls this while it dispatches.
     pub async fn reevaluate_saved_page(&self) -> Result<bool> {
         self.reevaluate_page(None).await
     }
@@ -285,10 +500,10 @@ impl Queue {
         {
             let queue = self.clone();
             let worker = owner.clone();
-            let saved = self
-                .run(move |db| queue.commit_pending_activity(db, &worker).map(|_| ()))
-                .await;
-            match saved {
+            match self
+                .run(move |db| queue.commit_pending_activity(db, &worker))
+                .await
+            {
                 Ok(()) | Err(PolicyError::StorageUnavailable | PolicyError::StaleObservation) => {}
                 Err(error) => return Err(error),
             }
@@ -300,8 +515,7 @@ impl Queue {
         let pending = self
             .read::<_, PolicyError>(|tx| {
                 Ok(tx.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM sync_policy_reevaluation)
-                       OR EXISTS (SELECT 1 FROM sync_pending_routes)",
+                    "SELECT EXISTS (SELECT 1 FROM sync_policy_reevaluation)",
                     [],
                     |row| row.get::<_, bool>(0),
                 )?)
@@ -381,6 +595,7 @@ impl Queue {
         let (read, activity) = commit_activity(&mut db, owner, &mut pending)
             .map_err(|_| Error::Busy)?
             .ok_or(Error::Busy)?;
+        self.publish_change();
         read.observed?;
         if !activity.is_some_and(|activity| {
             activity.id == delivery.activity_key
@@ -401,7 +616,9 @@ impl Queue {
             .pending_activity
             .lock()
             .map_err(|_| PolicyError::StorageUnavailable)?;
-        commit_activity(db, owner, &mut pending)?;
+        if commit_activity(db, owner, &mut pending)?.is_some() {
+            self.publish_change();
+        }
         Ok(())
     }
 }
@@ -419,8 +636,6 @@ fn commit_activity(
     let activity = match read.finish(&tx) {
         Ok(activity) => activity,
         Err(PolicyError::StaleObservation) => {
-            // Restart already fenced this token and saved its conservative
-            // boundary. A stale result cannot replace it.
             pending.take();
             return Err(PolicyError::StaleObservation);
         }
@@ -430,7 +645,8 @@ fn commit_activity(
     Ok(pending.take().map(|read| (read, activity)))
 }
 
-fn observation_key(owner: &PolicyOwner, source_id: &str) -> Result<String> {
+/// Bind each source read to its account and service.
+pub(super) fn observation_key(owner: &PolicyOwner, source_id: &str) -> Result<String> {
     if source_id.is_empty() || source_id.len() > 512 || source_id.chars().any(char::is_control) {
         return Err(PolicyError::InvalidActivity);
     }
@@ -469,7 +685,7 @@ fn load_cursor(tx: &Transaction<'_>, owner: &str, root: &str) -> Result<SourceCu
         .map(Option::unwrap_or_default)
 }
 
-fn submit_page(tx: &Transaction<'_>, page: SourcePage) -> Result<SourcePageResult> {
+fn stage_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<()>> {
     if page.observations.len() > MAX_BATCH_DELIVERIES
         || page.root.is_empty()
         || page.root.len() > 512
@@ -481,23 +697,47 @@ fn submit_page(tx: &Transaction<'_>, page: SourcePage) -> Result<SourcePageResul
     {
         return Err(PolicyError::InvalidRecord);
     }
-    let policy = require_revision(tx, &page.owner, page.revision)?;
+    match require_revision(tx, &page.owner, page.revision) {
+        Ok(_) => (),
+        Err(error @ PolicyError::StaleRevision { .. }) => return discard_page(tx, page, error),
+        Err(error) => return Err(error),
+    };
     let owner = serde_json::to_string(&page.owner)?;
     let cursor = load_cursor(tx, &owner, &page.root)?;
-    if cursor.sequence != page.expected_sequence {
-        return Err(PolicyError::StaleCursor);
+    let pending = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sync_pending_source_pages WHERE owner = ?1 AND root = ?2)",
+        params![owner, page.root],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if cursor.sequence != page.expected_sequence
+        || pending
+        || reevaluating_source(tx, &owner)?.is_some_and(|source| {
+            page.observations
+                .iter()
+                .any(|read| read.source_id == source)
+        })
+    {
+        // A reader can acquire its fence before reevaluation starts. Keep its
+        // first-read time without replacing the observation still being routed.
+        return discard_page(tx, page, PolicyError::StaleCursor);
     }
-    let mut new_deliveries = 0;
+    let sequence = cursor
+        .sequence
+        .checked_add(1)
+        .ok_or(PolicyError::InvalidRecord)?;
+    let mut sources = BTreeSet::new();
     let mut bytes = 0;
-    let mut batch = SelectionBatch::default();
     for observation in page.observations {
-        let mut read = make_observation(tx, &page.owner, &page.root, observation)?;
+        let mut read = make_observation(tx, &page.owner, &page.root, page.revision, observation)?;
         let encoded = match super::try_encode_bounded(&read, MAX_DELIVERY_BYTES)? {
             Some(encoded) => encoded,
             None => {
                 read.evidence.routes.clear();
                 read.evidence.routes_complete = false;
                 read.capture_folders.clear();
+                read.recorded_cwds = None;
+                read.folder_proofs.clear();
+                read.pi_origin_cwd = None;
                 super::encode_bounded(&read, MAX_DELIVERY_BYTES)?
             }
         };
@@ -506,41 +746,182 @@ fn submit_page(tx: &Transaction<'_>, page: SourcePage) -> Result<SourcePageResul
             return Err(PolicyError::InvalidRecord);
         }
         let changed = tx.execute(
-            "INSERT INTO sync_source_observations (owner, source_id, observation, read_at_ms)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO sync_source_observations (
+                 owner, source_id, observation, read_at_ms, source_scope, seen_sequence
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (owner, source_id) DO UPDATE
-             SET observation = excluded.observation, read_at_ms = excluded.read_at_ms
-             WHERE excluded.read_at_ms >= sync_source_observations.read_at_ms",
-            params![owner, read.source_id, encoded, read.evidence.read_at_ms],
+             SET observation = excluded.observation, read_at_ms = excluded.read_at_ms,
+                 source_scope = excluded.source_scope, seen_sequence = excluded.seen_sequence
+             WHERE excluded.read_at_ms >= sync_source_observations.read_at_ms
+               AND (sync_source_observations.source_scope IS NULL
+                    OR sync_source_observations.source_scope = excluded.source_scope)",
+            params![
+                owner,
+                read.source_id,
+                encoded,
+                read.evidence.read_at_ms,
+                page.root,
+                sequence
+            ],
         )?;
         if changed == 1 {
-            new_deliveries += route_observation(tx, &owner, &policy, &read, &mut batch)?;
+            sources.insert(read.source_id);
+        } else {
+            let seen = tx.execute(
+                "UPDATE sync_source_observations SET seen_sequence = ?4
+                 WHERE owner = ?1 AND source_id = ?2 AND source_scope = ?3",
+                params![owner, read.source_id, page.root, sequence],
+            )?;
+            if seen != 1 {
+                return Err(PolicyError::InvalidActivity);
+            }
         }
     }
-    let sequence = cursor
-        .sequence
-        .checked_add(1)
-        .ok_or(PolicyError::InvalidRecord)?;
+    let work = PendingPage {
+        revision: page.revision,
+        sequence,
+        next_cursor: page.next_cursor,
+        coverage: page.coverage,
+        sources: sources.into_iter().collect(),
+        next_source: 0,
+        routing: RoutingPosition::default(),
+        new_deliveries: 0,
+    };
     tx.execute(
-        "INSERT INTO sync_source_cursors (owner, root, sequence, cursor, coverage) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT (owner, root) DO UPDATE SET sequence = excluded.sequence,
-             cursor = excluded.cursor, coverage = excluded.coverage",
-        params![owner, page.root, sequence, page.next_cursor, serde_json::to_string(&page.coverage)?],
+        "INSERT INTO sync_pending_source_pages (owner, root, work) VALUES (?1, ?2, ?3)",
+        params![owner, page.root, serde_json::to_string(&work)?],
     )?;
-    Ok(SourcePageResult {
+    Ok(Ok(()))
+}
+
+enum PageTurn {
+    Pending,
+    Finished(Option<SourcePageResult>),
+}
+
+fn resume_page(
+    tx: &Transaction<'_>,
+    owner: &PolicyOwner,
+    owner_key: &str,
+    root: &str,
+) -> Result<PageTurn> {
+    let work: Option<String> = tx
+        .query_row(
+            "SELECT work FROM sync_pending_source_pages WHERE owner = ?1 AND root = ?2",
+            params![owner_key, root],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(work) = work else {
+        return Ok(PageTurn::Finished(None));
+    };
+    let mut work: PendingPage = serde_json::from_str(&work)?;
+    let policy = PolicyStore::load(tx, owner)?;
+    let cursor = load_cursor(tx, owner_key, root)?;
+    if policy.revision != work.revision {
+        // Uncommitted sightings cannot mark a source present in the next
+        // page at this cursor. Reevaluation can still use the saved facts.
+        tx.execute(
+            "UPDATE sync_source_observations SET seen_sequence = ?4
+             WHERE owner = ?1 AND source_scope = ?2 AND seen_sequence = ?3",
+            params![owner_key, root, work.sequence, cursor.sequence],
+        )?;
+        delete_pending_page(tx, owner_key, root)?;
+        return Ok(PageTurn::Finished(None));
+    }
+    let mut remaining = WORKSPACES_PER_TRANSACTION;
+    while remaining > 0
+        && let Some(source) = work.sources.get(work.next_source)
+    {
+        let encoded: Vec<u8> = tx.query_row(
+            "SELECT observation FROM sync_source_observations
+             WHERE owner = ?1 AND source_id = ?2 AND source_scope = ?3",
+            params![owner_key, source, root],
+            |row| row.get(0),
+        )?;
+        let read = serde_json::from_slice(&encoded)?;
+        let turn = route_observation(
+            tx,
+            owner_key,
+            &policy,
+            &read,
+            &mut work.routing,
+            &mut remaining,
+        )?;
+        work.new_deliveries += turn.added;
+        if turn.complete {
+            work.next_source += 1;
+            work.routing = RoutingPosition::default();
+        }
+    }
+    if work.next_source < work.sources.len() {
+        tx.execute(
+            "UPDATE sync_pending_source_pages SET work = ?3 WHERE owner = ?1 AND root = ?2",
+            params![owner_key, root, serde_json::to_string(&work)?],
+        )?;
+        return Ok(PageTurn::Pending);
+    }
+
+    // A default cursor has no sweep. A partial sweep must never prove absence.
+    let starts_sweep = cursor.sequence == 0 || !cursor.coverage.discovering;
+    let complete = work.coverage.is_complete();
+    tx.execute(
+        "INSERT INTO sync_source_cursors
+             (owner, root, sequence, cursor, coverage, sweep_start, complete_start)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?3, CASE WHEN ?7 THEN ?3 ELSE 0 END)
+         ON CONFLICT (owner, root) DO UPDATE SET sequence = excluded.sequence,
+             cursor = excluded.cursor, coverage = excluded.coverage,
+             sweep_start = CASE WHEN ?6 THEN excluded.sequence ELSE sweep_start END,
+             complete_start = CASE
+                 WHEN ?7 AND ?6 THEN excluded.sequence
+                 WHEN ?7 THEN max(complete_start, sweep_start)
+                 ELSE complete_start END",
+        params![
+            owner_key,
+            root,
+            work.sequence,
+            work.next_cursor,
+            serde_json::to_string(&work.coverage)?,
+            starts_sweep,
+            complete
+        ],
+    )?;
+    delete_pending_page(tx, owner_key, root)?;
+    Ok(PageTurn::Finished(Some(SourcePageResult {
         cursor: SourceCursor {
-            sequence,
-            cursor: page.next_cursor,
-            coverage: page.coverage,
+            sequence: work.sequence,
+            cursor: work.next_cursor,
+            coverage: work.coverage,
         },
-        new_deliveries,
-    })
+        new_deliveries: work.new_deliveries,
+    })))
+}
+
+fn delete_pending_page(tx: &Transaction<'_>, owner: &str, root: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM sync_pending_source_pages WHERE owner = ?1 AND root = ?2",
+        params![owner, root],
+    )?;
+    Ok(())
+}
+
+/// Keep the original read time without keeping a decision made under stale
+/// folder choices. Ignore tokens superseded by a newer reader.
+fn discard_page(tx: &Transaction<'_>, page: SourcePage, reason: PolicyError) -> Result<Result<()>> {
+    for observation in page.observations {
+        match make_observation(tx, &page.owner, &page.root, page.revision, observation) {
+            Ok(_) | Err(PolicyError::StaleObservation) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Err(reason))
 }
 
 fn make_observation(
     tx: &Transaction<'_>,
     owner: &PolicyOwner,
     root: &str,
+    policy_revision: i64,
     observation: SourceObservation,
 ) -> Result<SavedObservation> {
     let SourceObservation {
@@ -550,6 +931,9 @@ fn make_observation(
         source_version,
         mut evidence,
         capture_folders,
+        recorded_cwds,
+        folder_proofs,
+        pi_origin_cwd,
     } = observation;
     if !fence.matches(&observation_key(owner, &source_id)?)
         || !locator.location.is_absolute()
@@ -560,30 +944,17 @@ fn make_observation(
         || source_version.len() > 512
         || capture_folders.len() > 100
         || capture_folders.iter().any(|path| !path.is_absolute())
+        || !valid_folder_proofs(&folder_proofs)
+        || recorded_cwds.as_ref().is_some_and(|paths| {
+            !valid_recorded_cwds(paths) || capture_folders.iter().any(|cwd| !paths.contains(cwd))
+        })
+        || pi_origin_cwd
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
     {
         return Err(PolicyError::InvalidActivity);
     }
-    if let Some(activity) = evidence.activity.take() {
-        if activity.id.is_empty()
-            || activity.id.len() > 512
-            || activity.id.chars().any(char::is_control)
-            || activity.unix_millis <= 0
-            || source_version.is_empty()
-        {
-            return Err(PolicyError::InvalidActivity);
-        }
-        evidence.activity = match PolicyStore::record_activity(
-            tx,
-            &fence,
-            &activity.id,
-            activity.unix_millis,
-            evidence.read_at_ms,
-        ) {
-            Ok(activity) => Some(activity),
-            Err(PolicyError::InvalidActivity) => None,
-            Err(error) => return Err(error),
-        };
-    }
+    evidence.activity = record_activity(tx, &fence, evidence.activity.take(), evidence.read_at_ms)?;
     PolicyStore::finish_observation(tx, &fence)?;
     Ok(SavedObservation {
         source_id,
@@ -591,52 +962,186 @@ fn make_observation(
         source_version,
         evidence,
         capture_folders,
+        recorded_cwds,
+        folder_proofs,
+        pi_origin_cwd,
+        policy_revision: Some(policy_revision),
     })
 }
 
-#[derive(Clone, Copy, Default)]
-struct SelectionBatch {
-    count: usize,
-    bytes: usize,
-}
-
-impl SelectionBatch {
-    fn admit(&mut self, bytes: usize) -> bool {
-        if self.count == MAX_BATCH_DELIVERIES || self.bytes + bytes > MAX_BATCH_BYTES {
-            return false;
-        }
-        self.count += 1;
-        self.bytes += bytes;
-        true
+fn record_activity(
+    tx: &Transaction<'_>,
+    fence: &ObservationFence,
+    activity: Option<Activity>,
+    read_at_ms: i64,
+) -> Result<Option<Activity>> {
+    if read_at_ms <= 0 || read_at_ms > now_ms() {
+        return Err(PolicyError::InvalidActivity);
     }
+    if let Some(activity) = activity {
+        if activity.id.is_empty()
+            || activity.id.len() > 512
+            || activity.id.chars().any(char::is_control)
+            || activity.unix_millis <= 0
+        {
+            return Err(PolicyError::InvalidActivity);
+        }
+        return match PolicyStore::record_activity(
+            tx,
+            fence,
+            &activity.id,
+            activity.unix_millis,
+            read_at_ms,
+        ) {
+            Ok(activity) => Ok(Some(activity)),
+            Err(PolicyError::InvalidActivity)
+                if PolicyStore::has_recorded_activity(tx, fence, &activity.id)? =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        };
+    }
+    Ok(None)
 }
 
-/// Validate all destinations before writing any selection for this observation.
-/// On overflow, commit the prefix that fits. Revisit the saved observation
-/// with current authority and skip selections that already match.
 fn route_observation(
     tx: &Transaction<'_>,
     owner: &str,
     policy: &PolicySnapshot,
     read: &SavedObservation,
-    batch: &mut SelectionBatch,
-) -> Result<usize> {
-    let mut next_batch = *batch;
-    let prepared = prepare_routes(tx, policy, read, &mut next_batch);
-    let (selections, gap, pending) = match prepared {
-        Ok(routes) => {
-            *batch = next_batch;
-            routes
+    position: &mut RoutingPosition,
+    remaining: &mut usize,
+) -> Result<RoutingTurn> {
+    let (new_deliveries, gap) = match resolve(policy, &read.evidence) {
+        Routing::Matched(destinations)
+            if !destinations.is_empty() && read.source_version.is_empty() =>
+        {
+            (0, Some(CoverageGap::IncompleteEvidence))
         }
-        Err(PolicyError::InvalidRecord) => {
-            (Vec::new(), Some(CoverageGap::IncompleteEvidence), false)
+        Routing::Matched(destinations) => {
+            let workspace_count = destinations.len();
+            let folders_current = destinations.is_empty()
+                || !super::policy::unknown_reviewed_folders(
+                    tx,
+                    owner,
+                    policy,
+                    &read.folder_proofs,
+                    &read.evidence,
+                )?;
+            let resolve_pi = |keep: fn(&RouteEvidence) -> bool| {
+                let mut evidence = read.evidence.clone();
+                evidence.routes.retain(keep);
+                match resolve(policy, &evidence) {
+                    Routing::Matched(routes) => routes,
+                    _ => Default::default(),
+                }
+            };
+            let pi = read.locator.format == CaptureSourceKind::PiJsonl;
+            let pi_actions = if pi {
+                resolve_pi(|route| matches!(route, RouteEvidence::PiRepositoryAction(..)))
+            } else {
+                Default::default()
+            };
+            let pi_origin = read
+                .pi_origin_cwd
+                .as_deref()
+                .filter(|_| pi && read.policy_revision == Some(policy.revision));
+            let pi_origins = pi_origin
+                .map(|_| resolve_pi(|route| matches!(route, RouteEvidence::PiOrigin(..))))
+                .unwrap_or_default();
+            let start = position.next_workspace.min(workspace_count);
+            let end = (start + *remaining).min(workspace_count);
+            // Check every selection before the first routing turn writes rows.
+            // Later turns resume at the exact workspace saved with this page.
+            let check_until = if start == 0 { workspace_count } else { end };
+            let mut prepared = Vec::new();
+            let mut destination_ids = BTreeSet::new();
+            let mut invalid = false;
+            for (index, (workspace, approvals)) in destinations
+                .into_iter()
+                .enumerate()
+                .take(check_until)
+                .skip(start)
+            {
+                let mut cwd_grants: BTreeSet<_> = policy
+                    .approvals
+                    .iter()
+                    .filter(|approval| {
+                        approvals.contains(&approval.id)
+                            && matches!(approval.rule, ApprovalRule::OwnedCwd(_))
+                    })
+                    .map(|approval| approval.id)
+                    .collect();
+                let live_origins = folders_current
+                    .then(|| live_origin_grants(policy, read, &workspace, &approvals))
+                    .flatten();
+                let plan = if folders_current
+                    && !cwd_grants.is_empty()
+                    && !read.capture_folders.is_empty()
+                {
+                    let proofs = match live_origins {
+                        Some((ids, proofs)) => {
+                            cwd_grants.extend(ids);
+                            proofs
+                        }
+                        None => Vec::new(),
+                    };
+                    Some((cwd_grants, DeliveryRoute::Cwd(proofs)))
+                } else if let Some(ids) = pi_actions.get(&workspace) {
+                    Some((ids.clone(), DeliveryRoute::PiAction))
+                } else if let Some((ids, proofs)) = live_origins {
+                    Some((ids, DeliveryRoute::LiveOrigin(proofs)))
+                } else if let Some((cwd, ids)) = pi_origin.zip(pi_origins.get(&workspace)) {
+                    Some((ids.clone(), DeliveryRoute::PiOrigin(cwd)))
+                } else {
+                    position.incomplete = true;
+                    None
+                };
+                let Some((ids, route)) = plan else { continue };
+                if !destination_ids.insert(workspace.id.clone()) {
+                    invalid = true;
+                    break;
+                }
+                match prepare_delivery(tx, read, workspace, ids, route) {
+                    Ok(Some(selection)) if index < end => prepared.push(selection),
+                    Ok(_) => {}
+                    Err(PolicyError::InvalidRecord) => {
+                        invalid = true;
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if invalid {
+                (0, Some(CoverageGap::IncompleteEvidence))
+            } else {
+                let mut added = 0;
+                if !prepared.is_empty() {
+                    let evidence = super::encode_bounded(&read.evidence, MAX_DELIVERY_BYTES)?;
+                    for selection in prepared {
+                        added += save_delivery(tx, selection, &evidence)?;
+                    }
+                }
+                *remaining -= end - start;
+                position.next_workspace = end;
+                if position.next_workspace < workspace_count {
+                    return Ok(RoutingTurn {
+                        added,
+                        complete: false,
+                    });
+                }
+                (
+                    added,
+                    position
+                        .incomplete
+                        .then_some(CoverageGap::IncompleteEvidence),
+                )
+            }
         }
-        Err(error) => return Err(error),
+        Routing::UnknownActivity => (0, Some(CoverageGap::UnknownActivity)),
+        Routing::IncompleteEvidence => (0, Some(CoverageGap::IncompleteEvidence)),
     };
-    let mut new_deliveries = 0;
-    for selection in selections {
-        new_deliveries += save_delivery(tx, selection)?;
-    }
     tx.execute(
         "UPDATE sync_source_observations SET gap = ?3 WHERE owner = ?1 AND source_id = ?2",
         params![
@@ -645,114 +1150,53 @@ fn route_observation(
             gap.map(|gap| serde_json::to_string(&gap)).transpose()?
         ],
     )?;
-    if pending {
-        tx.execute(
-            "INSERT INTO sync_pending_routes (owner, source_id) VALUES (?1, ?2)
-             ON CONFLICT DO NOTHING",
-            params![owner, read.source_id],
-        )?;
-    } else {
-        tx.execute(
-            "DELETE FROM sync_pending_routes WHERE owner = ?1 AND source_id = ?2",
-            params![owner, read.source_id],
-        )?;
-    }
-    Ok(new_deliveries)
+    Ok(RoutingTurn {
+        added: new_deliveries,
+        complete: true,
+    })
 }
 
-type PreparedRoutes = (Vec<PreparedSelection>, Option<CoverageGap>, bool);
-
-fn prepare_routes(
-    tx: &Transaction<'_>,
+fn live_origin_grants(
     policy: &PolicySnapshot,
     read: &SavedObservation,
-    batch: &mut SelectionBatch,
-) -> Result<PreparedRoutes> {
-    let destinations = match resolve(policy, &read.evidence) {
-        Routing::Matched(destinations) => destinations,
-        Routing::UnknownActivity => {
-            return Ok((Vec::new(), Some(CoverageGap::UnknownActivity), false));
-        }
-        Routing::IncompleteEvidence => {
-            return Ok((Vec::new(), Some(CoverageGap::IncompleteEvidence), false));
-        }
-    };
-    let (cwd, cwd_destinations) = export_routes(policy, &read.evidence, false)?;
-    let (pinned, pinned_destinations) = if read.locator.format == CaptureSourceKind::PiJsonl {
-        export_routes(policy, &read.evidence, true)?
-    } else {
-        Default::default()
-    };
-    let mut selections = Vec::new();
-    let mut destination_ids = BTreeSet::new();
-    let mut gap = None;
-    let mut pending = false;
-    for (workspace, _) in destinations {
-        let (approvals, folders, evidence) = if let Some(ids) = cwd_destinations.get(&workspace)
-            && !read.capture_folders.is_empty()
+    workspace: &Workspace,
+    approvals: &BTreeSet<i64>,
+) -> Option<(BTreeSet<i64>, Vec<LiveOriginProof>)> {
+    let mut ids = BTreeSet::new();
+    let mut proofs = BTreeSet::new();
+    for (proof, folder_workspace) in read
+        .evidence
+        .routes
+        .iter()
+        .filter_map(|route| route.live_origin(policy))
+    {
+        if folder_workspace.is_none_or(|folder_workspace| folder_workspace == workspace)
+            && read.capture_folders.contains(&proof.cwd)
+            && read.folder_proofs.contains(&proof.checkout)
         {
-            (ids.clone(), read.capture_folders.as_slice(), &cwd)
-        } else if let Some(ids) = pinned_destinations.get(&workspace) {
-            (ids.clone(), &[][..], &pinned)
-        } else {
-            gap = Some(CoverageGap::IncompleteEvidence);
-            continue;
-        };
-        // Two membership generations cannot share one delivery row.
-        if !destination_ids.insert(workspace.id.clone()) {
-            return Err(PolicyError::InvalidRecord);
-        }
-        let Some(selection) = prepare_delivery(tx, read, workspace, approvals, folders, evidence)?
-        else {
-            continue;
-        };
-        if !pending && batch.admit(selection.selection.len() + evidence.len()) {
-            selections.push(selection);
-        } else {
-            pending = true;
+            let grants: Vec<_> = policy.approvals.iter().filter(|approval| {
+                approvals.contains(&approval.id)
+                    && matches!(&approval.rule, ApprovalRule::Origin(origin) if origin == &proof.repository)
+            }).map(|approval| approval.id).collect();
+            if !grants.is_empty() {
+                ids.extend(grants);
+                proofs.insert(proof.clone());
+            }
         }
     }
-    Ok((selections, gap, pending))
+    (!ids.is_empty()).then(|| (ids, proofs.into_iter().collect()))
 }
 
-/// Keep only routes that the selected export can recheck. A CWD export checks
-/// the directory, so an origin attached to that directory cannot authorize it.
-pub(super) fn export_evidence(source: &SourceEvidence, pinned_pi: bool) -> SourceEvidence {
-    let mut evidence = source.clone();
-    evidence.routes.retain_mut(|route| {
-        if pinned_pi {
-            return route.is_pinned_pi();
-        }
-        if let RouteEvidence::OwnedCwd(folder) = route {
-            folder.checkout_origin = None;
-            return true;
-        }
-        false
-    });
-    evidence
-}
-
-type Destinations = std::collections::BTreeMap<Workspace, BTreeSet<i64>>;
-
-fn export_routes(
-    policy: &PolicySnapshot,
-    source: &SourceEvidence,
-    pinned_pi: bool,
-) -> Result<(Vec<u8>, Destinations)> {
-    let evidence = export_evidence(source, pinned_pi);
-    let Routing::Matched(routes) = resolve(policy, &evidence) else {
-        return Ok(Default::default());
-    };
-    Ok((
-        super::encode_bounded(&evidence, MAX_DELIVERY_BYTES)?,
-        routes,
-    ))
+enum DeliveryRoute<'a> {
+    Cwd(Vec<LiveOriginProof>),
+    LiveOrigin(Vec<LiveOriginProof>),
+    PiAction,
+    PiOrigin(&'a Path),
 }
 
 struct PreparedSelection {
     delivery: Delivery,
     selection: Vec<u8>,
-    evidence: Vec<u8>,
     stale_id: Option<String>,
     cancelled_id: Option<String>,
     insert: bool,
@@ -763,28 +1207,18 @@ fn prepare_delivery(
     read: &SavedObservation,
     workspace: Workspace,
     approval_ids: BTreeSet<i64>,
-    approved_folders: &[PathBuf],
-    evidence: &[u8],
+    route: DeliveryRoute<'_>,
 ) -> Result<Option<PreparedSelection>> {
     let activity = read
         .evidence
         .activity
         .as_ref()
         .ok_or(PolicyError::InvalidActivity)?;
-    struct SavedSelection {
-        id: String,
-        state: String,
-        export_started: bool,
-        version_changed: bool,
-        selection: Vec<u8>,
-        evidence: Option<Vec<u8>>,
-    }
-    let saved = tx
+    let saved: Option<(String, String, bool, bool)> = tx
         .query_row(
             "SELECT capture_id, state, export_started,
-                    json_extract(CAST(selection AS TEXT), '$.source_version') IS NOT ?7,
-                    selection, evidence
-               FROM sync_deliveries LEFT JOIN sync_delivery_policy USING (capture_id)
+                    json_extract(CAST(selection AS TEXT), '$.source_version') IS NOT ?7
+               FROM sync_deliveries
          WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3 AND destination_id = ?4
            AND source_id = ?5 AND activity_key = ?6",
             params![
@@ -796,29 +1230,20 @@ fn prepare_delivery(
                 activity.id,
                 read.source_version,
             ],
-            |row| {
-                Ok(SavedSelection {
-                    id: row.get(0)?,
-                    state: row.get(1)?,
-                    export_started: row.get(2)?,
-                    version_changed: row.get(3)?,
-                    selection: row.get(4)?,
-                    evidence: row.get(5)?,
-                })
-            },
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
     let (selected_id, stale_id, cancelled_id) = match &saved {
-        Some(saved) if !saved.export_started && saved.state == "selected" => {
-            (Some(&saved.id), None, None)
+        Some((capture_id, state, false, _)) if state == "selected" => {
+            (Some(capture_id), None, None)
         }
-        Some(saved) if !saved.export_started && saved.state == "stale" && saved.version_changed => {
-            (None, Some(saved.id.clone()), None)
+        Some((capture_id, state, false, true)) if state == "stale" => {
+            (None, Some(capture_id.clone()), None)
         }
-        Some(saved)
-            if saved.state == "cancelled" && (!saved.export_started || saved.version_changed) =>
+        Some((capture_id, state, export_started, version_changed))
+            if state == "cancelled" && (!export_started || *version_changed) =>
         {
-            (None, None, Some(saved.id.clone()))
+            (None, None, Some(capture_id.clone()))
         }
         Some(_) => return Ok(None),
         None => (None, None, None),
@@ -827,6 +1252,31 @@ fn prepare_delivery(
         Some(capture_id) => capture_id.clone(),
         None => tx.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?,
     };
+    let (approved_folders, folder_proofs, live_origins, pi_origin_cwd, pi_origin_revision) =
+        match route {
+            DeliveryRoute::Cwd(proofs) => (
+                read.capture_folders.clone(),
+                read.folder_proofs.clone(),
+                proofs,
+                None,
+                None,
+            ),
+            DeliveryRoute::LiveOrigin(proofs) => (
+                proofs.iter().map(|proof| proof.cwd.clone()).collect(),
+                read.folder_proofs.clone(),
+                proofs,
+                None,
+                None,
+            ),
+            DeliveryRoute::PiAction => (Vec::new(), Vec::new(), Vec::new(), None, None),
+            DeliveryRoute::PiOrigin(cwd) => (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Some(cwd.to_owned()),
+                read.policy_revision,
+            ),
+        };
     let delivery = Delivery {
         identity: CaptureIdentity {
             capture_id,
@@ -844,33 +1294,35 @@ fn prepare_delivery(
         activity_key: activity.id.clone(),
         activity_at_ms: activity.unix_millis,
         approval_ids,
-        approved_folders: approved_folders.to_vec(),
+        approved_folders,
+        recorded_cwds: read.recorded_cwds.clone(),
+        folder_proofs,
+        live_origins,
+        pi_origin_cwd,
+        pi_origin_revision,
     };
     if super::policy::prior_activity_delivery(tx, &delivery)? {
         return Ok(None);
     }
     let selection = delivery.encode()?;
-    if saved.as_ref().is_some_and(|saved| {
-        saved.selection == selection && saved.evidence.as_deref() == Some(evidence)
-    }) {
-        return Ok(None);
-    }
     let insert = saved.is_none() || cancelled_id.is_some();
     Ok(Some(PreparedSelection {
         delivery,
         selection,
-        evidence: evidence.to_vec(),
         stale_id,
         cancelled_id,
         insert,
     }))
 }
 
-fn save_delivery(tx: &Transaction<'_>, prepared: PreparedSelection) -> Result<usize> {
+fn save_delivery(
+    tx: &Transaction<'_>,
+    prepared: PreparedSelection,
+    evidence: &[u8],
+) -> Result<usize> {
     let PreparedSelection {
         delivery,
         selection,
-        evidence,
         stale_id,
         cancelled_id,
         insert,
@@ -952,47 +1404,51 @@ pub(super) fn schedule_reevaluation(
 ) -> Result<()> {
     tx.execute(
         "INSERT INTO sync_policy_reevaluation (owner, revision, after_source) VALUES (?1, ?2, '')
-         ON CONFLICT (owner) DO UPDATE SET revision = excluded.revision, after_source = ''",
+         ON CONFLICT (owner) DO UPDATE SET revision = excluded.revision, after_source = '', routing = NULL",
         params![serde_json::to_string(owner)?, revision],
     )?;
     Ok(())
 }
 
 fn reevaluate_page(tx: &Transaction<'_>) -> Result<bool> {
-    let pending: Option<(String, Vec<u8>)> = tx
+    type SavedWork = (String, i64, String, Option<String>);
+    let work: Option<SavedWork> = tx
         .query_row(
-            "SELECT owner, observation FROM sync_pending_routes
-             JOIN sync_source_observations USING (owner, source_id)
-             ORDER BY owner, source_id LIMIT 1",
+            "SELECT owner, revision, after_source, routing
+         FROM sync_policy_reevaluation ORDER BY owner LIMIT 1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    let mut batch = SelectionBatch::default();
-    if let Some((owner, bytes)) = pending {
-        let policy = PolicyStore::load(tx, &serde_json::from_str(&owner)?)?;
-        let read = serde_json::from_slice(&bytes)?;
-        route_observation(tx, &owner, &policy, &read, &mut batch)?;
-        return Ok(true);
-    }
-
-    let work: Option<(String, i64, String)> = tx.query_row(
-        "SELECT owner, revision, after_source FROM sync_policy_reevaluation ORDER BY owner LIMIT 1",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).optional()?;
-    let Some((owner, revision, after_source)) = work else {
+    let Some((owner, revision, after_source, routing)) = work else {
         return Ok(false);
     };
     let policy = require_revision(tx, &serde_json::from_str(&owner)?, revision)?;
     let mut statement = tx.prepare(
-        "SELECT source_id, observation FROM sync_source_observations
-         WHERE owner = ?1 AND source_id > ?2 ORDER BY source_id LIMIT ?3",
+        "SELECT source_id, observation, seen_sequence FROM sync_source_observations o
+         WHERE owner = ?1 AND source_id >= ?2 AND (source_id > ?2 OR ?4)
+           AND seen_sequence >= coalesce((
+             SELECT complete_start FROM sync_source_cursors
+             WHERE owner = o.owner AND root = o.source_scope
+         ), 0)
+         ORDER BY source_id LIMIT ?3",
     )?;
-    let mut rows = statement.query(params![owner, after_source, MAX_BATCH_DELIVERIES])?;
+    let mut rows = statement.query(params![
+        owner,
+        after_source,
+        MAX_BATCH_DELIVERIES,
+        routing.is_some()
+    ])?;
     let mut read_bytes = 0;
     let mut last = None;
-    while let Some(row) = rows.next()? {
+    let mut remaining = WORKSPACES_PER_TRANSACTION;
+    let continuation: Option<(i64, RoutingPosition)> = routing
+        .map(|value| serde_json::from_str(&value))
+        .transpose()?;
+    let mut next_routing = None;
+    while remaining > 0
+        && let Some(row) = rows.next()?
+    {
         let bytes: Vec<u8> = row.get(1)?;
         if bytes.len() > MAX_DELIVERY_BYTES {
             return Err(PolicyError::InvalidRecord);
@@ -1002,13 +1458,27 @@ fn reevaluate_page(tx: &Transaction<'_>) -> Result<bool> {
             break;
         }
         let read = serde_json::from_slice(&bytes)?;
-        route_observation(tx, &owner, &policy, &read, &mut batch)?;
-        last = Some(row.get::<_, String>(0)?);
+        let source = row.get::<_, String>(0)?;
+        let sequence = row.get::<_, i64>(2)?;
+        let mut position = RoutingPosition::default();
+        if source == after_source
+            && let Some((saved_sequence, saved_position)) = &continuation
+            && *saved_sequence == sequence
+        {
+            position.next_workspace = saved_position.next_workspace;
+            position.incomplete = saved_position.incomplete;
+        }
+        let turn = route_observation(tx, &owner, &policy, &read, &mut position, &mut remaining)?;
+        last = Some(source);
+        if !turn.complete {
+            next_routing = Some(serde_json::to_string(&(sequence, position))?);
+            break;
+        }
     }
     if let Some(last) = last {
         tx.execute(
-            "UPDATE sync_policy_reevaluation SET after_source = ?2 WHERE owner = ?1",
-            params![owner, last],
+            "UPDATE sync_policy_reevaluation SET after_source = ?2, routing = ?3 WHERE owner = ?1",
+            params![owner, last, next_routing],
         )?;
     } else {
         tx.execute(
@@ -1019,13 +1489,31 @@ fn reevaluate_page(tx: &Transaction<'_>) -> Result<bool> {
     Ok(true)
 }
 
-pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<Coverage> {
+/// Only the source with a saved workspace position needs its observation
+/// protected. `after_source` alone can also name a finished source.
+fn reevaluating_source(tx: &Transaction<'_>, owner: &str) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT after_source FROM sync_policy_reevaluation r
+             JOIN cloud_policy_account a USING (owner)
+             WHERE owner = ?1 AND r.revision = a.revision AND routing IS NOT NULL",
+            [owner],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Read durable coverage and report whether saved work still needs routing.
+pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<(Coverage, bool)> {
     let policy = PolicyStore::load(tx, owner)?;
     if policy.approvals.is_empty() {
-        return Ok(Coverage {
-            discovering: false,
-            gaps: Default::default(),
-        });
+        return Ok((
+            Coverage {
+                discovering: false,
+                gaps: Default::default(),
+            },
+            false,
+        ));
     }
     let owner_key = serde_json::to_string(owner)?;
     let inventory: Option<String> = tx
@@ -1051,12 +1539,14 @@ pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<Cove
     if recovery {
         result.gaps.insert(CoverageGap::StorageUnavailable);
     }
-    result.discovering |= tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sync_policy_reevaluation WHERE owner = ?1)
-           OR EXISTS (SELECT 1 FROM sync_pending_routes WHERE owner = ?1)",
-        [&owner_key],
+    let routing_pending: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sync_policy_reevaluation WHERE owner = ?1 AND revision = ?2)
+             OR EXISTS (SELECT 1 FROM sync_pending_source_pages
+                        WHERE owner = ?1 AND json_extract(work, '$.revision') = ?2)",
+        params![owner_key, policy.revision],
         |row| row.get::<_, bool>(0),
     )?;
+    result.discovering |= routing_pending;
     let scopes = policy
         .approvals
         .iter()
@@ -1066,16 +1556,23 @@ pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<Cove
         let cursor = load_cursor(tx, &owner_key, scope)?;
         result.discovering |= cursor.coverage.discovering;
         result.gaps.extend(cursor.coverage.gaps);
+        let mut statement = tx.prepare_cached(
+            "SELECT DISTINCT gap FROM sync_source_observations
+             WHERE owner = ?1 AND source_scope = ?2 AND gap IS NOT NULL
+               AND seen_sequence >= coalesce((
+                   SELECT complete_start FROM sync_source_cursors WHERE owner = ?1 AND root = ?2
+               ), 0)",
+        )?;
+        let mut rows = statement.query(params![owner_key, scope])?;
+        while let Some(row) = rows.next()? {
+            let gap: String = row.get(0)?;
+            result.gaps.insert(serde_json::from_str(&gap)?);
+        }
     }
-    let mut statement = tx.prepare(
-        "SELECT DISTINCT gap FROM sync_source_observations WHERE owner = ?1 AND gap IS NOT NULL",
-    )?;
-    let mut rows = statement.query([&owner_key])?;
-    while let Some(row) = rows.next()? {
-        let gap: String = row.get(0)?;
-        result.gaps.insert(serde_json::from_str(&gap)?);
-    }
-    PolicyStore::merge_recorded_coverage(tx, owner, result)
+    Ok((
+        PolicyStore::merge_recorded_coverage(tx, owner, result)?,
+        routing_pending,
+    ))
 }
 
 #[cfg(all(test, unix))]

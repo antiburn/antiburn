@@ -83,10 +83,10 @@ CREATE INDEX blob_v2_session_idx ON blob_v2(session_id, time_created) WHERE sess
 
 INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version, agent, model, time_created, time_updated, time_busy)
 VALUES ('synthetic-opencode-parent', 'global', NULL, 'synthetic-parent', '__SYNTHETIC_PROJECT__-other', 'Unapproved parent', '2.4.5', NULL, NULL, 1, 2, NULL),
-       ('synthetic-opencode-session', 'global', 'synthetic-opencode-parent', 'synthetic', '__SYNTHETIC_PROJECT__', 'Synthetic native title', '2.4.5', 'synthetic-persona', ' { "id": "synthetic-model", "providerID": "synthetic" } ', 1, 2, 43);
+       ('synthetic-opencode-session', 'global', 'synthetic-opencode-parent', 'synthetic', '__SYNTHETIC_PROJECT__', 'Synthetic native title', '2.4.5', 'synthetic-persona', ' { "id": "synthetic-model", "providerID": "synthetic" } ', 1767225601000, 1767225602000, 43);
 INSERT INTO session_message VALUES
-    ('synthetic-msg-1', 'synthetic-opencode-session', 'user', 1, 1, 1, '{"time":{"created":1},"text":"Synthetic request."}'),
-    ('synthetic-msg-2', 'synthetic-opencode-session', 'assistant', 2, 2, 2, '{"agent":"synthetic","model":{"id":"synthetic-model","providerID":"synthetic"},"time":{"created":2},"content":[{"type":"text","text":"Synthetic response."}]}'),
+    ('synthetic-msg-1', 'synthetic-opencode-session', 'user', 1, 1767225601000, 1767225601000, '{"time":{"created":1767225601000},"text":"Synthetic request."}'),
+    ('synthetic-msg-2', 'synthetic-opencode-session', 'assistant', 2, 1767225602000, 1767225602000, '{"agent":"synthetic","model":{"id":"synthetic-model","providerID":"synthetic"},"time":{"created":1767225602000},"content":[{"type":"text","text":"Synthetic response."}]}'),
     ('synthetic-parent-msg', 'synthetic-opencode-parent', 'user', 1, 1, 1, '{"time":{"created":1},"text":"Unapproved parent content."}');
 INSERT INTO session_inbox (id, session_id, type, payload, delivery, enqueued_seq, time_created)
 VALUES ('synthetic-inbox-default', 'synthetic-opencode-session', 'user', '{"text":"Default wake flag."}', 'queued', 3, 3);
