@@ -327,9 +327,16 @@ or account ID. An exact ID does not need directory access.
 
 On `forbidden` or `not_found`, check the workspace and your current access.
 On `invalid_query`, check the selector values and the Cloud version.
+On `catalog_unavailable`, retry the same workspace. You can still read session
+metadata without a repository or PR filter while Cloud checks GitHub access.
 On `session_query_unavailable`, use a Cloud version that supports flat
 queries. Keep filters and cursors together. Restart at the first page if
 the service rejects an old cursor.
+
+In JSON, `links` contains up to eight visible repositories and eight visible
+pull requests per row. Check the truncation flags before treating the lists as
+complete. `catalog_coverage: "unavailable"` means Cloud could not verify
+GitHub access. Empty lists with `"current"` mean the row has no visible links.
 
 Add `--summary` to `list` or Cloud-only `search` for non-cost totals before
 paging. The summary counts matched sessions and reports recorded authors where

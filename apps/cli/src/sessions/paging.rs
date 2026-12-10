@@ -153,6 +153,7 @@ mod tests {
             schema_version: None,
             page: None,
             index_incomplete: None,
+            catalog_coverage: None,
             summary: None,
         };
 

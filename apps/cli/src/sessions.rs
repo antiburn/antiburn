@@ -131,6 +131,9 @@ pub(crate) struct SearchResponse {
     pub index_incomplete: Option<bool>,
     #[cfg(feature = "cloud")]
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_coverage: Option<String>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<cloud::query::SelectionSummary>,
 }
 
@@ -338,6 +341,8 @@ pub(crate) async fn search(
         page: None,
         #[cfg(feature = "cloud")]
         index_incomplete: None,
+        #[cfg(feature = "cloud")]
+        catalog_coverage: None,
         #[cfg(feature = "cloud")]
         summary: None,
     })

@@ -186,6 +186,8 @@ struct SessionMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     cost: Option<PublicationEstimate>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    observed_models: Option<ObservedModels>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     relationships: Option<PublicationRelationships>,
 }
 
@@ -218,8 +220,26 @@ struct PullRequestLink {
 struct PublicationUsage {
     scope: String,
     coverage: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    coverage_reasons: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    input_total: Option<Option<String>>,
     input_uncached: Option<String>,
     output: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    output_reasoning: Option<Option<String>>,
     cache_read: Option<String>,
     cache_write: Option<String>,
     native_session: Option<NativeSessionUsage>,
@@ -245,6 +265,18 @@ struct PublicationEstimate {
     price_version: String,
     price_source: String,
     price_effective_on: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ObservedModels {
+    items: Vec<ObservedModel>,
+    truncated: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ObservedModel {
+    provider: Option<String>,
+    model: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]

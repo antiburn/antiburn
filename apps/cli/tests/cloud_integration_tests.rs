@@ -1977,6 +1977,7 @@ fn flat_reads_keep_public_metadata_and_omit_unknown_nested_fields() {
     expected["usage"] = json!({
         "scope":"owned_requests","coverage":"partial","input_uncached":"0",
         "output":"9007199254740999","cache_read":null,"cache_write":null,
+        "coverage_reasons":["unknown_request"],"input_total":"0","output_reasoning":null,
         "native_session":{
             "coverage":"partial","input_tokens":null,"output_tokens":null,
             "cache_read_tokens":null,"cache_write_tokens":null,"total_tokens":"9007199254740999"
@@ -1987,6 +1988,8 @@ fn flat_reads_keep_public_metadata_and_omit_unknown_nested_fields() {
         "currency":"USD","calculation_id":"synthetic","price_version":"synthetic-v1",
         "price_source":"https://example.test/rates","price_effective_on":"2026-01-01"
     });
+    expected["observed_models"] =
+        json!({"items":[{"provider":null,"model":"synthetic"}],"truncated":true});
     expected["relationships"] = json!({
         "is_delegated":true,"is_fork":false,"is_side_chat":null,
         "parent_session_id":OTHER,"forked_from_session_id":null,"side_chat_host_session_id":null
@@ -2006,6 +2009,7 @@ fn flat_reads_keep_public_metadata_and_omit_unknown_nested_fields() {
         "/usage",
         "/usage/native_session",
         "/cost",
+        "/observed_models/items/0",
         "/relationships",
     ] {
         row.pointer_mut(path).unwrap()["private"] = json!({"nested":"omit"});
@@ -2045,6 +2049,7 @@ fn flat_reads_keep_public_metadata_and_omit_unknown_nested_fields() {
         &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
     );
     assert_eq!(search["sessions"][0]["cloud"], expected);
+    assert_eq!(search["catalog_coverage"], "current");
 }
 
 #[test]

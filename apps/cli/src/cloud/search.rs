@@ -351,6 +351,7 @@ pub(crate) async fn search(
         schema_version: result.schema_version,
         page: public_page,
         index_incomplete: result.index_incomplete,
+        catalog_coverage: result.catalog_coverage,
         summary: result.summary,
     })
 }
