@@ -48,6 +48,19 @@ antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' --matche
 
 Replace each placeholder with a value from the preceding output. Read `document.messages` and find the part that supports the answer. For example, if message `m2`, part `p4` records a passing retry test, cite the workspace, session, revision, `m2`, and `p4`. Use the actual message and part IDs.
 
+To explain a change in a linked PR, combine the PR filter with a file or topic.
+To investigate recurring failures, select the recorded outcome and time window.
+
+```sh
+antiburn search 'retry policy' --source cloud --workspace '<workspace_id>' --pr 'example/widgets#42' --json
+antiburn search --source cloud --workspace '<workspace_id>' --outcome failed --event-from '<timestamp>' --json
+antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' --matched-revision '<revision>' --message-id '<message_id>' --part-id '<part_id>' --json
+```
+
+Use the message or part selector only when the match supplies it. A title or
+author match points to the summary. Use the returned continuation for more
+evidence from the same revision.
+
 If the revision changed, read the current document and find the evidence again.
 For a team question, select the workspace and use Cloud search. Use local midnight
 in the requester's time zone for each end of a day. Use `--started-from` and
