@@ -122,8 +122,8 @@ bytes until it can save a verified receipt or confirmed cancellation. An
 unresolved delivery that started export blocks replacements for the same
 activity and destination. A verified receipt prevents a replacement. Confirmed
 cancellation allows the queue to check current approvals again. An
-interrupted export with staged bytes uses the same recovery. It cannot create a
-replacement reservation from the new source.
+interrupted export with staged bytes uses the same recovery. It can select a
+replacement only after confirmed cancellation and a verified new source version.
 The HTTP worker records possible manifest dispatch after authorization and
 request validation, before the first poll. A process stop between the record
 and the first poll leaves dispatch uncertain. If the worker proves it never

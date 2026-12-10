@@ -1273,8 +1273,7 @@ impl Queue {
             let (policy_owner, retry_routing) = tx.query_row(
                 "UPDATE sync_deliveries SET state = 'cancelled', ready_at_ms = 0
                  WHERE capture_id = ?1 AND state IN ('revoked', 'recovery_required')
-                 RETURNING issuer, resource, account_id,
-                           export_started = 1 AND activity_key = char(0) || capture_id",
+                 RETURNING issuer, resource, account_id, export_started",
                 [&capture_id],
                 |row| {
                     Ok((
@@ -1381,6 +1380,17 @@ impl Queue {
         &self,
         work: impl FnOnce(&mut Connection) -> std::result::Result<T, E> + Send + 'static,
     ) -> std::result::Result<T, E> {
+        self.run_on_database(move |path| {
+            let mut connection = open(path).map_err(QueueError::from)?;
+            work(&mut connection)
+        })
+        .await
+    }
+
+    async fn run_on_database<T: Send + 'static, E: From<QueueError> + Send + 'static>(
+        &self,
+        work: impl FnOnce(&Path) -> std::result::Result<T, E> + Send + 'static,
+    ) -> std::result::Result<T, E> {
         let permit = self
             .blocking
             .clone()
@@ -1390,8 +1400,7 @@ impl Queue {
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let mut connection = open(&path)?;
-            work(&mut connection)
+            work(&path)
         })
         .await
         .map_err(|_| QueueError::Unavailable)?
@@ -1423,12 +1432,12 @@ impl std::ops::DerefMut for QueueConnection {
     }
 }
 
-fn open(path: &Path) -> Result<QueueConnection> {
+fn open(path: &Path) -> rusqlite::Result<QueueConnection> {
     #[cfg(test)]
     DATABASE_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]
     let access = antiburn_cloud_capture::windows::QueueDatabaseAccess::pin(path)
-        .map_err(|_| QueueError::Unavailable)?;
+        .map_err(|_| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
     let connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(5))?;
     connection.pragma_update(None, "synchronous", "FULL")?;

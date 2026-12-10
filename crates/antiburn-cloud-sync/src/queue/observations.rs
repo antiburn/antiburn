@@ -121,11 +121,8 @@ impl Drop for UndeliveredObservation {
     fn drop(&mut self) {
         if let Some(fence) = self.fence.take() {
             let queue = self.queue.clone();
-            self.runtime.spawn(async move {
-                // If storage is unavailable, recovery keeps the active read
-                // boundary on restart.
-                let _ = queue.abandon_observation(fence).await;
-            });
+            self.runtime
+                .spawn(async move { queue.release_undelivered_observation(fence).await });
         }
     }
 }
@@ -336,6 +333,39 @@ impl Queue {
             Ok(activity)
         })
         .await
+    }
+
+    /// Retry SQLite lock contention. If release still fails, leave the fence
+    /// active so restart recovery preserves its conservative read boundary.
+    async fn release_undelivered_observation(&self, fence: ObservationFence) {
+        for delay_ms in [0, 100, 200, 400] {
+            if delay_ms != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            let fence = fence.clone();
+            let result = self
+                .run_on_database::<_, super::QueueError>(move |path| {
+                    Ok((|| -> rusqlite::Result<bool> {
+                        let mut db = super::open(path)?;
+                        let tx =
+                            db.transaction_with_behavior(super::TransactionBehavior::Immediate)?;
+                        let released = fence.release(&tx)?;
+                        tx.commit()?;
+                        Ok(released)
+                    })())
+                })
+                .await;
+            if matches!(result, Ok(Ok(true))) {
+                self.wake.notify_one();
+            }
+            if !matches!(
+                result,
+                Ok(Err(rusqlite::Error::SqliteFailure(error, _)))
+                    if matches!(error.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ) {
+                break;
+            }
+        }
     }
 
     /// Save observations, route them in bounded writes, then advance the cursor.
@@ -1205,7 +1235,9 @@ fn prepare_delivery(
         Some((capture_id, state, false, true)) if state == "stale" => {
             (None, Some(capture_id.clone()), None)
         }
-        Some((capture_id, state, false, _)) if state == "cancelled" => {
+        Some((capture_id, state, export_started, version_changed))
+            if state == "cancelled" && (!export_started || *version_changed) =>
+        {
             (None, None, Some(capture_id.clone()))
         }
         Some(_) => return Ok(None),
