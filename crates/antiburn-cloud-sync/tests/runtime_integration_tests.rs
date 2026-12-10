@@ -1,8 +1,8 @@
 #![cfg(all(unix, feature = "cloud", debug_assertions))]
 
 use antiburn_cloud_capture::{
-    BuiltinProvider, Candidate, CaptureIdentity, CaptureProvider, CaptureSourceKind,
-    Error as CaptureError, Limits, ProjectSelection, SourceLocator, TransportError,
+    BuiltinProvider, Candidate, CaptureIdentity, CaptureProvider, CaptureSourceKind, CaptureState,
+    Error as CaptureError, Limits, ProjectSelection, QueueEntry, SourceLocator, TransportError,
 };
 use antiburn_cloud_sync::{
     queue::{Delivery, DeliveryState, Queue, QueueError, Service},
@@ -666,6 +666,84 @@ async fn failed_reservation_checkpoint_preserves_the_request_without_dispatch() 
 }
 
 #[tokio::test]
+async fn interrupted_frozen_records_block_without_stopping_other_deliveries() {
+    for cancelled in [false, true] {
+        let server = Loopback::start().await;
+        let service = server.service.clone();
+        let (tree, interrupted, healthy) = tokio::task::spawn_blocking(move || {
+            let tree = Tree::new();
+            let interrupted = tree.pi(&service, "interrupted", 2);
+            let healthy = tree.pi(&service, "healthy", 1);
+            (tree, interrupted, healthy)
+        })
+        .await
+        .unwrap();
+        let queue = Queue::open(tree.db_path()).await.unwrap();
+        queue.enqueue(vec![interrupted]).await.unwrap();
+        let put = server.stall_first_put("interrupted");
+        let (stop, worker) = start(
+            tree.open(queue.clone(), &server.service, providers(), true)
+                .await,
+        );
+        until(&server, async || {
+            server.state.lock().unwrap().in_flight == 1
+        })
+        .await;
+        stop.send(true).unwrap();
+        put.add_permits(1);
+        worker.await.unwrap().unwrap();
+
+        let runtime = tree
+            .open(queue.clone(), &server.service, providers(), true)
+            .await;
+        let directory = tree.spool().join("interrupted");
+        let record = directory.join("record.json");
+        let mut entry: QueueEntry =
+            serde_json::from_slice(&tokio::fs::read(&record).await.unwrap()).unwrap();
+        if cancelled {
+            // Simulate the cancellation record saved before local deletion.
+            entry.state = CaptureState::Cancelled;
+            tokio::fs::write(&record, serde_json::to_vec(&entry).unwrap())
+                .await
+                .unwrap();
+        } else {
+            let confirmed = &entry.server_status.as_ref().unwrap().uploaded_parts;
+            let (key, _) = entry
+                .manifest
+                .as_ref()
+                .unwrap()
+                .chunks()
+                .find(|(key, _)| !confirmed.iter().any(|part| part.key == *key))
+                .unwrap();
+            let part = directory.join(format!("chunk-{}-{:05}.gz", key.stream_id, key.index));
+            let mut bytes = tokio::fs::read(&part).await.unwrap();
+            bytes[0] ^= 1;
+            tokio::fs::write(part, bytes).await.unwrap();
+        }
+        queue.enqueue(vec![healthy]).await.unwrap();
+        let (stop, worker) = start(runtime);
+        until(&server, async || {
+            queue.status("interrupted").await.unwrap().unwrap().state == DeliveryState::Blocked
+                && released(&queue, "healthy").await
+        })
+        .await;
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        assert!(tokio::fs::try_exists(record).await.unwrap());
+        assert!(!released(&queue, "interrupted").await);
+        let state = server.state.lock().unwrap();
+        assert_eq!(
+            state
+                .put_order
+                .iter()
+                .filter(|id| *id == "interrupted")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn verified_receipt_survives_failed_sqlite_commit_and_source_removal() {
     let server = Loopback::start().await;
     let service = server.service.clone();
@@ -694,7 +772,13 @@ async fn verified_receipt_survives_failed_sqlite_commit_and_source_removal() {
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    assert!(matches!(worker.await.unwrap(), Err(RuntimeError::Queue(_))));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("worker did not stop after the receipt checkpoint failed")
+            .unwrap(),
+        Err(RuntimeError::Queue(_))
+    ));
     let local = queue.status("receipt").await.unwrap().unwrap();
     assert_eq!(local.state, DeliveryState::Frozen);
     assert!(local.receipt.is_none());
@@ -792,7 +876,13 @@ async fn a_failed_receipt_checkpoint_drains_the_other_transfer() {
             .is_err()
     );
     drains.add_permits(1);
-    assert!(matches!(worker.await.unwrap(), Err(RuntimeError::Queue(_))));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("worker did not stop after draining the other transfer")
+            .unwrap(),
+        Err(RuntimeError::Queue(_))
+    ));
     let confirmed = queue
         .read(|transaction| {
             transaction

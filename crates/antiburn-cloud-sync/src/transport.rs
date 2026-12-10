@@ -12,8 +12,18 @@ use antiburn_cloud_capture::{
 use async_trait::async_trait;
 use reqwest::{Client, Method, RequestBuilder, Response, Url, header::HeaderMap};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{fs::File, io::Read, sync::Arc, time::Duration};
-use tokio::{io::AsyncReadExt, runtime::Handle};
+use std::{
+    fs::File,
+    io::{self, Read},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, ReadBuf, Take},
+    runtime::Handle,
+};
 use tokio_util::io::ReaderStream;
 
 mod signed;
@@ -662,7 +672,7 @@ impl Transport for HttpTransport {
         file: File,
         check_spool: &dyn Fn() -> Result<(), CaptureError>,
     ) -> Result<(), CaptureError> {
-        let file = tokio::fs::File::from_std(file).take(part.1.compressed_bytes);
+        let file = ExactPartReader::new(tokio::fs::File::from_std(file), part.1.compressed_bytes);
         let stream = ReaderStream::with_capacity(file, 64 * 1024);
         self.put(
             reservation,
@@ -692,6 +702,35 @@ impl Transport for HttpTransport {
         check_spool: &dyn Fn() -> Result<(), CaptureError>,
     ) -> Result<(), CaptureError> {
         self.finalize(reservation, manifest, plan, check_spool)
+    }
+}
+
+/// Stream exactly the saved part length. A local truncation after the hash
+/// check must fail the request instead of reporting a complete body.
+struct ExactPartReader<R> {
+    reader: Take<R>,
+}
+
+impl<R: AsyncRead> ExactPartReader<R> {
+    fn new(reader: R, length: u64) -> Self {
+        Self {
+            reader: reader.take(length),
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for ExactPartReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buffer.filled().len();
+        ready!(Pin::new(&mut self.reader).poll_read(context, buffer))?;
+        if buffer.filled().len() == before && buffer.remaining() != 0 && self.reader.limit() != 0 {
+            return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -875,5 +914,23 @@ fn upload_attempt(headers: &HeaderMap) -> Result<Option<UploadAttempt>, Transpor
                 .map_err(|_| TransportError::Rejected)
         }
         _ => Err(TransportError::Rejected),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn saved_part_reader_rejects_early_eof() {
+        let mut bytes = Vec::new();
+        let mut reader = ExactPartReader::new(io::Cursor::new(b"part"), 4);
+        reader.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"part");
+
+        bytes.clear();
+        let mut reader = ExactPartReader::new(io::Cursor::new(b"part"), 5);
+        let error = reader.read_to_end(&mut bytes).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 }
