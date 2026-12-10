@@ -3,7 +3,6 @@ import fs from "node:fs";
 import { type } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
-import { addAbortSignal } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
   checkInterrupt,
@@ -399,18 +398,37 @@ async function resetMacosFolderAccess(id, signal) {
   for (const service of macosFolderServices) {
     await checkInterrupt(signal);
     checkAppClosed();
-    const result = spawnSync("/usr/bin/tccutil", ["reset", service, id], {
-      encoding: "utf8",
-      timeout: 10_000,
+    const timeout = AbortSignal.timeout(10_000);
+    const child = spawn("/usr/bin/tccutil", ["reset", service, id], {
+      stdio: ["ignore", "ignore", "pipe"],
+      signal: AbortSignal.any([signal, timeout]),
     });
-    if (result.status !== 0) {
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.slice(0, 4096 - stderr.length);
+    });
+    const result = await new Promise((done) => {
+      let error;
+      child.on("error", (failure) => {
+        error = failure;
+      });
+      // Wait for the command to stop even if cancellation emits an error first.
+      child.once("close", (status, terminated) =>
+        done({ status, terminated, error }),
+      );
+    });
+    signal.throwIfAborted();
+    if (result.status !== 0 || result.error) {
       if (
         !result.error &&
-        !result.signal &&
-        /no such bundle identifier/i.test(result.stderr ?? "")
+        !result.terminated &&
+        /no such bundle identifier/i.test(stderr)
       )
         unknownBundles++;
-      const reason = result.error?.code ?? result.signal ?? `exit ${result.status}`;
+      const reason = timeout.aborted
+        ? "ETIMEDOUT"
+        : (result.error?.code ?? result.terminated ?? `exit ${result.status}`);
       failed.push(`${service} (${reason})`);
     }
   }
@@ -551,24 +569,47 @@ function openKeychain(services, signal) {
 }
 
 async function confirmReset(confirmation, signal) {
+  signal.throwIfAborted();
+  const input = process.stdin;
   const expected = Buffer.from(`${confirmation}\n`);
   process.stdout.write(`Type "${confirmation}" to continue: `);
-  let matched = 0;
-  // Only a line feed ends the record. A quoted carriage return is literal input.
-  const input = addAbortSignal(signal, process.stdin);
-  for await (const chunk of input.iterator({ destroyOnReturn: false })) {
-    const newline = chunk.indexOf(0x0a);
-    const part = newline === -1 ? chunk : chunk.subarray(0, newline + 1);
-    if (!part.equals(expected.subarray(matched, matched + part.length)))
-      return false;
-    matched += part.length;
-    if (matched === expected.length) {
-      // The terminal fallback can ask for a second line later.
-      if (part.length < chunk.length) input.unshift(chunk.subarray(part.length));
-      return true;
+  if (input.readableEnded) return false;
+  return new Promise((resolve, reject) => {
+    let matched = 0;
+    function stopReading() {
+      input.off("data", read);
+      input.off("end", cancel);
+      input.off("error", fail);
+      signal.removeEventListener("abort", cancel);
+      // Keep the terminal flowing so input typed before the next prompt is discarded.
     }
-  }
-  return false;
+    function cancel() {
+      stopReading();
+      resolve(false);
+    }
+    function fail(error) {
+      stopReading();
+      reject(error);
+    }
+    function read(chunk) {
+      // Only a line feed ends the record. A quoted carriage return is literal input.
+      const newline = chunk.indexOf(0x0a);
+      const part = newline === -1 ? chunk : chunk.subarray(0, newline + 1);
+      if (!part.equals(expected.subarray(matched, matched + part.length))) {
+        cancel();
+        return;
+      }
+      matched += part.length;
+      if (matched === expected.length) {
+        stopReading();
+        resolve(true);
+      }
+    }
+    input.on("data", read);
+    input.once("end", cancel);
+    input.once("error", fail);
+    signal.addEventListener("abort", cancel, { once: true });
+  });
 }
 
 async function reset(profile, signal) {
