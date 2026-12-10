@@ -42,12 +42,15 @@ pub struct State {
     pub renewals: usize,
     pub refuse_cancel: bool,
     pub cancellations: Vec<String>,
+    pub confirmed_cancellations: Vec<String>,
     pub stalled_finalizations: BTreeMap<String, Arc<Semaphore>>,
     pub finalizations: Vec<String>,
     pub pending_first_finalization: bool,
+    pub lose_next_finalization: bool,
     pub refuse_first_part_grant: bool,
     pub manifests: usize,
     pub lose_first_manifest: bool,
+    pub stalled_manifest: Option<Arc<Semaphore>>,
     pub limit: Option<u64>,
     requests: BTreeMap<String, Capture>,
 }
@@ -255,7 +258,14 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                 .target
                 .strip_prefix("/v1/captures/")
                 .and_then(|target| target.strip_suffix("/finalize"))
-                .and_then(|id| state.stalled_finalizations.remove(id));
+                .and_then(|id| state.stalled_finalizations.remove(id))
+                .or_else(|| {
+                    if request.target.ends_with("/manifest") {
+                        state.stalled_manifest.take()
+                    } else {
+                        None
+                    }
+                });
             (api_request(request, origin, &mut state), release)
         };
         if let Some(release) = release {
@@ -324,6 +334,7 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
         if state.refuse_cancel || capture.finalized {
             return Some(("409 Conflict", Value::Null));
         }
+        state.confirmed_cancellations.push(id.into());
         return Some(("204 No Content", Value::Null));
     }
     let plan = match operation {
@@ -423,6 +434,9 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
             state.finalizations.push(id.into());
             capture.finalized = !std::mem::take(&mut state.pending_first_finalization)
                 && (!state.defer_first_finalization || state.finalizations.len() > 1);
+            if std::mem::take(&mut state.lose_next_finalization) {
+                return None;
+            }
             Some((
                 "202 Accepted",
                 json!({

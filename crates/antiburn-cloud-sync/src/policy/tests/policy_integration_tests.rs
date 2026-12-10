@@ -35,6 +35,14 @@ fn restart_keeps_an_interrupted_read_as_the_first_possible_observation() {
     let restored =
         PolicyStore::record_activity(&tx, &next, "future", START + 1, START + 3).unwrap();
     assert!(!restored.verified_at(START + 3));
+    PolicyStore::finish_observation(&tx, &next).unwrap();
+    let later = PolicyStore::begin_observation_at(&tx, "source", START + 10)
+        .unwrap()
+        .unwrap();
+    let later_future =
+        PolicyStore::record_activity(&tx, &later, "later-future", START + 9, START + 10).unwrap();
+    assert_eq!(later_future.first_read_at_ms, START);
+    assert!(!later_future.verified_at(START + 10));
 }
 
 fn workspace(id: &str) -> Workspace {

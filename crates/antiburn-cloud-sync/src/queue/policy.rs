@@ -196,27 +196,109 @@ impl DispatchGuard {
         }
     }
 
-    /// Limit renewal for one service attempt. The runtime owns finalization replay.
-    pub(crate) fn permit_renewal(
+    /// Commit possible manifest dispatch after authorization and before the
+    /// first poll. Admission checks the queue again after this commit. A stop
+    /// between this commit and the first poll or a proved-unsent refund leaves
+    /// delivery uncertain. Committing after the poll could lose a real send.
+    pub(crate) fn mark_manifest_dispatch(
         &self,
         delivery: &Delivery,
-        attempt: Option<&str>,
+    ) -> std::result::Result<bool, TransportError> {
+        let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| TransportError::Offline)?;
+        self.check_owner()?;
+        self.check_in(&tx, delivery)?;
+        let was_unsent =
+            Queue::mark_manifest_dispatch_in(&tx, delivery).map_err(|_| TransportError::Offline)?;
+        tx.commit().map_err(|_| TransportError::Offline)?;
+        Ok(was_unsent)
+    }
+
+    /// Restore prior proof after a pre-poll denial. Revocation does not prevent
+    /// this update because the exclusive spool claim still covers the capture.
+    pub(crate) fn restore_unsent_manifest(
+        &self,
+        delivery: &Delivery,
     ) -> std::result::Result<(), TransportError> {
         let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| TransportError::Offline)?;
         self.check_owner()?;
+        Queue::restore_unsent_manifest_in(&tx, delivery).map_err(|_| TransportError::Offline)?;
+        tx.commit().map_err(|_| TransportError::Offline)
+    }
+
+    /// Charge one renewal before dispatch and return the previous send time.
+    /// Keep the charge if a request may have reached the service.
+    pub(crate) fn permit_renewal(
+        &self,
+        delivery: &Delivery,
+        attempt: Option<&str>,
+    ) -> std::result::Result<Option<i64>, TransportError> {
+        let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| TransportError::Offline)?;
+        self.check_owner()?;
+        let id = &delivery.identity.capture_id;
+        let attempt = attempt.unwrap_or("legacy");
+        let previous_send = tx
+            .query_row(
+                "SELECT last_sent_at_ms FROM sync_transfer_replays
+                 WHERE capture_id = ?1 AND attempt = ?2 AND operation = 'renew'",
+                params![id, attempt],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| TransportError::Offline)?;
         let changed = tx.execute(
             "INSERT INTO sync_transfer_replays (capture_id, attempt, operation, sent, last_sent_at_ms)
              VALUES (?1, ?2, 'renew', 1, ?3)
              ON CONFLICT (capture_id, attempt, operation) DO UPDATE
              SET sent = sent + 1, last_sent_at_ms = excluded.last_sent_at_ms
              WHERE sent < 8",
-            params![delivery.identity.capture_id, attempt.unwrap_or("legacy"), super::now_ms()],
+            params![id, attempt, super::now_ms()],
         ).map_err(|_| TransportError::Offline)?;
         if changed == 0 {
             return Err(TransportError::Backpressure);
+        }
+        tx.commit().map_err(|_| TransportError::Offline)?;
+        Ok(previous_send)
+    }
+
+    /// Restore the prior allowance only if the adapter did not poll the renewal.
+    /// The adapter still holds its exclusive claim on the capture.
+    pub(crate) fn refund_renewal(
+        &self,
+        delivery: &Delivery,
+        attempt: Option<&str>,
+        previous_send: Option<i64>,
+    ) -> std::result::Result<(), TransportError> {
+        let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| TransportError::Offline)?;
+        self.check_owner()?;
+        let id = &delivery.identity.capture_id;
+        let attempt = attempt.unwrap_or("legacy");
+        let changed = match previous_send {
+            Some(previous_send) => tx.execute(
+                "UPDATE sync_transfer_replays SET sent = sent - 1, last_sent_at_ms = ?3
+                 WHERE capture_id = ?1 AND attempt = ?2 AND operation = 'renew' AND sent > 1",
+                params![id, attempt, previous_send],
+            ),
+            None => tx.execute(
+                "DELETE FROM sync_transfer_replays
+                 WHERE capture_id = ?1 AND attempt = ?2 AND operation = 'renew' AND sent = 1",
+                params![id, attempt],
+            ),
+        }
+        .map_err(|_| TransportError::Offline)?;
+        if changed != 1 {
+            return Err(TransportError::Offline);
         }
         tx.commit().map_err(|_| TransportError::Offline)
     }
@@ -378,6 +460,19 @@ fn approval_scopes(policy: &PolicySnapshot) -> std::collections::BTreeSet<&str> 
         .collect()
 }
 
+/// At worker startup, fence deliveries that an older build kept active on
+/// authority that cannot support their saved export path.
+pub(super) fn fence_legacy_export_routes(tx: &Transaction<'_>) -> Result<()> {
+    let mut statement = tx.prepare("SELECT owner FROM cloud_policy_account")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let owner = serde_json::from_str(&key)?;
+        fence_revoked(tx, &owner, &PolicyStore::load(tx, &owner)?)?;
+    }
+    Ok(())
+}
+
 /// Fence rows before the policy revision commits. Page by immutable capture ID
 /// to keep memory bounded while snapshots already held by the worker finish.
 fn fence_revoked(tx: &Transaction<'_>, owner: &PolicyOwner, policy: &PolicySnapshot) -> Result<()> {
@@ -448,12 +543,19 @@ fn permission(
     delivery: &Delivery,
     evidence: &SourceEvidence,
 ) -> RetryPermission {
+    let pinned_pi = delivery.approved_folders.is_empty();
+    if pinned_pi && delivery.locator.format != antiburn_cloud_capture::CaptureSourceKind::PiJsonl {
+        return RetryPermission::Revoked;
+    }
+    // Older selections saved routes that their export did not check. Apply
+    // the same route limit before they can start another content request.
+    let evidence = super::observations::export_evidence(evidence, pinned_pi);
     let workspace = Workspace {
         owner: owner(delivery),
         id: delivery.identity.destination_id.clone(),
         membership_generation: delivery.membership_generation.clone(),
     };
-    retry_permission(policy, &workspace, evidence, &delivery.approval_ids, true)
+    retry_permission(policy, &workspace, &evidence, &delivery.approval_ids, true)
 }
 
 #[cfg(all(test, unix))]

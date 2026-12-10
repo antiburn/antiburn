@@ -92,40 +92,45 @@ async fn observe(
         .await
         .unwrap()
         .unwrap();
-    let limits = Limits::default();
-    let candidate = provider(delivery.locator.format)
-        .reopen(&delivery.locator, &limits)
-        .unwrap();
-    let mut candidate = ProjectSelection::new(delivery.approved_folders.clone())
-        .unwrap()
-        .admit(&candidate)
-        .unwrap()
-        .unwrap();
-    let ActivityEvidence::Verified {
-        latest_unix_millis,
-        fingerprint,
-    } = candidate.activity_evidence(&limits).unwrap()
-    else {
-        panic!("expected owned Pi activity")
-    };
-    SourceObservation {
-        fence,
-        source_id: delivery.identity.source_id.clone(),
-        locator: delivery.locator.clone(),
-        source_version: candidate.capture_version(&limits).unwrap(),
-        evidence: SourceEvidence {
-            source_scope: SCOPE.into(),
-            read_at_ms,
-            activity: Some(Activity {
-                id: fingerprint,
-                unix_millis: latest_unix_millis,
-                first_read_at_ms: 0,
-            }),
-            routes,
-            routes_complete: true,
-        },
-        capture_folders: delivery.approved_folders.clone(),
-    }
+    let delivery = delivery.clone();
+    tokio::task::spawn_blocking(move || {
+        let limits = Limits::default();
+        let candidate = provider(delivery.locator.format)
+            .reopen(&delivery.locator, &limits)
+            .unwrap();
+        let mut candidate = ProjectSelection::new(delivery.approved_folders.clone())
+            .unwrap()
+            .admit(&candidate)
+            .unwrap()
+            .unwrap();
+        let ActivityEvidence::Verified {
+            latest_unix_millis,
+            fingerprint,
+        } = candidate.activity_evidence(&limits).unwrap()
+        else {
+            panic!("expected owned Pi activity")
+        };
+        SourceObservation {
+            fence,
+            source_id: delivery.identity.source_id,
+            locator: delivery.locator,
+            source_version: candidate.capture_version(&limits).unwrap(),
+            evidence: SourceEvidence {
+                source_scope: SCOPE.into(),
+                read_at_ms,
+                activity: Some(Activity {
+                    id: fingerprint,
+                    unix_millis: latest_unix_millis,
+                    first_read_at_ms: 0,
+                }),
+                routes,
+                routes_complete: true,
+            },
+            capture_folders: delivery.approved_folders,
+        }
+    })
+    .await
+    .unwrap()
 }
 
 fn page(
@@ -164,19 +169,21 @@ async fn save(
         .revision
 }
 
-fn selected(tree: &Tree) -> (String, Delivery) {
-    let connection = rusqlite::Connection::open(tree.db_path()).unwrap();
-    connection
-        .query_row(
-            "SELECT capture_id, selection FROM sync_deliveries ORDER BY capture_id LIMIT 1",
-            [],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    serde_json::from_slice::<Delivery>(&row.get::<_, Vec<u8>>(1)?).unwrap(),
-                ))
-            },
-        )
+async fn selected(queue: &Queue) -> (String, Delivery) {
+    queue
+        .read(|transaction| {
+            Ok::<_, QueueError>(transaction.query_row(
+                "SELECT capture_id, selection FROM sync_deliveries ORDER BY capture_id LIMIT 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        serde_json::from_slice::<Delivery>(&row.get::<_, Vec<u8>>(1)?).unwrap(),
+                    ))
+                },
+            )?)
+        })
+        .await
         .unwrap()
 }
 
@@ -201,7 +208,7 @@ async fn recorded_pi_origin_qualifies_after_the_checkout_is_deleted() {
             "message": {"role": "toolResult", "toolName": "bash", "toolCallId": "remote", "isError": false,
                 "content": [{"type": "text", "text": format!("origin\t{url} (fetch)\n")}]}}),
     ].iter().map(|entry| format!("{entry}\n")).collect::<String>();
-    fs::write(&path, &journal).unwrap();
+    tokio::fs::write(&path, &journal).await.unwrap();
     let locator = locator(CaptureSourceKind::PiJsonl, path.clone(), "session", SCOPE);
     let source = tree.delivery(&server.service, "origin", 1, locator);
     let candidate = provider(source.locator.format)
@@ -237,7 +244,7 @@ async fn recorded_pi_origin_qualifies_after_the_checkout_is_deleted() {
     )
     .await;
     observation.capture_folders.clear();
-    fs::remove_dir(&tree.project).unwrap();
+    tokio::fs::remove_dir(&tree.project).await.unwrap();
     assert_eq!(
         queue
             .submit_source_page(page(&owner, revision, 0, observation))
@@ -246,7 +253,7 @@ async fn recorded_pi_origin_qualifies_after_the_checkout_is_deleted() {
             .new_deliveries,
         1
     );
-    let (capture_id, delivery) = selected(&tree);
+    let (capture_id, delivery) = selected(&queue).await;
     assert!(delivery.approved_folders.is_empty());
     let (stop, worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
@@ -263,7 +270,7 @@ async fn recorded_pi_origin_qualifies_after_the_checkout_is_deleted() {
         .receipt
         .unwrap();
     assert_eq!(receipt.status.identity, delivery.identity);
-    assert_eq!(fs::read_to_string(path).unwrap(), journal);
+    assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), journal);
 }
 
 #[tokio::test]
@@ -398,11 +405,14 @@ async fn current_cwd_grants_refresh_unsent_versions_but_origin_only_does_not_dis
         .submit_source_page(page(&owner, revision, 1, first))
         .await
         .unwrap();
-    let (capture_id, original) = selected(&tree);
-    let text = fs::read_to_string(&source.locator.location)
+    let (capture_id, original) = selected(&queue).await;
+    let text = tokio::fs::read_to_string(&source.locator.location)
+        .await
         .unwrap()
         .replace("Synthetic native title", "Changed title");
-    fs::write(&source.locator.location, text).unwrap();
+    tokio::fs::write(&source.locator.location, text)
+        .await
+        .unwrap();
     let updated = observe(&queue, &owner, &source, READ_AT + 2, vec![cwd("a")]).await;
     assert_eq!(
         queue
@@ -412,17 +422,20 @@ async fn current_cwd_grants_refresh_unsent_versions_but_origin_only_does_not_dis
             .new_deliveries,
         0
     );
-    let (same_id, current) = selected(&tree);
+    let (same_id, current) = selected(&queue).await;
     assert_eq!(same_id, capture_id);
     assert_ne!(current.source_version, original.source_version);
     assert_eq!(current.activity_key, original.activity_key);
 
-    rusqlite::Connection::open(tree.db_path())
-        .unwrap()
-        .execute(
-            "UPDATE sync_deliveries SET state = 'stale' WHERE capture_id = ?1",
-            [&same_id],
-        )
+    queue
+        .write(move |transaction| {
+            transaction.execute(
+                "UPDATE sync_deliveries SET state = 'stale' WHERE capture_id = ?1",
+                [capture_id],
+            )?;
+            Ok::<_, QueueError>(())
+        })
+        .await
         .unwrap();
     let unchanged = observe(&queue, &owner, &source, READ_AT + 3, vec![cwd("a")]).await;
     assert_eq!(
@@ -434,10 +447,13 @@ async fn current_cwd_grants_refresh_unsent_versions_but_origin_only_does_not_dis
         0
     );
 
-    let text = fs::read_to_string(&source.locator.location)
+    let text = tokio::fs::read_to_string(&source.locator.location)
+        .await
         .unwrap()
         .replace("Changed title", "Another title");
-    fs::write(&source.locator.location, text).unwrap();
+    tokio::fs::write(&source.locator.location, text)
+        .await
+        .unwrap();
     let updated = observe(&queue, &owner, &source, READ_AT + 4, vec![cwd("a")]).await;
     assert_eq!(
         queue
@@ -447,7 +463,7 @@ async fn current_cwd_grants_refresh_unsent_versions_but_origin_only_does_not_dis
             .new_deliveries,
         1
     );
-    let (replacement_id, replacement) = selected(&tree);
+    let (replacement_id, replacement) = selected(&queue).await;
     assert_ne!(replacement_id, same_id);
     assert_ne!(replacement.source_version, current.source_version);
     assert_eq!(replacement.activity_key, current.activity_key);
@@ -501,7 +517,7 @@ async fn paused_account_yields_both_lanes_and_resumes_the_same_deliveries() {
         .submit_source_page(page(&owner, revision, 0, observation))
         .await
         .unwrap();
-    let (frozen_id, _) = selected(&tree);
+    let (frozen_id, _) = selected(&queue).await;
     let gate = server.stall_first_put(&frozen_id);
     let runtime = Runtime::open(
         queue.clone(),
@@ -610,7 +626,7 @@ async fn revocation_reconciles_the_original_id_and_releases_only_after_cancellat
         .submit_source_page(page(&owner, revision, 0, observation))
         .await
         .unwrap();
-    let (capture_id, _) = selected(&tree);
+    let (capture_id, _) = selected(&queue).await;
     let gate = server.stall_first_put(&capture_id);
     server.state.lock().unwrap().refuse_cancel = true;
     let runtime = Runtime::open(
@@ -643,28 +659,47 @@ async fn revocation_reconciles_the_original_id_and_releases_only_after_cancellat
         .unwrap();
     assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
     gate.add_permits(1);
-    until(async || !server.state.lock().unwrap().cancellations.is_empty()).await;
+    until_checked(&server, async || {
+        !server.state.lock().unwrap().cancellations.is_empty()
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
     assert_eq!(
         queue.status(&capture_id).await.unwrap().unwrap().state,
         DeliveryState::Revoked
     );
-    assert!(
-        tree.spool()
-            .join(&capture_id)
-            .join("chunk-transcript-00000.gz")
-            .exists()
-    );
+    let chunk = tree
+        .spool()
+        .join(&capture_id)
+        .join("chunk-transcript-00000.gz");
+    assert!(tokio::fs::try_exists(chunk).await.unwrap());
     server.state.lock().unwrap().refuse_cancel = false;
+    let runtime = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        Providers::new(),
+        factory(&server),
+    )
+    .await
+    .unwrap();
+    let (stop, worker) = start(runtime);
     until(async || released(&queue, &capture_id).await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     let status = queue.status(&capture_id).await.unwrap().unwrap();
     assert_eq!(status.state, DeliveryState::Cancelled);
     assert!(status.receipt.is_none());
-    assert!(!tree.spool().join(&capture_id).exists());
+    assert!(
+        !tokio::fs::try_exists(tree.spool().join(&capture_id))
+            .await
+            .unwrap()
+    );
     let state = server.state.lock().unwrap();
     assert_eq!(state.put_order, std::slice::from_ref(&capture_id));
     assert!(state.cancellations.iter().all(|id| id == &capture_id));
+    assert_eq!(state.confirmed_cancellations, [capture_id]);
 }
 
 #[tokio::test]
@@ -681,8 +716,10 @@ async fn a_replaced_spool_cannot_acquire_the_database_owner_or_restart() {
     )
     .await
     .unwrap();
-    fs::rename(tree.spool(), tree.root.join("original-spool")).unwrap();
-    fs::create_dir(tree.spool()).unwrap();
+    tokio::fs::rename(tree.spool(), tree.root.join("original-spool"))
+        .await
+        .unwrap();
+    tokio::fs::create_dir(tree.spool()).await.unwrap();
     let duplicate = Runtime::open(
         queue.clone(),
         tree.spool(),
@@ -726,54 +763,71 @@ async fn interrupted_export_with_staged_bytes_cancels_before_release() {
     until(async || !server.state.lock().unwrap().reserves.is_empty()).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
-    let record = tree.spool().join("interrupted/record.json");
-    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
-    saved["reservation_id"] = serde_json::json!("synthetic-reservation");
-    fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
-    let staged = tree.spool().join("interrupted/chunk-transcript-00000.gz");
-    use std::io::Write as _;
-    fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&staged)
-        .unwrap()
-        .write_all(b"synthetic staged bytes")
-        .unwrap();
-    let original: antiburn_cloud_capture::QueueEntry = serde_json::from_value(saved).unwrap();
-    let mut partial = serde_json::to_vec(&original).unwrap();
-    partial.truncate(partial.len() - 8);
-    let temporary = record.with_file_name("record.next");
-    fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&temporary)
-        .unwrap()
-        .write_all(&partial)
-        .unwrap();
+    let spool = tree.spool();
+    let (staged, temporary) = tokio::task::spawn_blocking(move || {
+        use std::io::Write as _;
+        let record = spool.join("interrupted/record.json");
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        saved["reservation_id"] = serde_json::json!("synthetic-reservation");
+        fs::write(&record, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let staged = spool.join("interrupted/chunk-transcript-00000.gz");
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&staged)
+            .unwrap()
+            .write_all(b"synthetic staged bytes")
+            .unwrap();
+        let original: antiburn_cloud_capture::QueueEntry = serde_json::from_value(saved).unwrap();
+        let mut partial = serde_json::to_vec(&original).unwrap();
+        partial.truncate(partial.len() - 8);
+        let temporary = record.with_file_name("record.next");
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temporary)
+            .unwrap()
+            .write_all(&partial)
+            .unwrap();
+        (staged, temporary)
+    })
+    .await
+    .unwrap();
     server.state.lock().unwrap().refuse_cancel = true;
     let (stop, worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(async || !server.state.lock().unwrap().cancellations.is_empty()).await;
+    until_checked(&server, async || {
+        !server.state.lock().unwrap().cancellations.is_empty()
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
     assert_eq!(
         queue.status("interrupted").await.unwrap().unwrap().state,
         DeliveryState::RecoveryRequired
     );
-    assert!(staged.exists());
-    assert!(temporary.exists());
+    assert!(tokio::fs::try_exists(&staged).await.unwrap());
+    assert!(tokio::fs::try_exists(&temporary).await.unwrap());
     server.state.lock().unwrap().refuse_cancel = false;
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, Providers::new(), true)
+            .await,
+    );
     until(async || released(&queue, "interrupted").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
-    assert!(!staged.exists());
-    assert!(!temporary.exists());
+    assert!(!tokio::fs::try_exists(staged).await.unwrap());
+    assert!(!tokio::fs::try_exists(temporary).await.unwrap());
     let state = server.state.lock().unwrap();
     assert_eq!(state.reserves.len(), 1);
     assert!(state.put_order.is_empty());
     assert!(state.cancellations.iter().all(|id| id == "interrupted"));
+    assert_eq!(state.confirmed_cancellations, ["interrupted"]);
 }
 
 #[tokio::test]
@@ -795,7 +849,7 @@ async fn late_integrity_receipt_wins_over_revocation_for_the_original_capture() 
         .submit_source_page(page(&owner, revision, 0, observation))
         .await
         .unwrap();
-    let (capture_id, original) = selected(&tree);
+    let (capture_id, original) = selected(&queue).await;
     let reply = Arc::new(Semaphore::new(0));
     server
         .state
@@ -844,7 +898,12 @@ async fn late_integrity_receipt_wins_over_revocation_for_the_original_capture() 
 async fn revoked_job_with_lost_manifest_reply_keeps_its_bytes_without_guessing_a_plan() {
     let tree = Tree::new();
     let server = Loopback::start().await;
-    server.state.lock().unwrap().lose_first_manifest = true;
+    let manifest_reply = Arc::new(Semaphore::new(0));
+    {
+        let mut state = server.state.lock().unwrap();
+        state.lose_first_manifest = true;
+        state.stalled_manifest = Some(manifest_reply.clone());
+    }
     let owner = policy_owner(&server);
     let queue = Queue::open(tree.db_path()).await.unwrap();
     let source = tree.pi(&server.service, SCOPE, 1);
@@ -860,7 +919,7 @@ async fn revoked_job_with_lost_manifest_reply_keeps_its_bytes_without_guessing_a
         .submit_source_page(page(&owner, revision, 0, observation))
         .await
         .unwrap();
-    let (capture_id, _) = selected(&tree);
+    let (capture_id, _) = selected(&queue).await;
     let worker = Runtime::open(
         queue.clone(),
         tree.spool(),
@@ -871,20 +930,16 @@ async fn revoked_job_with_lost_manifest_reply_keeps_its_bytes_without_guessing_a
     .await
     .unwrap();
     let (stop, worker) = start(worker);
-    let failed = || {
-        rusqlite::Connection::open(tree.db_path())
-            .unwrap()
-            .query_row(
-                "SELECT failures FROM sync_deliveries WHERE capture_id = ?1",
-                [&capture_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap()
-    };
-    until(async || failed() > 0).await;
-    assert_eq!(server.state.lock().unwrap().manifests, 1);
+    until_checked(&server, async || {
+        server.state.lock().unwrap().manifests == 1
+    })
+    .await;
     save(&queue, &owner, revision, BTreeMap::new()).await;
-    until(async || failed() > 1).await;
+    manifest_reply.add_permits(1);
+    until_checked(&server, async || {
+        test_failures(&queue, &capture_id).await > 1
+    })
+    .await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     assert_eq!(
@@ -918,10 +973,11 @@ async fn worker_stops_checkpointing_when_the_database_owner_name_disappears() {
             .await,
     );
     until(async || server.state.lock().unwrap().in_flight == 1).await;
-    fs::rename(
+    tokio::fs::rename(
         tree.root.join("cloud.sqlite.owner"),
         tree.root.join("replaced.owner"),
     )
+    .await
     .unwrap();
     release.add_permits(1);
     assert!(matches!(

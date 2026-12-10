@@ -101,7 +101,26 @@ impl PolicyStore {
     pub fn coverage(
         tx: &Transaction<'_>,
         owner: &PolicyOwner,
-        mut inventory: Coverage,
+        inventory: Coverage,
+    ) -> Result<Coverage> {
+        Self::merge_coverage(tx, owner, inventory, true)
+    }
+
+    /// Include current approval scan results in queue coverage. The queue's
+    /// inventory and source cursors supply coverage when no scan was recorded.
+    pub(crate) fn merge_recorded_coverage(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+        coverage: Coverage,
+    ) -> Result<Coverage> {
+        Self::merge_coverage(tx, owner, coverage, false)
+    }
+
+    fn merge_coverage(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+        mut coverage: Coverage,
+        require_results: bool,
     ) -> Result<Coverage> {
         let mut select = tx.prepare(
             "SELECT c.coverage
@@ -114,14 +133,14 @@ impl PolicyStore {
         let mut rows = select.query([encode(owner)?])?;
         while let Some(row) = rows.next()? {
             let Some(saved): Option<String> = row.get(0)? else {
-                inventory.discovering = true;
+                coverage.discovering |= require_results;
                 continue;
             };
             let approval: Coverage = decode(saved)?;
-            inventory.discovering |= approval.discovering;
-            inventory.gaps.extend(approval.gaps);
+            coverage.discovering |= approval.discovering;
+            coverage.gaps.extend(approval.gaps);
         }
-        Ok(inventory)
+        Ok(coverage)
     }
 
     /// Acquire and commit this token before reading activity evidence for a
@@ -198,8 +217,9 @@ impl PolicyStore {
         if id.is_empty() {
             return Err(PolicyError::InvalidActivity);
         }
-        // The interrupted reader did not save the fingerprint. A source
-        // rewrite can hide that fingerprint on one read and restore it later.
+        // The interrupted reader did not save the fingerprint. A rewrite
+        // can hide it during a complete read and restore it later. The
+        // event time can be later than the restart, so it cannot end the bound.
         let interrupted_before: Option<i64> = tx.query_row(
             "SELECT interrupted_before_ms FROM cloud_policy_observation_timing WHERE source_key = ?1",
             [&fence.source_key],
@@ -224,6 +244,21 @@ impl PolicyStore {
             unix_millis,
             first_read_at_ms,
         })
+    }
+
+    /// An immutable fingerprint conflict already has a saved read boundary.
+    pub(crate) fn has_recorded_activity(
+        tx: &Transaction<'_>,
+        fence: &ObservationFence,
+        id: &str,
+    ) -> Result<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM cloud_policy_activity WHERE source_key = ?1 AND activity_id = ?2
+             )",
+            params![fence.source_key, id],
+            |row| row.get(0),
+        )?)
     }
 
     /// Release the current source token after saving its observation or read

@@ -290,7 +290,7 @@ fn write_and_edit_require_an_exact_success_and_keep_consent_separate() {
         call(
             "write",
             "write",
-            json!({"path": "src/lib.rs", "content": "é😀"}),
+            json!({"path": "./src/lib.rs", "content": "é😀"}),
         ),
         call(
             "edit",
@@ -301,6 +301,16 @@ fn write_and_edit_require_an_exact_success_and_keep_consent_separate() {
             "write",
             "escape",
             json!({"path": "../escape.rs", "content": "a"}),
+        ),
+        call(
+            "write",
+            "rooted-write",
+            json!({"path": ".//child/write.rs", "content": "a"}),
+        ),
+        call(
+            "edit",
+            "rooted-edit",
+            json!({"path": ".//child/edit.rs", "edits": [{"oldText": "a", "newText": "b"}]}),
         ),
         call(
             "write",
@@ -322,7 +332,7 @@ fn write_and_edit_require_an_exact_success_and_keep_consent_separate() {
         "write",
         "write",
         true,
-        "Successfully wrote 3 bytes to src/lib.rs",
+        "Successfully wrote 3 bytes to ./src/lib.rs",
         Value::Null,
     );
     journal.result(
@@ -341,6 +351,20 @@ fn write_and_edit_require_an_exact_success_and_keep_consent_separate() {
         true,
         "Successfully wrote 1 bytes to ../escape.rs",
         Value::Null,
+    );
+    journal.result(
+        "write",
+        "rooted-write",
+        true,
+        "Successfully wrote 1 bytes to .//child/write.rs",
+        Value::Null,
+    );
+    journal.result(
+        "edit",
+        "rooted-edit",
+        true,
+        "Successfully replaced 1 block(s) in .//child/edit.rs.",
+        json!({"diff": "synthetic"}),
     );
     journal.result(
         "write",

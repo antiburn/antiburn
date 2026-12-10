@@ -221,10 +221,13 @@ impl Spool {
 
     /// Check a published preparation with a temporary record. It can only
     /// reconcile or release after confirmed cancellation, never export again.
+    /// Only terminal acknowledgment can accept an exact cancelled record
+    /// written before a reservation was known.
     pub(super) fn check_preparation_write(
         &self,
         directory: &Directory,
         entry: &QueueEntry,
+        confirmed_cancelled: bool,
     ) -> Result<()> {
         if entry.state != CaptureState::Preparing {
             return Err(Error::InterruptedCapture);
@@ -236,6 +239,13 @@ impl Spool {
             return Err(Error::CorruptSpool);
         }
         match serde_json::from_slice::<QueueEntry>(&bytes) {
+            Ok(next) if confirmed_cancelled && next.state == CaptureState::Cancelled => {
+                let mut cancelled = entry.clone();
+                cancelled.state = CaptureState::Cancelled;
+                if bytes != encode_bounded(&cancelled, RECORD_BYTES)? {
+                    return Err(Error::CorruptSpool);
+                }
+            }
             Ok(next)
                 if next.identity == entry.identity
                     && next.reservation_request == entry.reservation_request
@@ -300,7 +310,7 @@ impl Spool {
         };
         self.recover_entry(directory, entry, checked_at.max(SystemTime::now()))?;
         lock_state(&self.damaged_entries)?.remove(&entry.identity.capture_id);
-        Ok(entry.state != CaptureState::Cancelled)
+        Ok(self.require_named_root || entry.state != CaptureState::Cancelled)
     }
 
     fn recover_entry(

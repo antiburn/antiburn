@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use reqwest::{Client, Method, RequestBuilder, Response, Url, header::HeaderMap};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
+    cell::Cell,
     fs::File,
     future::{Future, poll_fn},
     io::{self, Read},
@@ -169,6 +170,7 @@ impl TransportFactory for HttpTransportFactory {
             latest_attempt: None,
             finalization_intent: false,
             retry_wait: None,
+            finalization_started: Cell::new(false),
         })
     }
 
@@ -205,6 +207,14 @@ impl TransportFactory for HttpTransportFactory {
     fn retry_wait(&self, transport: &HttpTransport) -> Option<RetryWait> {
         transport.retry_wait
     }
+
+    fn tracks_manifest_dispatch(&self) -> bool {
+        true
+    }
+
+    fn finalization_never_started(&self, transport: &HttpTransport) -> bool {
+        !transport.finalization_started.get()
+    }
 }
 
 /// Bridge the capture library's synchronous checkpoint API to Tokio HTTP.
@@ -221,6 +231,7 @@ pub struct HttpTransport {
     latest_attempt: Option<UploadAttempt>,
     finalization_intent: bool,
     retry_wait: Option<RetryWait>,
+    finalization_started: Cell<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -352,18 +363,44 @@ impl HttpTransport {
         self.dispatch.check(&self.delivery)?;
         let RequestAuthorization { bearer, fence } = self.authorize(operation)?;
         request = request.bearer_auth(bearer);
-        if matches!(route, Route::Renew) {
-            self.dispatch.permit_renewal(
-                &self.delivery,
-                self.known_attempt
-                    .as_ref()
-                    .map(|attempt| attempt.id.as_str()),
-            )?;
+        let restore_manifest_if_unsent = if route == Route::Manifest {
+            check_spool()?;
+            self.dispatch.mark_manifest_dispatch(&self.delivery)?
+        } else {
+            false
+        };
+        let renewal_attempt = self
+            .known_attempt
+            .as_ref()
+            .map(|attempt| attempt.id.as_str());
+        let renewal = if route == Route::Renew {
+            Some(
+                self.dispatch
+                    .permit_renewal(&self.delivery, renewal_attempt)?,
+            )
+        } else {
+            None
+        };
+        let request_started = Cell::new(false);
+        let started_flag = match route {
+            Route::Renew | Route::Manifest => Some(&request_started),
+            Route::Finalize => Some(&self.finalization_started),
+            _ => None,
+        };
+        let response = self.send(request, fence.as_ref(), check_spool, started_flag);
+        if restore_manifest_if_unsent && !request_started.get() {
+            check_spool()?;
+            self.dispatch.restore_unsent_manifest(&self.delivery)?;
         }
-        let response = self.send(request, fence.as_ref(), check_spool)?;
+        if let Some(previous_send) = renewal
+            && !request_started.get()
+        {
+            self.dispatch
+                .refund_renewal(&self.delivery, renewal_attempt, previous_send)?;
+        }
         let response = self
             .runtime
-            .block_on(read_api(response, route, &mut self.retry_wait))?;
+            .block_on(read_api(response?, route, &mut self.retry_wait))?;
         self.dispatch.check_owner()?;
         Ok(response)
     }
@@ -375,6 +412,7 @@ impl HttpTransport {
         request: RequestBuilder,
         fence: &dyn RequestFence,
         check_spool: &dyn Fn() -> Result<(), E>,
+        started_flag: Option<&Cell<bool>>,
     ) -> Result<Response, E> {
         self.runtime.block_on(async {
             let mut response = pin!(async move { request.send().await });
@@ -385,7 +423,12 @@ impl HttpTransport {
                 } else {
                     match self.dispatch.admit(&self.delivery, || {
                         check_spool()?;
-                        Ok(poll_admitted(fence, || response.as_mut().poll(context))?)
+                        Ok(poll_admitted(fence, || {
+                            if let Some(flag) = started_flag {
+                                flag.set(true);
+                            }
+                            response.as_mut().poll(context)
+                        })?)
                     }) {
                         Ok(progress) => {
                             started = true;
@@ -582,7 +625,7 @@ impl HttpTransport {
             )
             .headers(headers)
             .body(reqwest::Body::wrap_stream(stream));
-        let response = self.send(request, fence.as_ref(), check_spool)?;
+        let response = self.send(request, fence.as_ref(), check_spool, None)?;
         self.dispatch.check_owner()?;
         if !response.status().is_success() {
             return Err(TransportError::Offline.into());

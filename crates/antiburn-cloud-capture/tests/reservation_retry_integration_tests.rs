@@ -449,8 +449,79 @@ fn export_does_not_reuse_a_repaired_cancelled_record() {
 
     let mut recovery = spool.claim_saved(fixture.identity).unwrap();
     assert!(!recovery.is_absent().unwrap());
+    assert_eq!(recovery.entry().unwrap(), Some(cancelled));
     recovery.acknowledge_cancelled().unwrap();
     assert!(recovery.is_absent().unwrap());
+}
+
+#[test]
+fn confirmed_cancellation_recovers_an_exact_write_without_a_reservation() {
+    let mut fixture = Fixture::new(Some(TransportError::Offline));
+    let record = fixture.record();
+    fixture.transport.exact_request_record = Some(record.clone());
+    assert!(fixture.capture().is_err());
+    let mut cancelled: QueueEntry = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert!(cancelled.reservation_id.is_none());
+    cancelled.state = CaptureState::Cancelled;
+    let next = record.with_file_name("record.next");
+    let mut wrong = cancelled.clone();
+    wrong.reservation_id = Some("other-reservation".into());
+    fs::write(&next, serde_json::to_vec(&wrong).unwrap()).unwrap();
+    fs::set_permissions(&next, fs::Permissions::from_mode(0o600)).unwrap();
+    drop(fixture.spool);
+
+    let spool = ConcurrentSpool::open(&fixture.path, Limits::default()).unwrap();
+    let mut claim = spool.claim_saved(fixture.identity).unwrap();
+    assert!(matches!(
+        claim.acknowledge_cancelled(),
+        Err(Error::CorruptSpool)
+    ));
+    assert!(record.exists());
+    assert!(next.exists());
+
+    fs::write(&next, serde_json::to_vec(&cancelled).unwrap()).unwrap();
+    assert!(matches!(claim.entry(), Err(Error::CorruptSpool)));
+    claim.acknowledge_cancelled().unwrap();
+    assert!(claim.is_absent().unwrap());
+}
+
+#[test]
+fn unsent_discard_requires_an_empty_preparation_with_the_same_identity() {
+    let mut fixture = Fixture::new(Some(TransportError::Offline));
+    let record = fixture.record();
+    fixture.transport.exact_request_record = Some(record.clone());
+    assert!(fixture.capture().is_err());
+    let preparation: QueueEntry = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    drop(fixture.spool);
+
+    let marker = fixture
+        .path
+        .join(format!(".delete-{}", fixture.identity.capture_id));
+    fs::rename(record.parent().unwrap(), &marker).unwrap();
+    let record = marker.join("record.json");
+    let spool = ConcurrentSpool::open(&fixture.path, Limits::default()).unwrap();
+    let mut wrong = fixture.identity.clone();
+    wrong.destination_id = "other-destination".into();
+    let wrong = spool.claim_saved(wrong).unwrap();
+    assert!(matches!(
+        wrong.resume_unsent_preparation_discard(),
+        Err(Error::IdentityMismatch)
+    ));
+    drop(wrong);
+
+    let claim = spool.claim_saved(fixture.identity).unwrap();
+    let mut reserved = preparation.clone();
+    reserved.reservation_id = Some("reservation".into());
+    fs::write(&record, serde_json::to_vec(&reserved).unwrap()).unwrap();
+    assert!(matches!(
+        claim.resume_unsent_preparation_discard(),
+        Err(Error::InterruptedCapture)
+    ));
+    assert!(record.exists());
+
+    fs::write(&record, serde_json::to_vec(&preparation).unwrap()).unwrap();
+    claim.resume_unsent_preparation_discard().unwrap();
+    assert!(claim.is_absent().unwrap());
 }
 
 #[test]
@@ -675,6 +746,9 @@ fn interrupted_reservation_reply_write_replays_the_durable_request() {
     drop(fixture.spool);
 
     let spool = ConcurrentSpool::open(&fixture.path, Limits::default()).unwrap();
+    let mut export = spool.claim_export(fixture.identity.clone()).unwrap();
+    assert!(matches!(export.entry(), Err(Error::InterruptedCapture)));
+    drop(export);
     let mut claim = spool.claim_saved(fixture.identity).unwrap();
     let saved = claim.replay_reservation(&mut fixture.transport).unwrap();
     assert_eq!(saved.reservation_id.as_deref(), Some("reservation"));

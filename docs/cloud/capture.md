@@ -94,6 +94,10 @@ the delivery from the owed counts. It keeps the original reservation and spool
 bytes until it can save a verified receipt or confirmed cancellation. An
 interrupted export with staged bytes uses the same recovery. It cannot create a
 replacement reservation from the new source.
+The HTTP worker records possible manifest dispatch after authorization and
+before the first poll. A process stop between those steps leaves dispatch
+uncertain. If the worker proves it never polled the request, it preserves the
+saved proof that the manifest was not sent.
 If a manifest may have reached the service, the worker needs the verified plan
 ID to reconcile that capture. If revocation happens before the plan reply is
 saved, it retains the bytes. The public routes do not provide a read-only plan
