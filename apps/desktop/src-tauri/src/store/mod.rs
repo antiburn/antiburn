@@ -1495,15 +1495,31 @@ impl Store {
     }
 
     /// Retain deferred folders observed by a bounded scan under the current policy.
+    #[cfg(test)]
     pub(crate) fn publish_session_project_deferrals(
         &self,
         expected_generation: u64,
         changes: HashMap<SessionKey, (Incarnation, Option<DeferredProtectedPath>)>,
     ) -> Result<RepositoryPolicyPublishOutcome> {
+        self.publish_session_project_deferrals_if_current(expected_generation, changes, || true)?
+            .context("test folder publication must not be cancelled")
+    }
+
+    /// Check scan ownership under the store lock before publishing folder observations.
+    /// The transaction also checks the repository policy and session incarnations.
+    pub(crate) fn publish_session_project_deferrals_if_current(
+        &self,
+        expected_generation: u64,
+        changes: HashMap<SessionKey, (Incarnation, Option<DeferredProtectedPath>)>,
+        is_current: impl FnOnce() -> bool,
+    ) -> Result<Option<RepositoryPolicyPublishOutcome>> {
         let mut connection = self.lock();
+        if !is_current() {
+            return Ok(None);
+        }
         let tx = connection.transaction()?;
         if read_repository_policy_generation(&tx)? != expected_generation {
-            return Ok(RepositoryPolicyPublishOutcome::Superseded);
+            return Ok(Some(RepositoryPolicyPublishOutcome::Superseded));
         }
         if !changes.is_empty() {
             let mut observations = ProjectDeferrals::read(&tx)?.unwrap_or_default();
@@ -1513,7 +1529,7 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok(RepositoryPolicyPublishOutcome::Published)
+        Ok(Some(RepositoryPolicyPublishOutcome::Published))
     }
 
     /// The protected directories the last pass declined to read.

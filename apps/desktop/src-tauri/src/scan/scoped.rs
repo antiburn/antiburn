@@ -526,9 +526,8 @@ pub struct ScopedSummary {
 /// the `scan:started` / `scan:finished` events a full or agent-scoped pass
 /// emits.
 ///
-/// Returns `Ok(None)` rather than attempting the refresh when a command's
-/// [`super::run_pass`] already holds the running flag — the caller keeps the
-/// keys pending and retries (T7) instead of losing them.
+/// Return `Ok(None)` if another scan owns the slot or Stop interrupts the write.
+/// The caller keeps the keys pending for the next background attempt.
 pub(super) async fn refresh_sessions(
     app: &AppHandle,
     keys: &BTreeSet<SessionActivityKey>,
@@ -546,20 +545,11 @@ pub(super) async fn refresh_sessions(
     let started_at = std::time::Instant::now();
     let mut ownership = super::ScanOwnership::new(app.state::<ScanController>());
     let outcome = refresh_sessions_locked(app, keys).await;
-    if controller.cancelled()
-        && outcome
-            .as_ref()
-            .err()
-            .and_then(super::sqlite_contention)
-            .is_some()
-    {
-        return Ok(Some(ScopedSummary {
-            sessions: 0,
-            re_described: 0,
-        }));
-    }
+    let cancelled = controller.cancelled();
     ownership.release();
-    let summary = outcome?;
+    let Some(summary) = completed_refresh(outcome, cancelled)? else {
+        return Ok(None);
+    };
     ::tracing::debug!(
         event = "scan_targeted_finished",
         sessions = summary.sessions,
@@ -587,20 +577,11 @@ pub(super) async fn refresh_indexed_titles(
     let started_at = std::time::Instant::now();
     let mut ownership = super::ScanOwnership::new(app.state::<ScanController>());
     let outcome = super::owner::refresh_titles(app, agents).await;
-    if controller.cancelled()
-        && outcome
-            .as_ref()
-            .err()
-            .and_then(super::sqlite_contention)
-            .is_some()
-    {
-        return Ok(Some(ScopedSummary {
-            sessions: 0,
-            re_described: 0,
-        }));
-    }
+    let cancelled = controller.cancelled();
     ownership.release();
-    let summary = outcome?;
+    let Some(summary) = completed_refresh(outcome, cancelled)? else {
+        return Ok(None);
+    };
     ::tracing::debug!(
         event = "scan_titles_finished",
         agents = agents.len(),
@@ -609,6 +590,19 @@ pub(super) async fn refresh_indexed_titles(
         duration_ms = started_at.elapsed().as_millis() as u64,
     );
     Ok(Some(summary))
+}
+
+/// Keep stopped work queued. Preserve a lock error so the scheduler waits
+/// before it retries that work.
+fn completed_refresh(
+    outcome: anyhow::Result<ScopedSummary>,
+    cancelled: bool,
+) -> anyhow::Result<Option<ScopedSummary>> {
+    match outcome {
+        Err(error) if super::sqlite_contention(&error).is_some() => Err(error),
+        _ if cancelled => Ok(None),
+        result => result.map(Some),
+    }
 }
 
 async fn refresh_sessions_locked(
@@ -725,6 +719,24 @@ mod tests {
         assert!(work.db_agents.is_empty());
         assert_eq!(work.sessions, BTreeSet::from([exact_session]));
         assert_eq!(work.title_agents, BTreeSet::from([AgentKind::Claude]));
+    }
+
+    #[test]
+    fn a_stopped_refresh_does_not_acknowledge_its_work() {
+        let partial = ScopedSummary {
+            sessions: 1,
+            re_described: 1,
+        };
+        assert!(completed_refresh(Ok(partial), true).unwrap().is_none());
+
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        );
+        assert!(matches!(
+            completed_refresh(Err(busy.into()), true),
+            Err(error) if super::super::sqlite_contention(&error).is_some()
+        ));
     }
 
     #[test]

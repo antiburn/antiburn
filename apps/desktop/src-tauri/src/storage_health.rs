@@ -1,25 +1,17 @@
-//! Whether the local database is still accepting writes.
+//! Reports local database failures that prevent the app from saving data.
 //!
-//! Everything antiburn knows lives in one SQLite file, and the ways that file
-//! stops working — a full disk, a read-only volume, a damaged page — are all
-//! invisible from the outside. The list keeps rendering; it simply stops
-//! changing. This module exists so that failure has a voice: the scan records
-//! a write failure here, the popover shows a banner, and the retry is an
-//! ordinary rescan.
+//! Scans handle SQLite contention through scan retry and diagnostics. A busy
+//! or locked scan write leaves the banner unchanged. Other writes report
+//! contention like any other failure.
 //!
-//! Two deliberate boundaries:
-//!
-//! - **Only writes.** Opening the database is not tracked, because a failure
-//!   there is fatal at launch: there is no useful antiburn without a store, and
-//!   an app that starts into a permanent error banner is worse than one that
-//!   refuses to start.
-//! - **Only changes are announced.** The status is emitted when it *changes*,
-//!   so a machine whose disk is full does not generate one event per scan tick.
+//! A scan can also report a database read failure that stops session admission.
+//! This module does not track database startup. It emits an event and logs a
+//! warning only when the status changes.
 
 use std::sync::Mutex;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 /// Event the shell emits when storage health changes.
 pub const EVENT: &str = "storage:health";
@@ -28,17 +20,18 @@ pub const EVENT: &str = "storage:health";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageHealthStatus {
-    /// True when the last write antiburn attempted did not land.
+    /// True while a reported write failure is active.
     pub failing: bool,
     /// A plain-language message. Present only while `failing`.
     pub message: Option<String>,
 }
 
-/// The current answer, registered as Tauri managed state.
+/// The current banner status, registered as Tauri managed state.
 #[derive(Default)]
 pub struct StorageHealth(Mutex<StorageHealthStatus>);
 
 impl StorageHealth {
+    /// Return the current banner status.
     pub fn status(&self) -> StorageHealthStatus {
         self.lock().clone()
     }
@@ -69,7 +62,7 @@ fn sqlite_error(error: &anyhow::Error) -> Option<rusqlite::ffi::Error> {
     }
 }
 
-/// Return the extended SQLite code if retrying with a fresh transaction can help.
+/// Return the extended SQLite code for a busy or locked database.
 pub(crate) fn sqlite_contention(error: &anyhow::Error) -> Option<i32> {
     let error = sqlite_error(error)?;
     match error.code {
@@ -88,52 +81,78 @@ fn message_for(what: &str, error: &anyhow::Error) -> String {
         Some(rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::PermissionDenied) => {
             format!("{what} could not be saved. Check access to Antiburn's data folder and retry")
         }
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            format!("{what} could not be saved. The database is busy")
+        }
         _ => format!("{what} could not be saved"),
     }
 }
 
-/// Record that a write failed. Emits only if this is news.
-pub fn note_failure(app: &AppHandle, what: &str, error: &anyhow::Error) {
-    if sqlite_contention(error).is_some() {
-        return;
-    }
-    ::tracing::warn!(event = "storage_write_failed", operation = what, error = %error);
+/// Record a write failure. Log a warning only when the banner changes.
+fn note_failure(app: &AppHandle<impl Runtime>, what: &str, error: &anyhow::Error) {
     let next = StorageHealthStatus {
         failing: true,
         message: Some(message_for(what, error)),
     };
-    announce(app, next);
+    if announce(app, next) {
+        ::tracing::warn!(
+            event = "storage_write_failed",
+            operation = what,
+            sqlite_code = sqlite_error(error).map(|error| error.extended_code),
+            error = %error
+        );
+    }
 }
 
-/// Record that a write succeeded, clearing any earlier failure.
-pub fn note_ok(app: &AppHandle) {
+/// Clear the banner after a confirmed database write. A no-op does not count.
+pub fn note_ok(app: &AppHandle<impl Runtime>) {
     announce(app, StorageHealthStatus::default());
 }
 
-/// The current answer, or a healthy one when the state is not registered (which
-/// is what a store-less test harness looks like).
+/// Return the current banner status, or healthy if no state is registered.
 pub fn status(app: &AppHandle) -> StorageHealthStatus {
     app.try_state::<StorageHealth>()
         .map(|health| health.status())
         .unwrap_or_default()
 }
 
-fn announce(app: &AppHandle, next: StorageHealthStatus) {
-    let Some(health) = app.try_state::<StorageHealth>() else {
-        return;
+fn announce(app: &AppHandle<impl Runtime>, next: StorageHealthStatus) -> bool {
+    let Some(changed) = app
+        .try_state::<StorageHealth>()
+        .and_then(|health| health.replace(next))
+    else {
+        return false;
     };
-    if let Some(changed) = health.replace(next) {
-        let _ = app.emit(EVENT, changed);
-    }
+    let _ = app.emit(EVENT, changed);
+    true
 }
 
-/// Run a store write, recording a failure against storage health.
+/// Return the result of a non-scan write. Report any error in storage health.
 ///
-/// Takes the already-evaluated result rather than a closure: every caller is a
-/// single synchronous store call, and threading a closure through would only
-/// obscure which line is the write.
-pub fn checked<T>(app: &AppHandle, what: &str, result: anyhow::Result<T>) -> anyhow::Result<T> {
+/// `what` starts the banner sentence. Pass a capitalized operation label.
+pub fn checked<T>(
+    app: &AppHandle<impl Runtime>,
+    what: &str,
+    result: anyhow::Result<T>,
+) -> anyhow::Result<T> {
     if let Err(error) = &result {
+        note_failure(app, what, error);
+    }
+    result
+}
+
+/// Return the result of a scan operation that needs the session index.
+///
+/// Report errors in storage health except `SQLITE_BUSY` and `SQLITE_LOCKED`.
+/// The scan handles those errors through retry and its own diagnostics.
+pub(crate) fn checked_scan_storage<T>(
+    app: &AppHandle<impl Runtime>,
+    what: &str,
+    result: anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    if let Err(error) = &result
+        && sqlite_contention(error).is_none()
+    {
         note_failure(app, what, error);
     }
     result
@@ -141,6 +160,8 @@ pub fn checked<T>(app: &AppHandle, what: &str, result: anyhow::Result<T>) -> any
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::ffi;
+
     use super::*;
 
     #[test]
@@ -192,6 +213,36 @@ mod tests {
         assert!(message.contains("The session index"));
         assert!(message.contains("Check access"));
         assert!(!message.contains("readonly"));
+    }
+
+    #[test]
+    fn only_scan_writes_keep_contention_out_of_storage_health() {
+        let app = tauri::test::mock_app();
+        app.manage(StorageHealth::default());
+        let health = app.state::<StorageHealth>();
+        let app = app.handle();
+
+        for code in [ffi::SQLITE_BUSY_SNAPSHOT, ffi::SQLITE_LOCKED] {
+            let busy = || -> anyhow::Result<()> {
+                Err(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None).into())
+            };
+            let error = checked_scan_storage(app, "The session index", busy()).unwrap_err();
+            assert_eq!(sqlite_contention(&error), Some(code));
+            assert_eq!(health.status(), StorageHealthStatus::default());
+
+            let error = checked(app, "Provider usage history", busy()).unwrap_err();
+            assert_eq!(sqlite_contention(&error), Some(code));
+            let failing = health.status();
+            assert!(failing.failing);
+            assert_eq!(
+                failing.message.as_deref(),
+                Some("Provider usage history could not be saved. The database is busy")
+            );
+
+            assert!(checked_scan_storage(app, "The session index", busy()).is_err());
+            assert_eq!(health.status(), failing);
+            note_ok(app);
+        }
     }
 
     #[test]

@@ -48,6 +48,27 @@ fn take_reports(writer: &IncrementalAdmission<'_>) -> Vec<Observation> {
 }
 
 #[test]
+fn a_lock_still_schedules_retry_after_an_earlier_scan_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    let mut writer = admission_writer(&store, fixture_now());
+    writer.fail(anyhow::anyhow!("an earlier source failed"));
+    writer.fail(
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT),
+            None,
+        )
+        .into(),
+    );
+
+    assert!(writer.storage_busy());
+    assert_eq!(
+        sqlite_contention(&writer.finish().unwrap_err()),
+        Some(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT)
+    );
+}
+
+#[test]
 fn ordinary_appends_do_not_trigger_project_discovery_but_cwd_changes_do() {
     let previous = record_for_facets("session", None, 1_000);
     let mut appended = previous.clone();

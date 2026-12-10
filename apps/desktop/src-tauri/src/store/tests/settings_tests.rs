@@ -396,7 +396,7 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
             nudges_respect_dnd: true,
             disk_space_display: DiskSpaceDisplay::Always,
             disk_space_threshold_gb: 100,
-            notify_disk_space_low: false,
+            notify_disk_space_low: true,
             milestones_5h: Milestones::selected([75, 90]),
             milestones_weekly: Milestones::none(),
             live_usage_enabled: true,
@@ -455,7 +455,7 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
     // silences the master switch keeps the per-kind choices they made.
     assert!(!saved.notifications_enabled);
     assert!(!saved.notify_update_available);
-    assert!(!saved.notify_disk_space_low);
+    assert!(saved.notify_disk_space_low);
 }
 
 #[test]

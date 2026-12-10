@@ -19,11 +19,7 @@ const noShellUnlisten: UnlistenFn = () => undefined
  * with no change to the notification UI.
  */
 export type NudgeKind =
-  | "updateAvailable"
-  | "diskSpaceLow"
-  | "usageMilestone"
-  | "menuBarLocation"
-  | "test"
+  "updateAvailable" | "diskSpaceLow" | "usageMilestone" | "menuBarLocation" | "test"
 
 /** Visual tone — informational, positive, or attention. Mirrors Rust `NudgeTone`. */
 type NudgeTone = "info" | "success" | "warning"

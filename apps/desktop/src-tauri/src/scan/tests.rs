@@ -2895,6 +2895,33 @@ async fn storage_contention_does_not_postpone_an_existing_full_retry() {
 }
 
 #[test]
+fn queued_scan_retry_keeps_the_previous_scan_time_and_hides_the_error() {
+    let previous = "2026-01-01T00:00:00Z";
+    let mut status = ScanStatus {
+        running: true,
+        finished_at: Some(previous.into()),
+        ..ScanStatus::default()
+    };
+    let busy = Err(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+        None,
+    )
+    .into());
+    finish_scan_status(&mut status, &busy, false, true);
+    assert!(!status.running);
+    assert_eq!(status.finished_at.as_deref(), Some(previous));
+    assert_eq!(status.error, None);
+
+    finish_scan_status(
+        &mut status,
+        &Err(anyhow::anyhow!("disk full")),
+        false,
+        false,
+    );
+    assert_eq!(status.error.as_deref(), Some("The scan did not finish"));
+}
+
+#[test]
 fn a_burst_reports_keyed_touches_then_one_generation_per_agent_lane() {
     let mut ledger = AnonymousLedger::default();
     let known = activity_key(

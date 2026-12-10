@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
 use antiburn_local::discovery::{DiscoveryBatch, ProjectAccessSnapshot};
+use antiburn_local::repositories::DeferredProtectedPath;
+use anyhow::Context;
 use tokio::sync::mpsc;
 use tokio::task::Id;
 
@@ -10,14 +12,120 @@ use super::prepare::{
 use super::queue::{QueueInput, ScanQueue, WorkOrigin};
 use super::*;
 use crate::store::{
-    EvidenceSourceRefresh, RepositoryPolicyPublishOutcome, RepositoryPolicySnapshot,
+    EvidenceSourceRefresh, Incarnation, RepositoryPolicyPublishOutcome, RepositoryPolicySnapshot,
 };
-use anyhow::Context;
 
 const BATCH_SIZE: usize = 64;
 const TICK_PREPARATION_LIMIT: usize = 2;
 const PASS_PENDING_LIMIT: usize = 1024;
 const LIVE_PENDING_LIMIT: usize = 256;
+
+/// Keep one owner's committed folder updates until the store can publish them.
+/// The next owner replays this batch before it can collect another one.
+pub(super) struct PendingProjectDeferrals {
+    policy_generation: u64,
+    changes: HashMap<SessionKey, (Incarnation, Option<DeferredProtectedPath>)>,
+    source_refresh: bool,
+    // A dropped owner can leave a blocking write in flight. Replay waits for it.
+    publication: Mutex<()>,
+}
+
+/// Retry folder publication on its own. Return false if another scan owns the slot.
+pub(super) async fn replay_project_deferrals(app: &AppHandle) -> anyhow::Result<bool> {
+    let controller = app.state::<ScanController>();
+    if !on_demand_start(&controller) {
+        return Ok(false);
+    }
+    let mut ownership = ScanOwnership::new(app.state::<ScanController>());
+    let io = AdmissionIo::for_scan(app);
+    let result = replay_pending_project_deferrals(&controller, &app.state::<Store>(), &io).await;
+    let cancelled = io.cancelled();
+    ownership.release();
+    match result {
+        Err(error) if cancelled && sqlite_contention(&error).is_some() => Ok(true),
+        result => result.map(|()| true),
+    }
+}
+
+fn pending_project_deferrals(
+    controller: &ScanController,
+) -> std::sync::MutexGuard<'_, Option<Arc<PendingProjectDeferrals>>> {
+    controller
+        .pending_project_deferrals
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+async fn replay_pending_project_deferrals(
+    controller: &ScanController,
+    store: &Store,
+    io: &AdmissionIo,
+) -> anyhow::Result<()> {
+    let Some(pending) = pending_project_deferrals(controller).clone() else {
+        controller.set_project_deferral_retry(None);
+        return Ok(());
+    };
+    if let Some(RepositoryPolicyPublishOutcome::Superseded) =
+        publish_project_deferrals(Some(controller), store, io, &pending).await?
+        && !io.cancelled()
+    {
+        if pending.source_refresh {
+            retry_source_project_deferrals(controller, pending.changes.keys());
+        } else {
+            controller.request(ScanTrigger::WatcherOverflow);
+        }
+    }
+    Ok(())
+}
+
+async fn publish_project_deferrals(
+    controller: Option<&ScanController>,
+    store: &Store,
+    io: &AdmissionIo,
+    pending: &Arc<PendingProjectDeferrals>,
+) -> anyhow::Result<Option<RepositoryPolicyPublishOutcome>> {
+    let batch = Arc::clone(pending);
+    let write_io = io.clone();
+    let result = store_retry::blocking(
+        store,
+        "save_folder_deferrals",
+        || io.cancelled(),
+        move |store| {
+            let _publication = batch
+                .publication
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // The transaction checks policy, then reconciles each session incarnation.
+            store.publish_session_project_deferrals_if_current(
+                batch.policy_generation,
+                batch.changes.clone(),
+                || !write_io.cancelled(),
+            )
+        },
+    )
+    .await;
+    if let Some(controller) = controller {
+        let mut current = pending_project_deferrals(controller);
+        if current
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, pending))
+        {
+            let retain = match &result {
+                Ok(outcome) => outcome.is_none(),
+                Err(error) => sqlite_contention(error).is_some(),
+            };
+            if !retain {
+                current.take();
+                controller.set_project_deferral_retry(None);
+            } else {
+                controller.set_project_deferral_retry(Some(
+                    tokio::time::Instant::now() + STORAGE_RETRY_DELAY,
+                ));
+            }
+        }
+    }
+    result
+}
 
 pub(super) async fn recover_fingerprints(app: &AppHandle) -> anyhow::Result<bool> {
     if !on_demand_start(&app.state::<ScanController>()) {
@@ -192,7 +300,17 @@ pub(super) async fn refresh_titles(
         #[cfg(test)]
         hooks: None,
     };
-    let described = run_with_titles(finite, live, titles, Some(app), &policy, &mut writer).await;
+    let controller = app.state::<ScanController>();
+    let described = run_with_titles(
+        finite,
+        live,
+        titles,
+        Some(app),
+        Some(&controller),
+        &policy,
+        &mut writer,
+    )
+    .await;
     if let Some(Err(error)) = producer.join_next().await {
         writer.fail(anyhow::anyhow!("Title lookup task failed: {error}"));
     }
@@ -469,7 +587,17 @@ async fn run(
 ) -> Described {
     let (sender, titles) = mpsc::channel(1);
     drop(sender);
-    run_with_titles(finite, live, titles, app, policy, writer).await
+    let controller = app.map(|app| app.state::<ScanController>());
+    run_with_titles(
+        finite,
+        live,
+        titles,
+        app,
+        controller.as_deref(),
+        policy,
+        writer,
+    )
+    .await
 }
 
 async fn run_with_titles(
@@ -477,6 +605,7 @@ async fn run_with_titles(
     mut live: mpsc::Receiver<DiscoveryBatch>,
     mut titles: mpsc::Receiver<TitleInput>,
     app: Option<&AppHandle>,
+    controller: Option<&ScanController>,
     policy: &OwnerPolicy,
     writer: &mut IncrementalAdmission<'_>,
 ) -> Described {
@@ -516,9 +645,15 @@ async fn run_with_titles(
     let mut deferred_fingerprints = Vec::new();
     let fingerprint_pass_started_at = writer.io.now();
     let mut fingerprint_keys: HashMap<Id, crate::store::PendingSourceFingerprint> = HashMap::new();
-    let controller = app.map(|app| app.state::<ScanController>());
+    if let Some(controller) = controller
+        && let Err(error) =
+            replay_pending_project_deferrals(controller, writer.store, &writer.io).await
+    {
+        writer.fail(error);
+    }
     let mut fingerprints_ready = true;
-    if let Some(controller) = &controller
+    if let Some(controller) = controller
+        && !writer.storage_busy()
         && controller
             .fingerprint_claims_interrupted
             .load(Ordering::Acquire)
@@ -1114,14 +1249,13 @@ async fn run_with_titles(
     }
     // The watcher burst remains with the idle scheduler. Poll-only work needs
     // reconciliation if the finite owner stops before it commits.
-    if let Some(app) = app {
+    if let Some(controller) = controller {
         let needs_reconciliation = overflow
             || (!queue.is_empty()
                 || !probes.is_empty()
                 || !hints.is_empty()
                 || !probe_receiver.is_empty())
-                && app.state::<ScanController>().peek_burst().is_none();
-        let controller = app.state::<ScanController>();
+                && controller.peek_burst().is_none();
         if writer.storage_busy() && !writer.io.cancelled() {
             // A later scan can see already-saved sessions as unchanged.
             // Keep the repository refresh that those writes still need.
@@ -1171,7 +1305,7 @@ async fn run_with_titles(
             }
         }
     }
-    if claims_interrupted && let Some(controller) = &controller {
+    if claims_interrupted && let Some(controller) = controller {
         controller
             .fingerprint_claims_interrupted
             .store(true, Ordering::Release);
@@ -1189,30 +1323,32 @@ async fn run_with_titles(
             .await;
     }
     let mut superseded_project_deferrals = None;
-    if !project_deferrals.is_empty() && !writer.io.cancelled() && !writer.storage_busy() {
-        let replay_keys = if policy.source_refresh.is_some() {
-            project_deferrals.keys().cloned().collect()
-        } else {
-            HashSet::new()
-        };
-        let generation = repository_policy.generation;
-        let io = writer.io.clone();
-        match writer
-            .store_operation("save_folder_deferrals", move |store| {
-                if io.cancelled() {
-                    return Ok(None);
-                }
-                store
-                    .publish_session_project_deferrals(generation, project_deferrals.clone())
-                    .map(Some)
-            })
-            .await
-        {
-            Ok(None | Some(RepositoryPolicyPublishOutcome::Published)) => {}
-            Ok(Some(RepositoryPolicyPublishOutcome::Superseded)) => {
-                superseded_project_deferrals = Some(replay_keys);
+    if !project_deferrals.is_empty() && !writer.io.cancelled() {
+        let pending = Arc::new(PendingProjectDeferrals {
+            policy_generation: repository_policy.generation,
+            changes: project_deferrals,
+            source_refresh: policy.source_refresh.is_some(),
+            publication: Mutex::new(()),
+        });
+        if let Some(controller) = controller {
+            let mut current = pending_project_deferrals(controller);
+            if !writer.io.cancelled() {
+                *current = Some(Arc::clone(&pending));
+                controller.schedule_project_deferral_retry();
             }
-            Err(error) => writer.fail(error),
+        }
+        if !writer.storage_busy() && !writer.io.cancelled() {
+            match publish_project_deferrals(controller, writer.store, &writer.io, &pending).await {
+                Ok(None | Some(RepositoryPolicyPublishOutcome::Published)) => {}
+                Ok(Some(RepositoryPolicyPublishOutcome::Superseded)) => {
+                    superseded_project_deferrals = Some(if pending.source_refresh {
+                        pending.changes.keys().cloned().collect()
+                    } else {
+                        HashSet::new()
+                    });
+                }
+                Err(error) => writer.fail(error),
+            }
         }
     }
     // Individual writes commit during the pass. Notify readers once, including

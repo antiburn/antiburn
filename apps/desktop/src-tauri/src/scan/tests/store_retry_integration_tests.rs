@@ -7,6 +7,7 @@ use std::sync::{
 
 use rusqlite::{Connection, Error, ffi};
 use tokio::sync::Notify;
+use tokio::task::spawn_blocking;
 
 use super::{
     super::{AdmissionIo, IncrementalAdmission, tests::record},
@@ -15,11 +16,21 @@ use super::{
 use crate::session_lifecycle::Observation;
 use crate::store::database_path;
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_busy_session_write_recovers_after_an_earlier_session_commits() {
-    let data = tempfile::tempdir().unwrap();
-    let store = Store::open(data.path()).unwrap();
-    store.lock().busy_timeout(Duration::ZERO).unwrap();
+    let (data, store, write_fence, first, first_guard) = spawn_blocking(|| {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(data.path()).unwrap();
+        store.lock().busy_timeout(Duration::ZERO).unwrap();
+        let write_fence = store.capture_destructive_write_epoch();
+        let first = record("claude-code", "first", Some(1_000));
+        let guard = store
+            .begin_session_write_at(write_fence, &first.key, &first.source_label)
+            .unwrap();
+        (data, store, write_fence, first, Arc::new(guard))
+    })
+    .await
+    .unwrap();
     let reports = Arc::new(Mutex::new(Vec::new()));
     let mut admission = IncrementalAdmission {
         io: AdmissionIo::Test {
@@ -31,37 +42,53 @@ async fn a_busy_session_write_recovers_after_an_earlier_session_commits() {
         store: &store,
         previous_records: HashMap::new(),
         evidence_agents: Vec::new(),
-        write_fence: store.capture_destructive_write_epoch(),
+        write_fence,
         error: None,
         outcomes: HashMap::new(),
         list_changed: false,
         #[cfg(feature = "cloud")]
         folder_counts_dirty: false,
     };
-    let first = record("claude-code", "first", Some(1_000));
-    let first_guard = Arc::new(
-        store
-            .begin_session_write(&first.key, &first.source_label)
-            .unwrap(),
-    );
     assert!(admission.commit(&first_guard, &first, true).await);
 
-    let blocker = Connection::open(database_path(data.path())).unwrap();
-    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let second = record("claude-code", "second", Some(1_001));
-    let second_guard = Arc::new(
-        store
-            .begin_session_write(&second.key, &second.source_label)
-            .unwrap(),
-    );
-    let (saved, ()) = tokio::join!(admission.commit(&second_guard, &second, true), async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        blocker.execute_batch("ROLLBACK").unwrap();
+    let database = database_path(data.path());
+    let fixture_store = store.clone();
+    let (blocker, second, second_guard) = spawn_blocking(move || {
+        let second = record("claude-code", "second", Some(1_001));
+        let guard = fixture_store
+            .begin_session_write_at(write_fence, &second.key, &second.source_label)
+            .unwrap();
+        let blocker = Connection::open(database).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        (blocker, second, Arc::new(guard))
+    })
+    .await
+    .unwrap();
+
+    let events = crate::trace_capture::LogCapture::default();
+    let capture = tracing::subscriber::set_default(events.clone());
+    let (saved, ()) = tokio::join!(admission.commit(&second_guard, &second, true), async move {
+        // The paused clock advances only after the blocking write returns.
+        // Release the lock before the first retry starts.
+        tokio::time::sleep(BACKOFF[0] / 2).await;
+        spawn_blocking(move || blocker.execute_batch("ROLLBACK").unwrap())
+            .await
+            .unwrap();
     });
+    drop(capture);
     assert!(saved);
+    let recoveries = events.events("scan_store_recovered");
+    assert_eq!(recoveries.len(), 1);
+    assert_eq!(recoveries[0].fields["stage"], "\"save_session\"");
     admission.finish().unwrap();
-    assert!(store.session(&first.key).unwrap().is_some());
-    assert!(store.session(&second.key).unwrap().is_some());
+    spawn_blocking(move || {
+        assert!(store.session(&first.key).unwrap().is_some());
+        assert!(store.session(&second.key).unwrap().is_some());
+        drop(store);
+        data.close().unwrap();
+    })
+    .await
+    .unwrap();
     let reports = reports.lock().unwrap();
     assert_eq!(
         reports

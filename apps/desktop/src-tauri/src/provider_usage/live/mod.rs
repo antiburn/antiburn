@@ -428,13 +428,13 @@ pub fn summarize_collected(
     if let Some(store) = store {
         let result = store.record_provider_usage_snapshots(&collected.snapshots);
         if let Some(app) = storage_app {
-            match crate::storage_health::checked(app, "provider usage history", result) {
-                Ok(_) => {
-                    crate::usage_alerts::learn_limit_factors(app, store);
+            if let Ok(changed_periods) =
+                crate::storage_health::checked(app, "Provider usage history", result)
+            {
+                if !changed_periods.is_empty() {
+                    crate::storage_health::note_ok(app);
                 }
-                Err(_) => {
-                    ::tracing::warn!(event = "provider_usage_history_write_failed");
-                }
+                crate::usage_alerts::learn_limit_factors(app, store);
             }
         } else {
             match result {
