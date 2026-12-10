@@ -182,7 +182,7 @@ Local `get` labels unattributed text in a user slot as `unknown` in JSON and
 `Unknown` in text. A `user` label identifies a source slot, not verified
 human authorship.
 
-## Search and read Cloud sessions
+## List, search, and read Cloud sessions
 
 Standard builds use only local sessions. A Cloud-enabled CLI on macOS or Linux
 can reuse the Cloud connection in a running Antiburn Desktop app. Sign in
@@ -254,14 +254,31 @@ If a document download times out on a slow connection, increase
 `cloud.request_timeout_secs` and retry.
 
 ```sh
+antiburn list --workspace '<workspace_id>' --repo example/widgets --limit 10 --json
 antiburn search "example migration" --source cloud --limit 10 --json
 antiburn search "example migration" --source all --limit 10 --json
 ```
 
-Cloud search uses `POST /v1/workspaces/{workspace_id}/sessions/search`. It accepts
-up to 200 UTF-8 bytes of search text and page sizes of 1 to 100. Without
-`--limit`, the CLI uses `search_limit` from the config, which defaults to 20.
-Text output shows a shell command for the next page when one is available.
+Use `list` to browse one workspace. It requests the flat view of
+`GET /v1/workspaces/{workspace_id}/sessions`. Each readable session appears as
+one row, including a readable child session. The response includes
+`schema_version`, `items`, and `page`. Each row identifies its workspace,
+session, and revision. Authorized links, usage, and coverage can appear when
+available. A missing value does not establish zero usage or the absence of a link.
+
+Use `search` to rank matches by text. It uses
+`POST /v1/workspaces/{workspace_id}/sessions/search` and accepts up to 200
+UTF-8 bytes of search text. A search with no text still works. JSON search
+puts the Cloud row under `sessions[].cloud` to keep the same shape for local,
+Cloud, and combined results. Flat search also returns `schema_version` and `page`.
+Older Cloud versions can answer compatible searches in the legacy format.
+If the service cannot apply a filter, the CLI returns an error and no rows.
+
+Both commands take `--limit` from 1 to 100. Without it, the CLI uses
+`search_limit` from the config, which defaults to 20. Use `page.next_cursor`
+with `--after` and `page.previous_cursor` with `--before` for a Cloud-only page.
+`--sort` sets the Cloud order when the selected operation supports it.
+Text search shows a shell command for the next page when one is available.
 Run it from the same directory to keep any relative `--config` path. If the
 CLI cannot print a safe command, add `--json` to the original search. Keep the
 same config, query, workspace, limit, filters, and source when passing
@@ -286,12 +303,28 @@ If an earlier one-page pair loses visibility or its revision changes, start a
 new search. A local continuation references a row in the local database. It
 does not encode its session ID or source path.
 
-Use `--workspace` to select a Cloud workspace. `--active-from` includes sessions
-whose last activity is at or after that instant. `--active-before` includes
-sessions whose first activity is before that instant. Both take RFC 3339 times.
-Use one of `--author-id`, `--author-name`, or `--author-email`. If the response
-says `author_filter_applied: false`, do not attribute the results to the named
-person. If a name is ambiguous, use a verified email or an exact account ID.
+Use `--workspace` to select a Cloud workspace. Structured filters require a
+Cloud-only read. All supplied filters must match.
+
+| Filter | What it selects |
+| --- | --- |
+| `--started-from`, `--started-before` | Session starts at or after the first bound and before the second. |
+| `--active-from`, `--active-before` | Session activity overlaps the time window. The lower bound includes an equal last activity time. The upper bound excludes an equal first activity time. |
+| `--agent` | Sessions recorded by the named agent. |
+| `--repo`, `--pr` | Sessions with a visible link to the repository or pull request. For example, `example/widgets` or `example/widgets#42`. |
+| `--parent-session-id` | Direct children of the readable session UUID. |
+| `--author-id`, `--author-name`, `--author-email` | Sessions recorded by one author. Use only one selector. |
+
+Time filters take RFC 3339 timestamps. A name or email needs access to the
+Team directory. The CLI resolves it to an exact account ID and sends no
+email in the session URL. If the name is ambiguous, use a verified email
+or account ID. An exact ID does not need directory access.
+
+On `forbidden` or `not_found`, check the workspace and your current access.
+On `invalid_query`, check the selector values and the Cloud version.
+On `session_query_unavailable`, use a Cloud version that supports flat
+queries. Keep filters and cursors together. Restart at the first page if
+the service rejects an old cursor.
 
 Open the result in its workspace and check its revision:
 

@@ -58,7 +58,7 @@ pub enum Response {
     Delivery(delivery::DeliveryResponse),
     Sessions(sessions::SessionOutput),
     #[cfg(feature = "cloud")]
-    Workspaces(String),
+    CloudOutput(String),
 }
 
 impl Response {
@@ -100,7 +100,7 @@ impl Response {
                     .map_err(|error| format!("could not flush delivery response: {error}"))
             }
             #[cfg(feature = "cloud")]
-            Self::Workspaces(text) => write_output(writer, text.as_bytes()).await,
+            Self::CloudOutput(text) => write_output(writer, text.as_bytes()).await,
             Self::Sessions(response) => response.write(writer, terminal).await,
         }
     }
@@ -176,7 +176,7 @@ async fn run_command(
             let config = load_config(config.as_deref(), debug_terminal).await?;
             return cloud::workspaces::list(args, &config)
                 .await
-                .map(Response::Workspaces)
+                .map(Response::CloudOutput)
                 .map_err(CliError::runtime);
         }
         #[cfg(feature = "cloud")]
@@ -184,7 +184,15 @@ async fn run_command(
             let config = load_config(config.as_deref(), debug_terminal).await?;
             return cloud::members::list(args, &config)
                 .await
-                .map(Response::Workspaces)
+                .map(Response::CloudOutput)
+                .map_err(CliError::runtime);
+        }
+        #[cfg(feature = "cloud")]
+        Command::List(args) => {
+            let config = load_config(config.as_deref(), debug_terminal).await?;
+            return cloud::query::list(args, &config)
+                .await
+                .map(Response::CloudOutput)
                 .map_err(CliError::runtime);
         }
         Command::Get(args) => {

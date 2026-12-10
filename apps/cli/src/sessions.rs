@@ -109,6 +109,12 @@ pub(crate) struct SearchResponse {
     /// Whether the service applied a requested author filter. Absent when no author filter was set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author_filter_applied: Option<bool>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<cloud::query::Page>,
 }
 
 /// Keep the requested display mode with the typed session result.
@@ -217,38 +223,27 @@ pub(crate) async fn search(
     let query = args.query.as_deref().unwrap_or_default();
     #[cfg(feature = "cloud")]
     {
-        let filters = cloud::SessionFilters {
-            active_from: args.active_from.as_deref(),
-            active_before: args.active_before.as_deref(),
-            author_id: args.author_id.as_deref(),
-            author_name: args.author_name.as_deref(),
-            author_email: args.author_email.as_deref(),
-        };
         let cloud_only = args.workspace.is_some()
-            || filters.has_author()
-            || filters.active_from.is_some()
-            || filters.active_before.is_some()
-            || args.before.is_some();
+            || args.filters.uses_cloud()
+            || args.page.before.is_some()
+            || args.page.sort.is_some();
         let mut source = args.source;
         if cloud_only {
             if matches!(source, Some(SearchMode::Local | SearchMode::All)) {
                 return Err(
-                    "workspace, time, author and backward paging require Cloud search".into(),
+                    "workspace, structured filters, sorting and backward paging require Cloud search".into(),
                 );
             }
             source = Some(SearchMode::Cloud);
         }
-        if args.after.is_some() && source.is_none() {
+        if args.page.after.is_some() && source.is_none() {
             source = Some(SearchMode::All);
         }
-        if args.after.is_some() && matches!(source, Some(SearchMode::Local)) {
+        if args.page.after.is_some() && matches!(source, Some(SearchMode::Local)) {
             return Err("--after requires Cloud or combined search".into());
         }
         let client = match source {
             Some(SearchMode::Local) => None,
-            Some(_) if filters.has_author() => {
-                Some(cloud::CloudClient::connect_author_search(&config).await?)
-            }
             Some(_) => Some(cloud_client(&config).await?),
             None => cloud::CloudClient::connect(&config).await?,
         };
@@ -259,9 +254,8 @@ pub(crate) async fn search(
                 cloud::SearchRequest {
                     query,
                     limit,
-                    filters,
-                    after: args.after.as_deref(),
-                    before: args.before.as_deref(),
+                    filters: &args.filters,
+                    page: &args.page,
                     workspace_id,
                 },
                 config,
@@ -296,6 +290,10 @@ async fn local_search(query: &str, limit: u16, config: Config) -> Result<SearchR
         previous_cursor: None,
         rank_version: None,
         author_filter_applied: None,
+        #[cfg(feature = "cloud")]
+        schema_version: None,
+        #[cfg(feature = "cloud")]
+        page: None,
     })
 }
 

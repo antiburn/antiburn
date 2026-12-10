@@ -1,21 +1,20 @@
 //! Search one Cloud workspace. Pair only emitted hits with proved local upload bindings.
 
-use std::collections::HashSet;
-
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use crate::{
-    cli::SearchMode,
+    cli::{SearchMode, SessionFilters, SessionPageArgs},
     config::Config,
     sessions::{SearchResponse, SearchSources, SourceState},
 };
 
 use super::{
-    CloudClient, Endpoint, MAX_PAGE_BYTES,
+    CloudClient, Endpoint, MAX_PAGE_BYTES, checked_body,
     combined::{self, LocalReference, MatchedPage},
-    read_body,
+    query::SessionPage,
+    send,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
@@ -27,86 +26,9 @@ const MAX_QUERY_BYTES: usize = 200;
 pub(crate) struct SearchRequest<'a> {
     pub query: &'a str,
     pub limit: u16,
-    pub filters: SessionFilters<'a>,
-    pub after: Option<&'a str>,
-    pub before: Option<&'a str>,
+    pub filters: &'a SessionFilters,
+    pub page: &'a SessionPageArgs,
     pub workspace_id: uuid::Uuid,
-}
-
-/// Session filters passed through to `POST .../sessions/search`. Author selectors are exclusive.
-pub(crate) struct SessionFilters<'a> {
-    /// Keep sessions active at or after this RFC 3339 time. Overlap, not session start.
-    pub active_from: Option<&'a str>,
-    /// Keep sessions whose first activity is before this RFC 3339 time. Overlap, not session start.
-    pub active_before: Option<&'a str>,
-    /// Exclusive author selector.
-    pub author_id: Option<&'a str>,
-    pub author_name: Option<&'a str>,
-    pub author_email: Option<&'a str>,
-}
-
-impl SessionFilters<'_> {
-    /// True when any author selector is set. Requires member reading on the service.
-    pub(crate) fn has_author(&self) -> bool {
-        self.author_id.is_some() || self.author_name.is_some() || self.author_email.is_some()
-    }
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-struct Agent {
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    name: Option<String>,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    version: Option<String>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-struct Author {
-    user_id: Uuid,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    display_name: Option<String>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-struct TextMatch {
-    field: String,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    turn_ref: Option<String>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-pub(crate) struct CloudSession {
-    pub workspace_id: Uuid,
-    pub session_id: Uuid,
-    pub revision: Uuid,
-    #[serde(skip_serializing, deserialize_with = "Deserialize::deserialize")]
-    pub(super) source_key: Option<String>,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    pub title: Option<String>,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    author: Option<Author>,
-    agent: Agent,
-    activity_started_at: Option<String>,
-    activity_ended_at: Option<String>,
-    #[serde(rename = "match", deserialize_with = "Deserialize::deserialize")]
-    text_match: Option<TextMatch>,
-}
-
-#[derive(Deserialize)]
-struct SearchPage {
-    items: Vec<CloudSession>,
-    page: Page,
-    author_filter_applied: bool,
-    rank_version: u32,
-}
-
-#[derive(Deserialize)]
-struct Page {
-    size: u16,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    next_cursor: Option<String>,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    previous_cursor: Option<String>,
 }
 
 /// Combined search exhausts Cloud first. A local continuation rechecks Cloud access.
@@ -117,30 +39,24 @@ enum Position {
 }
 
 #[derive(Deserialize, Serialize)]
-struct CombinedCursor(String, Position, Option<MatchedPage>);
+struct CombinedCursor(String, Position, Option<MatchedPage>, bool);
 
-fn query_body(request: &SearchRequest<'_>) -> Value {
+fn legacy_query(request: &SearchRequest<'_>, author: Option<Uuid>) -> Value {
     let mut body = Map::new();
     if !request.query.is_empty() {
         body.insert("q".into(), json!(request.query));
     }
     let mut filter = Map::new();
     for (key, value) in [
-        ("active_from", request.filters.active_from),
-        ("active_before", request.filters.active_before),
+        ("active_from", request.filters.active_from.as_deref()),
+        ("active_before", request.filters.active_before.as_deref()),
     ] {
         if let Some(value) = value {
             filter.insert(key.into(), json!(value));
         }
     }
-    for (key, value) in [
-        ("id", request.filters.author_id),
-        ("name", request.filters.author_name),
-        ("email", request.filters.author_email),
-    ] {
-        if let Some(value) = value {
-            filter.insert("author".into(), json!({key:value}));
-        }
+    if let Some(author) = author {
+        filter.insert("author".into(), json!({"id": author}));
     }
     if !filter.is_empty() {
         body.insert("filter".into(), Value::Object(filter));
@@ -148,48 +64,91 @@ fn query_body(request: &SearchRequest<'_>) -> Value {
     Value::Object(body)
 }
 
+fn flat_query(request: &SearchRequest<'_>, author: Option<Uuid>) -> Value {
+    let mut body: Map<_, _> = request
+        .filters
+        .fields(author)
+        .into_iter()
+        .map(|(key, value)| (key.into(), Value::String(value)))
+        .collect();
+    body.insert("view".into(), json!("flat"));
+    if !request.query.is_empty() {
+        body.insert("query".into(), json!(request.query));
+    }
+    if let Some(sort) = &request.page.sort {
+        body.insert("sort".into(), json!(sort));
+    }
+    Value::Object(body)
+}
+
+struct RequestPage<'a> {
+    limit: u16,
+    after: Option<&'a str>,
+    before: Option<&'a str>,
+}
+
+impl RequestPage<'_> {
+    fn add_to(&self, mut body: Value, legacy: bool) -> Value {
+        let mut page = Map::new();
+        page.insert(
+            if legacy { "size" } else { "limit" }.into(),
+            json!(self.limit),
+        );
+        for (key, cursor) in [("after", self.after), ("before", self.before)] {
+            if let Some(cursor) = cursor {
+                page.insert(key.into(), json!(cursor));
+            }
+        }
+        if legacy {
+            body["page"] = Value::Object(page);
+        } else if let Some(fields) = body.as_object_mut() {
+            fields.extend(page);
+        }
+        body
+    }
+}
+
 async fn fetch_page(
     client: &CloudClient,
-    workspace: Uuid,
-    body: Value,
-    limit: u16,
-) -> Result<SearchPage, String> {
+    request: &SearchRequest<'_>,
+    page: &RequestPage<'_>,
+    flat: Value,
+    author: Option<Uuid>,
+    pinned_legacy: Option<bool>,
+) -> Result<(SessionPage, bool), String> {
+    let workspace = request.workspace_id;
     let mut url = client.origin.clone();
     url.set_path(&format!("/v1/workspaces/{workspace}/sessions/search"));
-    let bytes = read_body(
+    let post = |body: Value| {
         client
-            .authed(client.http.post(url))
+            .authed(client.http.post(url.clone()))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body.to_string()),
-        MAX_PAGE_BYTES,
-        Endpoint::Search,
-    )
-    .await?;
-    let result: SearchPage =
-        serde_json::from_slice(&bytes).map_err(|_| "Cloud returned an invalid response")?;
-    let mut ids = HashSet::new();
-    if result.page.size != limit
-        || result.items.len() > usize::from(limit)
-        || result.items.iter().any(|row| {
-            row.workspace_id != workspace
-                || row.source_key.as_ref().is_some_and(|key| {
-                    key.len() != 64
-                        || !key
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                })
-                || row.session_id.is_nil()
-                || row.revision.is_nil()
-                || !ids.insert(row.session_id)
-                || [&row.activity_started_at, &row.activity_ended_at]
-                    .into_iter()
-                    .flatten()
-                    .any(|value| OffsetDateTime::parse(value, &Rfc3339).is_err())
-        })
-    {
-        return Err("Cloud search response does not match the request".into());
+            .body(body.to_string())
+    };
+    let compatible = !request.filters.requires_flat() && request.page.sort.is_none();
+    if pinned_legacy != Some(true) {
+        let response = send(post(page.add_to(flat, false))).await?;
+        let can_retry = pinned_legacy.is_none()
+            && compatible
+            && matches!(
+                response.status(),
+                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+            );
+        if !can_retry {
+            let bytes = checked_body(response, MAX_PAGE_BYTES, Endpoint::Search).await?;
+            let result = SessionPage::decode(&bytes, workspace, page.limit, false)?;
+            result.validate_author(author, false)?;
+            return Ok((result, false));
+        }
     }
-    Ok(result)
+    if !compatible {
+        return Err("session_query_unavailable: this Cloud query needs flat search".into());
+    }
+    let body = page.add_to(legacy_query(request, author), true);
+    let bytes = super::read_body(post(body), MAX_PAGE_BYTES, Endpoint::Search).await?;
+    let result = SessionPage::decode(&bytes, workspace, page.limit, true)?;
+    result.validate_author(author, true)?;
+    Ok((result, true))
 }
 
 pub(crate) async fn search(
@@ -205,7 +164,11 @@ pub(crate) async fn search(
     }
     let combined = matches!(mode, SearchMode::All);
     let limit = request.limit;
-    let mut body = query_body(&request);
+    let author = request
+        .filters
+        .resolve_author(&config, request.workspace_id)
+        .await?;
+    let body = flat_query(&request, author);
     let context = json!([
         client.origin.as_str(),
         client.personal_workspace_id,
@@ -217,9 +180,10 @@ pub(crate) async fn search(
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let mut matched = None;
-    let position = match (combined, request.after) {
+    let mut pinned_legacy = None;
+    let position = match (combined, request.page.after.as_deref()) {
         (true, Some(cursor)) => {
-            let CombinedCursor(saved, pos, proof) = serde_json::from_slice(
+            let CombinedCursor(saved, pos, proof, legacy) = serde_json::from_slice(
                 &URL_SAFE_NO_PAD
                     .decode(cursor)
                     .map_err(|_| "invalid combined search cursor")?,
@@ -234,6 +198,7 @@ pub(crate) async fn search(
                 return Err("invalid combined search cursor".into());
             }
             matched = proof;
+            pinned_legacy = Some(legacy);
             Some(pos)
         }
         (_, after) => after.map(|cursor| Position::Cloud(cursor.into())),
@@ -245,16 +210,17 @@ pub(crate) async fn search(
         None if local_phase => 1,
         None => limit,
     };
-    let mut page = Map::new();
-    page.insert("size".into(), json!(cloud_limit));
-    if let Some(Position::Cloud(cursor)) = &position {
-        page.insert("after".into(), json!(cursor));
-    }
-    if let Some(cursor) = request.before {
-        page.insert("before".into(), json!(cursor));
-    }
-    body["page"] = Value::Object(page);
-    let result = fetch_page(&client, request.workspace_id, body, cloud_limit).await?;
+    let page = RequestPage {
+        limit: cloud_limit,
+        after: match &position {
+            Some(Position::Cloud(cursor)) => Some(cursor),
+            _ => None,
+        },
+        before: request.page.before.as_deref(),
+    };
+    let (result, legacy) =
+        fetch_page(&client, &request, &page, body, author, pinned_legacy).await?;
+    let mut public_page = result.schema_version.map(|_| result.page.clone());
     let previous_cursor = if combined {
         None
     } else {
@@ -307,7 +273,7 @@ pub(crate) async fn search(
     let next_cursor = match next {
         Some(pos) if combined => Some(
             URL_SAFE_NO_PAD.encode(
-                serde_json::to_vec(&CombinedCursor(binding, pos, matched))
+                serde_json::to_vec(&CombinedCursor(binding, pos, matched, legacy))
                     .map_err(|_| "could not encode search cursor")?,
             ),
         ),
@@ -320,6 +286,11 @@ pub(crate) async fn search(
             .is_some_and(|value| value.len() > 131072)
     {
         return Err("combined continuation exceeds the size limit; narrow the search".into());
+    }
+    if let Some(page) = &mut public_page {
+        page.limit = limit;
+        page.next_cursor.clone_from(&next_cursor);
+        page.previous_cursor.clone_from(&previous_cursor);
     }
     Ok(SearchResponse {
         source: if combined { "all" } else { "cloud" },
@@ -336,10 +307,9 @@ pub(crate) async fn search(
         truncated: next_cursor.is_some(),
         next_cursor,
         previous_cursor,
-        rank_version: Some(result.rank_version),
-        author_filter_applied: request
-            .filters
-            .has_author()
-            .then_some(result.author_filter_applied),
+        rank_version: result.rank_version,
+        author_filter_applied: author.map(|_| true),
+        schema_version: result.schema_version,
+        page: public_page,
     })
 }
