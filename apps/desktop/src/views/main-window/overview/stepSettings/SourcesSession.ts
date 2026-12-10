@@ -18,6 +18,7 @@ export type SourcesSnapshot = {
   permissions: FolderPermissions
   excludedFolders: readonly RepositoryItemPayload[]
   scanRoots: readonly ScanRootItem[]
+  folderError?: string | undefined
 }
 
 /** Read and update local scan choices for Settings. */
@@ -34,14 +35,15 @@ export class SourcesSession {
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener)
-    if (this.listeners.size === 1) void this.load()
+    if (this.listeners.size === 1) void this.reloadScanSettings()
     return () => {
       this.listeners.delete(listener)
       if (this.listeners.size === 0) ++this.readId
     }
   }
 
-  private async load() {
+  /** Read saved scan settings and folder access without rebuilding discovery. */
+  reloadScanSettings = async () => {
     const id = ++this.readId
     const previous = this.snapshot
     const [permissions, folders, roots] = await Promise.all([
@@ -60,28 +62,34 @@ export class SourcesSession {
           ? folders.filter((folder) => !folder.enabled)
           : current.excludedFolders,
       scanRoots: roots && current.scanRoots === previous.scanRoots ? roots : current.scanRoots,
+      folderError: folders && roots ? undefined : "Could not load saved scan settings.",
     })
   }
 
   /** Rebuild local discovery after a grant, then read the current scan settings. */
   refresh = async () => {
     await refreshRepositories().catch(() => [])
-    await this.load()
+    await this.reloadScanSettings()
   }
 
   /** Check access granted through System Settings. Rebuild discovery if access changed. */
   recheck = async () => {
     const found = await recheckFolderPermissions().catch(() => [])
     if (found.length > 0) await this.refresh()
-    else await this.load()
+    else await this.reloadScanSettings()
   }
 
   /** Restore an explicit exclusion without changing Cloud folder approval. */
   restoreFolder = async (key: string) => {
-    await setRepositoryEnabled(key, true)
-    this.update({
-      excludedFolders: this.snapshot.excludedFolders.filter((folder) => folder.key !== key),
-    })
+    try {
+      await setRepositoryEnabled(key, true)
+      this.update({
+        excludedFolders: this.snapshot.excludedFolders.filter((folder) => folder.key !== key),
+      })
+    } finally {
+      // The command can fail after the local policy changes.
+      await this.reloadScanSettings()
+    }
   }
 
   /** Change a saved repository search location. Local transcript discovery is separate. */
