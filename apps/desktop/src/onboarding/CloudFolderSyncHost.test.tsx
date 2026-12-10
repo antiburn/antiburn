@@ -433,9 +433,7 @@ it("shows the result of Sync now while the queue continues in the background", a
       result: { coverageGaps: ["SourceAccess"], coveragePending: false, sessionsLeft: 1 },
     },
   })
-  expect(
-    await screen.findByTitle("0 sessions uploaded · at least 1 left · preparing uploads"),
-  ).toBeVisible()
+  expect(await screen.findByTitle("0 sessions uploaded · at least 1 left")).toBeVisible()
   expect(
     screen.getByText(
       "At least 1 session left after the check. Some session sources could not be read.",

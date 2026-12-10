@@ -47,7 +47,7 @@ it.each([
   ["SourceAccess", "More sessions to check"],
   ["UnsupportedSource", "Some session formats aren't supported for sync"],
   ["IncompleteEvidence", "Some sessions are missing details needed to sync"],
-  ["UnknownActivity", "Some sessions have no known activity date"],
+  ["UnknownActivity", "More sessions to check"],
   ["WorkspaceAccess", "Some workspaces need access"],
   ["StorageUnavailable", "Some sessions need another check"],
 ] as const)("explains the %s gap without claiming the queue is complete", (gap, phase) => {
@@ -96,7 +96,7 @@ it("reports the matching request's partial result even after the queue changes",
   const status = { ...initial, coverageComplete: true, check }
   expect(cloudSyncCheckMessage(status, 1)).toBeUndefined()
   expect(cloudSyncCheckMessage(status, 2)).toBe(
-    "At least 2 sessions left after the check. Some sessions have no known activity date.",
+    "At least 2 sessions left after the check. Some sessions could not be checked.",
   )
   expect(
     cloudSyncCheckMessage(
@@ -186,10 +186,18 @@ it("keeps the measured byte subtotal when discovery and transfer activity change
     cloudUploadMessage({ ...active, discovering: true, uploading: 0 }, false, 5_099_999).text,
   ).toBe("42 sessions uploaded · at least 4 left · at least 5 MB remaining")
   expect(
-    cloudUploadMessage({ ...active, uploading: 0, preparing: true }, false, 350).text,
-  ).toBe(
-    "42 sessions uploaded · at least 4 left · preparing uploads · at least 350 B remaining",
-  )
+    cloudUploadMessage(
+      {
+        ...active,
+        syncing: true,
+        uploading: 0,
+        preparing: true,
+        coverageGaps: ["UnknownActivity"],
+      },
+      false,
+      350,
+    ).text,
+  ).toBe("42 sessions uploaded · at least 4 left · at least 350 B remaining")
   expect(
     cloudUploadMessage({ ...active, uploading: 0, waitingForCloud: true }, false, null).text,
   ).toBe("42 sessions uploaded · at least 4 left · waiting for Cloud")
