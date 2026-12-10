@@ -289,7 +289,7 @@ fn snapshot(app: &tauri::AppHandle, engine: &Engine) -> Snapshot {
         access_update: engine.access_update.filter(|status| {
             current && (session.is_some() || matches!(status, AccessUpdateStatus::Waiting))
         }),
-        capture_enabled: cfg!(unix)
+        capture_enabled: folder_sync::CAPTURE_SUPPORTED
             && setup_error.is_none()
             && session.is_some_and(|session| session.allows(auth::DeviceAction::CaptureWrite)),
         folder_sync_version: 1,

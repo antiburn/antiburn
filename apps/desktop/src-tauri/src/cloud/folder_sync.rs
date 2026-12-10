@@ -42,6 +42,9 @@ use tauri::{AppHandle, Emitter, Listener, Manager};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tokio::sync::{Mutex, Notify, OnceCell};
 
+// Desktop capture needs source discovery and folder identity checks that the
+// headless worker does not provide.
+pub(super) const CAPTURE_SUPPORTED: bool = cfg!(unix);
 const EVENT_CHANGED: &str = "cloud:folder-sync-changed";
 
 /// Hold one account-bound editor catalog and one connection to the shared
@@ -378,6 +381,13 @@ enum Availability {
 }
 
 impl Availability {
+    fn with_capture_worker(self, worker_ready: bool) -> Self {
+        match self {
+            Self::Ready if !CAPTURE_SUPPORTED || !worker_ready => Self::CaptureUnavailable,
+            _ => self,
+        }
+    }
+
     fn blocked_reason(self) -> Option<&'static str> {
         match self {
             Self::Ready => None,
@@ -737,7 +747,7 @@ async fn snapshot(
     ensure_current(&controller, account)?;
     // Platforms without a worker can show the catalog without opening the
     // shared queue or creating upload policy.
-    let (policy, saved) = if cfg!(unix) {
+    let (policy, saved) = if CAPTURE_SUPPORTED {
         load(host.queue().await?, &account.owner).await?
     } else {
         (PolicySnapshot::default(), SavedEditor::default())
@@ -792,13 +802,9 @@ async fn snapshot(
     let account = latest_access.as_ref().unwrap_or(account);
     let workspaces = workspace_rows(account, &policy);
     ensure_current(&controller, account)?;
-    let availability = if !cfg!(unix)
-        || (account.availability == Availability::Ready && !host.ready.load(Ordering::Acquire))
-    {
-        Availability::CaptureUnavailable
-    } else {
-        account.availability
-    };
+    let availability = account
+        .availability
+        .with_capture_worker(host.ready.load(Ordering::Acquire));
     let needs_approval_ids = policy
         .choices
         .values()
@@ -1020,7 +1026,7 @@ async fn save_confirmed(
 ) -> Result<SaveResult, String> {
     use super::repository_checkout::lookup_checkout_origin;
 
-    if !cfg!(unix) {
+    if !CAPTURE_SUPPORTED {
         return Ok(SaveResult::Blocked {
             reason: "capture-unavailable",
         });

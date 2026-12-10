@@ -2,6 +2,33 @@ use super::*;
 use antiburn_cloud_sync::policy::FolderRoutes;
 
 #[test]
+fn editor_availability_preserves_access_reasons_without_capture() {
+    for worker_ready in [false, true] {
+        for (access, expected) in [
+            (Availability::DeviceAccess, "device-access"),
+            (Availability::WorkspaceAccess, "workspace-access"),
+        ] {
+            let availability = access.with_capture_worker(worker_ready);
+            assert_eq!(serde_json::to_value(availability).unwrap(), expected);
+        }
+    }
+    let ready = Availability::Ready;
+    assert_eq!(
+        serde_json::to_value(ready.with_capture_worker(false)).unwrap(),
+        "capture-unavailable"
+    );
+    let expected = if cfg!(unix) {
+        "ready"
+    } else {
+        "capture-unavailable"
+    };
+    assert_eq!(
+        serde_json::to_value(ready.with_capture_worker(true)).unwrap(),
+        expected
+    );
+}
+
+#[test]
 fn workspace_checks_keep_the_latest_verified_membership() {
     let owner = PolicyOwner {
         issuer: "https://auth.example.test".into(),

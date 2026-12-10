@@ -1,6 +1,8 @@
 //! Bind worker activity and durable upload counts to the current editor revision.
 
-use super::{Access, Availability, Binding, Host, account_access, lock_reviewed_account};
+use super::{
+    Access, Availability, Binding, CAPTURE_SUPPORTED, Host, account_access, lock_reviewed_account,
+};
 use antiburn_cloud_sync::{
     policy::{BytesLeft, CoverageGap, PolicyOwner, PolicySnapshot, PolicyStore, SyncProgress},
     queue::{Queue, Service},
@@ -300,7 +302,7 @@ pub(crate) async fn cloud_folder_sync_status(
     let host = &controller.folder_sync;
     let sequence = host.status_sequence.fetch_add(1, Ordering::AcqRel) + 1;
     let account = account_access(&app, binding).await?;
-    if !cfg!(unix) {
+    if !CAPTURE_SUPPORTED {
         return Ok(UploadStatus {
             sequence,
             // A grant update cannot enable capture on this platform.
@@ -412,7 +414,7 @@ pub(crate) async fn cloud_folder_sync_set_paused(
     paused: bool,
 ) -> Result<(), String> {
     let account = account_access(&app, binding).await?;
-    if !cfg!(unix) {
+    if !CAPTURE_SUPPORTED {
         return Err("Cloud sync is unavailable.".into());
     }
     let host = &app.state::<super::Controller>().folder_sync;

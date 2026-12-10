@@ -591,7 +591,8 @@ impl Queue {
                     return Err(QueueError::InvalidState);
                 }
                 if let Some(id) = physical_id {
-                    let (device, inode) = owner::named_identity(&path, true)?;
+                    let (device, inode) =
+                        owner::named_identity(&path, owner::IdentityKind::Directory)?;
                     if id != format!("{device}:{inode}") {
                         return Err(QueueError::InvalidState);
                     }

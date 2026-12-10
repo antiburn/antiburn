@@ -1,7 +1,8 @@
 //! Start the single folder sync worker independently of all windows.
 
 use super::{
-    Access, Availability, Binding, Host, authority::DesktopAuthority, read_saved, source_scan,
+    Access, Availability, Binding, CAPTURE_SUPPORTED, Host, authority::DesktopAuthority,
+    read_saved, source_scan,
 };
 use crate::cloud::{Controller, auth::Config, file_sources::check_codex_header};
 use antiburn_cloud_capture::{BuiltinProvider, CaptureSourceKind, Limits};
@@ -24,7 +25,7 @@ const TURN_DELAY: Duration = Duration::from_secs(30);
 /// Desktop exposes the editor on every Cloud build. Platforms that cannot
 /// export safely report that state through the editor instead of another worker.
 pub(in crate::cloud) fn start(app: AppHandle, config: Option<Config>) {
-    if !cfg!(unix) {
+    if !CAPTURE_SUPPORTED {
         return;
     }
     let Some(config) = config else {
