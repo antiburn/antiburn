@@ -1,5 +1,10 @@
 use super::*;
+use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt};
 use std::{fs, fs::OpenOptions, time::Duration};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FindClose, FindFirstFileW, WIN32_FIND_DATAW,
+};
 
 #[test]
 fn reads_committed_wal_rows_without_switching_snapshots() {
@@ -21,10 +26,11 @@ fn reads_committed_wal_rows_without_switching_snapshots() {
             .len()
             > 32
     );
-    let database = AdmittedDatabase::open(&path).unwrap();
+    let database = AdmittedDatabase::open(&path.with_file_name("STORE % #.DB")).unwrap();
     let snapshot = database
         .connect(Instant::now() + Duration::from_secs(5))
         .unwrap();
+    assert_eq!(snapshot.filename, "store % #.db");
     let wal = journal_handle(&snapshot)
         .unwrap()
         .expect("SQLite holds the WAL");
@@ -44,6 +50,85 @@ fn reads_committed_wal_rows_without_switching_snapshots() {
         .unwrap();
     assert_eq!(values, "before");
     database.verify(Some(&snapshot)).unwrap();
+}
+
+#[test]
+fn refuses_a_short_alias_for_the_database_filename() {
+    let temp = tempfile::tempdir().unwrap();
+    let name = "long database filename.db";
+    let path = temp.path().join(name);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE owned (value TEXT);")
+        .unwrap();
+    let file = File::open(&path).unwrap();
+    assert_eq!(database_filename(&file, name).unwrap(), name);
+    assert!(matches!(
+        database_filename(&file, "LONGDA~1.DB"),
+        Err(Error::InvalidSource)
+    ));
+
+    let wide_path: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: the path is terminated and data is writable for the call.
+    let search = unsafe { FindFirstFileW(wide_path.as_ptr(), &mut data) };
+    assert_ne!(search, INVALID_HANDLE_VALUE);
+    // SAFETY: FindFirstFileW returned a live search handle.
+    assert_ne!(unsafe { FindClose(search) }, 0);
+    let len = data
+        .cAlternateFileName
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap();
+    // Some volumes do not generate short names. The handle comparison above
+    // still runs on those volumes.
+    if len != 0 {
+        let alias = String::from_utf16(&data.cAlternateFileName[..len]).unwrap();
+        assert!(matches!(
+            AdmittedDatabase::open(&path.with_file_name(alias)),
+            Err(Error::InvalidSource)
+        ));
+    }
+}
+
+#[test]
+fn retries_sharing_violations_on_ancestors_main_and_sidecars() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("store");
+    fs::create_dir(&parent).unwrap();
+    let path = parent.join("store.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE owned (value TEXT);")
+        .unwrap();
+    let database = AdmittedDatabase::open(&path).unwrap();
+    let sidecar = parent.join("store.db-shm");
+    fs::write(&sidecar, []).unwrap();
+
+    for path in [&parent, &path, &sidecar] {
+        let blocker = OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap();
+        assert!(
+            matches!(
+                database.connect(Instant::now() + Duration::from_secs(5)),
+                Err(Error::Busy)
+            ),
+            "{}",
+            path.display()
+        );
+        drop(blocker);
+    }
+
+    fs::remove_file(sidecar).unwrap();
+    assert!(
+        database
+            .connect(Instant::now() + Duration::from_secs(5))
+            .is_ok()
+    );
 }
 
 #[test]

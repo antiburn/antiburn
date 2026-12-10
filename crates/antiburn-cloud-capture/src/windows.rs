@@ -27,18 +27,19 @@ use windows_sys::Wdk::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        GENERIC_READ, GENERIC_WRITE, HANDLE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
-        UNICODE_STRING,
+        ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE, OBJ_CASE_INSENSITIVE,
+        RtlNtStatusToDosError, UNICODE_STRING,
     },
     Globalization::{CSTR_EQUAL, CompareStringOrdinal},
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-        FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_TRAVERSE, FILE_TYPE_DISK, FileBasicInfo, FileDispositionInfo, FileIdInfo,
-        FileRenameInfo, GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        GetFileType, QueryDosDeviceW, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+        FILE_READ_DATA, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK, FileBasicInfo, FileDispositionInfo,
+        FileIdInfo, FileRenameInfo, GetDriveTypeW, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, GetFileType, GetFinalPathNameByHandleW, QueryDosDeviceW,
+        READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_NONE,
     },
     System::WindowsProgramming::DRIVE_FIXED,
 };
@@ -216,13 +217,63 @@ pub(crate) fn database_file(parent: &File, name: &str, pin: bool) -> io::Result<
     Ok(file)
 }
 
+/// Use the actual file name to derive SQLite sidecars. Accept case differences,
+/// but reject short-name aliases that can refer to a different set of sidecars.
+pub(crate) fn database_filename(file: &File, supplied: &str) -> crate::Result<String> {
+    use crate::Error;
+
+    let mut path = vec![0; MAX_PATH_UNITS];
+    // SAFETY: file owns the live handle and path is writable for the call.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            path.as_mut_ptr(),
+            path.len() as u32,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_NONE,
+        )
+    } as usize;
+    if len == 0 {
+        return Err(source_open_error(io::Error::last_os_error()));
+    }
+    if len >= path.len() {
+        return Err(Error::InvalidSource);
+    }
+    let name = path[..len]
+        .rsplit(|&unit| unit == u16::from(b'\\'))
+        .next()
+        .filter(|name| !name.is_empty())
+        .ok_or(Error::InvalidSource)?;
+    let supplied: Vec<_> = supplied.encode_utf16().collect();
+    // SAFETY: both buffers stay live, and the lengths count their UTF-16 units.
+    let comparison = unsafe {
+        CompareStringOrdinal(
+            name.as_ptr(),
+            name.len() as i32,
+            supplied.as_ptr(),
+            supplied.len() as i32,
+            1,
+        )
+    };
+    if comparison != CSTR_EQUAL {
+        return Err(Error::InvalidSource);
+    }
+    String::from_utf16(name).map_err(|_| Error::InvalidSource)
+}
+
+/// Treat a conflicting Windows open as a retryable source read.
+pub(crate) fn source_open_error(error: io::Error) -> crate::Error {
+    if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
+        crate::Error::Busy
+    } else {
+        error.into()
+    }
+}
+
 /// Deny data-write sharing on the exact open file until the returned handle
 /// closes. An open writer or writable mapping can prevent this pin.
 pub(crate) fn pin_source_read(file: &File) -> crate::Result<File> {
-    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
-
     // An empty relative name opens the exact object held by file.
-    match open_relative_with_sharing(
+    open_relative_with_sharing(
         file,
         &[],
         Some(false),
@@ -230,12 +281,8 @@ pub(crate) fn pin_source_read(file: &File) -> crate::Result<File> {
         FILE_OPEN,
         null_mut(),
         FILE_SHARE_READ | FILE_SHARE_DELETE,
-    ) {
-        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
-            Err(crate::Error::Busy)
-        }
-        result => Ok(result?),
-    }
+    )
+    .map_err(source_open_error)
 }
 
 fn check_disk(file: &File, directory: bool) -> io::Result<()> {

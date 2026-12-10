@@ -2,8 +2,8 @@
 
 use super::{MAX_ID_BYTES, begin_snapshot, check_deadline, sql_error};
 use crate::windows::{
-    SQLITE_SIDECAR_SUFFIXES, database_file, file_identity, file_links, normalized_drive_path,
-    pin_source_read, same_file, source_directories,
+    SQLITE_SIDECAR_SUFFIXES, database_file, database_filename, file_identity, file_links,
+    normalized_drive_path, pin_source_read, same_file, source_directories, source_open_error,
 };
 use crate::{Error, Result};
 use rusqlite::{Connection, OpenFlags, config::DbConfig, ffi};
@@ -37,6 +37,7 @@ pub(crate) struct Snapshot {
     connection: Connection,
     ancestors: Vec<(PathBuf, File)>,
     main: File,
+    filename: String,
     sidecars: [Option<File>; 3],
     main_read_pin: Option<File>,
 }
@@ -61,10 +62,11 @@ impl AdmittedDatabase {
         if filename.len() > MAX_ID_BYTES {
             return Err(Error::InvalidSource);
         }
-        let ancestors = source_directories(directory, false)?;
+        let ancestors = source_directories(directory, false).map_err(source_open_error)?;
         let parent = &ancestors.last().ok_or(Error::InvalidSource)?.1;
-        let file = database_file(parent, filename, false)?;
-        sidecars(parent, filename, false)?;
+        let file = database_file(parent, filename, false).map_err(source_open_error)?;
+        let actual_filename = database_filename(&file, filename)?;
+        sidecars(parent, &actual_filename, false)?;
         Ok(Self {
             path: path.to_owned(),
             filename: filename.to_owned(),
@@ -97,24 +99,32 @@ impl AdmittedDatabase {
         check_deadline(deadline)?;
         let path = normalized_drive_path(&self.path)?;
         let parent_path = path.parent().ok_or(Error::InvalidSource)?;
-        let ancestors = source_directories(parent_path, true).map_err(|_| Error::SourceChanged)?;
+        let ancestors = source_directories(parent_path, true).map_err(|error| {
+            match source_open_error(error) {
+                Error::Io(
+                    ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidInput,
+                ) => Error::SourceChanged,
+                error => error,
+            }
+        })?;
         for ((_, old), (_, current)) in self.ancestors.iter().zip(&ancestors) {
             if !same_file(old, current)? {
                 return Err(Error::SourceChanged);
             }
         }
         let parent = &ancestors.last().ok_or(Error::InvalidSource)?.1;
-        let main = database_file(parent, &self.filename, true)?;
+        let main = database_file(parent, &self.filename, true).map_err(source_open_error)?;
         if file_identity(main.as_raw_handle())? != self.identity {
             return Err(Error::SourceChanged);
         }
-        let pinned_sidecars = sidecars(parent, &self.filename, true)?;
+        let filename = database_filename(&main, &self.filename)?;
+        let pinned_sidecars = sidecars(parent, &filename, true)?;
         let main_read_pin = if pinned_sidecars.iter().all(Option::is_none) && has_wal_header(&main)?
         {
             // Without a WAL, SQLite cannot coordinate through its shared-memory
             // locks. Only read the main file if Windows grants a no-writer pin.
             let pin = pin_source_read(&main)?;
-            if sidecars(parent, &self.filename, true)?
+            if sidecars(parent, &filename, true)?
                 .iter()
                 .any(Option::is_some)
             {
@@ -128,9 +138,8 @@ impl AdmittedDatabase {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
             | OpenFlags::SQLITE_OPEN_URI;
-        let connection =
-            Connection::open_with_flags(capture_uri(&path, main_read_pin.is_some())?, flags)
-                .map_err(sql_error)?;
+        let uri = capture_uri(&path.with_file_name(&filename), main_read_pin.is_some())?;
+        let connection = Connection::open_with_flags(uri, flags).map_err(sql_error)?;
         connection
             .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
             .map_err(sql_error)?;
@@ -138,6 +147,7 @@ impl AdmittedDatabase {
             connection,
             ancestors,
             main,
+            filename,
             sidecars: pinned_sidecars,
             main_read_pin,
         };
@@ -169,7 +179,7 @@ impl AdmittedDatabase {
         }
         if snapshot.main_read_pin.is_some() {
             let (_, parent) = snapshot.ancestors.last().ok_or(Error::InvalidSource)?;
-            if sidecars(parent, &self.filename, true)?
+            if sidecars(parent, &snapshot.filename, true)?
                 .iter()
                 .any(Option::is_some)
             {
@@ -193,10 +203,12 @@ fn has_wal_header(mut file: &File) -> Result<bool> {
 fn sidecars(parent: &File, filename: &str, pin: bool) -> Result<[Option<File>; 3]> {
     let mut files = [None, None, None];
     for (file, suffix) in files.iter_mut().zip(SQLITE_SIDECAR_SUFFIXES) {
-        match database_file(parent, &format!("{filename}{suffix}"), pin) {
+        match database_file(parent, &format!("{filename}{suffix}"), pin).map_err(source_open_error)
+        {
             Ok(opened) => *file = Some(opened),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(_) => return Err(Error::InvalidSource),
+            Err(Error::Io(ErrorKind::NotFound)) => {}
+            Err(Error::Io(ErrorKind::InvalidInput)) => return Err(Error::InvalidSource),
+            Err(error) => return Err(error),
         }
     }
     Ok(files)
