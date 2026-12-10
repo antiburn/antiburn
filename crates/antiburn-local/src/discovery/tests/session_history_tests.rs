@@ -75,6 +75,16 @@ fn codex_counts_only_completed_changes_joined_to_the_owned_turn() {
             .contains(&root.path().join("dev/app/old"))
     );
     assert!(conflicted.directories.contains(external.parent().unwrap()));
+
+    let unsupported = content.replace("\"0.160.1\"", "\"0.161.0\"");
+    let history =
+        parse_history(unsupported.as_bytes(), AgentKind::Codex, "thread", i64::MAX).unwrap();
+    assert!(!history.complete);
+    assert_eq!(
+        history.directories,
+        BTreeSet::from([root.path().join("dev/app")])
+    );
+    assert!(history.activity_epoch.is_none());
 }
 
 #[test]

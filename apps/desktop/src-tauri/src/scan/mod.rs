@@ -1294,6 +1294,8 @@ async fn pass(
         error: None,
         outcomes: std::collections::HashMap::new(),
         list_changed: false,
+        #[cfg(feature = "cloud")]
+        folder_counts_dirty: false,
     };
     let described = owner::discover_and_run(
         app,
@@ -1788,6 +1790,8 @@ struct IncrementalAdmission<'a> {
     error: Option<anyhow::Error>,
     outcomes: std::collections::HashMap<SessionKey, AttemptOutcome>,
     list_changed: bool,
+    #[cfg(feature = "cloud")]
+    folder_counts_dirty: bool,
 }
 
 enum AttemptOutcome {
@@ -2006,8 +2010,8 @@ impl IncrementalAdmission<'_> {
             return None;
         };
         #[cfg(feature = "cloud")]
-        if checked_folder_evidence {
-            self.io.folder_counts_changed();
+        {
+            self.folder_counts_dirty |= checked_folder_evidence;
         }
         self.io.wake_workers();
         for observation in discovery_report(
@@ -2039,7 +2043,12 @@ impl IncrementalAdmission<'_> {
         Some(incarnations[0].1)
     }
 
-    async fn delete_rejected(&mut self, guard: &Arc<SessionWriteGuard>, key: &SessionKey) -> bool {
+    async fn delete_rejected(
+        &mut self,
+        guard: &Arc<SessionWriteGuard>,
+        key: &SessionKey,
+        group: Option<crate::store::ExcludedSessionGroup>,
+    ) -> bool {
         self.outcomes.insert(key.clone(), AttemptOutcome::Failed);
         if self.io.cancelled() {
             return false;
@@ -2050,7 +2059,9 @@ impl IncrementalAdmission<'_> {
             if io.cancelled() {
                 return Ok(None);
             }
-            store.delete_session_if_current(&guard).map(Some)
+            store
+                .delete_session_if_current(&guard, group.as_ref())
+                .map(Some)
         })
         .await;
         match self.io.checked(deleted) {
@@ -2577,6 +2588,7 @@ async fn describe_with_gate(
                             .delete_rejected(
                                 guard.as_ref().expect("a dispatched write has a guard"),
                                 &record.key,
+                                None,
                             )
                             .await;
                     }
@@ -2606,6 +2618,7 @@ async fn describe_with_gate(
                         .delete_rejected(
                             guard.as_ref().expect("a dispatched write has a guard"),
                             &key,
+                            None,
                         )
                         .await;
                 }

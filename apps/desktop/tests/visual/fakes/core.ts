@@ -726,6 +726,9 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     }
     case "get_folder_permissions":
       return { deferred: [], granted: [], supported: false }
+    case "list_scan_roots":
+    case "list_session_folders":
+      return []
     case "list_repositories":
       return empty
         ? []
