@@ -29,14 +29,23 @@ impl Confirmation {
     /// Revoke an old checkout only if the new approval covers the same verified fetch origin.
     pub(super) fn replacement_origins_match(
         &self,
+        previous: &PolicySnapshot,
         origins: &BTreeMap<String, RepositoryId>,
     ) -> bool {
         self.replaced_checkout_approvals
             .iter()
             .all(|(old, replacement)| {
-                origins
-                    .get(old)
-                    .is_some_and(|origin| origins.get(replacement) == Some(origin))
+                let Some(FolderDecision::Approved {
+                    routes: FolderRoutes::Full { origin: saved },
+                    ..
+                }) = previous.choices.get(old).map(|choice| &choice.decision)
+                else {
+                    return false;
+                };
+                origins.get(old).is_some_and(|origin| {
+                    origins.get(replacement) == Some(origin)
+                        && saved.as_ref().is_none_or(|saved| origin == saved)
+                })
             })
     }
 }

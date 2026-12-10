@@ -523,9 +523,11 @@ export function CloudFolderSyncHost({
               )
               .map(({ folderId }) => folderId)
             const reviewed = new Set(reviewedIds)
+            const reviewedAssignments = getReviewedFolderAssignments(snapshot.inputs, selected)
+            const assigned = new Set(reviewedAssignments.map(({ folderId }) => folderId))
             const replacedCheckoutApprovals = Object.fromEntries(
               Object.entries(draft.replacedCheckoutApprovals ?? {}).filter(
-                ([old, replacement]) => !reviewed.has(old) && reviewed.has(replacement),
+                ([old, replacement]) => !reviewed.has(old) && assigned.has(replacement),
               ),
             )
             onStart?.()
@@ -533,7 +535,7 @@ export function CloudFolderSyncHost({
               expectedRevision,
               mode: settings ? "settings" : "onboarding",
               selection: { roots, assignments, excludedIds, reviewedIds },
-              assignments: getReviewedFolderAssignments(snapshot.inputs, selected),
+              assignments: reviewedAssignments,
               approveFolderIds,
               ...(Object.keys(replacedCheckoutApprovals).length > 0 && {
                 replacedCheckoutApprovals,

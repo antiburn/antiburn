@@ -1135,7 +1135,7 @@ async fn save_confirmed(
             reason: "folder-access",
         });
     };
-    if !confirmation.replacement_origins_match(&origins) {
+    if !confirmation.replacement_origins_match(&policy, &origins) {
         return Ok(SaveResult::Conflict);
     }
     let workspaces = account
