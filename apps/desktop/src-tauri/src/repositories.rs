@@ -115,6 +115,7 @@ fn legacy_ignored_paths_for_index(state_dir: &Path) -> anyhow::Result<HashSet<St
 }
 
 /// Only the scan scheduler retries SQLite contention after a refresh fails.
+#[derive(Clone, Copy)]
 pub(crate) enum RepositoryRefreshTrigger {
     Scan,
     Manual,
@@ -125,19 +126,16 @@ pub(crate) async fn refresh(
     app: &AppHandle,
     trigger: RepositoryRefreshTrigger,
 ) -> anyhow::Result<()> {
-    let result = refresh_from_store(&app.state::<Store>(), Some(app)).await;
-    if let Err(error) = &result
-        && error.is::<rusqlite::Error>()
-        && (matches!(trigger, RepositoryRefreshTrigger::Manual)
-            || sqlite_contention(error).is_none())
-    {
-        storage_health::note_failure(app, StorageOperation::RepositoryFolders, error);
-    }
-    result.map(|_| ())
+    refresh_from_store(&app.state::<Store>(), Some((app, trigger)))
+        .await
+        .map(|_| ())
 }
 
-async fn refresh_from_store(store: &Store, app: Option<&AppHandle>) -> anyhow::Result<bool> {
-    retry_repository_refresh(|| refresh_once(store, app)).await
+async fn refresh_from_store(
+    store: &Store,
+    report: Option<(&AppHandle, RepositoryRefreshTrigger)>,
+) -> anyhow::Result<bool> {
+    retry_repository_refresh(|| refresh_once(store, report)).await
 }
 
 async fn retry_repository_refresh<F>(mut refresh: impl FnMut() -> F) -> anyhow::Result<bool>
@@ -153,44 +151,66 @@ where
     anyhow::bail!("repository refresh was superseded by a policy change");
 }
 
+/// Report read or write errors before releasing the repository policy lock.
+/// This orders each failure before any later recovery.
+fn report_refresh_error<T>(
+    report: Option<&(AppHandle, RepositoryRefreshTrigger)>,
+    result: anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    if let (Some((app, trigger)), Err(error)) = (report, &result)
+        && error.is::<rusqlite::Error>()
+        && (matches!(trigger, RepositoryRefreshTrigger::Manual)
+            || sqlite_contention(error).is_none())
+    {
+        storage_health::note_failure(app, StorageOperation::RepositoryFolders, error);
+    }
+    result
+}
+
 async fn refresh_once(
     store: &Store,
-    app: Option<&AppHandle>,
+    report: Option<(&AppHandle, RepositoryRefreshTrigger)>,
 ) -> anyhow::Result<(RepositoryPolicyPublishOutcome, bool)> {
+    let report = report.map(|(app, trigger)| (app.clone(), trigger));
+    let read_report = report.clone();
     let read_store = store.clone();
     let guard = REPOSITORY_POLICY_LOCK.lock().await;
     let (policy, ignored, sessions, known, scan_roots, repository_exclusions) =
         tauri::async_runtime::spawn_blocking(move || {
             let _guard = guard;
-            let policy = read_store.repository_policy_snapshot()?;
-            let mut ignored = policy.ignored_paths.clone();
-            // Include legacy exclusions when rebuilding the repository list.
-            ignored.extend(legacy_ignored_paths_for_index(read_store.state_dir())?);
-            let sessions = read_store.recent_local_sessions_excluding(
-                0,
-                MAX_SESSIONS_CONSIDERED,
-                &DisabledAgents::default(),
-            )?;
-            let known = read_store.repositories()?;
-            let scan_roots: Vec<_> = read_store
-                .scan_roots()?
-                .into_iter()
-                .map(PathBuf::from)
-                .collect();
-            let folder_exclusions = read_store
-                .excluded_session_folders()?
-                .iter()
-                .map(|path| ignored_paths::normalize(path))
-                .collect();
-            let repository_exclusions = ignored.difference(&folder_exclusions).cloned().collect();
-            Ok::<_, anyhow::Error>((
-                policy,
-                ignored,
-                sessions,
-                known,
-                scan_roots,
-                repository_exclusions,
-            ))
+            let result = (|| {
+                let policy = read_store.repository_policy_snapshot()?;
+                let mut ignored = policy.ignored_paths.clone();
+                // Include legacy exclusions when rebuilding the repository list.
+                ignored.extend(legacy_ignored_paths_for_index(read_store.state_dir())?);
+                let sessions = read_store.recent_local_sessions_excluding(
+                    0,
+                    MAX_SESSIONS_CONSIDERED,
+                    &DisabledAgents::default(),
+                )?;
+                let known = read_store.repositories()?;
+                let scan_roots: Vec<_> = read_store
+                    .scan_roots()?
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect();
+                let folder_exclusions = read_store
+                    .excluded_session_folders()?
+                    .iter()
+                    .map(|path| ignored_paths::normalize(path))
+                    .collect();
+                let repository_exclusions =
+                    ignored.difference(&folder_exclusions).cloned().collect();
+                Ok((
+                    policy,
+                    ignored,
+                    sessions,
+                    known,
+                    scan_roots,
+                    repository_exclusions,
+                ))
+            })();
+            report_refresh_error(read_report.as_ref(), result)
         })
         .await??;
 
@@ -218,12 +238,16 @@ async fn refresh_once(
     retain_disabled(&mut records, known);
     surface_orphaned_opt_outs(&mut records, &repository_exclusions, &access).await;
     let store = store.clone();
-    let app = app.cloned();
     let guard = REPOSITORY_POLICY_LOCK.lock().await;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
-        let published = store.publish_repository_refresh(policy.generation, &records, deferred)?;
-        if let (Some(app), (RepositoryPolicyPublishOutcome::Published, true)) = (app, published) {
+        let published = report_refresh_error(
+            report.as_ref(),
+            store.publish_repository_refresh(policy.generation, &records, deferred),
+        )?;
+        if let (Some((app, _)), (RepositoryPolicyPublishOutcome::Published, true)) =
+            (report, published)
+        {
             storage_health::note_ok(&app, StorageOperation::RepositoryFolders);
         }
         Ok(published)
