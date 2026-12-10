@@ -156,6 +156,7 @@ mod unix {
     const MAX_PATH_BYTES: usize = 4096;
     const MAX_POINTER_BYTES: usize = 8192;
     const MAX_CONFIG_BYTES: usize = 64 * 1024;
+    const MAX_PACKED_REFS_BYTES: usize = 1024 * 1024;
     const MAX_FETCH_OUTPUT: usize = 4097;
     const LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
     static LOOKUP_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -180,35 +181,31 @@ mod unix {
             .await
             .ok()?
             .ok()?;
-        let first = checkout_snapshot(cwd, deadline).await.ok()??;
-        if first.path != approved_root {
-            return None;
-        }
-        let commit = resolve_head(&first, deadline).await?;
-        let (CheckoutOrigin::Verified { origin, .. }, _) =
-            inspect(cwd, &ParsedOrigins::new(), deadline).await?
-        else {
-            return None;
-        };
-        if resolve_head(&first, deadline).await? != commit
-            || checkout_snapshot(cwd, deadline).await.ok()?.as_ref() != Some(&first)
+        let first = capture_snapshot(cwd, approved_root, deadline).await?;
+        let (checkout, commit) = &first;
+        let (config, _) = inspect_config(checkout, &ParsedOrigins::new(), deadline).await?;
+        if capture_snapshot(cwd, approved_root, deadline)
+            .await
+            .as_ref()
+            != Some(&first)
         {
             return None;
         }
-        let kind = if first.git_path == first.common_path {
+        let kind = if checkout.git_path == checkout.common_path {
             "checkout"
         } else {
             "worktree"
         };
         let mut data = json!({ "commit": commit, "kind": kind });
-        if let Some(branch) = path_record(&first.head.bytes)
+        if let Some(branch) = path_record(&checkout.head.bytes)
             .ok()?
             .strip_prefix("ref: refs/heads/")
             .filter(|branch| !branch.is_empty() && branch.len() <= 255)
         {
             data["branch"] = json!(branch);
         }
-        if let Some((owner, name)) = origin
+        if let Some((owner, name)) = config
+            .origin
             .as_ref()
             .and_then(|origin| origin.as_label().strip_prefix("github.com/"))
             .and_then(|slug| slug.split_once('/'))
@@ -258,28 +255,69 @@ mod unix {
         })
     }
 
-    async fn resolve_head(checkout: &Checkout, deadline: Instant) -> Option<String> {
-        let args = [
-            "--git-dir",
-            checkout.git_path.to_str()?,
-            "--work-tree",
-            checkout.path.to_str()?,
-            "rev-parse",
-            "--verify",
-            "HEAD^{commit}",
-        ];
-        let output = run_git(&args, None, 128, deadline).await?;
-        if !output.status.success() {
+    /// Resolve only detached HEAD or its exact branch in Git's files backend.
+    /// Read through the same no-follow checks as checkout config. Do not open
+    /// the object store or let Git resolve alternate refs or storage locations.
+    async fn capture_snapshot(
+        cwd: &Path,
+        approved_root: &Path,
+        deadline: Instant,
+    ) -> Option<(Checkout, String)> {
+        let cwd = cwd.to_owned();
+        let approved_root = approved_root.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let checkout = checkout(&cwd, deadline).ok()??;
+            if checkout.path != approved_root {
+                return None;
+            }
+            let head = path_record(&checkout.head.bytes).ok()?;
+            let commit = if let Some(reference) = head.strip_prefix("ref: ") {
+                read_branch_head(&checkout.common_path, reference, deadline)?
+            } else {
+                head.to_owned()
+            };
+            (matches!(commit.len(), 40 | 64)
+                && commit
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+                && Instant::now() < deadline)
+                .then_some((checkout, commit))
+        })
+        .await
+        .ok()?
+    }
+
+    fn read_branch_head(common: &Path, reference: &str, deadline: Instant) -> Option<String> {
+        let branch = reference.strip_prefix("refs/heads/")?;
+        if branch.len() > 255
+            || branch
+                .split('/')
+                .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
+            || branch.contains([' ', '\\', '~', '^', ':', '?', '*', '['])
+            || branch.contains("..")
+            || branch.contains("@{")
+            || branch.ends_with('.')
+        {
             return None;
         }
-        let commit = std::str::from_utf8(&output.stdout)
-            .ok()?
-            .strip_suffix('\n')?;
-        (matches!(commit.len(), 40 | 64)
-            && commit
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')))
-        .then(|| commit.to_owned())
+        match read_file(&common.join(reference), MAX_POINTER_BYTES, deadline) {
+            Ok(file) => return path_record(&file.bytes).ok().map(str::to_owned),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        let packed =
+            read_file(&common.join("packed-refs"), MAX_PACKED_REFS_BYTES, deadline).ok()?;
+        let mut matching = packed
+            .bytes
+            .strip_suffix(b"\n")?
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| {
+                let mut fields = line.splitn(2, |byte| *byte == b' ');
+                let commit = fields.next()?;
+                (fields.next()? == reference.as_bytes()).then_some(commit)
+            });
+        let commit = std::str::from_utf8(matching.next()?).ok()?;
+        matching.next().is_none().then(|| commit.to_owned())
     }
 
     #[derive(PartialEq, Eq)]
@@ -335,6 +373,24 @@ mod unix {
         let Some(first) = checkout_snapshot(cwd, deadline).await.ok()? else {
             return Some((CheckoutOrigin::Plain, None));
         };
+        let (config, parsed) = inspect_config(&first, origins, deadline).await?;
+        if checkout_snapshot(cwd, deadline).await.ok()?.as_ref() != Some(&first) {
+            return None;
+        }
+        Some((
+            CheckoutOrigin::Verified {
+                checkout: first.path,
+                origin: config.origin,
+            },
+            parsed,
+        ))
+    }
+
+    async fn inspect_config(
+        first: &Checkout,
+        origins: &ParsedOrigins,
+        deadline: Instant,
+    ) -> Option<(OriginConfig, Option<ParsedOrigin>)> {
         if let Some(config) = &first.worktree_config
             && !worktree_config_preserves_origin(&config.bytes, deadline).await
         {
@@ -371,25 +427,10 @@ mod unix {
             }
             config.direct_checkout_verified = true;
         }
-        if checkout_snapshot(cwd, deadline)
-            .await
-            .ok()
-            .flatten()
-            .as_ref()
-            != Some(&first)
-        {
-            return None;
-        }
         let parsed = config_bytes.and_then(|(digest, _)| {
             (origins.get(&digest) != Some(&config)).then(|| (digest, config.clone()))
         });
-        Some((
-            CheckoutOrigin::Verified {
-                checkout: first.path,
-                origin: config.origin,
-            },
-            parsed,
-        ))
+        Some((config, parsed))
     }
 
     /// Read each complete snapshot in one blocking task. The lookup keeps its
@@ -680,23 +721,10 @@ mod unix {
     ) -> Option<Vec<u8>> {
         let mut args = vec!["config", "--file", "-", "--no-includes", "--null"];
         args.extend_from_slice(query);
-        let result = run_git(&args, Some(bytes), max_stdout_bytes, deadline).await?;
-        if result.status.success() {
-            return Some(result.stdout);
-        }
-        (result.status.code() == Some(1) && result.stdout.is_empty()).then(Vec::new)
-    }
-
-    async fn run_git(
-        args: &[&str],
-        stdin: Option<&[u8]>,
-        max_stdout_bytes: usize,
-        deadline: Instant,
-    ) -> Option<antiburn_local::platform::process::BoundedOutput> {
         let result = bounded_headless_output_with_stdin_and_policy(
             "git",
-            args,
-            stdin,
+            &args,
+            Some(bytes),
             BoundedOutputOptions {
                 timeout: deadline.checked_duration_since(Instant::now())?,
                 max_stdout_bytes,
@@ -720,7 +748,13 @@ mod unix {
         )
         .await
         .ok()?;
-        (!result.truncated).then_some(result)
+        if result.truncated {
+            return None;
+        }
+        if result.status.success() {
+            return Some(result.stdout);
+        }
+        (result.status.code() == Some(1) && result.stdout.is_empty()).then(Vec::new)
     }
 }
 
@@ -833,6 +867,10 @@ mod tests {
         assert_eq!(section.data["branch"], "synthetic-branch");
         assert_eq!(section.data["repository"]["owner"], "example-owner");
         assert_eq!(section.data["repository"]["name"], "example-repo");
+        git(&project, &["pack-refs", "--all"]).await;
+        assert!(!project.join(".git/refs/heads/synthetic-branch").exists());
+        let packed = capture_section(&nested, &project).await.unwrap();
+        assert_eq!(packed.data, section.data);
         let linked = root.join("linked");
         git(
             &project,
@@ -849,6 +887,13 @@ mod tests {
         assert_eq!(worktree.data["kind"], "worktree");
         assert!(worktree.data.get("branch").is_none());
         assert_eq!(worktree.data["commit"], section.data["commit"]);
+
+        // HEAD still records the same ID when the object files are unavailable.
+        let objects = project.join(".git/objects");
+        fs::rename(&objects, root.join("synthetic-objects")).unwrap();
+        fs::create_dir(&objects).unwrap();
+        let without_objects = capture_section(&nested, &project).await.unwrap();
+        assert_eq!(without_objects.data, section.data);
     }
 
     async fn register_linked_checkout(common: &Path, linked: &Path) -> std::io::Result<()> {
