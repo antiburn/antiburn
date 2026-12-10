@@ -76,6 +76,13 @@ pub struct DispatchGuard {
     reconcile: bool,
 }
 
+/// The row before and after charging one recovery request. The count can
+/// stay at eight when the charge updates only the next retry time.
+pub(crate) struct RecoveryCharge {
+    previous: Option<(i64, i64)>,
+    charged: (i64, i64),
+}
+
 impl DispatchGuard {
     /// True only for a revoked delivery. The adapter may only reconcile the
     /// saved reservation, read its status, or request its cancellation.
@@ -223,31 +230,127 @@ impl DispatchGuard {
         }
     }
 
-    /// Space renewal and finalization sends for the saved attempt. After eight
-    /// sends, allow at most one send per five minutes. Restart preserves the wait.
-    pub(crate) fn permit_recovery(
+    /// Commit possible manifest dispatch after authorization and before the
+    /// first poll. Admission checks the queue again after this commit. A stop
+    /// between this commit and the first poll or a proved-unsent refund leaves
+    /// delivery uncertain. Committing after the poll could lose a real send.
+    pub(crate) fn mark_manifest_dispatch(
         &self,
         delivery: &Delivery,
-        attempt: Option<&str>,
-        operation: &str,
+    ) -> std::result::Result<bool, TransportError> {
+        let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| TransportError::Offline)?;
+        self.check_owner()?;
+        self.check_in(&tx, delivery)?;
+        let was_unsent =
+            Queue::mark_manifest_dispatch_in(&tx, delivery).map_err(|_| TransportError::Offline)?;
+        tx.commit().map_err(|_| TransportError::Offline)?;
+        Ok(was_unsent)
+    }
+
+    /// Restore prior proof after a pre-poll denial. Revocation does not prevent
+    /// this update because the exclusive spool claim still covers the capture.
+    pub(crate) fn restore_unsent_manifest(
+        &self,
+        delivery: &Delivery,
     ) -> std::result::Result<(), TransportError> {
         let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| TransportError::Offline)?;
         self.check_owner()?;
-        let changed = tx.execute(
-            "INSERT INTO sync_transfer_replays (capture_id, attempt, operation, sent, last_sent_at_ms)
-             VALUES (?1, ?2, ?3, 1, ?4)
-             ON CONFLICT (capture_id, attempt, operation) DO UPDATE
-             SET sent = min(sent + 1, 8), last_sent_at_ms = excluded.last_sent_at_ms
-             WHERE last_sent_at_ms + CASE
-                       WHEN sent >= 8 THEN 300000 ELSE 2000 << (sent - 1)
-                    END <= ?4",
-            params![delivery.identity.capture_id, attempt.unwrap_or("legacy"), operation, super::now_ms()],
-        ).map_err(|_| TransportError::Offline)?;
-        if changed == 0 {
-            return Err(TransportError::Backpressure);
+        Queue::restore_unsent_manifest_in(&tx, delivery).map_err(|_| TransportError::Offline)?;
+        tx.commit().map_err(|_| TransportError::Offline)
+    }
+
+    /// Space recovery sends for the saved attempt. After eight sends, allow
+    /// one send per five minutes. Commit the charge before dispatch.
+    pub(crate) fn permit_recovery(
+        &self,
+        delivery: &Delivery,
+        attempt: Option<&str>,
+        operation: &str,
+    ) -> std::result::Result<RecoveryCharge, TransportError> {
+        let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| TransportError::Offline)?;
+        self.check_owner()?;
+        let id = &delivery.identity.capture_id;
+        let attempt = attempt.unwrap_or("legacy");
+        let previous = tx
+            .query_row(
+                "SELECT sent, last_sent_at_ms FROM sync_transfer_replays
+                 WHERE capture_id = ?1 AND attempt = ?2 AND operation = ?3",
+                params![id, attempt, operation],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| TransportError::Offline)?;
+        let charged = tx
+            .query_row(
+                "INSERT INTO sync_transfer_replays (capture_id, attempt, operation, sent, last_sent_at_ms)
+                 VALUES (?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT (capture_id, attempt, operation) DO UPDATE
+                 SET sent = min(sent + 1, 8), last_sent_at_ms = excluded.last_sent_at_ms
+                 WHERE last_sent_at_ms + CASE
+                           WHEN sent >= 8 THEN 300000 ELSE 2000 << (sent - 1)
+                        END <= ?4
+                 RETURNING sent, last_sent_at_ms",
+                params![id, attempt, operation, super::now_ms()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| TransportError::Offline)?
+            .ok_or(TransportError::Backpressure)?;
+        tx.commit().map_err(|_| TransportError::Offline)?;
+        Ok(RecoveryCharge { previous, charged })
+    }
+
+    /// Restore the prior retry state only if the adapter did not poll the request.
+    /// The adapter still holds its exclusive claim on the capture.
+    pub(crate) fn refund_recovery(
+        &self,
+        delivery: &Delivery,
+        attempt: Option<&str>,
+        operation: &str,
+        charge: RecoveryCharge,
+    ) -> std::result::Result<(), TransportError> {
+        let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| TransportError::Offline)?;
+        self.check_owner()?;
+        let id = &delivery.identity.capture_id;
+        let attempt = attempt.unwrap_or("legacy");
+        let (charged_count, charged_at) = charge.charged;
+        let changed = match charge.previous {
+            Some((previous_count, previous_at)) => tx.execute(
+                "UPDATE sync_transfer_replays SET sent = ?6, last_sent_at_ms = ?7
+                 WHERE capture_id = ?1 AND attempt = ?2 AND operation = ?3
+                   AND sent = ?4 AND last_sent_at_ms = ?5",
+                params![
+                    id,
+                    attempt,
+                    operation,
+                    charged_count,
+                    charged_at,
+                    previous_count,
+                    previous_at
+                ],
+            ),
+            None => tx.execute(
+                "DELETE FROM sync_transfer_replays
+                 WHERE capture_id = ?1 AND attempt = ?2 AND operation = ?3
+                   AND sent = ?4 AND last_sent_at_ms = ?5",
+                params![id, attempt, operation, charged_count, charged_at],
+            ),
+        }
+        .map_err(|_| TransportError::Offline)?;
+        if changed != 1 {
+            return Err(TransportError::Offline);
         }
         tx.commit().map_err(|_| TransportError::Offline)
     }
@@ -458,6 +561,19 @@ fn approval_scopes(policy: &PolicySnapshot) -> std::collections::BTreeSet<&str> 
         .collect()
 }
 
+/// At worker startup, fence deliveries that an older build kept active on
+/// authority that cannot support their saved export path.
+pub(super) fn fence_legacy_export_routes(tx: &Transaction<'_>) -> Result<()> {
+    let mut statement = tx.prepare("SELECT owner FROM cloud_policy_account")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let owner = serde_json::from_str(&key)?;
+        fence_revoked(tx, &owner, &PolicyStore::load(tx, &owner)?)?;
+    }
+    Ok(())
+}
+
 /// Fence rows before the policy revision commits. Page by immutable capture ID
 /// to keep memory bounded while snapshots already held by the worker finish.
 fn fence_revoked(tx: &Transaction<'_>, owner: &PolicyOwner, policy: &PolicySnapshot) -> Result<()> {
@@ -530,17 +646,31 @@ fn permission(
     delivery: &Delivery,
     evidence: &SourceEvidence,
 ) -> Result<RetryPermission> {
+    let pinned_pi = delivery.approved_folders.is_empty();
+    if pinned_pi && delivery.locator.format != antiburn_cloud_capture::CaptureSourceKind::PiJsonl {
+        return Ok(RetryPermission::Revoked);
+    }
     let workspace = Workspace {
         owner: owner(delivery),
         id: delivery.identity.destination_id.clone(),
         membership_generation: delivery.membership_generation.clone(),
     };
     if !delivery.approved_folders.is_empty() && delivery.folder_proofs.is_empty() {
-        // Standalone callers can check their own folder identities in the adapter.
+        // A standalone folder export can recheck its CWD, but it has no
+        // checkout proof that can authorize an origin grant.
+        let mut evidence = evidence.clone();
+        evidence.routes.retain_mut(|route| {
+            if let RouteEvidence::OwnedCwd(folder) = route {
+                folder.checkout_origin = None;
+                true
+            } else {
+                false
+            }
+        });
         return Ok(retry_permission(
             policy,
             &workspace,
-            evidence,
+            &evidence,
             &delivery.approval_ids,
             true,
         ));
@@ -607,6 +737,11 @@ fn permission(
         evidence
             .routes
             .retain(|route| matches!(route, RouteEvidence::PiRepositoryAction(..)));
+    }
+    for route in &mut evidence.routes {
+        if let RouteEvidence::OwnedCwd(folder) = route {
+            folder.checkout_origin = None;
+        }
     }
     Ok(retry_permission(
         policy,

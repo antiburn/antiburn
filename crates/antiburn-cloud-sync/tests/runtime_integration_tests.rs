@@ -288,6 +288,7 @@ impl RequestFence for SignOutFence {
 struct SignOutAuthority {
     sign_out_before: Operation,
     fence: SignOutFence,
+    authorization_gate: Option<(Arc<Semaphore>, Arc<Semaphore>)>,
 }
 
 #[async_trait]
@@ -301,13 +302,19 @@ impl Authority for SignOutAuthority {
         _: &Delivery,
         operation: Operation,
     ) -> Result<RequestAuthorization, TransportError> {
+        if self.sign_out_before == operation
+            && let Some((entered, resume)) = &self.authorization_gate
+        {
+            entered.add_permits(1);
+            resume.acquire().await.unwrap().forget();
+        }
         let mut signed_in = self.fence.signed_in.lock().unwrap();
         if !*signed_in {
             return Err(TransportError::Unauthorized);
         }
         let authorization =
             RequestAuthorization::new("synthetic-access".into(), self.fence.clone());
-        if operation == Operation::Reserve && self.sign_out_before == operation {
+        if operation != Operation::Put && self.sign_out_before == operation {
             *signed_in = false;
         }
         Ok(authorization)
@@ -360,6 +367,44 @@ async fn released(queue: &Queue, id: &str) -> bool {
         .is_some_and(|status| status.spool_released)
 }
 
+async fn revoke_test_delivery(queue: &Queue, id: &'static str) {
+    queue
+        .write(move |transaction| {
+            transaction.execute(
+                "UPDATE sync_deliveries SET state = 'revoked', ready_at_ms = 0 WHERE capture_id = ?1",
+                [id],
+            )?;
+            Ok::<_, QueueError>(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn test_failures(queue: &Queue, id: &str) -> u32 {
+    let id = id.to_owned();
+    queue
+        .read(move |transaction| {
+            Ok::<_, QueueError>(transaction.query_row(
+                "SELECT failures FROM sync_deliveries WHERE capture_id = ?1",
+                [id],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+async fn test_pi(service: &Service, id: &'static str, order: i64) -> (Tree, Delivery) {
+    let service = service.clone();
+    tokio::task::spawn_blocking(move || {
+        let tree = Tree::new();
+        let delivery = tree.pi(&service, id, order);
+        (tree, delivery)
+    })
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn account_sign_out_blocks_reservation_after_bearer_authorization() {
     assert_sign_out_blocks_request(Operation::Reserve).await;
@@ -370,6 +415,232 @@ async fn account_sign_out_blocks_put_after_storage_target_is_allowed() {
     assert_sign_out_blocks_request(Operation::Put).await;
 }
 
+#[tokio::test]
+async fn manifest_denial_preserves_only_existing_proof_of_no_dispatch() {
+    for lost_reply in [false, true] {
+        let server = Loopback::start().await;
+        let id = "manifest-denial";
+        let (tree, delivery) = test_pi(&server.service, id, 1).await;
+        let queue = Queue::open(tree.db_path()).await.unwrap();
+        queue.enqueue(vec![delivery]).await.unwrap();
+        if lost_reply {
+            let reply = Arc::new(Semaphore::new(0));
+            {
+                let mut state = server.state.lock().unwrap();
+                state.lose_first_manifest = true;
+                state.stalled_manifest = Some(reply.clone());
+            }
+            let (stop, worker) = start(
+                tree.open(queue.clone(), &server.service, providers(), true)
+                    .await,
+            );
+            until_checked(&server, async || {
+                server.state.lock().unwrap().manifests == 1
+            })
+            .await;
+            stop.send(true).unwrap();
+            reply.add_permits(1);
+            worker.await.unwrap().unwrap();
+        }
+
+        let denied = Arc::new(AtomicBool::new(false));
+        let authorization_entered = Arc::new(Semaphore::new(0));
+        let authorization_resume = Arc::new(Semaphore::new(0));
+        let authority = Arc::new(SignOutAuthority {
+            sign_out_before: Operation::Manifest,
+            authorization_gate: Some((authorization_entered.clone(), authorization_resume.clone())),
+            fence: SignOutFence {
+                signed_in: Arc::new(Mutex::new(true)),
+                denied: denied.clone(),
+            },
+        });
+        let factory = HttpTransportFactory::new(server.service.clone(), authority).unwrap();
+        let runtime = Runtime::open(
+            queue.clone(),
+            tree.spool(),
+            Limits::default(),
+            providers(),
+            factory,
+        )
+        .await
+        .unwrap();
+        let (stop, worker) = start(runtime);
+        tokio::time::timeout(Duration::from_secs(10), authorization_entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        let started = queue
+            .read(move |transaction| {
+                Ok::<_, QueueError>(transaction.query_row(
+                    "SELECT started FROM sync_manifest_dispatch WHERE capture_id = ?1",
+                    [id],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(started, lost_reply);
+        authorization_resume.add_permits(1);
+        until_checked(&server, async || denied.load(Ordering::Acquire)).await;
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        assert_eq!(
+            server.state.lock().unwrap().manifests,
+            usize::from(lost_reply)
+        );
+
+        revoke_test_delivery(&queue, id).await;
+        let (stop, worker) = start(
+            tree.open(queue.clone(), &server.service, Providers::new(), true)
+                .await,
+        );
+        if lost_reply {
+            until_checked(&server, async || test_failures(&queue, id).await >= 3).await;
+            assert!(
+                tree.spool()
+                    .join(id)
+                    .join("chunk-transcript-00000.gz")
+                    .exists()
+            );
+            assert!(server.state.lock().unwrap().cancellations.is_empty());
+        } else {
+            until_checked(&server, async || released(&queue, id).await).await;
+            assert_eq!(server.state.lock().unwrap().cancellations, [id]);
+        }
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_denied_renewal_does_not_spend_the_last_allowance() {
+    let server = Loopback::start().await;
+    server.state.lock().unwrap().part_grant_requires_renewal = true;
+    let id = "renewal-denial";
+    let (tree, delivery) = test_pi(&server.service, id, 1).await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue.enqueue(vec![delivery]).await.unwrap();
+    queue
+        .write(move |transaction| {
+            transaction.execute(
+                "INSERT INTO sync_transfer_replays
+                 (capture_id, attempt, operation, sent, last_sent_at_ms)
+                 VALUES (?1, 'legacy', 'renew', 7, 101)",
+                [id],
+            )?;
+            Ok::<_, QueueError>(())
+        })
+        .await
+        .unwrap();
+    let denied = Arc::new(AtomicBool::new(false));
+    let authority = Arc::new(SignOutAuthority {
+        sign_out_before: Operation::Renew,
+        authorization_gate: None,
+        fence: SignOutFence {
+            signed_in: Arc::new(Mutex::new(true)),
+            denied: denied.clone(),
+        },
+    });
+    let factory = HttpTransportFactory::new(server.service.clone(), authority).unwrap();
+    let runtime = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        providers(),
+        factory,
+    )
+    .await
+    .unwrap();
+    let (stop, worker) = start(runtime);
+    until_checked(&server, async || denied.load(Ordering::Acquire)).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let renewal = queue
+        .read(move |transaction| {
+            Ok::<_, QueueError>(transaction.query_row(
+                "SELECT sent, last_sent_at_ms FROM sync_transfer_replays WHERE capture_id = ?1",
+                [id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(renewal, (7, 101));
+    assert_eq!(server.state.lock().unwrap().renewals, 0);
+
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, Providers::new(), true)
+            .await,
+    );
+    until_checked(&server, async || released(&queue, id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(server.state.lock().unwrap().renewals, 1);
+}
+
+#[tokio::test]
+async fn revocation_before_the_freeze_checkpoint_keeps_only_proved_unsent_manifests() {
+    for legacy in [false, true] {
+        let server = Loopback::start().await;
+        let id = "freeze-race";
+        let (tree, delivery) = test_pi(&server.service, id, 1).await;
+        let queue = Queue::open(tree.db_path()).await.unwrap();
+        queue.enqueue(vec![delivery]).await.unwrap();
+        queue
+            .write(|transaction| {
+                transaction.execute_batch(
+                    "CREATE TRIGGER reject_freeze BEFORE UPDATE OF state ON sync_deliveries
+                     WHEN NEW.state = 'frozen'
+                     BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END;",
+                )?;
+                Ok::<_, QueueError>(())
+            })
+            .await
+            .unwrap();
+        let (_stop, worker) = start(
+            tree.open(queue.clone(), &server.service, providers(), true)
+                .await,
+        );
+        assert!(matches!(worker.await.unwrap(), Err(RuntimeError::Queue(_))));
+        assert!(
+            tree.spool()
+                .join(id)
+                .join("chunk-transcript-00000.gz")
+                .exists()
+        );
+        assert_eq!(server.state.lock().unwrap().reserves.len(), 1);
+
+        revoke_test_delivery(&queue, id).await;
+        queue
+            .write(move |transaction| {
+                transaction.execute_batch("DROP TRIGGER reject_freeze")?;
+                if legacy {
+                    // A legacy revoked row has no durable dispatch history.
+                    transaction.execute("DELETE FROM sync_manifest_dispatch", [])?;
+                }
+                Ok::<_, QueueError>(())
+            })
+            .await
+            .unwrap();
+        let (stop, worker) = start(
+            tree.open(queue.clone(), &server.service, Providers::new(), true)
+                .await,
+        );
+        if legacy {
+            until_checked(&server, async || test_failures(&queue, id).await > 0).await;
+            assert!(tree.spool().join(id).exists());
+            assert!(server.state.lock().unwrap().cancellations.is_empty());
+        } else {
+            until_checked(&server, async || released(&queue, id).await).await;
+            assert_eq!(server.state.lock().unwrap().cancellations, [id]);
+        }
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        assert_eq!(server.state.lock().unwrap().manifests, 0);
+    }
+}
+
 async fn assert_sign_out_blocks_request(operation: Operation) {
     let tree = Tree::new();
     let server = Loopback::start().await;
@@ -377,6 +648,7 @@ async fn assert_sign_out_blocks_request(operation: Operation) {
     let denied = Arc::new(AtomicBool::new(false));
     let authority = Arc::new(SignOutAuthority {
         sign_out_before: operation,
+        authorization_gate: None,
         fence: SignOutFence {
             signed_in: Arc::new(Mutex::new(true)),
             denied: denied.clone(),
@@ -500,7 +772,7 @@ async fn timestamp_correction_can_replace_a_selection_before_reservation() {
 }
 
 #[tokio::test]
-async fn renews_a_part_grant_and_replays_pending_finalization_after_restart() {
+async fn renews_a_part_grant_and_keeps_replay_budget_after_admission_denial() {
     let server = Loopback::start().await;
     {
         let mut state = server.state.lock().unwrap();
@@ -527,6 +799,64 @@ async fn renews_a_part_grant_and_replays_pending_finalization_after_restart() {
     .await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
+    queue
+        .write(|transaction| {
+            assert_eq!(
+                transaction.execute(
+                    "UPDATE sync_transfer_replays SET sent = 8, last_sent_at_ms = 0
+                     WHERE capture_id = 'recovery' AND operation = 'finalize'",
+                    [],
+                )?,
+                1
+            );
+            transaction.execute(
+                "UPDATE sync_deliveries SET ready_at_ms = 0 WHERE capture_id = 'recovery'",
+                [],
+            )?;
+            Ok::<_, QueueError>(())
+        })
+        .await
+        .unwrap();
+    let denied = Arc::new(AtomicBool::new(false));
+    let authority = Arc::new(SignOutAuthority {
+        sign_out_before: Operation::Finalize,
+        authorization_gate: None,
+        fence: SignOutFence {
+            signed_in: Arc::new(Mutex::new(true)),
+            denied: denied.clone(),
+        },
+    });
+    let factory = HttpTransportFactory::new(server.service.clone(), authority).unwrap();
+    let runtime = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        Providers::new(),
+        factory,
+    )
+    .await
+    .unwrap();
+    let (stop, worker) = start(runtime);
+    until_checked(&server, async || denied.load(Ordering::Acquire)).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let replays = async || {
+        queue
+            .read(|transaction| {
+                Ok::<_, QueueError>(transaction.query_row(
+                    "SELECT sent, last_sent_at_ms FROM sync_transfer_replays
+                     WHERE capture_id = 'recovery' AND operation = 'finalize'",
+                    [],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(replays().await, (8, 0));
+    assert_eq!(server.state.lock().unwrap().finalizations.len(), 1);
+    server.state.lock().unwrap().lose_next_finalization = true;
+
     let (stop, worker) = start(
         tree.open(queue.clone(), &server.service, Providers::new(), true)
             .await,
@@ -534,6 +864,9 @@ async fn renews_a_part_grant_and_replays_pending_finalization_after_restart() {
     until_checked(&server, async || released(&queue, "recovery").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
+    let (sent, last_sent_at_ms) = replays().await;
+    assert_eq!(sent, 8);
+    assert!(last_sent_at_ms > 0);
     let state = server.state.lock().unwrap();
     assert_eq!(state.renewals, 1);
     assert_eq!(state.finalizations.len(), 2);
@@ -895,6 +1228,10 @@ async fn failed_reservation_checkpoint_preserves_the_request_without_dispatch() 
         saved.reservation_request.as_ref().unwrap().identity,
         delivery.identity
     );
+    let deletion = tree.spool().join(".delete-reserve-checkpoint");
+    tokio::fs::rename(tree.spool().join("reserve-checkpoint"), &deletion)
+        .await
+        .unwrap();
 
     queue
         .write(|transaction| {
@@ -914,6 +1251,7 @@ async fn failed_reservation_checkpoint_preserves_the_request_without_dispatch() 
     .await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
+    assert!(!deletion.exists());
     let state = server.state.lock().unwrap();
     assert_eq!(state.reserves.len(), 1);
     assert_eq!(

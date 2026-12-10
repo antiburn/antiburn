@@ -1,0 +1,788 @@
+use super::*;
+use crate::policy::{
+    Activity, FolderChoice, FolderDecision, FolderEvidence, FolderRoutes, RepositoryId,
+    SaveAuthority,
+};
+use antiburn_cloud_capture::routing::{RepositoryActionTarget, ToolRecordBinding};
+use std::collections::BTreeMap;
+
+const ROOT: &str = "synthetic-pi";
+
+struct Fixture {
+    temp: tempfile::TempDir,
+    queue: Queue,
+    owner: PolicyOwner,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let temp = tokio::task::spawn_blocking(|| tempfile::tempdir().unwrap())
+            .await
+            .unwrap();
+        let queue = Queue::open(temp.path().join("cloud.sqlite")).await.unwrap();
+        let owner = PolicyOwner {
+            resource: "https://capture.example.test".into(),
+            issuer: "https://identity.example.test".into(),
+            account_id: "account".into(),
+        };
+        Self { temp, queue, owner }
+    }
+
+    async fn save(
+        &self,
+        revision: i64,
+        folders: impl IntoIterator<Item = (String, String, Option<RepositoryId>)>,
+    ) -> PolicySnapshot {
+        let mut authority = SaveAuthority::default();
+        let mut choices = BTreeMap::new();
+        for (folder, destination, origin) in folders {
+            let workspace = Workspace {
+                owner: self.owner.clone(),
+                id: destination,
+                membership_generation: None,
+            };
+            authority.workspaces.insert(workspace.clone());
+            authority
+                .folder_scopes
+                .insert((folder.clone(), ROOT.into()));
+            if let Some(origin) = &origin {
+                authority.origins.insert(folder.clone(), origin.clone());
+            }
+            choices.insert(
+                folder.clone(),
+                FolderChoice {
+                    id: folder,
+                    parent: None,
+                    decision: FolderDecision::Approved {
+                        workspace,
+                        source_scopes: [ROOT.into()].into(),
+                        inherited: false,
+                        routes: FolderRoutes::Full { origin },
+                    },
+                },
+            );
+        }
+        self.queue
+            .save_policy(&self.owner, revision, choices, authority, now_ms())
+            .await
+            .unwrap()
+    }
+
+    async fn observation(
+        &self,
+        source_id: &str,
+        routes: Vec<RouteEvidence>,
+        has_cwd: bool,
+    ) -> SourceObservation {
+        let fence = self
+            .queue
+            .begin_observation(&self.owner, source_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let read_at_ms = now_ms();
+        SourceObservation {
+            fence,
+            source_id: source_id.into(),
+            locator: SourceLocator {
+                format: CaptureSourceKind::PiJsonl,
+                location: self.temp.path().join("session.jsonl"),
+                native_session_id: source_id.into(),
+                native_agent_id: None,
+                source_scope_id: ROOT.into(),
+            },
+            source_version: "synthetic-version".into(),
+            evidence: SourceEvidence {
+                source_scope: ROOT.into(),
+                read_at_ms,
+                activity: Some(Activity {
+                    id: "activity".into(),
+                    unix_millis: read_at_ms - 1,
+                    first_read_at_ms: read_at_ms,
+                }),
+                routes,
+                routes_complete: true,
+            },
+            capture_folders: if has_cwd {
+                vec![self.temp.path().to_path_buf()]
+            } else {
+                Vec::new()
+            },
+            recorded_cwds: has_cwd.then(|| vec![self.temp.path().to_path_buf()]),
+            folder_proofs: Vec::new(),
+            pi_origin_cwd: None,
+        }
+    }
+
+    async fn page(&self, revision: i64, observations: Vec<SourceObservation>) -> SourcePage {
+        let cursor = self
+            .queue
+            .load_source_cursor(&self.owner, ROOT)
+            .await
+            .unwrap();
+        SourcePage {
+            owner: self.owner.clone(),
+            revision,
+            root: ROOT.into(),
+            expected_sequence: cursor.sequence,
+            next_cursor: None,
+            coverage: Coverage {
+                discovering: false,
+                gaps: Default::default(),
+            },
+            observations,
+        }
+    }
+
+    async fn submit(
+        &self,
+        revision: i64,
+        observations: Vec<SourceObservation>,
+    ) -> SourcePageResult {
+        self.queue
+            .submit_source_page(self.page(revision, observations).await)
+            .await
+            .unwrap()
+    }
+
+    async fn delivery_totals(&self) -> (usize, usize) {
+        self.queue
+            .read(|tx| {
+                Ok::<_, PolicyError>(tx.query_row(
+                    "SELECT count(*), coalesce(sum(length(selection) + length(evidence)), 0)
+                 FROM sync_deliveries JOIN sync_delivery_policy USING (capture_id)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap()
+    }
+}
+
+fn folder(id: impl Into<String>) -> FolderEvidence {
+    FolderEvidence {
+        folders: vec![id.into()],
+        checkout_origin: None,
+    }
+}
+
+#[tokio::test]
+async fn observation_fanout_resumes_after_reopen_at_selection_count_limit() {
+    let fixture = Fixture::new().await;
+    let policy = fixture
+        .save(
+            0,
+            (0..65).map(|i| (format!("folder-{i}"), format!("dest-{i}"), None)),
+        )
+        .await;
+    let routes = (0..65)
+        .map(|i| RouteEvidence::OwnedCwd(folder(format!("folder-{i}"))))
+        .collect();
+    let observation = fixture.observation("fanout", routes, true).await;
+    let page = fixture.page(policy.revision, vec![observation]).await;
+    fixture
+        .queue
+        .write(move |tx| stage_page(tx, page))
+        .await
+        .unwrap()
+        .unwrap();
+    let owner = fixture.owner.clone();
+    assert!(matches!(
+        fixture
+            .queue
+            .write(move |tx| { resume_page(tx, &owner, &serde_json::to_string(&owner)?, ROOT) })
+            .await
+            .unwrap(),
+        PageTurn::Pending
+    ));
+    assert_eq!(
+        fixture.delivery_totals().await.0,
+        WORKSPACES_PER_TRANSACTION
+    );
+    let competing = fixture.observation("fanout", Vec::new(), false).await;
+    let competing_page = fixture.page(policy.revision, vec![competing]).await;
+    assert_eq!(
+        fixture.queue.submit_source_page(competing_page).await,
+        Err(PolicyError::StaleCursor)
+    );
+    assert!(
+        fixture
+            .queue
+            .policy_progress(&fixture.owner)
+            .await
+            .unwrap()
+            .coverage
+            .discovering
+    );
+
+    let reopened = Queue::open(fixture.temp.path().join("cloud.sqlite"))
+        .await
+        .unwrap();
+    let result = reopened
+        .resume_source_page(&fixture.owner, ROOT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.new_deliveries, 65);
+    assert_eq!(result.cursor.sequence, 1);
+    assert_eq!(fixture.delivery_totals().await.0, 65);
+}
+
+#[tokio::test]
+async fn observation_fanout_respects_encoded_selection_and_evidence_bytes() {
+    let fixture = Fixture::new().await;
+    let mut routes: Vec<_> = (0..48)
+        .map(|i| RouteEvidence::OwnedCwd(folder(format!("folder-{i}"))))
+        .collect();
+    let RouteEvidence::OwnedCwd(first) = &mut routes[0] else {
+        unreachable!();
+    };
+    for i in 0..32 {
+        first
+            .folders
+            .push(format!("synthetic-{i}-{}", "x".repeat(1_000)));
+    }
+    let observation = fixture.observation("fanout", routes, true).await;
+    assert_eq!(fixture.submit(0, vec![observation]).await.new_deliveries, 0);
+    fixture
+        .save(
+            0,
+            (0..48).map(|i| (format!("folder-{i}"), format!("dest-{i}"), None)),
+        )
+        .await;
+    assert!(fixture.queue.reevaluate_saved_page().await.unwrap());
+    let (count, bytes) = fixture.delivery_totals().await;
+    assert_eq!(count, WORKSPACES_PER_TRANSACTION);
+    assert!(bytes <= MAX_BATCH_BYTES);
+
+    assert!(fixture.queue.reevaluate_saved_page().await.unwrap());
+    let (next_count, next_bytes) = fixture.delivery_totals().await;
+    assert!(next_count > count);
+    assert!(next_bytes - bytes <= MAX_BATCH_BYTES);
+    while fixture.queue.reevaluate_saved_page().await.unwrap() {}
+    assert_eq!(fixture.delivery_totals().await.0, 48);
+}
+
+#[tokio::test]
+async fn reopen_routes_saved_work_from_a_legacy_continuation() {
+    let fixture = Fixture::new().await;
+    let saved = fixture
+        .observation(
+            "legacy",
+            vec![RouteEvidence::OwnedCwd(folder("folder"))],
+            true,
+        )
+        .await;
+    fixture.submit(0, vec![saved]).await;
+    fixture
+        .save(0, [("folder".into(), "team".into(), None)])
+        .await;
+    let owner = fixture.owner.clone();
+    fixture
+        .queue
+        .write(move |tx| {
+            tx.execute_batch(
+                "CREATE TABLE sync_pending_routes (owner TEXT NOT NULL, source_id TEXT NOT NULL,
+                 PRIMARY KEY (owner, source_id)) STRICT;
+             DELETE FROM sync_policy_reevaluation;",
+            )?;
+            tx.execute(
+                "INSERT INTO sync_pending_routes VALUES (?1, 'legacy')",
+                [serde_json::to_string(&owner)?],
+            )?;
+            Ok::<_, PolicyError>(())
+        })
+        .await
+        .unwrap();
+
+    let reopened = Queue::open(fixture.temp.path().join("cloud.sqlite"))
+        .await
+        .unwrap();
+    assert!(reopened.reevaluate_saved_page().await.unwrap());
+    assert_eq!(fixture.delivery_totals().await.0, 1);
+}
+
+#[tokio::test]
+async fn invalid_selection_records_a_gap_without_stopping_reevaluation() {
+    let fixture = Fixture::new().await;
+    let mut routes = vec![
+        RouteEvidence::OwnedCwd(folder("good")),
+        RouteEvidence::OwnedCwd(folder("bad")),
+    ];
+    routes.extend(
+        (0..WORKSPACES_PER_TRANSACTION)
+            .map(|i| RouteEvidence::OwnedCwd(folder(format!("before-{i}")))),
+    );
+    routes.extend((0..100).map(|i| RouteEvidence::OwnedCwd(folder(format!("cwd-{i}")))));
+    let mut bad = fixture.observation("first", routes, true).await;
+    bad.locator.format = CaptureSourceKind::ClaudeJsonl;
+    let good = fixture
+        .observation(
+            "second",
+            vec![RouteEvidence::OwnedCwd(folder("good"))],
+            true,
+        )
+        .await;
+    assert_eq!(fixture.submit(0, vec![bad, good]).await.new_deliveries, 0);
+    fixture
+        .save(
+            0,
+            [
+                ("good".into(), "a".into(), None),
+                ("bad".into(), "z".into(), None),
+            ]
+            .into_iter()
+            .chain(
+                (0..WORKSPACES_PER_TRANSACTION)
+                    .map(|i| (format!("before-{i}"), format!("before-{i}"), None)),
+            )
+            .chain((0..100).map(|i| (format!("cwd-{i}"), "z".into(), None))),
+        )
+        .await;
+    assert!(fixture.queue.reevaluate_saved_page().await.unwrap());
+
+    let (source, gap): (String, String) = fixture
+        .queue
+        .read(|tx| {
+            let source = tx.query_row("SELECT source_id FROM sync_deliveries", [], |row| {
+                row.get(0)
+            })?;
+            let gap = tx.query_row(
+                "SELECT gap FROM sync_source_observations WHERE source_id = 'first'",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok::<_, PolicyError>((source, gap))
+        })
+        .await
+        .unwrap();
+    assert_eq!(source, "second");
+    assert_eq!(fixture.delivery_totals().await.0, 1);
+    assert_eq!(
+        serde_json::from_str::<CoverageGap>(&gap).unwrap(),
+        CoverageGap::IncompleteEvidence
+    );
+    assert!(fixture.queue.reevaluate_saved_page().await.unwrap());
+    assert!(!fixture.queue.reevaluate_saved_page().await.unwrap());
+}
+
+#[tokio::test]
+async fn pinned_selection_keeps_only_grants_that_can_support_its_export() {
+    let fixture = Fixture::new().await;
+    let repo = RepositoryId("https://git.example.test/groups/repo".into());
+    let unpinned = ("unpinned".into(), "team".into(), Some(repo.clone()));
+    let first_url = "https://git.example.test/groups/first";
+    let second_url = "https://git.example.test/groups/second";
+    let first = (
+        "first".into(),
+        "team".into(),
+        Some(RepositoryId(first_url.into())),
+    );
+    let second = (
+        "second".into(),
+        "team".into(),
+        Some(RepositoryId(second_url.into())),
+    );
+    let policy = fixture
+        .save(0, [first.clone(), second.clone(), unpinned.clone()])
+        .await;
+    let mut routes = vec![RouteEvidence::PullRequest(repo)];
+    for (id, url) in [("first", first_url), ("second", second_url)] {
+        routes.push(RouteEvidence::PiRepositoryAction(
+            RepositoryId(url.into()),
+            RepositoryActionTarget::GitFetch {
+                url: url.into(),
+                tool: ToolRecordBinding {
+                    call_entry_id: format!("{id}-call"),
+                    call_id: format!("{id}-tool"),
+                    result_entry_id: format!("{id}-result"),
+                },
+            },
+        ));
+    }
+    let observation = fixture.observation("pinned", routes, false).await;
+    assert_eq!(
+        fixture
+            .submit(policy.revision, vec![observation])
+            .await
+            .new_deliveries,
+        1
+    );
+
+    let (selection, evidence): (Vec<u8>, Vec<u8>) = fixture.queue
+        .write(|tx| {
+            tx.execute("UPDATE sync_deliveries SET state = 'frozen'", [])?;
+            Ok::<_, PolicyError>(tx.query_row(
+            "SELECT selection, evidence FROM sync_deliveries JOIN sync_delivery_policy USING (capture_id)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    let delivery: Delivery = serde_json::from_slice(&selection).unwrap();
+    let evidence: SourceEvidence = serde_json::from_slice(&evidence).unwrap();
+    assert_eq!(delivery.approval_ids.len(), 2);
+    assert_eq!(evidence.routes.len(), 3);
+    let pinned_ids: BTreeSet<_> = policy
+        .approvals
+        .iter()
+        .filter_map(|approval| match &approval.rule {
+            ApprovalRule::Origin(repo) if repo.0 == first_url || repo.0 == second_url => {
+                Some(approval.id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delivery.approval_ids, pinned_ids);
+    let policy = fixture
+        .save(policy.revision, [second, unpinned.clone()])
+        .await;
+    assert_eq!(
+        fixture
+            .queue
+            .status(&delivery.identity.capture_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        super::super::DeliveryState::Frozen
+    );
+    fixture.save(policy.revision, [unpinned]).await;
+    assert_eq!(
+        fixture
+            .queue
+            .status(&delivery.identity.capture_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        super::super::DeliveryState::Revoked
+    );
+}
+
+#[tokio::test]
+async fn cwd_revocation_fences_current_and_legacy_frozen_deliveries() {
+    let fixture = Fixture::new().await;
+    let repo = RepositoryId("https://git.example.test/groups/repo".into());
+    let cwd = ("cwd".into(), "team".into(), None);
+    let unpinned = ("unpinned".into(), "team".into(), Some(repo.clone()));
+    let policy = fixture.save(0, [cwd, unpinned]).await;
+    let routes = vec![
+        RouteEvidence::OwnedCwd(FolderEvidence {
+            folders: vec!["cwd".into()],
+            checkout_origin: Some(repo.clone()),
+        }),
+        RouteEvidence::PullRequest(repo),
+    ];
+    let current = fixture.observation("current", routes.clone(), true).await;
+    let legacy = fixture.observation("legacy", routes.clone(), true).await;
+    assert_eq!(
+        fixture
+            .submit(policy.revision, vec![current, legacy])
+            .await
+            .new_deliveries,
+        2
+    );
+
+    let origin_id = policy
+        .approvals
+        .iter()
+        .find(|approval| matches!(approval.rule, crate::policy::ApprovalRule::Origin(_)))
+        .unwrap()
+        .id;
+    let ids: Vec<String> = fixture.queue.write(move |tx| {
+        let mut statement = tx.prepare(
+            "SELECT selection, evidence FROM sync_deliveries JOIN sync_delivery_policy USING (capture_id)",
+        )?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut ids = Vec::new();
+        for (selection, evidence) in rows {
+            let mut delivery: Delivery = serde_json::from_slice(&selection)?;
+            let evidence: SourceEvidence = serde_json::from_slice(&evidence)?;
+            assert_eq!(delivery.approval_ids.len(), 1);
+            assert_eq!(evidence.routes, routes);
+            let id = &delivery.identity.capture_id;
+            ids.push(id.clone());
+            if delivery.identity.source_id == "legacy" {
+                delivery.approval_ids.insert(origin_id);
+                tx.execute(
+                    "UPDATE sync_deliveries SET selection = ?2 WHERE capture_id = ?1",
+                    params![id, delivery.encode()?],
+                )?;
+            }
+        }
+        tx.execute("UPDATE sync_deliveries SET state = 'frozen'", [])?;
+        Ok::<_, PolicyError>(ids)
+    }).await.unwrap();
+    // Model a previous build that revoked the CWD but left the export active.
+    let owner = fixture.owner.clone();
+    let mut choices = policy.choices;
+    choices.remove("cwd");
+    fixture
+        .queue
+        .write(move |tx| {
+            PolicyStore::save(
+                tx,
+                &owner,
+                policy.revision,
+                choices,
+                &SaveAuthority::default(),
+                now_ms(),
+            )?;
+            Ok::<_, PolicyError>(())
+        })
+        .await
+        .unwrap();
+    let queue = fixture.queue.clone();
+    let _owner = tokio::task::spawn_blocking(move || queue.acquire_owner().unwrap())
+        .await
+        .unwrap();
+    fixture.queue.recover_observations().await.unwrap();
+    for id in ids {
+        assert_eq!(
+            fixture.queue.status(&id).await.unwrap().unwrap().state,
+            super::super::DeliveryState::Revoked
+        );
+    }
+}
+
+#[tokio::test]
+async fn restored_activity_replaces_a_superseded_selection_without_reusing_its_id() {
+    let fixture = Fixture::new().await;
+    let policy = fixture
+        .save(0, [("folder".into(), "dest".into(), None)])
+        .await;
+    let start = now_ms() - 100;
+    for (id, time) in [
+        ("original", start),
+        ("newer", start + 1),
+        ("original", start),
+    ] {
+        let mut observation = fixture
+            .observation(
+                "source",
+                vec![RouteEvidence::OwnedCwd(folder("folder"))],
+                true,
+            )
+            .await;
+        let activity = observation.evidence.activity.as_mut().unwrap();
+        activity.id = id.into();
+        activity.unix_millis = time;
+        assert_eq!(
+            fixture
+                .submit(policy.revision, vec![observation])
+                .await
+                .new_deliveries,
+            1
+        );
+    }
+    let originals = fixture.queue.read(|tx| {
+        Ok::<_, PolicyError>(tx.query_row(
+            "SELECT count(*), sum(state = 'selected'), count(DISTINCT capture_id)
+             FROM sync_deliveries WHERE json_extract(CAST(selection AS TEXT), '$.activity_key') = 'original'",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+        )?)
+    }).await.unwrap();
+    assert_eq!(originals, (2, 1, 2));
+}
+
+#[tokio::test]
+async fn restored_activity_replaces_only_legacy_cancellations_that_never_started() {
+    let fixture = Fixture::new().await;
+    let policy = fixture
+        .save(0, [("folder".into(), "dest".into(), None)])
+        .await;
+    let time = now_ms() - 100;
+    for attempt in 0..2 {
+        let mut observations = Vec::new();
+        for id in ["before-export", "after-export"] {
+            let mut read = fixture
+                .observation(id, vec![RouteEvidence::OwnedCwd(folder("folder"))], true)
+                .await;
+            read.evidence.activity.as_mut().unwrap().unix_millis = time;
+            observations.push(read);
+        }
+        assert_eq!(
+            fixture
+                .submit(policy.revision, observations)
+                .await
+                .new_deliveries,
+            2 - attempt
+        );
+        if attempt == 0 {
+            fixture
+                .queue
+                .write(|tx| {
+                    tx.execute(
+                        "UPDATE sync_deliveries SET state = 'cancelled',
+                         export_started = source_id = 'after-export'",
+                        [],
+                    )?;
+                    Ok::<_, PolicyError>(())
+                })
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(fixture.delivery_totals().await.0, 3);
+}
+
+#[tokio::test]
+async fn blocked_export_observation_retries_exact_result_and_keeps_its_read_boundary() {
+    use antiburn_cloud_capture::{ConcurrentSpool, Error, Limits};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::Arc;
+
+    let fixture = Fixture::new().await;
+    let policy = fixture
+        .save(0, [("folder".into(), "dest".into(), None)])
+        .await;
+    let read = fixture
+        .observation(
+            "source",
+            vec![RouteEvidence::OwnedCwd(folder("folder"))],
+            true,
+        )
+        .await;
+    fixture.submit(policy.revision, vec![read]).await;
+    let delivery = fixture
+        .queue
+        .read(|tx| {
+            let selection: Vec<u8> =
+                tx.query_row("SELECT selection FROM sync_deliveries", [], |row| {
+                    row.get(0)
+                })?;
+            Ok::<Delivery, PolicyError>(serde_json::from_slice(&selection)?)
+        })
+        .await
+        .unwrap();
+    let queue = fixture.queue.clone();
+    let spool_path = fixture.temp.path().join("spool");
+    let db_path = fixture.temp.path().join("cloud.sqlite");
+    let (owner, future_at) = tokio::task::spawn_blocking(move || {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&spool_path)
+            .unwrap();
+        let spool_path = spool_path.canonicalize().unwrap();
+        let owner = super::super::WorkerOwner {
+            database: Arc::new(queue.acquire_owner().unwrap()),
+            spool: Arc::new(ConcurrentSpool::open(&spool_path, Limits::default()).unwrap()),
+        };
+        let mut writer = Connection::open(db_path).unwrap();
+        let mut lock = None;
+        let future_at = now_ms() + 1_000;
+        let result = queue.verify_activity(&delivery, &owner, || {
+            lock = Some(
+                writer
+                    .transaction_with_behavior(super::super::TransactionBehavior::Immediate)
+                    .unwrap(),
+            );
+            Ok(ActivityEvidence::Verified {
+                latest_unix_millis: future_at,
+                fingerprint: "later-fingerprint".into(),
+            })
+        });
+        assert!(matches!(result, Err(Error::Busy)));
+        let lock = lock.unwrap();
+        lock.execute_batch(
+            "CREATE TRIGGER fail_activity_write BEFORE INSERT ON cloud_policy_activity
+             BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;",
+        )
+        .unwrap();
+        lock.commit().unwrap();
+        (owner, future_at)
+    })
+    .await
+    .unwrap();
+
+    fixture
+        .queue
+        .reevaluate_owned_page(owner.clone())
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .queue
+            .begin_observation(&fixture.owner, "source")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    fixture
+        .queue
+        .write(|tx| {
+            tx.execute_batch("DROP TRIGGER fail_activity_write")?;
+            Ok::<_, PolicyError>(())
+        })
+        .await
+        .unwrap();
+    fixture.queue.reevaluate_owned_page(owner).await.unwrap();
+    let fence = fixture
+        .queue
+        .begin_observation(&fixture.owner, "source")
+        .await
+        .unwrap()
+        .unwrap();
+    let activity = fixture
+        .queue
+        .write(move |tx| {
+            let activity =
+                PolicyStore::record_activity(tx, &fence, "later-fingerprint", future_at, now_ms())?;
+            PolicyStore::finish_observation(tx, &fence)?;
+            Ok::<_, PolicyError>(activity)
+        })
+        .await
+        .unwrap();
+    assert!(activity.first_read_at_ms < future_at);
+    assert!(!activity.verified_at(now_ms()));
+}
+
+#[tokio::test]
+async fn queue_progress_includes_recorded_gaps_for_current_approval_scans() {
+    let fixture = Fixture::new().await;
+    let policy = fixture
+        .save(0, [("folder".into(), "dest".into(), None)])
+        .await;
+    let page = fixture.submit(policy.revision, Vec::new()).await;
+    fixture
+        .queue
+        .set_inventory_coverage(&fixture.owner, policy.revision, page.cursor.coverage)
+        .await
+        .unwrap();
+    while fixture.queue.reevaluate_saved_page().await.unwrap() {}
+    assert!(
+        fixture
+            .queue
+            .policy_progress(&fixture.owner)
+            .await
+            .unwrap()
+            .coverage
+            .is_complete()
+    );
+
+    let owner = fixture.owner.clone();
+    let revision = policy.revision;
+    let approval = policy.approvals[0].id;
+    fixture
+        .queue
+        .write(move |tx| {
+            let scan = PolicyStore::begin_coverage_scan(tx, &owner, revision, approval)?.unwrap();
+            let coverage = Coverage {
+                discovering: false,
+                gaps: [CoverageGap::SourceAccess].into(),
+            };
+            assert!(PolicyStore::record_coverage(tx, &scan, &coverage)?);
+            Ok::<_, PolicyError>(())
+        })
+        .await
+        .unwrap();
+    let progress = fixture.queue.policy_progress(&fixture.owner).await.unwrap();
+    assert_eq!(progress.coverage.gaps, [CoverageGap::SourceAccess].into());
+    assert_eq!(progress.bytes_left, crate::policy::BytesLeft::Unknown);
+}

@@ -203,7 +203,11 @@ fn write_path(cwd: &Path, path: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let path = path.strip_prefix("./").unwrap_or(path);
+    let path = match path.strip_prefix("./") {
+        Some(relative) if Path::new(relative).has_root() => return None,
+        Some(relative) => relative,
+        None => path,
+    };
     let full = cwd.join(path);
     recorded_path(full.to_str()?).filter(|path| path.file_name().is_some())
 }

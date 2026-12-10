@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use reqwest::{Client, Method, RequestBuilder, Response, Url, header::HeaderMap};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
+    cell::Cell,
     fs::File,
     future::{Future, poll_fn},
     io::{self, Read},
@@ -257,6 +258,10 @@ impl TransportFactory for HttpTransportFactory {
     fn retry_wait(&self, transport: &HttpTransport) -> Option<RetryWait> {
         transport.retry_wait
     }
+
+    fn tracks_manifest_dispatch(&self) -> bool {
+        true
+    }
 }
 
 /// Bridge the capture library's synchronous checkpoint API to Tokio HTTP.
@@ -404,24 +409,49 @@ impl HttpTransport {
         self.dispatch.check(&self.delivery)?;
         let RequestAuthorization { bearer, fence } = self.authorize(operation)?;
         request = request.bearer_auth(bearer);
-        let recovery = match route {
+        let recovery_operation = match route {
             Route::Renew => Some("renew"),
             Route::Finalize => Some("finalize"),
             _ => None,
         };
-        if let Some(operation) = recovery {
-            self.dispatch.permit_recovery(
-                &self.delivery,
-                self.known_attempt
-                    .as_ref()
-                    .map(|attempt| attempt.id.as_str()),
-                operation,
-            )?;
+        let manifest = route == Route::Manifest;
+        if manifest || recovery_operation.is_some() {
+            check_spool()?;
         }
-        let response = self.send(request, fence.as_ref(), check_spool, None)?;
+        let restore_manifest_if_unsent =
+            manifest && self.dispatch.mark_manifest_dispatch(&self.delivery)?;
+        let attempt = self
+            .known_attempt
+            .as_ref()
+            .map(|attempt| attempt.id.as_str());
+        let recovery = recovery_operation
+            .map(|operation| {
+                self.dispatch
+                    .permit_recovery(&self.delivery, attempt, operation)
+                    .map(|charge| (operation, charge))
+            })
+            .transpose()?;
+        let request_started = Cell::new(false);
+        let response = self.send(
+            request,
+            fence.as_ref(),
+            check_spool,
+            None,
+            Some(&request_started),
+        );
+        if !request_started.get() && (restore_manifest_if_unsent || recovery.is_some()) {
+            check_spool()?;
+            if restore_manifest_if_unsent {
+                self.dispatch.restore_unsent_manifest(&self.delivery)?;
+            }
+            if let Some((operation, charge)) = recovery {
+                self.dispatch
+                    .refund_recovery(&self.delivery, attempt, operation, charge)?;
+            }
+        }
         let response = self
             .runtime
-            .block_on(read_api(response, route, &mut self.retry_wait))?;
+            .block_on(read_api(response?, route, &mut self.retry_wait))?;
         self.dispatch.check_owner()?;
         Ok(response)
     }
@@ -434,6 +464,7 @@ impl HttpTransport {
         fence: &dyn RequestFence,
         check_spool: &dyn Fn() -> Result<(), E>,
         put: Option<(Instant, watch::Receiver<Instant>)>,
+        started_flag: Option<&Cell<bool>>,
     ) -> Result<Response, E> {
         self.runtime.block_on(async {
             let mut response = pin!(async move { request.send().await });
@@ -451,7 +482,12 @@ impl HttpTransport {
                         fence.check_dispatch(tx)?;
                         Ok(poll_admitted(
                             |start| fence.admit(start),
-                            || response.as_mut().poll(context),
+                            || {
+                                if let Some(flag) = started_flag {
+                                    flag.set(true);
+                                }
+                                response.as_mut().poll(context)
+                            },
                         )?)
                     }) {
                         Ok(progress) => {
@@ -673,6 +709,7 @@ impl HttpTransport {
             fence.as_ref(),
             check_spool,
             Some((start + budget, updates)),
+            None,
         )?;
         self.dispatch.check_owner()?;
         if !response.status().is_success() {

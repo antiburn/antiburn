@@ -35,6 +35,35 @@ fn restart_keeps_an_interrupted_read_as_the_first_possible_observation() {
     let restored =
         PolicyStore::record_activity(&tx, &next, "future", START + 1, START + 3).unwrap();
     assert!(!restored.verified_at(START + 3));
+    PolicyStore::finish_observation(&tx, &next).unwrap();
+    let later = PolicyStore::begin_observation_at(&tx, "source", START + 10)
+        .unwrap()
+        .unwrap();
+    let later_future =
+        PolicyStore::record_activity(&tx, &later, "later-future", START + 9, START + 10).unwrap();
+    assert_eq!(later_future.first_read_at_ms, START);
+    assert!(!later_future.verified_at(START + 10));
+}
+
+#[test]
+fn restart_does_not_cap_new_activity_after_a_durable_read() {
+    let mut db = database();
+    let tx = db.transaction().unwrap();
+    let fence = PolicyStore::begin_observation_at(&tx, "source", START)
+        .unwrap()
+        .unwrap();
+    let known = PolicyStore::record_activity(&tx, &fence, "known", START, START + 1).unwrap();
+    assert!(known.verified_at(START + 1));
+    PolicyStore::mark_read_complete(&tx, &fence).unwrap();
+    tx.commit().unwrap();
+
+    let tx = db.transaction().unwrap();
+    PolicyStore::recover_observations(&tx).unwrap();
+    let next = PolicyStore::begin_observation_at(&tx, "source", START + 3)
+        .unwrap()
+        .unwrap();
+    let later = PolicyStore::record_activity(&tx, &next, "later", START + 2, START + 3).unwrap();
+    assert!(later.verified_at(START + 3));
 }
 
 fn workspace(id: &str) -> Workspace {

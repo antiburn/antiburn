@@ -76,6 +76,12 @@ pub trait TransportFactory: Send + Sync + 'static {
     fn retry_wait(&self, _transport: &Self::Adapter) -> Option<RetryWait> {
         None
     }
+
+    /// Return true if the adapter records manifest dispatch before its first
+    /// request poll. Otherwise the worker saves possible dispatch before calling it.
+    fn tracks_manifest_dispatch(&self) -> bool {
+        false
+    }
 }
 
 /// Retry scope for a failed capture API request.
@@ -474,7 +480,14 @@ impl<T: TransportFactory> Worker<T> {
         wait: &mut Option<RetryWait>,
     ) -> Result<Outcome, CaptureError> {
         let mut claim = self.owner.spool.claim_export(delivery.identity.clone())?;
-        let mut saved = claim.entry()?;
+        self.resume_unsent_discard(delivery, &claim, export_started)?;
+        let mut saved = match claim.entry() {
+            Err(CaptureError::InterruptedCapture) if export_started => {
+                // Only a saved claim can inspect a staged reply for reconciliation.
+                return Ok(Outcome::RecoveryRequired);
+            }
+            result => result?,
+        };
         if let Some(entry) = &saved {
             if entry.state != CaptureState::Preparing {
                 return Ok(saved_outcome(entry.clone(), false));
@@ -492,7 +505,11 @@ impl<T: TransportFactory> Worker<T> {
         if let Some(entry) = &saved
             && !export_started
         {
-            claim.discard_unsent_preparation(entry)?;
+            self.queue
+                .with_unstarted_preparation(delivery, &self.owner, || {
+                    claim.discard_unsent_preparation(entry)
+                })
+                .map_err(|_| CaptureError::Transport(TransportError::Offline))??;
             saved = None;
         }
         let mut transport = self.transport.connect(delivery, guard.clone())?;
@@ -630,11 +647,10 @@ impl<T: TransportFactory> Worker<T> {
             .queue
             .dispatch_guard(self.owner.database.clone(), false);
         guard.check(delivery)?;
-        let mut transport = self.transport.connect(delivery, guard)?;
-        if saved.upload_plan.is_none() {
-            self.queue
-                .mark_manifest_dispatch(delivery, &self.owner)
-                .map_err(|_| CaptureError::Transport(TransportError::Offline))?;
+        let mut transport = self.transport.connect(delivery, guard.clone())?;
+        if saved.upload_plan.is_none() && !self.transport.tracks_manifest_dispatch() {
+            claim.check_owner()?;
+            guard.mark_manifest_dispatch(delivery)?;
         }
         let mut result = claim.resume_step_without_finalization_replay(&mut transport);
         let replay = match &result {
@@ -682,6 +698,7 @@ impl<T: TransportFactory> Worker<T> {
     ) -> Result<Outcome, CaptureError> {
         let delivery = &work.delivery;
         let mut claim = self.owner.spool.claim_saved(delivery.identity.clone())?;
+        self.resume_unsent_discard(delivery, &claim, work.export_started)?;
         let Some(mut entry) = claim.entry()? else {
             return if work.export_started {
                 Err(CaptureError::InterruptedCapture)
@@ -742,9 +759,26 @@ impl<T: TransportFactory> Worker<T> {
         if work.state == DeliveryState::Accepted {
             claim.acknowledge_accepted()?;
         } else {
+            self.resume_unsent_discard(&work.delivery, &claim, work.export_started)?;
             claim.acknowledge_cancelled()?;
         }
         Ok(Outcome::Released)
+    }
+
+    fn resume_unsent_discard(
+        &self,
+        delivery: &Delivery,
+        claim: &SpoolClaim,
+        export_started: bool,
+    ) -> Result<(), CaptureError> {
+        if !export_started {
+            self.queue
+                .with_unstarted_preparation(delivery, &self.owner, || {
+                    claim.resume_unsent_preparation_discard()
+                })
+                .map_err(|_| CaptureError::Transport(TransportError::Offline))??;
+        }
+        Ok(())
     }
 }
 
