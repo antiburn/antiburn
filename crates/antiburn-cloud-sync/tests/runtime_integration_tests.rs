@@ -348,6 +348,19 @@ async fn renews_a_part_grant_and_replays_pending_finalization_after_restart() {
     until(&server, async || released(&queue, "recovery").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
+    let retained_replay = queue
+        .read(|transaction| {
+            Ok::<_, QueueError>(transaction.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM sync_finalization_replays WHERE capture_id = 'recovery'
+                )",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(!retained_replay);
     let state = server.state.lock().unwrap();
     assert_eq!(state.renewals, 1);
     assert_eq!(state.finalizations, 2);
