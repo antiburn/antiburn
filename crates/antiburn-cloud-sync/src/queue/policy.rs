@@ -115,15 +115,12 @@ impl DispatchGuard {
     }
 
     /// Recheck the exact recorded Pi proof and a surviving original approval.
-    /// The caller passes the same file generation to the spool before reserve.
+    /// The caller checks and passes the file generation to the spool before reserve.
     pub(crate) fn verify_pi_route(
         &self,
         delivery: &Delivery,
         read: &antiburn_cloud_capture::routing::RoutingEvidence,
     ) -> std::result::Result<(), TransportError> {
-        if read.file_generation != delivery.source_version {
-            return Err(TransportError::Unauthorized);
-        }
         self.check_owner()?;
         let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
         let tx = connection
@@ -173,7 +170,9 @@ impl DispatchGuard {
             if self.reconcile {
                 return Ok(matches!(state.as_str(), "revoked" | "recovery_required"));
             }
-            if state != "selected" && state != "frozen" {
+            if !matches!(state.as_str(), "selected" | "frozen")
+                || prior_activity_delivery(tx, delivery)?
+            {
                 return Ok(false);
             }
             let owner = owner(delivery);
@@ -536,6 +535,31 @@ pub(super) fn owner(delivery: &Delivery) -> PolicyOwner {
         resource: delivery.service.resource.clone(),
         account_id: delivery.identity.account_id.clone(),
     }
+}
+
+/// Block another capture for this activity while a revoked capture can still
+/// accept a request. Use the saved activity key because revocation frees the
+/// unique queue key.
+pub(super) fn prior_activity_delivery(tx: &Transaction<'_>, delivery: &Delivery) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM sync_deliveries
+             WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
+               AND destination_id = ?4 AND source_id = ?5 AND capture_id != ?7
+               AND (state = 'accepted' OR (state = 'revoked' AND export_started = 1))
+               AND json_extract(CAST(selection AS TEXT), '$.activity_key') = ?6
+         )",
+        params![
+            delivery.service.issuer,
+            delivery.service.resource,
+            delivery.identity.account_id,
+            delivery.identity.destination_id,
+            delivery.identity.source_id,
+            delivery.activity_key,
+            delivery.identity.capture_id,
+        ],
+        |row| row.get(0),
+    )?)
 }
 
 fn permission(

@@ -367,6 +367,20 @@ fn export_claim_rejects_staged_preparation_before_source_access() {
 }
 
 #[test]
+fn reconciliation_rejects_a_detached_spool_root_before_reading() {
+    let mut fixture = Fixture::new(None);
+    assert_eq!(fixture.capture().unwrap().state, CaptureState::Queued);
+    drop(fixture.spool);
+    let spool = ConcurrentSpool::open(&fixture.path, Limits::default()).unwrap();
+    let mut claim = spool.claim_saved(fixture.identity).unwrap();
+
+    fs::rename(&fixture.path, fixture.path.with_file_name("moved-spool")).unwrap();
+
+    assert!(claim.entry().is_err());
+    assert!(claim.reconcile_only(&mut fixture.transport).is_err());
+}
+
+#[test]
 fn expiry_preserves_a_staged_preparation_record_during_a_sweep_and_at_restart() {
     for startup in [false, true] {
         let mut fixture = Fixture::new(None);

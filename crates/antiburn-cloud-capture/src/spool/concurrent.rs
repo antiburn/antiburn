@@ -277,6 +277,7 @@ impl SpoolClaim {
     /// Check integrity status without negotiating a new plan, sending content,
     /// or submitting finalization. Keep unproved receipts and bytes in place.
     pub fn reconcile_only(&mut self, transport: &mut impl Transport) -> Result<QueueEntry> {
+        self.spool.check_lock()?;
         let (directory, mut entry) = self.spool.open_entry(&self.identity.capture_id)?;
         if entry.identity != self.identity {
             return Err(Error::IdentityMismatch);

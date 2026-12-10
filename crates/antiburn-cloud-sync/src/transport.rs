@@ -10,7 +10,7 @@ use antiburn_cloud_capture::{
     ReservationRequest, ServerStatus, Transport, TransportError, UploadAttempt, UploadPlan,
 };
 use async_trait::async_trait;
-use reqwest::{Client, Method, RequestBuilder, Response, Url, header::HeaderMap};
+use reqwest::{Client, Method, Request, Response, Url, header::HeaderMap};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     cell::Cell,
@@ -349,7 +349,7 @@ impl HttpTransport {
             .resource
             .join(&target)
             .map_err(|_| TransportError::Rejected)?;
-        let mut request = if matches!(route, Route::Status(_) | Route::Capabilities) {
+        let request = if matches!(route, Route::Status(_) | Route::Capabilities) {
             self.client.get(url)
         } else {
             let bytes =
@@ -362,7 +362,10 @@ impl HttpTransport {
         check_spool()?;
         self.dispatch.check(&self.delivery)?;
         let RequestAuthorization { bearer, fence } = self.authorize(operation)?;
-        request = request.bearer_auth(bearer);
+        let request = request
+            .bearer_auth(bearer)
+            .build()
+            .map_err(|_| TransportError::Offline)?;
         let restore_manifest_if_unsent = if route == Route::Manifest {
             check_spool()?;
             self.dispatch.mark_manifest_dispatch(&self.delivery)?
@@ -409,13 +412,13 @@ impl HttpTransport {
     /// response future have no lock. The PUT reader checks the host fence.
     fn send<E: From<TransportError>>(
         &self,
-        request: RequestBuilder,
+        request: Request,
         fence: &dyn RequestFence,
         check_spool: &dyn Fn() -> Result<(), E>,
         started_flag: Option<&Cell<bool>>,
     ) -> Result<Response, E> {
         self.runtime.block_on(async {
-            let mut response = pin!(async move { request.send().await });
+            let mut response = pin!(async move { self.client.execute(request).await });
             let mut started = false;
             poll_fn(|context| {
                 let progress = if started {
@@ -564,6 +567,18 @@ impl HttpTransport {
             response = self.request(route, &(), check_spool)?;
         }
         if self.known_attempt.is_some() && response.attempt != self.known_attempt {
+            if self.dispatch.is_reconciliation()
+                && self
+                    .known_attempt
+                    .as_ref()
+                    .zip(response.attempt.as_ref())
+                    .is_some_and(|(saved, reported)| reported.is_newer_than(saved))
+            {
+                // A lost renewal reply can leave the service on a newer
+                // attempt. Reconciliation can cancel the saved plan, but
+                // cannot read back the plan to verify the new attempt.
+                return Err(TransportError::Conflict.into());
+            }
             return Err(TransportError::Offline.into());
         }
         Ok(self.decode(response)?)
@@ -624,7 +639,9 @@ impl HttpTransport {
                     + Duration::from_secs(chunk.compressed_bytes.div_ceil(PART_BYTES_PER_SECOND)),
             )
             .headers(headers)
-            .body(reqwest::Body::wrap_stream(stream));
+            .body(reqwest::Body::wrap_stream(stream))
+            .build()
+            .map_err(|_| TransportError::Offline)?;
         let response = self.send(request, fence.as_ref(), check_spool, None)?;
         self.dispatch.check_owner()?;
         if !response.status().is_success() {

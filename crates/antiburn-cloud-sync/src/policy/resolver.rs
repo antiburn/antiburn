@@ -93,10 +93,12 @@ pub enum RouteEvidence {
 
 impl RouteEvidence {
     pub(crate) fn is_pinned_pi(&self) -> bool {
-        matches!(
-            self,
-            Self::PiOrigin(..) | Self::PiRepositoryAction(..) | Self::PiWrite(..)
-        )
+        match self {
+            Self::PiOrigin(_, origin) => origin.recorded_cwd.is_some(),
+            Self::PiWrite(_, write) => write.recorded_target.is_some(),
+            Self::PiRepositoryAction(..) => true,
+            _ => false,
+        }
     }
 
     pub(crate) fn matches_pi(&self, read: &RoutingEvidence) -> bool {
@@ -151,6 +153,11 @@ pub fn resolve(policy: &PolicySnapshot, source: &SourceEvidence) -> Routing {
     let mut rules = BTreeSet::new();
     for evidence in &source.routes {
         match evidence {
+            RouteEvidence::PiOrigin(..) | RouteEvidence::PiWrite(..)
+                if !evidence.is_pinned_pi() =>
+            {
+                continue;
+            }
             RouteEvidence::OwnedCwd(path)
             | RouteEvidence::SuccessfulWrite(path)
             | RouteEvidence::VerifiedCheckoutOrigin(path)

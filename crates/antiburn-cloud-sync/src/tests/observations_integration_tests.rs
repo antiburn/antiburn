@@ -161,6 +161,124 @@ fn folder(id: impl Into<String>) -> FolderEvidence {
 }
 
 #[tokio::test]
+async fn an_oversized_observation_keeps_its_activity_without_blocking_the_page() {
+    let fixture = Fixture::new().await;
+    let policy = fixture.save(0, [("a".into(), "dest".into(), None)]).await;
+    let routes = (0..100)
+        .map(|i| {
+            let target = format!("/synthetic/{}file-{i}", "x/".repeat(350));
+            RouteEvidence::PiWrite(
+                folder("a"),
+                SuccessfulWrite {
+                    path: PathBuf::from(&target),
+                    tool: ToolRecordBinding {
+                        call_entry_id: format!("call-{i}"),
+                        call_id: format!("tool-{i}"),
+                        result_entry_id: format!("result-{i}"),
+                    },
+                    recorded_target: Some(target),
+                },
+            )
+        })
+        .collect();
+    let oversized = fixture.observation("oversized", routes, false).await;
+    let read_at_ms = oversized.evidence.read_at_ms;
+    let ordinary = fixture
+        .observation("ordinary", vec![RouteEvidence::OwnedCwd(folder("a"))], true)
+        .await;
+
+    let result = fixture
+        .submit(policy.revision, vec![oversized, ordinary])
+        .await;
+    assert_eq!(result.cursor.sequence, 1);
+    assert_eq!(result.new_deliveries, 1);
+    let fence = fixture
+        .queue
+        .begin_observation(&fixture.owner, "oversized")
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.queue.abandon_observation(fence).await.unwrap();
+    let (saved, gap) = fixture
+        .queue
+        .read(|tx| {
+            let (saved, gap): (Vec<u8>, String) = tx.query_row(
+            "SELECT observation, gap FROM sync_source_observations WHERE source_id = 'oversized'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+            Ok::<_, PolicyError>((
+                serde_json::from_slice::<SavedObservation>(&saved)?,
+                serde_json::from_str::<CoverageGap>(&gap)?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(gap, CoverageGap::IncompleteEvidence);
+    assert_eq!(
+        saved.evidence.activity.unwrap().first_read_at_ms,
+        read_at_ms
+    );
+    assert!(saved.evidence.routes.is_empty());
+}
+
+#[tokio::test]
+async fn cancelling_acquisition_releases_only_the_undelivered_generation() {
+    let fixture = Fixture::new().await;
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let path = fixture.temp.path().join("cloud.sqlite");
+    let writer = tokio::task::spawn_blocking(move || {
+        let mut connection = Connection::open(path).unwrap();
+        let lock = connection
+            .transaction_with_behavior(super::super::TransactionBehavior::Immediate)
+            .unwrap();
+        ready_tx.send(()).unwrap();
+        release_rx.blocking_recv().unwrap();
+        lock.commit().unwrap();
+    });
+    ready_rx.await.unwrap();
+    let queue = fixture.queue.clone();
+    let owner = fixture.owner.clone();
+    let acquire = tokio::spawn(async move { queue.begin_observation(&owner, "source").await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while fixture.queue.blocking.available_permits() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    acquire.abort();
+    assert!(matches!(acquire.await, Err(error) if error.is_cancelled()));
+    release_tx.send(()).unwrap();
+    writer.await.unwrap();
+    let fence = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Some(fence) = fixture
+                .queue
+                .begin_observation(&fixture.owner, "source")
+                .await
+                .unwrap()
+            {
+                break fence;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        fixture
+            .queue
+            .begin_observation(&fixture.owner, "source")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    fixture.queue.abandon_observation(fence).await.unwrap();
+}
+
+#[tokio::test]
 async fn observation_fanout_resumes_after_reopen_at_selection_count_limit() {
     let fixture = Fixture::new().await;
     let routes = (0..65)
@@ -309,20 +427,24 @@ async fn pinned_selection_keeps_only_grants_that_can_support_its_export() {
     let unpinned = ("unpinned".into(), "team".into(), Some(repo.clone()));
     let first = ("first".into(), "team".into(), None);
     let second = ("second".into(), "team".into(), None);
+    let legacy = ("legacy".into(), "team".into(), None);
     let policy = fixture
-        .save(0, [first.clone(), second.clone(), unpinned.clone()])
+        .save(0, [first.clone(), second.clone(), unpinned.clone(), legacy])
         .await;
     let mut routes = vec![RouteEvidence::PullRequest(repo)];
-    for id in ["first", "second"] {
+    for id in ["first", "second", "legacy"] {
+        let path = fixture.temp.path().join(id).join("file.txt");
+        let recorded_target = (id != "legacy").then(|| path.to_str().unwrap().to_owned());
         routes.push(RouteEvidence::PiWrite(
             folder(id),
             SuccessfulWrite {
-                path: fixture.temp.path().join(id).join("file.txt"),
+                path,
                 tool: ToolRecordBinding {
                     call_entry_id: format!("{id}-call"),
                     call_id: format!("{id}-tool"),
                     result_entry_id: format!("{id}-result"),
                 },
+                recorded_target,
             },
         ));
     }
@@ -596,8 +718,9 @@ async fn blocked_export_observation_retries_exact_result_and_keeps_its_read_boun
         };
         let mut writer = Connection::open(db_path).unwrap();
         let mut lock = None;
-        let future_at = now_ms() + 1_000;
+        let mut future_at = 0;
         let result = queue.verify_activity(&delivery, &owner, || {
+            future_at = now_ms() + 1;
             lock = Some(
                 writer
                     .transaction_with_behavior(super::super::TransactionBehavior::Immediate)
@@ -642,6 +765,10 @@ async fn blocked_export_observation_retries_exact_result_and_keeps_its_read_boun
         })
         .await
         .unwrap();
+    if future_at >= now_ms() {
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    assert!(future_at <= now_ms());
     fixture.queue.reevaluate_owned_page(owner).await.unwrap();
     let fence = fixture
         .queue

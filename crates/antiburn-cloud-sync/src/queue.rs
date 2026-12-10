@@ -924,12 +924,36 @@ impl Queue {
         capture_id: &str,
         owner: WorkerOwner,
     ) -> Result<()> {
-        self.update(
-            capture_id,
-            owner,
-            "UPDATE sync_deliveries SET state = 'cancelled', ready_at_ms = 0
-             WHERE capture_id = ?1 AND state IN ('revoked', 'recovery_required')",
-        )
+        let capture_id = capture_id.to_owned();
+        self.write(move |tx| {
+            owner.check()?;
+            let (policy_owner, retry_routing) = tx.query_row(
+                "UPDATE sync_deliveries SET state = 'cancelled', ready_at_ms = 0
+                 WHERE capture_id = ?1 AND state IN ('revoked', 'recovery_required')
+                 RETURNING issuer, resource, account_id,
+                           export_started = 1 AND activity_key = char(0) || capture_id",
+                [&capture_id],
+                |row| {
+                    Ok((
+                        crate::policy::PolicyOwner {
+                            issuer: row.get(0)?,
+                            resource: row.get(1)?,
+                            account_id: row.get(2)?,
+                        },
+                        row.get::<_, bool>(3)?,
+                    ))
+                },
+            )?;
+            if retry_routing {
+                let policy = crate::policy::PolicyStore::load(tx, &policy_owner)
+                    .map_err(|_| QueueError::Unavailable)?;
+                if !policy.approvals.is_empty() {
+                    observations::schedule_reevaluation(tx, &policy_owner, policy.revision)
+                        .map_err(|_| QueueError::Unavailable)?;
+                }
+            }
+            Ok(())
+        })
         .await
     }
 
@@ -1078,6 +1102,17 @@ fn due_at(delay: Duration) -> i64 {
 
 /// Stop before an oversized selection or API message can grow the buffer.
 pub(crate) fn encode_bounded(value: &impl Serialize, maximum: usize) -> Result<Vec<u8>> {
+    try_encode_bounded(value, maximum)
+        .map_err(|_| QueueError::InvalidDelivery)?
+        .ok_or(QueueError::InvalidDelivery)
+}
+
+/// Distinguish the byte limit from an invalid value so source pages can
+/// retain activity even when the complete routing evidence does not fit.
+fn try_encode_bounded(
+    value: &impl Serialize,
+    maximum: usize,
+) -> std::result::Result<Option<Vec<u8>>, serde_json::Error> {
     struct Buffer(Vec<u8>, usize);
     impl Write for Buffer {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -1093,6 +1128,9 @@ pub(crate) fn encode_bounded(value: &impl Serialize, maximum: usize) -> Result<V
         }
     }
     let mut output = Buffer(Vec::new(), maximum);
-    serde_json::to_writer(&mut output, value).map_err(|_| QueueError::InvalidDelivery)?;
-    Ok(output.0)
+    match serde_json::to_writer(&mut output, value) {
+        Ok(()) => Ok(Some(output.0)),
+        Err(error) if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) => Ok(None),
+        Err(error) => Err(error),
+    }
 }

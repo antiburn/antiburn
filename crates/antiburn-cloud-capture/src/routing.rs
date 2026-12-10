@@ -33,16 +33,23 @@ pub struct RecordedGitOrigin {
     pub fetch_url: String,
     /// Call and result in the source whose recorded CWD was used.
     pub tool: ToolRecordBinding,
+    /// CWD recorded with the call. Older bindings without it cannot prove origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_cwd: Option<PathBuf>,
 }
 
 /// One file target of a successful built-in write.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct SuccessfulWrite {
-    /// Absolute lexical path using the session's recorded CWD for relative paths.
+    /// Absolute lexical path using the call batch's CWD for relative paths.
     /// This does not resolve symlinks, prove a live file, or grant folder access.
     pub path: PathBuf,
     /// Call and result that name the write.
     pub tool: ToolRecordBinding,
+    /// Exact tool argument. Older bindings without it cannot prove how the
+    /// reader resolved the path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_target: Option<String>,
 }
 
 /// An explicit repository target named in a successful tool invocation.

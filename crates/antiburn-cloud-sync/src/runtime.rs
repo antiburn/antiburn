@@ -546,6 +546,9 @@ impl<T: TransportFactory> Worker<T> {
             let read = candidate
                 .routing_evidence(&limits)?
                 .ok_or(CaptureError::SourceChanged)?;
+            if read.file_generation != delivery.source_version {
+                return Err(CaptureError::SourceChanged);
+            }
             guard.verify_pi_route(delivery, &read)?;
             candidate
         } else {
@@ -693,9 +696,14 @@ impl<T: TransportFactory> Worker<T> {
                 entry = claim.replay_reservation(&mut transport)?;
             }
             if entry.upload_plan.is_some() {
-                entry = claim.reconcile_only(&mut transport)?;
-                if entry.state == CaptureState::Accepted {
-                    return Ok(saved_outcome(entry, Duration::ZERO));
+                match claim.reconcile_only(&mut transport) {
+                    Ok(status) if status.state == CaptureState::Accepted => {
+                        return Ok(saved_outcome(status, Duration::ZERO));
+                    }
+                    // Cancellation uses the saved reservation and plan, not
+                    // an unverified attempt or status receipt.
+                    Ok(_) | Err(CaptureError::Transport(TransportError::Conflict)) => {}
+                    Err(error) => return Err(error),
                 }
             } else if entry.manifest.is_some()
                 && !self

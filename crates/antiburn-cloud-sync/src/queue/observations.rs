@@ -66,6 +66,27 @@ struct SavedObservation {
     capture_folders: Vec<PathBuf>,
 }
 
+/// Own the exact generation until `begin_observation` returns it to its caller.
+/// Dropping the join handle can leave the blocking transaction running.
+struct UndeliveredObservation {
+    queue: Queue,
+    fence: Option<ObservationFence>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Drop for UndeliveredObservation {
+    fn drop(&mut self) {
+        if let Some(fence) = self.fence.take() {
+            let queue = self.queue.clone();
+            self.runtime.spawn(async move {
+                // If storage is unavailable, recovery keeps the active read
+                // boundary on restart.
+                let _ = queue.abandon_observation(fence).await;
+            });
+        }
+    }
+}
+
 /// The export lane owns at most one unpublished read. Keep its exact result
 /// and fence until a transaction saves the boundary and releases the fence.
 pub(super) struct PendingActivityRead {
@@ -143,6 +164,7 @@ impl Queue {
 
     /// Acquire a source read fence before inspecting activity. Defer if another
     /// read owns the fence or the last observation still has pending routes.
+    /// Release any committed fence if the caller stops waiting before receipt.
     /// Keep the source cursor unchanged when a read is deferred.
     pub async fn begin_observation(
         &self,
@@ -152,25 +174,34 @@ impl Queue {
         let key = observation_key(owner, source_id)?;
         let owner = serde_json::to_string(owner)?;
         let source_id = source_id.to_owned();
+        let queue = self.clone();
+        let runtime = tokio::runtime::Handle::current();
         // The token is coordination state. It does not make work ready.
-        self.run::<_, PolicyError>(move |connection| {
-            let tx = connection.transaction_with_behavior(super::TransactionBehavior::Immediate)?;
-            let pending: bool = tx.query_row(
-                "SELECT EXISTS (
+        let mut pending = self
+            .run::<_, PolicyError>(move |connection| {
+                let tx =
+                    connection.transaction_with_behavior(super::TransactionBehavior::Immediate)?;
+                let pending: bool = tx.query_row(
+                    "SELECT EXISTS (
                     SELECT 1 FROM sync_pending_routes
                     WHERE owner = ?1 AND source_id = ?2
                  )",
-                params![owner, source_id],
-                |row| row.get(0),
-            )?;
-            if pending {
-                return Ok(None);
-            }
-            let result = PolicyStore::begin_observation(&tx, &key)?;
-            tx.commit()?;
-            Ok(result)
-        })
-        .await
+                    params![owner, source_id],
+                    |row| row.get(0),
+                )?;
+                if pending {
+                    return Ok(None);
+                }
+                let fence = PolicyStore::begin_observation(&tx, &key)?;
+                tx.commit()?;
+                Ok(fence.map(|fence| UndeliveredObservation {
+                    queue,
+                    fence: Some(fence),
+                    runtime,
+                }))
+            })
+            .await?;
+        Ok(pending.as_mut().and_then(|read| read.fence.take()))
     }
 
     /// Release a fence when the provider could not produce an observation.
@@ -430,10 +461,18 @@ fn submit_page(tx: &Transaction<'_>, page: SourcePage) -> Result<SourcePageResul
     let mut bytes = 0;
     let mut batch = SelectionBatch::default();
     for observation in page.observations {
-        let read = make_observation(tx, &page.owner, &page.root, observation)?;
-        let encoded = super::encode_bounded(&read, MAX_DELIVERY_BYTES)?;
+        let mut read = make_observation(tx, &page.owner, &page.root, observation)?;
+        let encoded = match super::try_encode_bounded(&read, MAX_DELIVERY_BYTES)? {
+            Some(encoded) => encoded,
+            None => {
+                read.evidence.routes.clear();
+                read.evidence.routes_complete = false;
+                read.capture_folders.clear();
+                super::encode_bounded(&read, MAX_DELIVERY_BYTES)?
+            }
+        };
         bytes += encoded.len();
-        if encoded.len() > MAX_DELIVERY_BYTES || bytes > MAX_BATCH_BYTES {
+        if bytes > MAX_BATCH_BYTES {
             return Err(PolicyError::InvalidRecord);
         }
         let changed = tx.execute(
@@ -702,26 +741,6 @@ fn prepare_delivery(
         .activity
         .as_ref()
         .ok_or(PolicyError::InvalidActivity)?;
-    let accepted = tx.query_row(
-        "SELECT EXISTS (
-             SELECT 1 FROM sync_deliveries
-             WHERE state = 'accepted' AND issuer = ?1 AND resource = ?2 AND account_id = ?3
-               AND destination_id = ?4 AND source_id = ?5
-               AND json_extract(CAST(selection AS TEXT), '$.activity_key') = ?6
-         )",
-        params![
-            workspace.owner.issuer,
-            workspace.owner.resource,
-            workspace.owner.account_id,
-            workspace.id,
-            read.source_id,
-            activity.id,
-        ],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if accepted {
-        return Ok(None);
-    }
     struct SavedSelection {
         id: String,
         state: String,
@@ -795,6 +814,9 @@ fn prepare_delivery(
         approval_ids,
         approved_folders: approved_folders.to_vec(),
     };
+    if super::policy::prior_activity_delivery(tx, &delivery)? {
+        return Ok(None);
+    }
     let selection = delivery.encode()?;
     if saved.as_ref().is_some_and(|saved| {
         saved.selection == selection && saved.evidence.as_deref() == Some(evidence)

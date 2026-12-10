@@ -40,6 +40,7 @@ pub struct State {
     pub part_grant_requires_renewal: bool,
     pub defer_first_finalization: bool,
     pub renewals: usize,
+    pub attempt: Option<(&'static str, &'static str)>,
     pub refuse_cancel: bool,
     pub cancellations: Vec<String>,
     pub confirmed_cancellations: Vec<String>,
@@ -252,7 +253,7 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                 return;
             }
         }
-        let (response, release) = {
+        let (response, release, attempt) = {
             let mut state = shared.lock().unwrap();
             let release = request
                 .target
@@ -266,13 +267,22 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                         None
                     }
                 });
-            (api_request(request, origin, &mut state), release)
+            (
+                api_request(request, origin, &mut state),
+                release,
+                state.attempt,
+            )
         };
         if let Some(release) = release {
             release.acquire().await.unwrap().forget();
         }
         if let Some((status, body)) = response {
-            write_response(&mut stream, status, &body).await;
+            let headers = attempt.map_or_else(String::new, |(id, expires_at)| {
+                format!(
+                    "Antiburn-Upload-Attempt: {id}\r\nAntiburn-Upload-Expires-At: {expires_at}\r\n"
+                )
+            });
+            write_response_with_headers(&mut stream, status, &body, &headers).await;
         }
     }
 }

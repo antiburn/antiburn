@@ -64,13 +64,16 @@ The result includes the pinned file generation. Hosts must recheck the source
 version and consent before they use saved evidence.
 
 - A completed `bash` call for exactly `git remote -v` needs explicit success and
-  complete Git output with one fetch URL for `origin`. Push URLs and other
-  remotes cannot prove origin. Conflicting or incomplete successful lookups
-  leave origin unknown. Git can apply URL rewrites to the reported endpoint.
+  complete Git output with one fetch URL for `origin`. It also needs a CWD
+  recorded with the call batch that matches the session header. Push URLs and
+  other remotes cannot prove origin. Conflicting or incomplete successful
+  lookups leave origin unknown. Git can apply URL rewrites to the reported endpoint.
 - Completed built-in `write` and `edit` calls need the exact success result
-  for the recorded target. Relative targets use the session header's CWD.
-  Returned paths are lexical. They do not prove where a symlink led or what
-  exists at the path now.
+  for the recorded target. Relative targets also need a CWD recorded with the
+  call batch that matches the session header. Pi can resume a session in another
+  directory without changing the header. If the call has no CWD, only an
+  absolute target can prove a write. Returned paths are lexical. They do not
+  prove where a symlink led or what exists at the path now.
 - A successful `git fetch <url>` with an explicit supported endpoint records
   the requested repository target. It cannot prove the checkout's origin.
   A remote nickname, package metadata, task link, or unbound shell text proves
@@ -81,3 +84,5 @@ The reader follows the core Bash, write, and edit tool shapes in
 The journal does not authenticate the tool implementation or rule out custom
 shell configuration. The reader does not execute Git or follow any link. None
 of this evidence changes the existing project selection or grants upload consent.
+Saved origin or write evidence without the verified call details cannot qualify
+for an upload. The host can qualify the source again using a fresh read.
