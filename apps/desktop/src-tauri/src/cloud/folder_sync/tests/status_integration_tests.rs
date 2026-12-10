@@ -4,6 +4,90 @@ use antiburn_cloud_sync::{
     queue::{Queue, Service},
 };
 
+/// Test publication with real acceptance proofs from the Desktop receipt test.
+#[cfg(all(unix, debug_assertions))]
+pub(in crate::cloud::folder_sync) async fn assert_receipts_publish_during_discovery(
+    queue: &Queue,
+    owner: PolicyOwner,
+    grant: super::Binding,
+    proofs: Vec<super::AcceptedSource>,
+) {
+    use super::{Checks, Completions, PolicyStore, Scope, saved_revision};
+
+    let reading = proofs[0].source_id.clone();
+    let staged = proofs[1].source_id.clone();
+    let count = proofs.len();
+    let fence = queue
+        .begin_observation(&owner, &reading)
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut checks, scope) = queue
+        .write(move |tx| {
+            let scope = Scope {
+                revision: saved_revision(tx, &owner)?,
+                owner,
+                grant,
+                generation: 1,
+            };
+            let mut checks = Checks {
+                completions: Completions {
+                    scope: Some(scope.delivery_scope()),
+                    pending: proofs
+                        .into_iter()
+                        .map(|proof| {
+                            assert!(proof.newly_uploaded && proof.settled());
+                            (proof.source_id.clone(), proof)
+                        })
+                        .collect(),
+                    ..Completions::default()
+                },
+                ..Checks::default()
+            };
+            checks.start(scope.clone(), false);
+            let policy = PolicyStore::load(tx, &scope.owner)?;
+            let page = serde_json::json!({
+                "revision": policy.revision,
+                "sources": [&staged],
+                "next_source": 0,
+            });
+            tx.execute(
+                "INSERT INTO sync_pending_source_pages (owner, root, work) VALUES (?1, 'test', ?2)",
+                (serde_json::to_string(&scope.owner)?, page.to_string()),
+            )?;
+            assert!(checks.publish_completions_in(tx, scope.generation)?);
+            assert_eq!(checks.completions.uploaded.len(), count - 2);
+            assert!(checks.completions.pending.contains_key(&reading));
+            assert!(checks.completions.pending.contains_key(&staged));
+
+            tx.execute(
+                "DELETE FROM sync_pending_source_pages WHERE root = 'test'",
+                [],
+            )?;
+            assert!(checks.publish_completions_in(tx, scope.generation)?);
+            assert_eq!(checks.completions.uploaded.len(), count - 1);
+            assert!(checks.completions.pending.contains_key(&reading));
+            Ok::<_, anyhow::Error>((checks, scope))
+        })
+        .await
+        .unwrap();
+
+    let changes = queue.subscribe_changes();
+    queue.abandon_observation(fence).await.unwrap();
+    assert!(changes.has_changed().unwrap());
+    queue
+        .read(move |tx| {
+            assert!(checks.publish_completions_in(tx, scope.generation)?);
+            assert_eq!(checks.completions.uploaded.len(), count);
+            assert!(checks.completions.pending.is_empty());
+            assert!(!checks.publish_completions_in(tx, scope.generation)?);
+            assert!(checks.scanning.as_ref() == Some(&scope));
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn counts_each_active_session_once_and_keeps_scheduled_work_in_the_total() {
     let directory = tempfile::tempdir().unwrap();

@@ -356,6 +356,7 @@ impl Queue {
                 })
                 .await;
             if matches!(result, Ok(Ok(true))) {
+                self.publish_change();
                 self.wake.notify_one();
             }
             if !matches!(
@@ -594,6 +595,7 @@ impl Queue {
         let (read, activity) = commit_activity(&mut db, owner, &mut pending)
             .map_err(|_| Error::Busy)?
             .ok_or(Error::Busy)?;
+        self.publish_change();
         read.observed?;
         if !activity.is_some_and(|activity| {
             activity.id == delivery.activity_key
@@ -614,7 +616,9 @@ impl Queue {
             .pending_activity
             .lock()
             .map_err(|_| PolicyError::StorageUnavailable)?;
-        commit_activity(db, owner, &mut pending)?;
+        if commit_activity(db, owner, &mut pending)?.is_some() {
+            self.publish_change();
+        }
         Ok(())
     }
 }
@@ -641,7 +645,8 @@ fn commit_activity(
     Ok(pending.take().map(|read| (read, activity)))
 }
 
-fn observation_key(owner: &PolicyOwner, source_id: &str) -> Result<String> {
+/// Bind each source read to its account and service.
+pub(super) fn observation_key(owner: &PolicyOwner, source_id: &str) -> Result<String> {
     if source_id.is_empty() || source_id.len() > 512 || source_id.chars().any(char::is_control) {
         return Err(PolicyError::InvalidActivity);
     }

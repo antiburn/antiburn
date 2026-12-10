@@ -370,14 +370,16 @@ it("saves a Settings change only on confirmation and publishes one durable statu
   publishStatus({
     uploading: 0,
     discovering: true,
+    coverageGaps: ["SourceAccess"],
   })
   expect(
     await screen.findByTitle(
-      "42 sessions uploaded · at least 3 left · checking for sessions… · at least 4 MB remaining",
+      "42 sessions uploaded · at least 3 left · at least 4 MB remaining",
     ),
   ).toBeVisible()
   publishStatus({
     discovering: false,
+    coverageGaps: [],
     coverageComplete: true,
     measuredBytesLeft: 0,
   })
@@ -395,7 +397,7 @@ it("saves a Settings change only on confirmation and publishes one durable statu
     lastCheckedAt: 1,
   })
   expect(
-    await screen.findByTitle("45 sessions uploaded · some session sources could not be read"),
+    await screen.findByTitle("More sessions to check · 45 sessions uploaded"),
   ).toBeVisible()
   publishStatus({ coverageComplete: true, coverageGaps: [] })
   expect(await screen.findByTitle("Up to date · 45 sessions uploaded")).toBeVisible()
@@ -417,9 +419,7 @@ it("shows the result of Sync now while the queue continues in the background", a
   const sync = screen.getByRole("button", { name: "Sync now" })
   fireEvent.click(sync)
   expect(folderSync.syncNow).toHaveBeenCalledExactlyOnceWith(binding, 0)
-  expect(
-    await screen.findByTitle("Starting sync… · some session sources could not be read"),
-  ).toBeVisible()
+  expect(await screen.findByTitle("Starting sync…")).toBeVisible()
   publishStatus({
     syncing: true,
     preparing: true,
@@ -434,9 +434,7 @@ it("shows the result of Sync now while the queue continues in the background", a
     },
   })
   expect(
-    await screen.findByTitle(
-      "0 sessions uploaded · at least 1 left · preparing uploads · some session sources could not be read",
-    ),
+    await screen.findByTitle("0 sessions uploaded · at least 1 left · preparing uploads"),
   ).toBeVisible()
   expect(
     screen.getByText(

@@ -304,7 +304,8 @@ impl AcceptedSource {
     }
 
     /// Check for late routing, including a new delivery that was already canceled.
-    /// Call only after discovery and routing for the same saved choices finish.
+    /// Use the same snapshot to rule out pending routing for this source and
+    /// pending policy reevaluation. The proof covers only routes found so far.
     pub fn is_current_in(
         &self,
         tx: &Transaction<'_>,
@@ -313,13 +314,15 @@ impl AcceptedSource {
         Ok(self.settled() && source_deliveries_in(tx, owner, &self.source_id)? == self.capture_ids)
     }
 
-    /// Check whether a staged page can still select a delivery for this source.
+    /// Check whether an active read or staged page can still add a delivery.
     pub fn routing_pending_in(
         &self,
         tx: &Transaction<'_>,
         owner: &crate::policy::PolicyOwner,
     ) -> Result<bool> {
         let key = serde_json::to_string(owner).map_err(|_| QueueError::InvalidState)?;
+        let source_key = observations::observation_key(owner, &self.source_id)
+            .map_err(|_| QueueError::InvalidState)?;
         Ok(tx
             .prepare_cached(
                 "SELECT EXISTS (
@@ -331,9 +334,12 @@ impl AcceptedSource {
                    )
                    AND source.value = ?2
                    AND source.key >= json_extract(page.work, '$.next_source')
-             )",
+              ) OR EXISTS (
+                  SELECT 1 FROM cloud_policy_observation
+                  WHERE source_key = ?3 AND active = 1
+              )",
             )?
-            .query_row(params![key, self.source_id], |row| row.get(0))?)
+            .query_row(params![key, self.source_id, source_key], |row| row.get(0))?)
     }
 }
 

@@ -7,11 +7,16 @@ use crate::store::cloud_capture::{RootScope, SourceKind};
 use antiburn_cloud_capture::{CaptureSourceKind, Limits, TransportError};
 use antiburn_cloud_sync::{
     policy::{Coverage, FolderRoutes},
-    queue::{Delivery, SourcePage},
-    runtime::Runtime,
+    queue::{AcceptedSource, Delivery, SourcePage},
+    runtime::{DeliveryActivity, Runtime, SyncObserver},
     transport::{Authority, HttpTransportFactory, Operation, RequestAuthorization, RequestFence},
 };
-use std::{collections::HashSet, fs, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    fs,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::sync::watch;
 
 #[path = "../../../../../../../fixtures/cloud/six-routes/materialize.rs"]
@@ -59,6 +64,26 @@ fn seed_legacy_data(database: &Path) {
 
 struct TestAuthority;
 struct TestFence;
+
+#[derive(Clone, Default)]
+struct ReceiptLog(Arc<Mutex<Vec<AcceptedSource>>>);
+
+impl SyncObserver for ReceiptLog {
+    fn claim(
+        &self,
+        _: &rusqlite::Transaction<'_>,
+        _: &Delivery,
+        _: bool,
+    ) -> Option<Box<dyn DeliveryActivity>> {
+        Some(Box::new(self.clone()))
+    }
+}
+
+impl DeliveryActivity for ReceiptLog {
+    fn accepted(&self, source: AcceptedSource) {
+        self.0.lock().unwrap().push(source);
+    }
+}
 
 impl RequestFence for TestFence {
     fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
@@ -401,6 +426,7 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
         })
     };
     assert_eq!(confirmations().await.unwrap(), 0);
+    let receipts = ReceiptLog::default();
     let worker = Runtime::open(
         queue.clone(),
         root.join("current-spool"),
@@ -409,7 +435,8 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
         HttpTransportFactory::new(server.service.clone(), Arc::new(TestAuthority)).unwrap(),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .with_observer(Arc::new(receipts.clone()));
     let first_id: String = queue
         .read(|tx| {
             Ok::<_, anyhow::Error>(tx.query_row(
@@ -459,6 +486,7 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     })
     .await
     .expect("the queue should persist all eight finalization replies");
+    assert!(receipts.0.lock().unwrap().is_empty());
     assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 8);
     server.state.lock().unwrap().hold_integrity = false;
     for id in finalized {
@@ -474,6 +502,15 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     assert_eq!(confirmations().await.unwrap(), 0);
     stop.send(true).unwrap();
     task.await.unwrap().unwrap();
+    let proofs = std::mem::take(&mut *receipts.0.lock().unwrap());
+    assert_eq!(proofs.len(), 8);
+    status::integration_tests::assert_receipts_publish_during_discovery(
+        &queue,
+        owner.clone(),
+        binding,
+        proofs,
+    )
+    .await;
     let reservations = server.state.lock().unwrap().reserves.clone();
     assert_eq!(reservations.len(), 8);
     for (request, _) in reservations {

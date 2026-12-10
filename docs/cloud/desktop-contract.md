@@ -594,13 +594,14 @@ sentence case:
 
 `42 sessions uploaded · at least 317 left · 2 uploading · at least 8 MB remaining`
 
-The full text remains available on hover and keyboard focus. The manual check
-result appears below it. Desktop waits two seconds before showing a new byte
-measurement and removes it when the value becomes unknown or reaches zero.
-The session counts stay visible across those changes.
+The full text remains available on hover and keyboard focus. File-read details
+appear in the manual check result below the line. Desktop waits two seconds
+before showing a new byte measurement and removes it when the value becomes
+unknown or reaches zero. The session counts stay visible across those changes.
 
 A session stays in the remaining count until Cloud confirms its uploads, even
-if no bytes remain to send. The worker keeps the count when the sync finishes.
+if no bytes remain to send. Desktop can count confirmed uploads while it
+checks other folders. The worker keeps the count when the sync finishes.
 Opening or closing Settings does not reset it.
 Accepted, canceled, excluded, and revoked deliveries are out of the owed
 counts, even if the worker keeps an old request to reconcile it. **Uploading**
