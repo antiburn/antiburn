@@ -293,3 +293,57 @@ fn auth_owner_and_parents_cannot_be_renamed_and_linked_state_is_rejected() {
     assert!(directory.file("state.json", false).is_err());
     drop(owner);
 }
+
+#[test]
+fn queue_database_open_retries_a_sidecar_pending_deletion() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("queue");
+    let directory = PrivateDirectory::open(&path).unwrap();
+    let name = "cloud.sqlite-wal";
+    directory.file(name, true).unwrap();
+    let sidecar = private_open(
+        &directory.file,
+        OsStr::new(name),
+        false,
+        DELETE,
+        FILE_OPEN,
+        true,
+        SHARE_ALL,
+    )
+    .unwrap();
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the sidecar handle and disposition buffer stay live for the call.
+    assert_ne!(
+        unsafe {
+            SetFileInformationByHandle(
+                sidecar.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const disposition).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        },
+        0,
+        "{}",
+        io::Error::last_os_error()
+    );
+    let pending = private_open(
+        &directory.file,
+        OsStr::new(name),
+        false,
+        0,
+        FILE_OPEN,
+        true,
+        SHARE_ALL,
+    )
+    .unwrap_err();
+    assert_eq!(pending.raw_os_error(), Some(ERROR_DELETE_PENDING as i32));
+
+    let close = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(10));
+        drop(sidecar);
+    });
+    let access = QueueDatabaseAccess::pin(&path.join("cloud.sqlite"));
+    close.join().unwrap();
+    access.unwrap();
+    assert!(!path.join(name).exists());
+}

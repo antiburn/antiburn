@@ -2051,6 +2051,18 @@ fn interrupted_state_write_leaves_the_committed_generation_in_control() {
     let mut guard = store.lock().unwrap();
     let committed = guard.replace(state::Phase::Pending).unwrap();
     let temporary = profile.path().join("cloud/auth/state.tmp");
+    #[cfg(windows)]
+    {
+        use antiburn_cloud_capture::windows::PrivateDirectory;
+        use std::io::Write;
+
+        let auth = PrivateDirectory::open_auth(profile.path()).unwrap();
+        auth.file("state.tmp", true)
+            .unwrap()
+            .write_all(b"partial replacement")
+            .unwrap();
+    }
+    #[cfg(not(windows))]
     std::fs::write(&temporary, b"partial replacement").unwrap();
     drop(guard);
     drop(store);

@@ -18,6 +18,7 @@ use std::os::windows::{
 };
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
+use std::time::Duration;
 use windows_sys::Wdk::{
     Foundation::OBJECT_ATTRIBUTES,
     Storage::FileSystem::{
@@ -29,8 +30,8 @@ use windows_sys::Wdk::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE, OBJ_CASE_INSENSITIVE,
-        RtlNtStatusToDosError, UNICODE_STRING,
+        ERROR_DELETE_PENDING, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_DELETE_PENDING, UNICODE_STRING,
     },
     Globalization::{CSTR_EQUAL, CompareStringOrdinal},
     Storage::FileSystem::{
@@ -414,10 +415,15 @@ fn open_relative_with_sharing(
         )
     };
     if result < 0 {
-        // SAFETY: converts the NT status returned by NtCreateFile.
-        return Err(io::Error::from_raw_os_error(
-            unsafe { RtlNtStatusToDosError(result) } as i32,
-        ));
+        // Windows maps delete-pending to access denied. Keep it distinct so
+        // queue callers can retry deletion without retrying permission errors.
+        let code = if result == STATUS_DELETE_PENDING {
+            ERROR_DELETE_PENDING
+        } else {
+            // SAFETY: NtCreateFile returned this NT status.
+            unsafe { RtlNtStatusToDosError(result) }
+        };
+        return Err(io::Error::from_raw_os_error(code as i32));
     }
     let file = unsafe { File::from_raw_handle(handle) };
     if let Some(directory) = directory {
@@ -501,19 +507,7 @@ impl QueueDatabaseAccess {
         }
         security::PrivatePolicy::new(true)?.verify(&directory, false)?;
         for suffix in SQLITE_SIDECAR_SUFFIXES {
-            match private_open(
-                &directory,
-                OsStr::new(&format!("{name}{suffix}")),
-                false,
-                0,
-                FILE_OPEN,
-                true,
-                SHARE_ALL,
-            ) {
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+            check_queue_sidecar(&directory, OsStr::new(&format!("{name}{suffix}")))?;
         }
         let database = private_open(
             &directory,
@@ -528,6 +522,29 @@ impl QueueDatabaseAccess {
             _parents: parents,
             _database: database,
         })
+    }
+}
+
+/// SQLite can close and delete a sidecar while another connection opens.
+/// Keep delete sharing enabled so validation does not block that cleanup.
+fn check_queue_sidecar(directory: &File, name: &OsStr) -> io::Result<()> {
+    let mut retries_left = 10;
+    loop {
+        match private_open(directory, name, false, 0, FILE_OPEN, true, SHARE_ALL) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error)
+                if retries_left > 0
+                    && error.raw_os_error().is_some_and(|code| {
+                        code == ERROR_SHARING_VIOLATION as i32
+                            || code == ERROR_DELETE_PENDING as i32
+                    }) =>
+            {
+                retries_left -= 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
