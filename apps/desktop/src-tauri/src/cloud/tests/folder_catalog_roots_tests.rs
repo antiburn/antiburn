@@ -1,5 +1,21 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn a_busy_filesystem_keeps_home_and_macos_documents_hints() {
+    let app = tauri::test::mock_app();
+    let home = app.path().home_dir().unwrap();
+    let _slots = FILESYSTEM_SLOTS.acquire_many(2).await.unwrap();
+    let roots = FolderRoots::from_desktop(app.handle(), &HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(roots.home.as_deref(), Some(home.as_path()));
+    if cfg!(target_os = "macos") {
+        assert_eq!(roots.documents, Some(home.join("Documents")));
+    }
+    assert!(roots.ghq_incomplete);
+    assert!(roots.ghq_roots.is_empty());
+}
+
 #[tokio::test]
 async fn configured_roots_keep_multiple_paths_without_following_includes() {
     let temp = tempfile::tempdir().unwrap();
