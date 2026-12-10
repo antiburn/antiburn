@@ -13,6 +13,7 @@ use crate::{
 };
 
 mod combined;
+pub(crate) mod costs;
 mod device;
 pub(crate) mod evidence;
 pub(crate) mod members;
@@ -114,6 +115,16 @@ impl CloudClient {
         request
             .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
             .header(reqwest::header::ACCEPT, "application/json")
+    }
+
+    /// A second broker read must resolve to the same signed-in account and service.
+    fn verify_connection(&self, current: &Self) -> Result<(), String> {
+        if self.origin != current.origin
+            || self.personal_workspace_id != current.personal_workspace_id
+        {
+            return Err("the Cloud connection changed; retry the command".into());
+        }
+        Ok(())
     }
 
     fn get(&self, url: Url) -> RequestBuilder {

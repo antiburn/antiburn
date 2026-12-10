@@ -63,6 +63,10 @@ pub enum Command {
     #[cfg(feature = "cloud")]
     #[command(hide = HIDE_CLOUD_HELP)]
     List(ListArgs),
+    /// Report known API-equivalent session costs and coverage in one workspace.
+    #[cfg(feature = "cloud")]
+    #[command(hide = HIDE_CLOUD_HELP)]
+    Costs(CostsArgs),
 }
 
 /// Search terms, optional filters, paging, and result limit supplied on the command line.
@@ -166,6 +170,9 @@ pub(crate) struct SessionFilters {
     /// Keep events recorded before this RFC 3339 time.
     #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "TIME", value_parser = parse_rfc3339)]
     pub(crate) event_before: Option<String>,
+    /// Include non-cost totals over the matched Cloud sessions before pagination.
+    #[arg(long, hide = HIDE_CLOUD_HELP)]
+    pub(crate) summary: bool,
 }
 
 #[cfg(feature = "cloud")]
@@ -177,8 +184,8 @@ pub(crate) struct SessionPageArgs {
     /// Read the previous Cloud page.
     #[arg(long, hide = HIDE_CLOUD_HELP, conflicts_with = "after", allow_hyphen_values = true, value_parser = parse_after)]
     pub(crate) before: Option<String>,
-    /// Set the Cloud row order. Omit to use the service default.
-    #[arg(long, hide = HIDE_CLOUD_HELP, allow_hyphen_values = true, value_parser = parse_selector)]
+    /// Sort Cloud rows by started_at, total_tokens, or cost. Prefix with - for descending order.
+    #[arg(long, hide = HIDE_CLOUD_HELP, allow_hyphen_values = true, value_parser = ["started_at", "-started_at", "total_tokens", "-total_tokens", "cost", "-cost"])]
     pub(crate) sort: Option<String>,
 }
 
@@ -366,13 +373,70 @@ pub struct MembersArgs {
     pub(crate) json: bool,
 }
 
+/// One dated Costs report with a single breakdown.
+#[cfg(feature = "cloud")]
+#[derive(Debug, Args)]
+pub struct CostsArgs {
+    /// Cloud workspace UUID from antiburn workspaces.
+    #[arg(long, value_name = "UUID", value_parser = parse_workspace)]
+    pub(crate) workspace: uuid::Uuid,
+    /// First included date in the account time zone.
+    #[arg(long, value_name = "YYYY-MM-DD", value_parser = parse_date)]
+    pub(crate) from: Option<String>,
+    /// First excluded date in the account time zone.
+    #[arg(long, value_name = "YYYY-MM-DD", value_parser = parse_date)]
+    pub(crate) until: Option<String>,
+    /// Return one breakdown of the selected start dates.
+    #[arg(long, default_value = "day", value_parser = ["day", "week", "month", "author", "agent", "repo"])]
+    pub(crate) group_by: String,
+    /// Keep sessions produced by this agent.
+    #[arg(long, value_parser = parse_selector)]
+    pub(crate) agent: Option<String>,
+    /// Keep sessions recorded by this account UUID.
+    #[arg(long, value_name = "ACCOUNT_ID", value_parser = parse_account_id)]
+    pub(crate) author_id: Option<String>,
+    /// Keep sessions linked to a visible repository ID or owner/name.
+    #[arg(long, value_parser = parse_selector)]
+    pub(crate) repo: Option<String>,
+    /// Print the exact report fields as JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[cfg(feature = "cloud")]
+fn parse_date(value: &str) -> Result<String, String> {
+    let invalid = "date must be a calendar date in YYYY-MM-DD format";
+    if value.len() != 10
+        || !value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 4 | 7) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        })
+    {
+        return Err(invalid.into());
+    }
+    let year = value[..4].parse().map_err(|_| invalid)?;
+    let month: u8 = value[5..7].parse().map_err(|_| invalid)?;
+    let month = time::Month::try_from(month).map_err(|_| invalid)?;
+    let day = value[8..].parse().map_err(|_| invalid)?;
+    if year == 0 || time::Date::from_calendar_date(year, month, day).is_err() {
+        return Err(invalid.into());
+    }
+    Ok(value.to_owned())
+}
+
 fn parse_search_query(value: &str) -> Result<String, String> {
     if value.chars().any(char::is_control) {
         return Err("search query cannot contain control characters".into());
     }
     let query = value.trim();
-    if query.is_empty() || query.len() > 512 {
-        return Err("search query must contain 1 to 512 bytes after trimming".into());
+    let limit = if cfg!(feature = "cloud") { 1024 } else { 512 };
+    if query.is_empty() || query.len() > limit {
+        return Err(format!(
+            "search query must contain 1 to {limit} bytes after trimming"
+        ));
     }
     Ok(query.to_owned())
 }

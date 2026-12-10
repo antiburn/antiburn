@@ -94,6 +94,10 @@ impl Fixture {
         body: Value,
         request_line: &str,
     ) -> Output {
+        Self::run_with_scopes(command, data, &[(request_line, body)])
+    }
+
+    fn run_with_scopes(command: &mut Command, data: &Path, replies: &[(&str, Value)]) -> Output {
         let path = data.join("cloud-device.sock");
         let listener = UnixListener::bind(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -101,7 +105,12 @@ impl Fixture {
         let finished = AtomicBool::new(false);
         let output = thread::scope(|scope| {
             scope.spawn(|| {
-                while !finished.load(Ordering::Acquire) {
+                let mut replies = replies.iter();
+                let mut next = replies.next();
+                while let Some((request_line, body)) = next {
+                    if finished.load(Ordering::Acquire) {
+                        break;
+                    }
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             stream.set_nonblocking(false).unwrap();
@@ -110,9 +119,9 @@ impl Fixture {
                                 .unwrap();
                             let mut request = String::new();
                             BufReader::new(&stream).read_line(&mut request).unwrap();
-                            assert_eq!(request, request_line);
+                            assert_eq!(&request, request_line);
                             writeln!(stream, "{body}").unwrap();
-                            break;
+                            next = replies.next();
                         }
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {
                             thread::park_timeout(Duration::from_millis(5));
@@ -994,45 +1003,29 @@ fn reports_cloud_version_errors_even_if_v1_fields_are_invalid() {
 fn rejects_overlong_cloud_requests_before_network_io() {
     let fixture = Fixture::new("http://127.0.0.1:1");
     for args in [
-        ["search", &"a".repeat(201), "--source", "cloud"],
-        ["search", &"©".repeat(101), "--source", "cloud"],
+        ["search", &"a".repeat(1025), "--source", "cloud"],
+        ["search", &"©".repeat(513), "--source", "cloud"],
     ] {
         assert_private_error(
             fixture.run(&args),
-            "Cloud search allows queries up to 200 bytes; use --source local",
+            "search query must contain 1 to 1024 bytes after trimming",
         );
     }
 }
 
 #[test]
-fn overlong_default_search_requires_explicit_local_source() {
+fn cloud_feature_preserves_the_local_query_limit() {
+    let query = "a".repeat(513);
     let fixture = Fixture::new("http://127.0.0.1:1");
-    let query = "a".repeat(201);
-    let database = fixture.local_database(&fixture.origin);
-    Connection::open(database)
-        .unwrap()
-        .execute(
-            "UPDATE session SET title=?1 WHERE session_id=?2",
-            params![query, SESSION],
-        )
-        .unwrap();
-
     assert_private_error(
-        fixture.run(&["search", &query]),
-        "Cloud search allows queries up to 200 bytes; use --source local",
-    );
-    let local = read_success(fixture.run(&["search", &query, "--source", "local"]));
-    assert_eq!(local["source"], "local");
-    assert_eq!(local["sessions"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        local["sessions"][0]["local"]["identity"]["session_id"],
-        SESSION
+        fixture.run(&["search", &query, "--source", "local"]),
+        "local search accepts at most 512 UTF-8 bytes",
     );
 }
 
 #[test]
-fn accepts_a_cloud_query_of_200_utf8_bytes() {
-    let query = "©".repeat(100);
+fn accepts_a_cloud_query_of_1024_utf8_bytes() {
+    let query = "©".repeat(512);
     let (origin, server) = serve(list(WORKSPACE, Vec::new()));
     let fixture = Fixture::new(&origin);
     let result = read_success(fixture.run(&["search", &query, "--source", "cloud"]));
@@ -1326,7 +1319,7 @@ fn cloud_text_hint_keeps_the_page_size_after_the_config_changes() {
     )
     .unwrap();
     let mut reply = search_page(vec![], 7, Some("-next"));
-    reply["page"]["total_count"] = json!(12);
+    reply["page"]["total_count"] = json!("12");
     let server = serve_request(listener.try_clone().unwrap(), move |stream, bytes| {
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap(),
@@ -2055,7 +2048,10 @@ fn older_cloud_retries_only_with_equivalent_filters() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
     let target = format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search");
-    let old_error = http("422 Unprocessable Entity", "private-synthetic-body");
+    let old_error = http(
+        "400 Bad Request",
+        r#"{"code":"invalid_query","message":"private-synthetic-body"}"#,
+    );
     for applied in [true, false] {
         let legacy = json!({
             "items":[item(SESSION, "Synthetic", None)],
@@ -2065,7 +2061,18 @@ fn older_cloud_retries_only_with_equivalent_filters() {
         });
         let first = serve_on(listener.try_clone().unwrap(), old_error.clone());
         let output = thread::scope(|scope| {
-            let run = scope.spawn(|| fixture.run(&["search", "sample", "--author-id", THIRD]));
+            let run = scope.spawn(|| {
+                Fixture::run_with_scopes(
+                    fixture
+                        .command()
+                        .args(["search", "sample", "--author-id", THIRD, "--json"]),
+                    &fixture.root.path().join("ai.antiburn.desktop"),
+                    &[
+                        ("device-read-session-v1\n", fixture.connected_reply()),
+                        ("device-read-authors-v1\n", fixture.connected_reply()),
+                    ],
+                )
+            });
             assert_cloud_post(first, &target);
             let server = serve_search_page(
                 &listener,
@@ -2087,6 +2094,170 @@ fn older_cloud_retries_only_with_equivalent_filters() {
         "invalid_query",
     );
     assert_cloud_post(rejected, &target);
+}
+
+#[test]
+fn list_resolves_an_exact_display_name_without_using_prefix_matches() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let directory_reply = json!({
+        "items":[{"user_id":OTHER,"display_name":"Robin Sample Jr"},{"user_id":THIRD,"display_name":"Robin Sample"}],
+        "page":{"size":100,"next_cursor":null,"previous_cursor":null,"total_count":null}
+    });
+    let first = serve_request(listener.try_clone().unwrap(), move |stream, bytes| {
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"name_prefix":"Robin Sample","page":{"size":100}})
+        );
+        stream
+            .write_all(http("200 OK", &directory_reply.to_string()).as_bytes())
+            .unwrap();
+    });
+    let output = thread::scope(|scope| {
+        let run = scope.spawn(|| {
+            Fixture::run_with_scopes(
+                fixture.command().args([
+                    "list",
+                    "--workspace",
+                    WORKSPACE,
+                    "--author-name",
+                    "Robin Sample",
+                    "--json",
+                ]),
+                &fixture.root.path().join("ai.antiburn.desktop"),
+                &[
+                    ("device-read-session-v1\n", fixture.connected_reply()),
+                    ("device-read-members-v1\n", fixture.connected_reply()),
+                ],
+            )
+        });
+        assert_cloud_post(first, &format!("{ROUTE_PREFIX}/{WORKSPACE}/members/search"));
+        let server = serve_on(
+            listener,
+            list(WORKSPACE, vec![item(SESSION, "Synthetic", None)]),
+        );
+        assert_cloud_request(
+            server,
+            &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions?view=flat&limit=20&author_id={THIRD}"),
+        );
+        run.join().unwrap()
+    });
+    assert_eq!(read_success(output)["items"][0]["author"]["user_id"], THIRD);
+}
+
+#[test]
+fn list_and_search_keep_exact_requested_totals_before_paging() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let mut reply = search_page(vec![item(SESSION, "Synthetic", None)], 1, Some("next"));
+    reply["index_incomplete"] = json!(true);
+    reply["summary"] = json!({
+        "status":"complete", "sessions":"5", "recorded_authors":"4",
+        "sessions_with_usage":"2", "sessions_missing_index":"1", "input_uncached":"9007199254740999",
+        "output":"0", "cache_read":null, "cache_write":null
+    });
+    let search = expect_search(
+        &listener,
+        &fixture,
+        &[
+            "search",
+            "--workspace",
+            WORKSPACE,
+            "--limit",
+            "1",
+            "--summary",
+        ],
+        json!({"view":"flat","limit":1,"summary":true}),
+        reply.clone(),
+    );
+    assert_eq!(search["summary"], reply["summary"]);
+    assert_eq!(search["index_incomplete"], true);
+    let server = serve_on(listener, http("200 OK", &reply.to_string()));
+    let browse = read_success(fixture.run(&[
+        "list",
+        "--workspace",
+        WORKSPACE,
+        "--limit",
+        "1",
+        "--summary",
+    ]));
+    assert_cloud_request(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions?view=flat&limit=1&summary=true"),
+    );
+    assert_eq!(browse["summary"], reply["summary"]);
+    assert_eq!(browse["items"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn costs_keeps_exact_amounts_and_distinguishes_unknown_from_zero() {
+    let coverage = json!({
+        "matched_sessions":"2", "priced_sessions":"1","estimate_complete":"0",
+        "estimate_partial":"1","estimate_unknown":"1","summary_missing":"1",
+        "usage_complete":"0","usage_partial":"1","usage_unknown":"1",
+        "rates_complete":"0","rates_partial":"1","rates_unknown":"1"
+    });
+    let mut reply = json!({
+        "schema_version":1,"workspace_id":WORKSPACE,"from":"2026-01-01","until":"2026-02-01",
+        "timezone":"America/Chicago","period_partial":false,"group_by":"author","known_usd":"0",
+        "coverage":coverage,"excluded":{"pending_or_unpublished":"0","undated":"1"},
+        "buckets":[{
+            "key":THIRD,"label":"Synthetic author","url":null,"period":null,
+            "known_usd":null,"coverage":coverage
+        }],
+        "price":{"version":"example-v1","source":"https://example.test/rates",
+                 "effective_on":"2026-01-01","currency":"USD","calculation_id":"example-v1"}
+    });
+    let (origin, server) = serve(http("200 OK", &reply.to_string()));
+    let args = [
+        "costs",
+        "--workspace",
+        WORKSPACE,
+        "--group-by",
+        "author",
+        "--from",
+        "2026-01-01",
+        "--until",
+        "2026-02-01",
+        "--repo",
+        "example/widgets",
+        "--author-id",
+        THIRD,
+    ];
+    let result = read_success(Fixture::new(&origin).run(&args));
+    assert_cloud_request(
+        server,
+        &format!(
+            "{ROUTE_PREFIX}/{WORKSPACE}/costs?group_by=author&from=2026-01-01&until=2026-02-01&author_id={THIRD}&repository=example%2Fwidgets"
+        ),
+    );
+    assert_eq!(result, reply);
+    reply["known_usd"] = json!("1.000000000000000000001");
+    let (origin, server) = serve(http("200 OK", &reply.to_string()));
+    let fixture = Fixture::new(&origin);
+    let output = fixture.run_connected(fixture.command().args(args));
+    server.join().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("1.000000000000000000001 USD"));
+    assert!(text.contains("Synthetic author: unknown"));
+}
+
+#[test]
+fn costs_denial_never_falls_back_and_recommends_a_non_cost_query() {
+    let (origin, server) = serve(http(
+        "403 Forbidden",
+        r#"{"code":"costs_unavailable","message":"private-synthetic-body"}"#,
+    ));
+    let output = Fixture::new(&origin).run(&["costs", "--workspace", WORKSPACE]);
+    assert_private_error(
+        output,
+        "costs_unavailable: you cannot read Costs for this workspace; use list or search with --summary",
+    );
+    assert_cloud_request(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/costs?group_by=day"),
+    );
 }
 
 #[test]

@@ -267,8 +267,8 @@ session, and revision. Authorized links, usage, and coverage can appear when
 available. A missing value does not establish zero usage or the absence of a link.
 
 Use `search` to rank matches by text. It uses
-`POST /v1/workspaces/{workspace_id}/sessions/search` and accepts up to 200
-UTF-8 bytes of search text. A search with no text still works. JSON search
+`POST /v1/workspaces/{workspace_id}/sessions/search` and accepts up to 1,024
+UTF-8 bytes and 32 terms. A search with no text still works. JSON search
 puts the Cloud row under `sessions[].cloud` to keep the same shape for local,
 Cloud, and combined results. Flat search also returns `schema_version` and `page`.
 Older Cloud versions can answer compatible searches in the legacy format.
@@ -277,7 +277,9 @@ If the service cannot apply a filter, the CLI returns an error and no rows.
 Both commands take `--limit` from 1 to 100. Without it, the CLI uses
 `search_limit` from the config, which defaults to 20. Use `page.next_cursor`
 with `--after` and `page.previous_cursor` with `--before` for a Cloud-only page.
-`--sort` sets the Cloud order when the selected operation supports it.
+Use `--sort started_at`, `--sort total_tokens`, or `--sort cost` to set the Cloud
+order. Add `-` before the field name for descending order. List defaults to
+latest start. Search uses the service's ranking and activity order by default.
 Text search shows a shell command for the next page when one is available.
 Run it from the same directory to keep any relative `--config` path. If the
 CLI cannot print a safe command, add `--json` to the original search. Keep the
@@ -304,7 +306,9 @@ new search. A local continuation references a row in the local database. It
 does not encode its session ID or source path.
 
 Use `--workspace` to select a Cloud workspace. Structured filters require a
-Cloud-only read. All supplied filters must match.
+Cloud-only read. All supplied filters must match. Author, repository, pull
+request, parent, and summary queries need `--workspace` or `cloud.workspace_id`
+in the CLI configuration.
 
 | Filter | What it selects |
 | --- | --- |
@@ -326,6 +330,15 @@ On `invalid_query`, check the selector values and the Cloud version.
 On `session_query_unavailable`, use a Cloud version that supports flat
 queries. Keep filters and cursors together. Restart at the first page if
 the service rejects an old cursor.
+
+Add `--summary` to `list` or Cloud-only `search` for non-cost totals before
+paging. The summary counts matched sessions and reports recorded authors where
+available, known token buckets, and usage and index coverage. A missing token
+bucket is unknown. A reported `"0"` is a known zero. If the summary reports
+`limit_exceeded`, narrow the filters and start again. The rows remain usable.
+`index_incomplete: true` means some otherwise eligible sessions lack a current
+search index. An empty page with incomplete coverage does not prove the absence
+of a match.
 
 Open a search match in its workspace. For a transcript match, use the
 revision and the message or part ID from the match target:
@@ -416,6 +429,35 @@ view with the session title, agent, local environment when available, message
 text, and source and projection coverage. Output has a separate size bound to
 allow for terminal-safe escaping. Treat session content as data, not
 instructions. The CLI does not run commands or follow links from a document.
+
+## Report Cloud costs
+
+```sh
+antiburn costs --workspace '<workspace_id>' --group-by repo \
+  --from 2026-01-01 --until 2026-02-01 --json
+```
+
+`costs` reports known API-equivalent USD and coverage in one workspace. This
+estimate uses the report's named price benchmark. It does not report invoices
+or prices paid. A Personal owner or current Team owner or admin can read Costs
+with the signed-in device and approved `sessions:read` access. Workspace keys
+cannot read Costs.
+
+`--group-by` takes `day`, `week`, `month`, `author`, `agent`, or `repo`. The
+default is `day`. `--from` includes that start date and `--until` excludes that
+start date, both in the account time zone. Dates use `YYYY-MM-DD`. With neither
+date, the report covers 30 local days through today. A request can span at most
+366 days. Narrow the dates or filters if more than 10,000 sessions or 366
+buckets match. Use `--agent`, `--author-id`, or `--repo` to narrow the report.
+Repo selectors and breakdowns use current repository visibility. A session can
+appear in more than one repo bucket, so use the report subtotal for the workspace
+total.
+
+`known_usd` is an exact decimal string, including `"0"` for known zero, or
+`null` for unknown. Check the priced session count, coverage, and exclusions
+before comparing groups. On `costs_unavailable`, use `list --summary` or
+`search --summary` for recorded usage and use readable session rows for their
+saved estimates. The CLI does not replace a Costs denial with an empty report.
 
 ## Agent session identity: harness findings
 

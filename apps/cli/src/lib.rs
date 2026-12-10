@@ -157,9 +157,7 @@ async fn run_command(
         Command::Search(args) => {
             let profile = load_config(config.as_deref(), debug_terminal).await?;
             let limit = args.limit.unwrap_or(profile.search_limit);
-            let response = sessions::search(&args, limit, profile)
-                .await
-                .map_err(CliError::runtime)?;
+            let response = sessions::search(&args, limit, profile).await?;
             return Ok(Response::Sessions(sessions::SessionOutput::from_search(
                 args,
                 response,
@@ -191,6 +189,17 @@ async fn run_command(
         Command::List(args) => {
             let config = load_config(config.as_deref(), debug_terminal).await?;
             return cloud::query::list(args, &config)
+                .await
+                .map(Response::CloudOutput)
+                .map_err(CliError::runtime);
+        }
+        #[cfg(feature = "cloud")]
+        Command::Costs(args) => {
+            if matches!((&args.from, &args.until), (Some(from), Some(until)) if from >= until) {
+                return Err(CliError::usage("--from must be before --until"));
+            }
+            let config = load_config(config.as_deref(), debug_terminal).await?;
+            return cloud::costs::get(args, &config)
                 .await
                 .map(Response::CloudOutput)
                 .map_err(CliError::runtime);

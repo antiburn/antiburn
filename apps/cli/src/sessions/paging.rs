@@ -96,6 +96,9 @@ impl Context {
         if let Some(id) = filters.parent_session_id {
             command.push(format!("--parent-session-id={id}"));
         }
+        if filters.summary {
+            command.push("--summary".into());
+        }
         Some(command)
     }
 }
@@ -149,6 +152,8 @@ mod tests {
             author_filter_applied: None,
             schema_version: None,
             page: None,
+            index_incomplete: None,
+            summary: None,
         };
 
         let mut output = Vec::new();
