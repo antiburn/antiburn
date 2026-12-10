@@ -141,7 +141,7 @@ async fn retained_receipt_needs_the_same_indexed_source_snapshot_and_service() {
     };
     let key = crate::store::SessionKey::new("native", "claude-code", ID);
     let [(old_row, old_incarnation)] = store
-        .activity_records_for_session_keys(&[key.clone()])
+        .activity_records_for_session_keys(std::slice::from_ref(&key))
         .unwrap()
         .try_into()
         .unwrap();
@@ -260,7 +260,7 @@ async fn cursor_cli_requires_the_exact_inline_transcript() {
     std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     std::fs::write(
         &transcript,
-        include_bytes!("../../../../../../fixtures/cloud/cursor/cli-agent.jsonl"),
+        b"{\"role\":\"user\",\"message\":{\"content\":\"Synthetic session\"}}\n",
     )
     .unwrap();
     let workspace = md5::Md5::digest(cwd.to_str().unwrap().as_bytes())
@@ -269,11 +269,11 @@ async fn cursor_cli_requires_the_exact_inline_transcript() {
         .collect::<String>();
     let chat = cursor.join("chats").join(workspace).join(ID);
     std::fs::create_dir_all(&chat).unwrap();
-    let mut metadata: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../../fixtures/cloud/cursor/cli-meta.json"
-    ))
-    .unwrap();
-    metadata["cwd"] = serde_json::json!(cwd);
+    let metadata = serde_json::json!({
+        "schemaVersion": 1,
+        "hasConversation": true,
+        "cwd": cwd,
+    });
     std::fs::write(chat.join("meta.json"), metadata.to_string()).unwrap();
     let candidate =
         antiburn_cloud_capture::reopen_cursor_cli(&transcripts, ID, &Limits::default()).unwrap();
