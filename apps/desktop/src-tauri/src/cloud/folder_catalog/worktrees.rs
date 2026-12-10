@@ -17,6 +17,7 @@ pub(super) const CHECK_TIME: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorktreeCount {
     NotRepository,
+    /// Live linked worktrees only. The stored repository count includes the main checkout.
     Exact(u32),
     /// The registration or time limit prevented a complete count.
     Incomplete,

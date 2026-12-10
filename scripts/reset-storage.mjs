@@ -168,7 +168,6 @@ async function visitLinux(
   kind,
   remove,
   signal,
-  shallow = false,
 ) {
   if (remove) await checkInterrupt(signal);
   const entry = fs.fstatSync(fd, { bigint: true });
@@ -178,7 +177,6 @@ async function visitLinux(
   if (!current || !mount) return "mount-check";
   // A bind mount can have the same st_dev as its parent, including single files.
   if (current !== mount) return "mounted";
-  if (shallow && !remove) return "present";
   // Compare the full location too. The parent descriptor can follow a move.
   if (
     remove &&
@@ -222,7 +220,7 @@ async function visitLinux(
   return "present";
 }
 
-async function walkLinux(target, remove, signal, shallow) {
+async function walkLinux(target, remove, signal) {
   const parts = target.path.slice(1).split("/");
   const name = parts.pop();
   // Ancestors need search access. Only the selected tree needs to be listed.
@@ -261,7 +259,6 @@ async function walkLinux(target, remove, signal, shallow) {
         target.kind,
         remove,
         signal,
-        shallow,
       );
     } finally {
       fs.closeSync(fd);
@@ -308,7 +305,7 @@ function checkStatus(status, target, remove) {
   }
 }
 
-/** Walk paths in order. A shallow check skips children. Removal always walks them. */
+/** Walk paths in order. Only the macOS shallow check skips children. */
 export async function walkTargets(
   targets,
   remove,
@@ -375,7 +372,7 @@ export async function walkTargets(
   for (const target of targets) {
     let status;
     try {
-      status = await walkLinux(target, remove, signal, shallow);
+      status = await walkLinux(target, remove, signal);
     } catch (error) {
       signal.throwIfAborted();
       status = error instanceof RangeError ? "depth" : `errno ${-error.errno}`;
