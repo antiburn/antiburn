@@ -14,6 +14,7 @@ use crate::{
 mod combined;
 mod device;
 pub(crate) mod members;
+pub(crate) mod query;
 mod receipt;
 mod search;
 pub(crate) mod workspaces;
@@ -21,7 +22,8 @@ pub(crate) mod workspaces;
 /// Maximum body size for Cloud search and workspace list pages.
 const MAX_PAGE_BYTES: usize = 512 * 1024;
 
-pub(crate) use search::{CloudSession, SearchRequest, SessionFilters, search};
+pub(crate) use query::CloudSession;
+pub(crate) use search::{SearchRequest, search};
 
 /// Shown when no signed-in Cloud device is available.
 pub(crate) const SIGNED_OUT: &str =
@@ -50,12 +52,6 @@ impl CloudClient {
     /// Load the app's current access proof. Absence means Cloud is not available.
     pub(crate) async fn connect(config: &Config) -> Result<Option<Self>, String> {
         Self::connect_for(config, device::ReadScope::Sessions).await
-    }
-
-    pub(crate) async fn connect_author_search(config: &Config) -> Result<Self, String> {
-        Self::connect_for(config, device::ReadScope::AuthorSearch)
-            .await?
-            .ok_or_else(|| SIGNED_OUT.into())
     }
 
     async fn connect_for(
@@ -184,6 +180,14 @@ async fn read_body(
     endpoint: Endpoint,
 ) -> Result<Vec<u8>, String> {
     let response = send(request).await?;
+    checked_body(response, max_bytes, endpoint).await
+}
+
+async fn checked_body(
+    response: reqwest::Response,
+    max_bytes: usize,
+    endpoint: Endpoint,
+) -> Result<Vec<u8>, String> {
     let status = response.status();
     if status != StatusCode::OK {
         let (code, message) = match status {
@@ -193,6 +197,10 @@ async fn read_body(
                     Endpoint::Workspaces => "Cloud rejected the workspace query",
                     _ => "Cloud rejected the request",
                 },
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY if matches!(endpoint, Endpoint::Search) => (
+                "invalid_query",
+                "Cloud rejected the session query; check the options and Cloud version",
             ),
             StatusCode::UNAUTHORIZED => ("unauthenticated", SIGN_IN_GUIDANCE),
             StatusCode::FORBIDDEN => ("forbidden", ACCESS_DENIED),

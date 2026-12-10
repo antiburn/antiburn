@@ -77,16 +77,24 @@ impl Context {
         {
             command.push(format!("--workspace={workspace}"));
         }
-        for (flag, value) in [
-            ("--active-from", &self.args.active_from),
-            ("--active-before", &self.args.active_before),
-            ("--author-id", &self.args.author_id),
-            ("--author-name", &self.args.author_name),
-            ("--author-email", &self.args.author_email),
-        ] {
+        let filters = &self.args.filters;
+        for (field, value) in filters.selectors().into_iter().chain([
+            ("author_id", filters.author_id.as_deref()),
+            ("author_name", filters.author_name.as_deref()),
+            ("author_email", filters.author_email.as_deref()),
+            ("sort", self.args.page.sort.as_deref()),
+        ]) {
             if let Some(value) = value {
+                let flag = match field {
+                    "repository" => "--repo".into(),
+                    "pull_request" => "--pr".into(),
+                    _ => format!("--{}", field.replace('_', "-")),
+                };
                 command.push(format!("{flag}={value}"));
             }
+        }
+        if let Some(id) = filters.parent_session_id {
+            command.push(format!("--parent-session-id={id}"));
         }
         Some(command)
     }
@@ -139,6 +147,8 @@ mod tests {
             previous_cursor: Some("synthetic-previous".into()),
             rank_version: Some(1),
             author_filter_applied: None,
+            schema_version: None,
+            page: None,
         };
 
         let mut output = Vec::new();

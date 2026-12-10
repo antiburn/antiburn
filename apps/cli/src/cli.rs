@@ -59,6 +59,10 @@ pub enum Command {
     #[cfg(feature = "cloud")]
     #[command(hide = HIDE_CLOUD_HELP)]
     Members(MembersArgs),
+    /// List flat Cloud session metadata in one workspace.
+    #[cfg(feature = "cloud")]
+    #[command(hide = HIDE_CLOUD_HELP)]
+    List(ListArgs),
 }
 
 /// Search terms, optional filters, paging, and result limit supplied on the command line.
@@ -87,34 +91,83 @@ pub struct SearchArgs {
     #[cfg(feature = "cloud")]
     #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "UUID", value_parser = parse_workspace)]
     pub(crate) workspace: Option<uuid::Uuid>,
-    /// Keep Cloud sessions active at or after this RFC 3339 time. Overlap, not session start.
     #[cfg(feature = "cloud")]
+    #[command(flatten)]
+    pub(crate) filters: SessionFilters,
+    #[cfg(feature = "cloud")]
+    #[command(flatten)]
+    pub(crate) page: SessionPageArgs,
+}
+
+#[cfg(feature = "cloud")]
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// Cloud workspace UUID from antiburn workspaces.
+    #[arg(long, value_name = "UUID", value_parser = parse_workspace)]
+    pub(crate) workspace: uuid::Uuid,
+    /// Maximum results (1 to 100).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=i64::from(MAX_SEARCH_LIMIT)))]
+    pub(crate) limit: Option<u16>,
+    /// Print the items and page metadata as JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
+    #[command(flatten)]
+    pub(crate) filters: SessionFilters,
+    #[command(flatten)]
+    pub(crate) page: SessionPageArgs,
+}
+
+/// Shared structured Cloud selectors. Different filters must all match.
+#[cfg(feature = "cloud")]
+#[derive(Debug, Args)]
+pub(crate) struct SessionFilters {
+    /// Keep Cloud sessions active at or after this RFC 3339 time. Overlap, not session start.
     #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "TIME", value_parser = parse_rfc3339)]
     pub(crate) active_from: Option<String>,
     /// Keep Cloud sessions whose first activity is before this RFC 3339 time. Overlap, not session start.
-    #[cfg(feature = "cloud")]
     #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "TIME", value_parser = parse_rfc3339)]
     pub(crate) active_before: Option<String>,
     /// Keep sessions by this author account UUID. Exclusive with --author-name and --author-email.
-    #[cfg(feature = "cloud")]
     #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "ACCOUNT_ID", group = "author", value_parser = parse_account_id)]
     pub(crate) author_id: Option<String>,
     /// Keep sessions by this author display name. Exclusive with --author-id and --author-email.
-    #[cfg(feature = "cloud")]
     #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "NAME", group = "author", value_parser = parse_author_name)]
     pub(crate) author_name: Option<String>,
     /// Keep sessions by this author email. Exclusive with --author-id and --author-name.
-    #[cfg(feature = "cloud")]
     #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "EMAIL", group = "author", value_parser = parse_author_email)]
     pub(crate) author_email: Option<String>,
-    /// Continue a Cloud or combined search with its next_cursor.
-    #[cfg(feature = "cloud")]
+    /// Keep sessions that started at or after this RFC 3339 time.
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "TIME", value_parser = parse_rfc3339)]
+    pub(crate) started_from: Option<String>,
+    /// Keep sessions that started before this RFC 3339 time.
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "TIME", value_parser = parse_rfc3339)]
+    pub(crate) started_before: Option<String>,
+    /// Keep sessions recorded by this agent.
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_parser = parse_selector)]
+    pub(crate) agent: Option<String>,
+    /// Keep sessions linked to this visible repository.
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_parser = parse_selector)]
+    pub(crate) repo: Option<String>,
+    /// Keep sessions linked to this visible pull request.
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_parser = parse_selector)]
+    pub(crate) pr: Option<String>,
+    /// Keep direct children of this readable session UUID.
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "UUID", value_parser = parse_workspace)]
+    pub(crate) parent_session_id: Option<uuid::Uuid>,
+}
+
+#[cfg(feature = "cloud")]
+#[derive(Debug, Args)]
+pub(crate) struct SessionPageArgs {
+    /// Continue with the next_cursor returned by the same query.
     #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "CURSOR", allow_hyphen_values = true, value_parser = parse_after)]
     pub(crate) after: Option<String>,
     /// Read the previous Cloud page.
-    #[cfg(feature = "cloud")]
     #[arg(long, hide = HIDE_CLOUD_HELP, conflicts_with = "after", allow_hyphen_values = true, value_parser = parse_after)]
     pub(crate) before: Option<String>,
+    /// Set the Cloud row order. Omit to use the service default.
+    #[arg(long, hide = HIDE_CLOUD_HELP, allow_hyphen_values = true, value_parser = parse_selector)]
+    pub(crate) sort: Option<String>,
 }
 
 /// Sources selected for a search.
@@ -259,6 +312,14 @@ fn parse_author_name(value: &str) -> Result<String, String> {
 fn parse_author_email(value: &str) -> Result<String, String> {
     if value.trim().is_empty() || value.chars().any(char::is_control) || value.len() > 320 {
         return Err("author email must contain 1 to 320 bytes without control characters".into());
+    }
+    Ok(value.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+fn parse_selector(value: &str) -> Result<String, String> {
+    if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
+        return Err("selector must contain 1 to 512 bytes without control characters".into());
     }
     Ok(value.to_owned())
 }

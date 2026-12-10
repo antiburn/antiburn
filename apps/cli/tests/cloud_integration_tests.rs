@@ -82,17 +82,7 @@ impl Fixture {
     }
 
     fn run_with_broker(command: &mut Command, data: &Path, body: Value) -> Output {
-        let request = if command.get_args().any(|arg| {
-            matches!(
-                arg.to_str(),
-                Some("--author-name" | "--author-id" | "--author-email")
-            )
-        }) {
-            "device-read-authors-v1\n"
-        } else {
-            "device-read-session-v1\n"
-        };
-        Self::run_with_scope(command, data, body, request)
+        Self::run_with_scope(command, data, body, "device-read-session-v1\n")
     }
 
     fn run_with_scope(
@@ -357,10 +347,10 @@ fn item(id: &str, title: &str, source: Option<&str>) -> Value {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     });
-    json!({"source_key":key,"workspace_id":WORKSPACE,"session_id":id,"revision":REVISION,"title":title,"author":{"user_id":THIRD,"display_name":"Robin Vale"},"agent":{"name":null,"version":null},"activity_started_at":"1970-01-01T00:00:15Z","activity_ended_at":"1970-01-02T02:00:00Z","match":null})
+    json!({"source_key":key,"workspace_id":WORKSPACE,"session_id":id,"revision":REVISION,"title":title,"author":{"user_id":THIRD,"display_name":"Robin Vale"},"agent":{"name":null,"version":null},"started_at":null,"activity_started_at":"1970-01-01T00:00:15Z","activity_ended_at":"1970-01-02T02:00:00Z","match":null})
 }
 fn search_page(items: Vec<Value>, size: u16, next: Option<&str>) -> Value {
-    json!({"items":items,"page":{"size":size,"next_cursor":next,"previous_cursor":null,"total_count":null},"author_filter_applied":false,"rank_version":1})
+    json!({"schema_version":1,"items":items,"page":{"limit":size,"next_cursor":next,"previous_cursor":null},"rank_version":1})
 }
 fn list(workspace: &str, mut items: Vec<Value>) -> String {
     for item in &mut items {
@@ -1250,7 +1240,7 @@ fn expect_search(
 }
 
 #[test]
-fn personal_search_keeps_the_null_author_and_reports_the_ignored_filter() {
+fn personal_search_keeps_the_null_author_for_an_exact_filter() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
     let args = [
@@ -1268,25 +1258,12 @@ fn personal_search_keeps_the_null_author_and_reports_the_ignored_filter() {
         &listener,
         &fixture,
         &args,
-        json!({"q":"sample","filter":{"author":{"id":THIRD}},"page":{"size":20}}),
-        page.clone(),
+        json!({"view":"flat","query":"sample","author_id":THIRD,"limit":20}),
+        page,
     );
     row.as_object_mut().unwrap().remove("source_key");
     assert_eq!(result["sessions"][0]["cloud"], row);
-    assert_eq!(result["author_filter_applied"], false);
-
-    let server = serve_on(listener, http("200 OK", &page.to_string()));
-    let output = fixture.run_connected(fixture.command().args(args));
-    assert_cloud_post(
-        server,
-        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
-    );
-    assert!(output.status.success());
-    assert!(output.stderr.is_empty());
-    let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains("Sample session"));
-    assert!(text.contains("results are not attributed to that author"));
-    assert!(!text.contains(THIRD));
+    assert_eq!(result["author_filter_applied"], true);
 }
 
 #[test]
@@ -1317,7 +1294,7 @@ fn cloud_text_hint_keeps_the_page_size_after_the_config_changes() {
     let server = serve_request(listener.try_clone().unwrap(), move |stream, bytes| {
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({"q":"sample", "page":{"size":7}})
+            json!({"view":"flat", "query":"sample", "limit":7})
         );
         stream
             .write_all(http("200 OK", &reply.to_string()).as_bytes())
@@ -1336,7 +1313,7 @@ fn cloud_text_hint_keeps_the_page_size_after_the_config_changes() {
     .unwrap();
     let server = serve_search_page(
         &listener,
-        json!({"q":"sample", "page":{"size":7,"after":"-next"}}),
+        json!({"view":"flat", "query":"sample", "limit":7, "after":"-next"}),
         search_page(vec![], 7, None),
     );
     let next = follow_search_hint(
@@ -1400,17 +1377,16 @@ fn scoped_search_hints_keep_the_query_and_filters_as_literal_shell_arguments() {
     )
     .unwrap();
     let query = r#"--notes "literal" ' \ $(printf expanded) `printf expanded` ; & * !"#;
-    let author = "Robin's $name";
+    let repository = "example/synthetic";
     let after = "-next ' $(printf expanded)";
     let before = "--";
-    let mut request = json!({
-        "q":query,
-        "filter":{
-            "author":{"name":author},
-            "active_from":"2026-11-20T00:00:00Z",
-            "active_before":"2026-11-21T00:00:00Z"
-        },
-        "page":{"size":3}
+    let request = json!({
+        "view":"flat",
+        "query":query,
+        "repository":repository,
+        "active_from":"2026-11-20T00:00:00Z",
+        "active_before":"2026-11-21T00:00:00Z",
+        "limit":3
     });
     let mut reply = search_page(vec![], 3, Some(after));
     reply["page"]["previous_cursor"] = json!(before);
@@ -1425,8 +1401,8 @@ fn scoped_search_hints_keep_the_query_and_filters_as_literal_shell_arguments() {
         "2026-11-20T00:00:00Z",
         "--active-before",
         "2026-11-21T00:00:00Z",
-        "--author-name",
-        author,
+        "--repo",
+        repository,
         "--",
         query,
     ]));
@@ -1436,9 +1412,10 @@ fn scoped_search_hints_keep_the_query_and_filters_as_literal_shell_arguments() {
         ("Continue with ", "after", after),
         ("Previous page: ", "before", before),
     ] {
-        request["page"] = json!({"size":3, direction:cursor});
-        let server = serve_search_page(&listener, request.clone(), search_page(vec![], 3, None));
-        let output = follow_search_hint(&fixture, &first, label, "device-read-authors-v1\n");
+        let mut request = request.clone();
+        request[direction] = json!(cursor);
+        let server = serve_search_page(&listener, request, search_page(vec![], 3, None));
+        let output = follow_search_hint(&fixture, &first, label, "device-read-session-v1\n");
         assert!(output.status.success(), "{:?}", output.stderr);
         assert_cloud_post(server, &target);
     }
@@ -1455,7 +1432,7 @@ fn local_continuation_rechecks_access_with_one_cloud_row() {
         &listener,
         &fixture,
         &args,
-        json!({"q":"sample","page":{"size":3}}),
+        json!({"view":"flat","query":"sample","limit":3}),
         search_page(vec![item(SESSION, "Cloud match", None)], 3, None),
     );
     args.extend(["--after", first["next_cursor"].as_str().unwrap()]);
@@ -1463,7 +1440,7 @@ fn local_continuation_rechecks_access_with_one_cloud_row() {
         &listener,
         &fixture,
         &args,
-        json!({"q":"sample","page":{"size":1}}),
+        json!({"view":"flat","query":"sample","limit":1}),
         search_page(vec![item(SESSION, "Cloud match", None)], 1, None),
     );
     let rows = page["sessions"].as_array().unwrap();
@@ -1489,42 +1466,35 @@ fn scoped_author_activity_and_reverse_page_use_the_search_wire_contract() {
             "2026-11-20T00:00:00Z",
             "--active-before",
             "2026-11-21T00:00:00Z",
-            "--author-name",
-            "Robin Vale",
+            "--author-id",
+            THIRD,
             "--before",
             "-x+/=",
             "--limit",
             "100",
         ],
-        json!({"q":"suply","filter":{"active_from":"2026-11-20T00:00:00Z","active_before":"2026-11-21T00:00:00Z","author":{"name":"Robin Vale"}},"page":{"before":"-x+/=","size":100}}),
+        json!({"view":"flat","query":"suply","active_from":"2026-11-20T00:00:00Z","active_before":"2026-11-21T00:00:00Z","author_id":THIRD,"before":"-x+/=","limit":100}),
         search_page(vec![row.clone()], 100, None),
     );
-    assert_eq!(response["author_filter_applied"], false);
+    assert_eq!(response["author_filter_applied"], true);
     row.as_object_mut().unwrap().remove("source_key");
     assert_eq!(response["sessions"][0]["cloud"], row);
     expect_search(
         &listener,
         &fixture,
         &["search", "--source", "cloud", "--after", "-next"],
-        json!({"page":{"after":"-next","size":20}}),
+        json!({"view":"flat","after":"-next","limit":20}),
         search_page(vec![], 20, None),
     );
-    for (flag, key, value) in [
-        ("--author-id", "id", OTHER),
-        ("--author-email", "email", "robin@example.test"),
-    ] {
-        let mut reply = search_page(vec![], 20, None);
-        reply["author_filter_applied"] = json!(true);
-        let result = expect_search(
-            &listener,
-            &fixture,
-            &["search", flag, value],
-            json!({"filter":{"author":{key:value}},"page":{"size":20}}),
-            reply,
-        );
-        assert_eq!(result["author_filter_applied"], true);
-        assert_eq!(result["sessions"], json!([]));
-    }
+    let result = expect_search(
+        &listener,
+        &fixture,
+        &["search", "--author-id", OTHER],
+        json!({"view":"flat","author_id":OTHER,"limit":20}),
+        search_page(vec![], 20, None),
+    );
+    assert_eq!(result["author_filter_applied"], true);
+    assert_eq!(result["sessions"], json!([]));
 }
 
 #[test]
@@ -1541,9 +1511,9 @@ fn combined_one_row_pages_exhaust_cloud_before_each_distinct_local_identity() {
         if let Some(cursor) = &cursor {
             cmd.extend(["--after", cursor]);
         }
-        let mut query = json!({"q":"sample","page":{"size":1}});
+        let mut query = json!({"view":"flat","query":"sample","limit":1});
         if index == 1 {
-            query["page"]["after"] = json!("server-cursor");
+            query["after"] = json!("server-cursor");
         }
         let id = if index == 1 { OTHER } else { SESSION };
         let reply = search_page(
@@ -1597,7 +1567,7 @@ fn combined_limit_one_skips_only_a_local_identity_on_a_previously_emitted_pair()
             &listener,
             &fixture,
             &cmd,
-            json!({"q":"sample","page":{"size":1}}),
+            json!({"view":"flat","query":"sample","limit":1}),
             search_page(vec![row.clone()], 1, None),
         );
         assert_eq!(result["sessions"].as_array().unwrap().len(), 1);
@@ -1630,9 +1600,9 @@ fn duplicate_cloud_keys_on_different_pages_never_hide_an_eligible_row() {
         if let Some(cursor) = cursor.as_deref() {
             args.extend(["--after", cursor]);
         }
-        let mut body = json!({"page":{"size":1}});
+        let mut body = json!({"view":"flat","limit":1});
         if (1..35).contains(&index) {
-            body["page"]["after"] = json!(index.to_string());
+            body["after"] = json!(index.to_string());
         }
         let next = (index < 34).then(|| (index + 1).to_string());
         let id = format!("81000000-0000-4000-8000-{index:012}");
@@ -1696,7 +1666,7 @@ fn combined_search_checks_receipts_only_for_a_requested_source_key() {
         &listener,
         &fixture,
         &["search", "sample", "--source", "all"],
-        json!({"q":"sample","page":{"size":20}}),
+        json!({"view":"flat","query":"sample","limit":20}),
         search_page(
             vec![item(SESSION, "Cloud match", Some("scope/sample-one"))],
             20,
@@ -1714,7 +1684,7 @@ fn combined_search_checks_receipts_only_for_a_requested_source_key() {
 }
 
 #[test]
-fn search_requires_a_nullable_lowercase_digest_without_printing_it() {
+fn flat_search_accepts_an_absent_pairing_key_but_rejects_a_malformed_key() {
     for key in [None, Some("ABC"), Some("not-a-digest")] {
         let mut hit = item(SESSION, "Synthetic", None);
         hit.as_object_mut().unwrap().remove("source_key");
@@ -1725,15 +1695,14 @@ fn search_requires_a_nullable_lowercase_digest_without_printing_it() {
         let output = Fixture::new(&origin).run(&["search", "Synthetic", "--source", "cloud"]);
         if let Some(key) = key {
             assert!(!String::from_utf8_lossy(&output.stderr).contains(key));
+            assert_private_error(output, "does not match the request");
+        } else {
+            assert!(
+                read_success(output)["sessions"][0]["cloud"]
+                    .get("source_key")
+                    .is_none()
+            );
         }
-        assert_private_error(
-            output,
-            if key.is_some() {
-                "does not match the request"
-            } else {
-                "invalid response"
-            },
-        );
         assert_cloud_post(
             server,
             &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
@@ -1748,7 +1717,7 @@ fn a_local_continuation_does_not_pair_a_new_hit_from_its_access_check() {
     let fixture = Fixture::new(&origin);
     fixture.local_database(&origin);
     let args = ["search", "sample", "--source", "all", "--limit", "1"];
-    let body = json!({"q":"sample","page":{"size":1}});
+    let body = json!({"view":"flat","query":"sample","limit":1});
     let first = expect_search(
         &listener,
         &fixture,
@@ -1792,7 +1761,7 @@ fn a_pair_cannot_hide_a_local_hit_after_the_publication_changes() {
         &listener,
         &fixture,
         &args,
-        json!({"q":"sample","page":{"size":2}}),
+        json!({"view":"flat","query":"sample","limit":2}),
         search_page(vec![row.clone()], 2, None),
     );
     let mut next = vec!["search", "sample", "--source", "all", "--limit", "1"];
@@ -1801,7 +1770,7 @@ fn a_pair_cannot_hide_a_local_hit_after_the_publication_changes() {
         &listener,
         &fixture,
         &next,
-        json!({"q":"sample","page":{"size":2}}),
+        json!({"view":"flat","query":"sample","limit":2}),
         search_page(vec![row.clone()], 2, None),
     );
     assert_eq!(continued["sessions"].as_array().unwrap().len(), 1);
@@ -1860,7 +1829,7 @@ fn changing_readers_invalidates_the_cursor_but_does_not_change_the_upload_bindin
         &listener,
         &fixture,
         &args,
-        json!({"q":"sample-one","page":{"size":1}}),
+        json!({"view":"flat","query":"sample-one","limit":1}),
         page.clone(),
     );
     let changed_reader = |extra: &[&str]| {
@@ -1912,7 +1881,6 @@ fn multiple_accepted_upload_accounts_for_the_same_local_path_stay_separate() {
 #[test]
 fn search_reports_pinned_errors_without_disclosing_local_results() {
     for (status, code) in [
-        ("400 Bad Request", "invalid_query"),
         (
             "401 Unauthorized",
             "unauthenticated: sign in to Antiburn Desktop and try again",
@@ -1931,6 +1899,83 @@ fn search_reports_pinned_errors_without_disclosing_local_results() {
             &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
         );
     }
+}
+
+#[test]
+fn flat_list_keeps_page_links_and_omits_unrecognized_fields() {
+    let mut row = item(SESSION, "Synthetic checkout", Some("scope/sample"));
+    row["repositories"] =
+        json!([{"id":"7","slug":"example/synthetic","url":"https://github.com/example/synthetic"}]);
+    row["project_path"] = json!("/synthetic/private/path");
+    let mut reply = search_page(vec![row], 2, Some("next+/="));
+    reply["page"]["previous_cursor"] = json!("prior");
+    reply["page"]["total"] = json!("13");
+    let (origin, server) = serve(http("200 OK", &reply.to_string()));
+    let result = read_success(Fixture::new(&origin).run(&[
+        "list",
+        "--workspace",
+        WORKSPACE,
+        "--limit",
+        "2",
+        "--repo",
+        "example/synthetic",
+        "--agent",
+        "opencode",
+        "--before=-prior",
+    ]));
+    assert_cloud_request(
+        server,
+        &format!(
+            "{ROUTE_PREFIX}/{WORKSPACE}/sessions?view=flat&limit=2&agent=opencode&repository=example%2Fsynthetic&before=-prior"
+        ),
+    );
+    assert_eq!(result["schema_version"], 1);
+    assert_eq!(result["page"], reply["page"]);
+    assert_eq!(
+        result["items"][0]["repositories"],
+        reply["items"][0]["repositories"]
+    );
+    assert!(result["items"][0].get("project_path").is_none());
+    assert!(result["items"][0].get("source_key").is_none());
+}
+
+#[test]
+fn older_cloud_retries_only_with_equivalent_filters() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let target = format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search");
+    let old_error = http("422 Unprocessable Entity", "private-synthetic-body");
+    for applied in [true, false] {
+        let legacy = json!({
+            "items":[item(SESSION, "Synthetic", None)],
+            "author_filter_applied":applied,
+            "rank_version":1,
+            "page":{"size":20,"next_cursor":null,"previous_cursor":null}
+        });
+        let first = serve_on(listener.try_clone().unwrap(), old_error.clone());
+        let output = thread::scope(|scope| {
+            let run = scope.spawn(|| fixture.run(&["search", "sample", "--author-id", THIRD]));
+            assert_cloud_post(first, &target);
+            let server = serve_search_page(
+                &listener,
+                json!({"q":"sample","filter":{"author":{"id":THIRD}},"page":{"size":20}}),
+                legacy,
+            );
+            assert_cloud_post(server, &target);
+            run.join().unwrap()
+        });
+        if applied {
+            assert_eq!(read_success(output)["author_filter_applied"], true);
+        } else {
+            assert_private_error(output, "author_filter_unavailable");
+        }
+    }
+    let rejected = serve_on(listener, old_error);
+    assert_private_error(
+        fixture.run(&["search", "sample", "--repo", "example/synthetic"]),
+        "invalid_query",
+    );
+    assert_cloud_post(rejected, &target);
 }
 
 #[test]
