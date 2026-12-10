@@ -870,7 +870,11 @@ test("lists inputs not covered by workspace dependencies", () => {
   const readers = new Map();
   const record = (target, workspace) => {
     const owner = owningWorkspace(target);
-    if (owner && (owner.id === workspace.id || workspace.dependsOn.includes(owner.id))) return;
+    if (
+      owner &&
+      (owner.id === workspace.id || workspace.dependsOn.includes(owner.id))
+    )
+      return;
     if (!readers.has(target)) readers.set(target, new Set());
     readers.get(target).add(workspace.id);
   };
