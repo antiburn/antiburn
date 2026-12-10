@@ -604,6 +604,7 @@ fn fence_revoked(tx: &Transaction<'_>, owner: &PolicyOwner, policy: &PolicySnaps
             let allowed = match (delivery, evidence) {
                 (Ok(delivery), Some(evidence)) if delivery.identity.capture_id == id => {
                     permission(tx, policy, &delivery, &evidence)? != RetryPermission::Revoked
+                        && !accepted_activity_delivery(tx, &delivery)?
                 }
                 _ => false,
             };
@@ -641,16 +642,48 @@ pub(super) fn owner(delivery: &Delivery) -> PolicyOwner {
     }
 }
 
-/// Block another capture for this activity while a revoked capture can still
-/// accept a request. Use the saved activity key because revocation frees the
-/// unique queue key.
+/// Block another capture for this activity if Cloud already accepted it or
+/// a revoked capture can still accept a request.
 pub(super) fn prior_activity_delivery(tx: &Transaction<'_>, delivery: &Delivery) -> Result<bool> {
+    if accepted_activity_delivery(tx, delivery)? {
+        return Ok(true);
+    }
+    // Revocation can replace the queue key. Prefer the key in the saved
+    // selection when it is readable.
     Ok(tx.query_row(
         "SELECT EXISTS (
              SELECT 1 FROM sync_deliveries
              WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
                AND destination_id = ?4 AND source_id = ?5 AND capture_id != ?7
-               AND (state = 'accepted' OR (state = 'revoked' AND export_started = 1))
+               AND state = 'revoked' AND export_started = 1
+               AND coalesce(
+                   CASE WHEN json_valid(CAST(selection AS TEXT))
+                        THEN json_extract(CAST(selection AS TEXT), '$.activity_key')
+                   END,
+                   activity_key
+               ) = ?6
+         )",
+        params![
+            delivery.service.issuer,
+            delivery.service.resource,
+            delivery.identity.account_id,
+            delivery.identity.destination_id,
+            delivery.identity.source_id,
+            delivery.activity_key,
+            delivery.identity.capture_id,
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+/// Check accepted history separately so SQLite can use its partial index.
+fn accepted_activity_delivery(tx: &Transaction<'_>, delivery: &Delivery) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM sync_deliveries
+             WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
+               AND destination_id = ?4 AND source_id = ?5 AND capture_id != ?7
+               AND state = 'accepted'
                AND json_extract(CAST(selection AS TEXT), '$.activity_key') = ?6
          )",
         params![
