@@ -39,9 +39,11 @@ impl FolderRoots {
     /// Git or opening the directories named in configuration.
     /// Skip Git includes and symlinked configs, and report an incomplete scan.
     pub async fn from_desktop<R: Runtime>(app: &AppHandle<R>) -> Self {
-        let path = app.path();
+        let home_variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
         let fallback = Self {
-            home: path.home_dir().ok(),
+            home: std::env::var_os(home_variable)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute()),
             protected: protected_locations().to_vec(),
             ghq_incomplete: true,
             retry_config: true,
@@ -56,6 +58,7 @@ impl FolderRoots {
         let mut roots = fallback.clone();
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            roots.home = app.path().home_dir().ok().or(roots.home);
             if cfg!(windows) {
                 roots.documents = app.path().document_dir().ok();
             }

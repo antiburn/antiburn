@@ -3,10 +3,13 @@ use super::*;
 #[tokio::test(start_paused = true)]
 async fn a_busy_filesystem_keeps_home_and_protected_paths() {
     let app = tauri::test::mock_app();
-    let home = app.path().home_dir().unwrap();
+    let home_variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let home = std::env::var_os(home_variable)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
     let _slots = FILESYSTEM_SLOTS.acquire_many(2).await.unwrap();
     let roots = FolderRoots::from_desktop(app.handle()).await;
-    assert_eq!(roots.home.as_deref(), Some(home.as_path()));
+    assert_eq!(roots.home, home);
     assert_eq!(roots.protected, protected_locations());
     assert!(roots.ghq_incomplete);
     assert!(roots.ghq_roots.is_empty());
