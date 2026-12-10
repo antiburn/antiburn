@@ -872,6 +872,25 @@ original build and acknowledge accepted receipts after saving host state. If
 that build is unavailable, preserve a private copy for operator recovery. Do not
 edit version fields or assign a new ID to make an old retry appear compatible.
 
+#### Downgrading across session title support
+
+A title-aware Desktop worker saves the selected title digest with the provider
+activity key. A worker that predates title support compares that whole key with
+the provider's activity key. It can mark a selected capture stale even when the
+transcript has not changed. If reservation already started, the same mismatch
+can send the capture to recovery, which can cancel the reserved upload. A
+frozen capture uses its saved bytes and skips the activity check.
+
+To keep Cloud sync active during a rollback, use a build that can still read and
+retry title-selected deliveries. If you need the older build itself, finish
+pending captures with the title-aware build first. If they cannot finish, close
+Desktop and run the older build with Cloud disabled. Keep the original local
+database, spool, transcript, and title source. To resume, close the older build
+and reopen the original profile with a title-aware build. Do not edit queue keys
+or cancel pending work to make the profile usable in an older worker.
+
+#### Recovering a saved capture
+
 Inspect saved entries after a capture failure. Errors before queue publication
 may leave no entry. A published `preparing` entry normally requires explicit
 cancellation, then a new ID to capture a later source generation. Do not replace a

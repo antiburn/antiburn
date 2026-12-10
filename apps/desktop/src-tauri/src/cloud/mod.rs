@@ -28,6 +28,7 @@ use auth::{Config, EligibleWorkspace, Failure, HttpTransport, Identity, KeyringV
 use engine::{Engine, RequestAuthority, SharedEngine};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -37,6 +38,21 @@ use std::{
 use tauri::{Emitter, Manager};
 use tauri_plugin_opener::OpenerExt;
 use work::BlockingWork;
+
+/// Apply local path exclusions before reading source or checkout metadata.
+fn is_ignored(path: &Path, ignored: &HashSet<String>) -> bool {
+    ignored.iter().any(|excluded| {
+        let excluded = Path::new(excluded);
+        #[cfg(windows)]
+        {
+            antiburn_cloud_sync::policy::historical_path_is_under(path, excluded)
+        }
+        #[cfg(not(windows))]
+        {
+            path.starts_with(excluded)
+        }
+    })
+}
 
 /// Closed renderer-safe authentication outcomes, not permission to capture content.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

@@ -4,7 +4,10 @@
 use crate::cloud::repository_origin::RepositoryOrigin;
 use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 #[cfg(unix)]
 type ConfigDigest = [u8; 32];
@@ -109,13 +112,16 @@ pub(super) async fn lookup_checkout_origin(cwd: &Path) -> CheckoutOrigin {
 }
 
 /// Observe the current commit and checkout only at the caller's approved root.
-/// Call on new capture, after the host verifies the saved folder proof.
+/// Call on new capture with the current exclusions, after verifying the saved
+/// folder proof. The caller must check that approval and exclusions still apply
+/// before saving the section.
 #[cfg(unix)]
 pub(super) async fn capture_section(
     cwd: &Path,
     approved_root: &Path,
+    ignored: HashSet<String>,
 ) -> Option<antiburn_cloud_capture::MetadataSection> {
-    unix::capture_section(cwd, approved_root).await
+    unix::capture_section(cwd, approved_root, Arc::new(ignored)).await
 }
 
 /// Keep checkout metadata out of working-folder routes. On Windows a
@@ -135,6 +141,7 @@ mod unix {
         access::{AccessPolicy, EntryKind},
         unix_paths,
     };
+    use crate::cloud::is_ignored;
     use antiburn_cloud_capture::{
         MetadataEvidence, MetadataObservation, MetadataProducer, MetadataSection,
     };
@@ -172,19 +179,49 @@ mod unix {
         head: LocalFile,
     }
 
+    struct CheckoutAccess<'a> {
+        access: AccessPolicy,
+        ignored: &'a HashSet<String>,
+    }
+
+    impl<'a> CheckoutAccess<'a> {
+        fn new(ignored: &'a HashSet<String>) -> Self {
+            Self {
+                access: AccessPolicy::new(antiburn_local::paths::home_dir(), Default::default()),
+                ignored,
+            }
+        }
+
+        fn check_exclusion(&self, path: &Path) -> io::Result<()> {
+            if is_ignored(path, self.ignored) {
+                return Err(invalid_checkout());
+            }
+            Ok(())
+        }
+
+        fn kind(&self, path: &Path) -> io::Result<Option<EntryKind>> {
+            self.check_exclusion(path)?;
+            self.access.kind(path).map_err(|access| match access {
+                FolderAccess::Missing => io::ErrorKind::NotFound.into(),
+                _ => invalid_checkout(),
+            })
+        }
+    }
+
     pub(super) async fn capture_section(
         cwd: &Path,
         approved_root: &Path,
+        ignored: Arc<HashSet<String>>,
     ) -> Option<MetadataSection> {
         let deadline = Instant::now() + LOOKUP_TIMEOUT;
         let _permit = timeout_at(deadline, LOOKUP_SLOTS.acquire())
             .await
             .ok()?
             .ok()?;
-        let first = capture_snapshot(cwd, approved_root, deadline).await?;
+        let first = capture_snapshot(cwd, approved_root, Arc::clone(&ignored), deadline).await?;
         let (checkout, commit) = &first;
         let (config, _) = inspect_config(checkout, &ParsedOrigins::new(), deadline).await?;
-        if capture_snapshot(cwd, approved_root, deadline)
+        if capture_snapshot(cwd, approved_root, ignored, deadline)
             .await
             .as_ref()
             != Some(&first)
@@ -261,18 +298,17 @@ mod unix {
     async fn capture_snapshot(
         cwd: &Path,
         approved_root: &Path,
+        ignored: Arc<HashSet<String>>,
         deadline: Instant,
     ) -> Option<(Checkout, String)> {
         let cwd = cwd.to_owned();
         let approved_root = approved_root.to_owned();
         tokio::task::spawn_blocking(move || {
-            let checkout = checkout(&cwd, deadline).ok()??;
-            if checkout.path != approved_root {
-                return None;
-            }
+            let access = CheckoutAccess::new(&ignored);
+            let checkout = checkout(&cwd, Some(&approved_root), &access, deadline).ok()??;
             let head = path_record(&checkout.head.bytes).ok()?;
             let commit = if let Some(reference) = head.strip_prefix("ref: ") {
-                read_branch_head(&checkout.common_path, reference, deadline)?
+                read_branch_head(&checkout.common_path, reference, &access, deadline)?
             } else {
                 head.to_owned()
             };
@@ -287,7 +323,12 @@ mod unix {
         .ok()?
     }
 
-    fn read_branch_head(common: &Path, reference: &str, deadline: Instant) -> Option<String> {
+    fn read_branch_head(
+        common: &Path,
+        reference: &str,
+        access: &CheckoutAccess<'_>,
+        deadline: Instant,
+    ) -> Option<String> {
         let branch = reference.strip_prefix("refs/heads/")?;
         if branch.len() > 255
             || branch
@@ -300,13 +341,18 @@ mod unix {
         {
             return None;
         }
-        match read_file(&common.join(reference), MAX_POINTER_BYTES, deadline) {
+        match read_file(&common.join(reference), MAX_POINTER_BYTES, access, deadline) {
             Ok(file) => return path_record(&file.bytes).ok().map(str::to_owned),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return None,
         }
-        let packed =
-            read_file(&common.join("packed-refs"), MAX_PACKED_REFS_BYTES, deadline).ok()?;
+        let packed = read_file(
+            &common.join("packed-refs"),
+            MAX_PACKED_REFS_BYTES,
+            access,
+            deadline,
+        )
+        .ok()?;
         let mut matching = packed
             .bytes
             .strip_suffix(b"\n")?
@@ -438,23 +484,40 @@ mod unix {
     async fn checkout_snapshot(cwd: &Path, deadline: Instant) -> io::Result<Option<Checkout>> {
         check_deadline(deadline)?;
         let cwd = cwd.to_owned();
-        let snapshot = tokio::task::spawn_blocking(move || checkout(&cwd, deadline))
-            .await
-            .map_err(io::Error::other)??;
+        let snapshot = tokio::task::spawn_blocking(move || {
+            checkout(&cwd, None, &CheckoutAccess::new(&HashSet::new()), deadline)
+        })
+        .await
+        .map_err(io::Error::other)??;
         check_deadline(deadline)?;
         Ok(snapshot)
     }
 
-    /// Stop at the first Git marker, even if it is broken or inaccessible.
-    fn checkout(cwd: &Path, deadline: Instant) -> io::Result<Option<Checkout>> {
+    /// Stop at the first marker. For capture, probe only within the approved
+    /// root, and open Git metadata only if that root owns the marker.
+    fn checkout(
+        cwd: &Path,
+        approved_root: Option<&Path>,
+        access: &CheckoutAccess<'_>,
+        deadline: Instant,
+    ) -> io::Result<Option<Checkout>> {
         if is_git_metadata_path(cwd) {
             return Err(invalid_checkout());
         }
-        canonical_directory(cwd, deadline)?;
-        for root in cwd.ancestors() {
+        if approved_root.is_some_and(|root| !cwd.starts_with(root)) {
+            return Ok(None);
+        }
+        canonical_directory(cwd, access, deadline)?;
+        for root in cwd
+            .ancestors()
+            .take_while(|path| approved_root.is_none_or(|approved| path.starts_with(approved)))
+        {
             check_deadline(deadline)?;
-            if let Some(marker) = guarded_kind(&root.join(".git"))? {
-                return verify_checkout(root, marker, deadline).map(Some);
+            if let Some(marker) = access.kind(&root.join(".git"))? {
+                if approved_root.is_some_and(|approved| root != approved) {
+                    return Ok(None);
+                }
+                return verify_checkout(root, marker, access, deadline).map(Some);
             }
         }
         Ok(None)
@@ -463,23 +526,33 @@ mod unix {
     fn verify_checkout(
         root: &Path,
         marker_kind: EntryKind,
+        access: &CheckoutAccess<'_>,
         deadline: Instant,
     ) -> io::Result<Checkout> {
         let marker = root.join(".git");
         let (git_path, common_path) = if marker_kind == EntryKind::Directory {
             (marker.clone(), marker)
         } else if marker_kind == EntryKind::File {
-            let pointer = read_file(&marker, MAX_POINTER_BYTES, deadline)?;
+            let pointer = read_file(&marker, MAX_POINTER_BYTES, access, deadline)?;
             let git_path = pointer_path(root, &pointer.bytes, b"gitdir: ")?;
-            canonical_directory(&git_path, deadline)?;
             let registrations = git_path.parent().ok_or_else(invalid_checkout)?;
             if registrations.file_name() != Some(OsStr::new("worktrees")) {
                 return Err(invalid_checkout());
             }
             let common_path = registrations.parent().ok_or_else(invalid_checkout)?;
-            let common_pointer =
-                read_file(&git_path.join("commondir"), MAX_POINTER_BYTES, deadline)?;
-            let backlink = read_file(&git_path.join("gitdir"), MAX_POINTER_BYTES, deadline)?;
+            canonical_directory(&git_path, access, deadline)?;
+            let common_pointer = read_file(
+                &git_path.join("commondir"),
+                MAX_POINTER_BYTES,
+                access,
+                deadline,
+            )?;
+            let backlink = read_file(
+                &git_path.join("gitdir"),
+                MAX_POINTER_BYTES,
+                access,
+                deadline,
+            )?;
             if pointer_path(&git_path, &common_pointer.bytes, b"")? != common_path
                 || pointer_path(&git_path, &backlink.bytes, b"")? != marker
             {
@@ -490,23 +563,32 @@ mod unix {
             return Err(invalid_checkout());
         };
         let directories = [
-            canonical_directory(root, deadline)?,
-            canonical_directory(&git_path, deadline)?,
-            canonical_directory(&common_path, deadline)?,
+            canonical_directory(root, access, deadline)?,
+            canonical_directory(&git_path, access, deadline)?,
+            canonical_directory(&common_path, access, deadline)?,
         ];
-        let head = read_head(&git_path, deadline)?;
+        let head = read_head(&git_path, access, deadline)?;
         check_deadline(deadline)?;
-        if guarded_kind(&common_path.join("objects"))? != Some(EntryKind::Directory) {
+        if access.kind(&common_path.join("objects"))? != Some(EntryKind::Directory) {
             return Err(invalid_checkout());
         }
         check_deadline(deadline)?;
-        if guarded_kind(&common_path.join("refs"))? != Some(EntryKind::Directory) {
+        if access.kind(&common_path.join("refs"))? != Some(EntryKind::Directory) {
             return Err(invalid_checkout());
         }
-        let config = read_optional_config(&common_path.join("config"), MAX_CONFIG_BYTES, deadline)?;
+        let config = read_optional_config(
+            &common_path.join("config"),
+            MAX_CONFIG_BYTES,
+            access,
+            deadline,
+        )?;
         let remaining = MAX_CONFIG_BYTES - config.as_ref().map_or(0, |config| config.bytes.len());
-        let worktree_config =
-            read_optional_config(&git_path.join("config.worktree"), remaining, deadline)?;
+        let worktree_config = read_optional_config(
+            &git_path.join("config.worktree"),
+            remaining,
+            access,
+            deadline,
+        )?;
         Ok(Checkout {
             path: root.to_owned(),
             git_path,
@@ -518,8 +600,12 @@ mod unix {
         })
     }
 
-    fn read_head(git: &Path, deadline: Instant) -> io::Result<LocalFile> {
-        let file = read_file(&git.join("HEAD"), MAX_POINTER_BYTES, deadline)?;
+    fn read_head(
+        git: &Path,
+        access: &CheckoutAccess<'_>,
+        deadline: Instant,
+    ) -> io::Result<LocalFile> {
+        let file = read_file(&git.join("HEAD"), MAX_POINTER_BYTES, access, deadline)?;
         let head = path_record(&file.bytes)?;
         let is_symbolic = head
             .strip_prefix("ref: refs/")
@@ -572,7 +658,11 @@ mod unix {
         Ok(text)
     }
 
-    fn canonical_directory(path: &Path, deadline: Instant) -> io::Result<(u64, u64)> {
+    fn canonical_directory(
+        path: &Path,
+        access: &CheckoutAccess<'_>,
+        deadline: Instant,
+    ) -> io::Result<(u64, u64)> {
         let text = path.to_str().ok_or_else(invalid_checkout)?;
         let components: PathBuf = path.components().collect();
         if !path.is_absolute()
@@ -584,7 +674,9 @@ mod unix {
             return Err(invalid_checkout());
         }
         check_deadline(deadline)?;
-        no_prompt_access()
+        access.check_exclusion(path)?;
+        access
+            .access
             .lexical_check(path)
             .map_err(|_| invalid_checkout())?;
         let directory = unix_paths::open_directory(path)?;
@@ -597,9 +689,14 @@ mod unix {
     }
 
     /// Use the opened file's generation and length, not a path-only preflight.
-    fn read_file(path: &Path, max_bytes: usize, deadline: Instant) -> io::Result<LocalFile> {
+    fn read_file(
+        path: &Path,
+        max_bytes: usize,
+        access: &CheckoutAccess<'_>,
+        deadline: Instant,
+    ) -> io::Result<LocalFile> {
         check_deadline(deadline)?;
-        match guarded_kind(path)? {
+        match access.kind(path)? {
             Some(EntryKind::File) => {}
             None => return Err(io::ErrorKind::NotFound.into()),
             Some(_) => return Err(invalid_checkout()),
@@ -632,19 +729,6 @@ mod unix {
         Ok(LocalFile { generation, bytes })
     }
 
-    fn no_prompt_access() -> AccessPolicy {
-        AccessPolicy::new(antiburn_local::paths::home_dir(), Default::default())
-    }
-
-    fn guarded_kind(path: &Path) -> io::Result<Option<EntryKind>> {
-        no_prompt_access()
-            .kind(path)
-            .map_err(|access| match access {
-                FolderAccess::Missing => io::ErrorKind::NotFound.into(),
-                _ => invalid_checkout(),
-            })
-    }
-
     fn check_deadline(deadline: Instant) -> io::Result<()> {
         if Instant::now() >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
@@ -662,9 +746,10 @@ mod unix {
     fn read_optional_config(
         path: &Path,
         max_bytes: usize,
+        access: &CheckoutAccess<'_>,
         deadline: Instant,
     ) -> io::Result<Option<LocalFile>> {
-        match read_file(path, max_bytes, deadline) {
+        match read_file(path, max_bytes, access, deadline) {
             Ok(config) => Ok(Some(config)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
@@ -755,6 +840,30 @@ mod unix {
             return Some(result.stdout);
         }
         (result.status.code() == Some(1) && result.stdout.is_empty()).then(Vec::new)
+    }
+
+    #[test]
+    fn capture_does_not_open_a_marker_at_an_unapproved_checkout() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let nested = root.join("nested");
+        let child = nested.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(nested.join(".git"), "invalid pointer\n").unwrap();
+        let ignored = HashSet::new();
+        let access = CheckoutAccess::new(&ignored);
+        let deadline = Instant::now() + LOOKUP_TIMEOUT;
+        assert!(
+            checkout(&child, Some(&root), &access, deadline)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            checkout(&child, Some(&child), &access, deadline)
+                .unwrap()
+                .is_none()
+        );
+        assert!(checkout(&child, Some(&nested), &access, deadline).is_err());
     }
 }
 
@@ -860,8 +969,14 @@ mod tests {
         .await;
         let nested = project.join("src");
         fs::create_dir(&nested).unwrap();
-        assert!(capture_section(&nested, &nested).await.is_none());
-        let section = capture_section(&nested, &project).await.unwrap();
+        assert!(
+            capture_section(&nested, &nested, HashSet::new())
+                .await
+                .is_none()
+        );
+        let section = capture_section(&nested, &project, HashSet::new())
+            .await
+            .unwrap();
         assert_eq!(section.schema, "antiburn.git-checkout.v1");
         assert_eq!(section.data["kind"], "checkout");
         assert_eq!(section.data["branch"], "synthetic-branch");
@@ -869,7 +984,9 @@ mod tests {
         assert_eq!(section.data["repository"]["name"], "example-repo");
         git(&project, &["pack-refs", "--all"]).await;
         assert!(!project.join(".git/refs/heads/synthetic-branch").exists());
-        let packed = capture_section(&nested, &project).await.unwrap();
+        let packed = capture_section(&nested, &project, HashSet::new())
+            .await
+            .unwrap();
         assert_eq!(packed.data, section.data);
         let linked = root.join("linked");
         git(
@@ -883,7 +1000,9 @@ mod tests {
             ],
         )
         .await;
-        let worktree = capture_section(&linked, &linked).await.unwrap();
+        let worktree = capture_section(&linked, &linked, HashSet::new())
+            .await
+            .unwrap();
         assert_eq!(worktree.data["kind"], "worktree");
         assert!(worktree.data.get("branch").is_none());
         assert_eq!(worktree.data["commit"], section.data["commit"]);
@@ -892,8 +1011,97 @@ mod tests {
         let objects = project.join(".git/objects");
         fs::rename(&objects, root.join("synthetic-objects")).unwrap();
         fs::create_dir(&objects).unwrap();
-        let without_objects = capture_section(&nested, &project).await.unwrap();
+        let without_objects = capture_section(&nested, &project, HashSet::new())
+            .await
+            .unwrap();
         assert_eq!(without_objects.data, section.data);
+    }
+
+    #[tokio::test]
+    async fn capture_applies_exclusions_to_every_linked_metadata_path() {
+        const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let project = root.join("project");
+        let linked = root.join("linked");
+        repo(&project).await;
+        let common = project.join(".git");
+        register_linked_checkout(&common, &linked).await.unwrap();
+        let registration = common.join("worktrees/linked");
+        let loose = common.join("refs/heads/synthetic");
+        let packed = common.join("packed-refs");
+        fs::write(&loose, format!("{COMMIT}\n")).unwrap();
+        fs::write(&packed, format!("{COMMIT} refs/heads/synthetic\n")).unwrap();
+
+        let metadata = capture_section(&linked, &linked, HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(metadata.data["kind"], "worktree");
+        assert_eq!(metadata.data["branch"], "synthetic");
+        assert_eq!(metadata.data["commit"], COMMIT);
+        for excluded in [
+            linked.clone(),
+            linked.join(".git"),
+            project,
+            common.clone(),
+            common.join("worktrees"),
+            registration.clone(),
+            registration.join("gitdir"),
+            registration.join("commondir"),
+            registration.join("HEAD"),
+            registration.join("config.worktree"),
+            common.join("objects"),
+            common.join("config"),
+            common.join("refs"),
+            loose.clone(),
+        ] {
+            let ignored = [excluded.to_str().unwrap().into()].into();
+            assert!(
+                capture_section(&linked, &linked, ignored).await.is_none(),
+                "{excluded:?}"
+            );
+        }
+
+        fs::remove_file(&loose).unwrap();
+        let metadata = capture_section(&linked, &linked, HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(metadata.data["commit"], COMMIT);
+        let ignored = [packed.to_str().unwrap().into()].into();
+        assert!(capture_section(&linked, &linked, ignored).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn capture_keeps_an_approved_submodule_with_its_own_git_directory() {
+        const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let project = root.join("project");
+        let submodule = project.join("example");
+        repo(&project).await;
+        repo(&submodule).await;
+        git(
+            &project,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{COMMIT},example"),
+            ],
+        )
+        .await;
+        fs::write(submodule.join(".git/HEAD"), format!("{COMMIT}\n")).unwrap();
+
+        assert!(
+            capture_section(&submodule, &project, HashSet::new())
+                .await
+                .is_none()
+        );
+        let section = capture_section(&submodule, &submodule, HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(section.data["kind"], "checkout");
+        assert_eq!(section.data["commit"], COMMIT);
     }
 
     async fn register_linked_checkout(common: &Path, linked: &Path) -> std::io::Result<()> {

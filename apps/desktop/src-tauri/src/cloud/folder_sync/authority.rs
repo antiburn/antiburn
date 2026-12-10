@@ -5,8 +5,9 @@ use super::super::{
     auth::canonical_origin,
     engine::SharedEngine,
     folder_catalog::{verify_delivery_folders, verify_delivery_live_origins},
+    is_ignored,
 };
-use super::source_scan::{is_ignored, matches_open_store, matching_store};
+use super::source_scan::{matches_open_store, matching_store};
 use crate::store::{Store, read_repository_policy_generation};
 use antiburn_cloud_capture::{Candidate, CaptureSourceKind, MetadataSections, TransportError};
 use antiburn_cloud_sync::{
@@ -133,11 +134,13 @@ impl Authority for DesktopAuthority {
     fn capture_sections(&self, delivery: &Delivery, candidate: &Candidate) -> MetadataSections {
         #[cfg(unix)]
         if let Some(cwd) = candidate.admitted_project_path()
-            && let Some(root) = approved_checkout(&self.0, delivery, cwd)
+            && let Some((root, source)) = approved_checkout(&self.0, delivery, cwd)
             && let Some(section) = tauri::async_runtime::block_on(
-                super::super::repository_checkout::capture_section(cwd, &root),
+                super::super::repository_checkout::capture_section(cwd, root, source.ignored_paths),
             )
-            && approved_checkout(&self.0, delivery, cwd).as_ref() == Some(&root)
+            && approved_checkout(&self.0, delivery, cwd).is_some_and(|(current_root, current)| {
+                current_root == root && current.local_generation == source.local_generation
+            })
         {
             return MetadataSections::from([("antiburn.git-checkout".into(), section)]);
         }
@@ -304,11 +307,11 @@ fn owner(delivery: &Delivery) -> PolicyOwner {
 /// folder approval that covers it. Approval for a subfolder alone grants no
 /// checkout observation.
 #[cfg(unix)]
-fn approved_checkout(
+fn approved_checkout<'a>(
     app: &AppHandle,
-    delivery: &Delivery,
+    delivery: &'a Delivery,
     cwd: &Path,
-) -> Option<std::path::PathBuf> {
+) -> Option<(&'a Path, SourceProofs)> {
     use antiburn_cloud_sync::policy::ApprovalRule;
 
     let root = delivery
@@ -316,32 +319,40 @@ fn approved_checkout(
         .iter()
         .filter(|proof| proof.checkout_root && cwd.starts_with(&proof.path))
         .max_by_key(|proof| proof.path.components().count())?;
-    if !upload_allowed(app, delivery).ok()?
-        || !current_source(app, delivery)
-            .ok()?
-            .is_some_and(|proof| proof.cwd)
-    {
+    if !upload_allowed(app, delivery).ok()? {
         return None;
     }
-    let owner = owner(delivery);
+    let source = current_source(app, delivery).ok()??;
+    if !source.cwd {
+        return None;
+    }
     let store = app.state::<Store>();
+    let owner = owner(delivery);
     let mut connection = store.lock();
     let tx = connection.transaction().ok()?;
+    if read_repository_policy_generation(&tx).ok()? != source.local_generation {
+        return None;
+    }
     let saved = super::read_saved(&tx, &owner).ok()?;
     let policy = PolicyStore::load(&tx, &owner).ok()?;
-    policy.approvals.iter().find_map(|approval| {
+    let approved = policy.approvals.iter().any(|approval| {
         let ApprovalRule::OwnedCwd(folder_id) = &approval.rule else {
-            return None;
+            return false;
         };
-        let folder = saved.folders.get(folder_id)?;
-        (delivery.approval_ids.contains(&approval.id)
-            && folder.path == root.path
-            && folder
-                .directory_id
-                .as_ref()
-                .is_some_and(|id| id.as_str() == root.directory_id))
-        .then(|| root.path.clone())
-    })
+        delivery.approval_ids.contains(&approval.id)
+            && approval.workspace.owner == owner
+            && approval.workspace.id == delivery.identity.destination_id
+            && approval.workspace.membership_generation == delivery.membership_generation
+            && approval.source_scope == delivery.locator.source_scope_id
+            && saved.folders.get(folder_id).is_some_and(|folder| {
+                folder.path == root.path
+                    && folder
+                        .directory_id
+                        .as_ref()
+                        .is_some_and(|id| id.as_str() == root.directory_id)
+            })
+    });
+    approved.then_some((&root.path, source))
 }
 
 fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, TransportError> {
@@ -368,6 +379,8 @@ fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, Transpor
 
 struct SourceProofs {
     local_generation: u64,
+    #[cfg(unix)]
+    ignored_paths: std::collections::HashSet<String>,
     cwd: bool,
     live_origins: Vec<LiveOriginProof>,
 }
@@ -422,6 +435,8 @@ fn current_source(
     };
     let proofs = SourceProofs {
         local_generation: local.generation,
+        #[cfg(unix)]
+        ignored_paths: local.ignored_paths,
         cwd,
         live_origins,
     };

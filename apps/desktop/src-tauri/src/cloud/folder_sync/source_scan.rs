@@ -6,7 +6,7 @@ use super::{
     sources::{ProviderScan, RootDiscovery},
 };
 use crate::{
-    cloud::{Controller, work::BlockingWork},
+    cloud::{Controller, is_ignored, work::BlockingWork},
     store::{
         Store,
         cloud_capture::{RootScope, SourceKind, SourceSelection},
@@ -364,21 +364,6 @@ fn current_account(app: &AppHandle, generation: u64) -> bool {
         .account_generation
         .load(Ordering::Acquire)
         == generation
-}
-
-/// Apply the local path exclusions before reading a source or sending bytes.
-pub(super) fn is_ignored(path: &Path, ignored: &HashSet<String>) -> bool {
-    ignored.iter().any(|excluded| {
-        let excluded = Path::new(excluded);
-        #[cfg(windows)]
-        {
-            antiburn_cloud_sync::policy::historical_path_is_under(path, excluded)
-        }
-        #[cfg(not(windows))]
-        {
-            path.starts_with(excluded)
-        }
-    })
 }
 
 fn scope_id(owner: &PolicyOwner, source: &SourceSelection) -> Result<String, Error> {

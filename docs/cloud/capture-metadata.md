@@ -117,6 +117,11 @@ root must have a live folder approval for this delivery. A repository-origin
 approval can still qualify an inherited worktree for upload, but it does not
 qualify that worktree for this section.
 
+Desktop does not open Git metadata at an unapproved checkout. For an approved
+linked worktree, it checks the registration and backlink before reading shared
+config and refs. Local path exclusions apply to the working directory, its Git
+marker, and each metadata path, including paths in the common Git directory.
+
 Desktop reads detached `HEAD` or the exact loose or packed branch ref without
 following links or opening Git's object store. It checks the ref and checkout
 again before saving. Other ref layouts and failed checks leave the section
