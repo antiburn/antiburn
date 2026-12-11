@@ -100,13 +100,45 @@ impl ActivityScan {
     /// Hash one event and track its time separately. A timestamp correction
     /// changes the date evidence without creating a new event fingerprint.
     pub(crate) fn event(&mut self, timestamp: Option<i64>, fields: &[&[u8]]) {
-        self.has_events = true;
-        self.missing_time |= timestamp.is_none();
-        self.latest = self.latest.max(timestamp);
-        self.field(&(fields.len() as u64).to_le_bytes());
+        self.start_event(timestamp, fields.len());
         for field in fields {
             self.field(field);
         }
+    }
+
+    /// Hash the same logical JSON fields as `event_fields`, without allocating
+    /// a serialized payload. Count its bytes first for the existing hash format.
+    pub(crate) fn event_with_json_fields(
+        &mut self,
+        timestamp: Option<i64>,
+        fields: &[&[u8]],
+        value: &serde_json::Value,
+        names: &[&str],
+    ) -> Result<()> {
+        let values = selected_fields(value, names)?;
+        let mut length = 0_u64;
+        serde_json::to_writer(
+            PayloadWriter(|bytes: &[u8]| length += bytes.len() as u64),
+            &values,
+        )
+        .map_err(|_| crate::Error::InvalidSource)?;
+        self.start_event(timestamp, fields.len() + 1);
+        for field in fields {
+            self.field(field);
+        }
+        self.fingerprint.update(length.to_le_bytes());
+        serde_json::to_writer(
+            PayloadWriter(|bytes: &[u8]| self.fingerprint.update(bytes)),
+            &values,
+        )
+        .map_err(|_| crate::Error::InvalidSource)
+    }
+
+    fn start_event(&mut self, timestamp: Option<i64>, field_count: usize) {
+        self.has_events = true;
+        self.missing_time |= timestamp.is_none();
+        self.latest = self.latest.max(timestamp);
+        self.field(&(field_count as u64).to_le_bytes());
     }
 
     fn field(&mut self, value: &[u8]) {
@@ -138,7 +170,29 @@ impl ActivityScan {
 /// provider's event contract do not contribute to the fingerprint.
 #[cfg(any(unix, windows))]
 pub(crate) fn event_fields(value: &serde_json::Value, fields: &[&str]) -> Result<Vec<u8>> {
+    serde_json::to_vec(&selected_fields(value, fields)?).map_err(|_| crate::Error::InvalidSource)
+}
+
+#[cfg(any(unix, windows))]
+fn selected_fields<'a>(
+    value: &'a serde_json::Value,
+    fields: &[&str],
+) -> Result<Vec<Option<&'a serde_json::Value>>> {
     let value = value.as_object().ok_or(crate::Error::InvalidSource)?;
-    let fields: Vec<_> = fields.iter().map(|field| value.get(*field)).collect();
-    serde_json::to_vec(&fields).map_err(|_| crate::Error::InvalidSource)
+    Ok(fields.iter().map(|field| value.get(*field)).collect())
+}
+
+#[cfg(any(unix, windows))]
+struct PayloadWriter<F>(F);
+
+#[cfg(any(unix, windows))]
+impl<F: FnMut(&[u8])> std::io::Write for PayloadWriter<F> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        (self.0)(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }

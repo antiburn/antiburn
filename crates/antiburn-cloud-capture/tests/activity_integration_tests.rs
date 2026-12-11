@@ -1,8 +1,9 @@
 #![cfg(all(unix, feature = "cloud"))]
 
 use antiburn_cloud_capture::{
-    Candidate, CaptureSourceKind, Error, Limits, activity::ActivityEvidence, reopen_claude,
-    reopen_codex, reopen_cursor_cli, reopen_cursor_ide, reopen_opencode, reopen_pi,
+    Candidate, CaptureSourceKind, Error, Limits, PROJECT_RECORD_BYTES, ProjectSelection,
+    activity::ActivityEvidence, reopen_claude, reopen_codex, reopen_cursor_cli, reopen_cursor_ide,
+    reopen_opencode, reopen_pi,
 };
 use rusqlite::Connection;
 use std::fs;
@@ -287,6 +288,112 @@ fn opencode_activity_uses_message_owner_and_ignores_wal_and_extras() {
     let next = verified(&candidate);
     assert_eq!(next.0, first.0);
     assert_ne!(next.1, first.1);
+}
+
+#[test]
+fn opencode_large_parent_message_proves_activity_and_remains_exportable() {
+    let (directory, path) = materialize(CaptureSourceKind::OpenCodeSqliteV2);
+    let project = directory.path().canonicalize().unwrap().join("project");
+    let db = Connection::open(&path).unwrap();
+    let limits = Limits::default();
+    let parent = reopen_opencode(&path, "synthetic-opencode-parent", &limits).unwrap();
+    let child = reopen_opencode(&path, "synthetic-opencode-session", &limits).unwrap();
+    let child_activity = verified(&child);
+    let selection = ProjectSelection::new(vec![project.clone()]).unwrap();
+    assert!(selection.admit(&parent).unwrap().is_none());
+    db.execute(
+        "UPDATE session_v2 SET directory = ?1 WHERE id = 'synthetic-opencode-parent'",
+        [project.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE session_message
+         SET data = json_object('text', 'request'), time_created = ?1, time_updated = ?1
+         WHERE id = 'synthetic-parent-msg'",
+        [JANUARY_FIRST],
+    )
+    .unwrap();
+    let observed = verified(&parent);
+    db.execute(
+        "UPDATE session_message
+         SET data = json_set(data, '$.metadata.ignored', printf('%.*c', ?1, 'x'))
+         WHERE id = 'synthetic-parent-msg'",
+        [18 * 1024 * 1024],
+    )
+    .unwrap();
+    assert_eq!(verified(&parent), observed);
+    db.execute_batch(
+        "UPDATE session_message SET data = char(10) || json_set(data, '$.time.updated', 1)
+         WHERE id = 'synthetic-parent-msg';",
+    )
+    .unwrap();
+    assert_eq!(verified(&parent), observed);
+    assert_eq!(verified(&child), child_activity);
+    assert!(parent.opencode_content_digest(&limits, &selection).is_ok());
+
+    let small_limits = Limits {
+        source_bytes: PROJECT_RECORD_BYTES as u64,
+        ..limits.clone()
+    };
+    assert!(matches!(
+        parent.activity_evidence(&small_limits),
+        Err(Error::Limit)
+    ));
+    db.execute_batch(
+        "UPDATE session_message SET time_updated = time_updated + 1
+         WHERE id = 'synthetic-parent-msg';",
+    )
+    .unwrap();
+    assert_eq!(verified(&parent), (JANUARY_FIRST + 1, observed.1.clone()));
+    db.execute_batch(
+        "UPDATE session_message SET data = json_set(data, '$.text', 'new request')
+         WHERE id = 'synthetic-parent-msg';",
+    )
+    .unwrap();
+    assert_ne!(verified(&parent).1, observed.1);
+    db.execute_batch(
+        r#"UPDATE session_message SET data = replace(data, '"new request"', '"\uD800"')
+         WHERE id = 'synthetic-parent-msg';"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        parent.activity_evidence(&limits),
+        Err(Error::InvalidSource)
+    ));
+    db.execute(
+        r#"UPDATE session_message
+           SET data = '{"text":"' || CAST(x'ff' AS TEXT) || printf('%.*c', ?1, 'x') || '"}'
+           WHERE id = 'synthetic-parent-msg'"#,
+        [PROJECT_RECORD_BYTES],
+    )
+    .unwrap();
+    assert!(matches!(
+        parent.activity_evidence(&limits),
+        Err(Error::InvalidSource)
+    ));
+    db.execute(
+        "UPDATE session_message
+         SET data = json_object('text', printf('%.*c', ?1, 'x'))
+         WHERE id = 'synthetic-parent-msg'",
+        [21 * 1024 * 1024],
+    )
+    .unwrap();
+    assert!(matches!(
+        parent.activity_evidence(&limits),
+        Err(Error::Limit)
+    ));
+    db.execute(
+        r#"UPDATE session_message
+           SET data = '{"metadata":[' || replace(printf('%.*c', 32769, 'x'), 'x', '0,') ||
+                      '0],"text":"' || printf('%.*c', ?1, 'x') || '"}'
+           WHERE id = 'synthetic-parent-msg'"#,
+        [PROJECT_RECORD_BYTES],
+    )
+    .unwrap();
+    assert!(matches!(
+        parent.activity_evidence(&limits),
+        Err(Error::Limit)
+    ));
 }
 
 #[test]
