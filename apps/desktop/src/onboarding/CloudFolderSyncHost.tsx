@@ -479,7 +479,7 @@ export function CloudFolderSyncHost({
       {reason && (
         <span role="status">
           {!settings && availability === "device-access"
-            ? "Use Back to return to the sync introduction. Finish onboarding locally, then update device access in Settings > Sessions."
+            ? "If Back returns you to account setup, select Back again. On the sync introduction, select Use locally for now, then update device access in Settings > Sessions."
             : reason}
         </span>
       )}

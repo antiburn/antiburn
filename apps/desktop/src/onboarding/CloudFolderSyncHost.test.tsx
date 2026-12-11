@@ -864,6 +864,25 @@ it("allows capture recovery with the same draft and keeps Back free of upload co
   expect(folderSync.save).not.toHaveBeenCalled()
 })
 
+it("shows how to leave folder setup when device access needs an update", async () => {
+  const { port, folderSync, publish } = fixture()
+  const onBack = vi.fn()
+  publish({ availability: "device-access" })
+  render(<CloudOnboarding port={port} analytics={false} onBack={onBack} onComplete={vi.fn()} />)
+
+  expect(
+    await screen.findByText(
+      "If Back returns you to account setup, select Back again. On the sync introduction, select Use locally for now, then update device access in Settings > Sessions.",
+    ),
+  ).toBeVisible()
+  fireEvent.click(screen.getByRole("button", { name: "Back" }))
+  expect(await screen.findByRole("button", { name: "Continue to folders" })).toBeEnabled()
+  expect(onBack).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole("button", { name: "Back" }))
+  expect(onBack).toHaveBeenCalledOnce()
+  expect(folderSync.save).not.toHaveBeenCalled()
+})
+
 it("keeps committed folder choices if the status refresh fails and an older read finishes", async () => {
   const { port, folderSync, publish } = fixture()
   render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
