@@ -303,6 +303,7 @@ const countScope = "Local sessions from the last 30 days. Collapsed folders incl
 
 type FolderListProps = {
   catalog: FolderSyncInputs
+  preserveRemovalPosition: boolean
   primaryByWorktree: ReadonlyMap<string, string>
   addFolderControl: RefObject<HTMLButtonElement | null>
   children: ReactNode
@@ -310,6 +311,7 @@ type FolderListProps = {
 type ScrollAnchor = {
   viewport: Element
   rows: readonly { element: HTMLElement; top: number }[]
+  removalScrollTop?: number
   focused?: { element: Element; folderId: string; parentId: string | null } | undefined
 }
 
@@ -395,13 +397,14 @@ function FolderAccessActions({
   )
 }
 
-/** Keep a visible row at the same height when a catalog page changes the list. */
+/** Keep a visible row in place across catalog updates and onboarding removals. */
 class FolderList extends Component<FolderListProps, object, ScrollAnchor | null> {
   private list: HTMLDivElement | null = null
 
   getSnapshotBeforeUpdate(previous: FolderListProps): ScrollAnchor | null {
     const list = this.list
-    if (!list || previous.catalog === this.props.catalog) return null
+    const removing = this.props.preserveRemovalPosition && !previous.preserveRemovalPosition
+    if (!list || (!removing && previous.catalog === this.props.catalog)) return null
     let viewport = list.parentElement
     while (viewport && !/auto|scroll/.test(getComputedStyle(viewport).overflowY))
       viewport = viewport.parentElement
@@ -411,12 +414,20 @@ class FolderList extends Component<FolderListProps, object, ScrollAnchor | null>
       top: 0,
       bottom: window.innerHeight,
     }
-    const rows = [...list.querySelectorAll<HTMLElement>("[data-folder-id]")].filter(
+    const rows = [...list.querySelectorAll<HTMLElement>("[data-folder-id]")].flatMap(
       (element) => {
         const rect = element.getBoundingClientRect()
-        return rect.bottom > top && rect.top < bottom
+        if (
+          rect.bottom <= top ||
+          rect.top >= bottom ||
+          (removing && (rect.height === 0 || element.closest("[inert]")))
+        )
+          return []
+        return [{ element, top: rect.top - (removing ? top : 0) }]
       },
     )
+    if (removing) return { viewport: scroller, rows, removalScrollTop: scroller.scrollTop }
+
     // Menus can move focus into a portal. Their trigger still belongs to the row.
     const control = list.contains(document.activeElement)
       ? document.activeElement
@@ -435,14 +446,29 @@ class FolderList extends Component<FolderListProps, object, ScrollAnchor | null>
             }
           : undefined,
       rows: [
-        ...rows.filter((row) => row === focused),
-        ...rows.filter((row) => row !== focused),
-      ].map((element) => ({ element, top: element.getBoundingClientRect().top })),
+        ...rows.filter(({ element }) => element === focused),
+        ...rows.filter(({ element }) => element !== focused),
+      ],
     }
   }
 
   componentDidUpdate(_previous: FolderListProps, _state: object, anchor: ScrollAnchor | null) {
     if (!anchor) return
+    if (anchor.removalScrollTop !== undefined) {
+      const row = anchor.rows.find(
+        ({ element }) => element.isConnected && !element.closest("[inert]"),
+      )
+      if (anchor.removalScrollTop === 0 || !row) {
+        anchor.viewport.scrollTop = anchor.removalScrollTop
+      } else {
+        const top =
+          anchor.viewport === document.scrollingElement
+            ? 0
+            : anchor.viewport.getBoundingClientRect().top
+        anchor.viewport.scrollTop += row.element.getBoundingClientRect().top - top - row.top
+      }
+      return
+    }
     const row = anchor.rows.find(({ element }) => element.isConnected)
     if (row) anchor.viewport.scrollTop += row.element.getBoundingClientRect().top - row.top
     const focused = anchor.focused
@@ -577,6 +603,7 @@ type Pending =
     }
 type FocusRequest =
   | { kind: "row"; id: string; reveal: boolean }
+  | { kind: "removal"; id: string | null }
   | { kind: "workspace"; id: string }
   | { kind: "element"; element: HTMLElement | null }
   | { kind: "picker"; element: HTMLElement }
@@ -781,11 +808,14 @@ export function CloudFolderSyncStep({
     restoreOpener()
     if (!settings) setFocusRequest({ kind: "start" })
   }
-  function focusRow(next: FolderSyncDraft, id: string, reveal = true, catalog = inputs) {
+  function folderFocusId(next: FolderSyncDraft, id: string, catalog: FolderSyncInputs) {
     const blockedBy = getFolderSyncMembership(catalog, next, id).blockedBy
-    const targetId =
-      blockedBy && getFolderSyncMembership(catalog, next, blockedBy).covered ? blockedBy : id
-    setFocusRequest({ kind: "row", id: targetId, reveal })
+    return blockedBy && getFolderSyncMembership(catalog, next, blockedBy).covered
+      ? blockedBy
+      : id
+  }
+  function focusRow(next: FolderSyncDraft, id: string, reveal = true, catalog = inputs) {
+    setFocusRequest({ kind: "row", id: folderFocusId(next, id, catalog), reveal })
   }
   async function requestAccess(
     next: FolderSyncDraft,
@@ -998,14 +1028,20 @@ export function CloudFolderSyncStep({
       if (accessError && !getFolderSyncMembership(catalog, next, accessError.id).covered)
         setAccessError(null)
       setPending(null)
-      if (choice === "keep" && removal.immediateChildren.length)
-        focusRow(next, removal.immediateChildren[0]!.folderId)
-      else if (
+      let preferredId = choice === "keep" ? removal.immediateChildren[0]?.folderId : undefined
+      if (
+        !preferredId &&
         membership.rootId !== folder.id &&
         folder.parentId &&
         getFolderSyncMembership(inputs, next, folder.parentId).covered
       )
-        focusRow(next, folder.parentId)
+        preferredId = folder.parentId
+      if (!settings)
+        setFocusRequest({
+          kind: "removal",
+          id: preferredId ? folderFocusId(next, preferredId, inputs) : null,
+        })
+      else if (preferredId) focusRow(next, preferredId)
       else setFocusRequest({ kind: "add" })
       const count = removal.includedCount - 1
       const subfolders = `${count} ${count === 1 ? "subfolder" : "subfolders"}`
@@ -1260,6 +1296,7 @@ export function CloudFolderSyncStep({
   const list = (
     <FolderList
       catalog={inputs}
+      preserveRemovalPosition={focusRequest?.kind === "removal"}
       primaryByWorktree={primaryByWorktree}
       addFolderControl={addButton}
     >
@@ -1745,9 +1782,9 @@ export function CloudFolderSyncStep({
           )
             return
           setFocusRequest(null)
-          const primaryId = "id" in request ? primaryByWorktree.get(request.id) : undefined
-          const row =
-            "id" in request ? document.getElementById(rowId(primaryId ?? request.id)) : null
+          const id = "id" in request ? request.id : null
+          const primaryId = id ? primaryByWorktree.get(id) : undefined
+          const row = id ? document.getElementById(rowId(primaryId ?? id)) : null
           let target: HTMLElement | null = addButton.current
           if (request.kind === "start") target = startButton.current
           else if (request.kind === "element")
@@ -1776,6 +1813,22 @@ export function CloudFolderSyncStep({
           else if (request.kind === "row") {
             target = closedFolderControl(row) ?? row ?? addButton.current
             if (request.reveal) target?.scrollIntoView?.({ block: "nearest" })
+          } else if (request.kind === "removal" && request.id && viewport.current) {
+            const bounds = viewport.current.getBoundingClientRect()
+            const preferred = closedFolderControl(row) ?? row
+            const fits = (element: HTMLElement) => {
+              if (element.closest("[inert]")) return false
+              const rect = element.getBoundingClientRect()
+              return rect.height > 0 && rect.top >= bounds.top && rect.bottom <= bounds.bottom
+            }
+            if (preferred && fits(preferred)) {
+              target = preferred
+            } else {
+              const addedRows = viewport.current.querySelectorAll<HTMLElement>(
+                '[data-folder-id][tabindex="-1"]',
+              )
+              target = [...addedRows].find(fits) ?? addButton.current
+            }
           } else if (request.kind === "ordinary") {
             const bounds = viewport.current?.getBoundingClientRect()
             const fits = (element: HTMLElement) => {

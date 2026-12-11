@@ -597,7 +597,14 @@ it("requires confirmation for inherited changes and can retain the entire branch
   fireEvent.click(screen.getByRole("button", { name: "Remove Studio" }))
   const removal = screen.getByRole("dialog", { name: "Remove Studio?" })
   expect(within(removal).getByText("Campaigns")).toBeVisible()
+  const bounds = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect")
+  bounds.mockImplementation(function (this: HTMLElement) {
+    if (this.classList.contains("folder-sync-viewport")) return new DOMRect(0, 0, 400, 200)
+    if (this.id === "folder-sync-row-brand") return new DOMRect(0, 4, 400, 44)
+    return new DOMRect()
+  })
   fireEvent.click(within(removal).getByRole("button", { name: "Keep all subfolders" }))
+  bounds.mockRestore()
   expect(screen.getByRole("button", { name: "Workspace for Brand, Personal" })).toBeVisible()
   expect(
     screen.getByRole("button", { name: "Workspace for Campaigns, Studio Team" }),
