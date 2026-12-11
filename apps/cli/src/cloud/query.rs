@@ -252,6 +252,12 @@ struct NativeSessionUsage {
     coverage: String,
     input_tokens: Option<String>,
     output_tokens: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    reasoning_tokens: Option<Option<String>>,
     cache_read_tokens: Option<String>,
     cache_write_tokens: Option<String>,
     total_tokens: Option<String>,

@@ -1980,6 +1980,7 @@ fn flat_reads_keep_public_metadata_and_omit_unknown_nested_fields() {
         "coverage_reasons":["unknown_request"],"input_total":"0","output_reasoning":null,
         "native_session":{
             "coverage":"partial","input_tokens":null,"output_tokens":null,
+            "reasoning_tokens":"2",
             "cache_read_tokens":null,"cache_write_tokens":null,"total_tokens":"9007199254740999"
         }
     });
