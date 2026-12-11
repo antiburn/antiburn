@@ -28,6 +28,108 @@ fn editor_availability_preserves_access_reasons_without_capture() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_title_home_needs_a_scope_without_previous_approvals() {
+    use antiburn_cloud_capture::title::CodexTitleHome;
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let queue = open_queue(root.join("sync.sqlite3")).await.unwrap();
+    let owner = PolicyOwner {
+        issuer: "https://auth.example.test".into(),
+        resource: "https://api.example.test".into(),
+        account_id: "account".into(),
+    };
+    let workspace = Workspace {
+        owner: owner.clone(),
+        id: "personal".into(),
+        membership_generation: None,
+    };
+    let scope = "codex-store".to_owned();
+    let save = |revision, folder_ids: &[&str], codex_title_homes| {
+        let mut review = FolderReview {
+            expected_revision: revision,
+            policy_revision: revision,
+            selection: Selection::default(),
+            folders: BTreeMap::new(),
+            choices: BTreeMap::new(),
+            authority: SaveAuthority {
+                workspaces: [workspace.clone()].into(),
+                ..SaveAuthority::default()
+            },
+            codex_title_homes,
+            onboarding: None,
+        };
+        for &folder_id in folder_ids {
+            let id = folder_id.to_owned();
+            review.selection.roots.push(selection::Root {
+                folder_id: id.clone(),
+                workspace_id: workspace.id.clone(),
+            });
+            review.selection.reviewed_ids.insert(id.clone());
+            review.folders.insert(
+                id.clone(),
+                SavedFolder {
+                    path: root.join(folder_id),
+                    directory_id: Some(id.clone()),
+                },
+            );
+            review.choices.insert(
+                id.clone(),
+                FolderChoice {
+                    id: id.clone(),
+                    parent: None,
+                    decision: FolderDecision::Approved {
+                        workspace: workspace.clone(),
+                        source_scopes: [scope.clone()].into(),
+                        inherited: false,
+                        routes: FolderRoutes::Full { origin: None },
+                    },
+                },
+            );
+            review.authority.folder_scopes.insert((id, scope.clone()));
+        }
+        let account = owner.clone();
+        queue.write(move |tx| review.commit(tx, &account, 1_800_000_000_000 + revision))
+    };
+
+    save(0, &["first"], BTreeMap::new()).await.unwrap().unwrap();
+    let (first_policy, _) = load(&queue, &owner).await.unwrap();
+    let sessions = root.join("codex/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let metadata = sessions.metadata().unwrap();
+    let home = CodexTitleHome::admit(&sessions, (metadata.dev(), metadata.ino())).unwrap();
+    let title_homes = BTreeMap::from([(scope.clone(), home)]);
+
+    save(1, &["first", "second"], title_homes.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let (policy, saved) = load(&queue, &owner).await.unwrap();
+    assert!(policy.approvals.iter().any(|entry| {
+        entry.id == first_policy.approvals[0].id && entry.folders.contains("first")
+    }));
+    assert!(
+        policy
+            .approvals
+            .iter()
+            .any(|entry| entry.folders.contains("second"))
+    );
+    assert!(saved.codex_title_homes.is_empty());
+
+    save(2, &[], BTreeMap::new()).await.unwrap().unwrap();
+    let (policy, _) = load(&queue, &owner).await.unwrap();
+    assert!(policy.approvals.is_empty());
+    save(3, &["second"], title_homes.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, saved) = load(&queue, &owner).await.unwrap();
+    assert_eq!(saved.codex_title_homes, title_homes);
+}
+
 #[test]
 fn workspace_checks_keep_the_latest_verified_membership() {
     let owner = PolicyOwner {

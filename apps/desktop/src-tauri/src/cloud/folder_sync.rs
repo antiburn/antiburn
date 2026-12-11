@@ -639,6 +639,7 @@ impl FolderReview {
         {
             return Ok(None);
         }
+        let previous = PolicyStore::load(transaction, owner)?;
         let paths = self
             .folders
             .iter()
@@ -661,8 +662,14 @@ impl FolderReview {
         saved
             .codex_title_homes
             .retain(|scope, _| approved_scopes.contains(scope.as_str()));
+        // A scope-wide proof must not grant title access to an older approval.
         for (scope, home) in self.codex_title_homes {
-            if approved_scopes.contains(scope.as_str()) {
+            if approved_scopes.contains(scope.as_str())
+                && !previous
+                    .approvals
+                    .iter()
+                    .any(|approval| approval.source_scope == scope)
+            {
                 saved.codex_title_homes.entry(scope).or_insert(home);
             }
         }
