@@ -1,6 +1,6 @@
 //! Bounded observations of titles stored outside the captured native stream.
 
-use crate::{MetadataEvidence, MetadataObservation, MetadataProducer, MetadataSection};
+use crate::{MetadataEvidence, MetadataObservation, MetadataSection};
 
 /// The map key and schema for the Desktop session title section.
 pub const SECTION_KEY: &str = "antiburn.session-title.v1";
@@ -61,7 +61,7 @@ pub fn fingerprint<'a>(section: &'a MetadataSection, native_session_id: &str) ->
 mod sources {
     use super::*;
     use crate::{
-        Candidate, Error, Limits, Result,
+        Candidate, Error, Limits, MetadataProducer, Result,
         directory::Directory,
         discovery::CandidateSource,
         header_file::{HeaderFileSource, parse_object},
