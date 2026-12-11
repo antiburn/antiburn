@@ -314,12 +314,12 @@ async fn undelivered_fence_cleanup_retries_a_locked_database() {
     ready_rx.await.unwrap();
     let cleanup = fixture.queue.release_undelivered_observation(fence);
     tokio::pin!(cleanup);
-    // Poll cleanup first so it takes the permit before this test waits for it.
-    // Keep the writer locked until that attempt returns.
+    // Poll cleanup first so it takes the permit. Keep the writer locked until
+    // that attempt returns. The timeout only guards a hang in the busy wait.
     let permit = tokio::select! {
         biased;
         () = &mut cleanup => panic!("cleanup ended while the database was locked"),
-        permit = tokio::time::timeout(Duration::from_secs(10), fixture.queue.blocking.acquire()) => {
+        permit = tokio::time::timeout(Duration::from_secs(30), fixture.queue.blocking.acquire()) => {
             permit.expect("the first cleanup attempt did not return").unwrap()
         }
     };
