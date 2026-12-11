@@ -424,6 +424,8 @@ impl<T: TransportFactory> Runtime<T> {
             .spawn(move || {
                 let _enter = handle.enter();
                 let result = worker.step(work);
+                // Release the lane's owner reference before shutdown can finish.
+                drop(worker);
                 let _ = send.send(result);
             })
             .map_err(|_| RuntimeError::WorkerStopped)?;
