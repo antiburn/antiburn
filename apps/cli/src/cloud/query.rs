@@ -15,6 +15,16 @@ use crate::{
 use super::{CloudClient, Endpoint, MAX_PAGE_BYTES, members, read_body};
 
 impl SessionFilters {
+    pub(crate) fn needs_workspace(&self) -> bool {
+        self.repo.is_some()
+            || self.pr.is_some()
+            || self.parent_session_id.is_some()
+            || self.summary
+            || self.author_id.is_some()
+            || self.author_name.is_some()
+            || self.author_email.is_some()
+    }
+
     /// Keep URL and JSON selector names in step with the continuation flags.
     pub(crate) fn selectors(&self) -> [(&'static str, Option<&str>); 11] {
         [
@@ -32,23 +42,13 @@ impl SessionFilters {
         ]
     }
 
-    pub(super) fn requires_flat(&self) -> bool {
-        self.selectors()[2..]
-            .iter()
-            .any(|(_, value)| value.is_some())
-            || self.parent_session_id.is_some()
-    }
-
     pub(crate) fn uses_cloud(&self) -> bool {
-        self.author_id.is_some()
-            || self.author_name.is_some()
-            || self.author_email.is_some()
-            || self.selectors().iter().any(|(_, value)| value.is_some())
-            || self.parent_session_id.is_some()
+        self.needs_workspace() || self.selectors().iter().any(|(_, value)| value.is_some())
     }
 
     pub(super) async fn resolve_author(
         &self,
+        client: &CloudClient,
         config: &Config,
         workspace: Uuid,
     ) -> Result<Option<Uuid>, String> {
@@ -57,6 +57,7 @@ impl SessionFilters {
         }
         if self.author_name.is_some() || self.author_email.is_some() {
             return members::resolve_author(
+                client,
                 config,
                 workspace,
                 self.author_name.as_deref(),
@@ -142,6 +143,12 @@ pub(crate) struct CloudSession {
         deserialize_with = "read_present"
     )]
     started_at: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    ended_at: Option<Option<String>>,
     activity_started_at: Option<String>,
     activity_ended_at: Option<String>,
     #[serde(
@@ -151,6 +158,8 @@ pub(crate) struct CloudSession {
         deserialize_with = "read_present"
     )]
     text_match: Option<Option<TextMatch>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matched_event: Option<super::evidence::Event>,
     #[serde(flatten)]
     metadata: SessionMetadata,
 }
@@ -178,6 +187,8 @@ struct SessionMetadata {
     usage: Option<PublicationUsage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cost: Option<PublicationEstimate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_models: Option<ObservedModels>,
     #[serde(skip_serializing_if = "Option::is_none")]
     relationships: Option<PublicationRelationships>,
 }
@@ -211,8 +222,26 @@ struct PullRequestLink {
 struct PublicationUsage {
     scope: String,
     coverage: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    coverage_reasons: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    input_total: Option<Option<String>>,
     input_uncached: Option<String>,
     output: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    output_reasoning: Option<Option<String>>,
     cache_read: Option<String>,
     cache_write: Option<String>,
     native_session: Option<NativeSessionUsage>,
@@ -223,6 +252,12 @@ struct NativeSessionUsage {
     coverage: String,
     input_tokens: Option<String>,
     output_tokens: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    reasoning_tokens: Option<Option<String>>,
     cache_read_tokens: Option<String>,
     cache_write_tokens: Option<String>,
     total_tokens: Option<String>,
@@ -238,6 +273,18 @@ struct PublicationEstimate {
     price_version: String,
     price_source: String,
     price_effective_on: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ObservedModels {
+    items: Vec<ObservedModel>,
+    truncated: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ObservedModel {
+    provider: Option<String>,
+    model: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -262,6 +309,9 @@ impl CloudSession {
     }
 
     pub(crate) fn evidence_target(&self) -> Option<(&str, Option<&str>, Option<&str>)> {
+        if let Some(event) = &self.matched_event {
+            return Some(("part", Some(&event.message_id), Some(&event.part_id)));
+        }
         let target = self.text_match.as_ref()?.as_ref()?.target.as_ref()?;
         Some((
             &target.kind,
@@ -279,7 +329,7 @@ pub(crate) struct Page {
     pub next_cursor: Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub previous_cursor: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", alias = "total_count")]
     pub total: Option<String>,
 }
 
@@ -293,9 +343,170 @@ pub(super) struct SessionPage {
     pub author_filter_applied: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rank_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_incomplete: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_coverage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_coverage: Option<EventCoverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<SelectionSummary>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct EventCoverage {
+    missing_index: bool,
+    legacy_index: bool,
+    missing_event_time: bool,
+    unknown_outcome: bool,
+}
+
+/// Optional non-cost totals for the matched population before pagination.
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum SelectionSummary {
+    Complete(Box<SelectionTotals>),
+    LimitExceeded { limit: u32 },
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct SelectionTotals {
+    sessions: String,
+    recorded_authors: Option<String>,
+    sessions_with_usage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sessions_with_complete_usage: Option<String>,
+    sessions_missing_index: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_scope: Option<TokenScope>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    input_total: Option<Option<String>>,
+    input_uncached: Option<String>,
+    output: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_present"
+    )]
+    output_reasoning: Option<Option<String>>,
+    cache_read: Option<String>,
+    cache_write: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    events: Option<EventTotals>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TokenScope {
+    WholePublications,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum EventTotals {
+    Complete {
+        matched_events: String,
+        unknown_outcomes: String,
+    },
+    LimitExceeded {
+        limit: u32,
+    },
+}
+
+impl SelectionSummary {
+    pub(crate) fn write_text(&self, text: &mut String) {
+        match self {
+            Self::Complete(totals) => {
+                let _ = writeln!(
+                    text,
+                    "Matched sessions: {}. Sessions with known usage: {}. Sessions missing an index: {}.",
+                    safe_text(&totals.sessions),
+                    safe_text(&totals.sessions_with_usage),
+                    safe_text(&totals.sessions_missing_index)
+                );
+                if let Some(authors) = &totals.recorded_authors {
+                    let _ = writeln!(text, "Recorded authors: {}.", safe_text(authors));
+                }
+                if let Some(complete) = &totals.sessions_with_complete_usage {
+                    let _ = writeln!(
+                        text,
+                        "Sessions with complete usage: {}.",
+                        safe_text(complete)
+                    );
+                }
+                let _ = writeln!(
+                    text,
+                    "Token counts: uncached input {}, output {}, cache read {}, cache write {}.",
+                    safe_text(totals.input_uncached.as_deref().unwrap_or("unknown")),
+                    safe_text(totals.output.as_deref().unwrap_or("unknown")),
+                    safe_text(totals.cache_read.as_deref().unwrap_or("unknown")),
+                    safe_text(totals.cache_write.as_deref().unwrap_or("unknown")),
+                );
+                match &totals.events {
+                    Some(EventTotals::Complete {
+                        matched_events,
+                        unknown_outcomes,
+                    }) => {
+                        let _ = writeln!(
+                            text,
+                            "Matched events: {}. Events with unknown outcomes: {}.",
+                            safe_text(matched_events),
+                            safe_text(unknown_outcomes),
+                        );
+                    }
+                    Some(EventTotals::LimitExceeded { limit }) => {
+                        let _ = writeln!(
+                            text,
+                            "Event totals unavailable for more than {limit} events. Narrow the filters."
+                        );
+                    }
+                    None => {}
+                }
+            }
+            Self::LimitExceeded { limit } => {
+                let _ = writeln!(
+                    text,
+                    "Totals unavailable for more than {limit} matches. Narrow the filters."
+                );
+            }
+        }
+    }
 }
 
 impl SessionPage {
+    pub(super) fn validate_catalog(&self, filters: &SessionFilters) -> Result<(), String> {
+        if (filters.repo.is_some() || filters.pr.is_some())
+            && self.catalog_coverage.as_deref() != Some("current")
+        {
+            return Err(super::CATALOG_UNAVAILABLE.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_event_filters(&self, filters: &SessionFilters) -> Result<(), String> {
+        let requested = filters.tool.is_some()
+            || filters.outcome.is_some()
+            || filters.event_from.is_some()
+            || filters.event_before.is_some();
+        if requested && self.event_coverage.is_none() {
+            return Err(
+                "session_query_unavailable: Cloud did not confirm the event filters".into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_summary(&self, requested: bool) -> Result<(), String> {
+        if requested && self.summary.is_none() {
+            return Err("summary_unavailable: Cloud did not return the requested totals".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_author(&self, author: Option<Uuid>) -> Result<(), String> {
         if let Some(author) = author
             && (self.author_filter_applied != Some(true)
@@ -357,7 +568,12 @@ impl SessionPage {
 impl CloudSession {
     fn valid(&self, legacy: bool) -> bool {
         let fields_present = if legacy {
-            self.source_key.is_some() && self.text_match.is_some()
+            self.source_key.is_some()
+                && self.text_match.as_ref().is_some_and(|value| {
+                    value
+                        .as_ref()
+                        .is_none_or(|hit| hit.field.is_some() && hit.turn_ref.is_some())
+                })
         } else {
             self.started_at.is_some()
         };
@@ -370,6 +586,7 @@ impl CloudSession {
             })
             && [
                 self.started_at.as_ref().and_then(|value| value.as_deref()),
+                self.ended_at.as_ref().and_then(|value| value.as_deref()),
                 self.activity_started_at.as_deref(),
                 self.activity_ended_at.as_deref(),
             ]
@@ -385,7 +602,10 @@ pub(crate) async fn list(args: ListArgs, config: &Config) -> Result<String, Stri
         .await?
         .ok_or(super::SIGNED_OUT)?;
     let limit = args.limit.unwrap_or(config.search_limit);
-    let author = args.filters.resolve_author(config, args.workspace).await?;
+    let author = args
+        .filters
+        .resolve_author(&client, config, args.workspace)
+        .await?;
     let mut url = client.origin.clone();
     url.set_path(&format!("/v1/workspaces/{}/sessions", args.workspace));
     {
@@ -395,10 +615,16 @@ pub(crate) async fn list(args: ListArgs, config: &Config) -> Result<String, Stri
             .append_pair("limit", &limit.to_string());
         query.extend_pairs(args.filters.fields(author));
         query.extend_pairs(page_fields(&args.page));
+        if args.filters.summary {
+            query.append_pair("summary", "true");
+        }
     }
     let bytes = read_body(client.get(url), MAX_PAGE_BYTES, Endpoint::Search).await?;
     let page = SessionPage::decode(&bytes, args.workspace, limit, false)?;
     page.validate_author(author)?;
+    page.validate_catalog(&args.filters)?;
+    page.validate_event_filters(&args.filters)?;
+    page.validate_summary(args.filters.summary)?;
     if args.json {
         return serde_json::to_string(&page)
             .map(|body| format!("{body}\n"))
@@ -420,6 +646,12 @@ pub(crate) async fn list(args: ListArgs, config: &Config) -> Result<String, Stri
             row.session_id,
             row.revision,
         );
+    }
+    if let Some(summary) = &page.summary {
+        summary.write_text(&mut text);
+    }
+    if page.index_incomplete == Some(true) {
+        text.push_str("Some matching sessions lack a current search index.\n");
     }
     for (flag, cursor) in [
         ("--after", page.page.next_cursor),

@@ -13,6 +13,7 @@ use crate::{
 };
 
 mod combined;
+pub(crate) mod costs;
 mod device;
 pub(crate) mod evidence;
 pub(crate) mod members;
@@ -114,6 +115,16 @@ impl CloudClient {
         request
             .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
             .header(reqwest::header::ACCEPT, "application/json")
+    }
+
+    /// A second broker read must resolve to the same signed-in account and service.
+    fn verify_connection(&self, current: &Self) -> Result<(), String> {
+        if self.origin != current.origin
+            || self.personal_workspace_id != current.personal_workspace_id
+        {
+            return Err("the Cloud connection changed; retry the command".into());
+        }
+        Ok(())
     }
 
     fn get(&self, url: Url) -> RequestBuilder {
@@ -221,6 +232,9 @@ enum Endpoint {
     Workspaces,
 }
 
+const CATALOG_UNAVAILABLE: &str =
+    "catalog_unavailable: Cloud could not confirm repository access; try again";
+
 /// Read only the expected success body. Never put response details in diagnostics.
 async fn read_body(
     request: RequestBuilder,
@@ -248,6 +262,15 @@ async fn checked_body(
 ) -> Result<Vec<u8>, String> {
     let status = response.status();
     if status != StatusCode::OK {
+        if status == StatusCode::SERVICE_UNAVAILABLE && matches!(endpoint, Endpoint::Search) {
+            return Err(
+                if error_code(response).await.as_deref() == Some("catalog_unavailable") {
+                    CATALOG_UNAVAILABLE.into()
+                } else {
+                    "service_unavailable: Cloud is unavailable; try again".into()
+                },
+            );
+        }
         if status == StatusCode::BAD_REQUEST && matches!(endpoint, Endpoint::Evidence) {
             let code = error_code(response).await;
             return Err(bad_document_query(endpoint, code.as_deref()).into());

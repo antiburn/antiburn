@@ -93,6 +93,7 @@ pub(crate) async fn list(args: MembersArgs, config: &Config) -> Result<String, S
 
 /// Resolve one exact selector. A prefix page alone cannot prove that a name is unique.
 pub(super) async fn resolve_author(
+    prior: &CloudClient,
     config: &Config,
     workspace: Uuid,
     name: Option<&str>,
@@ -101,6 +102,7 @@ pub(super) async fn resolve_author(
     let client = CloudClient::connect_for(config, ReadScope::Members)
         .await?
         .ok_or(super::SIGNED_OUT)?;
+    prior.verify_connection(&client)?;
     let exact_name = name.map(|name| name.trim().to_lowercase());
     let mut matched = None;
     let mut after = None;

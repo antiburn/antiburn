@@ -94,10 +94,10 @@ struct Events {
     items: Vec<Event>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Event {
-    message_id: String,
-    part_id: String,
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct Event {
+    pub(super) message_id: String,
+    pub(super) part_id: String,
     tool: Option<String>,
     operation: Option<String>,
     outcome: String,

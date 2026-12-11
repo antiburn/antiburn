@@ -13,14 +13,14 @@ use crate::{
 use super::{
     CloudClient, Endpoint, MAX_PAGE_BYTES, checked_body,
     combined::{self, LocalReference, MatchedPage},
+    device::ReadScope,
+    error_code,
     query::SessionPage,
     send,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-
-const MAX_QUERY_BYTES: usize = 200;
 
 /// One Cloud session search. The limit is the resolved page size for both sources.
 pub(crate) struct SearchRequest<'a> {
@@ -78,6 +78,9 @@ fn flat_query(request: &SearchRequest<'_>, author: Option<Uuid>) -> Value {
     if let Some(sort) = &request.page.sort {
         body.insert("sort".into(), json!(sort));
     }
+    if request.filters.summary {
+        body.insert("summary".into(), json!(true));
+    }
     Value::Object(body)
 }
 
@@ -115,19 +118,28 @@ async fn fetch_page(
     flat: Value,
     author: Option<Uuid>,
     pinned_legacy: Option<bool>,
+    config: &Config,
 ) -> Result<(SessionPage, bool), String> {
     let workspace = request.workspace_id;
     let mut url = client.origin.clone();
     url.set_path(&format!("/v1/workspaces/{workspace}/sessions/search"));
-    let post = |body: Value| {
+    let post = |client: &CloudClient, body: Value| {
         client
             .authed(client.http.post(url.clone()))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.to_string())
     };
-    let compatible = !request.filters.requires_flat() && request.page.sort.is_none();
+    // Retry only when the legacy request can express every field of the flat query.
+    let compatible = flat.as_object().is_some_and(|fields| {
+        fields.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "view" | "query" | "author_id" | "active_from" | "active_before"
+            )
+        })
+    });
     if pinned_legacy != Some(true) {
-        let response = send(post(page.add_to(flat, false))).await?;
+        let response = send(post(client, page.add_to(flat, false))).await?;
         let can_retry = pinned_legacy.is_none()
             && compatible
             && matches!(
@@ -138,14 +150,36 @@ async fn fetch_page(
             let bytes = checked_body(response, MAX_PAGE_BYTES, Endpoint::Search).await?;
             let result = SessionPage::decode(&bytes, workspace, page.limit, false)?;
             result.validate_author(author)?;
+            result.validate_catalog(request.filters)?;
+            result.validate_event_filters(request.filters)?;
+            result.validate_summary(request.filters.summary)?;
             return Ok((result, false));
+        }
+        if response.status() == StatusCode::BAD_REQUEST
+            && error_code(response).await.as_deref() != Some("invalid_query")
+        {
+            return Err("invalid_query: Cloud rejected the request".into());
         }
     }
     if !compatible {
         return Err("session_query_unavailable: this Cloud query needs flat search".into());
     }
     let body = page.add_to(legacy_query(request, author), true);
-    let bytes = super::read_body(post(body), MAX_PAGE_BYTES, Endpoint::Search).await?;
+    let legacy_client = if author.is_some() {
+        let current = CloudClient::connect_for(config, ReadScope::AuthorSearch)
+            .await?
+            .ok_or(super::SIGNED_OUT)?;
+        client.verify_connection(&current)?;
+        Some(current)
+    } else {
+        None
+    };
+    let bytes = super::read_body(
+        post(legacy_client.as_ref().unwrap_or(client), body),
+        MAX_PAGE_BYTES,
+        Endpoint::Search,
+    )
+    .await?;
     let result = SessionPage::decode(&bytes, workspace, page.limit, true)?;
     result.validate_author(author)?;
     Ok((result, true))
@@ -157,16 +191,11 @@ pub(crate) async fn search(
     config: Config,
     client: CloudClient,
 ) -> Result<SearchResponse, String> {
-    if request.query.len() > MAX_QUERY_BYTES {
-        return Err(format!(
-            "Cloud search allows queries up to {MAX_QUERY_BYTES} bytes; use --source local to search only the local index"
-        ));
-    }
     let combined = matches!(mode, SearchMode::All);
     let limit = request.limit;
     let author = request
         .filters
-        .resolve_author(&config, request.workspace_id)
+        .resolve_author(&client, &config, request.workspace_id)
         .await?;
     let body = flat_query(&request, author);
     let context = json!([
@@ -218,8 +247,16 @@ pub(crate) async fn search(
         },
         before: request.page.before.as_deref(),
     };
-    let (result, legacy) =
-        fetch_page(&client, &request, &page, body, author, pinned_legacy).await?;
+    let (result, legacy) = fetch_page(
+        &client,
+        &request,
+        &page,
+        body,
+        author,
+        pinned_legacy,
+        &config,
+    )
+    .await?;
     let mut public_page = result.schema_version.map(|_| result.page.clone());
     let previous_cursor = if combined {
         None
@@ -291,6 +328,9 @@ pub(crate) async fn search(
         page.limit = limit;
         page.next_cursor.clone_from(&next_cursor);
         page.previous_cursor.clone_from(&previous_cursor);
+        if combined {
+            page.total = None;
+        }
     }
     Ok(SearchResponse {
         source: if combined { "all" } else { "cloud" },
@@ -311,5 +351,9 @@ pub(crate) async fn search(
         author_filter_applied: author.and(result.author_filter_applied),
         schema_version: result.schema_version,
         page: public_page,
+        index_incomplete: result.index_incomplete,
+        catalog_coverage: result.catalog_coverage,
+        event_coverage: result.event_coverage,
+        summary: result.summary,
     })
 }
