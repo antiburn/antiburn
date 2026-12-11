@@ -333,6 +333,16 @@ impl SpoolClaim {
         self.spool.check_lock()
     }
 
+    /// Apply the host policy to the digest-verified first frozen Codex header.
+    pub fn check_saved_codex_header(
+        &self,
+        locator: &SourceLocator,
+        policy: CodexHeaderPolicy,
+    ) -> Result<()> {
+        self.spool
+            .check_saved_codex_header(&self.identity, locator, policy)
+    }
+
     /// Advance one saved capture under the same immutable reservation and plan.
     pub fn resume_step(&mut self, transport: &mut impl Transport) -> Result<ResumeStep> {
         self.spool.resume_step(&self.identity, transport)

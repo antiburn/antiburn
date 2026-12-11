@@ -524,6 +524,17 @@ impl<T: TransportFactory> Worker<T> {
         };
         let outcome = match result {
             Ok(outcome) => outcome,
+            Err(CaptureError::SourceExcluded)
+                if work.state == DeliveryState::Frozen
+                    || (work.state == DeliveryState::Selected && work.export_started) =>
+            {
+                // Only the recovery lane may contact the service now. It can
+                // read the exact receipt or cancel, but cannot send content.
+                Outcome::RecoveryRequired
+            }
+            Err(CaptureError::SourceExcluded) if work.state == DeliveryState::Selected => {
+                Outcome::Blocked
+            }
             Err(CaptureError::InterruptedCapture | CaptureError::CorruptSpool)
                 if matches!(work.state, DeliveryState::Selected | DeliveryState::Frozen) =>
             {
@@ -724,6 +735,12 @@ impl<T: TransportFactory> Worker<T> {
             CaptureState::Cancelled => return Err(CaptureError::InterruptedCapture),
             _ => {}
         }
+        if delivery.locator.format == CaptureSourceKind::CodexJsonl {
+            self.providers
+                .get(&delivery.locator.format)
+                .ok_or(CaptureError::UnsupportedSource)?
+                .check_frozen(&delivery.locator, &claim)?;
+        }
         let guard = self
             .queue
             .dispatch_guard(self.owner.database.clone(), false);
@@ -886,6 +903,9 @@ fn changed_source_outcome(
     claim: &SpoolClaim,
     reservation_started: bool,
 ) -> Result<Outcome, CaptureError> {
+    if matches!(error, CaptureError::SourceExcluded) && reservation_started {
+        return Ok(Outcome::RecoveryRequired);
+    }
     if matches!(
         error,
         CaptureError::SourceChanged | CaptureError::FileGenerationChanged

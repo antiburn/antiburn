@@ -13,7 +13,9 @@ use std::io::Read;
 use std::path::Path;
 
 /// Check the first owned header against a host's automatic capture policy.
-pub type CodexHeaderPolicy = fn(&serde_json::Value) -> Result<()>;
+/// Arguments are the exact locator path, proved thread ID, and raw JSON payload.
+/// On retry the payload comes from the frozen transcript, not the locator path.
+pub type CodexHeaderPolicy = fn(&Path, &str, &str) -> Result<()>;
 
 /// Re-admit one authorized Codex rollout by its exact path and expected session ID.
 ///
@@ -46,7 +48,9 @@ fn reopen(
     let source = HeaderFileSource::new(rollout, native_session_id, |name| {
         name.starts_with("rollout-") && name.ends_with(".jsonl")
     })?;
-    source.project_evidence(limits, |file, id| project_evidence(file, id, policy))?;
+    source.project_evidence(limits, |file, id| {
+        project_evidence(file, id, policy.map(|policy| (rollout, policy)))
+    })?;
     Ok(Candidate {
         source_id: native_key(native_session_id),
         source: CandidateSource::Codex(source, policy),
@@ -65,7 +69,7 @@ fn native_key(id: &str) -> String {
 pub(crate) fn project_evidence(
     reader: &mut impl Read,
     id: &str,
-    policy: Option<CodexHeaderPolicy>,
+    policy: Option<(&Path, CodexHeaderPolicy)>,
 ) -> Result<ProjectEvidence> {
     Ok(read_header(reader, id, policy)?.project_evidence())
 }
@@ -74,7 +78,7 @@ pub(crate) fn project_evidence(
 pub(crate) fn read_header(
     reader: &mut impl Read,
     id: &str,
-    policy: Option<CodexHeaderPolicy>,
+    policy: Option<(&Path, CodexHeaderPolicy)>,
 ) -> Result<CodexHeader> {
     let line = read_first_line(reader)?;
     let record: HeaderRecord<'_> = parse_object(&line).ok_or(Error::InvalidSource)?;
@@ -83,9 +87,8 @@ pub(crate) fn read_header(
     if record.kind != "session_meta" || payload.id != id {
         return Err(Error::InvalidSource);
     }
-    if let Some(policy) = policy {
-        let origin = parse_object(record.payload.get()).ok_or(Error::InvalidSource)?;
-        policy(&origin)?;
+    if let Some((path, policy)) = policy {
+        policy(path, id, record.payload.get())?;
     }
     Ok(payload.into())
 }
@@ -116,17 +119,21 @@ struct HeaderPayload<'a> {
     cli_version: Option<&'a RawValue>,
     #[serde(borrow)]
     forked_from_id: Option<&'a RawValue>,
+    #[serde(borrow, alias = "parentThreadId")]
+    parent_thread_id: Option<&'a RawValue>,
     #[serde(borrow)]
     source: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SpawnSource {
     #[serde(deserialize_with = "deserialize_object")]
     subagent: SpawnAgent,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SpawnAgent {
     #[serde(deserialize_with = "deserialize_object")]
     thread_spawn: SpawnThread,
@@ -150,21 +157,33 @@ impl From<HeaderPayload<'_>> for CodexHeader {
         fn string(value: Option<&RawValue>) -> Option<String> {
             serde_json::from_str(value?.get()).ok()
         }
+        let child_parent = payload
+            .source
+            .and_then(|source| parse_object::<SpawnSource>(source.get()))
+            .map(|source| source.subagent.thread_spawn.parent_thread_id)
+            .filter(|id| {
+                safe_id(id)
+                    && payload
+                        .parent_thread_id
+                        .is_none_or(|parent| string(Some(parent)).as_ref() == Some(id))
+            });
         Self {
             cwd: string(payload.cwd),
             cli_version: string(payload.cli_version)
                 .filter(|version| safe_id(&version.replace('.', "-"))),
             fork_parent: string(payload.forked_from_id).filter(|id| safe_id(id)),
-            child_parent: payload
-                .source
-                .and_then(|source| parse_object::<SpawnSource>(source.get()))
-                .map(|source| source.subagent.thread_spawn.parent_thread_id)
-                .filter(|id| safe_id(id)),
+            child_parent,
         }
     }
 }
 
 impl CodexHeader {
+    pub(crate) fn is_spawn(&self, id: &str) -> bool {
+        self.child_parent
+            .as_deref()
+            .is_some_and(|parent| parent != id)
+    }
+
     pub(crate) fn project_evidence(&self) -> ProjectEvidence {
         match &self.cwd {
             Some(cwd) => ProjectEvidence::recorded(cwd),
@@ -179,14 +198,19 @@ impl CodexHeader {
         sections: MetadataSections,
     ) -> CaptureMetadata {
         let id = candidate.native_session_id();
-        let relationship = match (self.fork_parent, self.child_parent) {
-            (Some(parent), None) if parent != id => Relationship::Fork {
-                parent_source_id: candidate.scoped_key(&native_key(&parent)),
-                proof: "codex-session-meta-fork-v1".into(),
-            },
-            (None, Some(parent)) if parent != id => Relationship::Child {
+        // The wire can carry one edge. Keep the spawn edge for grouping; the
+        // retained header still carries the independent fork evidence.
+        let relationship = match (
+            self.child_parent.filter(|parent| parent != id),
+            self.fork_parent.filter(|parent| parent != id),
+        ) {
+            (Some(parent), _) => Relationship::Child {
                 parent_source_id: candidate.scoped_key(&native_key(&parent)),
                 proof: "codex-session-meta-thread-spawn-v1".into(),
+            },
+            (None, Some(parent)) => Relationship::Fork {
+                parent_source_id: candidate.scoped_key(&native_key(&parent)),
+                proof: "codex-session-meta-fork-v1".into(),
             },
             _ => Relationship::Unknown,
         };

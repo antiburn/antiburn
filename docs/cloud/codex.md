@@ -1,8 +1,7 @@
 # Codex rollout capture
 
 The [capture library](capture.md) can package one explicitly authorized Codex
-rollout on Unix. This source contract does not enable Codex upload in the
-desktop app. The host owns rollout discovery, source access, account-bound
+rollout. The host owns rollout discovery, source access, account-bound
 content consent, and scheduling. Run library calls on a bounded blocking worker.
 
 ## Source identity and folder permission
@@ -17,6 +16,25 @@ The header is bounded to 64 KiB including its newline. The filename, a
 missing, oversized, malformed, ambiguous, or mismatched header does not admit a
 source. The file must be regular with one hard link, and no path component may
 be a symlink.
+
+Cloud-enabled Desktop excludes automatic Guardian review when the first
+header for the exact thread records `source: {"subagent":{"other":"guardian"}}`
+with no `thread_source` or with `thread_source: "guardian_review"`. These
+shapes follow [Codex state extraction][guardian-state] and the
+[Codex Guardian thread manager][guardian-thread]. A client label alone
+cannot establish that origin. Unknown or conflicting origin markers do not
+grant upload permission. Title and prompt text do not affect admission.
+
+Desktop admits a spawned child only when the first header records an exact
+`thread_spawn` parent and the Codex home's `state_5.sqlite` agrees on the
+parent, child and rollout path. Missing or unreadable SQLite cannot prove a
+child. Mounted WSL stores support local lookup only.
+
+Before sending parts or submitting finalization, Desktop applies the same
+admission rule to the digest-verified frozen header. A proved exclusion stops
+content transfer. If a request might already have reached the service, Desktop
+checks its receipt or cancels using the original identifiers. It keeps the
+saved state while that result is unknown.
 
 `Candidate::in_source_scope` adds the host's stable account and source-root scope
 to `codex/<id>`. A fork or spawned thread is an independent source with its own
@@ -57,11 +75,12 @@ The separate [metadata stream](capture-metadata.md) uses `agent: "codex"` and
 | `forked_from_id` | `fork` with proof `codex-session-meta-fork-v1` |
 | `source.subagent.thread_spawn.parent_thread_id` | `child` with proof `codex-session-meta-thread-spawn-v1` |
 
-Missing, invalid, self-referential, or competing edges do not prove a
-relationship. A known edge grants no access and does not prove that the parent
-has a capture. Later copied headers keep their native bytes but supply no CWD,
-version observation, or relationship evidence. The library does not infer lineage
-from other fields or from matching content.
+Missing, invalid, or self-referential edges do not prove a relationship.
+When the header proves both a spawn and a fork, version 1 metadata reports the
+spawn. The native transcript keeps both facts. An edge grants no access and
+does not prove that the parent has a capture. Later copied headers keep their
+native bytes but supply no CWD, version observation, or relationship evidence.
+The library does not infer lineage from other fields or from matching content.
 
 A recorded `cli_version` identifies the first header's observed producer version.
 It does not prove the producer for all retained content. `source_agent_version`
@@ -72,3 +91,13 @@ The [synthetic rollout fixtures](../../crates/antiburn-cloud-capture/tests/fixtu
 cover a fork with a copied header and an independent spawned thread. Capture
 tests create files in temporary directories and compare expanded spool bytes
 with the original input.
+
+Desktop derives activity only from supported records. For a paginated child
+with `subagent_history_start_ordinal`, activity starts at that ordinal. For
+an attached TUI side chat, the [Codex bootstrap messages][side-chat] must
+prove where inherited history ends before the first side turn. A fork without
+a supported boundary supplies no activity for automatic capture.
+
+[guardian-state]: https://github.com/openai/codex/blob/d27764b82f7118f674371e6d6e76271d9d606edb/codex-rs/state/src/extract.rs
+[guardian-thread]: https://github.com/openai/codex/blob/c376cf7396eff83ce4c6ac61b9553df142e7a0be/codex-rs/core/src/thread_manager.rs
+[side-chat]: https://github.com/openai/codex/blob/c376cf7396eff83ce4c6ac61b9553df142e7a0be/codex-rs/context-fragments/src/side_conversation.rs

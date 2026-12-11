@@ -1,4 +1,4 @@
-use super::{Page, open_listed, read_codex_exclusions};
+use super::{Page, open_listed};
 use crate::store::cloud_capture::SourceKind;
 use antiburn_cloud_capture::{
     EntryKind, Error, Limits, SourceDirectoryEntries, SourceDirectoryGeneration,
@@ -9,7 +9,6 @@ use antiburn_local::discovery::{
 };
 use rusqlite::{Connection, params};
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -91,7 +90,6 @@ impl TreeScan {
         deadline: Option<Instant>,
         current: &dyn Fn() -> bool,
     ) -> Result<ScanTurn, Error> {
-        let excluded = self.exclusions(deadline)?;
         // A SQLite error can leave a name unrecorded. Discard the inventory on
         // error so a later turn cannot settle IDs from an incomplete listing.
         let mut inventory = self.inventory.take().ok_or(Error::InvalidSource)?;
@@ -103,7 +101,7 @@ impl TreeScan {
         {
             visited += 1;
             if let Some((id, path)) = self.next_header.take() {
-                match open_listed(self.kind, Some(&path), &id, limits, &excluded) {
+                match open_listed(self.kind, &self.root, Some(&path), &id, limits) {
                     Ok(_) | Err(Error::SourceExcluded) => (),
                     Err(_) => self.partial = true,
                 }
@@ -188,14 +186,6 @@ impl TreeScan {
         })
     }
 
-    fn exclusions(&self, deadline: Option<Instant>) -> Result<HashSet<String>, Error> {
-        if self.kind == SourceKind::CodexJsonl {
-            read_codex_exclusions(&self.root, deadline)
-        } else {
-            Ok(HashSet::new())
-        }
-    }
-
     fn record_file(&mut self, inventory: &Connection, path: PathBuf) -> Result<(), Error> {
         let id = match self.kind {
             SourceKind::PiJsonl => PiExplorer.recover_session_id_from_path(&path),
@@ -247,7 +237,6 @@ impl TreeScan {
         if size == 0 {
             return Err(Error::Limit);
         }
-        let excluded = self.exclusions(None)?;
         let limit = i64::try_from(size.saturating_add(1)).unwrap_or(i64::MAX);
         let sql = if after.is_some() {
             "SELECT id, path FROM sessions WHERE id < ?1 ORDER BY id DESC LIMIT ?2"
@@ -276,7 +265,7 @@ impl TreeScan {
             page.visited += 1;
             if let Some(path) = row.get(1).map_err(inventory_error)? {
                 let path = decode_path(path)?;
-                match open_listed(self.kind, Some(&path), &id, limits, &excluded) {
+                match open_listed(self.kind, &self.root, Some(&path), &id, limits) {
                     Ok(candidate) => page.candidates.push(candidate),
                     Err(Error::SourceExcluded) => (),
                     Err(_) => page.partial = true,

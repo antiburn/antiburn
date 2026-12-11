@@ -2,7 +2,8 @@
 
 use antiburn_cloud_capture::{
     BuiltinProvider, Candidate, CaptureIdentity, CaptureProvider, CaptureSourceKind, CaptureState,
-    Error as CaptureError, Limits, ProjectSelection, QueueEntry, SourceLocator, TransportError,
+    Error as CaptureError, Limits, ProjectSelection, QueueEntry, SourceLocator, SpoolClaim,
+    TransportError,
 };
 use antiburn_cloud_sync::{
     policy::{PolicyError, PolicyOwner},
@@ -193,7 +194,7 @@ fn locator(
 }
 
 fn provider(format: CaptureSourceKind) -> BuiltinProvider {
-    BuiltinProvider::new(format, Some(|_| Ok(())))
+    BuiltinProvider::new(format, Some(|_, _, _| Ok(())))
 }
 
 fn providers() -> Providers {
@@ -688,6 +689,93 @@ async fn revocation_can_cancel_a_saved_plan_after_an_unseen_renewal() {
     assert_eq!(state.confirmed_cancellations, [id]);
     assert_eq!(state.manifests, 1);
     assert!(state.finalizations.is_empty());
+}
+
+#[tokio::test]
+async fn frozen_codex_exclusion_reads_the_original_receipt_or_cancels() {
+    for accepted in [false, true] {
+        let server = Loopback::start().await;
+        server.state.lock().unwrap().hold_integrity = true;
+        let tree = Tree::new();
+        let id = "synthetic-codex-thread";
+        let path = tree.root.join("rollout-synthetic-codex-thread.jsonl");
+        let header = |source| {
+            serde_json::json!({"type": "session_meta", "payload": {
+                "id": id, "cwd": tree.project, "source": source
+            }})
+        };
+        let original = header(serde_json::json!({"subagent": {"other": "guardian"}}));
+        fs::write(&path, format!("{original}\n")).unwrap();
+        let delivery = tree.delivery(
+            &server.service,
+            id,
+            1,
+            locator(
+                CaptureSourceKind::CodexJsonl,
+                path.clone(),
+                id,
+                "test-store",
+            ),
+        );
+        let queue = Queue::open(tree.db_path()).await.unwrap();
+        queue.enqueue(vec![delivery.clone()]).await.unwrap();
+        let (stop, worker) = start(
+            tree.open(queue.clone(), &server.service, providers(), true)
+                .await,
+        );
+        until_checked(&server, async || {
+            server.state.lock().unwrap().finalizations.len() == 1
+        })
+        .await;
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        assert_eq!(
+            queue.status(id).await.unwrap().unwrap().state,
+            DeliveryState::Frozen
+        );
+        let original_puts = server.state.lock().unwrap().put_order.clone();
+        let replacement = header(serde_json::json!("cli"));
+        fs::write(&path, format!("{replacement}\n")).unwrap();
+        if accepted {
+            server.accept_integrity(id);
+        }
+        let mut current = providers();
+        current.insert(
+            CaptureSourceKind::CodexJsonl,
+            Arc::new(BuiltinProvider::new(
+                CaptureSourceKind::CodexJsonl,
+                Some(|_, _, payload| {
+                    let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+                    if payload["source"]["subagent"]["other"] == "guardian" {
+                        Err(CaptureError::SourceExcluded)
+                    } else {
+                        Ok(())
+                    }
+                }),
+            )),
+        );
+        let (stop, worker) = start(
+            tree.open(queue.clone(), &server.service, current, true)
+                .await,
+        );
+        until_checked(&server, async || released(&queue, id).await).await;
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        let status = queue.status(id).await.unwrap().unwrap();
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.put_order, original_puts);
+        assert_eq!(state.finalizations, [id]);
+        assert_eq!(state.manifests, 1);
+        assert_eq!(state.reserves.len(), 1);
+        if accepted {
+            assert_eq!(status.state, DeliveryState::Accepted);
+            assert_eq!(status.receipt.unwrap().status.identity, delivery.identity);
+            assert!(state.cancellations.is_empty());
+        } else {
+            assert_eq!(status.state, DeliveryState::Cancelled);
+            assert_eq!(state.confirmed_cancellations, [id]);
+        }
+    }
 }
 
 #[tokio::test]
@@ -1803,6 +1891,14 @@ impl CaptureProvider for CountProvider {
     fn reopen(&self, locator: &SourceLocator, limits: &Limits) -> Result<Candidate, CaptureError> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         provider(locator.format).reopen(locator, limits)
+    }
+
+    fn check_frozen(
+        &self,
+        locator: &SourceLocator,
+        claim: &SpoolClaim,
+    ) -> Result<(), CaptureError> {
+        provider(locator.format).check_frozen(locator, claim)
     }
 }
 

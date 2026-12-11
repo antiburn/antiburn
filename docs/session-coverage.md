@@ -2016,6 +2016,13 @@ the path, which gives `cli`. A transcript in a Claude Desktop session tree is
 always `ide_desktop`, because Desktop's embedded Claude Code can write an SDK
 or CLI marker.
 
+Codex top-level lookup checks the first rollout header against the requested
+thread ID. A saved automatic Guardian review does not appear as a top-level
+session. WSL child lookup uses the exact spawn parent in the child's first
+header and does not open native SQLite. The Codex title fallback skips recorded
+setup parts, inherited messages, and the complete untagged `AGENTS.md` setup
+envelope. Explicit session names still take precedence.
+
 The evidence accumulator retains at most 16,384 distinct thread UUIDs. Each UUID
 must be at most 256 bytes. A new UUID after the set is full, or an oversized
 UUID, makes attribution incomplete and records `Partial(CapExceeded)`. Resume

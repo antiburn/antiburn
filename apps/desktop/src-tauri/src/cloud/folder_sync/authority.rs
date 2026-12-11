@@ -389,10 +389,7 @@ fn current_source(
     app: &AppHandle,
     delivery: &Delivery,
 ) -> Result<Option<SourceProofs>, TransportError> {
-    use antiburn_local::discovery::{
-        agents::codex::{CodexState, CodexThreadState, codex_thread_state_for_root},
-        source_path_access,
-    };
+    use antiburn_local::discovery::{agents::codex::codex_home_from_rollout, source_path_access};
     let path = &delivery.locator.location;
     let store = app.state::<crate::store::Store>();
     let local = store
@@ -443,12 +440,17 @@ fn current_source(
     if delivery.locator.format != CaptureSourceKind::CodexJsonl {
         return Ok(Some(proofs));
     }
-    let thread = codex_thread_state_for_root(&root, &delivery.locator.native_session_id)
-        .map_err(|_| TransportError::Offline)?;
+    let Some(home) = codex_home_from_rollout(path).filter(|home| home.join("sessions") == root)
+    else {
+        return Ok(None);
+    };
+    // The capture policy verifies the live or frozen header against this store.
+    // Keep the existing fence for a previously observed state DB that disappears.
+    let state = home.join("state_5.sqlite").symlink_metadata();
     let scope = &delivery.locator.source_scope_id;
     let db = store.lock();
-    let included = match thread {
-        CodexState::Missing => {
+    let included = match state {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let known: bool = db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM cloud_codex_state_seen WHERE scope = ?1)",
@@ -458,15 +460,15 @@ fn current_source(
                 .map_err(|_| TransportError::Offline)?;
             !known
         }
-        CodexState::Present(thread) => {
+        Ok(metadata) if metadata.is_file() => {
             db.execute(
                 "INSERT OR IGNORE INTO cloud_codex_state_seen (scope) VALUES (?1)",
                 [scope],
             )
             .map_err(|_| TransportError::Offline)?;
-            let thread = thread.map_err(|_| TransportError::Offline)?;
-            thread != CodexThreadState::Excluded
+            true
         }
+        _ => return Err(TransportError::Offline),
     };
     Ok(included.then_some(proofs))
 }

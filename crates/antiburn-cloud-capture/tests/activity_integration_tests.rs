@@ -165,6 +165,23 @@ fn codex_uses_owned_rollout_items_and_pi_uses_branch_messages() {
 }
 
 #[test]
+fn codex_attached_fork_without_a_proved_bootstrap_has_no_activity() {
+    let (_directory, root) = materialize(CaptureSourceKind::CodexJsonl);
+    let path = root.join("rollout-invented-side-chat.jsonl");
+    fs::write(&path, concat!(
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"invented-side-chat\",\"source\":\"cli\",\"thread_source\":\"tui_side_chat\",\"forked_from_id\":\"invented-parent\",\"attached_thread\":true}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_started\"}}\n",
+        "{\"type\":\"response_item\",\"timestamp\":\"2026-01-01T00:01:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"An invented request\"}]}}\n",
+    )).unwrap();
+    let limits = Limits::default();
+    let side_chat = reopen_codex(&path, "invented-side-chat", &limits).unwrap();
+    assert_eq!(
+        side_chat.activity_evidence(&limits).unwrap(),
+        ActivityEvidence::Unknown
+    );
+}
+
+#[test]
 fn opencode_activity_uses_message_owner_and_ignores_wal_and_extras() {
     let (_directory, path) = materialize(CaptureSourceKind::OpenCodeSqliteV2);
     let db = Connection::open(&path).unwrap();

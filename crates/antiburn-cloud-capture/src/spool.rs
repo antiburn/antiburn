@@ -415,7 +415,7 @@ impl Spool {
                     crate::codex::read_header(
                         &mut file,
                         candidate.native_session_id(),
-                        Some(*policy),
+                        Some((&source.path, *policy)),
                     )?;
                     if !pinned.matches(&file)? {
                         return Err(Error::FileGenerationChanged);
@@ -665,15 +665,19 @@ impl Spool {
     pub fn check_saved_codex_header(
         &self,
         identity: &CaptureIdentity,
+        locator: &SourceLocator,
         policy: CodexHeaderPolicy,
     ) -> Result<()> {
+        self.check_lock()?;
         identity.validate()?;
-        let native_id = identity
-            .source_id
-            .split_once('/')
-            .and_then(|(_, key)| key.strip_prefix("codex/"))
-            .filter(|id| safe_id(id))
-            .ok_or(Error::InvalidIdentity)?;
+        let native_id = &locator.native_session_id;
+        if locator.format != CaptureSourceKind::CodexJsonl
+            || locator.native_agent_id.is_some()
+            || !safe_id(native_id)
+            || identity.source_id != format!("{}/codex/{native_id}", locator.source_scope_id)
+        {
+            return Err(Error::IdentityMismatch);
+        }
         let name = &identity.capture_id;
         let directory = self.root.open_dir(name)?;
         let entry = self.read_directory_entry(&directory, name)?;
@@ -693,7 +697,7 @@ impl Spool {
         };
         let file = self.checked_part(&directory, &key, chunk)?;
         let mut reader = flate2::read::GzDecoder::new(file.take(chunk.compressed_bytes));
-        crate::codex::read_header(&mut reader, native_id, Some(policy))?;
+        crate::codex::read_header(&mut reader, native_id, Some((&locator.location, policy)))?;
         Ok(())
     }
 
@@ -1563,8 +1567,12 @@ fn capture_header_file(
     }
     let id = candidate.native_session_id();
     let (project, metadata) = match &candidate.source {
-        CandidateSource::Codex(_, policy) => {
-            let header = crate::codex::read_header(&mut file, id, *policy)?;
+        CandidateSource::Codex(source, policy) => {
+            let header = crate::codex::read_header(
+                &mut file,
+                id,
+                policy.map(|policy| (source.path.as_path(), policy)),
+            )?;
             (
                 header.project_evidence(),
                 header.metadata(candidate, sections),
