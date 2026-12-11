@@ -63,16 +63,8 @@ impl fmt::Display for QueueError {
 impl std::error::Error for QueueError {}
 
 impl From<rusqlite::Error> for QueueError {
-    fn from(error: rusqlite::Error) -> Self {
-        report_ci_storage_error("queue SQLite", error);
+    fn from(_: rusqlite::Error) -> Self {
         Self::Unavailable
-    }
-}
-
-/// Show the underlying storage error in the synthetic Windows CI suite.
-pub(crate) fn report_ci_storage_error(operation: &str, error: impl fmt::Debug) {
-    if cfg!(all(windows, debug_assertions)) && std::env::var_os("GITHUB_ACTIONS").is_some() {
-        eprintln!("{operation}: {error:?}");
     }
 }
 
@@ -1584,11 +1576,8 @@ fn open(path: &Path) -> rusqlite::Result<QueueConnection> {
     #[cfg(test)]
     DATABASE_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]
-    let access =
-        antiburn_cloud_capture::windows::QueueDatabaseAccess::pin(path).map_err(|error| {
-            report_ci_storage_error("queue file admission", error);
-            rusqlite::Error::InvalidPath(path.to_path_buf())
-        })?;
+    let access = antiburn_cloud_capture::windows::QueueDatabaseAccess::pin(path)
+        .map_err(|_| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
     let connection = Connection::open(path)?;
     #[cfg(windows)]
     {

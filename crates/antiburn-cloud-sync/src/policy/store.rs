@@ -82,8 +82,7 @@ impl std::fmt::Display for PolicyError {
 impl std::error::Error for PolicyError {}
 
 impl From<rusqlite::Error> for PolicyError {
-    fn from(error: rusqlite::Error) -> Self {
-        crate::queue::report_ci_storage_error("policy SQLite", error);
+    fn from(_: rusqlite::Error) -> Self {
         Self::StorageUnavailable
     }
 }
