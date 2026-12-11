@@ -283,11 +283,10 @@ fn bound_skill_command_preserves_exact_arguments_with_an_empty_path() {
     let generated = fs::read_to_string(i.skill_directory().join("SKILL.md")).unwrap();
     let command = generated
         .lines()
-        .find(|line| line.contains("--config"))
-        .unwrap()
-        .replace("<session_id>", "synthetic-session");
+        .find(|line| line.contains(" search 'invoice retry'"))
+        .unwrap();
     let output = std::process::Command::new("/bin/sh")
-        .args(["-c", &command])
+        .args(["-c", command])
         .env_clear()
         .env("PATH", "")
         .output()
@@ -302,8 +301,11 @@ fn bound_skill_command_preserves_exact_arguments_with_an_empty_path() {
         [
             "--config",
             i.tools().join("config.json").to_str().unwrap(),
-            "checks",
-            "synthetic-session"
+            "search",
+            "invoice retry",
+            "--source",
+            "local",
+            "--json",
         ],
     );
 }
