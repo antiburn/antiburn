@@ -5,8 +5,8 @@ use antiburn_cloud_capture::{
     Error as CaptureError, Limits, ProjectSelection, QueueEntry, SourceLocator, TransportError,
 };
 use antiburn_cloud_sync::{
-    policy::PolicyOwner,
-    queue::{AcceptedSource, Delivery, DeliveryState, Queue, QueueError, Service},
+    policy::{PolicyError, PolicyOwner},
+    queue::{AcceptedSource, Delivery, DeliveryState, DeliveryStatus, Queue, QueueError, Service},
     runtime::{DeliveryActivity, Providers, Runtime, RuntimeError, SyncObserver},
     transport::{Authority, HttpTransportFactory, Operation, RequestAuthorization, RequestFence},
 };
@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Semaphore, watch},
+    sync::{Notify, Semaphore, watch},
     task::JoinHandle,
 };
 
@@ -36,6 +36,7 @@ mod policy_runtime;
 mod upload_recovery;
 
 use loopback::Loopback;
+use rusqlite::OptionalExtension;
 
 const PACKAGE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -166,7 +167,7 @@ impl Tree {
                 service.clone(),
                 Arc::new(TestAuthority {
                     online,
-                    malformed_manifest_bearer: false,
+                    malformed_manifest_authorized: None,
                 }),
             )
             .unwrap(),
@@ -217,7 +218,7 @@ fn providers() -> Providers {
 
 struct TestAuthority {
     online: bool,
-    malformed_manifest_bearer: bool,
+    malformed_manifest_authorized: Option<Arc<Notify>>,
 }
 
 struct AllowRequest;
@@ -253,10 +254,12 @@ impl Authority for TestAuthority {
         } else {
             assert_eq!(delivery.approval_ids, [1].into());
         }
-        let bearer = if self.malformed_manifest_bearer && operation == Operation::Manifest {
-            "synthetic-access\n"
-        } else {
-            "synthetic-access"
+        let bearer = match (operation, &self.malformed_manifest_authorized) {
+            (Operation::Manifest, Some(authorized)) => {
+                authorized.notify_one();
+                "synthetic-access\n"
+            }
+            _ => "synthetic-access",
         };
         Ok(RequestAuthorization::new(bearer.into(), AllowRequest))
     }
@@ -339,7 +342,7 @@ impl Authority for SignOutAuthority {
     ) -> Result<(), TransportError> {
         TestAuthority {
             online: true,
-            malformed_manifest_bearer: false,
+            malformed_manifest_authorized: None,
         }
         .authorize_upload_target(delivery, origin, path)?;
         if self.sign_out_before == Operation::Put {
@@ -374,11 +377,32 @@ async fn until_checked(server: &Loopback, mut ready: impl AsyncFnMut() -> bool) 
     .await;
 }
 
+// Windows can briefly report unavailable storage while a worker uses the queue.
+// Retry live reads only. A persistent error must still fail the test.
+async fn read_live_queue<T, E: std::fmt::Debug + PartialEq>(
+    mut read: impl AsyncFnMut() -> Result<T, E>,
+    unavailable: E,
+) -> T {
+    if cfg!(windows) {
+        for _ in 0..3 {
+            match read().await {
+                Err(error) if error == unavailable => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                result => return result.unwrap(),
+            }
+        }
+    }
+    read().await.unwrap()
+}
+
+async fn live_delivery_status(queue: &Queue, id: &str) -> Option<DeliveryStatus> {
+    read_live_queue(async || queue.status(id).await, QueueError::Unavailable).await
+}
+
 async fn released(queue: &Queue, id: &str) -> bool {
-    queue
-        .status(id)
+    live_delivery_status(queue, id)
         .await
-        .unwrap()
         .is_some_and(|status| status.spool_released)
 }
 
@@ -395,7 +419,7 @@ async fn revoke_test_delivery(queue: &Queue, id: &'static str) {
         .unwrap();
 }
 
-async fn test_failures(queue: &Queue, id: &str) -> u32 {
+async fn test_failures(queue: &Queue, id: &str) -> Result<u32, QueueError> {
     let id = id.to_owned();
     queue
         .read(move |transaction| {
@@ -406,7 +430,6 @@ async fn test_failures(queue: &Queue, id: &str) -> u32 {
             )?)
         })
         .await
-        .unwrap()
 }
 
 async fn test_pi(service: &Service, id: &'static str, order: i64) -> (Tree, Delivery) {
@@ -511,7 +534,15 @@ async fn manifest_denial_preserves_only_existing_proof_of_no_dispatch() {
                 .await,
         );
         if lost_reply {
-            until_checked(&server, async || test_failures(&queue, id).await >= 3).await;
+            until_checked(&server, async || {
+                let failures = read_live_queue(
+                    async || test_failures(&queue, id).await,
+                    QueueError::Unavailable,
+                )
+                .await;
+                failures >= 3
+            })
+            .await;
             assert!(
                 tokio::fs::try_exists(tree.spool().join(id).join("chunk-transcript-00000.gz"))
                     .await
@@ -534,11 +565,12 @@ async fn a_malformed_request_does_not_mark_the_manifest_as_sent() {
     let (tree, delivery) = test_pi(&server.service, id, 1).await;
     let queue = Queue::open(tree.db_path()).await.unwrap();
     queue.enqueue(vec![delivery]).await.unwrap();
+    let malformed_manifest_authorized = Arc::new(Notify::new());
     let factory = HttpTransportFactory::new(
         server.service.clone(),
         Arc::new(TestAuthority {
             online: true,
-            malformed_manifest_bearer: true,
+            malformed_manifest_authorized: Some(malformed_manifest_authorized.clone()),
         }),
     )
     .unwrap();
@@ -552,9 +584,17 @@ async fn a_malformed_request_does_not_mark_the_manifest_as_sent() {
     .await
     .unwrap();
     let (stop, worker) = start(runtime);
-    until_checked(&server, async || test_failures(&queue, id).await > 0).await;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        malformed_manifest_authorized.notified(),
+    )
+    .await
+    .expect("worker did not authorize the manifest request");
+    // Stopping drains the active claim. Read its checkpoint after the worker exits.
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
+    server.check();
+    assert!(test_failures(&queue, id).await.unwrap() > 0);
     revoke_test_delivery(&queue, id).await;
 
     let (stop, worker) = start(
@@ -726,7 +766,15 @@ async fn revocation_before_the_freeze_checkpoint_keeps_only_proved_unsent_manife
                 .await,
         );
         if legacy {
-            until_checked(&server, async || test_failures(&queue, id).await > 0).await;
+            until_checked(&server, async || {
+                let failures = read_live_queue(
+                    async || test_failures(&queue, id).await,
+                    QueueError::Unavailable,
+                )
+                .await;
+                failures > 0
+            })
+            .await;
             assert!(tokio::fs::try_exists(tree.spool().join(id)).await.unwrap());
             assert!(server.state.lock().unwrap().cancellations.is_empty());
         } else {
@@ -851,7 +899,11 @@ async fn timestamp_correction_can_replace_a_selection_before_reservation() {
             .await,
     );
     until_checked(&server, async || {
-        queue.status("original").await.unwrap().unwrap().state == DeliveryState::Stale
+        live_delivery_status(&queue, "original")
+            .await
+            .unwrap()
+            .state
+            == DeliveryState::Stale
     })
     .await;
     assert!(server.state.lock().unwrap().reserves.is_empty());
@@ -1043,7 +1095,7 @@ async fn newest_ready_across_workspaces_and_two_distinct_puts() {
     })
     .await;
     until_checked(&server, async || {
-        queue.status("oldest").await.unwrap().unwrap().state == DeliveryState::Frozen
+        live_delivery_status(&queue, "oldest").await.unwrap().state == DeliveryState::Frozen
     })
     .await;
     {
@@ -1062,7 +1114,7 @@ async fn newest_ready_across_workspaces_and_two_distinct_puts() {
         .await
         .unwrap();
     until_checked(&server, async || {
-        queue.status("later").await.unwrap().unwrap().state == DeliveryState::Frozen
+        live_delivery_status(&queue, "later").await.unwrap().state == DeliveryState::Frozen
     })
     .await;
     newest.add_permits(1);
@@ -1325,10 +1377,12 @@ async fn retry_hints_hold_the_delivery_or_its_destination_after_restart() {
                     [],
                     |row| Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?)),
                 )
+                .optional()
                 .map_err(QueueError::from)
         })
         .await
-        .unwrap();
+        .unwrap()
+        .expect("worker did not save both service retry deadlines");
     assert!((50_000.0..=60_000.0).contains(&denied));
     assert!((290_000.0..=300_000.0).contains(&limited));
     for id in ["denied", "rate-limited"] {
@@ -1513,14 +1567,19 @@ async fn interrupted_frozen_records_block_without_stopping_other_deliveries() {
         queue.enqueue(vec![healthy]).await.unwrap();
         let (stop, worker) = start(runtime);
         until_checked(&server, async || {
-            queue.status("interrupted").await.unwrap().unwrap().state == DeliveryState::Blocked
+            live_delivery_status(&queue, "interrupted")
+                .await
+                .unwrap()
+                .state
+                == DeliveryState::Blocked
                 && released(&queue, "healthy").await
         })
         .await;
         stop.send(true).unwrap();
         worker.await.unwrap().unwrap();
         assert!(tokio::fs::try_exists(record).await.unwrap());
-        assert!(!released(&queue, "interrupted").await);
+        let status = queue.status("interrupted").await.unwrap().unwrap();
+        assert!(!status.spool_released);
         let state = server.state.lock().unwrap();
         assert_eq!(
             state
@@ -1919,7 +1978,12 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
             .await,
     );
     until_checked(&server, async || {
-        queue.policy_progress(&owner).await.unwrap().uploads_left == 0
+        let progress = read_live_queue(
+            async || queue.policy_progress(&owner).await,
+            PolicyError::StorageUnavailable,
+        )
+        .await;
+        progress.uploads_left == 0
     })
     .await;
     stop.send(true).unwrap();
@@ -1942,6 +2006,42 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
         assert!(receipt.status.integrity_accepted);
     }
     assert!(expected.is_empty());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_queue_reopens_while_sidecar_handles_outlive_the_last_connection() {
+    let tree = Tree::new();
+    let database = tree.db_path();
+    let queue = Queue::open(database.clone()).await.unwrap();
+    let (wal, shm) = queue
+        .write::<_, QueueError>(move |tx| {
+            tx.execute_batch(
+                "CREATE TABLE sidecar_test (value INTEGER NOT NULL);
+                 INSERT INTO sidecar_test VALUES (42);",
+            )?;
+            // File::open allows delete sharing on Windows, as does the queue's
+            // sidecar probe. Keep both handles past the last SQLite close.
+            let wal = fs::File::open(database.with_file_name("cloud.sqlite-wal")).unwrap();
+            let shm = fs::File::open(database.with_file_name("cloud.sqlite-shm")).unwrap();
+            Ok((wal, shm))
+        })
+        .await
+        .unwrap();
+
+    let wal = tokio::fs::File::from_std(wal);
+    let wal_size_after_close = wal.metadata().await.unwrap().len();
+    let value = queue
+        .read::<_, QueueError>(|tx| {
+            Ok(tx.query_row("SELECT value FROM sidecar_test", [], |row| {
+                row.get::<_, i64>(0)
+            })?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(value, 42);
+    assert_eq!(wal_size_after_close, 0);
+    drop((wal, shm));
 }
 
 #[cfg(windows)]
@@ -1983,7 +2083,7 @@ async fn windows_queue_rejects_linked_database_and_sidecar_before_migration() {
             server.service.clone(),
             Arc::new(TestAuthority {
                 online: true,
-                malformed_manifest_bearer: false,
+                malformed_manifest_authorized: None,
             }),
         )
         .unwrap(),

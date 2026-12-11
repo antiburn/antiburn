@@ -71,7 +71,7 @@ struct Access {
 }
 
 /// In-flight HTTP authority. Only the engine can accept or invalidate its result.
-struct AccessRequest {
+pub(super) struct AccessRequest {
     config: Config,
     access: Arc<Access>,
     generation: u64,
@@ -96,19 +96,16 @@ impl AccessRequest {
     /// Recheck the exact destination and Team membership for this access proof.
     fn verify_capture_workspace(
         &self,
-        transport: &dyn Transport,
+        read_workspaces: impl FnOnce() -> Result<Vec<EligibleWorkspace>, Failure>,
         destination_id: &str,
         membership_generation: Option<&str>,
-        current: &dyn Fn() -> bool,
     ) -> Result<(), antiburn_cloud_capture::TransportError> {
         use antiburn_cloud_capture::TransportError;
         if let Some(generation) = membership_generation {
-            let eligible = self
-                .workspaces(transport, current)
-                .map_err(|error| match error {
-                    Failure::Offline | Failure::OfflineBeforeSend => TransportError::Offline,
-                    _ => TransportError::Unauthorized,
-                })?;
+            let eligible = read_workspaces().map_err(|error| match error {
+                Failure::Offline | Failure::OfflineBeforeSend => TransportError::Offline,
+                _ => TransportError::Unauthorized,
+            })?;
             if !eligible.iter().any(|entry| {
                 entry.workspace.kind == WorkspaceKind::Team
                     && entry.workspace.id == destination_id
@@ -127,6 +124,11 @@ impl AccessRequest {
 /// account state. Callers must pass their account and content generation checks.
 pub(super) trait RequestAuthority {
     fn expected_generation(&self) -> u64;
+
+    /// Supply the app for passive workspace and transfer observations.
+    fn session_sync_app(&self) -> Option<&tauri::AppHandle> {
+        None
+    }
 
     fn with_engine<T>(&self, operation: impl FnOnce(&Engine) -> T) -> Result<T, Failure>;
     fn with_engine_mut<T>(
@@ -148,13 +150,52 @@ pub(super) trait RequestAuthority {
             }
             engine.workspace_request(binding, current)
         })??;
+        let observation = super::session_sync::begin_workspace_check();
         let result = request.workspaces(transport.as_ref(), &|| {
             current()
                 && self
                     .with_engine(|engine| engine.request_current(&request))
                     .unwrap_or(false)
         });
-        self.with_engine_mut(|engine| engine.finish_workspaces(&request, current, result))?
+        let result =
+            self.with_engine_mut(|engine| engine.finish_workspaces(&request, current, result))?;
+        self.observe_workspaces(&request.access.session, observation, &result, current);
+        result
+    }
+
+    /// Retain validated workspace-list evidence for local display.
+    fn observe_workspaces(
+        &self,
+        principal: &Session,
+        check: u64,
+        result: &Result<Vec<EligibleWorkspace>, Failure>,
+        current: &dyn Fn() -> bool,
+    ) {
+        if let Some(app) = self.session_sync_app() {
+            super::session_sync::record_workspace_access(
+                app,
+                self.expected_generation(),
+                principal,
+                check,
+                result,
+                current,
+            );
+        }
+    }
+
+    /// Retain the validated Team list used for the worker's authority check.
+    fn capture_workspaces(
+        &self,
+        request: &AccessRequest,
+        transport: &dyn Transport,
+        current: &dyn Fn() -> bool,
+    ) -> Result<Vec<EligibleWorkspace>, Failure> {
+        let check = super::session_sync::begin_workspace_check();
+        let result = request.workspaces(transport, current);
+        if current() {
+            self.observe_workspaces(&request.access.session, check, &result, current);
+        }
+        result
     }
 
     /// Check upload capability for the exact account and destination.
@@ -185,10 +226,9 @@ pub(super) trait RequestAuthority {
                     .unwrap_or(false)
         };
         request.verify_capture_workspace(
-            transport.as_ref(),
+            || self.capture_workspaces(&request, transport.as_ref(), &live),
             destination.0,
             destination.1,
-            &live,
         )?;
         let response = super::upload::api_request(&request.config, &request.access.token, || {
             if live() {
@@ -207,11 +247,22 @@ pub(super) trait RequestAuthority {
 pub(super) struct SharedEngine<'a> {
     engine: &'a Mutex<Engine>,
     generation: u64,
+    session_sync_app: Option<&'a tauri::AppHandle>,
 }
 
 impl<'a> SharedEngine<'a> {
     pub(super) fn new(engine: &'a Mutex<Engine>, generation: u64) -> Self {
-        Self { engine, generation }
+        Self {
+            engine,
+            generation,
+            session_sync_app: None,
+        }
+    }
+
+    /// Connect passive workspace and transfer evidence to Sessions.
+    pub(super) fn with_session_sync_app(mut self, app: &'a tauri::AppHandle) -> Self {
+        self.session_sync_app = Some(app);
+        self
     }
 
     /// Lend the standalone worker a token for the original account and
@@ -246,10 +297,9 @@ impl<'a> SharedEngine<'a> {
                     .unwrap_or(false)
         };
         request.verify_capture_workspace(
-            transport.as_ref(),
+            || self.capture_workspaces(&request, transport.as_ref(), &live),
             &delivery.identity.destination_id,
             delivery.membership_generation.as_deref(),
-            &live,
         )?;
         if !live() {
             return Err(TransportError::Unauthorized);
@@ -261,6 +311,10 @@ impl<'a> SharedEngine<'a> {
 impl RequestAuthority for SharedEngine<'_> {
     fn expected_generation(&self) -> u64 {
         self.generation
+    }
+
+    fn session_sync_app(&self) -> Option<&tauri::AppHandle> {
+        self.session_sync_app
     }
 
     fn with_engine<T>(&self, operation: impl FnOnce(&Engine) -> T) -> Result<T, Failure> {
@@ -316,6 +370,7 @@ pub struct Engine {
     pub attempt: Option<Attempt>,
     pub(super) access_update: Option<AccessUpdateStatus>,
     access: Option<Arc<Access>>,
+    offline_receipt_principal: Option<(u64, Session)>,
     clock: Box<dyn Fn() -> i64 + Send>,
     pub status: AuthStatus,
     pub generation: u64,
@@ -343,6 +398,7 @@ impl Engine {
             attempt: None,
             access_update: None,
             access: None,
+            offline_receipt_principal: None,
             clock: Box::new(super::now),
             status: AuthStatus::Idle,
             generation: 0,
@@ -372,6 +428,22 @@ impl Engine {
                 })
             })
             .map(|access| &access.session)
+    }
+
+    /// Identify a current sign-in for receipt display. A retry-safe offline
+    /// refresh can establish this binding even when no token is available.
+    pub(super) fn session_receipt_principal(&self) -> Option<&Session> {
+        if self.status == AuthStatus::SignedIn
+            && let Some(session) = self.session()
+        {
+            return Some(session);
+        }
+        let (generation, session) = self.offline_receipt_principal.as_ref()?;
+        let config = self.config.as_ref()?;
+        (*generation == self.generation
+            && matches!(self.status, AuthStatus::Offline | AuthStatus::SignedIn)
+            && session.validate_grant(config, (self.clock)()).is_ok())
+        .then_some(session)
     }
 
     /// Return the configured canonical API origin, not access authority.
@@ -1286,6 +1358,7 @@ impl Engine {
     /// Restore or rotate one fixed grant inside the worker. Persist uncertainty
     /// before exchange; never retry a predecessor after an uncertain response.
     pub fn refresh(&mut self, started_at: i64, current: impl Fn() -> bool) -> Result<(), Failure> {
+        self.offline_receipt_principal = None;
         let Some(config) = self.config.clone() else {
             return Ok(());
         };
@@ -1401,6 +1474,7 @@ impl Engine {
                     guard.write(&record)?;
                     return Err(Failure::Cancelled);
                 }
+                self.offline_receipt_principal = Some((self.generation, credential.session));
                 return Err(Failure::Offline);
             }
             Err(_) if !current() => return Err(Failure::Cancelled),

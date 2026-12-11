@@ -1579,6 +1579,31 @@ fn open(path: &Path) -> rusqlite::Result<QueueConnection> {
     let access = antiburn_cloud_capture::windows::QueueDatabaseAccess::pin(path)
         .map_err(|_| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
     let connection = Connection::open(path)?;
+    #[cfg(windows)]
+    {
+        use rusqlite::ffi;
+
+        // A sidecar probe can overlap the last SQLite close. Windows refuses
+        // new opens while a file is pending deletion. Keep both sidecar names
+        // and let SQLite checkpoint and truncate the WAL on the last close.
+        let mut persist: std::ffi::c_int = 1;
+        // SAFETY: The connection and the writable C integer stay live for the call.
+        let result = unsafe {
+            ffi::sqlite3_file_control(
+                connection.handle(),
+                c"main".as_ptr(),
+                ffi::SQLITE_FCNTL_PERSIST_WAL,
+                (&raw mut persist).cast(),
+            )
+        };
+        if result != ffi::SQLITE_OK {
+            return Err(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(result),
+                None,
+            ));
+        }
+        connection.pragma_update(None, "journal_size_limit", 0)?;
+    }
     connection.busy_timeout(Duration::from_secs(5))?;
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.pragma_update(None, "cache_size", -512)?;

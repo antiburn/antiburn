@@ -24,8 +24,6 @@ use serde::{Deserialize, Serialize};
 pub enum NudgeKind {
     /// An update check found a newer version.
     UpdateAvailable,
-    /// A scan could not finish.
-    ScanFailure,
     /// Free space on the startup volume fell below the user's threshold.
     DiskSpaceLow,
     /// A provider quota window crossed a configured usage milestone.

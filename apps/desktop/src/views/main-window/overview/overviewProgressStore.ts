@@ -7,6 +7,7 @@ import {
 } from "../../../lib/insightsIpc"
 import {
   getFolderPermissions,
+  onFolderPermissionsChanged,
   type AgentFoundCount,
   type ScanHistoryProgress,
   type ScanStatus,
@@ -343,6 +344,15 @@ async function start(): Promise<void> {
     refreshChecks()
     refreshPermissions()
   }
+
+  // Subscribe before a visibility change can start the first permission read.
+  await attach(
+    thisGeneration,
+    onFolderPermissionsChanged(() => {
+      if (thisGeneration === generation) refreshPermissions()
+    }),
+  )
+  if (thisGeneration !== generation) return
 
   await Promise.all([
     attach(

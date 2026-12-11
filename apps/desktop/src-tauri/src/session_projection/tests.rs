@@ -86,6 +86,8 @@ fn entry(session_id: &str) -> ActivityEntry {
         surface: "cli".into(),
         wsl_distro: None,
         remote_host_id: None,
+        #[cfg(feature = "cloud")]
+        source_revision: None,
         title: None,
         has_fork_parent: false,
         fork_child_count: 0,

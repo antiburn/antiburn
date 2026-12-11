@@ -1,10 +1,18 @@
-import { GitBranchPlus, GitFork, LoaderCircle, SquareTerminal } from "lucide-react"
+import {
+  CloudCheck,
+  CloudUpload,
+  GitBranchPlus,
+  GitFork,
+  LoaderCircle,
+  SquareTerminal,
+} from "lucide-react"
 import {
   defaultRangeExtractor,
   useVirtualizer,
   type VirtualItem,
 } from "@tanstack/react-virtual"
-import { useCallback, useRef, useState, type ReactNode } from "react"
+import { useCallback, useId, useRef, useState, type ReactNode } from "react"
+import type { SessionCloudSyncStatus } from "../../lib/cloud"
 
 import { pluralize } from "../../lib/presentation/text"
 import { cn } from "../../lib/cn"
@@ -42,6 +50,7 @@ import { WslOriginBadge } from "../presentation/WslOriginBadge"
 import { SessionStatusBar } from "./SessionStatusBar"
 import { SessionTooltipOwner } from "./SessionTooltipOwner"
 import type { SessionCostBadgeProps } from "./metrics/SessionCostBadge"
+import { SESSION_PILL_SHAPE } from "./metrics/sessionPill"
 import { roundedLimitPercent, type SessionLimitBadgeInfo } from "./metrics/SessionLimitBadge"
 import { CountPill } from "../ui/CountPill"
 import { ScrollPane } from "../ui/ScrollPane"
@@ -89,6 +98,10 @@ export interface SessionListEntry {
   hasForkParent?: boolean | undefined
   /** How many sessions were forked from this one. */
   forkChildCount?: number | undefined
+  /** Antiburn Cloud evidence scoped to the current account. */
+  cloudSync?: SessionCloudSyncStatus | undefined
+  /** Opaque revision of the local source checked for this row. */
+  sourceRevision?: string | undefined
   /** Display values for the cost pill; omit when nothing priced the session. */
   cost?: SessionCostBadgeProps | null | undefined
   /** Every billable token the session used, by the same measure as the
@@ -108,6 +121,10 @@ export interface SessionListProps {
     failed: boolean
     /** The host has resolved the filters for the loaded rows. */
     autoLoad: boolean
+    /** Permit explicit history reads when a filter cannot resolve all loaded rows. */
+    manualSearch?: boolean
+    /** Explain why the host is waiting before looking for older matches. */
+    pendingMessage?: string
     /** Reset the search budget when the active filters change. */
     filterKey: string
     /** Report a manual continuation button activation. */
@@ -221,6 +238,28 @@ function SessionRowTitle({
       )}
     </div>
   )
+}
+
+function cloudSyncLabel(status: SessionCloudSyncStatus | undefined): string | undefined {
+  if (status?.uploading) {
+    const workspace = status.uploadWorkspace
+    if (!workspace) return "Syncing to Antiburn Cloud"
+    if (workspace.kind === "personal") return "Syncing to your Personal workspace"
+    return workspace.name
+      ? `Syncing to Team workspace:\n${workspace.name}`
+      : "Syncing to a Team workspace"
+  }
+  if (status?.copy === "synced") {
+    if (!status.syncedWorkspaces?.length) return "A copy was synced to Antiburn Cloud"
+    return status.syncedWorkspaces
+      .map((workspace) => {
+        if (workspace.kind === "personal") return "Synced to your Personal workspace"
+        return workspace.name
+          ? `Synced to Team workspace:\n${workspace.name}`
+          : "Synced to a Team workspace"
+      })
+      .join(".\n")
+  }
 }
 
 type BadgeMetric = "cost" | "weeklyPercent" | "fiveHourPercent"
@@ -602,6 +641,9 @@ export function SessionRow({
     </div>
   )
   const titleContent = <SessionRowTitle entry={entry} active={active} />
+  const syncDescriptionId = useId()
+  const syncLabel = cloudSyncLabel(entry.cloudSync)
+  const SyncIcon = entry.cloudSync?.uploading ? CloudUpload : CloudCheck
 
   const interactiveProps = sessionRowInteractiveProps({
     clickable,
@@ -635,6 +677,7 @@ export function SessionRow({
         cardStateClassName,
       )}
       {...interactiveProps}
+      aria-describedby={syncLabel ? syncDescriptionId : undefined}
     >
       {entry.isActive && <span className="sr-only">Active session</span>}
 
@@ -658,7 +701,27 @@ export function SessionRow({
         />
       </div>
 
-      <div className="col-2 min-w-0">{titleContent}</div>
+      <div className="col-2 flex min-w-0 items-center gap-2">
+        {titleContent}
+        {syncLabel && (
+          <>
+            <Tooltip label={<span className="whitespace-pre-line">{syncLabel}</span>}>
+              <span
+                className={cn(
+                  SESSION_PILL_SHAPE,
+                  "inline-flex shrink-0 items-center bg-session-sync-pill text-label-secondary",
+                )}
+                data-session-sync-badge=""
+              >
+                <SyncIcon size={13} aria-hidden="true" />
+              </span>
+            </Tooltip>
+            <span id={syncDescriptionId} className="sr-only" aria-hidden="true">
+              {syncLabel.replaceAll("\n", " ")}
+            </span>
+          </>
+        )}
+      </div>
 
       {(hasContextIdentity || entry.timestamp) && (
         <div
@@ -1073,11 +1136,15 @@ export function SessionList({
     }
   }, [])
   const showEmpty = visibleCount === 0 && !continuation
-  const findOlderMatches = continuation?.autoLoad && exhaustedSearch === searchKey
+  const findOlderMatches =
+    continuation?.manualSearch || (continuation?.autoLoad && exhaustedSearch === searchKey)
   const continuationStatus = continuation && (
-    <div className="flex min-h-8 items-center justify-center px-3" ref={bindEndDemand}>
-      <span role="status" className="sr-only">
-        {continuation.loading ? "Loading more sessions…" : ""}
+    <div className="flex min-h-8 flex-col items-center justify-center px-3" ref={bindEndDemand}>
+      <span
+        role="status"
+        className={continuation.pendingMessage ? "type-body text-label-secondary" : "sr-only"}
+      >
+        {continuation.pendingMessage ?? (continuation.loading ? "Loading more sessions…" : "")}
       </span>
       {continuation.loading ? (
         <LoaderCircle

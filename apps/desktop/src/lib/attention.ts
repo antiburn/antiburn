@@ -1,39 +1,27 @@
-import type { StorageHealthPayload } from "./ipc"
+import type { AppSettings, LiveUsageSummaryPayload, StorageHealthPayload } from "./ipc"
+import { isTerminalLiveSignIn } from "./presentation/liveUsage"
 import type { SettingsPane } from "./settingsPanes"
 
 /**
- * Which attention banners the popover should be showing, derived from state the
- * app already has.
- *
- * Two rules decide what may appear here, and they are the reason this is a pure
- * function with its own tests rather than conditions scattered through the
- * view:
- *
- * 1. **A banner needs a real signal.** Every kind below is derived from
- *    something the shell reports — a repository the system refuses to let
- *    antiburn read, a database that rejected a write. There is no speculative
- *    kind, and there is no banner for a state the app cannot actually observe.
- * 2. **A banner needs somewhere to go.** Each carries exactly one action that
- *    either fixes the problem or retries the failed work. A banner that only
- *    announces bad news is a worse version of the status line.
- *
- * Update availability is deliberately *not* here. The Updates pane reports it,
- * a notification announces it once, and a third surface for the same fact would
- * be nagging.
+ * Derive popover warnings from failures the shell reports. Offer a recovery
+ * action only when it can help. A storage warning can remain after settings
+ * block the work that could clear it.
  */
 
 /** Which problem a banner describes. Doubles as its dismissal key. */
 export type AttentionKind = "storage" | "sourceAccess"
 
-/** What pressing a banner's action does. `openSettingsPane` opens the
- *  Settings window on that pane. */
-type AttentionAction = { kind: "openSettingsPane"; pane: SettingsPane } | { kind: "rescan" }
+/** What pressing a banner's action does. */
+type AttentionAction = { label: string } & (
+  | { kind: "openSettingsPane"; pane: SettingsPane }
+  | { kind: "rescan" }
+  | { kind: "refreshUsage" }
+)
 
 export interface AttentionBanner {
   id: AttentionKind
   message: string
-  actionLabel: string
-  action: AttentionAction
+  action: AttentionAction | null
   /**
    * Accessible name for the dismissal. Short on purpose: the message is a whole
    * sentence, and a button whose name is a sentence is a button a screen-reader
@@ -49,22 +37,89 @@ interface AttentionRepository {
   status: string
 }
 
+interface ProviderUsageAttention {
+  settings: Pick<
+    AppSettings,
+    "liveUsageEnabled" | "liveUsageStarted" | "liveUsageHiddenProviders"
+  > | null
+  liveUsage: Pick<LiveUsageSummaryPayload, "meters" | "errors" | "providers">
+}
+
 export interface AttentionInput {
   repositories: readonly AttentionRepository[]
   storage: StorageHealthPayload
+  providerUsage: ProviderUsageAttention
 }
 
-export function attentionBanners({ repositories, storage }: AttentionInput): AttentionBanner[] {
+/** Choose an action for provider history without treating a missing reading as a setup failure. */
+function providerUsageAction({
+  settings,
+  liveUsage,
+}: ProviderUsageAttention): AttentionAction | null {
+  if (!settings) return null
+
+  const usageSettings: AttentionAction = {
+    kind: "openSettingsPane",
+    pane: "usage",
+    label: "Usage settings",
+  }
+  if (!settings.liveUsageEnabled || !settings.liveUsageStarted) return usageSettings
+
+  const retry: AttentionAction = { kind: "refreshUsage", label: "Retry" }
+  // An older cached summary may not include the shell's list of registered providers.
+  if (liveUsage.meters.length === 0) return retry
+
+  // Settings may have changed since the summary reported which meters it showed.
+  const enabled = liveUsage.meters.filter(
+    (meter) => !settings.liveUsageHiddenProviders.includes(meter.provider),
+  )
+  if (enabled.length === 0) return usageSettings
+
+  const canRefresh = enabled.some((meter) => {
+    if (
+      liveUsage.providers.some(
+        (reading) =>
+          reading.provider === meter.provider &&
+          reading.accountKey &&
+          reading.windows.length > 0,
+      )
+    ) {
+      return true
+    }
+    const failure = liveUsage.errors.find((error) => error.provider === meter.provider)
+    if (failure) {
+      // A fetch can reach a provider that detection could not find.
+      return failure.detail !== "desktopOnly" && !isTerminalLiveSignIn(failure.detail)
+    }
+    return (
+      meter.detection !== "notInstalled" &&
+      meter.detection !== "installedNotSignedIn" &&
+      meter.detection !== "signInRequired"
+    )
+  })
+  return canRefresh ? retry : null
+}
+
+/** Return warnings in display order. The shell owns storage recovery. */
+export function attentionBanners({
+  repositories,
+  storage,
+  providerUsage,
+}: AttentionInput): AttentionBanner[] {
   const banners: AttentionBanner[] = []
 
-  // Storage first: when nothing can be written, every other problem is
-  // downstream of this one.
   if (storage.failing) {
+    const providerUsageFailed = storage.operation === "providerUsageHistory"
+    const message = storage.message ?? "Antiburn could not write to its local database"
+    const sessionIndexFailed = storage.operation == null || storage.operation === "sessionIndex"
     banners.push({
       id: "storage",
-      message: `${storage.message ?? "antiburn could not write to its local database"}. Nothing already indexed is lost, but new sessions are not being recorded.`,
-      actionLabel: "Retry",
-      action: { kind: "rescan" },
+      message: sessionIndexFailed
+        ? `${message}. Nothing already indexed is lost, but new sessions are not being recorded.`
+        : message,
+      action: providerUsageFailed
+        ? providerUsageAction(providerUsage)
+        : { kind: "rescan", label: "Retry" },
       dismissLabel: "Dismiss the storage warning",
     })
   }
@@ -80,8 +135,7 @@ export function attentionBanners({ repositories, storage }: AttentionInput): Att
         blocked.length === 1
           ? `The system is blocking antiburn from reading ${first}. Its sessions are missing from this list.`
           : `The system is blocking antiburn from reading ${blocked.length} repositories. Their sessions are missing from this list.`,
-      actionLabel: "Review",
-      action: { kind: "openSettingsPane", pane: "sessions" },
+      action: { kind: "openSettingsPane", pane: "sessions", label: "Review" },
       dismissLabel: "Dismiss the repository-access warning",
     })
   }

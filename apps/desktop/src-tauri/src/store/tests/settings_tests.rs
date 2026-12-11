@@ -148,18 +148,29 @@ fn bounded_project_publication_preserves_deferrals_and_rejects_stale_results() {
     let generation = store.repository_policy_snapshot().unwrap().generation;
     assert_eq!(
         store
-            .publish_session_project_deferrals(
+            .publish_session_project_deferrals_if_current(
                 generation,
-                HashMap::from([(key.clone(), (*incarnation, Some(document.clone())))]),
+                &HashMap::from([(key.clone(), (*incarnation, Some(document.clone())))]),
+                || true,
             )
             .unwrap(),
-        RepositoryPolicyPublishOutcome::Published,
+        Some((RepositoryPolicyPublishOutcome::Published, true)),
     );
     assert_eq!(
         store
             .publish_repository_refresh(generation, &[], Vec::new())
             .unwrap(),
-        RepositoryPolicyPublishOutcome::Published,
+        (RepositoryPolicyPublishOutcome::Published, false),
+    );
+    assert_eq!(
+        store
+            .publish_session_project_deferrals_if_current(
+                generation,
+                &HashMap::from([(key.clone(), (*incarnation, Some(document.clone())))]),
+                || true,
+            )
+            .unwrap(),
+        Some((RepositoryPolicyPublishOutcome::Published, false)),
     );
     store
         .publish_session_project_deferrals(generation, HashMap::new())
@@ -367,11 +378,10 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
         SESSION_DATA_RETENTION_DAYS_30
     );
 
-    // Notifications default on, both kinds with them, so the two per-kind
-    // preferences below are a real change rather than a re-statement.
+    // The master switch and both per-kind switches default to on.
     assert!(defaults.notifications_enabled);
     assert!(defaults.notify_update_available);
-    assert!(defaults.notify_scan_failure);
+    assert!(defaults.notify_disk_space_low);
     // Off by default: the Focus-status check needs its own macOS
     // authorization prompt, so the reader opts in first.
     assert!(!defaults.nudges_respect_dnd);
@@ -391,7 +401,6 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
             cloud_upload_enabled: true,
             notifications_enabled: false,
             notify_update_available: false,
-            notify_scan_failure: true,
             nudge_placement: NudgePlacement::TopRight,
             nudge_auto_dismiss_secs: 25,
             notification_sound: false,
@@ -453,11 +462,31 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
     // the limits section and opened the skills table.
     assert!(saved.skills_mcp_expanded);
     assert!(saved.discovery_paused);
-    // Each notification preference is stored on its own key, so a reader who
-    // silences the master switch keeps the per-kind choices they made.
     assert!(!saved.notifications_enabled);
     assert!(!saved.notify_update_available);
-    assert!(saved.notify_scan_failure);
+    assert!(!saved.notify_disk_space_low);
+}
+
+#[test]
+fn notification_choices_survive_toggling_the_master_switch() {
+    let store = store();
+    for (notify_update_available, notify_disk_space_low) in [(false, true), (true, false)] {
+        let mut expected = AppSettings {
+            notify_update_available,
+            notify_disk_space_low,
+            ..AppSettings::default()
+        };
+        assert_eq!(store.save_settings(&expected).unwrap(), expected);
+
+        for notifications_enabled in [false, true] {
+            let (_, saved) = store
+                .update_settings(|settings| settings.notifications_enabled = notifications_enabled)
+                .unwrap();
+            expected.notifications_enabled = notifications_enabled;
+            assert_eq!(saved, expected);
+            assert_eq!(store.settings().unwrap(), expected);
+        }
+    }
 }
 
 #[test]

@@ -73,7 +73,6 @@ const settings = {
   discoveryPaused: false,
   notificationsEnabled: true,
   notifyUpdateAvailable: true,
-  notifyScanFailure: true,
   nudgePlacement: "menuBar",
   nudgeAutoDismissSecs: 10,
   notificationSound: true,
@@ -277,6 +276,42 @@ function vendorCounts() {
 }
 
 function fixtureEntries(state: FixtureState) {
+  if (new URLSearchParams(window.location.search).has("cloudRows")) {
+    return [
+      { id: "uploading", title: "UI sizing and spacing pass", totalUsd: 0.68 },
+      {
+        id: "fork",
+        title: "[#952] Fix Claude Mod announcement display in desktop Sessions",
+        totalUsd: 22.99,
+      },
+      {
+        id: "failed",
+        title: "Fix session refresh after switching workspaces",
+        totalUsd: 12.28,
+      },
+      {
+        id: "unpriced",
+        title: "Read these guides at https://antiburn.example/guides/desktop-sessions",
+        totalUsd: null,
+      },
+      { id: "local", title: "Verify keyboard focus in the filter menu", totalUsd: 1.04 },
+      ...Array.from({ length: 6 }, (_, index) => ({
+        id: `older-${index}`,
+        title: `Older session ${index + 1}`,
+        totalUsd: 5.48,
+      })),
+    ].map(({ id, title, totalUsd }, index) => ({
+      ...entries[0]!,
+      title,
+      sessionId: id,
+      timestamp: new Date(
+        Date.parse(now) - (index < 5 ? 0 : 86_400_000) - index * 1000,
+      ).toISOString(),
+      isActive: false,
+      forkChildCount: id === "fork" ? 1 : 0,
+      cost: totalUsd === null ? null : { ...entries[0]!.cost!, totalUsd },
+    }))
+  }
   if (vendorFixture())
     return vendorCounts()
       .filter((row) => row.sessions > 0)
@@ -405,6 +440,19 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     case "hud_island_available":
       return new URLSearchParams(window.location.search).get("hud") !== "floating"
     case "cloud_status":
+      if (new URLSearchParams(window.location.search).has("cloudRows")) {
+        return {
+          ...emptyCloudSnapshot,
+          authEnabled: true,
+          captureEnabled: true,
+          folderSyncVersion: 1,
+          status: "signed_in",
+          identity: { id: "fixture-account", login: "fixture" },
+          destination: { id: "fixture-personal", name: "Personal", kind: "personal" },
+          sessionReceiptScope: { key: "fixture-grant", expiresAt: 2_000_000_000, live: true },
+          draft: { screen: "complete" },
+        }
+      }
       if (new URLSearchParams(window.location.search).get("cloudSettings") === "ready") {
         return {
           authEnabled: true,
@@ -421,6 +469,35 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
         authEnabled:
           new URLSearchParams(window.location.search).get("onboardingCloud") === "enabled",
       }
+    case "cloud_session_sync": {
+      const sessions = args?.sessions as { sessionId: string }[]
+      const accepted = document.body.dataset.fixtureUpload === "accepted"
+      const teamAccessLost = document.body.dataset.fixtureTeamAccess === "lost"
+      return sessions.map(({ sessionId }) => ({
+        copy:
+          (sessionId === "fork" && !teamAccessLost) ||
+          ["failed", "unpriced"].includes(sessionId) ||
+          (accepted && sessionId === "uploading")
+            ? "synced"
+            : "local",
+        uploading: sessionId === "uploading" && !accepted,
+        ...(sessionId === "uploading" && !accepted
+          ? {
+              uploadWorkspace:
+                document.body.dataset.fixtureUpload === "team"
+                  ? { kind: "team", name: "Design Studio" }
+                  : { kind: "personal" },
+            }
+          : {}),
+        ...(sessionId === "fork" && !teamAccessLost
+          ? { syncedWorkspaces: [{ kind: "team", name: "Design Studio" }] }
+          : ["failed", "unpriced"].includes(sessionId) ||
+              (accepted && sessionId === "uploading")
+            ? { syncedWorkspaces: [{ kind: "personal" }] }
+            : {}),
+        workspaceCheckRequired: sessionId === "fork",
+      }))
+    }
     case "cloud_folder_sync_read": {
       const folders: CloudFolderSyncSnapshot["inputs"]["folders"] = [
         {
@@ -583,6 +660,7 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
       return {
         appVersion: "0.5.2",
         cloudEnabled:
+          new URLSearchParams(window.location.search).has("cloudRows") ||
           new URLSearchParams(window.location.search).get("onboardingCloud") === "enabled",
         debugBuild: true,
         arch: "arm64",
@@ -597,6 +675,17 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
         analyticsOperator: null,
       }
     case "get_session_hygiene": {
+      if (new URLSearchParams(window.location.search).has("cloudRows")) {
+        const sessions = args?.sessions as { sessionId: string }[]
+        return sessions.map(({ sessionId }) => ({
+          evidenceState: "ready",
+          unusedResources: null,
+          badges:
+            sessionId === "failed"
+              ? [{ id: "sessionOverdepth", status: "finding", notAssessedReason: null }]
+              : [],
+        }))
+      }
       const mode = new URLSearchParams(window.location.search).get("slow-hygiene")
       if (mode) {
         const sessions = args?.sessions as { agent: string }[]

@@ -41,28 +41,7 @@ const usageMilestone: Nudge = {
   timeoutMs: 10_000,
 }
 
-/**
- * A payload with no `recommendations` at all: the wire contract omits an empty
- * array (Rust `skip_serializing_if`), so it arrives with the field absent rather
- * than as `[]`.
- */
-const scanFailureNoRecs = {
-  id: "scan-failure-1",
-  kind: "scanFailure",
-  tone: "warning",
-  title: "Scan failed",
-  subtitle: "Could not read ~/.claude/projects.",
-  description:
-    "Review scan folders and folder access, then rescan. Everything already indexed is unaffected.",
-  actions: [
-    { id: "notification_settings", label: "Settings", primary: false },
-    { id: "dismiss", label: "Not now", primary: false },
-    { id: "review_sources", label: "Review sources", primary: true },
-  ],
-  timeoutMs: 10_000,
-} as unknown as Nudge
-
-/** The only primary CTA is a dismiss, so a body click has nothing to run. */
+/** A warning with no recommendations and a primary dismiss action. */
 const diskSpaceLow: Nudge = {
   id: "disk-space-low-1",
   kind: "diskSpaceLow",
@@ -227,7 +206,7 @@ describe("NudgeView", () => {
       act(() => {
         vi.advanceTimersByTime(300)
       })
-      showNudge(scanFailureNoRecs)
+      showNudge(diskSpaceLow)
 
       act(() => {
         vi.advanceTimersByTime(50)
@@ -292,15 +271,15 @@ describe("NudgeView", () => {
 
   it("expands a nudge that has no recommendations field without crashing", () => {
     const { container } = render(<NudgeView />)
-    showNudge(scanFailureNoRecs)
+    showNudge(diskSpaceLow)
 
     act(() => {
       fireEvent.mouseEnter(container.firstElementChild as HTMLElement)
     })
 
-    expect(screen.getByText("Scan failed")).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "Review sources" })).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "Not now" })).toBeInTheDocument()
+    expect(screen.getByText(diskSpaceLow.title)).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Got it" })).toBeInTheDocument()
   })
 
   it("reveals on show, then animates a resize on expand so the notification grows in place", () => {
@@ -354,10 +333,10 @@ describe("NudgeView", () => {
     // A new nudge replaces it under the still-resting cursor — no `mouseLeave`
     // ever fires — so it should start collapsed rather than inherit the
     // outgoing nudge's expanded state.
-    showNudge(scanFailureNoRecs)
+    showNudge(diskSpaceLow)
 
-    expect(screen.getByText("Scan failed")).toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: "Review sources" })).not.toBeInTheDocument()
+    expect(screen.getByText(diskSpaceLow.title)).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Got it" })).not.toBeInTheDocument()
   })
 
   it("sends a CTA target through to the shell", () => {
@@ -370,7 +349,7 @@ describe("NudgeView", () => {
     act(() => {
       fireEvent.click(screen.getByRole("button", { name: "View session" }))
     })
-    showNudge(scanFailureNoRecs)
+    showNudge(diskSpaceLow)
 
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
       kind: "usageMilestone",
@@ -389,7 +368,7 @@ describe("NudgeView", () => {
     act(() => {
       fireEvent.click(screen.getByRole("button", { name: "Settings" }))
     })
-    showNudge(scanFailureNoRecs)
+    showNudge(diskSpaceLow)
 
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
       kind: "usageMilestone",
@@ -405,7 +384,7 @@ describe("NudgeView", () => {
     act(() => {
       fireEvent.click(screen.getByText(usageMilestone.title))
     })
-    showNudge(scanFailureNoRecs)
+    showNudge(diskSpaceLow)
 
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
       kind: "usageMilestone",
@@ -449,22 +428,20 @@ describe("NudgeView", () => {
     })
   })
 
-  it("clicks through the body even while collapsed — no hover needed", () => {
+  it("sends the primary action and its target from the collapsed body", () => {
     render(<NudgeView />)
-    showNudge(scanFailureNoRecs)
+    showNudge(targeted)
 
-    // No `mouseEnter`: the action bar isn't even rendered, yet the body still
-    // resolves the nudge's primary CTA.
-    expect(screen.queryByRole("button", { name: "Review sources" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "View session" })).not.toBeInTheDocument()
     act(() => {
-      fireEvent.click(screen.getByText("Scan failed"))
+      fireEvent.click(screen.getByText(targeted.title))
     })
-    showNudge(usageMilestone)
+    showNudge(diskSpaceLow)
 
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
-      kind: "scanFailure",
-      actionId: "review_sources",
-      target: undefined,
+      kind: "usageMilestone",
+      actionId: "view_session",
+      target: { type: "session", agent: "claude", sessionId: "session-9", environment: null },
     })
   })
 
@@ -512,7 +489,7 @@ describe("NudgeView", () => {
       fireEvent.click(screen.getByRole("button", { name: "View session" }))
       fireEvent.click(screen.getByRole("button", { name: "View session" }))
     })
-    showNudge(scanFailureNoRecs)
+    showNudge(diskSpaceLow)
 
     // The action bar is a sibling of the clickable body, so the button's click
     // never bubbles into it either.
@@ -536,7 +513,7 @@ describe("NudgeView", () => {
       fireEvent.click(screen.getByRole("button", { name: "Close" }))
       fireEvent.click(screen.getByRole("button", { name: "Close" }))
     })
-    showNudge(scanFailureNoRecs)
+    showNudge(diskSpaceLow)
 
     expect(callsTo("nudge_dismiss")).toBe(1)
     expect(callsTo("nudge_action")).toBe(0)

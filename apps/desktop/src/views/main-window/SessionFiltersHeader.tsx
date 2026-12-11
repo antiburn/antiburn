@@ -1,7 +1,7 @@
 import { noteSessionFilter, type SessionFilterControl } from "../../lib/sessionAnalytics"
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu"
 import * as TooltipPrimitive from "@radix-ui/react-tooltip"
-import { Check, ListFilter, Minus, X } from "lucide-react"
+import { Check, CloudCheck, Laptop, ListFilter, Minus, X, type LucideIcon } from "lucide-react"
 import { useCallback, useRef, useState, type MouseEvent, type RefObject } from "react"
 
 import { pluralize } from "../../lib/presentation/text"
@@ -13,6 +13,7 @@ import {
   type BurnCheckMark,
 } from "../../components/burn-checks/burnCheckMarks"
 import type {
+  SessionCloudSyncFilter,
   SessionFilterCounts,
   SessionFilters,
   SessionResultFilter,
@@ -37,6 +38,8 @@ export interface SessionFiltersHeaderProps {
   onResetAgents: () => void
   onResultChange: (result: SessionResultFilter) => void
   onSpendChange: (spend: SessionSpendFilter) => void
+  onCloudSyncChange?: (value: SessionCloudSyncFilter) => void
+  cloudCountsPending?: boolean
   onClear: () => void
   highCostThresholdUsd?: number | undefined
   days: number
@@ -61,12 +64,19 @@ type FilterOption<T> = {
   description?: string | undefined
   tooltip?: string | undefined
   mark?: BurnCheckMark
+  icon?: LucideIcon
 }
 
 const RESULT_OPTIONS: ReadonlyArray<FilterOption<SessionResultFilter>> = [
   { value: "all", label: "All results" },
   { value: "failing", label: "Failed", mark: BURN_CHECK_MARKS.finding },
   { value: "passing", label: "Passed", mark: BURN_CHECK_MARKS.clean },
+]
+
+const CLOUD_OPTIONS: ReadonlyArray<FilterOption<SessionCloudSyncFilter>> = [
+  { value: "all", label: "All sessions" },
+  { value: "local", label: "Local only", icon: Laptop },
+  { value: "synced", label: "Synced", icon: CloudCheck },
 ]
 
 const HIGH_COST_EXPLANATION =
@@ -117,7 +127,9 @@ function MenuCount({ count }: { count: number }) {
   return <CountPill count={count} className="session-filter-count ml-auto" aria-hidden="true" />
 }
 
-function FilterRadioGroup<T extends SessionResultFilter | SessionSpendFilter>({
+function FilterRadioGroup<
+  T extends SessionResultFilter | SessionSpendFilter | SessionCloudSyncFilter,
+>({
   label,
   value,
   options,
@@ -142,6 +154,7 @@ function FilterRadioGroup<T extends SessionResultFilter | SessionSpendFilter>({
       <DropdownMenu.RadioGroup value={value} onValueChange={(next) => onChange(next as T)}>
         {options.map((option) => {
           const Mark = option.mark?.Icon
+          const Icon = option.icon
           const item = (
             <DropdownMenu.RadioItem
               key={option.value}
@@ -168,6 +181,9 @@ function FilterRadioGroup<T extends SessionResultFilter | SessionSpendFilter>({
                   className={`session-filter-result-mark shrink-0 ${option.mark?.iconClass}`}
                   aria-hidden="true"
                 />
+              ) : null}
+              {Icon ? (
+                <Icon size={14} className="shrink-0 text-label-secondary" aria-hidden="true" />
               ) : null}
               <span className="flex flex-col">
                 <span>{option.label}</span>
@@ -242,6 +258,8 @@ export function SessionFiltersHeader({
   onResetAgents,
   onResultChange,
   onSpendChange,
+  onCloudSyncChange,
+  cloudCountsPending,
   onClear,
   highCostThresholdUsd,
   days,
@@ -321,6 +339,15 @@ export function SessionFiltersHeader({
             remove: () => onSpendChange("all"),
           },
         ]),
+    ...(filters.cloudSync && onCloudSyncChange
+      ? [
+          {
+            id: `cloud:${filters.cloudSync}`,
+            label: filters.cloudSync === "local" ? "Local only" : "Synced",
+            remove: () => onCloudSyncChange("all"),
+          },
+        ]
+      : []),
   ]
 
   function restoreFocus(targetId?: string) {
@@ -337,14 +364,19 @@ export function SessionFiltersHeader({
       ? "remove_agent_chip"
       : chip.id.startsWith("result:")
         ? "remove_result_chip"
-        : "remove_spend_chip"
+        : chip.id.startsWith("cloud:")
+          ? "remove_cloud_sync_chip"
+          : "remove_spend_chip"
     noteSessionFilter(action)
     chip.remove()
     if (event.detail === 0) restoreFocus(focusTarget)
   }
 
   const hasFilters =
-    filters.agents.length > 0 || filters.result !== "all" || filters.spend !== "all"
+    filters.agents.length > 0 ||
+    filters.result !== "all" ||
+    filters.spend !== "all" ||
+    (onCloudSyncChange !== undefined && filters.cloudSync !== undefined)
   const totalIsPartial = sessionTotal === null && hasMoreSessions
   const displayTotal = sessionTotal ?? counts.all
   const matchesArePartial = hasMoreSessions || awaitingResultFilter
@@ -530,6 +562,20 @@ export function SessionFiltersHeader({
                   onChange={onResultChange}
                   onActivate={(value) => noteSessionFilter(`result_${value}`)}
                 />
+                {onCloudSyncChange && (
+                  <>
+                    <DropdownMenu.Separator className="ui-menu-separator" />
+                    <FilterRadioGroup
+                      label="Cloud sync"
+                      value={filters.cloudSync ?? "all"}
+                      options={CLOUD_OPTIONS}
+                      counts={counts.cloudSync}
+                      hasMoreSessions={hasMoreSessions || cloudCountsPending === true}
+                      onChange={onCloudSyncChange}
+                      onActivate={(value) => noteSessionFilter(`cloud_sync_${value}`)}
+                    />
+                  </>
+                )}
                 <DropdownMenu.Separator className="ui-menu-separator" />
                 <FilterRadioGroup
                   label="Spend"

@@ -1,6 +1,7 @@
 use super::super::prepare::{PreparationHooks, PreparationStage};
 use super::*;
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicI64, AtomicUsize};
+use tauri::Listener;
 use tokio::sync::Semaphore;
 
 #[path = "tests/historical_source_recovery_integration_tests.rs"]
@@ -56,17 +57,22 @@ fn fixture_log(home: &std::path::Path, id: &str) -> SessionLog {
 }
 
 fn writer(store: &Store) -> IncrementalAdmission<'_> {
+    writer_with_fence(store, store.capture_destructive_write_epoch())
+}
+
+fn writer_with_fence(store: &Store, write_fence: u64) -> IncrementalAdmission<'_> {
     IncrementalAdmission {
         io: AdmissionIo::Test {
             cancel: Arc::new(AtomicBool::new(false)),
             reports: Arc::new(Mutex::new(Vec::new())),
             now: Arc::new(AtomicI64::new(unix_now())),
             cancel_after_report: false,
+            storage_app: None,
         },
         store,
         previous_records: HashMap::new(),
         evidence_agents: agents::evidence_cohort(),
-        write_fence: store.capture_destructive_write_epoch(),
+        write_fence,
         error: None,
         outcomes: HashMap::new(),
         list_changed: false,
@@ -394,6 +400,364 @@ async fn superseded_project_deferral_publication_is_reported_after_policy_change
 }
 
 #[tokio::test]
+async fn a_busy_session_write_keeps_folder_updates_for_store_replay() {
+    replay_folder_updates_after_contention(PreparationStage::Git).await;
+}
+
+#[tokio::test]
+async fn a_busy_folder_publication_keeps_folder_updates_for_store_replay() {
+    replay_folder_updates_after_contention(PreparationStage::DeferralPublication).await;
+}
+
+async fn replay_folder_updates_after_contention(stage: PreparationStage) {
+    let id = "folder-update";
+    let (home, store, write_fence, first, next) = tokio::task::spawn_blocking(move || {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::open(home.path()).unwrap();
+        store.lock().busy_timeout(Duration::ZERO).unwrap();
+        let first = fixture_log(home.path(), id);
+        let next = fixture_log(home.path(), "next-folder-update");
+        let write_fence = store.capture_destructive_write_epoch();
+        (home, store, write_fence, first, next)
+    })
+    .await
+    .unwrap();
+    let controller = ScanController::default();
+    let key = SessionKey::new("native", first.agent_type.slug(), id);
+    let blocked = if stage == PreparationStage::Git {
+        next.source_label()
+    } else {
+        id.to_owned()
+    };
+    let (entered, mut arrivals) = mpsc::unbounded_channel();
+    let hooks = Arc::new(PreparationHooks {
+        stage,
+        blocked: HashSet::from([blocked.clone()]),
+        panic: HashSet::new(),
+        panic_once: AtomicBool::new(false),
+        entered,
+        release: Semaphore::new(0),
+    });
+    let policy = store_task(&store, {
+        let home = home.path().to_path_buf();
+        let hooks = Arc::clone(&hooks);
+        move |store| Ok(policy(&store, &home, Some(hooks)))
+    })
+    .await
+    .unwrap();
+    let generation = policy.repository_policy.generation;
+    let mut admission = writer_with_fence(&store, write_fence);
+    let app = tauri::test::mock_app();
+    let permission_events = Arc::new(AtomicUsize::new(0));
+    app.listen(EVENT_FOLDER_PERMISSIONS_CHANGED, {
+        let permission_events = Arc::clone(&permission_events);
+        move |_| {
+            permission_events.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let AdmissionIo::Test { storage_app, .. } = &mut admission.io else {
+        unreachable!();
+    };
+    *storage_app = Some(app.handle().clone());
+    let (sender, finite) = mpsc::channel(1);
+    let (_live_sender, live) = mpsc::channel(1);
+    let (title_sender, titles) = mpsc::channel(1);
+    drop(title_sender);
+    sender.send(batch(vec![first.clone()])).await.unwrap();
+    let control = async {
+        wait_for_row(&store, id).await;
+        let incarnation = store_task(&store, {
+            let key = key.clone();
+            let label = first.source_label();
+            let cwd = home.path().join("Documents/project").display().to_string();
+            move |store| {
+                let incarnation = store
+                    .begin_session_write(&key, &label)?
+                    .stored_incarnation()
+                    .unwrap();
+                store.publish_session_project_deferrals(
+                    generation,
+                    HashMap::from([(
+                        key,
+                        (
+                            incarnation,
+                            Some(DeferredProtectedPath {
+                                cwd,
+                                protected_dir: "Documents".to_owned(),
+                            }),
+                        ),
+                    )]),
+                )?;
+                Ok(incarnation)
+            }
+        })
+        .await
+        .unwrap();
+        // The first session accepts its project and prepares to clear this old entry.
+        if stage == PreparationStage::Git {
+            sender.send(batch(vec![next.clone()])).await.unwrap();
+        }
+        drop(sender);
+        assert_eq!(arrivals.recv().await.as_deref(), Some(blocked.as_str()));
+        let database = crate::store::database_path(home.path());
+        let blocker = tokio::task::spawn_blocking(move || {
+            let blocker = rusqlite::Connection::open(database).unwrap();
+            blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+            blocker
+        })
+        .await
+        .unwrap();
+        hooks.release.add_permits(1);
+        (incarnation, blocker)
+    };
+    let (described, (incarnation, blocker)) =
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                run_with_titles(
+                    finite,
+                    live,
+                    titles,
+                    None,
+                    Some(&controller),
+                    &policy,
+                    &mut admission,
+                ),
+                control,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(described.records.len(), 1);
+    assert!(sqlite_contention(&admission.finish().unwrap_err()).is_some());
+    assert!(controller.project_deferral_retry_due().is_some());
+    let retained = {
+        let slot = controller.pending_project_deferrals();
+        let pending = &slot.as_ref().unwrap().batch;
+        assert_eq!(pending.policy_generation, generation);
+        assert_eq!(pending.changes.len(), 1);
+        assert!(matches!(
+            pending.changes.get(&key),
+            Some((stored_incarnation, None)) if *stored_incarnation == incarnation
+        ));
+        Arc::clone(pending)
+    };
+    store_task(&store, move |store| {
+        assert_eq!(store.deferred_permission_dirs()?.len(), 1);
+        assert!(store.evidence_source_refresh_reason(&key)?.is_none());
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    if stage == PreparationStage::DeferralPublication {
+        let write_fence = store_task(&store, |store| Ok(store.capture_destructive_write_epoch()))
+            .await
+            .unwrap();
+        let mut next_admission = writer_with_fence(&store, write_fence);
+        let (sender, finite) = mpsc::channel(1);
+        let (_live_sender, live) = mpsc::channel(1);
+        let (title_sender, titles) = mpsc::channel(1);
+        drop(title_sender);
+        sender.send(batch(vec![next])).await.unwrap();
+        drop(sender);
+
+        // A later pass cannot admit its ready session while the retained batch still needs replay.
+        let described = run_with_titles(
+            finite,
+            live,
+            titles,
+            None,
+            Some(&controller),
+            &policy,
+            &mut next_admission,
+        )
+        .await;
+        assert!(sqlite_contention(&next_admission.finish().unwrap_err()).is_some());
+        assert!(described.records.is_empty());
+        assert!(next_admission.outcomes.is_empty());
+        let slot = controller.pending_project_deferrals();
+        assert!(Arc::ptr_eq(&slot.as_ref().unwrap().batch, &retained));
+    }
+
+    let SessionSource::File(transcript) = first.source else {
+        unreachable!();
+    };
+    tokio::fs::remove_file(transcript).await.unwrap();
+    let AdmissionIo::Test { cancel, .. } = &admission.io else {
+        unreachable!();
+    };
+    cancel.store(true, Ordering::SeqCst);
+    let now = tokio::time::Instant::now();
+    controller.pending_project_deferrals().as_mut().unwrap().due = now;
+    replay_pending_project_deferrals(&controller, &store, &admission.io)
+        .await
+        .unwrap();
+    assert!(controller.project_deferral_retry_due().unwrap() > now);
+    assert_eq!(permission_events.load(Ordering::SeqCst), 0);
+    cancel.store(false, Ordering::SeqCst);
+    tokio::task::spawn_blocking(move || blocker.execute_batch("ROLLBACK").unwrap())
+        .await
+        .unwrap();
+    replay_pending_project_deferrals(&controller, &store, &admission.io)
+        .await
+        .unwrap();
+
+    assert!(controller.project_deferral_retry_due().is_none());
+    assert_eq!(permission_events.load(Ordering::SeqCst), 1);
+    publish_project_deferrals(None, &store, &admission.io, &retained)
+        .await
+        .unwrap();
+    assert_eq!(permission_events.load(Ordering::SeqCst), 1);
+    drop(admission);
+    tokio::task::spawn_blocking(move || {
+        assert!(store.deferred_permission_dirs().unwrap().is_empty());
+        drop(store);
+        home.close().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stopping_after_a_session_commits_keeps_its_folder_updates() {
+    let id = "stopped-folder-update";
+    let (home, store, write_fence, log, policy, mut arrivals, hooks) =
+        tokio::task::spawn_blocking(move || {
+            let home = tempfile::tempdir().unwrap();
+            let store = Store::open_in_memory(home.path()).unwrap();
+            let log = fixture_log(home.path(), id);
+            let (entered, arrivals) = mpsc::unbounded_channel();
+            let hooks = Arc::new(PreparationHooks {
+                stage: PreparationStage::DeferralPublication,
+                blocked: HashSet::from([id.to_owned()]),
+                panic: HashSet::new(),
+                panic_once: AtomicBool::new(false),
+                entered,
+                release: Semaphore::new(0),
+            });
+            let policy = policy(&store, home.path(), Some(hooks.clone()));
+            let write_fence = store.capture_destructive_write_epoch();
+            (home, store, write_fence, log, policy, arrivals, hooks)
+        })
+        .await
+        .unwrap();
+    let controller = ScanController::default();
+    let mut admission = writer_with_fence(&store, write_fence);
+    let AdmissionIo::Test { cancel, .. } = &admission.io else {
+        unreachable!();
+    };
+    let cancel = Arc::clone(cancel);
+    let (sender, finite) = mpsc::channel(1);
+    let (_live_sender, live) = mpsc::channel(1);
+    let (title_sender, titles) = mpsc::channel(1);
+    drop(title_sender);
+    sender.send(batch(vec![log])).await.unwrap();
+    drop(sender);
+
+    let (described, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            run_with_titles(
+                finite,
+                live,
+                titles,
+                None,
+                Some(&controller),
+                &policy,
+                &mut admission
+            ),
+            async {
+                assert_eq!(arrivals.recv().await.as_deref(), Some(id));
+                assert!(controller.project_deferral_retry_due().is_none());
+                cancel.store(true, Ordering::SeqCst);
+                hooks.release.add_permits(1);
+            },
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(described.records.len(), 1);
+    assert!(controller.project_deferral_retry_due().is_some());
+    cancel.store(false, Ordering::SeqCst);
+    replay_pending_project_deferrals(&controller, &store, &admission.io)
+        .await
+        .unwrap();
+    assert!(controller.project_deferral_retry_due().is_none());
+    drop(admission);
+    tokio::task::spawn_blocking(move || {
+        drop(store);
+        home.close().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_read_only_folder_replay_reports_storage_health_and_clears_the_retry() {
+    let (home, store, write_fence, generation) = tokio::task::spawn_blocking(|| {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory(home.path()).unwrap();
+        let generation = store.repository_policy_snapshot().unwrap().generation;
+        store
+            .lock()
+            .pragma_update(None, "query_only", true)
+            .unwrap();
+        let write_fence = store.capture_destructive_write_epoch();
+        (home, store, write_fence, generation)
+    })
+    .await
+    .unwrap();
+    let controller = ScanController::default();
+    *controller.pending_project_deferrals() = Some(ProjectDeferralRetry {
+        batch: Arc::new(PendingProjectDeferrals {
+            policy_generation: generation,
+            changes: HashMap::from([(
+                SessionKey::new("native", AgentKind::Claude.slug(), "folder-update"),
+                (
+                    Incarnation(1),
+                    Some(DeferredProtectedPath {
+                        cwd: home.path().join("Documents/project").display().to_string(),
+                        protected_dir: "Documents".to_owned(),
+                    }),
+                ),
+            )]),
+            source_refresh: false,
+            publication: Mutex::new(()),
+        }),
+        due: tokio::time::Instant::now(),
+    });
+    let app = tauri::test::mock_app();
+    app.manage(storage_health::StorageHealth::default());
+    let health = app.state::<storage_health::StorageHealth>();
+    let mut io = writer_with_fence(&store, write_fence).io;
+    let AdmissionIo::Test { storage_app, .. } = &mut io else {
+        unreachable!();
+    };
+    *storage_app = Some(app.handle().clone());
+
+    let error = replay_pending_project_deferrals(&controller, &store, &io)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(rusqlite::ErrorCode::ReadOnly)
+    );
+    assert!(controller.project_deferral_retry_due().is_none());
+    let failure = health.status();
+    assert_eq!(failure.operation, Some(StorageOperation::FolderPermissions));
+    assert!(failure.message.as_deref().unwrap().contains("Check access"));
+    io.note_written(StorageOperation::SessionIndex);
+    assert_eq!(health.status(), failure);
+    tokio::task::spawn_blocking(move || {
+        drop(store);
+        home.close().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn stale_queued_project_result_skips_git_and_preserves_existing_record() {
     let home = tempfile::tempdir().unwrap();
     let store = Store::open_in_memory(home.path()).unwrap();
@@ -515,7 +879,7 @@ async fn opencode_admission_barrier(
     let pending = store.pending_source_fingerprint(&key).unwrap().unwrap();
     assert!(
         store
-            .complete_source_fingerprint(&pending, "old-fingerprint", now)
+            .complete_source_fingerprint(&pending, "old-fingerprint", now, || false)
             .unwrap()
     );
     store
@@ -692,7 +1056,7 @@ async fn production_owner_recovers_dropped_hash_after_restart_outside_the_activi
     store.upsert_sessions(&[record], &["opencode"]).unwrap();
     assert_eq!(
         store
-            .claim_source_fingerprints(1000, &HashSet::new(), 2, 1000)
+            .claim_source_fingerprints(1000, &HashSet::new(), 2, 1000, || false)
             .unwrap()
             .len(),
         1
@@ -866,12 +1230,19 @@ async fn recover_early_v80_source_at(now: i64, recent: bool) {
 }
 
 async fn wait_for_row(store: &Store, id: &str) {
+    let key = id.to_owned();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !store
-            .session_records()
-            .unwrap()
-            .values()
-            .any(|record| record.key.session_id == id)
+        while !store_task(store, {
+            let key = key.clone();
+            move |store| {
+                Ok(store
+                    .session_records()?
+                    .values()
+                    .any(|record| record.key.session_id == key))
+            }
+        })
+        .await
+        .unwrap()
         {
             tokio::task::yield_now().await;
         }
@@ -999,7 +1370,7 @@ async fn finite_owner_waits_for_title_producer_handoff() {
     drop(finite_sender);
     drop(live_sender);
 
-    let owner = run_with_titles(finite, live, titles, None, &policy, &mut writer);
+    let owner = run_with_titles(finite, live, titles, None, None, &policy, &mut writer);
     tokio::pin!(owner);
     tokio::select! {
         _ = &mut owner => {

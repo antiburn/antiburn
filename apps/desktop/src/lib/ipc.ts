@@ -76,7 +76,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   cloudUploadEnabled: false,
   notificationsEnabled: true,
   notifyUpdateAvailable: true,
-  notifyScanFailure: true,
   nudgePlacement: "menuBar",
   nudgeAutoDismissSecs: 10,
   notificationSound: true,
@@ -188,7 +187,7 @@ export async function postTestNotification(): Promise<void> {
 
 /** The notification kinds the shell can post a sample of. */
 export type SampleNotificationKind =
-  "updateAvailable" | "scanFailure" | "diskSpaceLow" | "usageMilestone" | "test"
+  "updateAvailable" | "diskSpaceLow" | "usageMilestone" | "test"
 
 /**
  * Posts a sample notification of one kind, with fixed figures, so the copy
@@ -577,6 +576,9 @@ export type SessionFilterAction =
   | "spend_notable"
   | "spend_material"
   | "spend_all"
+  | "cloud_sync_all"
+  | "cloud_sync_local"
+  | "cloud_sync_synced"
   | "cleared_all"
 
 function isNativePeekInteraction(interaction: Interaction): boolean {
@@ -1151,6 +1153,12 @@ export async function onUpdateStatus(
 export async function getFolderPermissions(): Promise<FolderPermissions> {
   if (!hasShell()) return { deferred: [], granted: [], supported: false }
   return invoke<FolderPermissions>("get_folder_permissions")
+}
+
+/** Subscribe to folder observations saved by the scanner or its replay. */
+export async function onFolderPermissionsChanged(handler: () => void): Promise<UnlistenFn> {
+  if (!hasShell()) return noShellUnlisten
+  return listen("folder-permissions:changed", () => handler())
 }
 
 /**

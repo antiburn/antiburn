@@ -200,7 +200,7 @@ pub(crate) async fn session_activity_stream(
                     .activity_has_admissions(
                         membership_sequence,
                         tail.epoch,
-                        rows[BATCH_SIZE - 1].updated_at_epoch.unwrap_or_default(),
+                        rows[BATCH_SIZE - 1].0.updated_at_epoch.unwrap_or_default(),
                         &excluded,
                     )
                     .map_err(fail)?
@@ -230,7 +230,7 @@ pub(crate) async fn session_activity_stream(
             rows.len() <= BATCH_SIZE
         };
         rows.truncate(BATCH_SIZE);
-        let next_position = rows.last().map(|row| ActiveCursor {
+        let next_position = rows.last().map(|(row, _)| ActiveCursor {
             epoch: row.updated_at_epoch.unwrap_or_default(),
             session_id: row.key.session_id.clone(),
             environment_key: row.key.environment_key.clone(),
@@ -244,7 +244,7 @@ pub(crate) async fn session_activity_stream(
             .then(|| store.activity_session_count(range_start, now, &excluded))
             .transpose()
             .map_err(fail)?;
-        let repositories = if rows.iter().any(|row| {
+        let repositories = if rows.iter().any(|(row, _)| {
             row.key.remote_host_id().is_none()
                 && row.cwd.as_ref().is_some_and(|cwd| !cwd.is_empty())
         }) {
@@ -265,7 +265,9 @@ pub(crate) async fn session_activity_stream(
         };
         let entries = rows
             .into_iter()
-            .map(|row| activity_entry(&store, repositories, row, now).map_err(fail))
+            .map(|(row, incarnation)| {
+                activity_entry(&store, repositories, row, Some(incarnation), now).map_err(fail)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         if entries
             .iter()

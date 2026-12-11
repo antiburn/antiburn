@@ -420,6 +420,7 @@ struct ObservedDelivery {
 
 impl DeliveryActivity for ObservedDelivery {
     fn accepted(&self, source: AcceptedSource) {
+        super::super::session_sync::notify(&self.app);
         let controller = self.app.state::<super::Controller>();
         let host = &controller.folder_sync;
         let mut worker = checks(host);
@@ -624,6 +625,7 @@ pub(crate) async fn cloud_folder_sync_status(
                         upload.generation == account.generation
                             && upload.service == service
                             && upload.account_id == owner.account_id
+                            && !upload.finalizing
                     })
                     .map(|upload| upload.capture_id.clone())
                     .collect();
@@ -730,6 +732,7 @@ pub(crate) async fn cloud_folder_sync_set_paused(
     drop(admission);
     host.wake.notify_one();
     notify(&app);
+    super::super::session_sync::notify(&app);
     Ok(())
 }
 
@@ -817,15 +820,16 @@ fn uploading_session_count(
     Ok(sessions.len())
 }
 
-/// Identify one active PUT in the current account generation.
+/// Identify one active part upload or finalization in the current account generation.
 pub(super) struct ActiveUpload {
     pub generation: u64,
     pub service: Service,
     pub account_id: String,
     pub capture_id: String,
+    pub finalizing: bool,
 }
 
-/// Hold activity from the start of a part body until its PUT finishes.
+/// Hold activity until the admitted finalization or PUT finishes.
 pub(super) struct UploadActivity {
     app: AppHandle,
     key: u64,
@@ -840,6 +844,7 @@ impl UploadActivity {
             .unwrap_or_else(|error| error.into_inner())
             .insert(key, upload);
         notify(app);
+        super::super::session_sync::notify(app);
         Self {
             app: app.clone(),
             key,
@@ -857,6 +862,7 @@ impl Drop for UploadActivity {
             .unwrap_or_else(|error| error.into_inner())
             .remove(&self.key);
         notify(&self.app);
+        super::super::session_sync::notify(&self.app);
     }
 }
 

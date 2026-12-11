@@ -49,7 +49,7 @@ use native_database::{
     MAX_V2_CLUSTER_SESSIONS, OpenCodeSqliteSchema, db_fork_parent_blocking,
     db_session_metadata_blocking, db_session_source_format, fetch_db_activity_by_session,
     opencode_sqlite_schema, query_db_records_for_root_connection, query_recent_db_session_sources,
-    query_session_title_by_id,
+    query_recent_db_session_sources_without_deadline, query_session_title_by_id,
 };
 pub(crate) use native_database::{
     database_identity_at_path, db_session_fingerprint_cancellable_with_identity,
