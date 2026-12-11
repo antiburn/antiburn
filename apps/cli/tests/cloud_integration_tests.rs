@@ -1512,7 +1512,10 @@ fn exact_author_requires_explicit_server_confirmation() {
         Fixture::new(&origin).run(&["search", "sample", "--author-id", THIRD]),
         "author_filter_unavailable",
     );
-    assert_cloud_post(server, &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"));
+    assert_cloud_post(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+    );
 }
 
 #[test]

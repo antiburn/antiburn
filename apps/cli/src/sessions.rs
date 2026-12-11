@@ -125,7 +125,7 @@ pub struct SessionOutput {
 
 enum SessionResult {
     Search {
-        response: SearchResponse,
+        response: Box<SearchResponse>,
         #[cfg(feature = "cloud")]
         paging: Option<Box<paging::Context>>,
     },
@@ -156,7 +156,7 @@ impl SessionOutput {
                         debug_terminal,
                     })
                 }),
-                response,
+                response: Box::new(response),
             },
         }
     }
