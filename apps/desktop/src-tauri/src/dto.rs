@@ -45,6 +45,10 @@ pub struct ActivityEntry {
     pub surface: String,
     pub wsl_distro: Option<String>,
     pub remote_host_id: Option<String>,
+    /// Opaque revision of the local locator used to qualify Cloud evidence.
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
     pub title: Option<String>,
     /// Whether this session was branched from another local session.
     pub has_fork_parent: bool,

@@ -419,7 +419,8 @@ fn check_windows_components(path: &Path) -> Result<(), FolderAccess> {
     let mut current = PathBuf::new();
     for part in path.components() {
         current.push(part.as_os_str());
-        if !current.has_root() {
+        // A verbatim drive prefix can report a root before it has a separator.
+        if matches!(part, Component::Prefix(_)) || !current.has_root() {
             continue;
         }
         match fs::symlink_metadata(&current) {

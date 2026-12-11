@@ -17,7 +17,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::Semaphore,
+    sync::{Semaphore, oneshot},
     task::{JoinHandle, JoinSet},
 };
 
@@ -34,7 +34,7 @@ pub struct State {
     pub put_order: Vec<String>,
     pub stalled: BTreeMap<String, Arc<Semaphore>>,
     pub slow_bodies: BTreeSet<String>,
-    pub stalled_bodies: BTreeMap<String, Arc<Semaphore>>,
+    stalled_bodies: BTreeMap<String, oneshot::Sender<()>>,
     pub put_body_starts: Vec<String>,
     pub in_flight: usize,
     pub peak_puts: usize,
@@ -132,6 +132,18 @@ impl Loopback {
         release
     }
 
+    /// Stop reading the first PUT after its first block. Signal the test
+    /// once that block arrives. Server shutdown drops the stalled connection.
+    pub fn stall_first_put_body(&self, id: &str) -> oneshot::Receiver<()> {
+        let (stalled, wait) = oneshot::channel();
+        self.state
+            .lock()
+            .unwrap()
+            .stalled_bodies
+            .insert(id.to_owned(), stalled);
+        wait
+    }
+
     pub fn accept_integrity(&self, id: &str) {
         let mut state = self.state.lock().unwrap();
         let capture = state.requests.get_mut(id).unwrap();
@@ -197,7 +209,7 @@ async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Reques
             .split('/')
             .next()
             .unwrap();
-        let (slow, stall) = {
+        let (slow, mut stall) = {
             let mut state = shared.lock().unwrap();
             state.put_body_starts.push(id.into());
             (
@@ -207,17 +219,16 @@ async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Reques
         };
         let start = tokio::time::Instant::now();
         let mut consumed = 0;
-        for (index, block) in body.chunks_mut(64 * 1024).enumerate() {
+        for block in body.chunks_mut(64 * 1024) {
             consumed += block.len();
             if slow {
                 // Pace reads at 2 Mbit/s, including the final partial block.
                 tokio::time::sleep_until(start + Duration::from_micros(consumed as u64 * 4)).await;
             }
             reader.read_exact(block).await.ok()?;
-            if index == 0
-                && let Some(stall) = &stall
-            {
-                stall.acquire().await.ok()?.forget();
+            if let Some(stalled) = stall.take() {
+                let _ = stalled.send(());
+                return std::future::pending().await;
             }
         }
     } else {

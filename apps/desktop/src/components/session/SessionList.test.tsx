@@ -762,6 +762,100 @@ describe("SessionList — rows", () => {
     expect(screen.getByLabelText("2 direct forks")).toBeTruthy()
   })
 
+  it("keeps the passive Cloud pill beside fork marks and explains it on row focus", async () => {
+    const session = entry({
+      title: "[#952] Fix Claude Mod announcement display for very long desktop titles",
+      forkChildCount: 1,
+      cost: { totalUsd: 22.99, figureLabel: "Estimated cost", isHighCost: true },
+      cloudSync: {
+        copy: "local",
+        uploading: true,
+        uploadWorkspace: { kind: "team", name: "Example Team" },
+      },
+    })
+    const props = { entries: [session], days: 7, now: NOW, onSelect: vi.fn() }
+    const { container, rerender } = render(<SessionList {...props} />)
+    const badge = container.querySelector<HTMLElement>("[data-session-sync-badge]")!
+    const row = badge.closest<HTMLElement>(".session-card")!
+    const fork = within(row).getByLabelText("1 direct fork")
+    expect(fork.compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(row).toHaveAccessibleDescription("Syncing to Team workspace: Example Team")
+    expect(badge).not.toHaveAttribute("tabindex")
+    const matches = row.matches.bind(row)
+    vi.spyOn(row, "matches").mockImplementation((selector) =>
+      selector === "[data-session-row]:focus-visible" ? true : matches(selector),
+    )
+    fireEvent.focus(row)
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "Syncing to Team workspace: Example Team",
+    )
+    expect(screen.getByRole("tooltip").textContent).toBe(
+      "Syncing to Team workspace:\nExample Team",
+    )
+    rerender(
+      <SessionList
+        {...props}
+        entries={[
+          {
+            ...session,
+            cloudSync: {
+              copy: "synced",
+              uploading: false,
+              syncedWorkspaces: [{ kind: "personal" }, { kind: "team", name: "Example Team" }],
+            },
+          },
+        ]}
+      />,
+    )
+    expect(container.querySelector("[data-session-sync-badge]")).toBe(badge)
+    expect(row).toHaveAccessibleDescription(
+      "Synced to your Personal workspace. Synced to Team workspace: Example Team",
+    )
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "Synced to your Personal workspace. Synced to Team workspace: Example Team",
+    )
+    fireEvent.pointerOver(fork, { pointerType: "mouse" })
+    await waitFor(() => expect(screen.getByRole("tooltip")).toHaveTextContent("1 direct fork"))
+  })
+
+  it("shows sync independently of price and Burn Checks while omitting local-only pills", () => {
+    const long = entry({
+      sessionId: "long",
+      title: "Read these guides at https://antiburn.example/guides/desktop-sessions",
+      cloudSync: { copy: "synced", uploading: false },
+    })
+    const failed = entry({ ...long, sessionId: "failed", title: "Fix session refresh" })
+    const local = entry({
+      sessionId: "local",
+      title: "Verify keyboard focus",
+      cloudSync: { copy: "local", uploading: false },
+    })
+    const { container } = list({
+      entries: [long, failed, local],
+      hygieneBySession: hygieneSnapshot([
+        [
+          failed,
+          {
+            evidenceState: "ready",
+            badges: [{ id: "sessionOverdepth", status: "finding", notAssessedReason: null }],
+            unusedResources: null,
+          },
+        ],
+      ]),
+    })
+    expect(container.querySelectorAll("[data-session-sync-badge]")).toHaveLength(2)
+    const failedRow = screen.getByText("Fix session refresh").closest(".session-card")!
+    expect(
+      within(failedRow as HTMLElement).getByLabelText(/session burn checks?.*1 failed/i),
+    ).toBeVisible()
+    expect(
+      screen
+        .getByText("Verify keyboard focus")
+        .closest(".session-card")!
+        .querySelector("[data-session-sync-badge]"),
+    ).toBeNull()
+  })
+
   it('says "fork" in the singular for one child', () => {
     list({ entries: [entry({ forkChildCount: 1 })] })
     expect(screen.getByLabelText("1 direct fork")).toBeTruthy()

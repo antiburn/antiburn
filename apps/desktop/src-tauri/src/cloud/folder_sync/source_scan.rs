@@ -312,7 +312,17 @@ impl<'a> RootScan<'a> {
         let mut observations = Vec::with_capacity(page.sources.len());
         let mut defer = false;
         for source in page.sources {
-            match observe(app, queue, account, saved, policy, source, limits.clone()).await {
+            match observe(
+                app,
+                queue,
+                account,
+                saved,
+                policy,
+                (source, Path::new(&root.path)),
+                limits.clone(),
+            )
+            .await
+            {
                 Ok(Some(observation)) => observations.push(observation),
                 Ok(None) => defer = true,
                 Err(gap) => {

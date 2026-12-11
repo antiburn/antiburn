@@ -26,6 +26,8 @@ struct AccountRequestFence {
     generation: u64,
     verified_policy: Option<VerifiedPolicy>,
     upload: Option<(Service, String, String)>,
+    finalization: std::sync::Mutex<Option<super::status::UploadActivity>>,
+    finalizing: bool,
 }
 
 struct VerifiedPolicy {
@@ -62,7 +64,17 @@ impl RequestFence for AccountRequestFence {
             .account_admission
             .try_lock()
             .map_err(|_| TransportError::Backpressure)?;
-        self.admit_body(start)
+        self.admit_body(&mut || {
+            start();
+            if self.finalizing
+                && let Some(upload) = self.activity(true)
+            {
+                *self
+                    .finalization
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(upload);
+            }
+        })
     }
 
     fn admit_body(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
@@ -75,16 +87,25 @@ impl RequestFence for AccountRequestFence {
     }
 
     fn part_body_started(&self) -> Option<Box<dyn Send>> {
+        self.activity(false)
+            .map(|guard| Box::new(guard) as Box<dyn Send>)
+    }
+}
+
+impl AccountRequestFence {
+    /// Track requests after their worker admission or first PUT body bytes.
+    fn activity(&self, finalizing: bool) -> Option<super::status::UploadActivity> {
         let (service, account_id, capture_id) = self.upload.as_ref()?;
-        Some(Box::new(super::status::UploadActivity::start(
+        Some(super::status::UploadActivity::start(
             &self.app,
             super::status::ActiveUpload {
                 generation: self.generation,
                 service: service.clone(),
                 account_id: account_id.clone(),
                 capture_id: capture_id.clone(),
+                finalizing,
             },
-        )))
+        ))
     }
 }
 
@@ -137,7 +158,8 @@ impl Authority for DesktopAuthority {
                         controller.account_generation.load(Ordering::Acquire) == generation
                             && (reconcile || upload_allowed(&app, &delivery).unwrap_or(false))
                     };
-                    let mut engine = SharedEngine::new(&controller.engine, generation);
+                    let mut engine = SharedEngine::new(&controller.engine, generation)
+                        .with_session_sync_app(&app);
                     let bearer = match engine.capture_token(&delivery, &current) {
                         Ok(bearer) => bearer,
                         Err(error) => return Ok(Err(error)),
@@ -198,7 +220,9 @@ impl Authority for DesktopAuthority {
             app,
             generation,
             verified_policy,
-            upload: (operation == Operation::Put).then(|| {
+            finalization: std::sync::Mutex::default(),
+            finalizing: operation == Operation::Finalize,
+            upload: matches!(operation, Operation::Put | Operation::Finalize).then(|| {
                 (
                     delivery.service.clone(),
                     delivery.identity.account_id.clone(),

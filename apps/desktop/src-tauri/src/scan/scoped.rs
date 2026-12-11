@@ -106,6 +106,21 @@ impl ScopedWork {
         self.db_agents.extend(other.db_agents);
         self.quiet_agents.extend(other.quiet_agents);
     }
+
+    /// Drop newer requests for work a retry is about to read again.
+    pub(super) fn remove_matching(&mut self, retry: &Self) {
+        self.sessions.retain(|key| !retry.sessions.contains(key));
+        self.title_agents
+            .retain(|agent| !retry.title_agents.contains(agent));
+        let needs_discovery = |agent: &AgentKind| {
+            !retry.agents.contains(agent)
+                && !retry.db_agents.contains(agent)
+                && !retry.quiet_agents.contains(agent)
+        };
+        self.agents.retain(needs_discovery);
+        self.db_agents.retain(needs_discovery);
+        self.quiet_agents.retain(needs_discovery);
+    }
 }
 
 /// Classify every path in a burst against `home` and `lookup`, and fold the
@@ -441,9 +456,18 @@ impl Floors {
         (run_now, deferred, earliest_due)
     }
 
-    /// Clear pending watcher work covered by the completed full pass.
+    /// Settle agent discovery. A full pass only scans its own window, so
+    /// exact-session and title work still need their own reads.
     pub(super) fn settle_full_pass(&mut self, work: &mut ScopedWork, now: Instant) {
-        self.stamp(&std::mem::take(work), now);
+        self.stamp(
+            &ScopedWork {
+                agents: std::mem::take(&mut work.agents),
+                db_agents: std::mem::take(&mut work.db_agents),
+                quiet_agents: std::mem::take(&mut work.quiet_agents),
+                ..ScopedWork::default()
+            },
+            now,
+        );
     }
 
     /// Stamp every item in `work` as run at `now`, without deciding anything.
@@ -502,9 +526,8 @@ pub struct ScopedSummary {
 /// the `scan:started` / `scan:finished` events a full or agent-scoped pass
 /// emits.
 ///
-/// Returns `Ok(None)` rather than attempting the refresh when a command's
-/// [`super::run_pass`] already holds the running flag — the caller keeps the
-/// keys pending and retries (T7) instead of losing them.
+/// Return `Ok(None)` if another scan owns the slot or Stop interrupts the write.
+/// The caller keeps the keys pending for the next background attempt.
 pub(super) async fn refresh_sessions(
     app: &AppHandle,
     keys: &BTreeSet<SessionActivityKey>,
@@ -522,8 +545,11 @@ pub(super) async fn refresh_sessions(
     let started_at = std::time::Instant::now();
     let mut ownership = super::ScanOwnership::new(app.state::<ScanController>());
     let outcome = refresh_sessions_locked(app, keys).await;
+    let cancelled = controller.cancelled();
     ownership.release();
-    let summary = outcome?;
+    let Some(summary) = completed_refresh(outcome, cancelled)? else {
+        return Ok(None);
+    };
     ::tracing::debug!(
         event = "scan_targeted_finished",
         sessions = summary.sessions,
@@ -550,9 +576,12 @@ pub(super) async fn refresh_indexed_titles(
     }
     let started_at = std::time::Instant::now();
     let mut ownership = super::ScanOwnership::new(app.state::<ScanController>());
-    let outcome = refresh_indexed_titles_locked(app, agents).await;
+    let outcome = super::owner::refresh_titles(app, agents).await;
+    let cancelled = controller.cancelled();
     ownership.release();
-    let summary = outcome?;
+    let Some(summary) = completed_refresh(outcome, cancelled)? else {
+        return Ok(None);
+    };
     ::tracing::debug!(
         event = "scan_titles_finished",
         agents = agents.len(),
@@ -563,11 +592,17 @@ pub(super) async fn refresh_indexed_titles(
     Ok(Some(summary))
 }
 
-async fn refresh_indexed_titles_locked(
-    app: &AppHandle,
-    agents: &BTreeSet<AgentKind>,
-) -> anyhow::Result<ScopedSummary> {
-    super::owner::refresh_titles(app, agents).await
+/// Keep stopped work queued. Preserve a lock error so the scheduler waits
+/// before it retries that work.
+fn completed_refresh(
+    outcome: anyhow::Result<ScopedSummary>,
+    cancelled: bool,
+) -> anyhow::Result<Option<ScopedSummary>> {
+    match outcome {
+        Err(error) if super::sqlite_contention(&error).is_some() => Err(error),
+        _ if cancelled => Ok(None),
+        result => result.map(Some),
+    }
 }
 
 async fn refresh_sessions_locked(
@@ -576,10 +611,15 @@ async fn refresh_sessions_locked(
 ) -> anyhow::Result<ScopedSummary> {
     let store = app.state::<Store>();
     let keys = keys.clone();
-    let (write_fence, previous_records, logs) =
-        super::store_task(&store, move |store| targeted_sessions(&store, keys)).await?;
+    let (write_fence, previous_records, logs) = super::store_retry::blocking(
+        &store,
+        "targeted_sessions",
+        || app.state::<ScanController>().cancelled(),
+        move |store| targeted_sessions(&store, &keys),
+    )
+    .await?;
     let mut incremental = super::IncrementalAdmission {
-        io: super::AdmissionIo::App(app.clone()),
+        io: super::AdmissionIo::for_scan(app),
         store: &store,
         previous_records,
         evidence_agents: Vec::new(),
@@ -602,7 +642,7 @@ async fn refresh_sessions_locked(
 /// Capture the write fence before preparing the native file candidates.
 fn targeted_sessions(
     store: &crate::store::Store,
-    keys: BTreeSet<SessionActivityKey>,
+    keys: &BTreeSet<SessionActivityKey>,
 ) -> anyhow::Result<(
     u64,
     HashMap<SessionActivityKey, SessionRecord>,
@@ -613,7 +653,7 @@ fn targeted_sessions(
     let mut previous_records = HashMap::new();
     let mut logs = Vec::new();
     for key in keys {
-        let Some(record) = store.session_record_by_activity_key(&key)? else {
+        let Some(record) = store.session_record_by_activity_key(key)? else {
             continue;
         };
         // Only a native file source can be reused this way; a provider-database
@@ -632,7 +672,7 @@ fn targeted_sessions(
             continue;
         };
         logs.push(log);
-        previous_records.insert(key, record);
+        previous_records.insert(key.clone(), record);
     }
     Ok((write_fence, previous_records, logs))
 }
@@ -662,6 +702,41 @@ mod tests {
         assert!(!has_opencode_database_change(&[PathBuf::from(
             "/home/user/.local/share/opencode/storage/session.json"
         ),]));
+    }
+
+    #[test]
+    fn a_full_pass_keeps_queued_exact_session_and_title_work() {
+        let mut floors = Floors::default();
+        let exact_session = key("/synthetic/session.jsonl");
+        let mut work = ScopedWork {
+            sessions: BTreeSet::from([exact_session.clone()]),
+            title_agents: BTreeSet::from([AgentKind::Claude]),
+            db_agents: BTreeSet::from([AgentKind::OpenCode]),
+            ..ScopedWork::default()
+        };
+        floors.settle_full_pass(&mut work, Instant::now());
+
+        assert!(work.db_agents.is_empty());
+        assert_eq!(work.sessions, BTreeSet::from([exact_session]));
+        assert_eq!(work.title_agents, BTreeSet::from([AgentKind::Claude]));
+    }
+
+    #[test]
+    fn a_stopped_refresh_does_not_acknowledge_its_work() {
+        let partial = ScopedSummary {
+            sessions: 1,
+            re_described: 1,
+        };
+        assert!(completed_refresh(Ok(partial), true).unwrap().is_none());
+
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        );
+        assert!(matches!(
+            completed_refresh(Err(busy.into()), true),
+            Err(error) if super::super::sqlite_contention(&error).is_some()
+        ));
     }
 
     #[test]

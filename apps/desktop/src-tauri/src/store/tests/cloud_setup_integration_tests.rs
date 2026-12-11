@@ -1,6 +1,38 @@
 use super::Store;
 
 #[test]
+fn clear_local_session_data_allows_verified_cloud_version_to_bind_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    let bind = |revision| {
+        store
+            .lock()
+            .execute(
+                "INSERT INTO cloud_session_observation_binding VALUES
+                 ('issuer', 'resource', 'account', 'source', 'version', 'claude-code', 'session', ?1)
+                 ON CONFLICT DO NOTHING",
+                [revision],
+            )
+            .unwrap()
+    };
+    assert_eq!(bind("old-revision"), 1);
+
+    store.clear_local_session_data().unwrap();
+
+    let remaining: usize = store
+        .lock()
+        .query_row(
+            "SELECT COUNT(*) FROM cloud_session_observation_binding",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
+    assert_eq!(bind("rediscovered-revision"), 1);
+}
+
+#[test]
 fn cloud_draft_is_account_and_workspace_bound_and_survives_restart() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path()).unwrap();

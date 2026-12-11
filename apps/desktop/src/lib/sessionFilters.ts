@@ -15,10 +15,13 @@ export const MATERIAL_COST_FLOOR_USD = 1
 
 export type SessionResultFilter = "all" | "failing" | "passing"
 export type SessionSpendFilter = "all" | "notable" | "material"
+export type SessionCloudSyncFilter = "all" | "local" | "synced"
 export interface SessionFilters {
   agents: string[]
   result: SessionResultFilter
   spend: SessionSpendFilter
+  /** An omitted facet includes sessions of every Cloud status. */
+  cloudSync?: Exclude<SessionCloudSyncFilter, "all">
 }
 
 export function normalizeSessionFilters(filters: SessionFilters): SessionFilters {
@@ -26,14 +29,14 @@ export function normalizeSessionFilters(filters: SessionFilters): SessionFilters
     agents: [...new Set(filters.agents)].sort(),
     result: filters.result,
     spend: filters.spend,
+    ...(filters.cloudSync ? { cloudSync: filters.cloudSync } : {}),
   }
   return normalized
 }
 
 /** Save the v1 format so earlier app versions retain the three remaining facets. */
 export function serializeSessionFilters(filters: SessionFilters): string {
-  const { agents, result, spend } = normalizeSessionFilters(filters)
-  return `v1:${JSON.stringify({ agents, result, spend })}`
+  return `v1:${JSON.stringify(normalizeSessionFilters(filters))}`
 }
 
 export function parseSessionFilters(saved: string): SessionFilters {
@@ -71,7 +74,13 @@ export function parseSessionFilters(saved: string): SessionFilters {
       (spend !== "all" && spend !== "notable" && spend !== "material")
     )
       return all
-    return normalizeSessionFilters({ agents, result, spend })
+    const cloudSync = "cloudSync" in value ? value.cloudSync : undefined
+    return normalizeSessionFilters({
+      agents,
+      result,
+      spend,
+      ...(cloudSync === "local" || cloudSync === "synced" ? { cloudSync } : {}),
+    })
   } catch {
     return all
   }
@@ -141,6 +150,7 @@ export function filterSessionEntries(
     (entry) =>
       (agents.size === 0 || agents.has(entry.agent)) &&
       spendMatches(entry)[filters.spend] &&
+      (!filters.cloudSync || entry.cloudSync?.copy === filters.cloudSync) &&
       (filters.result === "all" ||
         resultMatches(entry, hygieneSnapshot, snoozed)[filters.result]),
   )
@@ -153,6 +163,7 @@ export interface SessionFilterCounts {
   agents: Record<string, number>
   result: Record<SessionResultFilter, number>
   spend: Record<SessionSpendFilter, number>
+  cloudSync: Record<SessionCloudSyncFilter, number>
 }
 
 /** Count each candidate with the other facets unchanged. */
@@ -171,13 +182,18 @@ export function sessionFilterCounts(
     agents: {},
     result: { all: 0, failing: 0, passing: 0 },
     spend: { all: 0, notable: 0, material: 0 },
+    cloudSync: { all: 0, local: 0, synced: 0 },
   }
 
   for (const entry of entries) {
     const result = resultMatches(entry, hygieneSnapshot, snoozed)
     const spend = spendMatches(entry)
     const agentMatches = agents.size === 0 || agents.has(entry.agent)
-    const agentOtherFacetsMatch = result[filters.result] && spend[filters.spend]
+    const copy = entry.cloudSync?.copy
+    const cloudMatches = !filters.cloudSync || copy === filters.cloudSync
+    const resultMatch = result[filters.result]
+    const spendMatch = spend[filters.spend]
+    const agentOtherFacetsMatch = cloudMatches && resultMatch && spendMatch
     agentCounts.set(
       entry.agent,
       (agentCounts.get(entry.agent) ?? 0) + Number(agentOtherFacetsMatch),
@@ -186,15 +202,19 @@ export function sessionFilterCounts(
       counts.agentsAll += 1
       if (agentMatches) counts.matching += 1
     }
-    if (agentMatches && spend[filters.spend]) {
+    if (agentMatches && cloudMatches && spendMatch) {
       counts.result.all += 1
       counts.result.failing += Number(result.failing)
       counts.result.passing += Number(result.passing)
     }
-    if (agentMatches && result[filters.result]) {
+    if (agentMatches && cloudMatches && resultMatch) {
       counts.spend.all += 1
       counts.spend.notable += Number(spend.notable)
       counts.spend.material += Number(spend.material)
+    }
+    if (agentMatches && resultMatch && spendMatch) {
+      counts.cloudSync.all += 1
+      if (copy === "local" || copy === "synced") counts.cloudSync[copy] += 1
     }
   }
   counts.agents = Object.fromEntries(agentCounts)

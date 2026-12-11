@@ -5,19 +5,14 @@
 //! choose to look at. That makes it the surface where restraint matters most,
 //! so the whole policy is here rather than spread across the callers:
 //!
-//! - **Every kind is enumerated here.** An automatic update, a failed scan,
-//!   low disk space, a crossed usage milestone,
-//!   and the settings pane's own test. Each is information the reader needs.
-//!   Nothing else in the app posts a notification.
+//! - This module handles automatic updates, low disk space, usage milestones,
+//!   and previews from Settings.
 //! - **Every kind is gated twice** — once by the master preference and once by
 //!   its own ([`allowed`]). All default on, because a notification surface
 //!   that has to be discovered before it says anything is a surface nobody
 //!   discovers. The test button bypasses the master switch.
-//! - **Nothing repeats.** A scan failure is announced once per run of the app,
-//!   not once per tick ([`NotificationState::claim_scan_failure`]), and a
-//!   version is announced once, not every six hours
-//!   ([`NotificationState::claim_update`]). The six-hourly update schedule
-//!   makes this the difference between a useful app and an alarm clock.
+//! - [`NotificationState::claim_update`] prevents repeat notices for the same
+//!   release during one run of the app.
 //! - **Only the shell posts one.** The webview is granted no notification
 //!   permission (`capabilities/default.json`), so "what is worth interrupting
 //!   someone for" is decided in one place, in this file.
@@ -39,18 +34,15 @@
 //! over settings and state, and presentation — placement, auto-dismiss, the
 //! chime — is applied at the seam, never decided here.
 //!
-//! Every notification here is generated on this machine; none of it comes
-//! from a service of ours. A nudge is an event emitted to a local webview,
-//! and antiburn's notification bodies carry a version string, a scan error,
-//! or a provider usage percentage — never session content.
+//! antiburn builds each notification on this machine and sends it to a local
+//! webview. The copy never includes session content.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use antiburn_nudge::{Nudge, NudgeActionTarget, NudgeKind, NudgeTone};
 use tauri::{AppHandle, Manager};
 
-use crate::dto::ScanStatus;
 use crate::store::{AppSettings, Store};
 use crate::updates::UpdateStatus;
 
@@ -61,8 +53,6 @@ pub(crate) const NOTIFICATION_SETTINGS_ACTION_ID: &str = "notification_settings"
 pub enum Kind {
     /// An automatic update found a newer version and will restart the app.
     UpdateAvailable,
-    /// A scan pass ended in an error.
-    ScanFailure,
     /// Free disk space dropped below the reader's threshold.
     DiskSpaceLow,
     /// A live usage window crossed a milestone the reader asked about.
@@ -76,7 +66,6 @@ impl Kind {
     pub fn from_id(id: &str) -> Option<Self> {
         Some(match id {
             "updateAvailable" => Self::UpdateAvailable,
-            "scanFailure" => Self::ScanFailure,
             "diskSpaceLow" => Self::DiskSpaceLow,
             "usageMilestone" => Self::UsageMilestone,
             "test" => Self::Test,
@@ -100,7 +89,6 @@ pub fn allowed(settings: &AppSettings, kind: Kind) -> bool {
     settings.notifications_enabled
         && match kind {
             Kind::UpdateAvailable => settings.notify_update_available,
-            Kind::ScanFailure => settings.notify_scan_failure,
             Kind::DiskSpaceLow => settings.notify_disk_space_low,
             // Milestones have no single switch: the two per-window rows are
             // the preference, and an empty selection is "off".
@@ -111,15 +99,11 @@ pub fn allowed(settings: &AppSettings, kind: Kind) -> bool {
         }
 }
 
-/// What has already been said this run, so nothing is said twice.
+/// The last update version that claimed a notification.
 ///
-/// Registered as Tauri managed state. Deliberately not persisted: "have I
-/// already told you about this" is a fact about *this* run of the app, and a
-/// reader who restarts antiburn after a failure should be told again if it is
-/// still failing.
+/// Tauri manages this state for the current run of the app.
 #[derive(Default)]
 pub struct NotificationState {
-    scan_failure_reported: AtomicBool,
     update_version_reported: Mutex<Option<String>>,
 }
 
@@ -146,18 +130,6 @@ impl NotificationCopy {
 }
 
 impl NotificationState {
-    /// Claim the right to report a scan failure, once per run.
-    ///
-    /// Returns true exactly once. The scheduler's tick and the watcher both
-    /// keep passing over this machine for as long as it runs, and whatever
-    /// broke the first pass — an unreadable directory, a full disk — is
-    /// overwhelmingly likely to break every later one too; one notification
-    /// per run says the same thing without becoming the reason someone quits
-    /// the app.
-    pub fn claim_scan_failure(&self) -> bool {
-        !self.scan_failure_reported.swap(true, Ordering::SeqCst)
-    }
-
     /// Claim the right to report `version`, once per version.
     ///
     /// A failed automatic install can find the same release again. Keying on
@@ -223,7 +195,7 @@ fn deliver(
     kind: Kind,
     delivery: Delivery,
     copy: NotificationCopy,
-    extra_action: Option<(&str, &str, Option<NudgeActionTarget>)>,
+    extra_action: Option<(&str, &str, NudgeActionTarget)>,
     tone_override: Option<NudgeTone>,
 ) {
     if delivery == Delivery::Automated && !os_gate_allows(app) {
@@ -233,7 +205,6 @@ fn deliver(
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let (nudge_kind, default_tone) = match kind {
         Kind::UpdateAvailable => (NudgeKind::UpdateAvailable, NudgeTone::Info),
-        Kind::ScanFailure => (NudgeKind::ScanFailure, NudgeTone::Warning),
         Kind::DiskSpaceLow => (NudgeKind::DiskSpaceLow, NudgeTone::Warning),
         Kind::UsageMilestone => (NudgeKind::UsageMilestone, NudgeTone::Info),
         Kind::Test => (NudgeKind::Test, NudgeTone::Info),
@@ -252,10 +223,7 @@ fn deliver(
     .action(NOTIFICATION_SETTINGS_ACTION_ID, "Settings", false);
     let dismiss_primary = extra_action.is_none();
     if let Some((id, label, target)) = extra_action {
-        nudge = match target {
-            Some(target) => nudge.action_with_target(id, label, true, target),
-            None => nudge.action(id, label, true),
-        };
+        nudge = nudge.action_with_target(id, label, true, target);
     }
     nudge = nudge.action("dismiss", "Dismiss", dismiss_primary);
     crate::nudges::deliver(app, nudge);
@@ -284,21 +252,6 @@ fn update_target(expected_version: &str) -> NudgeActionTarget {
     NudgeActionTarget::Update {
         expected_version: expected_version.to_string(),
     }
-}
-
-/// The error is the store's or the engine's own words. It names a path or a
-/// failure at worst — the scan never handles transcript text, so there is none
-/// to leak into a notification.
-pub fn scan_failure_message(error: &str) -> NotificationCopy {
-    let mut subtitle = error.trim_end().to_string();
-    if !subtitle.ends_with(['.', '!', '?']) {
-        subtitle.push('.');
-    }
-    NotificationCopy::new(
-        "Scan failed",
-        subtitle,
-        "Check which folders are being scanned, and whether antiburn has access to them. Everything already indexed is unaffected.",
-    )
 }
 
 pub fn disk_space_low_message(free_gb: u64, threshold_gb: u32) -> NotificationCopy {
@@ -383,30 +336,6 @@ pub fn test_message() -> NotificationCopy {
         "This sample uses your current position and timing settings.",
         "The notification sound also follows your current choice.",
     )
-}
-
-/// Report a finished scan pass, if it failed and nothing has reported one yet.
-pub fn note_scan_outcome(app: &AppHandle, status: &ScanStatus) {
-    let Some(error) = status.error.as_deref() else {
-        return;
-    };
-    if !enabled(app, Kind::ScanFailure) {
-        return;
-    }
-    let Some(state) = app.try_state::<NotificationState>() else {
-        return;
-    };
-    if !state.claim_scan_failure() {
-        return;
-    }
-    deliver(
-        app,
-        Kind::ScanFailure,
-        Delivery::Automated,
-        scan_failure_message(error),
-        Some(("review_sources", "Review sources", None)),
-        None,
-    );
 }
 
 /// Report that the automatic updater will install and restart the app.
@@ -494,10 +423,8 @@ pub fn note_test(app: &AppHandle) {
 
 /// Post a sample of `kind` with representative figures, for copy work.
 ///
-/// Debug builds only, from the settings pane's debug row. This skips every
-/// gate — the preferences, the once-per-run claims, the milestone ledger — on
-/// purpose: the reader wants to see the card, not earn it. The figures are
-/// fixed so the same wording shows on every press.
+/// Debug builds only. Samples bypass notification settings and use fixed
+/// figures so users can preview the same copy on each press.
 pub fn note_sample(app: &AppHandle, kind: Kind) {
     use crate::provider_usage::live::milestones::{MilestoneContent, MilestoneCrossing};
 
@@ -507,13 +434,8 @@ pub fn note_sample(app: &AppHandle, kind: Kind) {
             Some((
                 "install",
                 "Install",
-                Some(update_target(crate::updates::SIMULATED_VERSION)),
+                update_target(crate::updates::SIMULATED_VERSION),
             )),
-            None,
-        ),
-        Kind::ScanFailure => (
-            scan_failure_message("Could not read ~/.claude/projects"),
-            Some(("review_sources", "Review sources", None)),
             None,
         ),
         Kind::DiskSpaceLow => (disk_space_low_message(18, 25), None, None),
@@ -588,7 +510,6 @@ mod tests {
     fn every_kind_has_a_wire_id_and_unknown_ids_are_rejected() {
         for (id, kind) in [
             ("updateAvailable", Kind::UpdateAvailable),
-            ("scanFailure", Kind::ScanFailure),
             ("diskSpaceLow", Kind::DiskSpaceLow),
             ("usageMilestone", Kind::UsageMilestone),
             ("test", Kind::Test),
@@ -625,38 +546,39 @@ mod tests {
     }
 
     #[test]
-    fn both_kinds_are_on_for_a_fresh_install() {
+    fn automatic_notifications_are_on_by_default() {
         let settings = settings();
         assert!(allowed(&settings, Kind::UpdateAvailable));
-        assert!(allowed(&settings, Kind::ScanFailure));
+        assert!(allowed(&settings, Kind::DiskSpaceLow));
+        assert!(allowed(&settings, Kind::UsageMilestone));
     }
 
     #[test]
-    fn the_master_switch_silences_every_kind() {
+    fn the_master_switch_overrides_per_kind_switches() {
         let settings = AppSettings {
             notifications_enabled: false,
             // Left on deliberately: turning the master switch back on must
             // restore what the reader chose, not a default.
             notify_update_available: true,
-            notify_scan_failure: true,
+            notify_disk_space_low: true,
             ..settings()
         };
         assert!(!allowed(&settings, Kind::UpdateAvailable));
-        assert!(!allowed(&settings, Kind::ScanFailure));
+        assert!(!allowed(&settings, Kind::DiskSpaceLow));
     }
 
     #[test]
-    fn a_kind_can_be_silenced_on_its_own() {
+    fn the_update_kind_honors_its_own_switch() {
         let settings = AppSettings {
-            notify_scan_failure: false,
+            notify_update_available: false,
             ..settings()
         };
-        assert!(allowed(&settings, Kind::UpdateAvailable));
-        assert!(!allowed(&settings, Kind::ScanFailure));
+        assert!(!allowed(&settings, Kind::UpdateAvailable));
+        assert!(allowed(&settings, Kind::DiskSpaceLow));
     }
 
     #[test]
-    fn only_the_test_button_bypass_the_master_switch() {
+    fn only_the_test_kind_bypasses_the_master_switch() {
         let settings = AppSettings {
             notifications_enabled: false,
             ..settings()
@@ -664,7 +586,6 @@ mod tests {
         assert!(allowed(&settings, Kind::Test));
         for kind in [
             Kind::UpdateAvailable,
-            Kind::ScanFailure,
             Kind::DiskSpaceLow,
             Kind::UsageMilestone,
         ] {
@@ -765,31 +686,13 @@ mod tests {
     }
 
     #[test]
-    fn a_scan_failure_subtitle_ends_with_exactly_one_period() {
-        assert_eq!(scan_failure_message("disk error").subtitle, "disk error.");
-        assert_eq!(scan_failure_message("disk error.").subtitle, "disk error.");
-    }
-
-    #[test]
     fn the_disk_kind_honors_its_own_switch() {
         let settings = AppSettings {
             notify_disk_space_low: false,
             ..settings()
         };
         assert!(!allowed(&settings, Kind::DiskSpaceLow));
-        assert!(allowed(&settings, Kind::ScanFailure));
-    }
-
-    #[test]
-    fn a_scan_failure_is_reported_once_per_run_not_once_per_tick() {
-        let state = NotificationState::default();
-        assert!(state.claim_scan_failure());
-        for _ in 0..60 {
-            assert!(
-                !state.claim_scan_failure(),
-                "a scan can run again at any time; the failure is announced once"
-            );
-        }
+        assert!(allowed(&settings, Kind::UpdateAvailable));
     }
 
     #[test]

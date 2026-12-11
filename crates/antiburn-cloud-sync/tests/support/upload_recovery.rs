@@ -31,7 +31,7 @@ async fn await_receipt(queue: &Queue, delivery: &Delivery) {
     let mut changes = queue.subscribe_changes();
     loop {
         let id = &delivery.identity.capture_id;
-        if let Some(saved) = queue.status(id).await.unwrap()
+        if let Some(saved) = live_delivery_status(queue, id).await
             && saved.spool_released
         {
             let verified = saved.receipt.unwrap();
@@ -80,59 +80,77 @@ async fn stalled_body_retries_without_blocking_other_lane() {
     let queue = Queue::open(tree.db_path()).await.unwrap();
     let stalled = large_pi(&tree, &server, "stalled", 2);
     let ready = tree.pi(&server.service, "ready", 1);
-    let release = Arc::new(Semaphore::new(0));
-    server
-        .state
-        .lock()
-        .unwrap()
-        .stalled_bodies
-        .insert("stalled".into(), release.clone());
-    queue
-        .enqueue(vec![stalled.clone(), ready.clone()])
-        .await
-        .unwrap();
-    let (stop, worker) = start(
+    let first_body_stalled = server.stall_first_put_body("stalled");
+    queue.enqueue(vec![stalled.clone()]).await.unwrap();
+    let (stop, mut worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(async || {
+    let stalled_body_starts = || {
         server
             .state
             .lock()
             .unwrap()
             .put_body_starts
             .iter()
-            .any(|id| id == "stalled")
-    })
-    .await;
-    tokio::time::timeout(Duration::from_secs(10), await_receipt(&queue, &ready))
-        .await
-        .unwrap();
-    assert!(
-        queue
-            .status("stalled")
+            .filter(|id| *id == "stalled")
+            .count()
+    };
+    let verify_uploads = async {
+        tokio::time::timeout(Duration::from_secs(30), first_body_stalled)
             .await
-            .unwrap()
-            .unwrap()
-            .receipt
-            .is_none()
-    );
-    tokio::time::timeout(Duration::from_secs(30), await_receipt(&queue, &stalled))
+            .expect("first PUT did not reach the body stall")
+            .unwrap();
+        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            queue.enqueue(vec![ready.clone()]).await.unwrap();
+            await_receipt(&queue, &ready).await;
+        })
         .await
-        .unwrap();
-    release.add_permits(1);
+        .expect("the other lane did not complete while the first PUT was stalled");
+        assert_eq!(
+            read_live_queue(
+                async || test_failures(&queue, "stalled").await,
+                QueueError::Unavailable,
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            stalled_body_starts(),
+            1,
+            "the other lane must finish before the retry"
+        );
+        assert!(
+            live_delivery_status(&queue, "stalled")
+                .await
+                .unwrap()
+                .receipt
+                .is_none()
+        );
+
+        // Start the receipt deadline when the retried request reaches storage.
+        tokio::time::timeout_at(retry_deadline, async {
+            while stalled_body_starts() == 1 {
+                server.check();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the stalled PUT did not retry");
+        tokio::time::timeout(Duration::from_secs(30), await_receipt(&queue, &stalled))
+            .await
+            .expect("the retried upload did not reach an integrity receipt");
+    };
+    tokio::select! {
+        result = &mut worker => panic!("upload worker stopped before both receipts: {result:?}"),
+        () = verify_uploads => {}
+    }
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
+    assert_eq!(stalled_body_starts(), 4);
     let state = server.state.lock().unwrap();
     assert_eq!(state.reserves.len(), 2);
-    assert_eq!(
-        state
-            .put_body_starts
-            .iter()
-            .filter(|id| *id == "stalled")
-            .count(),
-        4
-    );
     assert_eq!(
         state.put_order.iter().filter(|id| *id == "stalled").count(),
         3
@@ -156,12 +174,18 @@ async fn advance_retry(queue: &Queue, advance_send_time: bool) {
 }
 
 async fn retry_is_parked(queue: &Queue, failures: i64) -> bool {
-    queue.read::<_, antiburn_cloud_sync::queue::QueueError>(move |tx| {
-        Ok(tx.query_row(
-            "SELECT ready_at_ms > 0 AND failures >= ?1 FROM sync_deliveries WHERE capture_id = 'finalize'",
-            [failures], |row| row.get(0),
-        )?)
-    }).await.unwrap()
+    read_live_queue(
+        async || {
+            queue.read(move |tx| {
+                Ok(tx.query_row(
+                    "SELECT ready_at_ms > 0 AND failures >= ?1 FROM sync_deliveries WHERE capture_id = 'finalize'",
+                    [failures], |row| row.get(0),
+                )?)
+            }).await
+        },
+        QueueError::Unavailable,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -259,10 +283,8 @@ async fn pending_expired_attempt_replays_only_an_unconfirmed_finalize() {
             until(async || retry_is_parked(&queue, 1).await).await;
             assert_eq!(server.state.lock().unwrap().finalizations.len(), 1);
             assert!(
-                queue
-                    .status("finalize")
+                live_delivery_status(&queue, "finalize")
                     .await
-                    .unwrap()
                     .unwrap()
                     .receipt
                     .is_none()
@@ -320,7 +342,7 @@ async fn full_spool_waits_without_reopening_sources_and_wakes_newest_on_release(
             server.service.clone(),
             Arc::new(TestAuthority {
                 online: true,
-                malformed_manifest_bearer: false,
+                malformed_manifest_authorized: None,
             }),
         )
         .unwrap(),
@@ -398,7 +420,7 @@ async fn a_capture_that_exceeds_the_spool_budget_yields_to_a_smaller_capture() {
             server.service.clone(),
             Arc::new(TestAuthority {
                 online: true,
-                malformed_manifest_bearer: false,
+                malformed_manifest_authorized: None,
             }),
         )
         .unwrap(),
