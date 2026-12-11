@@ -5,10 +5,11 @@ use super::super::{
     auth::canonical_origin,
     engine::SharedEngine,
     folder_catalog::{verify_delivery_folders, verify_delivery_live_origins},
+    is_ignored,
 };
-use super::source_scan::{is_ignored, matches_open_store, matching_store};
+use super::source_scan::{matches_open_store, matching_store};
 use crate::store::{Store, read_repository_policy_generation};
-use antiburn_cloud_capture::{Candidate, CaptureSourceKind, TransportError};
+use antiburn_cloud_capture::{Candidate, CaptureSourceKind, MetadataSections, TransportError};
 use antiburn_cloud_sync::{
     policy::{PolicyOwner, PolicyStore},
     queue::{Delivery, LiveOriginProof, Queue, Service},
@@ -112,8 +113,14 @@ impl AccountRequestFence {
 #[async_trait::async_trait]
 impl Authority for DesktopAuthority {
     fn check_source(&self, delivery: &Delivery) -> Result<(), TransportError> {
-        if !upload_allowed(&self.0, delivery)? || current_source(&self.0, delivery)?.is_none() {
+        if !upload_allowed(&self.0, delivery)? {
             return Err(TransportError::Unauthorized);
+        }
+        let proofs = current_source(&self.0, delivery)?.ok_or(TransportError::Unauthorized)?;
+        if delivery.locator.format == CaptureSourceKind::CodexJsonl {
+            // Codex admission reads the native state DB. Verify the full route
+            // before that read, even when no upload request will follow.
+            tauri::async_runtime::block_on(verify_source_policy(&self.0, delivery, proofs))?;
         }
         Ok(())
     }
@@ -128,6 +135,23 @@ impl Authority for DesktopAuthority {
         } else {
             Err(TransportError::Unauthorized)
         }
+    }
+
+    fn capture_sections(&self, delivery: &Delivery, candidate: &Candidate) -> MetadataSections {
+        #[cfg(unix)]
+        if let Some(cwd) = candidate.admitted_project_path()
+            && let Some((root, source)) = approved_checkout(&self.0, delivery, cwd)
+            && let Some(section) = tauri::async_runtime::block_on(
+                super::super::repository_checkout::capture_section(cwd, root, source.ignored_paths),
+            )
+            && approved_checkout(&self.0, delivery, cwd).is_some_and(|(current_root, current)| {
+                current_root == root && current.local_generation == source.local_generation
+            })
+        {
+            return MetadataSections::from([("antiburn.git-checkout".into(), section)]);
+        }
+        let _ = (delivery, candidate);
+        MetadataSections::new()
     }
 
     async fn authorize(
@@ -175,44 +199,7 @@ impl Authority for DesktopAuthority {
             .await
             .map_err(|_| TransportError::Offline)??;
         let verified_policy = if let Some(proofs) = proofs {
-            let mut origins = Vec::new();
-            let mut route = delivery.clone();
-            for proof in proofs.live_origins {
-                route.live_origins = vec![proof.clone()];
-                if verify_delivery_live_origins(&route).await {
-                    origins.push(proof);
-                }
-            }
-            let app = app.clone();
-            let delivery = delivery.clone();
-            Some(
-                read.run(move || {
-                    let owner = owner(&delivery);
-                    if matching_store(&owner, &delivery.locator).is_none() {
-                        return Ok(None);
-                    }
-                    let store = app.state::<Store>();
-                    let mut connection = store.lock();
-                    let tx = connection
-                        .transaction()
-                        .map_err(|_| "Could not check Cloud policy.")?;
-                    let local_generation = read_repository_policy_generation(&tx)
-                        .map_err(|_| "Could not check local source policy.")?;
-                    if local_generation != proofs.local_generation {
-                        return Ok(None);
-                    }
-                    let revision = Queue::verified_routes_in(&tx, &delivery, proofs.cwd, &origins)
-                        .map_err(|_| "Could not check Cloud policy.")?;
-                    Ok(revision.map(|cloud_revision| VerifiedPolicy {
-                        owner,
-                        cloud_revision,
-                        local_generation,
-                    }))
-                })
-                .await
-                .map_err(|_| TransportError::Offline)?
-                .ok_or(TransportError::Unauthorized)?,
-            )
+            Some(verify_source_policy(&app, delivery, proofs).await?)
         } else {
             None
         };
@@ -285,6 +272,58 @@ fn owner(delivery: &Delivery) -> PolicyOwner {
     }
 }
 
+/// Use the saved physical checkout boundary only if this delivery has a live
+/// folder approval that covers it. Approval for a subfolder alone grants no
+/// checkout observation.
+#[cfg(unix)]
+fn approved_checkout<'a>(
+    app: &AppHandle,
+    delivery: &'a Delivery,
+    cwd: &Path,
+) -> Option<(&'a Path, SourceProofs)> {
+    use antiburn_cloud_sync::policy::ApprovalRule;
+
+    let root = delivery
+        .folder_proofs
+        .iter()
+        .filter(|proof| proof.checkout_root && cwd.starts_with(&proof.path))
+        .max_by_key(|proof| proof.path.components().count())?;
+    if !upload_allowed(app, delivery).ok()? {
+        return None;
+    }
+    let source = current_source(app, delivery).ok()??;
+    if !source.cwd {
+        return None;
+    }
+    let store = app.state::<Store>();
+    let owner = owner(delivery);
+    let mut connection = store.lock();
+    let tx = connection.transaction().ok()?;
+    if read_repository_policy_generation(&tx).ok()? != source.local_generation {
+        return None;
+    }
+    let saved = super::read_saved(&tx, &owner).ok()?;
+    let policy = PolicyStore::load(&tx, &owner).ok()?;
+    let approved = policy.approvals.iter().any(|approval| {
+        let ApprovalRule::OwnedCwd(folder_id) = &approval.rule else {
+            return false;
+        };
+        delivery.approval_ids.contains(&approval.id)
+            && approval.workspace.owner == owner
+            && approval.workspace.id == delivery.identity.destination_id
+            && approval.workspace.membership_generation == delivery.membership_generation
+            && approval.source_scope == delivery.locator.source_scope_id
+            && saved.folders.get(folder_id).is_some_and(|folder| {
+                folder.path == root.path
+                    && folder
+                        .directory_id
+                        .as_ref()
+                        .is_some_and(|id| id.as_str() == root.directory_id)
+            })
+    });
+    approved.then_some((&root.path, source))
+}
+
 fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, TransportError> {
     let owner = owner(delivery);
     let store = app.state::<crate::store::Store>();
@@ -309,18 +348,62 @@ fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, Transpor
 
 struct SourceProofs {
     local_generation: u64,
+    #[cfg(unix)]
+    ignored_paths: std::collections::HashSet<String>,
     cwd: bool,
     live_origins: Vec<LiveOriginProof>,
+}
+
+/// Verify live checkout origins and bind a surviving route to both revisions.
+async fn verify_source_policy(
+    app: &AppHandle,
+    delivery: &Delivery,
+    proofs: SourceProofs,
+) -> Result<VerifiedPolicy, TransportError> {
+    let mut origins = Vec::new();
+    let mut route = delivery.clone();
+    for proof in proofs.live_origins {
+        route.live_origins = vec![proof.clone()];
+        if verify_delivery_live_origins(&route).await {
+            origins.push(proof);
+        }
+    }
+    let app = app.clone();
+    let delivery = delivery.clone();
+    let read = app.state::<Controller>().reads.clone();
+    read.run(move || {
+        let owner = owner(&delivery);
+        if matching_store(&owner, &delivery.locator).is_none() {
+            return Ok(None);
+        }
+        let store = app.state::<Store>();
+        let mut connection = store.lock();
+        let tx = connection
+            .transaction()
+            .map_err(|_| "Could not check Cloud policy.")?;
+        let local_generation = read_repository_policy_generation(&tx)
+            .map_err(|_| "Could not check local source policy.")?;
+        if local_generation != proofs.local_generation {
+            return Ok(None);
+        }
+        let revision = Queue::verified_routes_in(&tx, &delivery, proofs.cwd, &origins)
+            .map_err(|_| "Could not check Cloud policy.")?;
+        Ok(revision.map(|cloud_revision| VerifiedPolicy {
+            owner,
+            cloud_revision,
+            local_generation,
+        }))
+    })
+    .await
+    .map_err(|_| TransportError::Offline)?
+    .ok_or(TransportError::Unauthorized)
 }
 
 fn current_source(
     app: &AppHandle,
     delivery: &Delivery,
 ) -> Result<Option<SourceProofs>, TransportError> {
-    use antiburn_local::discovery::{
-        agents::codex::{CodexState, CodexThreadState, codex_thread_state_for_root},
-        source_path_access,
-    };
+    use antiburn_local::discovery::{agents::codex::codex_home_from_rollout, source_path_access};
     let path = &delivery.locator.location;
     let store = app.state::<crate::store::Store>();
     let local = store
@@ -363,18 +446,25 @@ fn current_source(
     };
     let proofs = SourceProofs {
         local_generation: local.generation,
+        #[cfg(unix)]
+        ignored_paths: local.ignored_paths,
         cwd,
         live_origins,
     };
     if delivery.locator.format != CaptureSourceKind::CodexJsonl {
         return Ok(Some(proofs));
     }
-    let thread = codex_thread_state_for_root(&root, &delivery.locator.native_session_id)
-        .map_err(|_| TransportError::Offline)?;
+    let Some(home) = codex_home_from_rollout(path).filter(|home| home.join("sessions") == root)
+    else {
+        return Ok(None);
+    };
+    // The capture policy verifies the live or frozen header against this store.
+    // Keep the existing fence for a previously observed state DB that disappears.
+    let state = home.join("state_5.sqlite").symlink_metadata();
     let scope = &delivery.locator.source_scope_id;
     let db = store.lock();
-    let included = match thread {
-        CodexState::Missing => {
+    let included = match state {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let known: bool = db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM cloud_codex_state_seen WHERE scope = ?1)",
@@ -384,15 +474,15 @@ fn current_source(
                 .map_err(|_| TransportError::Offline)?;
             !known
         }
-        CodexState::Present(thread) => {
+        Ok(metadata) if metadata.is_file() => {
             db.execute(
                 "INSERT OR IGNORE INTO cloud_codex_state_seen (scope) VALUES (?1)",
                 [scope],
             )
             .map_err(|_| TransportError::Offline)?;
-            let thread = thread.map_err(|_| TransportError::Offline)?;
-            thread != CodexThreadState::Excluded
+            true
         }
+        _ => return Err(TransportError::Offline),
     };
     Ok(included.then_some(proofs))
 }

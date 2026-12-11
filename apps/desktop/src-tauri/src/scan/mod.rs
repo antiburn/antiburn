@@ -3707,7 +3707,7 @@ async fn describe_one_with_activity(
         }
         _ => None,
     };
-    if is_subagent_transcript(&log, preview) {
+    if is_subagent_transcript(&log, &session_id, preview) {
         return DescribeOutcome::Subagent(key);
     }
 
@@ -3875,13 +3875,18 @@ fn select_title_pair(
 ) -> (Option<String>, Option<String>) {
     if let Some(resolved) = resolved {
         let source = resolved.source;
-        let title = if source == TitleSource::FirstMessage {
-            sanitized_title(Some(resolved.text), agent, preview)
-        } else {
-            Some(resolved.text)
-        };
-        let source = title.as_ref().map(|_| source.as_str().to_string());
-        return (title, source);
+        let setup = agent == &AgentKind::Codex
+            && source == TitleSource::FirstMessage
+            && antiburn_local::discovery::scanner::codex_setup_title(&resolved.text);
+        if !setup {
+            let title = if source == TitleSource::FirstMessage {
+                sanitized_title(Some(resolved.text), agent, preview)
+            } else {
+                Some(resolved.text)
+            };
+            let source = title.as_ref().map(|_| source.as_str().to_string());
+            return (title, source);
+        }
     }
 
     let title = sanitized_title(fallback_title, agent, preview);
@@ -3921,7 +3926,7 @@ fn apply_indexed_title(
 ///   generosity, not risk.
 /// - **Codex**: use the first `session_meta` payload to classify the rollout.
 ///   A fork can include replayed metadata after its own header.
-fn is_subagent_transcript(log: &SessionLog, preview: Option<&str>) -> bool {
+fn is_subagent_transcript(log: &SessionLog, session_id: &str, preview: Option<&str>) -> bool {
     let claude = matches!(log.agent_type, AgentKind::Claude);
     let codex = matches!(log.agent_type, AgentKind::Codex);
     if !claude && !codex {
@@ -3930,6 +3935,14 @@ fn is_subagent_transcript(log: &SessionLog, preview: Option<&str>) -> bool {
     let Some(content) = preview else {
         return false;
     };
+    if codex {
+        use antiburn_local::discovery::agents::codex::first_rollout_kind;
+        return content
+            .split('\n')
+            .next()
+            .and_then(|line| first_rollout_kind(line, session_id))
+            .is_some_and(|kind| !kind.is_local_top_level());
+    }
     let lines = content
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -3938,19 +3951,10 @@ fn is_subagent_transcript(log: &SessionLog, preview: Option<&str>) -> bool {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        if claude
-            && (value.get("isSidechain").and_then(|v| v.as_bool()) == Some(true)
-                || value.get("agentId").is_some_and(|v| v.is_string()))
+        if value.get("isSidechain").and_then(|v| v.as_bool()) == Some(true)
+            || value.get("agentId").is_some_and(|v| v.is_string())
         {
             return true;
-        }
-        if codex && value.get("type").and_then(|v| v.as_str()) == Some("session_meta") {
-            let payload = value.get("payload").unwrap_or(&serde_json::Value::Null);
-            use antiburn_local::discovery::agents::codex::{
-                CodexRolloutKind, classify_rollout_origin,
-            };
-
-            return classify_rollout_origin(payload) != CodexRolloutKind::TopLevel;
         }
     }
     false

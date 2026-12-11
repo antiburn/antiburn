@@ -30,6 +30,8 @@ const PACKAGE: &str = concat!(
 );
 const APPROVED_AT: i64 = 1_767_225_599_000;
 const READ_AT: i64 = APPROVED_AT + 10_000;
+const CODEX_ROOT_ID: &str = "019b76da-a801-7000-8000-000000000002";
+const CODEX_CHILD_ID: &str = "019b76da-a801-7000-8000-000000000003";
 const LEGACY_DRAFT: &str = r#"{"screen":"folders","folderSync":{"roots":[]}}"#;
 const LEGACY_REQUEST: &str = r#"{"request_id":"legacy","account_id":"synthetic-account","destination_id":"synthetic-personal","consent_version":"native-full-content-v1","roots":[],"sources":[],"discovery_complete":false,"cancelled":false}"#;
 
@@ -160,6 +162,9 @@ fn materialize_sources(root: &Path, project: &Path, owner: &PolicyOwner) -> Vec<
         source_kind: CursorIdeComposer.into(),
     });
     for source in &mut sources {
+        if source.source_kind == SourceKind::CodexJsonl {
+            seed_codex_child(Path::new(&source.path), project);
+        }
         if source.source_kind == SourceKind::OpenCodeSqliteV2 {
             rusqlite::Connection::open(&source.path)
                 .unwrap()
@@ -176,6 +181,41 @@ fn materialize_sources(root: &Path, project: &Path, owner: &PolicyOwner) -> Vec<
             source_scan::scope_at(owner, source.source_kind, Path::new(&source.path)).unwrap();
     }
     sources
+}
+
+fn seed_codex_child(sessions: &Path, project: &Path) {
+    let rollout = sessions.join(format!(
+        "2026/01/01/rollout-2026-01-01T00-00-00-{CODEX_CHILD_ID}.jsonl"
+    ));
+    let header = serde_json::json!({"type": "session_meta", "ordinal": 0, "payload": {
+        "id": CODEX_CHILD_ID, "cwd": project, "cli_version": "0.169.1",
+        "thread_source": "subagent", "history_mode": "paginated",
+        "subagent_history_start_ordinal": 1, "forked_from_id": CODEX_ROOT_ID,
+        "source": {"subagent": {"thread_spawn": {
+            "parent_thread_id": CODEX_ROOT_ID, "depth": 1, "agent_role": "reviewer"
+        }}}
+    }});
+    let response = serde_json::json!({"type": "response_item", "ordinal": 1,
+    "timestamp": "2026-01-01T00:00:04.000Z", "payload": {"type": "message",
+        "role": "assistant", "content": [{"type": "output_text", "text": "Reviewed the fixture."}]
+    }});
+    fs::write(&rollout, format!("{header}\n{response}\n")).unwrap();
+    let db = rusqlite::Connection::open(sessions.with_file_name("state_5.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT, thread_source TEXT);
+         CREATE TABLE thread_spawn_edges(child_thread_id TEXT PRIMARY KEY, parent_thread_id TEXT);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO threads VALUES (?1, ?2, 'subagent')",
+        [CODEX_CHILD_ID, rollout.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO thread_spawn_edges VALUES (?1, ?2)",
+        [CODEX_CHILD_ID, CODEX_ROOT_ID],
+    )
+    .unwrap();
 }
 
 async fn scan_sources(
@@ -263,7 +303,7 @@ async fn scan_sources(
 }
 
 #[tokio::test]
-async fn reviewed_desktop_folder_reaches_eight_provider_receipts() {
+async fn reviewed_desktop_folder_reaches_provider_receipts() {
     assert_reviewed_folder_receipts(selection::Mode::Onboarding).await;
     assert_reviewed_folder_receipts(selection::Mode::Settings).await;
 }
@@ -395,17 +435,20 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     fs::write(journal, pending_journal).unwrap();
     assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
     let mut expected = scan_sources(&queue, &owner, sources.clone()).await;
-    assert_eq!(expected.len(), 8);
     let expected_ids = [
         ("synthetic-main-session", None),
         ("synthetic-main-session", Some("synthetic-worker")),
-        ("019b76da-a801-7000-8000-000000000002", None),
+        (CODEX_ROOT_ID, None),
+        (CODEX_CHILD_ID, None),
         ("synthetic-pi-session", None),
         ("synthetic-opencode-session", None),
         ("synthetic-ide-composer", None),
         (fixtures::CURSOR_DESKTOP_SESSION_ID, None),
         (fixtures::CURSOR_CLI_SESSION_ID, None),
     ];
+    let count = expected_ids.len();
+    let confirmation_count = u64::try_from(count).unwrap();
+    assert_eq!(expected.len(), count);
     for (native_id, child) in expected_ids {
         assert!(
             expected
@@ -413,7 +456,10 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
                 .any(|(id, agent)| id == native_id && agent.as_deref() == child)
         );
     }
-    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 8);
+    assert_eq!(
+        queue.policy_progress(&owner).await.unwrap().uploads_left,
+        count
+    );
 
     let service = server.service.clone();
     let account = owner.account_id.clone();
@@ -470,24 +516,27 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
                 .iter()
                 .cloned()
                 .collect();
-            if finalized.len() == 8 {
+            if finalized.len() == count {
                 break finalized;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("all eight uploads should reach finalization");
+    .expect("all uploads should reach finalization");
     let mut changes = queue.subscribe_changes();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while confirmations().await.unwrap() != 8 {
+        while confirmations().await.unwrap() != confirmation_count {
             changes.changed().await.unwrap();
         }
     })
     .await
-    .expect("the queue should persist all eight finalization replies");
+    .expect("the queue should persist all finalization replies");
     assert!(receipts.0.lock().unwrap().is_empty());
-    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 8);
+    assert_eq!(
+        queue.policy_progress(&owner).await.unwrap().uploads_left,
+        count
+    );
     server.state.lock().unwrap().hold_integrity = false;
     for id in finalized {
         server.accept_integrity(&id);
@@ -498,12 +547,12 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
         }
     })
     .await
-    .expect("eight receipts should finish");
+    .expect("all receipts should finish");
     assert_eq!(confirmations().await.unwrap(), 0);
     stop.send(true).unwrap();
     task.await.unwrap().unwrap();
     let proofs = std::mem::take(&mut *receipts.0.lock().unwrap());
-    assert_eq!(proofs.len(), 8);
+    assert_eq!(proofs.len(), count);
     status::integration_tests::assert_receipts_publish_during_discovery(
         &queue,
         owner.clone(),
@@ -512,7 +561,7 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     )
     .await;
     let reservations = server.state.lock().unwrap().reserves.clone();
-    assert_eq!(reservations.len(), 8);
+    assert_eq!(reservations.len(), count);
     for (request, _) in reservations {
         let (native_id, _) = expected.remove(&request.identity.source_id).unwrap();
         assert_eq!(request.native_session_id, native_id);

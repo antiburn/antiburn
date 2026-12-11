@@ -6,8 +6,9 @@ use crate::{
     runtime::{RetryWait, TransportFactory},
 };
 use antiburn_cloud_capture::{
-    CaptureIdentity, CaptureManifest, Chunk, ChunkKey, Error as CaptureError, QueueEntry,
-    ReservationRequest, ServerStatus, Transport, TransportError, UploadAttempt, UploadPlan,
+    CaptureIdentity, CaptureManifest, Chunk, ChunkKey, Error as CaptureError, MetadataSections,
+    QueueEntry, ReservationRequest, ServerStatus, Transport, TransportError, UploadAttempt,
+    UploadPlan,
 };
 use async_trait::async_trait;
 use reqwest::{Client, Method, Request, Response, Url, header::HeaderMap};
@@ -120,6 +121,16 @@ pub trait Authority: Send + Sync {
         Ok(())
     }
 
+    /// Observe optional metadata for a new, admitted capture. The host is
+    /// responsible for consent for each additional read.
+    fn capture_sections(
+        &self,
+        _: &Delivery,
+        _: &antiburn_cloud_capture::Candidate,
+    ) -> MetadataSections {
+        MetadataSections::new()
+    }
+
     /// Supply the bearer and request fence after checking this operation for
     /// the saved delivery. For `Put`, the adapter uses only the fence.
     /// Do not hold a database transaction while refreshing credentials.
@@ -201,6 +212,14 @@ impl TransportFactory for HttpTransportFactory {
             return Err(TransportError::Unauthorized);
         }
         self.authority.check_open_source(delivery, candidate)
+    }
+
+    fn capture_sections(
+        &self,
+        delivery: &Delivery,
+        candidate: &antiburn_cloud_capture::Candidate,
+    ) -> MetadataSections {
+        self.authority.capture_sections(delivery, candidate)
     }
 
     fn connect(
@@ -359,6 +378,9 @@ impl<'a> Binding<'a> {
 
 impl HttpTransport {
     fn authorize(&self, operation: Operation) -> Result<RequestAuthorization, TransportError> {
+        if self.dispatch.is_status_only() && operation != Operation::Status {
+            return Err(TransportError::Unauthorized);
+        }
         self.runtime.block_on(async {
             tokio::time::timeout(TIMEOUT, self.authority.authorize(&self.delivery, operation))
                 .await
@@ -597,12 +619,9 @@ impl HttpTransport {
     ) -> Result<ServerStatus, E> {
         self.check_identity(&manifest.identity)?;
         let route = Route::Status(plan);
+        let may_repair = !self.dispatch.is_reconciliation() && !self.dispatch.is_status_only();
         let mut response = match self.request(route, &(), check_spool) {
-            Err(error)
-                if error.is_conflict()
-                    && !self.finalization_intent
-                    && !self.dispatch.is_reconciliation() =>
-            {
+            Err(error) if error.is_conflict() && may_repair && !self.finalization_intent => {
                 self.renew(&Binding::new(reservation, Some(plan)), check_spool)?;
                 if let Some(attempt) = &self.latest_attempt {
                     save_attempt(attempt.clone())?;
@@ -611,7 +630,7 @@ impl HttpTransport {
             }
             result => result?,
         };
-        if !self.dispatch.is_reconciliation()
+        if may_repair
             && let Some((previous, reported)) =
                 self.known_attempt.as_ref().zip(response.attempt.as_ref())
             && reported.is_newer_than(previous)
@@ -634,16 +653,15 @@ impl HttpTransport {
             response = self.request(route, &(), check_spool)?;
         }
         if self.known_attempt.is_some() && response.attempt != self.known_attempt {
-            if self.dispatch.is_reconciliation()
+            if !may_repair
                 && self
                     .known_attempt
                     .as_ref()
                     .zip(response.attempt.as_ref())
                     .is_some_and(|(saved, reported)| reported.is_newer_than(saved))
             {
-                // A lost renewal reply can leave the service on a newer
-                // attempt. Reconciliation can cancel the saved plan, but
-                // cannot read back the plan to verify the new attempt.
+                // A read-only probe cannot post the manifest to verify a
+                // newer attempt. Keep the saved attempt and report a conflict.
                 return Err(TransportError::Conflict.into());
             }
             return Err(TransportError::Offline.into());

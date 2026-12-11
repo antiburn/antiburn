@@ -1546,7 +1546,7 @@ fn a_codex_fork_ignores_replayed_subagent_metadata() {
         1_800_000_000,
     );
 
-    assert!(!is_subagent_transcript(&rollout, Some(transcript)));
+    assert!(!is_subagent_transcript(&rollout, "fork", Some(transcript)));
 }
 
 #[tokio::test]

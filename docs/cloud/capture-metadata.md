@@ -113,9 +113,19 @@ A digest proves a byte binding, not the truth of a claim.
 Desktop can add the optional `antiburn.git-checkout` section just before a new
 capture. It uses the first admitted recorded working directory in path order
 and checks that it is still a local directory without aliases. The checkout
-root must also be inside a folder selected for upload. Desktop makes bounded
-local Git reads and checks the commit and checkout again before saving. If
-these checks fail, capture proceeds without the Git section.
+root must have a live folder approval for this delivery. A repository-origin
+approval can still qualify an inherited worktree for upload, but it does not
+qualify that worktree for this section.
+
+Desktop does not open Git metadata at an unapproved checkout. For an approved
+linked worktree, it checks the registration and backlink before reading shared
+config and refs. Local path exclusions apply to the working directory, its Git
+marker, and each metadata path, including paths in the common Git directory.
+
+Desktop reads only regular Git metadata files with one hard link. It does not
+follow symlinks or open Git's object store. It reads detached `HEAD` or the exact
+loose or packed branch ref, then checks the ref and checkout again before saving.
+Other ref layouts and failed checks leave the section unavailable.
 
 This observation describes the local checkout at capture time. It does not
 prove which commit, branch, or worktree the session used earlier. The recorded
@@ -124,7 +134,7 @@ collect Git state on its own.
 
 | Data field | Rule |
 | --- | --- |
-| `commit` | Required. The checked-out commit as 40 or 64 lowercase hex digits. |
+| `commit` | Required. The commit ID recorded by `HEAD` or its branch ref, as 40 or 64 lowercase hex digits. |
 | `kind` | Required. `checkout` for a regular checkout or `worktree` for a linked Git worktree. |
 | `branch` | Optional. The checked-out branch name, up to 255 UTF-8 bytes. Absent for detached HEAD. |
 | `repository` | Optional. The `owner` and `name` from a supported `github.com` address in the local `origin` configuration. Desktop does not verify the repository on GitHub. |

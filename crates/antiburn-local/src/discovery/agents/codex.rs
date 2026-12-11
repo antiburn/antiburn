@@ -5,7 +5,7 @@
 //! specific repo path -- all sessions live in a flat directory.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -19,9 +19,13 @@ use crate::discovery::{
 use async_trait::async_trait;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
-use serde_json::Value;
 
 use crate::platform::environment::WslEnvironmentInfo;
+
+#[path = "codex_origin.rs"]
+mod origin;
+pub use origin::{CodexRolloutKind, classify_rollout_origin, first_rollout_kind};
+use origin::{HEADER_BYTES, first_rollout_payload};
 
 /// Return ALL directories containing `.jsonl` files under `~/.codex/sessions/`.
 ///
@@ -104,25 +108,15 @@ impl AgentExplorer for CodexExplorer {
             .collect()
     }
 
-    /// Point query: every rollout embeds its thread id as the filename suffix
-    /// (`rollout-<ts>-<id>.jsonl`), so a filename scan replaces the default
-    /// full-tree discover (which also stats every file). Preserves
-    /// `discover_recent`'s child-thread exclusion — a spawned sub-agent's
-    /// rollout must not resolve as a top-level session (see the comment there).
-    /// An excluded id returns `Missing` (authoritative: the fallback discover
-    /// filters it out too, so there's nothing to fall back to), a by-id hit
-    /// returns `Found`, and a miss returns `Unsupported` so manifest-less /
-    /// rotated ids still fall back. The decision is factored into
-    /// [`fast_locate`] so it's unit testable with an injected exclusion set and
-    /// log dirs (no env / HOME redirection).
+    /// Resolve an exact top-level thread. A filename matches only after the
+    /// first header confirms the expected ID and the native origin.
     async fn direct_session_source(&self, session_id: &str) -> DirectSessionSource {
-        let excluded = super::codex_subagents::top_level_excluded_thread_ids().await;
         let dirs = all_log_dirs().await;
-        match fast_locate(session_id, &excluded, &dirs).await {
-            FastLocate::Excluded => DirectSessionSource::Missing,
-            FastLocate::Found(path) => DirectSessionSource::Found(SessionSource::File(path)),
-            FastLocate::Fallback => DirectSessionSource::Unsupported,
-        }
+        fast_locate(session_id, &dirs)
+            .await
+            .map_or(DirectSessionSource::Missing, |path| {
+                DirectSessionSource::Found(SessionSource::File(path))
+            })
     }
 
     // Codex CLI and the Codex Desktop app / IDE extension share the same
@@ -222,6 +216,8 @@ async fn native_session_pages(
             && !exclusions
                 .iter()
                 .any(|(root, ids)| path.starts_with(root) && is_excluded_subagent(path, ids))
+            && super::codex_subagents::thread_id_from_rollout_path(path)
+                .is_none_or(|id| local_top_level_path(path, &id))
     };
     // A resumed thread can have recent activity in an old folder or file.
     (FilePages::new(roots, 0, 16), matches)
@@ -229,7 +225,7 @@ async fn native_session_pages(
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct RolloutOrigin {
-    /// Thread identity from `session_meta`, falling back to the filename UUID.
+    /// Thread identity from the first `session_meta`.
     pub thread_id: Option<String>,
     /// Explicit modern parent identity; absent for unattached legacy children.
     pub parent_thread_id: Option<String>,
@@ -260,9 +256,9 @@ pub async fn discover_recent_in_wsl(
     files
         .into_iter()
         .filter(|file| {
-            origins
-                .get(&file.path)
-                .is_none_or(|origin| !origin.subagent && !origin.internal)
+            origins.get(&file.path).is_some_and(|origin| {
+                origin.thread_id.is_some() && !origin.subagent && !origin.internal
+            })
         })
         .map(|file| SessionLog {
             agent_type: AgentKind::Codex,
@@ -273,149 +269,80 @@ pub async fn discover_recent_in_wsl(
         .collect()
 }
 
-/// Reads bounded first-line metadata from a rollout. Filename identity remains
-/// the fail-open fallback for older, malformed, or concurrently written files.
+/// Read bounded first-line metadata from a rollout.
 pub(super) async fn rollout_origin(path: &Path) -> RolloutOrigin {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
-
-    let fallback_id = super::codex_subagents::thread_id_from_rollout_path(path);
-    let Ok(file) = crate::discovery::source_fs::asynchronous::open(path).await else {
-        return RolloutOrigin {
-            thread_id: fallback_id,
-            ..Default::default()
-        };
-    };
-    let mut first_line = String::new();
-    let mut reader = tokio::io::BufReader::new(file).take(256 * 1024);
-    if reader.read_line(&mut first_line).await.is_err() {
-        return RolloutOrigin {
-            thread_id: fallback_id,
-            ..Default::default()
-        };
-    }
-    parse_rollout_origin(&first_line, fallback_id)
+    let id = super::codex_subagents::thread_id_from_rollout_path(path);
+    read_rollout_first_line(path)
+        .await
+        .map(|line| parse_rollout_origin(&line, id.as_deref()))
+        .unwrap_or_default()
 }
 
-fn parse_rollout_origin(line: &str, fallback_id: Option<String>) -> RolloutOrigin {
-    let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return RolloutOrigin {
-            thread_id: fallback_id,
-            ..Default::default()
-        };
+/// Check an exact saved rollout path before treating it as a top-level session.
+pub async fn is_top_level_rollout(path: &Path, id: &str) -> bool {
+    read_rollout_first_line(path)
+        .await
+        .and_then(|line| first_rollout_kind(&line, id))
+        .is_some_and(|kind| kind.is_local_top_level())
+}
+
+async fn read_rollout_first_line(path: &Path) -> Option<String> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+    let file = crate::discovery::source_fs::asynchronous::open(path)
+        .await
+        .ok()?;
+    let mut first_line = String::new();
+    let mut reader = tokio::io::BufReader::new(file).take(HEADER_BYTES + 1);
+    reader.read_line(&mut first_line).await.ok()?;
+    (!first_line.is_empty()).then_some(first_line)
+}
+
+fn parse_rollout_origin(line: &str, expected_id: Option<&str>) -> RolloutOrigin {
+    let Some(payload) = first_rollout_payload(line)
+        .filter(|payload| payload.trim_start().starts_with('{'))
+        .and_then(|payload| serde_json::from_str::<origin::Payload>(payload).ok())
+    else {
+        return RolloutOrigin::default();
     };
-    if value.get("type").and_then(Value::as_str) != Some("session_meta") {
-        return RolloutOrigin {
-            thread_id: fallback_id,
-            ..Default::default()
-        };
-    }
-    let payload = value.get("payload").unwrap_or(&value);
-    let source = payload.get("source").unwrap_or(&Value::Null);
-    let spawn = source.pointer("/subagent/thread_spawn");
-    let parent_thread_id = payload
-        .get("parent_thread_id")
-        .or_else(|| payload.get("parentThreadId"))
-        .or_else(|| spawn.and_then(|value| value.get("parent_thread_id")))
-        .or_else(|| spawn.and_then(|value| value.get("parentThreadId")))
-        .and_then(Value::as_str)
-        .filter(|id| is_valid_thread_id(id))
-        .map(str::to_string);
-    let kind = classify_rollout_origin(payload);
-    let role = spawn
-        .and_then(|value| value.get("role").or_else(|| value.get("agent_role")))
-        .or_else(|| source.pointer("/subagent/role"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let nickname = spawn
-        .and_then(|value| {
-            value
-                .get("nickname")
-                .or_else(|| value.get("agent_nickname"))
-        })
-        .or_else(|| source.pointer("/subagent/nickname"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let kind = payload.kind(expected_id.unwrap_or(&payload.id));
+    let parent_thread_id = match &kind {
+        CodexRolloutKind::Spawned(parent) => Some(parent.clone()),
+        _ => None,
+    };
+    let thread_id = (kind != CodexRolloutKind::Unverified).then(|| payload.id.clone());
+    let (role, nickname) = payload.spawn_labels();
     RolloutOrigin {
-        thread_id: payload
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| is_valid_thread_id(id))
-            .map(str::to_string)
-            .or(fallback_id),
+        thread_id,
         parent_thread_id,
-        subagent: kind == CodexRolloutKind::Subagent
-            || source.get("subagent").is_some()
-            || parent_thread_id_is_present(payload),
-        internal: kind == CodexRolloutKind::Internal,
+        subagent: matches!(
+            kind,
+            CodexRolloutKind::Spawned(_) | CodexRolloutKind::Unverified
+        ),
+        internal: matches!(
+            kind,
+            CodexRolloutKind::Guardian | CodexRolloutKind::Internal
+        ),
         role,
         nickname,
     }
 }
 
-/// The origin declared in a Codex session metadata payload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CodexRolloutKind {
-    TopLevel,
-    Subagent,
-    Internal,
-    Unverified,
-}
-
-/// Classify origin markers without using title, CWD, or later transcript records.
-pub fn classify_rollout_origin(payload: &Value) -> CodexRolloutKind {
-    let source = payload.get("source").unwrap_or(&Value::Null);
-    let thread_source = payload.get("thread_source").and_then(Value::as_str);
-    if source.as_str().is_some_and(is_internal_origin)
-        || thread_source.is_some_and(is_internal_origin)
-        || source
-            .as_object()
-            .is_some_and(|fields| fields.keys().any(|key| is_internal_origin(key)))
-        || source.get("subagent").is_some_and(|subagent| {
-            subagent.as_str().is_some_and(is_internal_origin)
-                || subagent
-                    .as_object()
-                    .is_some_and(|fields| fields.keys().any(|key| is_internal_origin(key)))
-        })
-    {
-        CodexRolloutKind::Internal
-    } else if source.get("subagent").is_some()
-        || source.as_str() == Some("subagent")
-        || thread_source == Some("subagent")
-        || parent_thread_id_is_present(payload)
-    {
-        CodexRolloutKind::Subagent
-    } else if source.is_null() || source.is_string() {
-        CodexRolloutKind::TopLevel
-    } else {
-        CodexRolloutKind::Unverified
-    }
-}
-
-fn is_internal_origin(origin: &str) -> bool {
-    origin.split(['_', '-', '/']).any(|part| {
-        ["guardian", "review", "compact", "compaction"]
-            .iter()
-            .any(|marker| part.eq_ignore_ascii_case(marker))
-    })
-}
-
-fn parent_thread_id_is_present(payload: &Value) -> bool {
-    ["parent_thread_id", "parentThreadId"]
-        .iter()
-        .any(|key| payload.get(key).is_some_and(|id| !id.is_null()))
-}
-
-fn is_valid_thread_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || character == '-')
+fn local_top_level_path(path: &Path, id: &str) -> bool {
+    let Ok(file) = crate::discovery::source_fs::open(path) else {
+        return false;
+    };
+    let mut line = String::new();
+    BufReader::new(file)
+        .take(HEADER_BYTES + 1)
+        .read_line(&mut line)
+        .is_ok()
+        && first_rollout_kind(&line, id).is_some_and(|kind| kind.is_local_top_level())
 }
 
 /// Recovers the owning `.codex` directory without consulting process-global
 /// home variables, which keeps native and mounted WSL lookups isolated.
-pub(super) fn codex_home_from_rollout(path: &Path) -> Option<PathBuf> {
+pub fn codex_home_from_rollout(path: &Path) -> Option<PathBuf> {
     path.ancestors()
         .find(|ancestor| ancestor.file_name().and_then(|name| name.to_str()) == Some("sessions"))
         .and_then(Path::parent)
@@ -471,13 +398,30 @@ pub fn codex_state_exclusions_for_root(
     })
 }
 
-/// Check the thread record and spawn edge in one state snapshot.
+/// Check a thread's source in its native state snapshot. A child must match an
+/// exact spawn edge and the exact rollout path stored in the same database.
 pub fn codex_thread_state_for_root(
     root: &Path,
     id: &str,
+    rollout: &Path,
+    expected_parent: Option<&str>,
+    deadline: Instant,
 ) -> std::io::Result<CodexState<CodexThreadState>> {
+    if rollout == root
+        || !rollout.starts_with(root)
+        || !crate::platform::environment::DiscoveryEnvironment::from_mounted_path(rollout)
+            .is_native()
+    {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
     codex_state_path(root).map_or(Ok(CodexState::Missing), |path| {
-        super::codex_subagents::codex_thread_state_in_db(&path, id)
+        super::codex_subagents::codex_thread_state_in_db(
+            &path,
+            id,
+            rollout,
+            expected_parent,
+            deadline,
+        )
     })
 }
 
@@ -1098,33 +1042,21 @@ pub(super) async fn find_session_file_by_id(dirs: &[PathBuf], session_id: &str) 
     .flatten()
 }
 
-/// Outcome of the [`CodexExplorer::direct_session_source`] fast path, kept
-/// distinct so an *excluded child* (definitive miss, must NOT fall back) can't
-/// be confused with a *fast-path miss* (fall back to the full discover).
-#[derive(Debug)]
-enum FastLocate {
-    /// `session_id` is a spawned sub-agent's own id — never a top-level session.
-    Excluded,
-    /// Resolved directly to a rollout file by id.
-    Found(PathBuf),
-    /// Not excluded and no rollout matched by id — caller should fall back.
-    Fallback,
-}
-
-/// Testable core of `direct_session_source`'s fast path: exclusion check first
-/// (so a child id resolves to a definitive miss), then a by-id rollout lookup
-/// in `dirs`. Takes the exclusion set and dirs by reference so tests inject a
-/// seeded set + temp dir without touching the real home. `excluded` is the same
-/// `thread_spawn_edges` child-id set `discover_recent` filters with, so the two
-/// paths agree on what counts as a top-level session.
-async fn fast_locate(session_id: &str, excluded: &HashSet<String>, dirs: &[PathBuf]) -> FastLocate {
-    if excluded.contains(session_id) {
-        return FastLocate::Excluded;
+/// Resolve a rollout by ID without a fallback that could return an excluded
+/// or mismatched thread after the first-header check.
+async fn fast_locate(session_id: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let path = find_session_file_by_id(dirs, session_id).await?;
+    if !is_top_level_rollout(&path, session_id).await {
+        return None;
     }
-    match find_session_file_by_id(dirs, session_id).await {
-        Some(path) => FastLocate::Found(path),
-        None => FastLocate::Fallback,
+    if let Some(home) = codex_home_from_rollout(&path)
+        && super::codex_subagents::top_level_excluded_thread_ids_in(&[home.join("state_5.sqlite")])
+            .await
+            .contains(session_id)
+    {
+        return None;
     }
+    Some(path)
 }
 
 #[cfg(test)]
@@ -1143,30 +1075,67 @@ mod tests {
                 TopLevel,
             ),
             (
-                json!({"source": "vscode", "title": "Review guardian work"}),
+                json!({"source": "vscode", "title": "Review guardian work",
+                       "attached_thread": true, "forked_from_id": "parent"}),
                 TopLevel,
             ),
             (json!({"source": "exec"}), TopLevel),
             (json!({"thread_source": "user"}), TopLevel),
             (json!({"source": {"future": true}}), Unverified),
-            (json!({"source": {"guardian": {}}}), Internal),
+            (json!({"source": {"guardian": {}}}), Unverified),
+            (
+                json!({"source": {"subagent": {"other": "guardian"}}}),
+                Guardian,
+            ),
+            (
+                json!({"source": {"subagent": {"other": "guardian"}}, "thread_source": "guardian_review"}),
+                Guardian,
+            ),
+            (
+                json!({"source": "vscode", "thread_source": "guardian_review"}),
+                Unverified,
+            ),
+            (
+                json!({"source": "vscode", "thread_source": "agent_created_thread"}),
+                ClientLabeled,
+            ),
+            (
+                json!({"source": {"subagent": {"other": "guardian"}}, "thread_source": "user"}),
+                Unverified,
+            ),
             (json!({"source": {"subagent": "review"}}), Internal),
             (json!({"source": {"subagent": "compact"}}), Internal),
             (
                 json!({"source": {"subagent": {"approval_review": {}}}}),
-                Internal,
+                Unverified,
             ),
             (
                 json!({"source": {"subagent": {"thread_spawn": {
                     "parent_thread_id": "parent", "agent_role": "reviewer"
                 }}}}),
-                Subagent,
+                Spawned("parent".into()),
             ),
-            (json!({"source": "subagent"}), Subagent),
-            (json!({"thread_source": "subagent"}), Subagent),
-            (json!({"parentThreadId": "parent"}), Subagent),
+            (json!({"source": "subagent"}), Unverified),
+            (json!({"thread_source": "subagent"}), Unverified),
+            (json!({"parentThreadId": "parent"}), Unverified),
+            (
+                json!({"source": {"subagent": {"other": "guardian", "thread_spawn": {"parent_thread_id": "parent"}}}}),
+                Unverified,
+            ),
+            (
+                json!({"source": {"subagent": {"thread_spawn": ["parent", null, null]}}}),
+                Unverified,
+            ),
         ] {
-            assert_eq!(classify_rollout_origin(&payload), expected, "{payload}");
+            let mut payload = payload;
+            payload["id"] = json!("thread");
+            let payload = payload.to_string();
+            assert_eq!(
+                classify_rollout_origin(&payload, "thread"),
+                expected,
+                "{payload}"
+            );
+            assert_eq!(classify_rollout_origin(&payload, "other"), Unverified);
         }
     }
 
@@ -1190,12 +1159,11 @@ mod tests {
             r#"{"type":"session_meta","payload":{"id":"child","source":{"subagent":{"legacy":true}}}}"#,
             None,
         );
-        assert!(child.subagent);
         assert!(child.parent_thread_id.is_none());
 
-        for source in ["guardian", "review", "compact"] {
+        for source in [r#"{"other":"guardian"}"#, r#""review""#, r#""compact""#] {
             let line = format!(
-                r#"{{"type":"session_meta","payload":{{"id":"internal","source":"{source}"}}}}"#
+                r#"{{"type":"session_meta","payload":{{"id":"internal","source":{{"subagent":{source}}}}}}}"#
             );
             assert!(parse_rollout_origin(&line, None).internal, "{source}");
         }
@@ -1234,44 +1202,40 @@ mod tests {
         assert!(files.contains(&codex.join("session_index.jsonl")));
     }
 
-    /// The child-thread exclusion that `discover_recent` applies must also
-    /// hold on the `direct_session_source` fast path: a spawned sub-agent's own
-    /// id resolves to `Excluded` (a definitive miss, no fallback), while a
-    /// top-level id resolves straight to its rollout, and an unrelated id falls
-    /// back to the full discover. Guards the regression the storm fix was
-    /// warned against.
+    /// The top-level by-ID lookup must use the same header as file discovery.
     #[tokio::test]
     async fn fast_locate_excludes_children_and_finds_top_level() {
         let day = TempDir::new().unwrap();
-        let top = "019e0000-0000-7000-8000-00000000top";
-        let child = "019e0000-0000-7000-8000-000000child";
+        let top = "019e0000-0000-7000-8000-000000000001";
+        let child = "019e0000-0000-7000-8000-000000000002";
         let top_path = day
             .path()
             .join(format!("rollout-2026-05-28T11-13-02-{top}.jsonl"));
         let child_path = day
             .path()
             .join(format!("rollout-2026-05-28T11-13-02-{child}.jsonl"));
-        tokio::fs::write(&top_path, "{}").await.unwrap();
-        tokio::fs::write(&child_path, "{}").await.unwrap();
+        let request = format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "session_meta", "payload": {"id": top, "source": "cli"}
+            })
+        );
+        let reviewer = format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "session_meta", "payload": {"id": child, "source": {"subagent": {"other": "guardian"}}}
+            })
+        );
+        tokio::fs::write(&top_path, format!("{request}{reviewer}"))
+            .await
+            .unwrap();
+        tokio::fs::write(&child_path, reviewer).await.unwrap();
 
-        let excluded: HashSet<String> = std::iter::once(child.to_string()).collect();
         let dirs = [day.path().to_path_buf()];
 
-        // Child id is excluded even though its rollout is present on disk.
-        assert!(matches!(
-            fast_locate(child, &excluded, &dirs).await,
-            FastLocate::Excluded
-        ));
-        // Top-level id resolves to its rollout via the fast path.
-        assert!(matches!(
-            fast_locate(top, &excluded, &dirs).await,
-            FastLocate::Found(p) if p == top_path
-        ));
-        // Unknown id (not excluded, no rollout) defers to the full discover.
-        assert!(matches!(
-            fast_locate("019e0000-0000-7000-8000-0000unknown", &excluded, &dirs).await,
-            FastLocate::Fallback
-        ));
+        assert!(fast_locate(child, &dirs).await.is_none());
+        assert_eq!(fast_locate(top, &dirs).await, Some(top_path));
+        assert!(fast_locate("unknown", &dirs).await.is_none());
     }
 
     #[tokio::test]

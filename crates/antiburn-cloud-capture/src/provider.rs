@@ -1,6 +1,6 @@
 //! Reopen a saved source without a store walk or a network request.
 
-use crate::{Candidate, CaptureSourceKind, CodexHeaderPolicy, Error, Limits, Result};
+use crate::{Candidate, CaptureSourceKind, CodexHeaderPolicy, Error, Limits, Result, SpoolClaim};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -24,6 +24,16 @@ pub struct SourceLocator {
 pub trait CaptureProvider: Send + Sync {
     /// Reopen one locator. Do not enumerate other sessions or send network I/O.
     fn reopen(&self, locator: &SourceLocator, limits: &Limits) -> Result<Candidate>;
+
+    /// Recheck source-specific admission before sending saved content. An
+    /// origin check must use the frozen bytes. It must not reopen the rollout.
+    /// Codex providers must implement this check to admit frozen transfers.
+    fn check_frozen(&self, locator: &SourceLocator, _claim: &SpoolClaim) -> Result<()> {
+        if locator.format == CaptureSourceKind::CodexJsonl {
+            return Err(Error::EligibilityUnverified);
+        }
+        Ok(())
+    }
 }
 
 /// Reuse the shipped readers for the registered formats. A Codex registration
@@ -73,5 +83,15 @@ impl CaptureProvider for BuiltinProvider {
             CursorIdeComposer | CursorCliAgentJsonl => Err(Error::UnsupportedPlatform),
         }?;
         candidate.in_source_scope(&locator.source_scope_id)
+    }
+
+    fn check_frozen(&self, locator: &SourceLocator, claim: &SpoolClaim) -> Result<()> {
+        if self.format == CaptureSourceKind::CodexJsonl {
+            claim.check_saved_codex_header(
+                locator,
+                self.codex_header_policy.ok_or(Error::InvalidSource)?,
+            )?;
+        }
+        Ok(())
     }
 }

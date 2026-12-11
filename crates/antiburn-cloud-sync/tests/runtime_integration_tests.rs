@@ -2,7 +2,8 @@
 
 use antiburn_cloud_capture::{
     BuiltinProvider, Candidate, CaptureIdentity, CaptureProvider, CaptureSourceKind, CaptureState,
-    Error as CaptureError, Limits, ProjectSelection, QueueEntry, SourceLocator, TransportError,
+    Error as CaptureError, Limits, ProjectSelection, QueueEntry, SourceLocator, SpoolClaim,
+    TransportError,
 };
 use antiburn_cloud_sync::{
     policy::{PolicyError, PolicyOwner},
@@ -193,7 +194,7 @@ fn locator(
 }
 
 fn provider(format: CaptureSourceKind) -> BuiltinProvider {
-    BuiltinProvider::new(format, Some(|_| Ok(())))
+    BuiltinProvider::new(format, Some(|_, _, _| Ok(())))
 }
 
 fn providers() -> Providers {
@@ -238,6 +239,44 @@ impl Authority for TestAuthority {
         } else {
             Err(TransportError::Unauthorized)
         }
+    }
+
+    fn capture_sections(
+        &self,
+        delivery: &Delivery,
+        candidate: &Candidate,
+    ) -> antiburn_cloud_capture::MetadataSections {
+        if delivery.identity.capture_id != "finalize" {
+            return Default::default();
+        }
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let Some(commit) = candidate
+            .admitted_project_path()
+            .and_then(|cwd| fs::read_to_string(cwd.join("synthetic-head")).ok())
+        else {
+            return Default::default();
+        };
+        let data = json!({ "commit": commit, "kind": "checkout" });
+        let digest: String = Sha256::digest(serde_json::to_vec(&data).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        [(
+            "antiburn.git-checkout".into(),
+            serde_json::from_value(json!({
+                "schema": "antiburn.git-checkout.v1",
+                "producer": { "name": "synthetic-desktop", "version": "1.0.0" },
+                "observation": { "kind": "observed_at", "unix_millis": 1767225600000i64 },
+                "evidence": [
+                    { "kind": "local_observation", "method": "git-checkout", "data_sha256": digest }
+                ],
+                "data": data
+            }))
+            .unwrap(),
+        )]
+        .into()
     }
 
     async fn authorize(
@@ -650,6 +689,238 @@ async fn revocation_can_cancel_a_saved_plan_after_an_unseen_renewal() {
     assert_eq!(state.confirmed_cancellations, [id]);
     assert_eq!(state.manifests, 1);
     assert!(state.finalizations.is_empty());
+}
+
+#[tokio::test]
+async fn frozen_codex_exclusion_reads_the_original_receipt_or_cancels() {
+    for accepted in [false, true] {
+        let server = Loopback::start().await;
+        server.state.lock().unwrap().hold_integrity = true;
+        let tree = Tree::new();
+        let id = "synthetic-codex-thread";
+        let path = tree.root.join("rollout-synthetic-codex-thread.jsonl");
+        let header = |source| {
+            serde_json::json!({"type": "session_meta", "payload": {
+                "id": id, "cwd": tree.project, "source": source
+            }})
+        };
+        let original = header(serde_json::json!({"subagent": {"other": "guardian"}}));
+        fs::write(&path, format!("{original}\n")).unwrap();
+        let delivery = tree.delivery(
+            &server.service,
+            id,
+            1,
+            locator(
+                CaptureSourceKind::CodexJsonl,
+                path.clone(),
+                id,
+                "test-store",
+            ),
+        );
+        let queue = Queue::open(tree.db_path()).await.unwrap();
+        queue.enqueue(vec![delivery.clone()]).await.unwrap();
+        let (stop, worker) = start(
+            tree.open(queue.clone(), &server.service, providers(), true)
+                .await,
+        );
+        until_checked(&server, async || {
+            server.state.lock().unwrap().finalizations.len() == 1
+        })
+        .await;
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        assert_eq!(
+            queue.status(id).await.unwrap().unwrap().state,
+            DeliveryState::Frozen
+        );
+        let original_puts = server.state.lock().unwrap().put_order.clone();
+        let replacement = header(serde_json::json!("cli"));
+        fs::write(&path, format!("{replacement}\n")).unwrap();
+        if accepted {
+            server.accept_integrity(id);
+        }
+        let mut current = providers();
+        current.insert(
+            CaptureSourceKind::CodexJsonl,
+            Arc::new(BuiltinProvider::new(
+                CaptureSourceKind::CodexJsonl,
+                Some(|_, _, payload| {
+                    let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+                    if payload["source"]["subagent"]["other"] == "guardian" {
+                        Err(CaptureError::SourceExcluded)
+                    } else {
+                        Ok(())
+                    }
+                }),
+            )),
+        );
+        let (stop, worker) = start(
+            tree.open(queue.clone(), &server.service, current, true)
+                .await,
+        );
+        until_checked(&server, async || released(&queue, id).await).await;
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        let status = queue.status(id).await.unwrap().unwrap();
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.put_order, original_puts);
+        assert_eq!(state.finalizations, [id]);
+        assert_eq!(state.manifests, 1);
+        assert_eq!(state.reserves.len(), 1);
+        if accepted {
+            assert_eq!(status.state, DeliveryState::Accepted);
+            assert_eq!(status.receipt.unwrap().status.identity, delivery.identity);
+            assert!(state.cancellations.is_empty());
+        } else {
+            assert_eq!(status.state, DeliveryState::Cancelled);
+            assert_eq!(state.confirmed_cancellations, [id]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn frozen_codex_child_reads_receipt_while_source_admission_is_unavailable() {
+    let server = Loopback::start().await;
+    let original_attempt = (
+        "00000000-0000-4000-8000-000000000001",
+        "2030-01-01T00:00:00Z",
+    );
+    {
+        let mut state = server.state.lock().unwrap();
+        state.hold_integrity = true;
+        state.attempt = Some(original_attempt);
+    }
+    let tree = Tree::new();
+    let id = "invented-child";
+    let path = tree.root.join("rollout-invented-child.jsonl");
+    let header = serde_json::json!({"type": "session_meta", "payload": {
+        "id": id, "cwd": tree.project,
+        "source": {"subagent": {"thread_spawn": {"parent_thread_id": "invented-parent"}}}
+    }});
+    fs::write(&path, format!("{header}\n")).unwrap();
+    let format = CaptureSourceKind::CodexJsonl;
+    let delivery = tree.delivery(
+        &server.service,
+        id,
+        1,
+        locator(format, path, id, "invented-store"),
+    );
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || {
+        server.state.lock().unwrap().finalizations.len() == 1
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let original_puts = {
+        let mut state = server.state.lock().unwrap();
+        state.attempt = Some((
+            "00000000-0000-4000-8000-000000000002",
+            "2030-01-02T00:00:00Z",
+        ));
+        state.status_reads.clear();
+        state.put_order.clone()
+    };
+
+    let mut current = providers();
+    current.insert(
+        format,
+        Arc::new(BuiltinProvider::new(
+            format,
+            Some(|_, _, _| Err(CaptureError::EligibilityUnverified)),
+        )),
+    );
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, current, true)
+            .await,
+    );
+    until_checked(&server, async || {
+        !server.state.lock().unwrap().status_reads.is_empty()
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let pending = queue.status(id).await.unwrap().unwrap();
+    assert_eq!(pending.state, DeliveryState::Frozen);
+    assert!(pending.receipt.is_none());
+    {
+        let mut state = server.state.lock().unwrap();
+        assert_eq!(
+            state.manifests, 1,
+            "a status probe cannot read back a changed attempt"
+        );
+        state.attempt = Some(original_attempt);
+    }
+    server.accept_integrity(id);
+
+    let mut current = providers();
+    current.insert(
+        format,
+        Arc::new(BuiltinProvider::new(
+            format,
+            Some(|_, _, _| panic!("a denied route must not read the live state DB")),
+        )),
+    );
+    let transport =
+        HttpTransportFactory::new(server.service.clone(), Arc::new(StatusOnlyAuthority)).unwrap();
+    let runtime = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        current,
+        transport,
+    )
+    .await
+    .unwrap();
+    let (stop, worker) = start(runtime);
+    until_checked(&server, async || released(&queue, id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let status = queue.status(id).await.unwrap().unwrap();
+    assert_eq!(status.state, DeliveryState::Accepted);
+    assert_eq!(status.receipt.unwrap().status.identity, delivery.identity);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.put_order, original_puts);
+    assert_eq!(state.finalizations, [id]);
+    assert_eq!(state.manifests, 1);
+    assert_eq!(state.reserves.len(), 1);
+    assert_eq!(state.renewals, 0);
+    assert!(state.cancellations.is_empty());
+}
+
+struct StatusOnlyAuthority;
+
+#[async_trait]
+impl Authority for StatusOnlyAuthority {
+    fn check_source(&self, _: &Delivery) -> Result<(), TransportError> {
+        Err(TransportError::Unauthorized)
+    }
+
+    async fn authorize(
+        &self,
+        _: &Delivery,
+        operation: Operation,
+    ) -> Result<RequestAuthorization, TransportError> {
+        assert_eq!(operation, Operation::Status);
+        Ok(RequestAuthorization::new(
+            "synthetic-access".into(),
+            AllowRequest,
+        ))
+    }
+
+    fn authorize_upload_target(
+        &self,
+        _: &Delivery,
+        _: &str,
+        _: &str,
+    ) -> Result<(), TransportError> {
+        panic!("receipt recovery must not request an upload")
+    }
 }
 
 #[tokio::test]
@@ -1765,6 +2036,14 @@ impl CaptureProvider for CountProvider {
     fn reopen(&self, locator: &SourceLocator, limits: &Limits) -> Result<Candidate, CaptureError> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         provider(locator.format).reopen(locator, limits)
+    }
+
+    fn check_frozen(
+        &self,
+        locator: &SourceLocator,
+        claim: &SpoolClaim,
+    ) -> Result<(), CaptureError> {
+        provider(locator.format).check_frozen(locator, claim)
     }
 }
 
