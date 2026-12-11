@@ -31,11 +31,11 @@ fn editor_availability_preserves_access_reasons_without_capture() {
 #[cfg(unix)]
 #[tokio::test]
 async fn codex_title_home_needs_a_scope_without_previous_approvals() {
-    use antiburn_cloud_capture::title::CodexTitleHome;
-    use std::os::unix::fs::MetadataExt;
-
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
+    let directory = tokio::task::spawn_blocking(tempfile::tempdir)
+        .await
+        .unwrap()
+        .unwrap();
+    let root = directory.path();
     let queue = open_queue(root.join("sync.sqlite3")).await.unwrap();
     let owner = PolicyOwner {
         issuer: "https://auth.example.test".into(),
@@ -97,10 +97,7 @@ async fn codex_title_home_needs_a_scope_without_previous_approvals() {
 
     save(0, &["first"], BTreeMap::new()).await.unwrap().unwrap();
     let (first_policy, _) = load(&queue, &owner).await.unwrap();
-    let sessions = root.join("codex/sessions");
-    std::fs::create_dir_all(&sessions).unwrap();
-    let metadata = sessions.metadata().unwrap();
-    let home = CodexTitleHome::admit(&sessions, (metadata.dev(), metadata.ino())).unwrap();
+    let home = create_codex_title_home(root.to_owned()).await;
     let title_homes = BTreeMap::from([(scope.clone(), home)]);
 
     save(1, &["first", "second"], title_homes.clone())
@@ -128,6 +125,23 @@ async fn codex_title_home_needs_a_scope_without_previous_approvals() {
         .unwrap();
     let (_, saved) = load(&queue, &owner).await.unwrap();
     assert_eq!(saved.codex_title_homes, title_homes);
+}
+
+#[cfg(unix)]
+async fn create_codex_title_home(
+    directory: PathBuf,
+) -> antiburn_cloud_capture::title::CodexTitleHome {
+    use antiburn_cloud_capture::title::CodexTitleHome;
+    use std::os::unix::fs::MetadataExt;
+
+    tokio::task::spawn_blocking(move || {
+        let sessions = directory.canonicalize().unwrap().join("codex/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let metadata = sessions.metadata().unwrap();
+        CodexTitleHome::admit(&sessions, (metadata.dev(), metadata.ino())).unwrap()
+    })
+    .await
+    .unwrap()
 }
 
 #[test]
@@ -235,19 +249,10 @@ async fn editor_revision_and_folder_approval_commit_together() {
         grant_expires_at: 123,
     };
     #[cfg(unix)]
-    let title_homes = {
-        use antiburn_cloud_capture::title::CodexTitleHome;
-        use std::os::unix::fs::MetadataExt;
-        let root = directory
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join("codex/sessions");
-        std::fs::create_dir_all(&root).unwrap();
-        let metadata = root.metadata().unwrap();
-        let home = CodexTitleHome::admit(&root, (metadata.dev(), metadata.ino())).unwrap();
-        BTreeMap::from([("codex-store".to_owned(), home)])
-    };
+    let title_homes = BTreeMap::from([(
+        "codex-store".to_owned(),
+        create_codex_title_home(directory.path().to_owned()).await,
+    )]);
     #[cfg(not(unix))]
     let title_homes = BTreeMap::new();
     let review = |path| {

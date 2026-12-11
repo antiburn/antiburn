@@ -150,22 +150,23 @@ async fn title_changes_create_deliveries_without_changing_native_transcript() {
     use serde_json::{Value, json};
     use sha2::Digest;
 
-    let tree = Tree::new();
     let server = Loopback::start().await;
     let owner = policy_owner(&server);
-    let queue = Queue::open(tree.db_path()).await.unwrap();
-    let format = CaptureSourceKind::CodexJsonl;
-    let root = tree.materialize("codex", format);
+    let service = server.service.clone();
     let id = "019b76da-a801-7000-8000-000000000002";
-    let path = root.join(format!("2026/01/01/rollout-2026-01-01T00-00-00-{id}.jsonl"));
-    let native = fs::read(&path).unwrap();
-    let index = root.parent().unwrap().join("session_index.jsonl");
-    let delivery = tree.delivery(
-        &server.service,
-        "unused",
-        1,
-        locator(format, path.clone(), id, SCOPE),
-    );
+    let (tree, native, index, delivery) = tokio::task::spawn_blocking(move || {
+        let tree = Tree::new();
+        let format = CaptureSourceKind::CodexJsonl;
+        let root = tree.materialize("codex", format);
+        let path = root.join(format!("2026/01/01/rollout-2026-01-01T00-00-00-{id}.jsonl"));
+        let native = fs::read(&path).unwrap();
+        let index = root.parent().unwrap().join("session_index.jsonl");
+        let delivery = tree.delivery(&service, "unused", 1, locator(format, path, id, SCOPE));
+        (tree, native, index, delivery)
+    })
+    .await
+    .unwrap();
+    let queue = Queue::open(tree.db_path()).await.unwrap();
     let revision = save(
         &queue,
         &owner,
@@ -187,16 +188,17 @@ async fn title_changes_create_deliveries_without_changing_native_transcript() {
     {
         if let Some(title) = title {
             let thread_name = title.as_str().unwrap_or("");
-            fs::write(
+            tokio::fs::write(
                 &index,
                 format!(
                     "{}\n",
                     json!({"id":id,"thread_name":thread_name,"updated_at":"2026-01-01T00:00:00Z"})
                 ),
             )
+            .await
             .unwrap();
-        } else if index.exists() {
-            fs::remove_file(&index).unwrap();
+        } else if tokio::fs::try_exists(&index).await.unwrap() {
+            tokio::fs::remove_file(&index).await.unwrap();
         }
         let read = observe(&queue, &owner, &delivery, READ_AT, vec![cwd("reviewed")]).await;
         assert_eq!(read.source_version, delivery.source_version);
@@ -245,8 +247,8 @@ async fn title_changes_create_deliveries_without_changing_native_transcript() {
         stop.send(true).unwrap();
         worker.await.unwrap().unwrap();
         let capture = tree.spool().join(&capture_id);
-        let saved: QueueEntry =
-            serde_json::from_slice(&fs::read(capture.join("record.json")).unwrap()).unwrap();
+        let record = tokio::fs::read(capture.join("record.json")).await.unwrap();
+        let saved: QueueEntry = serde_json::from_slice(&record).unwrap();
         let manifest = saved.manifest.unwrap();
         assert_eq!(manifest.streams[0].expanded_bytes, native.len() as u64);
         let stream = manifest
@@ -264,8 +266,8 @@ async fn title_changes_create_deliveries_without_changing_native_transcript() {
         if sequence == 0 {
             // Retry with the companion gone and no source provider to reopen.
             let metadata = capture.join("chunk-capture-metadata-00000.gz");
-            let bytes = fs::read(&metadata).unwrap();
-            fs::remove_file(&index).unwrap();
+            let bytes = tokio::fs::read(&metadata).await.unwrap();
+            tokio::fs::remove_file(&index).await.unwrap();
             let before = server.state.lock().unwrap().status_reads.len();
             let (stop, worker) = start(
                 tree.open(queue.clone(), &server.service, Providers::new(), true)
@@ -275,7 +277,7 @@ async fn title_changes_create_deliveries_without_changing_native_transcript() {
                 server.state.lock().unwrap().status_reads.len() > before
             })
             .await;
-            assert_eq!(fs::read(&metadata).unwrap(), bytes);
+            assert_eq!(tokio::fs::read(&metadata).await.unwrap(), bytes);
             stop.send(true).unwrap();
             worker.await.unwrap().unwrap();
         }
@@ -314,8 +316,8 @@ async fn retry_title_after_lost_reservation(
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
 
-    let bytes = fs::read(index).unwrap();
-    fs::remove_file(index).unwrap();
+    let bytes = tokio::fs::read(index).await.unwrap();
+    tokio::fs::remove_file(index).await.unwrap();
     let (stop, worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
@@ -336,7 +338,7 @@ async fn retry_title_after_lost_reservation(
         assert_eq!(state.manifests, 0);
         assert!(state.cancellations.is_empty());
     }
-    fs::write(index, bytes).unwrap();
+    tokio::fs::write(index, bytes).await.unwrap();
 }
 
 fn page(

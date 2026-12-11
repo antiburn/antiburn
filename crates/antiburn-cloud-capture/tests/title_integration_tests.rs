@@ -27,9 +27,9 @@ fn codex_observes_only_the_matching_title_and_uses_the_recorded_clear() {
             &index,
             format!(
                 "{}\n{}\n{}\n",
-                json!({"id":"other-session","thread_name":"Another title","updated_at":"2026-01-01T00:00:00Z"}),
                 json!({"id":ID,"thread_name":title,"updated_at":"2026-01-01T00:00:00Z"}),
                 json!({"id":ID,"thread_name":"Invalid title record","updated_at":"invalid"}),
+                json!({"id":"other-session","thread_name":"Another title","updated_at":"2026-01-01T00:00:00Z"}),
             ),
         )
         .unwrap();
