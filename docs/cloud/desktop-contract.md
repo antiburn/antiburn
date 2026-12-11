@@ -611,6 +611,60 @@ Accepted, canceled, excluded, and revoked deliveries are out of the owed
 counts, even if the worker keeps an old request to reconcile it. **Uploading**
 requires a part request that has started sending its body.
 
+### Cloud evidence in Sessions
+
+The main-window Sessions list reads Cloud evidence for loaded local session
+identities in bounded batches with a current sign-in. Desktop binds each eligible
+local session and its provider source locator during authorized discovery,
+including when a matching receipt already exists. Receipts without a verified
+binding remain unknown until discovery proves that binding. The folder-sync
+worker records the binding before it routes the observed source version.
+If a provider reuses a local session identity, acceptance of a capture bound
+to the new local source can establish Synced status for that source. A provider's
+own cloud session origin has no bearing on Antiburn Cloud status.
+
+Synced requires durable acceptance in at least one workspace the current account
+can access on the current service. A suppressed or deleted copy supplies no
+acceptance evidence. Multiple workspaces contribute at most one result per
+local session. An active transfer or finalization can show the upload glyph
+before a first acceptance or while sending a later version. The first upload
+remains Local only until acceptance. Later uploads preserve Synced membership
+when an earlier accepted copy remains accessible. Queued, paused, deferred,
+and failed jobs supply no active upload evidence. Unknown status appears under
+All sessions and has no membership in the two narrower choices. The sync
+tooltip names the active upload destination or the accessible workspaces with
+accepted copies. Workspace display names do not establish copy acceptance or
+workspace access. For an active upload, the tooltip uses “Syncing to your
+Personal workspace” or “Syncing to Team workspace:” with the Team name on the
+next line. The tooltip identifies an accepted Personal copy as “Synced
+to your Personal workspace” and a named Team copy as “Synced to Team workspace:
+Example Team”, with the name on the next line.
+
+Cloud changes refresh the loaded rows and contextual counts in place. The
+account, service, and local source revisions qualify each reply. Desktop shows
+verified batches as they finish and clears stale evidence from failed batches.
+Pending reads and failures carry separate list feedback from
+a settled result with no matches. Users can look for older matches when a Cloud
+status check fails for loaded rows. While Sessions is visible, Desktop checks
+Team access for loaded rows about every 30 seconds even if uploads are paused.
+Adjacent batches can reuse the result of a successful Team access check or a
+connectivity failure for up to five seconds under the same account and grant.
+
+During a connectivity failure, Sessions keeps Synced status from a matching
+receipt with a valid saved sign-in for the same account and service. A Personal
+copy uses the Personal workspace bound to that sign-in. A Team copy also needs
+saved access proof from a validated workspace list. Desktop saves that proof
+and the last verified workspace names across restarts. Older proof without a
+name uses a generic Team workspace label until a validated list supplies a name.
+A new list that omits a Team, or a confirmed access denial, removes that proof
+and its name. If the workspace-list write fails, a durable recheck marker
+prevents reuse of the previously saved Team proof after restart. A timeout
+leaves the last verified proof in place. A Team
+receipt without saved access proof remains Unknown offline, and known deletion
+or suppression removes the copy from Synced. A sign-out, account or service
+change, expired grant, or required sign-in ends receipt display for that scope.
+Receipt display authority never enables upload or other Cloud requests.
+
 ### Local tools status
 
 In Cloud-enabled release and debug builds, completion reads `get_local_tools_status`

@@ -37,7 +37,7 @@ pub(super) async fn observe(
     account: &Access,
     saved: &SavedEditor,
     policy: &PolicySnapshot,
-    source: ListedSource,
+    (source, root): (ListedSource, &Path),
     limits: Limits,
 ) -> Result<Option<SourceObservation>, CoverageGap> {
     let controller = app.state::<Controller>();
@@ -57,6 +57,7 @@ pub(super) async fn observe(
     let read = {
         let app = app.clone();
         let limits = limits.clone();
+        let root = root.to_owned();
         reads
             .run(move || {
                 let controller = app.state::<crate::cloud::Controller>();
@@ -73,17 +74,37 @@ pub(super) async fn observe(
                     if !matches_open_store(&owner, &locator, &source.candidate) {
                         return Err(None);
                     }
+                    let binding = super::super::session_sync::indexed_binding(
+                        &app.state::<crate::store::Store>(),
+                        &locator,
+                        &source.candidate,
+                        &root,
+                    )
+                    .ok()
+                    .flatten();
                     let read =
                         read_source(source, &limits, &current).map_err(|(_, activity)| activity)?;
                     if !matches_open_store(&owner, &locator, &read.candidate) {
                         return Err(Some(read.activity));
                     }
-                    Ok(read)
+                    let binding = binding.filter(|before| {
+                        super::super::session_sync::indexed_binding(
+                            &app.state::<crate::store::Store>(),
+                            &locator,
+                            &read.candidate,
+                            &root,
+                        )
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                            == Some(before)
+                    });
+                    Ok((read, binding))
                 })())
             })
             .await
     };
-    let read = match read {
+    let (source, binding) = match read {
         Ok(Ok(read)) => read,
         Ok(Err(activity)) => {
             if let Some(activity) = activity {
@@ -103,8 +124,8 @@ pub(super) async fn observe(
             return Err(CoverageGap::SourceAccess);
         }
     };
-    make_observation(
-        (read, read_at_ms),
+    let observation = make_observation(
+        (source, read_at_ms),
         saved,
         policy,
         limits,
@@ -112,8 +133,30 @@ pub(super) async fn observe(
         fence,
         queue,
     )
-    .await
-    .map(Some)
+    .await?;
+    if let Some(binding) = binding {
+        let handle = app.clone();
+        let owner = account.owner.clone();
+        let source_id = observation.source_id.clone();
+        let source_version = observation.source_version.clone();
+        if reads
+            .run(move || {
+                super::super::session_sync::bind_observation(
+                    &handle,
+                    &owner,
+                    generation,
+                    binding,
+                    &source_id,
+                    &source_version,
+                )
+            })
+            .await
+            .is_err()
+        {
+            tracing::warn!("Could not save the session Cloud observation");
+        }
+    }
+    Ok(Some(observation))
 }
 
 /// Save the first-read boundary before measuring an export or checking CWDs.

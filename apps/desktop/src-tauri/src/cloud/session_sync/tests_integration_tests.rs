@@ -1,0 +1,464 @@
+use super::*;
+use crate::cloud::tests::session;
+use antiburn_cloud_sync::queue::Queue;
+
+const ID: &str = "12345678-1234-4234-8234-123456789abc";
+
+async fn fixture() -> (tempfile::TempDir, Store, auth::Session) {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    Queue::open(crate::store::database_path(directory.path()))
+        .await
+        .unwrap();
+    (directory, store, session())
+}
+
+fn row(store: &Store, agent: &str, label: &str, kind: &str) -> SessionIdentity {
+    let db = store.lock();
+    db.execute(
+        "INSERT INTO session (environment_key, agent, session_id, source_kind, source_label,
+                              first_seen_at, last_seen_at, incarnation)
+         VALUES ('native', ?1, ?2, ?3, ?4, '', '', 1)",
+        params![agent, ID, kind, label],
+    )
+    .unwrap();
+    let local = local_source(&db, agent, ID).unwrap().unwrap();
+    SessionIdentity {
+        agent: agent.into(),
+        session_id: ID.into(),
+        wsl_distro: None,
+        remote_host_id: None,
+        source_revision: Some(local_source_revision(&local, ID)),
+    }
+}
+
+fn delivery(store: &Store, account: &auth::Session, capture: &str, workspace: &str, version: &str) {
+    store
+        .lock()
+        .execute(
+            "INSERT INTO sync_deliveries (
+             capture_id, issuer, resource, account_id, destination_id, source_id,
+             activity_key, activity_at_ms, selection, state, receipt
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 'verified-source', ?6, 1,
+             CAST(json_object('source_version', ?6, 'locator',
+                 json_object('format', 'ClaudeJsonl', 'native_session_id', ?7)) AS BLOB),
+             'frozen', NULL)",
+            params![
+                capture,
+                account.iss,
+                account.resource,
+                account.user.id,
+                workspace,
+                version,
+                ID
+            ],
+        )
+        .unwrap();
+}
+
+fn accept(store: &Store, capture: &str) {
+    store.lock().execute(
+        "UPDATE sync_deliveries SET state = 'accepted', receipt = CAST('{}' AS BLOB) WHERE capture_id = ?1",
+        [capture],
+    ).unwrap();
+}
+
+fn bind(store: &Store, account: &auth::Session, row: &SessionIdentity, version: &str) {
+    store
+        .lock()
+        .execute(
+            "INSERT INTO cloud_session_observation_binding VALUES
+           (?1, ?2, ?3, 'verified-source', ?4, ?5, ?6, ?7)",
+            params![
+                account.iss,
+                account.resource,
+                account.user.id,
+                version,
+                row.agent,
+                row.session_id,
+                row.source_revision
+            ],
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn first_transfer_stays_local_and_later_transfer_keeps_the_personal_receipt() {
+    let (_directory, store, account) = fixture().await;
+    let row = row(&store, "claude-code", "/tmp/claude/session.jsonl", "file");
+    let read = |transfers: BTreeSet<String>| {
+        classify(
+            &store.lock(),
+            &account,
+            &TeamAccess::Unchecked,
+            &transfers,
+            &row,
+        )
+        .unwrap()
+    };
+    delivery(&store, &account, "first", &account.workspace.id, "one");
+    bind(&store, &account, &row, "one");
+    let active = read(BTreeSet::from(["first".into()]));
+    assert_eq!(active.copy, CopyStatus::Local);
+    assert_eq!(active.upload_workspace, Some(SessionWorkspace::Personal));
+    assert!(!read(BTreeSet::new()).uploading);
+
+    accept(&store, "first");
+    delivery(&store, &account, "later", &account.workspace.id, "two");
+    bind(&store, &account, &row, "two");
+    let active = read(BTreeSet::from(["later".into()]));
+    assert_eq!(active.copy, CopyStatus::Synced);
+    assert!(active.uploading);
+    let settled = read(BTreeSet::new());
+    assert_eq!(settled.synced_workspaces, vec![SessionWorkspace::Personal]);
+    assert!(!settled.uploading);
+
+    store
+        .lock()
+        .execute(
+            "UPDATE sync_deliveries SET state = 'cancelled' WHERE capture_id = 'first'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(read(BTreeSet::new()).copy, CopyStatus::Local);
+}
+
+#[tokio::test]
+async fn first_team_transfer_stays_local_during_workspace_timeout() {
+    let (_directory, store, account) = fixture().await;
+    let row = row(&store, "claude-code", "/tmp/claude/session.jsonl", "file");
+    delivery(&store, &account, "first", "team", "one");
+    bind(&store, &account, &row, "one");
+    let read = |teams: &TeamAccess, active: &str| {
+        classify(
+            &store.lock(),
+            &account,
+            teams,
+            &BTreeSet::from([active.into()]),
+            &row,
+        )
+        .unwrap()
+    };
+    let timed_out =
+        classify_workspace_result(&store, &account, || None, Err(auth::Failure::Offline)).unwrap();
+    for access in [&TeamAccess::Unchecked, &timed_out] {
+        let status = read(access, "first");
+        assert_eq!(status.copy, CopyStatus::Local);
+        assert!(status.workspace_check_pending);
+        assert!(!status.uploading);
+        assert_eq!(status.upload_workspace, None);
+    }
+
+    let current = TeamAccess::Current(TeamWorkspaces::from([("team".into(), None)]));
+    let status = read(&current, "first");
+    assert_eq!(status.copy, CopyStatus::Local);
+    assert!(status.uploading);
+
+    accept(&store, "first");
+    delivery(&store, &account, "later", "team", "two");
+    bind(&store, &account, &row, "two");
+    assert_eq!(read(&timed_out, "later").copy, CopyStatus::Unknown);
+    let status = read(&current, "later");
+    assert_eq!(status.copy, CopyStatus::Synced);
+    assert!(status.uploading);
+}
+
+#[tokio::test]
+async fn retained_receipt_needs_the_same_indexed_source_snapshot_and_service() {
+    let (_directory, store, account) = fixture().await;
+    let mut row = row(&store, "claude-code", "/tmp/claude/session.jsonl", "file");
+    let read = |account: &auth::Session, row: &SessionIdentity| {
+        classify(
+            &store.lock(),
+            account,
+            &TeamAccess::Unchecked,
+            &BTreeSet::new(),
+            row,
+        )
+        .unwrap()
+        .copy
+    };
+    let key = crate::store::SessionKey::new("native", "claude-code", ID);
+    let [(old_row, old_incarnation)] = store
+        .activity_records_for_session_keys(std::slice::from_ref(&key))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        activity_source_revision(&old_row, old_incarnation),
+        row.source_revision
+    );
+
+    delivery(&store, &account, "retained", &account.workspace.id, "one");
+    accept(&store, "retained");
+    assert_eq!(read(&account, &row), CopyStatus::Unknown);
+    bind(&store, &account, &row, "one");
+    assert_eq!(read(&account, &row), CopyStatus::Synced);
+    let mut different_service = account.clone();
+    different_service.resource = "https://other.example.test".into();
+    assert_eq!(read(&different_service, &row), CopyStatus::Local);
+
+    store
+        .lock()
+        .execute(
+            "UPDATE session SET incarnation = 2 WHERE session_id = ?1",
+            [ID],
+        )
+        .unwrap();
+    assert_eq!(read(&account, &row), CopyStatus::Unknown);
+    let [(new_row, new_incarnation)] = store
+        .activity_records_for_session_keys(&[key])
+        .unwrap()
+        .try_into()
+        .unwrap();
+    row.source_revision = activity_source_revision(&new_row, new_incarnation);
+    assert_ne!(
+        row.source_revision,
+        activity_source_revision(&old_row, old_incarnation)
+    );
+    assert_eq!(read(&account, &row), CopyStatus::Unknown);
+    row.source_revision = None;
+    assert_eq!(read(&account, &row), CopyStatus::Unknown);
+    row.wsl_distro = Some("Ubuntu".into());
+    assert_eq!(read(&account, &row), CopyStatus::Local);
+}
+
+#[tokio::test]
+async fn team_timeout_preserves_last_verified_proof_but_denial_survives_a_failed_write() {
+    let (directory, store, account) = fixture().await;
+    let row = row(&store, "claude-code", "/tmp/claude/session.jsonl", "file");
+    let teams = TeamWorkspaces::from([("team".into(), Some("Design Studio".into()))]);
+    let cache = Mutex::new(None);
+    assert!(update_workspace_evidence(
+        &store,
+        &cache,
+        1,
+        &account,
+        1,
+        teams.clone(),
+        &|| true
+    ));
+    delivery(&store, &account, "team-capture", "team", "one");
+    bind(&store, &account, &row, "one");
+    accept(&store, "team-capture");
+    let reopen = Store::open(directory.path()).unwrap();
+    let saved =
+        classify_workspace_result(&reopen, &account, || None, Err(auth::Failure::Offline)).unwrap();
+    let classify_row = |store: &Store, teams: &TeamAccess| {
+        classify(&store.lock(), &account, teams, &BTreeSet::new(), &row).unwrap()
+    };
+    assert_eq!(
+        classify_row(&reopen, &saved).synced_workspaces,
+        vec![SessionWorkspace::Team {
+            name: Some("Design Studio".into())
+        },]
+    );
+
+    // The restarted reader used SQLite without populating the workspace cache.
+    let cache = Mutex::new(None);
+    store
+        .lock()
+        .execute_batch(
+            "CREATE TRIGGER fail_workspace_write BEFORE INSERT ON cloud_session_workspace_access
+         BEGIN SELECT RAISE(ABORT, 'simulated disk write failure'); END;",
+        )
+        .unwrap();
+    assert!(update_workspace_evidence(
+        &store,
+        &cache,
+        1,
+        &account,
+        2,
+        TeamWorkspaces::new(),
+        &|| true
+    ));
+    let active = TeamAccess::Current(cache.lock().unwrap().as_ref().unwrap().teams.clone());
+    assert_eq!(classify_row(&store, &active).copy, CopyStatus::Local);
+    drop(store);
+    let saved =
+        classify_workspace_result(&reopen, &account, || None, Err(auth::Failure::Offline)).unwrap();
+    assert_eq!(classify_row(&reopen, &saved).copy, CopyStatus::Unknown);
+}
+
+#[tokio::test]
+async fn session_sync_workspace_notifications_resume_when_identical_evidence_expires() {
+    let (_directory, store, account) = fixture().await;
+    let teams = TeamWorkspaces::from([("team".into(), Some("Design Studio".into()))]);
+    let cache = Mutex::new(None);
+    let record = |check| {
+        update_workspace_evidence(&store, &cache, 1, &account, check, teams.clone(), &|| true)
+    };
+    assert!(record(1));
+    assert!(!record(2));
+    cache.lock().unwrap().as_mut().unwrap().checked_at = Instant::now() - WORKSPACE_EVIDENCE_TTL;
+    assert!(record(3));
+    assert!(!record(4));
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn cursor_cli_requires_the_exact_inline_transcript() {
+    use antiburn_cloud_capture::{CaptureSourceKind, Limits};
+    let (directory, store, _) = fixture().await;
+    let root = directory.path().canonicalize().unwrap();
+    let cursor = root.join(".cursor");
+    let cwd = root.join("work");
+    let project_key = cwd
+        .to_str()
+        .unwrap()
+        .trim_start_matches('/')
+        .replace('/', "-");
+    let transcripts = cursor
+        .join("projects")
+        .join(project_key)
+        .join("agent-transcripts");
+    let transcript = transcripts.join(ID).join(format!("{ID}.jsonl"));
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(
+        &transcript,
+        b"{\"role\":\"user\",\"message\":{\"content\":\"Synthetic session\"}}\n",
+    )
+    .unwrap();
+    let workspace = md5::Md5::digest(cwd.to_str().unwrap().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let chat = cursor.join("chats").join(workspace).join(ID);
+    std::fs::create_dir_all(&chat).unwrap();
+    let metadata = serde_json::json!({
+        "schemaVersion": 1,
+        "hasConversation": true,
+        "cwd": cwd,
+    });
+    std::fs::write(chat.join("meta.json"), metadata.to_string()).unwrap();
+    let candidate =
+        antiburn_cloud_capture::reopen_cursor_cli(&transcripts, ID, &Limits::default()).unwrap();
+    let locator = SourceLocator {
+        format: CaptureSourceKind::CursorCliAgentJsonl,
+        location: transcripts,
+        native_session_id: ID.into(),
+        native_agent_id: None,
+        source_scope_id: "cursor".into(),
+    };
+    row(&store, "cursor", transcript.to_str().unwrap(), "inline");
+    assert!(
+        indexed_binding(&store, &locator, &candidate, &locator.location)
+            .unwrap()
+            .is_some()
+    );
+    store
+        .lock()
+        .execute(
+            "UPDATE session SET source_label = '/tmp/another.jsonl' WHERE session_id = ?1",
+            [ID],
+        )
+        .unwrap();
+    assert!(
+        indexed_binding(&store, &locator, &candidate, &locator.location)
+            .unwrap()
+            .is_none()
+    );
+}
+#[test]
+fn session_sync_shares_one_timeout_across_adjacent_batches_for_the_same_grant() {
+    use std::{cell::Cell, sync::Mutex};
+
+    let principal = session();
+    let time = Cell::new(Instant::now());
+    let started = time.get();
+    let timeout = Mutex::new(None);
+    let calls = Cell::new(0);
+    let fail = || {
+        calls.set(calls.get() + 1);
+        time.set(time.get() + Duration::from_secs(15));
+        Err(auth::Failure::Offline)
+    };
+    for _ in 0..3 {
+        assert!(matches!(
+            workspace_lookup(&timeout, 7, &principal, || time.get(), fail),
+            Err(auth::Failure::Offline)
+        ));
+    }
+    assert_eq!(calls.get(), 1);
+    assert_eq!(time.get() - started, Duration::from_secs(15));
+    let mut another = principal.clone();
+    another.resource = "https://other.example".into();
+    assert!(workspace_lookup(&timeout, 7, &another, || time.get(), || Ok(())).is_ok());
+    assert!(workspace_lookup(&timeout, 8, &principal, || time.get(), || Ok(())).is_ok());
+    time.set(time.get() + WORKSPACE_EVIDENCE_TTL);
+    assert!(workspace_lookup(&timeout, 7, &principal, || time.get(), || Ok(())).is_ok());
+}
+
+#[test]
+fn session_sync_workspace_evidence_expires_and_stays_with_its_grant() {
+    let principal = session();
+    let now = Instant::now();
+    let evidence = WorkspaceEvidence {
+        generation: 7,
+        principal: principal.clone(),
+        checked_at: now,
+        check: 1,
+        teams: TeamWorkspaces::new(),
+        saved: true,
+    };
+    assert!(evidence.matches(7, &principal));
+    assert!(!evidence.matches(8, &principal));
+    assert!(evidence.fresh(now));
+    assert!(!evidence.fresh(now + WORKSPACE_EVIDENCE_TTL));
+    let mut another = principal;
+    another.resource = "https://other.example".into();
+    assert!(!evidence.matches(7, &another));
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn codex_binding_resolves_the_desktop_key_for_the_exact_store() {
+    use antiburn_cloud_capture::{CaptureSourceKind, Limits};
+    let (directory, store, _) = fixture().await;
+    let root = directory.path().canonicalize().unwrap();
+    let profile = root.join("profile");
+    std::fs::create_dir(&profile).unwrap();
+    let file = profile.join(format!("rollout-{ID}.jsonl"));
+    std::fs::write(
+        &file,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": { "id": ID, "cwd": profile, "originator": "synthetic", "source": "cli" }
+            })
+        ),
+    )
+    .unwrap();
+    let candidate = antiburn_cloud_capture::reopen_codex(&file, ID, &Limits::default()).unwrap();
+    let raw = SessionKey::new("native", "codex", ID);
+    let scoped = raw.for_file_store(&profile);
+    row(
+        &store,
+        "codex",
+        root.join("another/file.jsonl").to_str().unwrap(),
+        "file",
+    );
+    store
+        .lock()
+        .execute(
+            "INSERT INTO session (environment_key, agent, session_id, source_kind, source_label,
+                              first_seen_at, last_seen_at, incarnation)
+         VALUES ('native', 'codex', ?1, 'file', ?2, '', '', 2)",
+            params![scoped.session_id, file.to_str().unwrap()],
+        )
+        .unwrap();
+    let locator = SourceLocator {
+        format: CaptureSourceKind::CodexJsonl,
+        location: file.clone(),
+        native_session_id: ID.into(),
+        native_agent_id: None,
+        source_scope_id: "codex".into(),
+    };
+    let binding = indexed_binding(&store, &locator, &candidate, &profile)
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.key, scoped);
+    assert_ne!(binding.key, raw);
+}

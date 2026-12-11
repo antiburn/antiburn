@@ -1376,6 +1376,9 @@ pub enum SessionFilterAction {
     SpendNotable,
     SpendMaterial,
     SpendAll,
+    CloudSyncAll,
+    CloudSyncLocal,
+    CloudSyncSynced,
     ClearedAll,
 }
 
@@ -1924,6 +1927,9 @@ wire_values!(SessionFilterAction, {
     SessionFilterAction::SpendNotable => "spend_notable",
     SessionFilterAction::SpendMaterial => "spend_material",
     SessionFilterAction::SpendAll => "spend_all",
+    SessionFilterAction::CloudSyncAll => "cloud_sync_all",
+    SessionFilterAction::CloudSyncLocal => "cloud_sync_local",
+    SessionFilterAction::CloudSyncSynced => "cloud_sync_synced",
     SessionFilterAction::ClearedAll => "cleared_all",
 });
 

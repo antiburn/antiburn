@@ -1578,7 +1578,14 @@ impl Store {
         limit: usize,
         excluded_agents: &DisabledAgents,
     ) -> Result<Vec<SessionRecord>> {
-        self.recent_sessions_with_origin(since_epoch, limit, excluded_agents, false, None)
+        self.recent_sessions_with_origin(
+            since_epoch,
+            limit,
+            excluded_agents,
+            false,
+            None,
+            session_from_row,
+        )
     }
 
     /// Filter local origins before the row limit so remote rows cannot hide them.
@@ -1588,7 +1595,14 @@ impl Store {
         limit: usize,
         excluded_agents: &DisabledAgents,
     ) -> Result<Vec<SessionRecord>> {
-        self.recent_sessions_with_origin(since_epoch, limit, excluded_agents, true, None)
+        self.recent_sessions_with_origin(
+            since_epoch,
+            limit,
+            excluded_agents,
+            true,
+            None,
+            session_from_row,
+        )
     }
 
     /// List the agents with sessions in the activity window without loading summaries.
@@ -1720,18 +1734,26 @@ impl Store {
         limit: usize,
         excluded_agents: &DisabledAgents,
         after: Option<&ActiveCursor>,
-    ) -> Result<Vec<SessionRecord>> {
-        self.recent_sessions_with_origin(since_epoch, limit, excluded_agents, false, after)
+    ) -> Result<Vec<(SessionRecord, i64)>> {
+        self.recent_sessions_with_origin(
+            since_epoch,
+            limit,
+            excluded_agents,
+            false,
+            after,
+            session_persistence::activity_session_from_row,
+        )
     }
 
-    fn recent_sessions_with_origin(
+    fn recent_sessions_with_origin<T>(
         &self,
         since_epoch: i64,
         limit: usize,
         excluded_agents: &DisabledAgents,
         local_only: bool,
         after: Option<&ActiveCursor>,
-    ) -> Result<Vec<SessionRecord>> {
+        read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
         let excluded = excluded_agents.slugs();
         let origin_filter = if local_only {
             " AND (environment_key = 'native' OR environment_key LIKE 'wsl:%')"
@@ -1772,7 +1794,7 @@ impl Store {
                 ":agent": after.agent,
             ]);
         }
-        let rows = statement.query_map(bindings.as_slice(), session_from_row)?;
+        let rows = statement.query_map(bindings.as_slice(), read)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -2013,6 +2035,22 @@ impl Store {
         &self,
         keys: &[SessionKey],
     ) -> Result<Vec<SessionRecord>> {
+        self.session_records_for_keys(keys, session_from_row)
+    }
+
+    /// Read exact activity rows together with their source incarnation.
+    pub(crate) fn activity_records_for_session_keys(
+        &self,
+        keys: &[SessionKey],
+    ) -> Result<Vec<(SessionRecord, i64)>> {
+        self.session_records_for_keys(keys, session_persistence::activity_session_from_row)
+    }
+
+    fn session_records_for_keys<T>(
+        &self,
+        keys: &[SessionKey],
+        mut read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
         let connection = self.lock();
         let mut records = Vec::with_capacity(keys.len());
         for keys in keys.chunks(SCAN_HISTORY_KEY_BATCH_SIZE) {
@@ -2035,7 +2073,7 @@ impl Store {
             }
             let mut statement =
                 connection.prepare(&format!("{SESSION_SELECT_SQL}\n WHERE {predicates}"))?;
-            let rows = statement.query_map(params_from_iter(values.iter()), session_from_row)?;
+            let rows = statement.query_map(params_from_iter(values.iter()), &mut read)?;
             records.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
         }
         Ok(records)
@@ -2513,6 +2551,16 @@ impl Store {
         tx.execute("DELETE FROM opencode_v2_capture", [])?;
         tx.execute("DELETE FROM opencode_v2_selection", [])?;
         tx.execute("DELETE FROM opencode_legacy_database_key", [])?;
+        // Clear bindings even when this build cannot create Cloud tables.
+        let has_cloud_bindings: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+             WHERE type = 'table' AND name = 'cloud_session_observation_binding')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_cloud_bindings {
+            tx.execute("DELETE FROM cloud_session_observation_binding", [])?;
+        }
         let sessions = tx.execute("DELETE FROM session", [])?;
         native_tool_results::clear_local_data_in(&tx)?;
         Store::clear_burn_check_session_data_in(&tx)?;

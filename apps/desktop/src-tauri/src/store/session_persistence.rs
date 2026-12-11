@@ -943,7 +943,7 @@ pub(super) const SESSION_SELECT_SQL: &str =
                          AND r.session_id = s.session_id
                          AND r.kind = 'forkParent'
                        LIMIT 1),
-                    s.source_fingerprint, s.recorded_cwd, s.project_root
+                    s.source_fingerprint, s.recorded_cwd, s.project_root, s.incarnation
                FROM session s";
 
 pub(super) fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
@@ -969,6 +969,13 @@ pub(super) fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sess
         recorded_cwd: row.get(16)?,
         project_root: row.get(17)?,
     })
+}
+
+/// Read the activity row and its persisted source incarnation in one snapshot.
+pub(super) fn activity_session_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(SessionRecord, i64)> {
+    Ok((session_from_row(row)?, row.get(18)?))
 }
 
 /// Writes and reads turn rows for one claimed evidence pass.
