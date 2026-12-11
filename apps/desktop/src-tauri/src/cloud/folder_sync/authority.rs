@@ -144,11 +144,17 @@ impl Authority for DesktopAuthority {
             if let Some(cwd) = candidate.admitted_project_path()
                 && let Some((root, source)) = approved_checkout(&self.0, delivery, cwd)
                 && let Some(section) = tauri::async_runtime::block_on(
-                    super::super::repository_checkout::capture_section(cwd, root, source.ignored_paths),
+                    super::super::repository_checkout::capture_section(
+                        cwd,
+                        root,
+                        source.ignored_paths,
+                    ),
                 )
-                && approved_checkout(&self.0, delivery, cwd).is_some_and(|(current_root, current)| {
-                    current_root == root && current.local_generation == source.local_generation
-                })
+                && approved_checkout(&self.0, delivery, cwd).is_some_and(
+                    |(current_root, current)| {
+                        current_root == root && current.local_generation == source.local_generation
+                    },
+                )
             {
                 sections.insert("antiburn.git-checkout".into(), section);
             }
