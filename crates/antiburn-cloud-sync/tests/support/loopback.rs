@@ -34,7 +34,7 @@ pub struct State {
     pub put_order: Vec<String>,
     pub stalled: BTreeMap<String, Arc<Semaphore>>,
     pub slow_bodies: BTreeSet<String>,
-    stalled_bodies: BTreeMap<String, oneshot::Sender<()>>,
+    stalled_bodies: BTreeMap<String, BodyStall>,
     pub put_body_starts: Vec<String>,
     pub in_flight: usize,
     pub peak_puts: usize,
@@ -67,6 +67,11 @@ pub struct State {
     pub limit: Option<u64>,
     pub capabilities: usize,
     requests: BTreeMap<String, Capture>,
+}
+
+struct BodyStall {
+    reached: oneshot::Sender<()>,
+    close: oneshot::Receiver<()>,
 }
 
 #[derive(Default)]
@@ -132,16 +137,17 @@ impl Loopback {
         release
     }
 
-    /// Stop reading the first PUT after its first block. Signal the test
-    /// once that block arrives. Server shutdown drops the stalled connection.
-    pub fn stall_first_put_body(&self, id: &str) -> oneshot::Receiver<()> {
-        let (stalled, wait) = oneshot::channel();
+    /// Signal when the first PUT body stalls after one block. Keep the
+    /// connection open until the caller signals it to close.
+    pub fn stall_first_put_body(&self, id: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, wait) = oneshot::channel();
+        let (close_body, close) = oneshot::channel();
         self.state
             .lock()
             .unwrap()
             .stalled_bodies
-            .insert(id.to_owned(), stalled);
-        wait
+            .insert(id.to_owned(), BodyStall { reached, close });
+        (wait, close_body)
     }
 
     pub fn accept_integrity(&self, id: &str) {
@@ -227,8 +233,9 @@ async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Reques
             }
             reader.read_exact(block).await.ok()?;
             if let Some(stalled) = stall.take() {
-                let _ = stalled.send(());
-                return std::future::pending().await;
+                let _ = stalled.reached.send(());
+                let _ = stalled.close.await;
+                return None;
             }
         }
     } else {
