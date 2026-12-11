@@ -2119,9 +2119,15 @@ scrollbar gutter. Rows have a 44px minimum height, 22px indentation per level, a
 privacy, workspace and removal columns as labels wrap. Center the disclosure
 chevron vertically with the folder icon even when the metadata wraps. Disclosure
 and removal targets measure 40px. Fine-pointer hover fills measure 16px by 24px
-for disclosure and 24px square for removal. Suggested Add has a 40px target and
-28px hover fill.
+for disclosure and 24px square for removal. Suggested **Add** has a 40px target
+and a 28px face with the control radius. In onboarding, use `onboarding-paper`,
+medium-weight `onboarding-ink`, and a 1px inset `onboarding-edge` outline.
+Mix 6% `onboarding-ink` into the face on fine-pointer hover and 12% on press.
+Disabled buttons use the common opacity and keep the resting fill. Reduced
+motion keeps the press fill and removes the scale. The header **Add folder**
+shares the same outline color. **Start syncing** uses the solid primary style.
 
+In Settings, Suggested **Add** uses a 28px neutral fill on fine-pointer hover.
 Settings uses a 12px gap between the folder list and suggestions. Long paths
 use an ellipsis and show the full label on hover. Counts stay together as they
 wrap. Below a 420px list width, move actions below the name and stop adding
