@@ -69,7 +69,7 @@ mod sources {
     };
     use rusqlite::Connection;
     use serde::Deserialize;
-    use serde_json::{Value, json};
+    use serde_json::{Value, json, value::RawValue};
     use std::{
         io::{BufRead, BufReader, ErrorKind, Read},
         os::unix::fs::MetadataExt,
@@ -268,10 +268,11 @@ mod sources {
         deadline: Instant,
     ) -> Result<Option<Value>> {
         #[derive(Deserialize)]
-        struct IndexedTitle {
+        struct IndexedTitle<'a> {
             id: String,
             thread_name: String,
-            updated_at: String,
+            #[serde(borrow)]
+            updated_at: Option<&'a RawValue>,
         }
         use crate::filesystem::FileGeneration;
         const FILENAME: &str = "session_index.jsonl";
@@ -298,8 +299,13 @@ mod sources {
                 return Err(Error::InvalidSource);
             }
             let text = std::str::from_utf8(&bytes).map_err(|_| Error::InvalidSource)?;
-            let record: IndexedTitle = parse_object(text).ok_or(Error::InvalidSource)?;
-            if record.id == id && crate::activity::parse_timestamp(&record.updated_at).is_some() {
+            let record: IndexedTitle<'_> = parse_object(text).ok_or(Error::InvalidSource)?;
+            if record.id == id
+                && record
+                    .updated_at
+                    .and_then(|timestamp| serde_json::from_str::<String>(timestamp.get()).ok())
+                    .is_some_and(|timestamp| crate::activity::parse_timestamp(&timestamp).is_some())
+            {
                 last = if record.thread_name.is_empty() {
                     // Codex appends the empty string when a name patch clears it.
                     Some(Value::Null)

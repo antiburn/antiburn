@@ -26,9 +26,13 @@ fn codex_observes_only_the_matching_title_and_uses_the_recorded_clear() {
         fs::write(
             &index,
             format!(
-                "{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 json!({"id":ID,"thread_name":title,"updated_at":"2026-01-01T00:00:00Z"}),
                 json!({"id":ID,"thread_name":"Invalid title record","updated_at":"invalid"}),
+                json!({"id":ID,"thread_name":"No timestamp","updated_at":null}),
+                json!({"id":ID,"thread_name":"Missing timestamp"}),
+                json!({"id":ID,"thread_name":"Wrong timestamp type","updated_at":[]}),
+                json!({"id":"other-session","thread_name":"Wrong timestamp type","updated_at":1}),
                 json!({"id":"other-session","thread_name":"Another title","updated_at":"2026-01-01T00:00:00Z"}),
             ),
         )
@@ -52,6 +56,10 @@ fn codex_observes_only_the_matching_title_and_uses_the_recorded_clear() {
     index_row(json!("Indexed title"));
     assert_eq!(read(&|_| true).unwrap().data["title"], "Indexed title");
     assert!(read(&|path| path != index).is_none());
+    let rows = fs::read_to_string(&index).unwrap();
+    fs::write(&index, format!("{rows}{{\n")).unwrap();
+    assert!(read(&|_| true).is_none());
+    fs::write(&index, rows).unwrap();
 
     let db_path = root.join("state_5.sqlite");
     let db = Connection::open(&db_path).unwrap();
