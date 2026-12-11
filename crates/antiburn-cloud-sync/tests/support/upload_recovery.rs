@@ -80,7 +80,7 @@ async fn stalled_body_retries_without_blocking_other_lane() {
     let queue = Queue::open(tree.db_path()).await.unwrap();
     let stalled = large_pi(&tree, &server, "stalled", 2);
     let ready = tree.pi(&server.service, "ready", 1);
-    let (first_body_stalled, close_first_body) = server.stall_first_put_body("stalled");
+    let first_body_stalled = server.stall_first_put_body("stalled");
     queue.enqueue(vec![stalled.clone()]).await.unwrap();
     let (stop, mut worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
@@ -129,7 +129,7 @@ async fn stalled_body_retries_without_blocking_other_lane() {
                 .is_none()
         );
 
-        // Keep the first socket stalled until the client retries on its own.
+        // Start the receipt deadline when the retried request reaches storage.
         tokio::time::timeout_at(retry_deadline, async {
             while stalled_body_starts() == 1 {
                 server.check();
@@ -138,13 +138,9 @@ async fn stalled_body_retries_without_blocking_other_lane() {
         })
         .await
         .expect("the stalled PUT did not retry");
-        close_first_body.send(()).unwrap();
-
-        // Allow the worker's one-minute queue recheck before failing this wait.
-        let receipt =
-            tokio::time::timeout(Duration::from_secs(65), await_receipt(&queue, &stalled)).await;
-        server.check();
-        receipt.expect("the retried upload did not reach an integrity receipt");
+        tokio::time::timeout(Duration::from_secs(30), await_receipt(&queue, &stalled))
+            .await
+            .expect("the retried upload did not reach an integrity receipt");
     };
     tokio::select! {
         result = &mut worker => panic!("upload worker stopped before both receipts: {result:?}"),
