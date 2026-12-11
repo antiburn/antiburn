@@ -237,28 +237,36 @@ impl Content {
             .all(is_public_pointer)
     }
 
-    /// A selected record can omit its ID when a fragment covers that selection.
-    /// A fragment never overrides an ID that the page supplies.
+    /// Fragments can cover an omitted ID. They never override a supplied ID.
+    /// A part-only slice can omit the message ID if it gives the part ID and
+    /// locates the parts array under the selected message slice.
     fn matches_target(&self, message_id: &str, part_id: Option<&str>) -> bool {
         let Ok(message) = selected_record(self.document.get("messages")) else {
             return false;
         };
         let message_start = self.range_start("/messages");
-        if !self.matches_record(message, message_id, message_start, false) {
-            return false;
-        }
+        let message_matches = self.matches_record(message, message_id, message_start, false);
         let parts = message.and_then(|message| message.get("parts"));
         let Some(part_id) = part_id else {
-            return parts.is_none_or(|parts| {
-                parts
-                    .as_array()
-                    .is_some_and(|parts| parts.iter().all(Value::is_object))
-            });
+            return message_matches
+                && parts.is_none_or(|parts| {
+                    parts
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().all(Value::is_object))
+                });
         };
         let Ok(part) = selected_record(parts) else {
             return false;
         };
-        self.matches_record(part, part_id, message_start, true)
+        if message_matches {
+            return self.matches_record(part, part_id, message_start, true);
+        }
+        message.is_some_and(|message| !message.contains_key("id"))
+            && part.and_then(|part| part.get("id")).and_then(Value::as_str) == Some(part_id)
+            && message_start.is_some_and(|start| {
+                self.range_start(&format!("/messages/{start}/parts"))
+                    .is_some()
+            })
     }
 
     fn matches_record(

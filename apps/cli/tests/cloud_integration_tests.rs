@@ -2355,6 +2355,45 @@ fn evidence_rejects_malformed_or_unproved_selected_records() {
 }
 
 #[test]
+fn evidence_accepts_a_selected_part_without_its_container_id() {
+    let mut reply = evidence_page();
+    reply["content"]["document"]["messages"] = json!([
+        {"parts":[{"id":"part:1","type":"text","content_state":"complete","text":"Sample note"}]}
+    ]);
+    reply["content"]["ranges"] = json!([
+        {"path":"/messages","start":6},
+        {"path":"/messages/6/parts","start":2}
+    ]);
+    reply["events"] = json!({"indexed":true,"truncated":false,"items":[]});
+    assert_eq!(read_success(read_targeted_evidence(&reply, true)), reply);
+
+    assert_private_error(
+        read_targeted_evidence(&reply, false),
+        "evidence does not match the request",
+    );
+    for (path, value) in [
+        (
+            "/content/document/messages/0/parts/0/id",
+            json!("other-part"),
+        ),
+        ("/content/document/messages/0/parts/0/id", Value::Null),
+        ("/content/ranges/1/path", json!("/messages/5/parts")),
+    ] {
+        let mut wrong = reply.clone();
+        *wrong.pointer_mut(path).unwrap() = value;
+        assert_private_error(
+            read_targeted_evidence(&wrong, true),
+            "evidence does not match the request",
+        );
+    }
+    reply["content"]["document"]["messages"][0]["id"] = json!("other-message");
+    assert_private_error(
+        read_targeted_evidence(&reply, true),
+        "evidence does not match the request",
+    );
+}
+
+#[test]
 fn evidence_accepts_partial_targets_with_fragments_at_the_selected_indices() {
     let mut reply = evidence_page();
     reply["content"]["document"] = json!({
