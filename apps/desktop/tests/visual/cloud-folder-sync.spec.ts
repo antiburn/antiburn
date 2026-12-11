@@ -1,4 +1,4 @@
-import { expect, test, type Page, type TestInfo } from "@playwright/test"
+import { expect, test, type Locator, type Page, type TestInfo } from "@playwright/test"
 import type { FolderSyncScenario } from "../../src/onboarding/folderSyncFixtures"
 
 const origin = "http://127.0.0.1:4174"
@@ -33,8 +33,36 @@ async function chooseWorkspace(page: Page, folder: string, label: "Personal" | "
   await page.getByRole("menuitemradio", { name: label, exact: true }).click()
 }
 
+async function addStudioWithWorkspaceOverride(page: Page) {
+  await page.getByRole("button", { name: "Add Studio", exact: true }).click()
+  await chooseWorkspace(page, "Brand", "Studio Team")
+  await page.getByRole("button", { name: "Use Studio Team" }).click()
+}
+
 async function capture(page: Page, testInfo: TestInfo, name: string) {
   await page.screenshot({ path: testInfo.outputPath(`${name}.png`) })
+}
+
+function folderViewport(page: Page) {
+  return page.getByRole("region", { name: "Folders to sync and suggestions" })
+}
+
+function rowOffset(control: Locator) {
+  return control.evaluate((element) => {
+    const row = element.closest("[data-folder-id]")!
+    const viewport = row.closest(".folder-sync-viewport")!
+    return row.getBoundingClientRect().top - viewport.getBoundingClientRect().top
+  })
+}
+
+function positionRow(control: Locator, offset: number) {
+  return control.evaluate((element, offset) => {
+    const row = element.closest("[data-folder-id]")!
+    const viewport = row.closest(".folder-sync-viewport")!
+    viewport.scrollTop +=
+      row.getBoundingClientRect().top - viewport.getBoundingClientRect().top - offset
+    return viewport.scrollTop
+  }, offset)
 }
 
 test.use({ viewport: { width: 860, height: 620 } })
@@ -171,6 +199,119 @@ test("keeps child removal reversible and confirms an all-or-nothing parent remov
   await expect(workspace(page, "Brand")).toHaveCount(0)
   await expect(workspace(page, "Campaigns")).toHaveCount(0)
   await expect(page.getByRole("button", { name: "Add Studio" })).toBeVisible()
+})
+
+test("keeps the visible rows in place when removing a nested folder", async ({ page }) => {
+  await openFolders(page, "large")
+  const viewport = folderViewport(page)
+  await viewport.evaluate((element) => {
+    element.scrollTop = 50
+  })
+  const remove = page.getByRole("button", { name: "Remove Website", exact: true })
+  const surviving = workspace(page, "Antiburn")
+  const before = await rowOffset(surviving)
+  await expect(remove).toBeInViewport({ ratio: 1 })
+  await remove.click()
+
+  await expect(remove).toHaveCount(0)
+  await expect
+    .poll(async () => Math.abs((await rowOffset(surviving)) - before))
+    .toBeLessThanOrEqual(1)
+  await expect(viewport.locator(":focus")).toBeInViewport({ ratio: 1 })
+})
+
+test("uses the next visible row when keyboard removal deletes the first row in view", async ({
+  page,
+}) => {
+  await openFolders(page, "large")
+  const remove = page.getByRole("button", { name: "Remove Tooling", exact: true })
+  await remove.evaluate((element) => element.focus({ preventScroll: true }))
+  expect(await positionRow(remove, -4)).toBeGreaterThan(0)
+  const surviving = workspace(page, "Research")
+  const before = await rowOffset(surviving)
+  await page.keyboard.press("Enter")
+
+  await expect(remove).toHaveCount(0)
+  await expect
+    .poll(async () => Math.abs((await rowOffset(surviving)) - before))
+    .toBeLessThanOrEqual(1)
+  await expect(addFolder(page)).toBeFocused()
+})
+
+test("clamps the folder list to the new bottom after removal", async ({ page }) => {
+  await openFolders(page, "large")
+  const viewport = folderViewport(page)
+  const before = await viewport.evaluate((element) => {
+    element.scrollTop = element.scrollHeight
+    return element.scrollTop
+  })
+  const remove = page.getByRole("button", { name: "Remove Learning", exact: true })
+  await expect(remove).toBeInViewport({ ratio: 1 })
+  await remove.click()
+
+  await expect(remove).toHaveCount(0)
+  const after = await viewport.evaluate((element) => ({
+    top: element.scrollTop,
+    max: element.scrollHeight - element.clientHeight,
+  }))
+  expect(after.top).toBeGreaterThan(0)
+  expect(after.top).toBeLessThan(before)
+  expect(Math.abs(after.top - after.max)).toBeLessThanOrEqual(1)
+  await expect(addFolder(page)).toBeFocused()
+})
+
+for (const choice of ["Remove all", "Keep all subfolders"] as const) {
+  test(`preserves the viewport when cancelling and choosing ${choice}`, async ({ page }) => {
+    await openFolders(page, "large")
+    await addStudioWithWorkspaceOverride(page)
+
+    const viewport = folderViewport(page)
+    const remove = page.getByRole("button", { name: "Remove Studio", exact: true })
+    expect(await positionRow(remove, 290)).toBeGreaterThan(0)
+    const surviving = workspace(page, "Learning")
+    const before = await rowOffset(surviving)
+    const dialog = page.getByRole("dialog", { name: "Remove Studio?" })
+    await remove.click()
+    await dialog.getByRole("button", { name: "Cancel" }).click()
+    await expect(remove).toBeFocused()
+    await expect
+      .poll(async () => Math.abs((await rowOffset(surviving)) - before))
+      .toBeLessThanOrEqual(1)
+
+    await remove.click()
+    await dialog.getByRole("button", { name: choice, exact: true }).click()
+    await expect(remove).toHaveCount(0)
+    await expect
+      .poll(async () => Math.abs((await rowOffset(surviving)) - before))
+      .toBeLessThanOrEqual(1)
+    if (choice === "Remove all") {
+      await expect(addFolder(page)).toBeFocused()
+    } else {
+      const retained = viewport.getByRole("group", { name: /^Brand,/ })
+      await expect(retained).toBeFocused()
+      await expect(retained).toBeInViewport()
+    }
+  })
+}
+
+test("keeps the first retained subfolder in place when its row moves to the top level", async ({
+  page,
+}) => {
+  await openFolders(page, "large")
+  await addStudioWithWorkspaceOverride(page)
+  await page.setViewportSize({ width: 860, height: 306 })
+  const remove = page.getByRole("button", { name: "Remove Studio", exact: true })
+  const retained = workspace(page, "Brand")
+  await remove.evaluate((element) => element.focus({ preventScroll: true }))
+  expect(await positionRow(remove, -4)).toBeGreaterThan(0)
+  const before = await rowOffset(retained)
+
+  await page.keyboard.press("Enter")
+  await page.getByRole("button", { name: "Keep all subfolders", exact: true }).click()
+  await expect(remove).toHaveCount(0)
+  await expect
+    .poll(async () => Math.abs((await rowOffset(retained)) - before))
+    .toBeLessThanOrEqual(1)
 })
 
 test("uses the menu by keyboard, keeping the parent confirmation open when its menu closes", async ({
