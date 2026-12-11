@@ -455,18 +455,20 @@ class FolderList extends Component<FolderListProps, object, ScrollAnchor | null>
   componentDidUpdate(_previous: FolderListProps, _state: object, anchor: ScrollAnchor | null) {
     if (!anchor) return
     if (anchor.removalScrollTop !== undefined) {
-      const row = anchor.rows.find(
-        ({ element }) => element.isConnected && !element.closest("[inert]"),
-      )
-      if (anchor.removalScrollTop === 0 || !row) {
-        anchor.viewport.scrollTop = anchor.removalScrollTop
-      } else {
+      if (anchor.removalScrollTop !== 0 && this.list) {
         const top =
           anchor.viewport === document.scrollingElement
             ? 0
             : anchor.viewport.getBoundingClientRect().top
-        anchor.viewport.scrollTop += row.element.getBoundingClientRect().top - top - row.top
+        for (const row of anchor.rows) {
+          // A retained subfolder can move to a top-level row. Only Added folders have row IDs.
+          const element = row.element.id ? document.getElementById(row.element.id) : row.element
+          if (!element || !this.list.contains(element) || element.closest("[inert]")) continue
+          anchor.viewport.scrollTop += element.getBoundingClientRect().top - top - row.top
+          return
+        }
       }
+      anchor.viewport.scrollTop = anchor.removalScrollTop
       return
     }
     const row = anchor.rows.find(({ element }) => element.isConnected)

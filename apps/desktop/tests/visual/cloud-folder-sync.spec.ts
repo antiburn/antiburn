@@ -33,6 +33,12 @@ async function chooseWorkspace(page: Page, folder: string, label: "Personal" | "
   await page.getByRole("menuitemradio", { name: label, exact: true }).click()
 }
 
+async function addStudioWithWorkspaceOverride(page: Page) {
+  await page.getByRole("button", { name: "Add Studio", exact: true }).click()
+  await chooseWorkspace(page, "Brand", "Studio Team")
+  await page.getByRole("button", { name: "Use Studio Team" }).click()
+}
+
 async function capture(page: Page, testInfo: TestInfo, name: string) {
   await page.screenshot({ path: testInfo.outputPath(`${name}.png`) })
 }
@@ -257,9 +263,7 @@ test("clamps the folder list to the new bottom after removal", async ({ page }) 
 for (const choice of ["Remove all", "Keep all subfolders"] as const) {
   test(`preserves the viewport when cancelling and choosing ${choice}`, async ({ page }) => {
     await openFolders(page, "large")
-    await page.getByRole("button", { name: "Add Studio", exact: true }).click()
-    await chooseWorkspace(page, "Brand", "Studio Team")
-    await page.getByRole("button", { name: "Use Studio Team" }).click()
+    await addStudioWithWorkspaceOverride(page)
 
     const viewport = folderViewport(page)
     const remove = page.getByRole("button", { name: "Remove Studio", exact: true })
@@ -289,6 +293,26 @@ for (const choice of ["Remove all", "Keep all subfolders"] as const) {
     }
   })
 }
+
+test("keeps the first retained subfolder in place when its row moves to the top level", async ({
+  page,
+}) => {
+  await openFolders(page, "large")
+  await addStudioWithWorkspaceOverride(page)
+  await page.setViewportSize({ width: 860, height: 306 })
+  const remove = page.getByRole("button", { name: "Remove Studio", exact: true })
+  const retained = workspace(page, "Brand")
+  await remove.evaluate((element) => element.focus({ preventScroll: true }))
+  expect(await positionRow(remove, -4)).toBeGreaterThan(0)
+  const before = await rowOffset(retained)
+
+  await page.keyboard.press("Enter")
+  await page.getByRole("button", { name: "Keep all subfolders", exact: true }).click()
+  await expect(remove).toHaveCount(0)
+  await expect
+    .poll(async () => Math.abs((await rowOffset(retained)) - before))
+    .toBeLessThanOrEqual(1)
+})
 
 test("uses the menu by keyboard, keeping the parent confirmation open when its menu closes", async ({
   page,
