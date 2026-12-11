@@ -13,6 +13,7 @@ import "./cloud.css"
 
 /** Optional Cloud setup. Account or capture failures still permit local completion. */
 export interface CloudOnboardingProps {
+  /** Leave Cloud setup. Desktop navigation owns cleanup of pending browser sign-in. */
   onBack: () => void
   onComplete: () => void
   /** Open CLI settings on request. Read-only previews omit this action. */
@@ -136,6 +137,8 @@ export function CloudOnboarding({
   const { cloud, screen } = value
   const showFolders = screen === "folders"
   const complete = screen === "complete"
+  const waitlisted =
+    screen === "handoff" && value.loaded && !value.accountReadFailed && !cloud.authEnabled
   const binding = cloudFolderSyncBinding(cloud)
   const folderSync = session.folderSyncPort
   const disabled = busy || value.accountBusy
@@ -158,9 +161,7 @@ export function CloudOnboarding({
 
   function finish() {
     if (busy || (!complete && value.accountBusy)) return
-    if (analytics)
-      noteCloudAction(screen, complete || !cloud.authEnabled ? "done" : "use_locally")
-    if (waiting || checkingSignIn) void session.cancelSilently()
+    if (analytics) noteCloudAction(screen, "done")
     onComplete()
   }
 
@@ -169,7 +170,6 @@ export function CloudOnboarding({
     if (showFolders) {
       if (await session.goBackToIdentity()) return
     } else if (analytics) noteCloudAction(screen, "back")
-    if (waiting && !(await session.cancelSilently())) return
     onBack()
   }
 
@@ -182,7 +182,6 @@ export function CloudOnboarding({
           binding={binding}
           active={visible && showFolders}
           onBack={() => void back()}
-          onContinueLocally={finish}
           onStart={() => {
             if (analytics) noteCloudAction("folders", "start_sync")
           }}
@@ -207,7 +206,9 @@ export function CloudOnboarding({
                 >
                   Cancel sign-in
                 </button>
-              ) : !accessUpdateWaiting && !checkingSignIn ? (
+              ) : !accessUpdateWaiting &&
+                !checkingSignIn &&
+                (cloud.authEnabled || waitlisted) ? (
                 <button
                   className={cloud.authEnabled ? "onboarding-primary" : "onboarding-secondary"}
                   disabled={disabled || !value.loaded}
@@ -227,7 +228,7 @@ export function CloudOnboarding({
               >
                 {value.loaded
                   ? accessUpdateWaiting
-                    ? "Continue locally, then open Settings to cancel the pending device access update before signing in."
+                    ? "Go Back and finish onboarding locally, then open Settings > Sessions to cancel the pending device access update."
                     : cloud.authEnabled || cloud.status === "browser_failed"
                       ? cloudStatusMessage(cloud.status)
                       : ""
@@ -249,8 +250,7 @@ export function CloudOnboarding({
                   <p className="type-callout text-onboarding-muted">{folderSyncUploadScope}</p>
                 ) : (
                   <p className="type-callout text-onboarding-muted" role="status">
-                    Desktop could not verify your Personal workspace. Check again or continue
-                    locally.
+                    Desktop could not verify your Personal workspace. Select Check again.
                   </p>
                 )}
                 {cloud.setupError && (
@@ -266,7 +266,7 @@ export function CloudOnboarding({
                 Cloud folder setup is unavailable
               </h1>
               <p className="type-onboarding-body text-onboarding-muted">
-                Check your Cloud connection, or continue locally and try again in Settings.
+                Select Check again, or use Back to return to the sync introduction.
               </p>
             </section>
           ) : (
@@ -317,21 +317,15 @@ export function CloudOnboarding({
                     Check again
                   </button>
                 )}
-                <button
-                  className={
-                    complete || !cloud.authEnabled
-                      ? "onboarding-primary"
-                      : "onboarding-secondary"
-                  }
-                  disabled={complete ? busy : disabled}
-                  onClick={finish}
-                >
-                  {busy && complete
-                    ? "Opening Sessions…"
-                    : complete || !cloud.authEnabled
-                      ? "Done"
-                      : "Continue locally"}
-                </button>
+                {(complete || waitlisted) && (
+                  <button
+                    className="onboarding-primary"
+                    disabled={complete ? busy : disabled}
+                    onClick={finish}
+                  >
+                    {busy && complete ? "Opening Sessions…" : "Done"}
+                  </button>
+                )}
                 {screen === "identity" && canContinue && (
                   <button
                     className="onboarding-primary aria-disabled:opacity-50"

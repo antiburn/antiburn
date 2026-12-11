@@ -544,9 +544,10 @@ among those choosing sign-in. Separate these denominators: legacy marketing retu
 not authentication. Group authentication failures only by the closed outcome categories.
 Authentication rejection and invalid responses both emit `failed`; do not count this
 outcome as a sync failure. Measure Start syncing among installations viewing folders
-and Done among installations viewing completion. **Continue locally** from
-handoff, identity, or folders uses `use_locally` on that screen. It does not
-imply content consent. After Start syncing, onboarding opens completion only
+and Done among installations viewing completion. **Back** in Cloud setup emits
+`back` on the current screen. Count **Use locally for now** as `use_locally`
+on the Cloud introduction. Earlier versions could emit `use_locally` on
+handoff, identity, or folders. After Start syncing, onboarding opens completion only
 when Desktop confirms the selected folders for each workspace. If confirmation
 fails, onboarding stays on the folders screen. Background uploads do not block Done.
 There is no separate sync screen, Check status action, or Cancel sync action in

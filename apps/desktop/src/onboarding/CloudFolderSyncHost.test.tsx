@@ -186,7 +186,7 @@ it("loads saved onboarding folders into the empty editor and keeps later edits",
   expect(screen.getByText("No folders added yet")).toBeVisible()
   expect(screen.queryByText("Checking Cloud folders…")).not.toBeInTheDocument()
   expect(screen.getByRole("button", { name: "Back" })).toBeEnabled()
-  expect(screen.getByRole("button", { name: "Continue locally" })).toBeEnabled()
+  expect(screen.queryByRole("button", { name: "Continue locally" })).not.toBeInTheDocument()
   const start = screen.getByRole("button", { name: "Start syncing" })
   expect(start).toBeDisabled()
 
@@ -840,22 +840,27 @@ it("replaces the former account and upload status when a workspace refresh requi
   expect(screen.queryByText("Up to date")).toBeNull()
 })
 
-it("allows capture recovery with the same draft and never grants consent on local completion", async () => {
+it("allows capture recovery with the same draft and keeps Back free of upload consent", async () => {
   const { port, folderSync, publish } = fixture()
   const done = vi.fn()
   publish({ availability: "capture-unavailable" })
-  render(<CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={done} />)
+  const onBack = vi.fn()
+  render(<CloudOnboarding port={port} analytics={false} onBack={onBack} onComplete={done} />)
   fireEvent.click(await screen.findByRole("button", { name: "Add folder" }))
   expect(await screen.findByText("Empty folder")).toBeVisible()
   expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
+  expect(screen.queryByRole("button", { name: "Continue locally" })).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole("button", { name: "Try again" }))
   expect(folderSync.read).toHaveBeenLastCalledWith(binding, true)
   publish({ availability: "ready" })
   await waitFor(() =>
     expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled(),
   )
-  fireEvent.click(screen.getByRole("button", { name: "Continue locally" }))
-  expect(done).toHaveBeenCalledOnce()
+  fireEvent.click(screen.getByRole("button", { name: "Back" }))
+  expect(await screen.findByRole("button", { name: "Continue to folders" })).toBeEnabled()
+  fireEvent.click(screen.getByRole("button", { name: "Back" }))
+  expect(onBack).toHaveBeenCalledOnce()
+  expect(done).not.toHaveBeenCalled()
   expect(folderSync.save).not.toHaveBeenCalled()
 })
 

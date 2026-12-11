@@ -53,7 +53,9 @@ A false result, a failure, or a timeout shows the informational screen. Late
 replies do not change that screen. **Learn more** opens the public Cloud page in
 the system browser. **Done** opens Sessions. Service configuration, offline
 errors, and unsupported capture platforms do not turn the build feature off.
-Cloud setup always permits local completion without source or content consent.
+In configured Cloud setup, **Back** returns to the sync introduction from
+sign-in or account setup. Choose **Use locally for now** there to finish
+onboarding without source or content consent.
 
 When Rust debug assertions are enabled (`cfg(debug_assertions)`), the issuer
 and resource both default to `http://localhost:3000` when neither
@@ -370,8 +372,10 @@ access grant gives no upload permission.
 
 In onboarding, **Start syncing** saves the reviewed selections, dated approvals,
 and account-bound confirmation in one transaction. A lost reply can restore
-that confirmation without another approval. **Continue locally** leaves the
-draft unapproved. In Settings, confirm each addition,
+that confirmation without another approval. **Back** returns to account setup
+and keeps the unapproved draft in memory for the current device grant. If
+Desktop cannot return to account setup, **Back** opens the sync introduction.
+In Settings, confirm each addition,
 workspace change, removal, or renewed approval in its dialog. The editor stays
 open after a save. If saved choices changed in another window, use **Reload
 saved folders** before trying again.

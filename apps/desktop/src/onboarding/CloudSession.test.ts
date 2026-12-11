@@ -264,17 +264,6 @@ it.each([
   },
 )
 
-it("keeps side-effect cancellation out of action analytics and upload consent", async () => {
-  const { port } = fixture({ ...emptyCloudSnapshot, status: "waiting" })
-  const session = new CloudSession(port)
-  const stop = session.subscribe(vi.fn())
-  await settle()
-  await session.cancelSilently()
-  expect(port.cancel).toHaveBeenCalledOnce()
-  expect(analytics.action).not.toHaveBeenCalled()
-  stop()
-})
-
 it.each(["browser_failed", "reauth_required"] as const)(
   "retries %s without cancelling browser approval",
   async (status) => {

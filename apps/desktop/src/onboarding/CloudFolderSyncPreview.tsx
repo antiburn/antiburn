@@ -8,7 +8,7 @@ import {
 import type { AccessOutcome, Folder, ReadyFolder } from "./folderSyncDraft"
 import { pickFolderSyncDirectory } from "./folderSyncPicker"
 
-type PreviewScreen = "folders" | "identity" | "local" | { readyCount: number }
+type PreviewScreen = "folders" | "identity" | { readyCount: number }
 type AccessPrompt = { folder: Folder; resolve: (outcome: AccessOutcome) => void }
 
 /** Mount the named preview, or an empty draft when the name is absent or unknown. */
@@ -41,7 +41,6 @@ function FolderSyncPreviewSession({ scenario }: { scenario: FolderSyncScenario }
             startSync: (ready: readonly ReadyFolder[]) =>
               setScreen({ readyCount: ready.length }),
             onBack: () => setScreen("identity"),
-            onContinueLocally: () => setScreen("local"),
           }}
         />
       </div>
@@ -64,20 +63,13 @@ function PreviewOutcome({
   screen: Exclude<PreviewScreen, "folders">
   onReturn: () => void
 }) {
-  const heading =
-    screen === "identity"
-      ? "Signed in to Antiburn"
-      : screen === "local"
-        ? "Continue using Antiburn locally"
-        : "Folder choices confirmed"
+  const heading = screen === "identity" ? "Signed in to Antiburn" : "Folder choices confirmed"
   const description =
     screen === "identity"
       ? "Personal and Studio Team are available."
-      : screen === "local"
-        ? "Folder sync can be set up later."
-        : screen.readyCount === 1
-          ? "1 folder is ready to sync."
-          : `${screen.readyCount} folders are ready to sync.`
+      : screen.readyCount === 1
+        ? "1 folder is ready to sync."
+        : `${screen.readyCount} folders are ready to sync.`
   return (
     <main className="grid h-full place-content-center justify-items-center gap-3 bg-onboarding-paper px-10 text-center text-onboarding-ink">
       <div className="onboarding-drag-region" data-tauri-drag-region />

@@ -229,7 +229,6 @@ export function CloudFolderSyncHost({
   binding,
   active = true,
   onBack,
-  onContinueLocally,
   onStart,
   onStarted,
   settingsControls: SettingsControls,
@@ -241,7 +240,6 @@ export function CloudFolderSyncHost({
   binding: CloudFolderSyncBinding
   active?: boolean
   onBack?: () => void
-  onContinueLocally?: () => void
   onStart?: () => void
   onStarted?: () => void
   settingsControls?: ComponentType<FolderSyncSettingsControls>
@@ -481,7 +479,7 @@ export function CloudFolderSyncHost({
       {reason && (
         <span role="status">
           {!settings && availability === "device-access"
-            ? "Continue locally, then update device access in Settings > Sessions."
+            ? "Use Back to return to the sync introduction. Finish onboarding locally, then update device access in Settings > Sessions."
             : reason}
         </span>
       )}
@@ -605,7 +603,6 @@ export function CloudFolderSyncHost({
         },
         ...(isMacOS() ? { openAccessSettings: openFolderAccessSettings } : {}),
         onBack: onBack ?? (() => {}),
-        onContinueLocally: onContinueLocally ?? (() => {}),
       }}
     />
   )
