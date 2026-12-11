@@ -37,6 +37,12 @@ struct Record<'a> {
     metadata: Option<&'a RawValue>,
 }
 
+impl Record<'_> {
+    fn ordinal(&self) -> Option<u64> {
+        self.ordinal.as_ref()?.as_u64()
+    }
+}
+
 #[derive(Deserialize)]
 struct MessageRole {
     role: String,
@@ -53,12 +59,21 @@ struct CodexPayload {
 struct CodexActivityHeader<'a> {
     #[serde(borrow)]
     forked_from_id: Option<&'a RawValue>,
-    attached_thread: Option<bool>,
+    #[serde(default)]
+    attached_thread: bool,
     thread_source: Option<String>,
     history_mode: Option<String>,
     #[serde(borrow)]
     history_base: Option<&'a RawValue>,
-    subagent_history_start_ordinal: Option<u64>,
+    // An explicit null leaves the copied history boundary unproved.
+    #[serde(default, deserialize_with = "present_start_ordinal")]
+    subagent_history_start_ordinal: Option<Option<u64>>,
+}
+
+fn present_start_ordinal<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<u64>>, D::Error> {
+    Option::<u64>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -69,24 +84,24 @@ struct CodexEventMetadata {
 enum CodexActivityScope {
     Owned,
     Unproved,
-    SpawnTail(u64),
+    SpawnTail { start: u64, next: u64 },
     SideChat(SideChatBootstrap),
 }
 
 impl CodexActivityScope {
-    fn from_header(raw: &RawValue, spawned: bool, id: &str) -> Result<Self> {
+    fn from_header(record: &Record<'_>, spawned: bool, id: &str) -> Result<Self> {
+        let raw = record.payload.ok_or(Error::InvalidSource)?;
         let header =
             parse_object::<CodexActivityHeader<'_>>(raw.get()).ok_or(Error::InvalidSource)?;
         let fork = header.forked_from_id.is_some();
-        if header.attached_thread == Some(true)
-            || header.thread_source.as_deref() == Some("tui_side_chat")
-        {
-            let attached = header.attached_thread == Some(true)
+        let valid_fork = header
+            .forked_from_id
+            .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
+            .is_some_and(|parent| parent != id && crate::contract::safe_id(&parent));
+        if header.attached_thread || header.thread_source.as_deref() == Some("tui_side_chat") {
+            let attached = header.attached_thread
                 && header.thread_source.as_deref() == Some("tui_side_chat")
-                && header
-                    .forked_from_id
-                    .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
-                    .is_some_and(|parent| parent != id && crate::contract::safe_id(&parent));
+                && valid_fork;
             return Ok(if attached {
                 Self::SideChat(SideChatBootstrap::OwnedSettings)
             } else {
@@ -94,10 +109,15 @@ impl CodexActivityScope {
             });
         }
         if spawned
+            && header.thread_source.as_deref() == Some("subagent")
             && header.history_mode.as_deref() == Some("paginated")
-            && let Some(start) = header.subagent_history_start_ordinal
+            && header.history_base.is_none()
+            && (!fork || valid_fork)
+            && record.ordinal() == Some(0)
+            && let Some(Some(start)) = header.subagent_history_start_ordinal
+            && start > 0
         {
-            return Ok(Self::SpawnTail(start));
+            return Ok(Self::SpawnTail { start, next: 1 });
         }
         Ok(
             if fork
@@ -111,15 +131,28 @@ impl CodexActivityScope {
         )
     }
 
+    /// Check every saved ordinal, including the copied records before the boundary.
+    /// Once the sequence breaks, later records cannot prove ownership.
     fn includes(&mut self, record: &Record<'_>, thread: &str) -> bool {
         match self {
             Self::Owned => true,
             Self::Unproved => false,
-            Self::SpawnTail(start) => record
-                .ordinal
-                .as_ref()
-                .and_then(Value::as_u64)
-                .is_some_and(|ordinal| ordinal >= *start),
+            Self::SpawnTail { start, next } => {
+                let owned = *next >= *start;
+                let kind = record.kind.as_deref();
+                if record.ordinal() != Some(*next)
+                    || matches!(
+                        kind,
+                        None | Some("" | "history_base" | "invalid_or_unfinished_json")
+                    )
+                    || (owned && kind == Some("session_meta"))
+                {
+                    *self = Self::Unproved;
+                    return false;
+                }
+                *next += 1;
+                owned
+            }
             Self::SideChat(bootstrap) => {
                 if bootstrap.ends_at(record, thread, [SIDE_CHAT_POLICY, SIDE_CHAT_BOUNDARY]) {
                     *self = Self::Owned;
@@ -286,7 +319,7 @@ pub(super) fn codex(
                     policy.map(|policy| (source.path.as_path(), policy)),
                 )?;
                 scope = CodexActivityScope::from_header(
-                    record.payload.ok_or(Error::InvalidSource)?,
+                    &record,
                     header.is_spawn(&source.native_session_id),
                     &source.native_session_id,
                 )?;

@@ -178,10 +178,14 @@ impl From<HeaderPayload<'_>> for CodexHeader {
 }
 
 impl CodexHeader {
+    /// Check the direct spawn edge for activity. Codex thread IDs use letters,
+    /// digits, and hyphens.
     pub(crate) fn is_spawn(&self, id: &str) -> bool {
-        self.child_parent
-            .as_deref()
-            .is_some_and(|parent| parent != id)
+        !id.contains('_')
+            && self
+                .child_parent
+                .as_deref()
+                .is_some_and(|parent| parent != id && !parent.contains('_'))
     }
 
     pub(crate) fn project_evidence(&self) -> ProjectEvidence {

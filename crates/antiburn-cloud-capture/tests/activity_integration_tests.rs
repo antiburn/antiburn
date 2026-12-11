@@ -182,6 +182,82 @@ fn codex_attached_fork_without_a_proved_bootstrap_has_no_activity() {
 }
 
 #[test]
+fn codex_child_activity_requires_continuous_ordinals_from_header_zero() {
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("rollout-synthetic-child.jsonl");
+    let limits = Limits::default();
+    let id = "synthetic-child";
+    let header = json!({"type": "session_meta", "ordinal": 0, "payload": {
+        "id": id, "thread_source": "subagent", "history_mode": "paginated",
+        "subagent_history_start_ordinal": 2,
+        "source": {"subagent": {"thread_spawn": {"parent_thread_id": "synthetic-parent"}}}
+    }});
+    let copied = json!({"type": "session_meta", "ordinal": 1, "payload": {
+        "id": "synthetic-parent"
+    }});
+    let response = |ordinal, timestamp| {
+        json!({"type": "response_item", "ordinal": ordinal, "timestamp": timestamp,
+            "payload": {"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": "Review a fixture"}]}})
+    };
+    let recent = "2026-01-01T00:00:10Z";
+    fs::write(
+        &path,
+        format!("{header}\n{copied}\n{}\n", response(3, recent)),
+    )
+    .unwrap();
+    let child = reopen_codex(&path, id, &limits).unwrap();
+    assert_eq!(
+        child.activity_evidence(&limits).unwrap(),
+        ActivityEvidence::Unknown
+    );
+
+    fs::write(&path, format!("{header}\n{}\n", response(2, recent))).unwrap();
+    assert_eq!(
+        child.activity_evidence(&limits).unwrap(),
+        ActivityEvidence::Unknown
+    );
+
+    let older = response(2, "2026-01-01T00:00:02Z");
+    fs::write(&path, format!("{header}\n{copied}\n{older}\n")).unwrap();
+    let proved = verified(&child);
+    assert_eq!(proved.0, JANUARY_FIRST + 2_000);
+    append(
+        &path,
+        &format!("{}\n{}\n", response(4, recent), response(3, recent)),
+    );
+    assert_eq!(verified(&child), proved);
+
+    let mut wrong_header = header.clone();
+    wrong_header["ordinal"] = json!(1);
+    fs::write(&path, format!("{wrong_header}\n{copied}\n{older}\n")).unwrap();
+    assert_eq!(
+        child.activity_evidence(&limits).unwrap(),
+        ActivityEvidence::Unknown
+    );
+
+    for (field, value) in [
+        ("thread_source", json!("user")),
+        ("subagent_history_start_ordinal", json!(null)),
+    ] {
+        let mut wrong_header = header.clone();
+        wrong_header["payload"][field] = value;
+        fs::write(&path, format!("{wrong_header}\n{copied}\n{older}\n")).unwrap();
+        assert_eq!(
+            child.activity_evidence(&limits).unwrap(),
+            ActivityEvidence::Unknown,
+            "invalid {field}"
+        );
+    }
+}
+
+#[test]
 fn opencode_activity_uses_message_owner_and_ignores_wal_and_extras() {
     let (_directory, path) = materialize(CaptureSourceKind::OpenCodeSqliteV2);
     let db = Connection::open(&path).unwrap();

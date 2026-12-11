@@ -95,11 +95,16 @@ cover a fork with a copied header and an independent spawned thread. Capture
 tests create files in temporary directories and compare expanded spool bytes
 with the original input.
 
-Desktop derives activity only from supported records. For a paginated child
-with `subagent_history_start_ordinal`, activity starts at that ordinal. For
-an attached TUI side chat, the settings event must identify the child thread
-before the [Codex bootstrap messages][side-chat] can prove where inherited
-history ends. A copied bootstrap or turn start cannot establish that boundary.
+Desktop derives activity only from supported records. A paginated spawn with
+`thread_source: "subagent"` can prove activity starting at its positive
+`subagent_history_start_ordinal`. The child header must have ordinal zero and no
+`history_base`. The saved ordinals must be consecutive, including the copied
+records before the start. A gap ends activity proof for the rest of the rollout.
+Activity proved before the gap still counts.
+
+For an attached TUI side chat, the settings event must identify the child thread
+before the [Codex bootstrap messages][side-chat] can prove where inherited history
+ends. A copied bootstrap or turn start cannot establish that boundary.
 A fork without a supported boundary supplies no activity for automatic capture.
 
 [guardian-state]: https://github.com/openai/codex/blob/d27764b82f7118f674371e6d6e76271d9d606edb/codex-rs/state/src/extract.rs

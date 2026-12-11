@@ -299,7 +299,8 @@ fn forked_child_captures_its_owned_activity_and_keeps_the_spawn_edge() {
     let id = "synthetic-spawn";
     let rollout = root.join("rollout-synthetic-spawn.jsonl");
     let first = json!({"type": "session_meta", "ordinal": 0, "payload": {
-        "id": id, "cwd": root, "cli_version": "0.169.1", "history_mode": "paginated",
+        "id": id, "cwd": root, "cli_version": "0.169.1",
+        "thread_source": "subagent", "history_mode": "paginated",
         "subagent_history_start_ordinal": 2, "forked_from_id": "synthetic-fork",
         "source": {"subagent": {"thread_spawn": {"parent_thread_id": "synthetic-parent", "depth": 1}}}
     }});
