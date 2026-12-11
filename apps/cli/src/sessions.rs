@@ -319,6 +319,8 @@ pub(crate) async fn get(args: GetArgs, config: Config) -> Result<SessionOutput, 
         #[cfg(feature = "cloud")]
         matched_revision,
         #[cfg(feature = "cloud")]
+        message_view,
+        #[cfg(feature = "cloud")]
             evidence: _,
         json,
     } = args;
@@ -333,7 +335,14 @@ pub(crate) async fn get(args: GetArgs, config: Config) -> Result<SessionOutput, 
             }
             let client = cloud_client(&config).await?;
             let workspace_id = workspace.unwrap_or_else(|| client.workspace_id());
-            cloud::get(&session_id, workspace_id, matched_revision, client).await?
+            cloud::get(
+                &session_id,
+                workspace_id,
+                matched_revision,
+                message_view.unwrap_or_default(),
+                client,
+            )
+            .await?
         }
     };
     Ok(SessionOutput {

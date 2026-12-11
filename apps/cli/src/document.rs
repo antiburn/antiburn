@@ -8,6 +8,9 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+#[cfg(feature = "cloud")]
+use crate::cli::MessageView;
+
 mod local;
 pub(crate) use local::{IndexedDatabase, LocalSource, read_local};
 
@@ -30,7 +33,7 @@ pub(crate) struct SessionDocument {
     workspace_id: Option<String>,
     session_id: String,
     /// Local documents omit this field. Cloud documents require a string or explicit null.
-    #[cfg_attr(feature = "cloud", serde(deserialize_with = "read_cloud_title"))]
+    #[cfg_attr(feature = "cloud", serde(deserialize_with = "read_nullable"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<Option<String>>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
@@ -40,16 +43,24 @@ pub(crate) struct SessionDocument {
     #[serde(skip_serializing_if = "Option::is_none")]
     stale: Option<bool>,
     #[cfg(feature = "cloud")]
+    #[serde(
+        default,
+        deserialize_with = "MessageView::read_echo",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) message_view: Option<MessageView>,
+    #[cfg(feature = "cloud")]
     #[serde(skip_serializing_if = "Option::is_none")]
     summary: Option<crate::cloud::CloudSession>,
     document: Document,
 }
 
+/// Preserve explicit null while letting callers that allow missing fields omit them.
 #[cfg(feature = "cloud")]
-fn read_cloud_title<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn read_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     decoder: D,
-) -> Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(decoder).map(Some)
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(decoder).map(Some)
 }
 
 #[derive(Serialize, PartialEq, Eq)]
@@ -255,6 +266,18 @@ struct PartDetails {
     format: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     representation: Option<String>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<String>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category: Option<String>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_filename: Option<String>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_file_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -515,6 +538,24 @@ impl SessionDocument {
                 Role::Unknown => "Unknown",
             };
             for part in &message.parts {
+                #[cfg(feature = "cloud")]
+                if self.source == Source::Cloud && part.kind == "artifact" {
+                    writeln!(
+                        output,
+                        "{} / {}",
+                        safe_text(&message.id),
+                        safe_text(&part.id)
+                    )?;
+                    writeln!(
+                        output,
+                        "{}",
+                        crate::terminal::attachment_label(
+                            part.details.display_filename.as_deref(),
+                            part.details.display_file_type.as_deref(),
+                        )
+                    )?;
+                    continue;
+                }
                 if matches!(part.kind.as_str(), "text" | "refusal")
                     && let Some(text) = &part.text
                 {

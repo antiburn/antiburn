@@ -336,32 +336,55 @@ antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' \
 ```
 
 A title or author match identifies the summary. It does not identify a transcript
-passage. Use `--evidence` to page through the public evidence view. Pass its
-`continuation` to `--continuation` for the next page of that revision. Keep
-the same workspace and session. Omit the message and part selectors on a
-continuation. Also omit `--matched-revision`: the continuation pins the revision.
-A part ID requires its message ID. Use `--full`, or omit evidence options,
-for the full public document. The CLI never substitutes the full document for
-a requested evidence page.
+passage. Use `--evidence` to read bounded pages. Use `--full`, or omit evidence
+options, to read one complete response for the selected message view. A part ID
+requires its message ID. The CLI never substitutes a full document for an
+evidence page.
 
-Evidence JSON puts public values in `content.document`. Use `content.ranges`
-to place array slices at the stated indices. Use `content.fragments` for large
-values. Join a field's fragments by byte offset and parse a JSON fragment
-only after you have the complete value. On the first targeted page, `events`
-reports the proved calls or events and their coverage.
+Cloud reads default to `--message-view conversation`. This view keeps user
+and assistant text, tool summaries, recorded events, and attachment markers.
+It leaves out setup text, reasoning, and bulk tool inputs and outputs. Read one
+exact tool part when you need its input or result. For the complete authorized
+public projection, use `--message-view original`:
+
+```sh
+antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' \
+  --message-view original --full --json
+```
+
+Both message views work with `--evidence` and `--full`. Neither view downloads
+native records or attachments. The `message_view` field confirms the selected
+view. If Cloud cannot confirm a conversation read, the CLI returns an error
+without printing the document. An explicit original read can accept a
+compatible older response that omits `message_view`.
+
+Pass the returned `continuation` to `--continuation` for the next page. Keep the
+same workspace, session, and CLI message view. Omit `--matched-revision`,
+`--message-id`, and `--part-id`. The continuation pins the revision and view.
+
+Evidence JSON puts public values in `content.document`. A page can omit
+the title, header, coverage, summary, or events. Use `content.ranges` to
+place array slices at the recorded indices. Conversation pages can skip
+indices, so cite message and part IDs rather than array positions. Use
+`content.fragments` for large values. Join a field's fragments by byte offset
+and parse a JSON fragment only after you have the complete value. When present,
+`events` reports the proved calls or events and their coverage.
 
 On `revision_changed`, read the current document without `--matched-revision`.
 Locate the evidence again and cite the current revision. If the evidence is
 missing or no longer readable, the CLI reports an error without returning content.
 
-Both sources return the same JSON envelope: `schema_version`, `source`,
+Complete reads from both sources return `schema_version`, `source`,
 `session_id`, and `document`. A local read also returns `environment_key`.
-A Cloud read also returns `workspace_id`, `revision`, and `stale`.
+A Cloud read also returns `workspace_id`, `revision`, and `stale`. Current
+Cloud servers return `message_view`.
 `stale: true` means Cloud returned an older publication. A failed Cloud read
 never substitutes local data.
 
 The document has `version`, `header`, `messages`, and `coverage`. Other sections
 are optional. Check `coverage` before treating missing content as evidence.
+Cloud thinking parts can include a recorded `duration_ms` string. An attachment
+marker can include a filename and file type. It does not provide the file.
 Cloud responses may contain up to 20 MiB of JSON. A document over the limit
 returns an error instead of a shortened document.
 

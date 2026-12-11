@@ -219,12 +219,63 @@ pub struct GetArgs {
     #[cfg(feature = "cloud")]
     #[arg(long, hide = HIDE_CLOUD_HELP, value_parser = parse_workspace)]
     pub(crate) matched_revision: Option<uuid::Uuid>,
+    /// Cloud message view: conversation (default) or original.
+    #[cfg(feature = "cloud")]
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_enum)]
+    pub(crate) message_view: Option<MessageView>,
     #[cfg(feature = "cloud")]
     #[command(flatten)]
     pub(crate) evidence: EvidenceArgs,
     /// Print structured JSON instead of a text summary.
     #[arg(long)]
     pub(crate) json: bool,
+}
+
+/// Select the Cloud message projection independently of evidence paging.
+#[cfg(feature = "cloud")]
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    clap::ValueEnum,
+    serde::Deserialize,
+    serde::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MessageView {
+    #[default]
+    Conversation,
+    Original,
+}
+
+#[cfg(feature = "cloud")]
+impl MessageView {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Conversation => "conversation",
+            Self::Original => "original",
+        }
+    }
+
+    /// Only an absent field can identify a legacy response. Reject explicit nulls.
+    pub(crate) fn read_echo<'de, D: serde::Deserializer<'de>>(
+        decoder: D,
+    ) -> Result<Option<Self>, D::Error> {
+        serde::Deserialize::deserialize(decoder).map(Some)
+    }
+
+    /// Only explicit original reads can use a legacy response.
+    pub(crate) fn validate_echo(self, echo: Option<Self>) -> Result<(), String> {
+        match echo {
+            Some(view) if view == self => Ok(()),
+            None if self == Self::Original => Ok(()),
+            None => Err("message_view_unavailable: Cloud did not confirm the conversation view; use a Cloud version that supports it or request --message-view original".into()),
+            Some(_) => Err("Cloud returned a different message view than requested".into()),
+        }
+    }
 }
 
 /// Select public Cloud evidence or keep the full-document read.

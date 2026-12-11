@@ -159,6 +159,8 @@ fn local_document(
         revision: None,
         stale: None,
         #[cfg(feature = "cloud")]
+        message_view: None,
+        #[cfg(feature = "cloud")]
         summary: None,
         document: Document {
             version: SCHEMA_VERSION,

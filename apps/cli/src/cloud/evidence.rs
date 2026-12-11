@@ -7,15 +7,13 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::{
-    cli::{EvidenceArgs, GetArgs, validate_evidence_cursor},
+    cli::{EvidenceArgs, GetArgs, MessageView, validate_evidence_cursor},
     config::Config,
-    document::encode_json,
-    terminal::{Terminal, safe_text},
+    document::{encode_json, read_nullable},
+    terminal::{Terminal, attachment_label, safe_text},
 };
 
-use super::{
-    CloudClient, CloudSession, Endpoint, REVISION_CHANGED, SIGNED_OUT, parse_session_id, read_body,
-};
+use super::{CloudClient, CloudSession, Endpoint, REVISION_CHANGED, SIGNED_OUT, parse_session_id};
 
 const MAX_EVIDENCE_BYTES: usize = 128 * 1024;
 
@@ -26,14 +24,28 @@ struct EvidencePage {
     workspace_id: Uuid,
     session_id: Uuid,
     revision: Uuid,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    title: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "read_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    title: Option<Option<String>>,
     stale: bool,
+    #[serde(
+        default,
+        deserialize_with = "MessageView::read_echo",
+        skip_serializing_if = "Option::is_none"
+    )]
+    message_view: Option<MessageView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     summary: Option<CloudSession>,
     content: Content,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    events: Option<Events>,
+    #[serde(
+        default,
+        deserialize_with = "read_nullable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    events: Option<Option<Events>>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     continuation: Option<String>,
 }
@@ -117,15 +129,29 @@ pub(crate) async fn get(args: GetArgs, config: &Config) -> Result<String, String
             }
         }
     }
-    let body = read_body(client.get(url), MAX_EVIDENCE_BYTES, Endpoint::Evidence).await?;
+    let message_view = args.message_view.unwrap_or_default();
+    let continuing = args.evidence.continuation.is_some();
+    let body = client
+        .read_document_body(
+            url,
+            (!continuing).then_some(message_view),
+            MAX_EVIDENCE_BYTES,
+            Endpoint::Evidence,
+        )
+        .await?;
     let page: EvidencePage = serde_json::from_slice(&body)
         .map_err(|_| "evidence_unavailable: Cloud did not return a selected evidence page")?;
     page.validate(&args.evidence, workspace, session, args.matched_revision)?;
+    message_view.validate_echo(page.message_view)?;
+    // A legacy evidence envelope always includes both nullable fields.
+    if page.message_view.is_none() && (page.title.is_none() || page.events.is_none()) {
+        return Err("message_view_unavailable: Cloud did not confirm the original view".into());
+    }
     if args.json {
         return String::from_utf8(encode_json(&page)?)
             .map_err(|_| "invalid evidence encoding".into());
     }
-    Ok(page.to_text())
+    Ok(page.to_text(continuing))
 }
 
 impl EvidencePage {
@@ -160,7 +186,7 @@ impl EvidencePage {
         if !self.content.has_valid_paths() {
             return Err("Cloud returned invalid evidence paths".into());
         }
-        if let Some(events) = &self.events
+        if let Some(Some(events)) = &self.events
             && events.items.iter().any(|event| {
                 args.message_id.as_deref() != Some(event.message_id.as_str())
                     || args.part_id.as_ref().is_some_and(|id| id != &event.part_id)
@@ -178,15 +204,20 @@ impl EvidencePage {
         Ok(())
     }
 
-    fn to_text(&self) -> String {
+    fn to_text(&self, continuing: bool) -> String {
         let mut text = String::new();
+        if let Some(title) = self
+            .title
+            .as_ref()
+            .and_then(Option::as_deref)
+            .or((!continuing).then_some("Untitled session"))
+        {
+            let _ = writeln!(text, "{}", Terminal::stdout().title(title));
+        }
         let _ = writeln!(
             text,
-            "{}\nSession: {} · workspace {} · revision {}",
-            Terminal::stdout().title(self.title.as_deref().unwrap_or("Untitled session")),
-            self.session_id,
-            self.workspace_id,
-            self.revision,
+            "Session: {} · workspace {} · revision {}",
+            self.session_id, self.workspace_id, self.revision,
         );
         if self.stale {
             text.push_str("Cloud returned an older publication.\n");
@@ -199,13 +230,11 @@ impl EvidencePage {
         {
             for message in messages {
                 for part in message["parts"].as_array().into_iter().flatten() {
-                    if let Some(body) = part["text"].as_str() {
-                        let _ = writeln!(text, "{}", safe_text(body));
-                    }
+                    write_evidence_part(&mut text, &message["id"], part);
                 }
             }
         }
-        if let Some(events) = &self.events {
+        if let Some(Some(events)) = &self.events {
             for event in &events.items {
                 let _ = writeln!(
                     text,
@@ -225,6 +254,35 @@ impl EvidencePage {
             let _ = writeln!(text, "Continuation: {}", safe_text(continuation));
         }
         text
+    }
+}
+
+fn write_evidence_part(text: &mut String, message_id: &Value, part: &Value) {
+    let body = part["text"].as_str();
+    let attachment = part["type"] == "artifact";
+    if body.is_none() && !attachment {
+        return;
+    }
+    match (message_id.as_str(), part["id"].as_str()) {
+        (Some(message), Some(part)) => {
+            let _ = writeln!(text, "{} / {}", safe_text(message), safe_text(part));
+        }
+        (Some(message), None) => {
+            let _ = writeln!(text, "Message: {}", safe_text(message));
+        }
+        (None, Some(part)) => {
+            let _ = writeln!(text, "Part: {}", safe_text(part));
+        }
+        (None, None) => {}
+    }
+    if attachment {
+        let label = attachment_label(
+            part["display_filename"].as_str(),
+            part["display_file_type"].as_str(),
+        );
+        let _ = writeln!(text, "{label}");
+    } else if let Some(body) = body {
+        let _ = writeln!(text, "{}", safe_text(body));
     }
 }
 

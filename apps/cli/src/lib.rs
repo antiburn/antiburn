@@ -206,6 +206,9 @@ async fn run_command(
                         "--matched-revision requires --source cloud",
                     ));
                 }
+                if args.message_view.is_some() {
+                    return Err(CliError::usage("--message-view requires --source cloud"));
+                }
                 if args.evidence.is_evidence() || args.evidence.full {
                     return Err(CliError::usage(
                         "document view options require --source cloud",

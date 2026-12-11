@@ -7,6 +7,7 @@ use reqwest::{Client, RequestBuilder, StatusCode, Url, header::HeaderValue, redi
 use uuid::Uuid;
 
 use crate::{
+    cli::MessageView,
     config::Config,
     document::{MAX_DOCUMENT_BYTES, SessionDocument},
 };
@@ -126,6 +127,32 @@ impl CloudClient {
         ));
         url
     }
+
+    /// Send the view on the first read. A continuation already pins the view.
+    /// Old servers reject the new query field on the first read.
+    async fn read_document_body(
+        &self,
+        url: Url,
+        message_view: Option<MessageView>,
+        max_bytes: usize,
+        endpoint: Endpoint,
+    ) -> Result<Vec<u8>, String> {
+        let Some(message_view) = message_view else {
+            return read_body(self.get(url), max_bytes, endpoint).await;
+        };
+        let request = self
+            .get(url.clone())
+            .query(&[("message_view", message_view.as_str())]);
+        let response = send(request).await?;
+        if message_view == MessageView::Original && response.status() == StatusCode::BAD_REQUEST {
+            let code = error_code(response).await;
+            if code.as_deref() == Some("invalid_query") {
+                return read_body(self.get(url), max_bytes, endpoint).await;
+            }
+            return Err(bad_document_query(endpoint, code.as_deref()).into());
+        }
+        checked_body(response, max_bytes, endpoint).await
+    }
 }
 
 /// Read a complete public document. Never substitute local data.
@@ -133,6 +160,7 @@ pub(crate) async fn get(
     session_id: &str,
     workspace_id: Uuid,
     expected_revision: Option<Uuid>,
+    message_view: MessageView,
     client: CloudClient,
 ) -> Result<SessionDocument, String> {
     let session_id = parse_session_id(session_id)?;
@@ -141,9 +169,17 @@ pub(crate) async fn get(
         url.query_pairs_mut()
             .append_pair("expected_revision", &revision.to_string());
     }
-    let body = read_body(client.get(url), MAX_DOCUMENT_BYTES, Endpoint::Document).await?;
+    let body = client
+        .read_document_body(
+            url,
+            Some(message_view),
+            MAX_DOCUMENT_BYTES,
+            Endpoint::Document,
+        )
+        .await?;
     let document = SessionDocument::decode_cloud(&body)?;
     document.validate_cloud(workspace_id, session_id)?;
+    message_view.validate_echo(document.message_view)?;
     // Older services can ignore expected_revision on a full read.
     if expected_revision.is_some() && expected_revision != document.cloud_revision() {
         return Err(REVISION_CHANGED.into());
@@ -195,6 +231,16 @@ async fn read_body(
     checked_body(response, max_bytes, endpoint).await
 }
 
+fn bad_document_query(endpoint: Endpoint, code: Option<&str>) -> &'static str {
+    match (endpoint, code) {
+        (Endpoint::Evidence, Some("invalid_continuation")) => {
+            "invalid_continuation: restart the evidence read without the continuation"
+        }
+        (Endpoint::Evidence, _) => "invalid_query: Cloud rejected the evidence query",
+        _ => "Cloud rejected the request",
+    }
+}
+
 async fn checked_body(
     response: reqwest::Response,
     max_bytes: usize,
@@ -204,12 +250,7 @@ async fn checked_body(
     if status != StatusCode::OK {
         if status == StatusCode::BAD_REQUEST && matches!(endpoint, Endpoint::Evidence) {
             let code = error_code(response).await;
-            let message = if code.as_deref() == Some("invalid_continuation") {
-                "invalid_continuation: restart the evidence read without the continuation"
-            } else {
-                "invalid_query: Cloud rejected the evidence query"
-            };
-            return Err(message.into());
+            return Err(bad_document_query(endpoint, code.as_deref()).into());
         }
         let (code, message) = match status {
             StatusCode::BAD_REQUEST => (
