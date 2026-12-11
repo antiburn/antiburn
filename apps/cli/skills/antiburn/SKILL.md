@@ -31,6 +31,12 @@ antiburn get '<session_id>' --source local --agent '<agent>' --environment '<env
 
 Cloud search requires a Cloud-enabled build and an active Antiburn device connection. Use `cloud.workspace_id`, `cloud.session_id`, and `cloud.revision` from the same result. Use `--source all` only when the user needs both local sessions and one Cloud workspace. Keep Cloud results separate from local evidence unless Antiburn paired them. If device access is missing, ask the user to open Antiburn Desktop Settings and choose **Update device access**. Never ask for a token. Check command help when a flag is missing.
 
+For Cloud text search, choose a few distinctive words, a file path, a symbol,
+or a recorded error. All terms must match one author name, title, or indexed
+passage. Use filters for exact repo, author, and time constraints. If there
+are no hits, try a shorter query or a different recorded term with the same
+filters. Quoting the query for the shell does not require an exact phrase match.
+
 List readable workspaces and choose the workspace the requester means. Follow the next cursor if needed:
 
 ```sh
