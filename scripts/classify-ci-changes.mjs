@@ -138,13 +138,12 @@ export function isPureEngineReleaseChange(files, readAtRef) {
 }
 
 /**
- * Files outside every Cargo workspace that a workspace reads: at build time
+ * Files a workspace reads outside its own paths and dependencies: at build time
  * with `include_str!` or `include_bytes!`, or at test time from a path
  * relative to CARGO_MANIFEST_DIR. A change to one of them must run the tests
  * of each listed workspace. A key that ends in `/` matches the whole directory.
- * Files inside another workspace need no entry:
- * they select that workspace, and its dependents follow. A test scans the
- * Rust sources and compares the result with this map.
+ * Cargo dependency paths already select their dependents. A test scans the
+ * Rust sources for other inputs and compares them with this map.
  */
 export const CROSS_WORKSPACE_INPUTS = {
   ".agents/skills/antiburn-checks/SKILL.md": ["checks"],
@@ -153,6 +152,7 @@ export const CROSS_WORKSPACE_INPUTS = {
   ".antiburn/checks/over-exploring.yml": ["checks", "shell"],
   ".antiburn/checks/scope-creep.yml": ["checks", "shell"],
   ".antiburn/checks/skill-opportunities.yml": ["checks"],
+  "apps/cli/skills/antiburn/SKILL.md": ["shell"],
   "apps/desktop/interface-scale.json": ["shell"],
   "apps/desktop/src/assets/antiburn-mark.svg": ["shell"],
   "apps/desktop/src/onboarding/cloud-loopback.css": ["shell"],
