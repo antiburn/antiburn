@@ -138,8 +138,12 @@ mod sources {
                 CandidateSource::Codex(source, policy) => {
                     let approved_home = codex_title_home?;
                     let (mut file, generation) = source.pin(limits).ok()?;
-                    crate::codex::read_header(&mut file, &source.native_session_id, *policy)
-                        .ok()?;
+                    crate::codex::read_header(
+                        &mut file,
+                        &source.native_session_id,
+                        policy.map(|policy| (source.path.as_path(), policy)),
+                    )
+                    .ok()?;
                     let observed = codex_title(root, source, approved_home, allowed, deadline);
                     if !generation.matches(&file).ok()? || generation != source.pin(limits).ok()?.1
                     {
