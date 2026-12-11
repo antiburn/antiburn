@@ -15,6 +15,8 @@ use crate::cloud::{
     work::BlockingWork,
 };
 use antiburn_cloud_capture::{Limits, ProjectSelection, activity::ActivityEvidence};
+#[cfg(unix)]
+use antiburn_cloud_sync::policy::{PolicyOwner, PolicyStore};
 use antiburn_cloud_sync::{
     policy::{
         Activity, CoverageGap, FolderEvidence, ObservationFence, PolicySnapshot, RepositoryId,
@@ -54,6 +56,8 @@ pub(super) async fn observe(
     let app = app.clone();
     let generation = account.generation;
     let owner = account.owner.clone();
+    #[cfg(unix)]
+    let policy_revision = policy.revision;
     #[cfg(unix)]
     let codex_title_home = saved
         .codex_title_homes
@@ -100,7 +104,14 @@ pub(super) async fn observe(
                             &owner,
                             &locator,
                             &read.candidate,
-                            codex_title_home.as_ref(),
+                            || {
+                                codex_title_home.as_ref().filter(|_| {
+                                    let store = app.state::<crate::store::Store>();
+                                    store.lock().transaction().is_ok_and(|tx| {
+                                        codex_title_policy_is_current(&tx, &owner, policy_revision)
+                                    })
+                                })
+                            },
                             &limits,
                             &current,
                         )
@@ -183,6 +194,18 @@ pub(super) async fn observe(
         }
     }
     Ok(Some(observation))
+}
+
+/// The editor saves the home proof and its approvals in one transaction.
+/// A stale or paused scan must skip title admission.
+#[cfg(unix)]
+pub(super) fn codex_title_policy_is_current(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &PolicyOwner,
+    revision: i64,
+) -> bool {
+    PolicyStore::revision(tx, owner).is_ok_and(|current| current == revision)
+        && Queue::paused_in(tx, owner).is_ok_and(|paused| !paused)
 }
 
 /// Save the first-read boundary before measuring an export or checking CWDs.

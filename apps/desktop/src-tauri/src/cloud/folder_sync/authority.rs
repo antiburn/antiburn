@@ -172,7 +172,7 @@ impl Authority for DesktopAuthority {
                     &owner,
                     &delivery.locator,
                     candidate,
-                    codex_title_home.as_ref(),
+                    || codex_title_home.as_ref(),
                     &antiburn_cloud_capture::Limits::default(),
                     &current,
                 ) && self.check_source(delivery).is_ok()

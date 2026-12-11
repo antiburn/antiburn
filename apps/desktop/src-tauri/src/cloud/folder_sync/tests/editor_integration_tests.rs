@@ -123,8 +123,23 @@ async fn codex_title_home_needs_a_scope_without_previous_approvals() {
         .await
         .unwrap()
         .unwrap();
-    let (_, saved) = load(&queue, &owner).await.unwrap();
+    let (policy, saved) = load(&queue, &owner).await.unwrap();
     assert_eq!(saved.codex_title_homes, title_homes);
+
+    let scan_revision = policy.revision;
+    let scan_can_read_title = || {
+        let account = owner.clone();
+        queue.read(move |tx| {
+            Ok::<_, anyhow::Error>(observe::codex_title_policy_is_current(
+                tx,
+                &account,
+                scan_revision,
+            ))
+        })
+    };
+    assert!(scan_can_read_title().await.unwrap());
+    save(4, &[], BTreeMap::new()).await.unwrap().unwrap();
+    assert!(!scan_can_read_title().await.unwrap());
 }
 
 #[cfg(unix)]

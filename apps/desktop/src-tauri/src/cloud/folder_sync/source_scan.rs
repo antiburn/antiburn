@@ -440,14 +440,15 @@ pub(super) fn matches_open_store(
 }
 
 /// Read only a title companion allowed by the current account and local policy.
-/// Run after the candidate's exact store has been checked.
+/// Run after the candidate's exact store has been checked. Resolve the Codex
+/// home proof just before admission so discovery can recheck the scan policy.
 #[cfg(unix)]
-pub(super) fn observe_title(
+pub(super) fn observe_title<'a>(
     app: &AppHandle,
     owner: &PolicyOwner,
     locator: &SourceLocator,
     candidate: &Candidate,
-    codex_title_home: Option<&CodexTitleHome>,
+    codex_title_home: impl FnOnce() -> Option<&'a CodexTitleHome>,
     limits: &Limits,
     current: &dyn Fn() -> bool,
 ) -> Option<antiburn_cloud_capture::MetadataSection> {
@@ -467,7 +468,7 @@ pub(super) fn observe_title(
     }
     let section = candidate.observe_title(
         &root,
-        codex_title_home,
+        codex_title_home(),
         limits,
         &allowed,
         env!("CARGO_PKG_VERSION"),
