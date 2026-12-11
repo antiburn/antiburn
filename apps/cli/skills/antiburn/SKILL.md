@@ -13,6 +13,7 @@ Use this skill when earlier or shared work can answer the question, even if the 
 | --- | --- | --- |
 | Find the Team workspace | `workspaces` | `get_workspaces` |
 | Look up a current member | `members` | `get_workspace_members` |
+| Browse sessions by date, author, or repo | `list` | `list_sessions` |
 | Find matching sessions | `search` | `search_sessions` |
 | Read a session from the results | `get` | `get_session` |
 
@@ -30,10 +31,17 @@ antiburn get '<session_id>' --source local --agent '<agent>' --environment '<env
 
 Cloud search requires a Cloud-enabled build and an active Antiburn device connection. Use `cloud.workspace_id`, `cloud.session_id`, and `cloud.revision` from the same result. Use `--source all` only when the user needs both local sessions and one Cloud workspace. Keep Cloud results separate from local evidence unless Antiburn paired them. If device access is missing, ask the user to open Antiburn Desktop Settings and choose **Update device access**. Never ask for a token. Check command help when a flag is missing.
 
+For Cloud text search, choose a few distinctive words, a file path, a symbol,
+or a recorded error. All terms must match one author name, title, or indexed
+passage. Use filters for exact repo, author, and time constraints. If there
+are no hits, try a shorter query or a different recorded term with the same
+filters. Quoting the query for the shell does not require an exact phrase match.
+
 List readable workspaces and choose the workspace the requester means. Follow the next cursor if needed:
 
 ```sh
 antiburn workspaces --json
+antiburn list --workspace '<workspace_id>' --started-from '<timestamp>' --json
 antiburn search 'invoice retry' --source cloud --workspace '<workspace_id>' --json
 antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' --matched-revision '<revision>' --json
 ```
@@ -42,7 +50,10 @@ Replace each placeholder with a value from the preceding output. Read `document.
 
 If the revision changed, read the current document and find the evidence again.
 For a team question, select the workspace and use Cloud search. Use local midnight
-in the requester's time zone for each end of a day. If a name is ambiguous, ask
+in the requester's time zone for each end of a day. Use `--started-from` and
+`--started-before` to select session starts. Use `--active-from` and
+`--active-before` to select overlapping activity. Follow a next cursor with
+`--after` and keep the same workspace and filters. If a name is ambiguous, ask
 for an exact account ID or verified email. If `author_filter_applied` is false,
 do not use these hits to answer a question about that person.
 

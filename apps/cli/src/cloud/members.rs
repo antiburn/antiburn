@@ -53,8 +53,6 @@ pub(crate) async fn list(args: MembersArgs, config: &Config) -> Result<String, S
     let client = CloudClient::connect_for(config, ReadScope::Members)
         .await?
         .ok_or(super::SIGNED_OUT)?;
-    let mut url = client.origin.clone();
-    url.set_path(&format!("/v1/workspaces/{}/members/search", args.workspace));
     let page = (args.limit.is_some() || args.after.is_some() || args.before.is_some()).then_some(
         PageRequest {
             size: args.limit,
@@ -67,34 +65,7 @@ pub(crate) async fn list(args: MembersArgs, config: &Config) -> Result<String, S
         email: args.email,
         page,
     };
-    let body = serde_json::to_vec(&query).map_err(|_| "could not encode the member query")?;
-    let response = send(
-        client.authed(
-            client
-                .http
-                .post(url)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body),
-        ),
-    )
-    .await?;
-    match response.status().as_u16() {
-        200 => {}
-        400 => return Err("invalid_query: Cloud rejected the member query".into()),
-        401 => return Err(format!("unauthenticated: {SIGN_IN_GUIDANCE}")),
-        403 => return Err("forbidden: member directory access denied".into()),
-        404 => return Err("not_found: member directory not found".into()),
-        503 => return Err("service_unavailable: Cloud is unavailable; try again".into()),
-        _ => return Err("Cloud request failed".into()),
-    }
-    let invalid = "Cloud returned an invalid member page";
-    let bytes = bounded_body(response, 512 * 1024).await?;
-    let result: MemberList = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
-    if result.page.size != args.limit.unwrap_or(10)
-        || result.items.len() > usize::from(result.page.size)
-    {
-        return Err(invalid.into());
-    }
+    let result = fetch(&client, args.workspace, query).await?;
     if args.json {
         return serde_json::to_string(&result)
             .map(|json| format!("{json}\n"))
@@ -118,4 +89,93 @@ pub(crate) async fn list(args: MembersArgs, config: &Config) -> Result<String, S
         }
     }
     Ok(text)
+}
+
+/// Resolve one exact selector. A prefix page alone cannot prove that a name is unique.
+pub(super) async fn resolve_author(
+    config: &Config,
+    workspace: Uuid,
+    name: Option<&str>,
+    email: Option<&str>,
+) -> Result<Uuid, String> {
+    let client = CloudClient::connect_for(config, ReadScope::Members)
+        .await?
+        .ok_or(super::SIGNED_OUT)?;
+    let exact_name = name.map(|name| name.trim().to_lowercase());
+    let mut matched = None;
+    let mut after = None;
+    for _ in 0..10 {
+        let result = fetch(
+            &client,
+            workspace,
+            Query {
+                name_prefix: name.map(|name| name.trim().to_owned()),
+                email: email.map(str::to_owned),
+                page: Some(PageRequest {
+                    size: Some(100),
+                    after,
+                    before: None,
+                }),
+            },
+        )
+        .await?;
+        for member in result.items {
+            if exact_name.as_ref().is_some_and(|name| {
+                member
+                    .display_name
+                    .as_deref()
+                    .map(str::to_lowercase)
+                    .as_ref()
+                    != Some(name)
+            }) {
+                continue;
+            }
+            if matched.replace(member.user_id).is_some() {
+                return Err(
+                    "author_ambiguous: select an exact account ID or verified email".into(),
+                );
+            }
+        }
+        after = result.page.next_cursor;
+        if after.is_none() {
+            return matched.ok_or_else(|| "author_not_found: no active Team member matches".into());
+        }
+    }
+    Err("author_lookup_limit: select an exact account ID or verified email".into())
+}
+
+async fn fetch(client: &CloudClient, workspace: Uuid, query: Query) -> Result<MemberList, String> {
+    let mut url = client.origin.clone();
+    url.set_path(&format!("/v1/workspaces/{workspace}/members/search"));
+    let limit = query.page.as_ref().and_then(|page| page.size).unwrap_or(10);
+    let body = serde_json::to_vec(&query).map_err(|_| "could not encode the member query")?;
+    let response = send(
+        client.authed(
+            client
+                .http
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body),
+        ),
+    )
+    .await?;
+    match response.status().as_u16() {
+        200 => {}
+        400 => return Err("invalid_query: Cloud rejected the member query".into()),
+        401 => return Err(format!("unauthenticated: {SIGN_IN_GUIDANCE}")),
+        403 => return Err("forbidden: member directory access denied".into()),
+        404 => return Err("not_found: member directory not found".into()),
+        503 => return Err("service_unavailable: Cloud is unavailable; try again".into()),
+        _ => return Err("Cloud request failed".into()),
+    }
+    let invalid = "Cloud returned an invalid member page";
+    let bytes = bounded_body(response, 512 * 1024).await?;
+    let result: MemberList = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
+    if result.page.size != limit
+        || result.items.len() > usize::from(result.page.size)
+        || result.items.iter().any(|member| member.user_id.is_nil())
+    {
+        return Err(invalid.into());
+    }
+    Ok(result)
 }
