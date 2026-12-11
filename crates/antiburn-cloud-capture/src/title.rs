@@ -299,10 +299,8 @@ mod sources {
             }
             let text = std::str::from_utf8(&bytes).map_err(|_| Error::InvalidSource)?;
             let record: IndexedTitle = parse_object(text).ok_or(Error::InvalidSource)?;
-            if record.id == id {
-                last = if crate::activity::parse_timestamp(&record.updated_at).is_none() {
-                    None
-                } else if record.thread_name.is_empty() {
+            if record.id == id && crate::activity::parse_timestamp(&record.updated_at).is_some() {
+                last = if record.thread_name.is_empty() {
                     // Codex appends the empty string when a name patch clears it.
                     Some(Value::Null)
                 } else {
