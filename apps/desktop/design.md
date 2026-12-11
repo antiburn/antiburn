@@ -2127,7 +2127,8 @@ Disabled buttons use the common opacity and keep the resting fill. Reduced
 motion keeps the press fill and removes the scale. The header **Add folder**
 shares the same outline color. **Start syncing** uses the solid primary style.
 
-In Settings, Suggested **Add** uses a 28px neutral fill on fine-pointer hover.
+Nested **Review** and Settings Suggested **Add** use a 28px neutral fill on
+fine-pointer hover.
 Settings uses a 12px gap between the folder list and suggestions. Long paths
 use an ellipsis and show the full label on hover. Counts stay together as they
 wrap. Below a 420px list width, move actions below the name and stop adding

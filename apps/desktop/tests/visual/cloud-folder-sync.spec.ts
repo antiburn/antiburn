@@ -407,6 +407,22 @@ for (const theme of ["light", "dark"] as const) {
     await expect(startSync(page)).toBeDisabled()
   })
 
+  test(`keeps nested Review hover-only in ${theme}`, async ({ page }) => {
+    await openFolders(page, "nested-review", theme)
+    const review = page.getByRole("button", { name: "Review Brand", exact: true })
+    const face = () =>
+      review.evaluate((button) => {
+        const style = getComputedStyle(button, "::before")
+        return { content: style.content, outline: style.boxShadow }
+      })
+
+    await expect(review).toBeVisible()
+    await expect(review).toHaveCSS("font-weight", "400")
+    expect(await face()).toEqual({ content: "none", outline: "none" })
+    await review.hover()
+    expect(await face()).toEqual({ content: '""', outline: "none" })
+  })
+
   test(`matches the compact folder states in ${theme}`, async ({ page }, testInfo) => {
     await openFolders(page, "empty", theme)
     await expect(page.getByText("No folders added yet")).toBeVisible()

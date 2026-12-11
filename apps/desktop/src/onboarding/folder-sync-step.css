@@ -292,11 +292,11 @@
   height: 28px;
   border-radius: var(--radius-control);
 }
-.onboarding-shell .folder-sync-suggest-add {
+.onboarding-shell .folder-sync-suggestion > .folder-sync-suggest-add {
   color: var(--color-onboarding-ink);
   font-weight: 500;
 }
-.onboarding-shell .folder-sync-suggest-add::before {
+.onboarding-shell .folder-sync-suggestion > .folder-sync-suggest-add::before {
   content: "";
   background: var(--color-onboarding-paper);
   box-shadow: inset 0 0 0 1px var(--color-onboarding-edge);
@@ -468,11 +468,13 @@
     border-radius: var(--radius-control);
     background: var(--color-surface-hover);
   }
-  .folder-sync-settings .folder-sync-suggest-add:hover::before {
+  .folder-sync-suggest-add:hover::before {
     content: "";
     background: var(--color-surface-hover);
   }
-  .onboarding-shell .folder-sync-suggest-add:hover:not(:disabled)::before {
+  .onboarding-shell
+    .folder-sync-suggestion
+    > .folder-sync-suggest-add:hover:not(:disabled)::before {
     background: color-mix(
       in srgb,
       var(--color-onboarding-ink) 6%,
@@ -480,7 +482,9 @@
     );
   }
 }
-.onboarding-shell .folder-sync-suggest-add:active:not(:disabled)::before {
+.onboarding-shell
+  .folder-sync-suggestion
+  > .folder-sync-suggest-add:active:not(:disabled)::before {
   background: color-mix(
     in srgb,
     var(--color-onboarding-ink) 12%,
