@@ -139,19 +139,54 @@ impl Authority for DesktopAuthority {
 
     fn capture_sections(&self, delivery: &Delivery, candidate: &Candidate) -> MetadataSections {
         #[cfg(unix)]
-        if let Some(cwd) = candidate.admitted_project_path()
-            && let Some((root, source)) = approved_checkout(&self.0, delivery, cwd)
-            && let Some(section) = tauri::async_runtime::block_on(
-                super::super::repository_checkout::capture_section(cwd, root, source.ignored_paths),
-            )
-            && approved_checkout(&self.0, delivery, cwd).is_some_and(|(current_root, current)| {
-                current_root == root && current.local_generation == source.local_generation
-            })
         {
-            return MetadataSections::from([("antiburn.git-checkout".into(), section)]);
+            let mut sections = MetadataSections::new();
+            if let Some(cwd) = candidate.admitted_project_path()
+                && let Some((root, source)) = approved_checkout(&self.0, delivery, cwd)
+                && let Some(section) = tauri::async_runtime::block_on(
+                    super::super::repository_checkout::capture_section(
+                        cwd,
+                        root,
+                        source.ignored_paths,
+                    ),
+                )
+                && approved_checkout(&self.0, delivery, cwd).is_some_and(
+                    |(current_root, current)| {
+                        current_root == root && current.local_generation == source.local_generation
+                    },
+                )
+            {
+                sections.insert("antiburn.git-checkout".into(), section);
+            }
+            if delivery.selected_title_fingerprint().is_some()
+                && self.check_source(delivery).is_ok()
+            {
+                let controller = self.0.state::<Controller>();
+                let generation = controller.account_generation.load(Ordering::Acquire);
+                let current =
+                    || controller.account_generation.load(Ordering::Acquire) == generation;
+                let owner = owner(delivery);
+                let codex_title_home = saved_title_home(&self.0, &owner, delivery);
+                if let Some(section) = super::source_scan::observe_title(
+                    &self.0,
+                    &owner,
+                    &delivery.locator,
+                    candidate,
+                    || codex_title_home.as_ref(),
+                    &antiburn_cloud_capture::Limits::default(),
+                    &current,
+                ) && self.check_source(delivery).is_ok()
+                {
+                    sections.insert(antiburn_cloud_capture::title::SECTION_KEY.into(), section);
+                }
+            }
+            sections
         }
-        let _ = (delivery, candidate);
-        MetadataSections::new()
+        #[cfg(not(unix))]
+        {
+            let _ = (delivery, candidate);
+            MetadataSections::new()
+        }
     }
 
     async fn authorize(
@@ -237,6 +272,24 @@ impl Authority for DesktopAuthority {
             Err(TransportError::Unauthorized)
         }
     }
+}
+
+#[cfg(unix)]
+fn saved_title_home(
+    app: &AppHandle,
+    owner: &PolicyOwner,
+    delivery: &Delivery,
+) -> Option<antiburn_cloud_capture::title::CodexTitleHome> {
+    if delivery.locator.format != CaptureSourceKind::CodexJsonl {
+        return None;
+    }
+    let store = app.state::<Store>();
+    let mut connection = store.lock();
+    let tx = connection.transaction().ok()?;
+    super::read_saved(&tx, owner)
+        .ok()?
+        .codex_title_homes
+        .remove(&delivery.locator.source_scope_id)
 }
 
 /// A debug loopback API can sign parts for a separate loopback storage service.

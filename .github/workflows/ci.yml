@@ -468,7 +468,7 @@ jobs:
         working-directory: apps/desktop/src-tauri
         run: >-
           cargo nextest run --locked --features cloud --lib --no-tests=fail
-          -E 'test(=cloud::folder_sync::tests::editor_revision_and_folder_approval_commit_together)'
+          -E 'test(/^cloud::folder_sync::tests::/)'
 
       - name: Check Desktop Cloud receipts from reviewed folders
         if: matrix.part.name == 'shell' && runner.os != 'Windows'

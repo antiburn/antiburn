@@ -341,6 +341,12 @@ impl Spool {
         checkpoint: CaptureCheckpoint<'_, impl FnOnce() -> Result<()>>,
     ) -> Result<QueueEntry> {
         validate_sections(&sections)?;
+        if let Some(section) = sections.get(crate::title::SECTION_KEY)
+            && (!crate::title::supports(candidate.source_kind())
+                || crate::title::fingerprint(section, candidate.native_session_id()).is_none())
+        {
+            return Err(Error::InvalidMetadata);
+        }
         let limits = &self.limits;
         let saved_maximum = existing
             .as_ref()

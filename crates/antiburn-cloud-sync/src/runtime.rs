@@ -601,35 +601,37 @@ impl<T: TransportFactory> Worker<T> {
         let mut transport = self.transport.connect(delivery, guard.clone())?;
         let _preparing = self.transport.preparing(delivery);
         let result = (|| {
-            let candidate =
-                match self.prepare(delivery, &mut claim, &mut transport, check_activity, &guard) {
-                    Ok(candidate) => candidate,
-                    Err(error) => {
-                        if self.transport.retry_wait(&transport).is_none()
-                            && saved.is_some_and(|entry| entry.can_replay_reservation())
+            let (candidate, sections) = match self
+                .prepare(delivery, &mut claim, &mut transport, check_activity, &guard)
+                .and_then(|candidate| {
+                    let sections =
+                        self.observe_sections(delivery, &candidate, &guard, export_started)?;
+                    Ok((candidate, sections))
+                }) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    if self.transport.retry_wait(&transport).is_none()
+                        && saved.is_some_and(|entry| entry.can_replay_reservation())
+                    {
+                        match self
+                            .queue
+                            .mark_reservation_intent(delivery, false, &self.owner)
                         {
-                            match self
-                                .queue
-                                .mark_reservation_intent(delivery, false, &self.owner)
-                            {
-                                Ok(()) => {}
-                                Err(QueueError::InvalidState) => return Err(CaptureError::Busy),
-                                Err(error) => return Ok(Outcome::QueueFailed(error)),
-                            }
-                            claim.replay_reservation(&mut transport)?;
+                            Ok(()) => {}
+                            Err(QueueError::InvalidState) => return Err(CaptureError::Busy),
+                            Err(error) => return Ok(Outcome::QueueFailed(error)),
                         }
-                        return changed_source_outcome(error, delivery, &claim, export_started);
+                        claim.replay_reservation(&mut transport)?;
                     }
-                };
+                    return changed_source_outcome(error, delivery, &claim, export_started);
+                }
+            };
             let expected_generation = delivery
                 .source_version
                 .starts_with(antiburn_cloud_capture::FILE_GENERATION_PREFIX)
                 .then_some(delivery.source_version.as_str());
             let reservation_started = Cell::new(export_started);
             let mut checkpoint_error = None;
-            guard.check(delivery)?;
-            let sections = self.transport.capture_sections(delivery, &candidate);
-            guard.check(delivery)?;
             let entry = claim.capture(
                 &candidate,
                 expected_generation,
@@ -660,6 +662,36 @@ impl<T: TransportFactory> Worker<T> {
         })();
         *wait = self.transport.retry_wait(&transport);
         result
+    }
+
+    /// Bind any selected title before reserve. A new scan can replace unstarted
+    /// work. A preparation with a possible reservation must reconcile first.
+    fn observe_sections(
+        &self,
+        delivery: &Delivery,
+        candidate: &Candidate,
+        guard: &DispatchGuard,
+        export_started: bool,
+    ) -> Result<MetadataSections, CaptureError> {
+        use antiburn_cloud_capture::title;
+
+        guard.check(delivery)?;
+        let mut sections = self.transport.capture_sections(delivery, candidate);
+        guard.check(delivery)?;
+        let Some(expected) = delivery.selected_title_fingerprint() else {
+            sections.remove(title::SECTION_KEY);
+            return Ok(sections);
+        };
+        let observed = sections
+            .get(title::SECTION_KEY)
+            .and_then(|section| title::fingerprint(section, candidate.native_session_id()));
+        match observed {
+            Some(observed) if observed == expected => Ok(sections),
+            Some(_) if export_started => Err(CaptureError::SourceChanged),
+            // An unavailable observation is not a new source generation. Keep
+            // the selected title and any reservation so a later read can resume.
+            _ => Err(CaptureError::Busy),
+        }
     }
 
     fn prepare(

@@ -84,6 +84,15 @@ the saved proof and a surviving approval. The worker checks the proof against
 the reopened transcript and requires the same file generation before
 reservation. Source access alone grants no upload consent.
 
+Codex and Cursor CLI can supply a [title observation](capture-metadata.md#desktop-session-title)
+from the exact session's approved companion. A newly observed title or clear
+can select another delivery for the same verified activity. It does not change
+the activity date or the transcript bytes. The worker checks the selected
+title again before export. If the metadata is unavailable, new activity can
+still upload without the section. If an upload already reserved a selected
+title, a temporary read failure keeps that reservation available for retry.
+Pending retries keep their saved bytes.
+
 Windows folder route checks accept ordinary and verbatim spellings of the
 same drive path. Drive letters ignore case. Folder names keep their case for
 approval, and exclusions block possible case aliases. Desktop rechecks
@@ -867,10 +876,11 @@ The spool leaves records with a different wire format in place and excludes them
 from `entries`. Direct access returns `UnsupportedFormat`. The spool does not
 rewrite their records, recompress their chunks, or release their bytes. This
 includes the string-version format.
-Before changing builds, drain or explicitly cancel pending captures under the
-original build and acknowledge accepted receipts after saving host state. If
-that build is unavailable, preserve a private copy for operator recovery. Do not
-edit version fields or assign a new ID to make an old retry appear compatible.
+Before switching to a worker that cannot read the saved wire format, drain or
+explicitly cancel pending captures under the original build. Acknowledge
+accepted receipts after saving host state. If that build is unavailable,
+preserve a private copy for operator recovery. Do not edit version fields or
+assign a new ID to make an old retry appear compatible.
 
 #### Downgrading across session title support
 
@@ -878,16 +888,19 @@ A title-aware Desktop worker saves the selected title digest with the provider
 activity key. A worker that predates title support compares that whole key with
 the provider's activity key. It can mark a selected capture stale even when the
 transcript has not changed. If reservation already started, the same mismatch
-can send the capture to recovery, which can cancel the reserved upload. A
-frozen capture uses its saved bytes and skips the activity check.
+can send the capture to recovery, which can cancel the reserved upload.
 
-To keep Cloud sync active during a rollback, use a build that can still read and
-retry title-selected deliveries. If you need the older build itself, finish
-pending captures with the title-aware build first. If they cannot finish, close
-Desktop and run the older build with Cloud disabled. Keep the original local
-database, spool, transcript, and title source. To resume, close the older build
-and reopen the original profile with a title-aware build. Do not edit queue keys
-or cancel pending work to make the profile usable in an older worker.
+For a frozen capture, the older worker can reuse the saved manifest and exact
+compressed bytes under current consent, even if the transcript and title
+companion are gone. The older worker can also revisit saved observations without
+their title evidence and select another delivery for the same activity.
+Pausing uploads still allows policy reevaluation.
+
+To keep Cloud sync active during a rollback, use a build that supports
+title-selected deliveries. To run a build that predates title support, close
+Desktop and use that build with Cloud disabled. Keep the sync database and
+spool together, and preserve the sources for pending exports. To resume, close
+the older build and reopen the original profile with a title-aware build.
 
 #### Recovering a saved capture
 

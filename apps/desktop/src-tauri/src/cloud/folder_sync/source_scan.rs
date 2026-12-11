@@ -12,6 +12,7 @@ use crate::{
         cloud_capture::{RootScope, SourceKind, SourceSelection},
     },
 };
+use antiburn_cloud_capture::title::CodexTitleHome;
 use antiburn_cloud_capture::{Candidate, Error, Limits, SourceLocator};
 use antiburn_cloud_sync::{
     policy::{Coverage, CoverageGap, PolicyOwner, PolicySnapshot},
@@ -38,6 +39,7 @@ const ACTIVE_TREE_SCANS: usize = 8;
 /// Exclusions use the saved local paths.
 pub(super) struct Inventory {
     pub(super) roots: BTreeMap<String, RootScope>,
+    pub(super) codex_title_homes: BTreeMap<String, CodexTitleHome>,
     pub(super) coverage: Coverage,
     ignored: Arc<HashSet<String>>,
 }
@@ -98,6 +100,10 @@ pub(super) async fn inventory(
             let current =
                 || current_account(&app, generation) && tokio::time::Instant::now() < deadline;
             let mut roots = BTreeMap::new();
+            #[cfg(unix)]
+            let mut codex_title_homes = BTreeMap::new();
+            #[cfg(not(unix))]
+            let codex_title_homes = BTreeMap::new();
             let mut coverage = Coverage {
                 discovering: false,
                 gaps: BTreeSet::new(),
@@ -124,15 +130,27 @@ pub(super) async fn inventory(
                         coverage.gaps.insert(CoverageGap::IncompleteEvidence);
                         return Ok(Inventory {
                             roots,
+                            codex_title_homes,
                             coverage,
                             ignored: Arc::new(policy.ignored_paths),
                         });
+                    }
+                    #[cfg(unix)]
+                    if root.source_kind == SourceKind::CodexJsonl
+                        && let Ok((scope, identities)) =
+                            scope_with_identities(&owner, root.source_kind, Path::new(&root.path))
+                        && scope == root.source_scope_id
+                        && let Some(&sessions) = identities.first()
+                        && let Ok(home) = CodexTitleHome::admit(Path::new(&root.path), sessions)
+                    {
+                        codex_title_homes.insert(scope, home);
                     }
                     roots.insert(root.source_scope_id.clone(), root);
                 }
                 if page.complete {
                     return Ok(Inventory {
                         roots,
+                        codex_title_homes,
                         coverage,
                         ignored: Arc::new(policy.ignored_paths),
                     });
@@ -419,6 +437,47 @@ pub(super) fn matches_open_store(
         let _ = (owner, locator, candidate);
         false
     }
+}
+
+/// Read only a title companion allowed by the current account and local policy.
+/// Run after the candidate's exact store has been checked. Resolve the Codex
+/// home proof just before admission so discovery can recheck the scan policy.
+#[cfg(unix)]
+pub(super) fn observe_title<'a>(
+    app: &AppHandle,
+    owner: &PolicyOwner,
+    locator: &SourceLocator,
+    candidate: &Candidate,
+    codex_title_home: impl FnOnce() -> Option<&'a CodexTitleHome>,
+    limits: &Limits,
+    current: &dyn Fn() -> bool,
+) -> Option<antiburn_cloud_capture::MetadataSection> {
+    if !antiburn_cloud_capture::title::supports(locator.format) || !current() {
+        return None;
+    }
+    let store = app.state::<Store>();
+    let local = store.repository_policy_snapshot().ok()?;
+    let allowed = |path: &Path| {
+        current()
+            && !is_ignored(path, &local.ignored_paths)
+            && antiburn_local::discovery::source_path_access(path).is_allowed()
+    };
+    let root = matching_store(owner, locator)?;
+    if !allowed(&root) || !allowed(&locator.location) {
+        return None;
+    }
+    let section = candidate.observe_title(
+        &root,
+        codex_title_home(),
+        limits,
+        &allowed,
+        env!("CARGO_PKG_VERSION"),
+        u64::try_from(super::observe::unix_millis()).ok()?,
+    )?;
+    (current()
+        && store.repository_policy_snapshot().ok()?.generation == local.generation
+        && matches_open_store(owner, locator, candidate))
+    .then_some(section)
 }
 
 #[cfg(unix)]

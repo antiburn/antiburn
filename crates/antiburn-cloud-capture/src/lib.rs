@@ -50,6 +50,8 @@ mod spool;
 mod sqlite_native;
 #[cfg(feature = "cloud")]
 mod stream;
+#[cfg(feature = "cloud")]
+pub mod title;
 #[cfg(all(feature = "cloud", windows))]
 pub mod windows;
 

@@ -40,8 +40,8 @@ pub struct Approval {
 
 /// A timestamp and stable identity for the last proved activity.
 ///
-/// Use a provider event ID or a digest of owned activity for `id`. Exclude
-/// metadata-only changes. Distinct events can share the same timestamp.
+/// Use a provider event ID or a digest of owned activity for `id`. The queue
+/// tracks title changes separately. Distinct events can share the same time.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Activity {
     pub id: String,

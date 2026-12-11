@@ -90,6 +90,32 @@ It does not prove the producer for all retained content. `source_agent_version`
 is null, both version completeness flags are false, and `history_completeness`
 is `unknown`.
 
+## Optional title observation
+
+The worker can read a bounded [title observation](capture-metadata.md#desktop-session-title)
+from the Codex home that Desktop recorded when it approved the `sessions` root.
+Desktop checks the physical identity of that home on each title read.
+An existing approval without a saved home proof can still sync transcripts.
+If a home is replaced, its old approval does not grant access to the new title
+store. To use titles from a replacement home, remove the old approvals for
+that source before approving it again. This proof does not change the
+transcript's upload identity.
+
+The worker uses `threads.name` from `state_5.sqlite` after it checks the exact
+`threads.id` and `rollout_path`. It does not use `threads.title` as title evidence.
+Codex can put prompt text in that column, including a later prompt when the
+first message only contains an image or audio.
+
+If the database is absent or does not supply a name, the worker can read
+`session_index.jsonl` in that provider home. It uses the last complete record
+for the exact `id`, with a valid `updated_at` and a string `thread_name`.
+The [Codex 0.160.1 name writer](https://github.com/openai/codex/blob/d27764b82f7118f674371e6d6e76271d9d606edb/codex-rs/thread-store/src/local/update_thread_metadata.rs)
+appends an empty string when a name patch clears it. The worker sends
+`title: null` for that record. An unset database `name`, missing record,
+incomplete index, unreadable database, or conflicting rollout path does not
+prove a clear. The worker reads at most 16 MiB of index data and 64 KiB per
+record. It does not search another provider home or upload the index.
+
 The [synthetic rollout fixtures](../../crates/antiburn-cloud-capture/tests/fixtures/codex)
 cover a fork with a copied header and an independent spawned thread. Capture
 tests create files in temporary directories and compare expanded spool bytes

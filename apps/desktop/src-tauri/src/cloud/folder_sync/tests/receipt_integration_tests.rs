@@ -415,6 +415,7 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
                 .collect(),
             ..SaveAuthority::default()
         },
+        codex_title_homes: Default::default(),
         onboarding: onboarding.then(|| binding.clone()),
     };
     let account = owner.clone();
