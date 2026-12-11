@@ -17,6 +17,7 @@ mod http_tests;
 mod loopback;
 mod repository_checkout;
 pub(crate) mod repository_origin;
+pub(crate) mod session_sync;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -202,8 +203,19 @@ pub struct Snapshot {
     grant_expires_at: Option<i64>,
     grant_id: Option<String>,
     destination: Option<Workspace>,
+    session_receipt_scope: Option<SessionReceiptScope>,
     setup_error: Option<String>,
     draft: Draft,
+}
+
+/// Receipt display authority for Sessions. The key fences renderer reads
+/// across account, service, and grant changes.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionReceiptScope {
+    key: String,
+    expires_at: i64,
+    live: bool,
 }
 
 /// Separate workers own account changes, sync mutations, and local listing.
@@ -215,6 +227,7 @@ pub(crate) struct Controller {
     setup_ready: AtomicBool,
     engine: Mutex<Engine>,
     folder_sync: folder_sync::Host,
+    session_sync: session_sync::WorkspaceCache,
     attempt_generation: AtomicU64,
     sign_in_generation: AtomicU64,
     account_generation: AtomicU64,
@@ -309,6 +322,23 @@ fn snapshot(app: &tauri::AppHandle, engine: &Engine) -> Snapshot {
         grant_expires_at: session.map(|session| session.expires_at),
         grant_id: session.map(|session| session.grant_id.clone()),
         destination: session.map(|session| session.workspace.clone()),
+        session_receipt_scope: engine
+            .session_receipt_principal()
+            .filter(|_| current && folder_sync::CAPTURE_SUPPORTED)
+            .map(|principal| SessionReceiptScope {
+                key: serde_json::json!([
+                    engine.generation,
+                    principal.user.id,
+                    principal.workspace.id,
+                    principal.iss,
+                    principal.resource,
+                    principal.grant_id,
+                    principal.expires_at
+                ])
+                .to_string(),
+                expires_at: principal.expires_at,
+                live: engine.status == AuthStatus::SignedIn && session.is_some(),
+            }),
         setup_error,
         draft,
     }
@@ -363,6 +393,7 @@ pub fn initialize(
     directory: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     app.add_capability(include_str!("../../cloud-capabilities/account.json"))?;
+    app.add_capability(include_str!("../../cloud-capabilities/session-sync.json"))?;
     app.add_capability(include_str!(
         "../../cloud-capabilities/onboarding-folder-access.json"
     ))?;
@@ -383,6 +414,7 @@ pub fn initialize(
         reads: BlockingWork::new(4),
         setup_ready: AtomicBool::new(false),
         folder_sync: folder_sync::Host::new(directory),
+        session_sync: session_sync::WorkspaceCache::default(),
         engine: Mutex::new(Engine::new(
             config.clone(),
             Box::new(vault),
@@ -440,7 +472,8 @@ pub async fn cloud_workspaces(
     let read = work.run(move || {
         let controller = app.state::<Controller>();
         let current = || controller.account_generation.load(Ordering::Acquire) == generation;
-        let mut engine = SharedEngine::new(&controller.engine, generation);
+        let mut engine =
+            SharedEngine::new(&controller.engine, generation).with_session_sync_app(&app);
         let result = engine.eligible_workspaces(&binding, &current);
         let result = engine
             .with_engine(|engine| {

@@ -123,7 +123,7 @@ impl Host {
         }
     }
 
-    async fn queue(&self) -> Result<&Queue, String> {
+    pub(super) async fn queue(&self) -> Result<&Queue, String> {
         self.queue
             .get_or_try_init(|| async {
                 open_queue(crate::store::database_path(&self.directory))
@@ -137,6 +137,7 @@ impl Host {
         self.wake.notify_one();
         let _ = app.emit(EVENT_CHANGED, ());
         status::notify(app);
+        super::session_sync::notify(app);
     }
 
     async fn roots(&self, app: &AppHandle) -> &FolderRoots {
@@ -144,6 +145,26 @@ impl Host {
             .get_or_init(|| FolderRoots::from_desktop(app))
             .await
     }
+}
+
+/// Snapshot worker activity for the exact account and service under review.
+pub(super) fn session_transfers(
+    host: &Host,
+    generation: u64,
+    owner: &PolicyOwner,
+) -> BTreeSet<String> {
+    host.uploads
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .values()
+        .filter(|upload| {
+            upload.generation == generation
+                && upload.service.issuer == owner.issuer
+                && upload.service.resource == owner.resource
+                && upload.account_id == owner.account_id
+        })
+        .map(|upload| upload.capture_id.clone())
+        .collect()
 }
 
 /// Start the one device-local suggestion task after Desktop registers the
@@ -240,7 +261,14 @@ async fn open_queue(path: PathBuf) -> anyhow::Result<Queue> {
                 ) STRICT;
                 CREATE TABLE IF NOT EXISTS cloud_codex_state_seen (
                     scope TEXT PRIMARY KEY NOT NULL
-                ) STRICT;",
+                ) STRICT;
+                CREATE INDEX IF NOT EXISTS cloud_session_receipt_locator
+                  ON sync_deliveries (
+                    issuer, resource, account_id,
+                    json_extract(CAST(selection AS TEXT), '$.locator.format'),
+                    COALESCE('agent-' || json_extract(CAST(selection AS TEXT), '$.locator.native_agent_id'),
+                             json_extract(CAST(selection AS TEXT), '$.locator.native_session_id'))
+                  ) WHERE state = 'accepted' AND receipt IS NOT NULL;",
             )?;
             Ok::<_, anyhow::Error>(())
         })
@@ -471,7 +499,8 @@ async fn access(app: &AppHandle, binding: Binding, allow_cached: bool) -> Result
             let account_current =
                 || controller.account_generation.load(Ordering::Acquire) == generation;
             let host = &controller.folder_sync;
-            let mut engine = SharedEngine::new(&controller.engine, generation);
+            let mut engine =
+                SharedEngine::new(&controller.engine, generation).with_session_sync_app(&app);
             let (session, check) = engine
                 .with_engine(|engine| {
                     engine
