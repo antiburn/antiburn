@@ -287,13 +287,16 @@ folder selections or workspace roles.
 | --- | --- | --- |
 | `POST /v1/workspaces/{workspace_id}/members/search` | `members:read` | Active user IDs, display names, and page cursors for an authorized Team owner or admin |
 | `POST /v1/workspaces/{workspace_id}/sessions/search` with JSON filters and paging | `sessions:list` and `sessions:read` | Session metadata with `items` and `page.next_cursor` |
-| `GET /v1/workspaces/{workspace_id}/sessions/{session_id}/document` | `sessions:read` | One projected document with `schema_version`, `source`, `workspace_id`, `session_id`, `revision`, and `stale` |
+| `GET /v1/workspaces/{workspace_id}/sessions/{session_id}/document` | `sessions:read` | One projected document or evidence page with `schema_version`, `source`, `workspace_id`, `session_id`, `revision`, `stale`, and `message_view` |
 
-Send the access token as `Authorization: Bearer <token>`. A document read
-returns one publication without a cursor. The Cloud response body must fit
-within 20 MiB, including the envelope and JSON escaping. The server returns
-an error for a document that exceeds the limit. An older publication can be
-returned with `stale: true`.
+Send the access token as `Authorization: Bearer <token>`. The default
+`message_view=conversation` omits setup text and bulk tool payloads. Use
+`message_view=original` for the full authorized public projection. Both views
+can return a complete response up to 20 MiB or use `view=evidence` for bounded
+pages. To resume an evidence page, send `view=evidence` and the opaque
+`continuation` with the same workspace and session. The server echoes the
+message view pinned by the continuation. A complete document that exceeds
+the limit returns an error. An older publication can return `stale: true`.
 
 ### Device credentials
 

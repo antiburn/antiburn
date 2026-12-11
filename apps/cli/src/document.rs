@@ -8,6 +8,9 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+#[cfg(feature = "cloud")]
+use crate::cli::MessageView;
+
 mod local;
 pub(crate) use local::{IndexedDatabase, LocalSource, read_local};
 
@@ -30,7 +33,7 @@ pub(crate) struct SessionDocument {
     workspace_id: Option<String>,
     session_id: String,
     /// Local documents omit this field. Cloud documents require a string or explicit null.
-    #[cfg_attr(feature = "cloud", serde(deserialize_with = "read_cloud_title"))]
+    #[cfg_attr(feature = "cloud", serde(deserialize_with = "read_nullable"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<Option<String>>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
@@ -39,14 +42,25 @@ pub(crate) struct SessionDocument {
     revision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stale: Option<bool>,
+    #[cfg(feature = "cloud")]
+    #[serde(
+        default,
+        deserialize_with = "MessageView::read_echo",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) message_view: Option<MessageView>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<crate::cloud::CloudSession>,
     document: Document,
 }
 
+/// Preserve explicit null while letting callers that allow missing fields omit them.
 #[cfg(feature = "cloud")]
-fn read_cloud_title<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn read_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     decoder: D,
-) -> Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(decoder).map(Some)
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(decoder).map(Some)
 }
 
 #[derive(Serialize, PartialEq, Eq)]
@@ -194,6 +208,9 @@ struct Message {
 #[derive(Default, Serialize)]
 #[cfg_attr(feature = "cloud", derive(Deserialize))]
 struct MessageDetails {
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    turn_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     origin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -238,6 +255,9 @@ struct Part {
 #[derive(Default, Serialize)]
 #[cfg_attr(feature = "cloud", derive(Deserialize))]
 struct PartDetails {
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    semantics: Option<ToolSemantics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unavailable_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -246,6 +266,18 @@ struct PartDetails {
     format: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     representation: Option<String>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<String>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category: Option<String>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_filename: Option<String>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_file_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -280,6 +312,48 @@ struct PartDetails {
     value: Option<Payload>,
     #[serde(skip_serializing_if = "Option::is_none")]
     native_type: Option<String>,
+}
+
+#[cfg(feature = "cloud")]
+#[derive(Deserialize, Serialize)]
+struct ToolSemantics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pattern: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web_query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skill_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mcp_server: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mcp_tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    targets: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changes: Option<Vec<PatchTarget>>,
+}
+
+#[cfg(feature = "cloud")]
+#[derive(Deserialize, Serialize)]
+struct PatchTarget {
+    operation: String,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_path: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -376,6 +450,11 @@ impl SessionDocument {
                 .and_then(|value| uuid::Uuid::parse_str(value).ok())
                 .is_none_or(|value| value.is_nil())
             || self.stale.is_none()
+            || self.summary.as_ref().is_some_and(|summary| {
+                summary.workspace_id != workspace_id
+                    || summary.session_id != session_id
+                    || Some(summary.revision) != self.cloud_revision()
+            })
         {
             return Err("Cloud document does not match the request".into());
         }
@@ -389,12 +468,7 @@ impl SessionDocument {
 
     /// Serialize the typed document, escaping terminal control and format characters.
     pub(crate) fn to_json(&self) -> Result<Vec<u8>, String> {
-        let mut output = DocumentBytes(Vec::new());
-        let mut serializer = serde_json::Serializer::with_formatter(&mut output, SafeJson);
-        self.serialize(&mut serializer)
-            .map_err(|_| DOCUMENT_LIMIT_ERROR)?;
-        output.write_all(b"\n").map_err(|_| DOCUMENT_LIMIT_ERROR)?;
-        Ok(output.0)
+        encode_json(self)
     }
 
     /// Escape captured text so it cannot control the terminal.
@@ -464,6 +538,24 @@ impl SessionDocument {
                 Role::Unknown => "Unknown",
             };
             for part in &message.parts {
+                #[cfg(feature = "cloud")]
+                if self.source == Source::Cloud && part.kind == "artifact" {
+                    writeln!(
+                        output,
+                        "{} / {}",
+                        safe_text(&message.id),
+                        safe_text(&part.id)
+                    )?;
+                    writeln!(
+                        output,
+                        "{}",
+                        crate::terminal::attachment_label(
+                            part.details.display_filename.as_deref(),
+                            part.details.display_file_type.as_deref(),
+                        )
+                    )?;
+                    continue;
+                }
                 if matches!(part.kind.as_str(), "text" | "refusal")
                     && let Some(text) = &part.text
                 {
@@ -484,6 +576,17 @@ impl SessionDocument {
         }
         Ok(())
     }
+}
+
+/// Encode public document fields without raw terminal control or format characters.
+pub(crate) fn encode_json(value: &impl Serialize) -> Result<Vec<u8>, String> {
+    let mut output = DocumentBytes(Vec::new());
+    let mut serializer = serde_json::Serializer::with_formatter(&mut output, SafeJson);
+    value
+        .serialize(&mut serializer)
+        .map_err(|_| DOCUMENT_LIMIT_ERROR)?;
+    output.write_all(b"\n").map_err(|_| DOCUMENT_LIMIT_ERROR)?;
+    Ok(output.0)
 }
 
 struct DocumentBytes(Vec<u8>);

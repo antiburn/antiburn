@@ -314,6 +314,7 @@ Cloud-only read. All supplied filters must match.
 | `--repo`, `--pr` | Sessions with a visible link to the repository or pull request. For example, `example/widgets` or `example/widgets#42`. |
 | `--parent-session-id` | Direct children of the readable session UUID. |
 | `--author-id`, `--author-name`, `--author-email` | Sessions recorded by one author. Use only one selector. |
+| `--tool`, `--outcome`, `--event-from`, `--event-before` | Recorded tool calls or events. The outcome is a fixed code, such as `failed`, `rate_limit`, or `context_compacted`. When combined, all filters must match the same call or event. |
 
 Time filters take RFC 3339 timestamps. A name or email needs access to the
 Team directory. The CLI resolves it to an exact account ID and sends no
@@ -326,23 +327,64 @@ On `session_query_unavailable`, use a Cloud version that supports flat
 queries. Keep filters and cursors together. Restart at the first page if
 the service rejects an old cursor.
 
-Open the result in its workspace and check its revision:
+Open a search match in its workspace. For a transcript match, use the
+revision and the message or part ID from the match target:
 
 ```sh
-antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' --matched-revision '<revision>' --json
+antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' \
+  --matched-revision '<revision>' --message-id '<message_id>' --part-id '<part_id>' --json
 ```
 
-If the revision changed, read the current document without `--matched-revision`,
-locate the evidence again, and cite the revision in that document.
+A title or author match identifies the summary. It does not identify a transcript
+passage. Use `--evidence` to read bounded pages. Use `--full`, or omit evidence
+options, to read one complete response for the selected message view. A part ID
+requires its message ID. The CLI never substitutes a full document for an
+evidence page.
 
-Both sources return the same JSON envelope: `schema_version`, `source`,
+Cloud reads default to `--message-view conversation`. This view keeps user
+and assistant text, tool summaries, recorded events, and attachment markers.
+It leaves out setup text, reasoning, and bulk tool inputs and outputs. Read one
+exact tool part when you need its input or result. For the complete authorized
+public projection, use `--message-view original`:
+
+```sh
+antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' \
+  --message-view original --full --json
+```
+
+Both message views work with `--evidence` and `--full`. Neither view downloads
+native records or attachments. The `message_view` field confirms the selected
+view. If Cloud cannot confirm a conversation read, the CLI returns an error
+without printing the document. An explicit original read can accept a
+compatible older response that omits `message_view`.
+
+Pass the returned `continuation` to `--continuation` for the next page. Keep the
+same workspace, session, and CLI message view. Omit `--matched-revision`,
+`--message-id`, and `--part-id`. The continuation pins the revision and view.
+
+Evidence JSON puts public values in `content.document`. A page can omit
+the title, header, coverage, summary, or events. Use `content.ranges` to
+place array slices at the recorded indices. Conversation pages can skip
+indices, so cite message and part IDs rather than array positions. Use
+`content.fragments` for large values. Join a field's fragments by byte offset
+and parse a JSON fragment only after you have the complete value. When present,
+`events` reports the proved calls or events and their coverage.
+
+On `revision_changed`, read the current document without `--matched-revision`.
+Locate the evidence again and cite the current revision. If the evidence is
+missing or no longer readable, the CLI reports an error without returning content.
+
+Complete reads from both sources return `schema_version`, `source`,
 `session_id`, and `document`. A local read also returns `environment_key`.
-A Cloud read also returns `workspace_id`, `revision`, and `stale`.
+A Cloud read also returns `workspace_id`, `revision`, and `stale`. Current
+Cloud servers return `message_view`.
 `stale: true` means Cloud returned an older publication. A failed Cloud read
 never substitutes local data.
 
 The document has `version`, `header`, `messages`, and `coverage`. Other sections
 are optional. Check `coverage` before treating missing content as evidence.
+Cloud thinking parts can include a recorded `duration_ms` string. An attachment
+marker can include a filename and file type. It does not provide the file.
 Cloud responses may contain up to 20 MiB of JSON. A document over the limit
 returns an error instead of a shortened document.
 
