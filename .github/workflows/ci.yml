@@ -326,6 +326,7 @@ jobs:
 
       - name: Check eight Cloud worker receipts
         if: contains(format(',{0},', needs.classify.outputs.engine_workspaces), ',cloud-sync,')
+        shell: bash
         working-directory: crates/antiburn-cloud-sync
         run: >-
           cargo nextest run --locked --features cloud --no-tests=fail
