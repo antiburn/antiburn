@@ -180,6 +180,13 @@ impl MetadataObject {
     }
 }
 
+/// Read one JSON object without accepting duplicate field names.
+pub(crate) fn unique_json_fields(raw: &RawValue) -> Option<BTreeMap<String, Box<RawValue>>> {
+    serde_json::from_str::<MetadataObject>(raw.get())
+        .ok()
+        .map(|object| object.0)
+}
+
 /// Decode section data without interpreting library-private object keys.
 impl TryFrom<MetadataObject> for MetadataSection {
     type Error = serde_json::Error;

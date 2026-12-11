@@ -779,6 +779,151 @@ async fn frozen_codex_exclusion_reads_the_original_receipt_or_cancels() {
 }
 
 #[tokio::test]
+async fn frozen_codex_child_reads_receipt_while_source_admission_is_unavailable() {
+    let server = Loopback::start().await;
+    let original_attempt = (
+        "00000000-0000-4000-8000-000000000001",
+        "2030-01-01T00:00:00Z",
+    );
+    {
+        let mut state = server.state.lock().unwrap();
+        state.hold_integrity = true;
+        state.attempt = Some(original_attempt);
+    }
+    let tree = Tree::new();
+    let id = "invented-child";
+    let path = tree.root.join("rollout-invented-child.jsonl");
+    let header = serde_json::json!({"type": "session_meta", "payload": {
+        "id": id, "cwd": tree.project,
+        "source": {"subagent": {"thread_spawn": {"parent_thread_id": "invented-parent"}}}
+    }});
+    fs::write(&path, format!("{header}\n")).unwrap();
+    let format = CaptureSourceKind::CodexJsonl;
+    let delivery = tree.delivery(
+        &server.service,
+        id,
+        1,
+        locator(format, path, id, "invented-store"),
+    );
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || {
+        server.state.lock().unwrap().finalizations.len() == 1
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let original_puts = {
+        let mut state = server.state.lock().unwrap();
+        state.attempt = Some((
+            "00000000-0000-4000-8000-000000000002",
+            "2030-01-02T00:00:00Z",
+        ));
+        state.status_reads.clear();
+        state.put_order.clone()
+    };
+
+    let mut current = providers();
+    current.insert(
+        format,
+        Arc::new(BuiltinProvider::new(
+            format,
+            Some(|_, _, _| Err(CaptureError::EligibilityUnverified)),
+        )),
+    );
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, current, true)
+            .await,
+    );
+    until_checked(&server, async || {
+        !server.state.lock().unwrap().status_reads.is_empty()
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let pending = queue.status(id).await.unwrap().unwrap();
+    assert_eq!(pending.state, DeliveryState::Frozen);
+    assert!(pending.receipt.is_none());
+    {
+        let mut state = server.state.lock().unwrap();
+        assert_eq!(
+            state.manifests, 1,
+            "a status probe cannot read back a changed attempt"
+        );
+        state.attempt = Some(original_attempt);
+    }
+    server.accept_integrity(id);
+
+    let mut current = providers();
+    current.insert(
+        format,
+        Arc::new(BuiltinProvider::new(
+            format,
+            Some(|_, _, _| panic!("a denied route must not read the live state DB")),
+        )),
+    );
+    let transport =
+        HttpTransportFactory::new(server.service.clone(), Arc::new(StatusOnlyAuthority)).unwrap();
+    let runtime = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        current,
+        transport,
+    )
+    .await
+    .unwrap();
+    let (stop, worker) = start(runtime);
+    until_checked(&server, async || released(&queue, id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let status = queue.status(id).await.unwrap().unwrap();
+    assert_eq!(status.state, DeliveryState::Accepted);
+    assert_eq!(status.receipt.unwrap().status.identity, delivery.identity);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.put_order, original_puts);
+    assert_eq!(state.finalizations, [id]);
+    assert_eq!(state.manifests, 1);
+    assert_eq!(state.reserves.len(), 1);
+    assert_eq!(state.renewals, 0);
+    assert!(state.cancellations.is_empty());
+}
+
+struct StatusOnlyAuthority;
+
+#[async_trait]
+impl Authority for StatusOnlyAuthority {
+    fn check_source(&self, _: &Delivery) -> Result<(), TransportError> {
+        Err(TransportError::Unauthorized)
+    }
+
+    async fn authorize(
+        &self,
+        _: &Delivery,
+        operation: Operation,
+    ) -> Result<RequestAuthorization, TransportError> {
+        assert_eq!(operation, Operation::Status);
+        Ok(RequestAuthorization::new(
+            "synthetic-access".into(),
+            AllowRequest,
+        ))
+    }
+
+    fn authorize_upload_target(
+        &self,
+        _: &Delivery,
+        _: &str,
+        _: &str,
+    ) -> Result<(), TransportError> {
+        panic!("receipt recovery must not request an upload")
+    }
+}
+
+#[tokio::test]
 async fn a_denied_renewal_does_not_spend_the_last_allowance() {
     let server = Loopback::start().await;
     server.state.lock().unwrap().part_grant_requires_renewal = true;

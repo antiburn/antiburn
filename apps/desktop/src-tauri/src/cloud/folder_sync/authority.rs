@@ -113,8 +113,14 @@ impl AccountRequestFence {
 #[async_trait::async_trait]
 impl Authority for DesktopAuthority {
     fn check_source(&self, delivery: &Delivery) -> Result<(), TransportError> {
-        if !upload_allowed(&self.0, delivery)? || current_source(&self.0, delivery)?.is_none() {
+        if !upload_allowed(&self.0, delivery)? {
             return Err(TransportError::Unauthorized);
+        }
+        let proofs = current_source(&self.0, delivery)?.ok_or(TransportError::Unauthorized)?;
+        if delivery.locator.format == CaptureSourceKind::CodexJsonl {
+            // Codex admission reads the native state DB. Verify the full route
+            // before that read, even when no upload request will follow.
+            tauri::async_runtime::block_on(verify_source_policy(&self.0, delivery, proofs))?;
         }
         Ok(())
     }
@@ -193,44 +199,7 @@ impl Authority for DesktopAuthority {
             .await
             .map_err(|_| TransportError::Offline)??;
         let verified_policy = if let Some(proofs) = proofs {
-            let mut origins = Vec::new();
-            let mut route = delivery.clone();
-            for proof in proofs.live_origins {
-                route.live_origins = vec![proof.clone()];
-                if verify_delivery_live_origins(&route).await {
-                    origins.push(proof);
-                }
-            }
-            let app = app.clone();
-            let delivery = delivery.clone();
-            Some(
-                read.run(move || {
-                    let owner = owner(&delivery);
-                    if matching_store(&owner, &delivery.locator).is_none() {
-                        return Ok(None);
-                    }
-                    let store = app.state::<Store>();
-                    let mut connection = store.lock();
-                    let tx = connection
-                        .transaction()
-                        .map_err(|_| "Could not check Cloud policy.")?;
-                    let local_generation = read_repository_policy_generation(&tx)
-                        .map_err(|_| "Could not check local source policy.")?;
-                    if local_generation != proofs.local_generation {
-                        return Ok(None);
-                    }
-                    let revision = Queue::verified_routes_in(&tx, &delivery, proofs.cwd, &origins)
-                        .map_err(|_| "Could not check Cloud policy.")?;
-                    Ok(revision.map(|cloud_revision| VerifiedPolicy {
-                        owner,
-                        cloud_revision,
-                        local_generation,
-                    }))
-                })
-                .await
-                .map_err(|_| TransportError::Offline)?
-                .ok_or(TransportError::Unauthorized)?,
-            )
+            Some(verify_source_policy(&app, delivery, proofs).await?)
         } else {
             None
         };
@@ -383,6 +352,51 @@ struct SourceProofs {
     ignored_paths: std::collections::HashSet<String>,
     cwd: bool,
     live_origins: Vec<LiveOriginProof>,
+}
+
+/// Verify live checkout origins and bind a surviving route to both revisions.
+async fn verify_source_policy(
+    app: &AppHandle,
+    delivery: &Delivery,
+    proofs: SourceProofs,
+) -> Result<VerifiedPolicy, TransportError> {
+    let mut origins = Vec::new();
+    let mut route = delivery.clone();
+    for proof in proofs.live_origins {
+        route.live_origins = vec![proof.clone()];
+        if verify_delivery_live_origins(&route).await {
+            origins.push(proof);
+        }
+    }
+    let app = app.clone();
+    let delivery = delivery.clone();
+    let read = app.state::<Controller>().reads.clone();
+    read.run(move || {
+        let owner = owner(&delivery);
+        if matching_store(&owner, &delivery.locator).is_none() {
+            return Ok(None);
+        }
+        let store = app.state::<Store>();
+        let mut connection = store.lock();
+        let tx = connection
+            .transaction()
+            .map_err(|_| "Could not check Cloud policy.")?;
+        let local_generation = read_repository_policy_generation(&tx)
+            .map_err(|_| "Could not check local source policy.")?;
+        if local_generation != proofs.local_generation {
+            return Ok(None);
+        }
+        let revision = Queue::verified_routes_in(&tx, &delivery, proofs.cwd, &origins)
+            .map_err(|_| "Could not check Cloud policy.")?;
+        Ok(revision.map(|cloud_revision| VerifiedPolicy {
+            owner,
+            cloud_revision,
+            local_generation,
+        }))
+    })
+    .await
+    .map_err(|_| TransportError::Offline)?
+    .ok_or(TransportError::Unauthorized)
 }
 
 fn current_source(

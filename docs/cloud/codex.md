@@ -35,6 +35,9 @@ admission rule to the digest-verified frozen header. A proved exclusion stops
 content transfer. If a request might already have reached the service, Desktop
 checks its receipt or cancels using the original identifiers. It keeps the
 saved state while that result is unknown.
+If current source or SQLite proof is unavailable, Desktop can read the receipt
+for an existing plan. That read cannot send parts, renew, register a plan, or
+finalize. New transfers wait for current proof.
 
 `Candidate::in_source_scope` adds the host's stable account and source-root scope
 to `codex/<id>`. A fork or spawned thread is an independent source with its own
@@ -94,9 +97,10 @@ with the original input.
 
 Desktop derives activity only from supported records. For a paginated child
 with `subagent_history_start_ordinal`, activity starts at that ordinal. For
-an attached TUI side chat, the [Codex bootstrap messages][side-chat] must
-prove where inherited history ends before the first side turn. A fork without
-a supported boundary supplies no activity for automatic capture.
+an attached TUI side chat, the settings event must identify the child thread
+before the [Codex bootstrap messages][side-chat] can prove where inherited
+history ends. A copied bootstrap or turn start cannot establish that boundary.
+A fork without a supported boundary supplies no activity for automatic capture.
 
 [guardian-state]: https://github.com/openai/codex/blob/d27764b82f7118f674371e6d6e76271d9d606edb/codex-rs/state/src/extract.rs
 [guardian-thread]: https://github.com/openai/codex/blob/c376cf7396eff83ce4c6ac61b9553df142e7a0be/codex-rs/core/src/thread_manager.rs

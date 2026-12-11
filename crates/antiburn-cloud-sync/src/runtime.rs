@@ -79,6 +79,8 @@ pub trait TransportFactory: Send + Sync + 'static {
     /// default workspace or restart the session under another reservation ID.
     /// The adapter must supply the exact replayable reservation request.
     /// Check `dispatch` before every request, including after host refresh.
+    /// When `dispatch.is_status_only()` is true, allow only exact plan status
+    /// reads. This also forbids renewal and manifest readback after conflicts.
     fn connect(
         &self,
         delivery: &Delivery,
@@ -735,16 +737,44 @@ impl<T: TransportFactory> Worker<T> {
             CaptureState::Cancelled => return Err(CaptureError::InterruptedCapture),
             _ => {}
         }
-        if delivery.locator.format == CaptureSourceKind::CodexJsonl {
-            self.providers
-                .get(&delivery.locator.format)
-                .ok_or(CaptureError::UnsupportedSource)?
-                .check_frozen(&delivery.locator, &claim)?;
-        }
         let guard = self
             .queue
             .dispatch_guard(self.owner.database.clone(), false);
         guard.check(delivery)?;
+        if delivery.locator.format == CaptureSourceKind::CodexJsonl {
+            let admission = (|| {
+                self.transport.check_source(delivery)?;
+                self.providers
+                    .get(&delivery.locator.format)
+                    .ok_or(CaptureError::UnsupportedSource)?
+                    .check_frozen(&delivery.locator, &claim)
+            })();
+            match admission {
+                Ok(()) => {}
+                Err(
+                    error @ (CaptureError::SourceExcluded
+                    | CaptureError::CorruptSpool
+                    | CaptureError::InterruptedCapture),
+                ) => return Err(error),
+                Err(_) if saved.upload_plan.is_some() => {
+                    // A temporary loss of source proof must not cancel the plan
+                    // or strand a finalization that already reached the service.
+                    let mut transport =
+                        self.transport.connect(delivery, guard.for_saved_status())?;
+                    let entry = claim.reconcile_only(&mut transport);
+                    *wait = self.transport.retry_wait(&transport);
+                    let entry = entry?;
+                    let accepted = entry.state == CaptureState::Accepted;
+                    return Ok(Outcome::Saved {
+                        entry: Box::new(entry),
+                        backoff: !accepted,
+                        observed_acceptance: accepted
+                            && saved.state == CaptureState::AwaitingIntegrity,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let mut transport = self.transport.connect(delivery, guard.clone())?;
         if saved.upload_plan.is_none() && !self.transport.tracks_manifest_dispatch() {
             claim.check_owner()?;
