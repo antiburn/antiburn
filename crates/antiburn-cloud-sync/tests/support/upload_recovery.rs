@@ -1,7 +1,7 @@
 //! Check the upload and queue limits with synthetic sources and loopback HTTP.
 
 use super::*;
-use std::{future::poll_fn, io::Write, task::Poll};
+use std::io::Write;
 use tokio::sync::oneshot;
 
 fn large_pi(tree: &Tree, server: &Loopback, id: &str, order: i64) -> Delivery {
@@ -496,6 +496,7 @@ async fn paused_receipt_expiry_during_a_queue_read_still_notifies() {
     let server = Loopback::start().await;
     server.state.lock().unwrap().hold_integrity = true;
     let queue = Queue::open(tree.db_path()).await.unwrap();
+    let expiry_queue = Queue::open(tree.db_path()).await.unwrap();
     let delivery = tree.pi(&server.service, "finalize", 1);
     queue.enqueue(vec![delivery.clone()]).await.unwrap();
     let (stop, worker) = start(
@@ -503,30 +504,22 @@ async fn paused_receipt_expiry_during_a_queue_read_still_notifies() {
             .await,
     );
     until(async || retry_is_parked(&queue, 1).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+
     let owner = antiburn_cloud_sync::policy::PolicyOwner {
         issuer: delivery.service.issuer.clone(),
         resource: delivery.service.resource.clone(),
         account_id: delivery.identity.account_id.clone(),
     };
-    let (writing, write_started) = oneshot::channel();
-    let (commit, commit_allowed) = oneshot::channel();
-    let write_queue = queue.clone();
-    let write = tokio::spawn(async move {
-        write_queue.write::<_, antiburn_cloud_sync::policy::PolicyError>(move |tx| {
-            Queue::set_paused_in(tx, &owner, true)?;
-            writing.send(()).unwrap();
-            commit_allowed.blocking_recv().unwrap();
-            tx.execute(
-                "UPDATE sync_deliveries SET attempt_expires_at_ms = cast(unixepoch('subsec') * 1000 AS INTEGER) + 400
-                 WHERE capture_id = 'finalize'", [],
-            )?;
-            Ok(())
-        }).await.unwrap();
-    });
-    write_started.await.unwrap();
+    queue
+        .write(move |tx| Queue::set_paused_in(tx, &owner, true))
+        .await
+        .unwrap();
+    let runtime = tree
+        .open(queue.clone(), &server.service, providers(), true)
+        .await;
 
-    // Queue this reader ahead of the worker's commit wake. The worker cannot
-    // see the new deadline until the receipt has already expired.
     let (observed, observed_before_expiry) = oneshot::channel();
     let (release, release_read) = oneshot::channel();
     let service = delivery.service.clone();
@@ -538,31 +531,37 @@ async fn paused_receipt_expiry_during_a_queue_read_still_notifies() {
         release_read.blocking_recv().unwrap();
         Ok(())
     });
-    tokio::pin!(read);
-    poll_fn(|cx| {
-        assert!(read.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
-    commit.send(()).unwrap();
-
     let probes = server.state.lock().unwrap().status_reads.len();
     let wait_for_expiry = async {
-        write.await.unwrap();
         let confirmed = observed_before_expiry.await.unwrap();
         assert_eq!(
             (confirmed.measured_uploads, confirmed.measured_bytes),
             (1, 0)
         );
         let mut changes = queue.subscribe_changes();
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        let running = start(runtime);
+        // Expire the receipt through a separate queue while the reader still
+        // holds the worker's queue permit. This write cannot notify its watchers.
+        expiry_queue
+            .write::<_, QueueError>(|tx| {
+                tx.execute(
+                    "UPDATE sync_deliveries
+                     SET attempt_expires_at_ms = cast(unixepoch('subsec') * 1000 AS INTEGER)
+                     WHERE capture_id = 'finalize'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
         release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), changes.changed())
             .await
             .unwrap()
             .unwrap();
+        running
     };
-    let (result, ()) = tokio::join!(read, wait_for_expiry);
+    let (result, (stop, worker)) = tokio::join!(read, wait_for_expiry);
     result.unwrap();
     let bytes = queue
         .read::<_, antiburn_cloud_sync::queue::QueueError>(move |tx| {
