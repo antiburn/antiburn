@@ -2138,10 +2138,11 @@ body insets, an 8px heading gap, a 26px section gap, a bottom-only fade, and a s
 scrollbar gutter. Rows have a 44px minimum height, 22px indentation per level, an
 8px trailing inset, a 20px folder glyph and a 12px identity gap. Reserve the
 privacy, workspace and removal columns as labels wrap. Center the disclosure
-chevron vertically with the folder icon even when the metadata wraps. Disclosure
-and removal targets measure 40px. Fine-pointer hover fills measure 16px by 24px
-for disclosure and 24px square for removal. Suggested Add has a 40px target and
-28px hover fill.
+chevron vertically with the folder icon even when the metadata wraps. Reserve
+the full 40px disclosure target before the folder icon so the icon tooltip has
+its own pointer target. The removal target also measures 40px. Fine-pointer
+hover fills measure 16px by 24px for disclosure and 24px square for removal.
+Suggested Add has a 40px target and 28px hover fill.
 
 Settings uses a 12px gap between the folder list and suggestions. Long paths
 use an ellipsis and show the full label on hover. Counts stay together as they

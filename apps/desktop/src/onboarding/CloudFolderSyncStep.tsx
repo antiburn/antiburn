@@ -514,10 +514,16 @@ function Identity({
   childCount?: number
   showWorktreeCount?: boolean
 }) {
-  const Icon = blocked ? FolderLock : folder.kind === "repository" ? FolderGit2 : FolderIcon
+  const isRepository = folder.kind === "repository"
+  const Icon = blocked ? FolderLock : isRepository ? FolderGit2 : FolderIcon
   const counts = folder.counts
   const worktrees = counts?.worktrees
   const sessionCount = folder.sessionCount
+  const hasSessions = (sessionCount?.subtree ?? counts?.sessions ?? 0) > 0
+  let iconLabel = hasSessions ? "Folder with sessions" : "Local folder"
+  if (blocked) iconLabel = "Access needed"
+  else if (isRepository) iconLabel = "Git repository"
+
   let sessionLabel: string | undefined
   if (sessionCount) {
     const count = childCount > 0 ? sessionCount.subtree : sessionCount.exact
@@ -531,7 +537,11 @@ function Identity({
   }
   return (
     <>
-      <Icon size={20} className="folder-sync-glyph text-onboarding-muted" aria-hidden />
+      <Tooltip label={iconLabel}>
+        <span className="inline-flex" role="img" aria-label={iconLabel} tabIndex={0}>
+          <Icon size={20} className="folder-sync-glyph text-onboarding-muted" aria-hidden />
+        </span>
+      </Tooltip>
       <div className="folder-sync-identity">
         <div className="folder-sync-title">
           <strong className="type-title-3 font-medium!">{folder.name}</strong>
@@ -539,16 +549,17 @@ function Identity({
             <Tooltip
               label={`This repository’s GitHub origin matches ${folder.organizationLabel}’s organization.`}
             >
-              <button
-                type="button"
+              <span
                 className="folder-sync-badge type-caption"
+                role="img"
                 aria-label={`${folder.organizationLabel} GitHub organization for ${folder.name}`}
+                tabIndex={0}
               >
                 <svg viewBox="0 0 24 24" width={11} height={11} aria-hidden>
                   <path d={siGithub.path} fill="currentColor" />
                 </svg>
                 {folder.organizationLabel}
-              </button>
+              </span>
             </Tooltip>
           )}
         </div>
@@ -1160,23 +1171,25 @@ export function CloudFolderSyncStep({
                 )}
               </div>
             )}
-            <button
-              type="button"
-              disabled={busy}
-              className="folder-sync-remove"
-              aria-label={`Remove ${row.folder.name}`}
-              onClick={(event) => {
-                opener.current = event.currentTarget
-                if (
-                  settings ||
-                  getFolderSyncRemoval(inputs, draft, row.folder.id).requiresChoice
-                )
-                  setPending({ kind: "remove", folder: row.folder, catalog: inputs })
-                else remove(row.folder)
-              }}
-            >
-              <X size={14} aria-hidden />
-            </button>
+            <Tooltip label="Remove folder">
+              <button
+                type="button"
+                disabled={busy}
+                className="folder-sync-remove"
+                aria-label={`Remove ${row.folder.name}`}
+                onClick={(event) => {
+                  opener.current = event.currentTarget
+                  if (
+                    settings ||
+                    getFolderSyncRemoval(inputs, draft, row.folder.id).requiresChoice
+                  )
+                    setPending({ kind: "remove", folder: row.folder, catalog: inputs })
+                  else remove(row.folder)
+                }}
+              >
+                <X size={14} aria-hidden />
+              </button>
+            </Tooltip>
           </div>
         </div>
         {!row.blockedBy && childCount > 0 && (

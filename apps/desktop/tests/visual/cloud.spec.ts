@@ -78,7 +78,8 @@ test("shows only the primary checkout with a worktree count in narrow Settings",
     sync.boundingBox(),
   ])
   expect(syncBounds!.x + syncBounds!.width).toBeCloseTo(toggleBounds!.x + toggleBounds!.width)
-  await page.getByRole("button", { name: "Subfolders of Client projects" }).click()
+  const disclosure = page.getByRole("button", { name: "Subfolders of Client projects" })
+  await disclosure.click({ position: { x: 38, y: 20 }, timeout: 2_000 })
   const primary = page.getByRole("group", { name: /^Brand,/ })
   await expect(primary.getByText("1 worktree", { exact: true })).toBeVisible()
   await expect(primary.getByRole("button", { name: /worktree/i })).toHaveCount(0)

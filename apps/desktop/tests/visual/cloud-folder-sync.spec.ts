@@ -1,7 +1,6 @@
 import { expect, test, type Locator, type Page, type TestInfo } from "@playwright/test"
 import type { FolderSyncScenario } from "../../src/onboarding/folderSyncFixtures"
 
-const origin = "http://127.0.0.1:4174"
 const stepTitle = "Folders to sync to antiburn"
 
 async function openFolders(page: Page, scenario: FolderSyncScenario, theme = "light") {
@@ -67,10 +66,74 @@ function positionRow(control: Locator, offset: number) {
 
 test.use({ viewport: { width: 860, height: 620 } })
 
-test.beforeEach(async ({ page }) => {
+test.beforeEach(async ({ page, baseURL }) => {
   await page.route("**/*", (route) =>
-    new URL(route.request().url()).origin === origin ? route.continue() : route.abort(),
+    new URL(route.request().url()).origin === baseURL ? route.continue() : route.abort(),
   )
+})
+
+test("explains folder icons, organization badges, and removal on hover and focus", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" })
+  await openFolders(page, "large")
+  const tooltip = page.getByRole("tooltip").and(page.locator('[data-state$="-open"]'))
+  async function expectHoverTooltip(trigger: Locator, label: string) {
+    await trigger.hover()
+    await expect(tooltip).toHaveText(label)
+  }
+
+  const projects = page.getByRole("group", { name: "Projects, ~/Work/Projects", exact: true })
+  const folderIcon = projects.getByRole("img", { name: "Folder with sessions" })
+  const disclosure = projects.getByRole("button", { name: "Subfolders of Projects" })
+  await expectHoverTooltip(folderIcon, "Folder with sessions")
+  await disclosure.click({ position: { x: 38, y: 20 }, timeout: 2_000 })
+  await expect(disclosure).toHaveAttribute("aria-expanded", "false")
+  await page.keyboard.press("Tab")
+  await expect(folderIcon).toBeFocused()
+  await expect(tooltip).toHaveText("Folder with sessions")
+  await page.keyboard.press("Escape")
+  await expect(tooltip).toHaveCount(0)
+  await disclosure.press("Enter")
+
+  const repository = page.getByRole("group", { name: "Antiburn, ~/Work/Projects/Antiburn" })
+  await expectHoverTooltip(
+    repository.getByRole("img", { name: "Git repository" }),
+    "Git repository",
+  )
+  const badge = repository.getByRole("img", {
+    name: "Studio Team GitHub organization for Antiburn",
+  })
+  const badgeLabel = "This repository’s GitHub origin matches Studio Team’s organization."
+  await expectHoverTooltip(badge, badgeLabel)
+  await page.mouse.down()
+  await expect(tooltip).toHaveCount(0)
+  await expect(badge).toHaveCSS("scale", "none")
+  await page.mouse.up()
+  await expect(tooltip).toHaveCount(0)
+  await expect(page.getByRole("dialog")).toHaveCount(0)
+  await repository.getByRole("img", { name: "Git repository" }).focus()
+  await page.keyboard.press("Tab")
+  await expect(badge).toBeFocused()
+  await expect(tooltip).toHaveText(badgeLabel)
+
+  await expectHoverTooltip(page.getByRole("img", { name: "Access needed" }), "Access needed")
+  const remove = projects.getByRole("button", { name: "Remove Projects" })
+  await expectHoverTooltip(remove, "Remove folder")
+  await workspace(page, "Projects").focus()
+  await page.keyboard.press("Tab")
+  await expect(remove).toBeFocused()
+  await expect(tooltip).toHaveText("Remove folder")
+  await expect(projects).toBeVisible()
+
+  await openFolders(page, "empty")
+  const suggested = page.getByRole("region", { name: "Suggested" })
+  await expectHoverTooltip(
+    suggested.getByRole("img", { name: "Git repository" }),
+    "Git repository",
+  )
+  await pickFolder(page, "/Example/New project")
+  await expectHoverTooltip(page.getByRole("img", { name: "Local folder" }), "Local folder")
 })
 
 test("previews verified repositories in a suggestion without adding it", async ({ page }) => {
@@ -91,6 +154,7 @@ test("previews verified repositories in a suggestion without adding it", async (
 
 test("runs a zero-session draft without discovery, host actions, or external requests", async ({
   page,
+  baseURL,
 }) => {
   const requests: string[] = []
   const errors: string[] = []
@@ -130,7 +194,7 @@ test("runs a zero-session draft without discovery, host actions, or external req
   await expect(workspace(page, "Documents")).toBeVisible()
   await expect(page.getByText("Access needed", { exact: true })).toHaveCount(0)
   expect(errors).toEqual([])
-  expect(requests.filter((url) => new URL(url).origin !== origin)).toEqual([])
+  expect(requests.filter((url) => new URL(url).origin !== baseURL)).toEqual([])
   expect(
     requests.filter((url) => /\/(CloudSession|CloudOnboarding|cloudProjectReader)\./.test(url)),
   ).toEqual([])
