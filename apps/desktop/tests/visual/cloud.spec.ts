@@ -108,6 +108,7 @@ test("Cloud Dev walkthrough signs in and saves folders with the editor", async (
   await expect(
     page.getByRole("heading", { name: "You’re signed in to antiburn" }),
   ).toBeFocused()
+  await expect(page.getByRole("button", { name: "Continue locally" })).toHaveCount(0)
   await page.getByRole("button", { name: "Continue to folders" }).press("Enter")
   await expect(page.getByRole("heading", { name: "Folders to sync to antiburn" })).toBeFocused()
   await page.getByRole("button", { name: "Add Studio", exact: true }).click()

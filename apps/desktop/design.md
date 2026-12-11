@@ -2098,8 +2098,9 @@ The previews and footers keep their existing live announcements.
 These layouts are for development builds. Antiburn Cloud is not live, and public
 builds keep it disabled. The public Cloud page is a [waiting-list signup](https://antiburn.com/cloud/).
 
-Cloud setup uses the onboarding palette, controls, and motion tokens. The
-handoff and identity screens keep local completion available. After sign-in,
+Cloud setup uses the onboarding palette, controls, and motion tokens.
+**Use locally for now** appears on the sync introduction. **Back** returns
+there from handoff and identity. After sign-in,
 **Continue to folders** checks workspace access before opening the editor.
 Keep the identity screen and the same action if the check fails. Explicit
 failures use `text-system-red-text`. Loading and cancellation use neutral text.

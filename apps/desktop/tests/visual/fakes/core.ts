@@ -581,7 +581,9 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
         onboardingComplete: true,
       } satisfies CloudFolderSyncStatus
     case "cloud_begin":
-      return emptyCloudSnapshot
+      return new URLSearchParams(window.location.search).get("onboardingCloud") === "enabled"
+        ? { ...emptyCloudSnapshot, authEnabled: true, status: "waiting" }
+        : emptyCloudSnapshot
     case "plugin:opener|open_url":
       return null
     case "cloud_cancel":

@@ -1,7 +1,6 @@
 import { expect, test, type Locator, type Page, type TestInfo } from "@playwright/test"
 import type { FolderSyncScenario } from "../../src/onboarding/folderSyncFixtures"
 
-const origin = "http://127.0.0.1:4174"
 const stepTitle = "Folders to sync to antiburn"
 
 async function openFolders(page: Page, scenario: FolderSyncScenario, theme = "light") {
@@ -67,9 +66,9 @@ function positionRow(control: Locator, offset: number) {
 
 test.use({ viewport: { width: 860, height: 620 } })
 
-test.beforeEach(async ({ page }) => {
+test.beforeEach(async ({ page, baseURL }) => {
   await page.route("**/*", (route) =>
-    new URL(route.request().url()).origin === origin ? route.continue() : route.abort(),
+    new URL(route.request().url()).origin === baseURL ? route.continue() : route.abort(),
   )
 })
 
@@ -110,12 +109,12 @@ test("runs a zero-session draft without discovery, host actions, or external req
   await expect(page.getByText("Access needed", { exact: true })).toBeVisible()
   await expect(startSync(page)).toBeDisabled()
 
-  await page.getByRole("button", { name: "Continue locally" }).click()
-  await expect(
-    page.getByRole("heading", { name: "Continue using Antiburn locally" }),
-  ).toBeVisible()
-  await page.getByRole("button", { name: "Back to folders" }).click()
+  await expect(page.getByRole("button", { name: "Continue locally" })).toHaveCount(0)
+  await page.getByRole("button", { name: "Back" }).click()
+  await expect(page.getByRole("heading", { name: "Signed in to Antiburn" })).toBeVisible()
+  await page.getByRole("button", { name: "Continue to folders" }).click()
   await expect(addFolder(page)).toBeFocused()
+  await expect(page.getByText("Access needed", { exact: true })).toBeVisible()
 
   await pickFolder(page, "/Example/New project")
   await expect(page.getByText("0 sessions")).toBeVisible()
@@ -130,6 +129,7 @@ test("runs a zero-session draft without discovery, host actions, or external req
   await expect(workspace(page, "Documents")).toBeVisible()
   await expect(page.getByText("Access needed", { exact: true })).toHaveCount(0)
   expect(errors).toEqual([])
+  const origin = new URL(page.url()).origin
   expect(requests.filter((url) => new URL(url).origin !== origin)).toEqual([])
   expect(
     requests.filter((url) => /\/(CloudSession|CloudOnboarding|cloudProjectReader)\./.test(url)),

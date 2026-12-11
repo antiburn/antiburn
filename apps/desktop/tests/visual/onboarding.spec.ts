@@ -43,7 +43,7 @@ for (const theme of ["light", "dark"] as const) {
     await page.getByRole("button", { name: "Set up Sync", exact: true }).click()
     await expect(page.getByRole("heading", { name: "Sign in to Antiburn" })).toBeVisible()
     await expect(page.getByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
-    await expect(page.getByRole("button", { name: "Continue locally" })).toBeEnabled()
+    await expect(page.getByRole("button", { name: "Continue locally" })).toHaveCount(0)
     await expect(page.getByRole("button", { name: "Start syncing" })).toHaveCount(0)
     await page.screenshot({
       path: fileURLToPath(
@@ -53,7 +53,12 @@ for (const theme of ["light", "dark"] as const) {
         ),
       ),
     })
-    await page.getByRole("button", { name: "Continue locally" }).click()
+    await page.getByRole("button", { name: "Sign in with GitHub" }).click()
+    await expect(page.getByRole("button", { name: "Cancel sign-in" })).toBeVisible()
+    await expect(page.getByRole("button", { name: "Continue locally" })).toHaveCount(0)
+    await page.getByRole("button", { name: "Back" }).click()
+    await expect(page.getByRole("heading", { name: headings[5] })).toBeFocused()
+    await page.getByRole("button", { name: "Use locally for now" }).click()
     await expect(page.getByRole("status")).toContainText("Opening Sessions")
     expect(await page.evaluate(() => sessionStorage.getItem("onboarding-review-state"))).toBe(
       "completed",
@@ -69,6 +74,7 @@ for (const theme of ["light", "dark"] as const) {
             "get_onboarding_window_visible",
             "hud_island_available",
             "note_interaction",
+            "cloud_begin",
             "cloud_status",
             "get_local_tools_status",
             "get_agent_integrations",

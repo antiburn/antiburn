@@ -1515,14 +1515,6 @@ export function CloudFolderSyncStep({
           )}
           <div className="onboarding-actions">
             <button
-              type="button"
-              className="onboarding-secondary"
-              disabled={busy}
-              onClick={actions.onContinueLocally}
-            >
-              Continue locally
-            </button>
-            <button
               ref={startButton}
               type="button"
               className="onboarding-primary"

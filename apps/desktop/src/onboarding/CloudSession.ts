@@ -23,13 +23,13 @@ const statusMessages: Record<CloudSnapshot["status"], string> = {
   signed_out: "You’re signed out on this device.",
   cancelled: "Sign-in cancelled.",
   expired: "This browser link expired. Try again to open a new link.",
-  browser_failed: "Your browser could not open. Try again or continue locally.",
+  browser_failed: "Your browser could not open. Try again.",
   offline: "Cloud could not connect. Check your connection and try again.",
   rejected: "Cloud could not verify this connection. Sign in again to continue.",
   invalid_response: "Cloud returned an unexpected response. Try again later.",
   credential_failed:
     "Antiburn could not read or save sign-in on this device. Unlock your device's password storage and try again.",
-  unavailable: "Cloud is not available in this build. You can continue locally.",
+  unavailable: "Cloud is not available in this build.",
   reauth_required: "Sign in again to use Antiburn Cloud.",
 }
 
@@ -403,7 +403,7 @@ export class CloudSession {
         this.publish({
           loaded: true,
           accountReadFailed: true,
-          error: "Could not load Cloud. Try again or continue locally.",
+          error: "Could not load Cloud.",
         })
     } finally {
       clearTimeout(timeout)
@@ -476,7 +476,6 @@ export class CloudSession {
 
   /** Cancel browser approval without changing any saved folders. */
   cancel = () => this.run("cancel", this.port.cancel)
-  cancelSilently = () => this.run(null, this.port.cancel)
   signOut = () => this.run("sign_out", this.port.signOut)
 
   /** Open the configured dashboard without sending device proof. */
