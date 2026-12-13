@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page, type TestInfo } from "@playwright/test"
 import type { FolderSyncScenario } from "../../src/onboarding/folderSyncFixtures"
+import { clickDisclosureEdge } from "./folder-sync-actions"
 
 const stepTitle = "Folders to sync to antiburn"
 
@@ -72,6 +73,70 @@ test.beforeEach(async ({ page, baseURL }) => {
   )
 })
 
+test("explains folder icons, organization badges, and removal on hover and focus", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" })
+  await openFolders(page, "large")
+  const tooltip = page.getByRole("tooltip").and(page.locator('[data-state$="-open"]'))
+  async function expectHoverTooltip(trigger: Locator, label: string) {
+    await trigger.hover()
+    await expect(tooltip).toHaveText(label)
+  }
+
+  const projects = page.getByRole("group", { name: "Projects, ~/Work/Projects", exact: true })
+  const folderIcon = projects.getByRole("img", { name: "Folder with sessions" })
+  const disclosure = projects.getByRole("button", { name: "Subfolders of Projects" })
+  await expectHoverTooltip(folderIcon, "Folder with sessions")
+  await clickDisclosureEdge(disclosure)
+  await expect(disclosure).toHaveAttribute("aria-expanded", "false")
+  await page.keyboard.press("Tab")
+  await expect(folderIcon).toBeFocused()
+  await expect(tooltip).toHaveText("Folder with sessions")
+  await page.keyboard.press("Escape")
+  await expect(tooltip).toHaveCount(0)
+  await disclosure.press("Enter")
+
+  const repository = page.getByRole("group", { name: "Antiburn, ~/Work/Projects/Antiburn" })
+  await expectHoverTooltip(
+    repository.getByRole("img", { name: "Git repository" }),
+    "Git repository",
+  )
+  const badge = repository.getByRole("img", {
+    name: "Studio Team GitHub organization for Antiburn",
+  })
+  const badgeLabel = "This repository’s GitHub origin matches Studio Team’s organization."
+  await expectHoverTooltip(badge, badgeLabel)
+  await page.mouse.down()
+  await expect(tooltip).toHaveCount(0)
+  await expect(badge).toHaveCSS("scale", "none")
+  await page.mouse.up()
+  await expect(tooltip).toHaveCount(0)
+  await expect(page.getByRole("dialog")).toHaveCount(0)
+  await repository.getByRole("img", { name: "Git repository" }).focus()
+  await page.keyboard.press("Tab")
+  await expect(badge).toBeFocused()
+  await expect(tooltip).toHaveText(badgeLabel)
+
+  await expectHoverTooltip(page.getByRole("img", { name: "Access needed" }), "Access needed")
+  const remove = projects.getByRole("button", { name: "Remove Projects" })
+  await expectHoverTooltip(remove, "Remove folder")
+  await workspace(page, "Projects").focus()
+  await page.keyboard.press("Tab")
+  await expect(remove).toBeFocused()
+  await expect(tooltip).toHaveText("Remove folder")
+  await expect(projects).toBeVisible()
+
+  await openFolders(page, "empty")
+  const suggested = page.getByRole("region", { name: "Suggested" })
+  await expectHoverTooltip(
+    suggested.getByRole("img", { name: "Git repository" }),
+    "Git repository",
+  )
+  await pickFolder(page, "/Example/New project")
+  await expectHoverTooltip(page.getByRole("img", { name: "Local folder" }), "Local folder")
+})
+
 test("previews verified repositories in a suggestion without adding it", async ({ page }) => {
   await openFolders(page, "empty")
   const suggestion = page.getByRole("region", { name: "Suggested" })
@@ -90,6 +155,7 @@ test("previews verified repositories in a suggestion without adding it", async (
 
 test("runs a zero-session draft without discovery, host actions, or external requests", async ({
   page,
+  baseURL,
 }) => {
   const requests: string[] = []
   const errors: string[] = []
@@ -129,8 +195,7 @@ test("runs a zero-session draft without discovery, host actions, or external req
   await expect(workspace(page, "Documents")).toBeVisible()
   await expect(page.getByText("Access needed", { exact: true })).toHaveCount(0)
   expect(errors).toEqual([])
-  const origin = new URL(page.url()).origin
-  expect(requests.filter((url) => new URL(url).origin !== origin)).toEqual([])
+  expect(requests.filter((url) => new URL(url).origin !== baseURL)).toEqual([])
   expect(
     requests.filter((url) => /\/(CloudSession|CloudOnboarding|cloudProjectReader)\./.test(url)),
   ).toEqual([])
@@ -483,6 +548,87 @@ test("centers the nested chevron with the folder icon when metadata wraps", asyn
 })
 
 for (const theme of ["light", "dark"] as const) {
+  test(`keeps suggested Add visible and keyboard-operable in ${theme}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" })
+    await openFolders(page, "empty", theme)
+    const add = page.getByRole("button", { name: "Add Sandbox", exact: true })
+    const face = () =>
+      add.evaluate((button) => {
+        const style = getComputedStyle(button, "::before")
+        return { background: style.backgroundColor, outline: style.boxShadow }
+      })
+    const added = page.getByRole("region", { name: "Added folders" })
+    const remove = added.getByRole("button", { name: "Remove Sandbox" })
+
+    const geometry = await add.evaluate((button) => {
+      const target = button.getBoundingClientRect()
+      const row = button.closest(".folder-sync-row")!.getBoundingClientRect()
+      return {
+        height: target.height,
+        width: target.width,
+        face: getComputedStyle(button, "::before").height,
+        insideRow: target.top >= row.top && target.bottom <= row.bottom,
+      }
+    })
+    expect(geometry).toMatchObject({ height: 40, face: "28px", insideRow: true })
+    expect(geometry.width).toBeGreaterThanOrEqual(40)
+    const picker = await addFolder(page).evaluate((button) => {
+      const style = getComputedStyle(button)
+      return { background: style.backgroundColor, border: style.borderTopColor }
+    })
+    const resting = await face()
+    expect(resting).toEqual({
+      background: picker.background,
+      outline: `${picker.border} 0px 0px 0px 1px inset`,
+    })
+    await expect(startSync(page)).toBeDisabled()
+
+    await add.hover()
+    const hovered = await face()
+    expect(hovered.background).not.toBe(resting.background)
+    expect(hovered.outline).toBe(resting.outline)
+    await page.mouse.down()
+    const pressed = await face()
+    expect(pressed.background).not.toBe(hovered.background)
+    expect(pressed.background).not.toBe(resting.background)
+    expect(pressed.outline).toBe(resting.outline)
+    await expect(add).toHaveCSS("scale", "0.96")
+    await page.emulateMedia({ reducedMotion: "reduce" })
+    expect(await face()).toEqual(pressed)
+    await expect(add).toHaveCSS("scale", "none")
+    await page.mouse.move(0, 0)
+    await page.mouse.up()
+
+    await add.focus()
+    await page.keyboard.press("Tab")
+    await page.keyboard.press("Shift+Tab")
+    await expect(add).toBeFocused()
+    await expect(add).toHaveCSS("outline-style", "solid")
+    await page.keyboard.press("Enter")
+    await expect(added.locator('[data-folder-id="sandbox"]')).toBeFocused()
+    await expect(add).toHaveCount(0)
+    await expect(startSync(page)).toBeEnabled()
+    await remove.press("Enter")
+    await expect(add).toBeVisible()
+    await expect(startSync(page)).toBeDisabled()
+  })
+
+  test(`keeps nested Review hover-only in ${theme}`, async ({ page }) => {
+    await openFolders(page, "nested-review", theme)
+    const review = page.getByRole("button", { name: "Review Brand", exact: true })
+    const face = () =>
+      review.evaluate((button) => {
+        const style = getComputedStyle(button, "::before")
+        return { content: style.content, outline: style.boxShadow }
+      })
+
+    await expect(review).toBeVisible()
+    await expect(review).toHaveCSS("font-weight", "400")
+    expect(await face()).toEqual({ content: "none", outline: "none" })
+    await review.hover()
+    expect(await face()).toEqual({ content: '""', outline: "none" })
+  })
+
   test(`matches the compact folder states in ${theme}`, async ({ page }, testInfo) => {
     await openFolders(page, "empty", theme)
     await expect(page.getByText("No folders added yet")).toBeVisible()
