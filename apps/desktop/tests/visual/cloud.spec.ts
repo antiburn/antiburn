@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test"
+import { clickDisclosureEdge } from "./folder-sync-actions"
 
 for (const theme of ["light", "dark"] as const) {
   test(`Cloud waitlist supports local completion in ${theme}`, async ({ page }) => {
@@ -79,7 +80,7 @@ test("shows only the primary checkout with a worktree count in narrow Settings",
   ])
   expect(syncBounds!.x + syncBounds!.width).toBeCloseTo(toggleBounds!.x + toggleBounds!.width)
   const disclosure = page.getByRole("button", { name: "Subfolders of Client projects" })
-  await disclosure.click({ position: { x: 38, y: 20 }, timeout: 2_000 })
+  await clickDisclosureEdge(disclosure)
   const primary = page.getByRole("group", { name: /^Brand,/ })
   await expect(primary.getByText("1 worktree", { exact: true })).toBeVisible()
   await expect(primary.getByRole("button", { name: /worktree/i })).toHaveCount(0)

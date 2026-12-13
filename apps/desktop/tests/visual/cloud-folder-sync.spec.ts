@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page, type TestInfo } from "@playwright/test"
 import type { FolderSyncScenario } from "../../src/onboarding/folderSyncFixtures"
+import { clickDisclosureEdge } from "./folder-sync-actions"
 
 const stepTitle = "Folders to sync to antiburn"
 
@@ -87,7 +88,7 @@ test("explains folder icons, organization badges, and removal on hover and focus
   const folderIcon = projects.getByRole("img", { name: "Folder with sessions" })
   const disclosure = projects.getByRole("button", { name: "Subfolders of Projects" })
   await expectHoverTooltip(folderIcon, "Folder with sessions")
-  await disclosure.click({ position: { x: 38, y: 20 }, timeout: 2_000 })
+  await clickDisclosureEdge(disclosure)
   await expect(disclosure).toHaveAttribute("aria-expanded", "false")
   await page.keyboard.press("Tab")
   await expect(folderIcon).toBeFocused()
