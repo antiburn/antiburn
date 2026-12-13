@@ -285,6 +285,22 @@
   position: relative;
   isolation: isolate;
 }
+.folder-sync-suggest-add::before {
+  position: absolute;
+  z-index: -1;
+  inset-inline: 0;
+  height: 28px;
+  border-radius: var(--radius-control);
+}
+.onboarding-shell .folder-sync-suggestion > .folder-sync-suggest-add {
+  color: var(--color-onboarding-ink);
+  font-weight: 500;
+}
+.onboarding-shell .folder-sync-suggestion > .folder-sync-suggest-add::before {
+  content: "";
+  background: var(--color-onboarding-paper);
+  box-shadow: inset 0 0 0 1px var(--color-onboarding-edge);
+}
 .folder-sync-badge {
   display: inline-flex;
   align-items: center;
@@ -454,13 +470,26 @@
   }
   .folder-sync-suggest-add:hover::before {
     content: "";
-    position: absolute;
-    z-index: -1;
-    inset-inline: 0;
-    height: 28px;
-    border-radius: var(--radius-control);
     background: var(--color-surface-hover);
   }
+  .onboarding-shell
+    .folder-sync-suggestion
+    > .folder-sync-suggest-add:hover:not(:disabled)::before {
+    background: color-mix(
+      in srgb,
+      var(--color-onboarding-ink) 6%,
+      var(--color-onboarding-paper)
+    );
+  }
+}
+.onboarding-shell
+  .folder-sync-suggestion
+  > .folder-sync-suggest-add:active:not(:disabled)::before {
+  background: color-mix(
+    in srgb,
+    var(--color-onboarding-ink) 12%,
+    var(--color-onboarding-paper)
+  );
 }
 @media (prefers-reduced-motion: no-preference) {
   .folder-sync-step button {

@@ -483,6 +483,87 @@ test("centers the nested chevron with the folder icon when metadata wraps", asyn
 })
 
 for (const theme of ["light", "dark"] as const) {
+  test(`keeps suggested Add visible and keyboard-operable in ${theme}`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" })
+    await openFolders(page, "empty", theme)
+    const add = page.getByRole("button", { name: "Add Sandbox", exact: true })
+    const face = () =>
+      add.evaluate((button) => {
+        const style = getComputedStyle(button, "::before")
+        return { background: style.backgroundColor, outline: style.boxShadow }
+      })
+    const added = page.getByRole("region", { name: "Added folders" })
+    const remove = added.getByRole("button", { name: "Remove Sandbox" })
+
+    const geometry = await add.evaluate((button) => {
+      const target = button.getBoundingClientRect()
+      const row = button.closest(".folder-sync-row")!.getBoundingClientRect()
+      return {
+        height: target.height,
+        width: target.width,
+        face: getComputedStyle(button, "::before").height,
+        insideRow: target.top >= row.top && target.bottom <= row.bottom,
+      }
+    })
+    expect(geometry).toMatchObject({ height: 40, face: "28px", insideRow: true })
+    expect(geometry.width).toBeGreaterThanOrEqual(40)
+    const picker = await addFolder(page).evaluate((button) => {
+      const style = getComputedStyle(button)
+      return { background: style.backgroundColor, border: style.borderTopColor }
+    })
+    const resting = await face()
+    expect(resting).toEqual({
+      background: picker.background,
+      outline: `${picker.border} 0px 0px 0px 1px inset`,
+    })
+    await expect(startSync(page)).toBeDisabled()
+
+    await add.hover()
+    const hovered = await face()
+    expect(hovered.background).not.toBe(resting.background)
+    expect(hovered.outline).toBe(resting.outline)
+    await page.mouse.down()
+    const pressed = await face()
+    expect(pressed.background).not.toBe(hovered.background)
+    expect(pressed.background).not.toBe(resting.background)
+    expect(pressed.outline).toBe(resting.outline)
+    await expect(add).toHaveCSS("scale", "0.96")
+    await page.emulateMedia({ reducedMotion: "reduce" })
+    expect(await face()).toEqual(pressed)
+    await expect(add).toHaveCSS("scale", "none")
+    await page.mouse.move(0, 0)
+    await page.mouse.up()
+
+    await add.focus()
+    await page.keyboard.press("Tab")
+    await page.keyboard.press("Shift+Tab")
+    await expect(add).toBeFocused()
+    await expect(add).toHaveCSS("outline-style", "solid")
+    await page.keyboard.press("Enter")
+    await expect(added.locator('[data-folder-id="sandbox"]')).toBeFocused()
+    await expect(add).toHaveCount(0)
+    await expect(startSync(page)).toBeEnabled()
+    await remove.press("Enter")
+    await expect(add).toBeVisible()
+    await expect(startSync(page)).toBeDisabled()
+  })
+
+  test(`keeps nested Review hover-only in ${theme}`, async ({ page }) => {
+    await openFolders(page, "nested-review", theme)
+    const review = page.getByRole("button", { name: "Review Brand", exact: true })
+    const face = () =>
+      review.evaluate((button) => {
+        const style = getComputedStyle(button, "::before")
+        return { content: style.content, outline: style.boxShadow }
+      })
+
+    await expect(review).toBeVisible()
+    await expect(review).toHaveCSS("font-weight", "400")
+    expect(await face()).toEqual({ content: "none", outline: "none" })
+    await review.hover()
+    expect(await face()).toEqual({ content: '""', outline: "none" })
+  })
+
   test(`matches the compact folder states in ${theme}`, async ({ page }, testInfo) => {
     await openFolders(page, "empty", theme)
     await expect(page.getByText("No folders added yet")).toBeVisible()

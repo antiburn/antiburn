@@ -8,6 +8,7 @@ export const folderSyncScenarios = [
   "overlap-mixed",
   "removal",
   "access-parent",
+  "nested-review",
 ] as const
 
 /** A scenario accepted by the folder editor preview. */
@@ -110,6 +111,10 @@ const root = (folderId: string, workspaceId = personalWorkspaceId) => ({
 
 /** Create deterministic preview data without sharing mutable draft state. */
 export function createFolderSyncFixture(scenario: FolderSyncScenario): FolderSyncFixture {
+  const inputs = { folders, suggestionIds, workspaces }
+  if (scenario === "nested-review") {
+    return { inputs, seed: { roots: [root("studio")], reviewedIds: ["studio"] } }
+  }
   let roots: FolderSyncSeed["roots"] = []
   if (scenario === "large")
     roots = [
@@ -127,5 +132,5 @@ export function createFolderSyncFixture(scenario: FolderSyncScenario): FolderSyn
     roots = [root("studio-brand"), root("studio-campaigns", teamWorkspaceId)]
   if (scenario === "removal") roots = [root("projects"), root("studio", teamWorkspaceId)]
   if (scenario === "access-parent") roots = [root("protected-parent")]
-  return { inputs: { folders, suggestionIds, workspaces }, seed: { roots } }
+  return { inputs, seed: { roots } }
 }
