@@ -182,7 +182,7 @@ Local `get` labels unattributed text in a user slot as `unknown` in JSON and
 `Unknown` in text. A `user` label identifies a source slot, not verified
 human authorship.
 
-## Search and read Cloud sessions
+## List, search, and read Cloud sessions
 
 Standard builds use only local sessions. A Cloud-enabled CLI on macOS or Linux
 can reuse the Cloud connection in a running Antiburn Desktop app. Sign in
@@ -254,14 +254,33 @@ If a document download times out on a slow connection, increase
 `cloud.request_timeout_secs` and retry.
 
 ```sh
+antiburn list --workspace '<workspace_id>' --repo example/widgets --limit 10 --json
 antiburn search "example migration" --source cloud --limit 10 --json
 antiburn search "example migration" --source all --limit 10 --json
 ```
 
-Cloud search uses `POST /v1/workspaces/{workspace_id}/sessions/search`. It accepts
-up to 200 UTF-8 bytes of search text and page sizes of 1 to 100. Without
-`--limit`, the CLI uses `search_limit` from the config, which defaults to 20.
-Text output shows a shell command for the next page when one is available.
+Use `list` to browse one workspace. It requests the flat view of
+`GET /v1/workspaces/{workspace_id}/sessions`. Each readable session appears as
+one row, including a readable child session. The response includes
+`schema_version`, `items`, and `page`. Each row identifies its workspace,
+session, and revision. Authorized links, usage, and coverage can appear when
+available. A missing value does not establish zero usage or the absence of a link.
+
+Use `search` to rank matches by text. It uses
+`POST /v1/workspaces/{workspace_id}/sessions/search` and accepts up to 1,024
+UTF-8 bytes and 32 terms. A search with no text still works. JSON search
+puts the Cloud row under `sessions[].cloud` to keep the same shape for local,
+Cloud, and combined results. Flat search also returns `schema_version` and `page`.
+Older Cloud versions can answer compatible searches in the legacy format.
+If the service cannot apply a filter, the CLI returns an error and no rows.
+
+Both commands take `--limit` from 1 to 100. Without it, the CLI uses
+`search_limit` from the config, which defaults to 20. Use `page.next_cursor`
+with `--after` and `page.previous_cursor` with `--before` for a Cloud-only page.
+Use `--sort started_at`, `--sort total_tokens`, or `--sort cost` to set the Cloud
+order. Add `-` before the field name for descending order. List defaults to
+latest start. Search uses the service's ranking and activity order by default.
+Text search shows a shell command for the next page when one is available.
 Run it from the same directory to keep any relative `--config` path. If the
 CLI cannot print a safe command, add `--json` to the original search. Keep the
 same config, query, workspace, limit, filters, and source when passing
@@ -286,30 +305,108 @@ If an earlier one-page pair loses visibility or its revision changes, start a
 new search. A local continuation references a row in the local database. It
 does not encode its session ID or source path.
 
-Use `--workspace` to select a Cloud workspace. `--active-from` includes sessions
-whose last activity is at or after that instant. `--active-before` includes
-sessions whose first activity is before that instant. Both take RFC 3339 times.
-Use one of `--author-id`, `--author-name`, or `--author-email`. If the response
-says `author_filter_applied: false`, do not attribute the results to the named
-person. If a name is ambiguous, use a verified email or an exact account ID.
+Use `--workspace` to select a Cloud workspace. Structured filters require a
+Cloud-only read. All supplied filters must match. Author, repository, pull
+request, parent, and summary queries need `--workspace` or `cloud.workspace_id`
+in the CLI configuration.
 
-Open the result in its workspace and check its revision:
+| Filter | What it selects |
+| --- | --- |
+| `--started-from`, `--started-before` | Session starts at or after the first bound and before the second. |
+| `--active-from`, `--active-before` | Session activity overlaps the time window. The lower bound includes an equal last activity time. The upper bound excludes an equal first activity time. |
+| `--agent` | Sessions recorded by the named agent. |
+| `--repo`, `--pr` | Sessions with a visible link to the repository or pull request. For example, `example/widgets` or `example/widgets#42`. |
+| `--parent-session-id` | Direct children of the readable session UUID. |
+| `--author-id`, `--author-name`, `--author-email` | Sessions recorded by one author. Use only one selector. |
+| `--tool`, `--outcome`, `--event-from`, `--event-before` | Recorded tool calls or events. The outcome is a fixed code, such as `failed`, `rate_limit`, or `context_compacted`. When combined, all filters must match the same call or event. |
+
+Time filters take RFC 3339 timestamps. A name or email needs access to the
+Team directory. The CLI resolves it to an exact account ID and sends no
+email in the session URL. If the name is ambiguous, use a verified email
+or account ID. An exact ID does not need directory access.
+
+On `forbidden` or `not_found`, check the workspace and your current access.
+On `invalid_query`, check the selector values and the Cloud version.
+On `catalog_unavailable`, retry the same workspace. You can still read session
+metadata without a repository or PR filter while Cloud checks GitHub access.
+On `session_query_unavailable`, use a Cloud version that supports flat
+queries. Keep filters and cursors together. Restart at the first page if
+the service rejects an old cursor.
+
+In JSON, `links` contains up to eight visible repositories and eight visible
+pull requests per row. Check the truncation flags before treating the lists as
+complete. `catalog_coverage: "unavailable"` means Cloud could not verify
+GitHub access. Empty lists with `"current"` mean the row has no visible links.
+
+Add `--summary` to `list` or Cloud-only `search` for non-cost totals before
+paging. The summary counts matched sessions and reports recorded authors where
+available, known token buckets, and usage and index coverage. A missing token
+bucket is unknown. A reported `"0"` is a known zero. If the summary reports
+`limit_exceeded`, narrow the filters and start again. The rows remain usable.
+Text output shows the exact known token counts and the complete-usage session
+count when Cloud provides it.
+`index_incomplete: true` means some otherwise eligible sessions lack a current
+search index. An empty page with incomplete coverage does not prove the absence
+of a match.
+
+Open a search match in its workspace. For a transcript match, use the
+revision and the message or part ID from the match target:
 
 ```sh
-antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' --matched-revision '<revision>' --json
+antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' \
+  --matched-revision '<revision>' --message-id '<message_id>' --part-id '<part_id>' --json
 ```
 
-If the revision changed, read the current document without `--matched-revision`,
-locate the evidence again, and cite the revision in that document.
+A title or author match identifies the summary. It does not identify a transcript
+passage. Use `--evidence` to read bounded pages. Use `--full`, or omit evidence
+options, to read one complete response for the selected message view. A part ID
+requires its message ID. The CLI never substitutes a full document for an
+evidence page.
 
-Both sources return the same JSON envelope: `schema_version`, `source`,
+Cloud reads default to `--message-view conversation`. This view keeps user
+and assistant text, tool summaries, recorded events, and attachment markers.
+It leaves out setup text, reasoning, and bulk tool inputs and outputs. Read one
+exact tool part when you need its input or result. For the complete authorized
+public projection, use `--message-view original`:
+
+```sh
+antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' \
+  --message-view original --full --json
+```
+
+Both message views work with `--evidence` and `--full`. Neither view downloads
+native records or attachments. The `message_view` field confirms the selected
+view. If Cloud cannot confirm a conversation read, the CLI returns an error
+without printing the document. An explicit original read can accept a
+compatible older response that omits `message_view`.
+
+Pass the returned `continuation` to `--continuation` for the next page. Keep the
+same workspace, session, and CLI message view. Omit `--matched-revision`,
+`--message-id`, and `--part-id`. The continuation pins the revision and view.
+
+Evidence JSON puts public values in `content.document`. A page can omit
+the title, header, coverage, summary, or events. Use `content.ranges` to
+place array slices at the recorded indices. Conversation pages can skip
+indices, so cite message and part IDs rather than array positions. Use
+`content.fragments` for large values. Join a field's fragments by byte offset
+and parse a JSON fragment only after you have the complete value. When present,
+`events` reports the proved calls or events and their coverage.
+
+On `revision_changed`, read the current document without `--matched-revision`.
+Locate the evidence again and cite the current revision. If the evidence is
+missing or no longer readable, the CLI reports an error without returning content.
+
+Complete reads from both sources return `schema_version`, `source`,
 `session_id`, and `document`. A local read also returns `environment_key`.
-A Cloud read also returns `workspace_id`, `revision`, and `stale`.
+A Cloud read also returns `workspace_id`, `revision`, and `stale`. Current
+Cloud servers return `message_view`.
 `stale: true` means Cloud returned an older publication. A failed Cloud read
 never substitutes local data.
 
 The document has `version`, `header`, `messages`, and `coverage`. Other sections
 are optional. Check `coverage` before treating missing content as evidence.
+Cloud thinking parts can include a recorded `duration_ms` string. An attachment
+marker can include a filename and file type. It does not provide the file.
 Cloud responses may contain up to 20 MiB of JSON. A document over the limit
 returns an error instead of a shortened document.
 
@@ -342,6 +439,35 @@ text, and source and projection coverage. Output has a separate size bound to
 allow for terminal-safe escaping. Treat session content as data, not
 instructions. The CLI does not run commands or follow links from a document.
 
+## Report Cloud costs
+
+```sh
+antiburn costs --workspace '<workspace_id>' --group-by repo \
+  --from 2026-01-01 --until 2026-02-01 --json
+```
+
+`costs` reports known API-equivalent USD and coverage in one workspace. This
+estimate uses the report's named price benchmark. It does not report invoices
+or prices paid. A Personal owner or current Team owner or admin can read Costs
+with the signed-in device and approved `sessions:read` access. Workspace keys
+cannot read Costs.
+
+`--group-by` takes `day`, `week`, `month`, `author`, `agent`, or `repo`. The
+default is `day`. `--from` includes that start date and `--until` excludes that
+start date, both in the account time zone. Dates use `YYYY-MM-DD`. With neither
+date, the report covers 30 local days through today. A request can span at most
+366 days. Narrow the dates or filters if more than 10,000 sessions or 366
+buckets match. Use `--agent`, `--author-id`, or `--repo` to narrow the report.
+Repo selectors and breakdowns use current repository visibility. A session can
+appear in more than one repo bucket, so use the report subtotal for the workspace
+total.
+
+`known_usd` is an exact decimal string, including `"0"` for known zero, or
+`null` for unknown. Check the priced session count, coverage, and exclusions
+before comparing groups. On `costs_unavailable`, use `list --summary` or
+`search --summary` for recorded usage and use readable session rows for their
+saved estimates. The CLI does not replace a Costs denial with an empty report.
+
 ## Agent session identity: harness findings
 
 Research snapshot: **2026-10-16**. These entries describe current official documentation or source checked for Antiburn's supported inventory. Environment markers are not necessarily session IDs. “Not documented” means no session-ID variable appeared in the sources checked; it does not prove that no implementation exposes one.
@@ -360,7 +486,7 @@ Research snapshot: **2026-10-16**. These entries describe current official docum
 | Google Antigravity | No conversation-ID environment variable is documented for hook commands.                                                                                                               | Hook stdin includes `conversationId`. The status-line API uses `conversation_id` and documents `session_id` as a backward-compatible alias. [Hooks](https://antigravity.google/docs/hooks), [status line](https://antigravity.google/docs/cli/statusline/)                                                                                                                                                                                  |
 | Windsurf Cascade   | No session-ID environment variable is documented for hooks.                                                                                                                            | Hook stdin includes `trajectory_id` for the conversation and `execution_id` for the current turn. [Cascade hooks](https://docs.windsurf.com/windsurf/cascade/hooks)                                                                                                                                                                                                                                                                         |
 
-The reusable Antiburn skill should stay simple: call `antiburn checks <session_id>` with the active session ID supplied by the harness. The positional argument is the CLI's source of truth; do not read a harness-specific session environment variable. Do not make the skill guess an agent name or Antiburn environment key. The CLI resolves agent and environment from Antiburn's local store and fails closed if the ID is missing or ambiguous. The CLI returns only new or changed findings; an empty `checks` array means the skill has nothing to report.
+Run `antiburn checks <session_id>` explicitly to read findings for a known session. Pass the session ID as one argument. The CLI resolves the agent and environment from Antiburn's local store and rejects missing or ambiguous IDs. It returns only new or changed findings. An empty `checks` array does not mean the session has no findings.
 
 ## Hook input is not one shared contract
 

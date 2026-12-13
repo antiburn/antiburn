@@ -2142,8 +2142,16 @@ chevron vertically with the folder icon even when the metadata wraps. Reserve
 the full 40px disclosure target before the folder icon so the icon tooltip has
 its own pointer target. The removal target also measures 40px. Fine-pointer
 hover fills measure 16px by 24px for disclosure and 24px square for removal.
-Suggested Add has a 40px target and 28px hover fill.
+Suggested **Add** has a 40px target and a 28px face with the control radius.
+In onboarding, use `onboarding-paper`, medium-weight `onboarding-ink`, and a
+1px inset `onboarding-edge` outline.
+Mix 6% `onboarding-ink` into the face on fine-pointer hover and 12% on press.
+Disabled buttons use the common opacity and keep the resting fill. Reduced
+motion keeps the press fill and removes the scale. The header **Add folder**
+shares the same outline color. **Start syncing** uses the solid primary style.
 
+Nested **Review** and Settings Suggested **Add** use a 28px neutral fill on
+fine-pointer hover.
 Settings uses a 12px gap between the folder list and suggestions. Long paths
 use an ellipsis and show the full label on hover. Counts stay together as they
 wrap. Below a 420px list width, move actions below the name and stop adding

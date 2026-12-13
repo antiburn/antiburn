@@ -89,7 +89,7 @@ pub struct Delivery {
     pub locator: SourceLocator,
     /// Native file generation or measured SQLite digest for reservation and export.
     pub source_version: String,
-    /// Stable key for the owned activity. Metadata rewrites keep the same key.
+    /// Key for the owned activity and any selected title observation.
     pub activity_key: String,
     /// Verified activity time in Unix milliseconds. Orders ready claims.
     pub activity_at_ms: i64,
@@ -134,6 +134,25 @@ fn valid_recorded_cwds(paths: &[PathBuf]) -> bool {
 }
 
 impl Delivery {
+    /// Return the title digest the worker must verify before a new export.
+    pub fn selected_title_fingerprint(&self) -> Option<&str> {
+        self.activity_and_title().1
+    }
+
+    /// Split the provider activity from an optional verified title digest.
+    /// The sequence separates observed changes that return to an older title.
+    pub(crate) fn activity_and_title(&self) -> (&str, Option<&str>) {
+        if antiburn_cloud_capture::title::supports(self.locator.format)
+            && let Some((activity, title)) = self.activity_key.rsplit_once(":title-v1:")
+            && let Some((sequence, fingerprint)) = title.split_once(':')
+            && sequence.parse::<i64>().is_ok_and(|sequence| sequence > 0)
+            && valid_title_fingerprint(fingerprint)
+        {
+            return (activity, Some(fingerprint));
+        }
+        (&self.activity_key, None)
+    }
+
     fn encode(&self) -> Result<Vec<u8>> {
         let identity = &self.identity;
         if [
@@ -196,6 +215,13 @@ impl Delivery {
         }
         encode_bounded(self, MAX_DELIVERY_BYTES)
     }
+}
+
+fn valid_title_fingerprint(fingerprint: &str) -> bool {
+    fingerprint.len() == 64
+        && fingerprint
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 /// State for a selected or frozen delivery without exposing the source locator.

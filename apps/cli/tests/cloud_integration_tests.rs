@@ -18,6 +18,9 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "cloud_integration_tests/document_views.rs"]
+mod document_views;
+
 const WORKSPACE: &str = "18bb7532-8c59-45bc-b4b7-fc11ad27c5c1";
 const SESSION: &str = "be5fdb34-fd2d-4aad-a1ac-9369a4ca5a15";
 const OTHER: &str = "2f22d7cc-0b57-4080-a61a-0bd01e6a56bd";
@@ -82,17 +85,7 @@ impl Fixture {
     }
 
     fn run_with_broker(command: &mut Command, data: &Path, body: Value) -> Output {
-        let request = if command.get_args().any(|arg| {
-            matches!(
-                arg.to_str(),
-                Some("--author-name" | "--author-id" | "--author-email")
-            )
-        }) {
-            "device-read-authors-v1\n"
-        } else {
-            "device-read-session-v1\n"
-        };
-        Self::run_with_scope(command, data, body, request)
+        Self::run_with_scope(command, data, body, "device-read-session-v1\n")
     }
 
     fn run_with_scope(
@@ -101,6 +94,10 @@ impl Fixture {
         body: Value,
         request_line: &str,
     ) -> Output {
+        Self::run_with_scopes(command, data, &[(request_line, body)])
+    }
+
+    fn run_with_scopes(command: &mut Command, data: &Path, replies: &[(&str, Value)]) -> Output {
         let path = data.join("cloud-device.sock");
         let listener = UnixListener::bind(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -108,7 +105,12 @@ impl Fixture {
         let finished = AtomicBool::new(false);
         let output = thread::scope(|scope| {
             scope.spawn(|| {
-                while !finished.load(Ordering::Acquire) {
+                let mut replies = replies.iter();
+                let mut next = replies.next();
+                while let Some((request_line, body)) = next {
+                    if finished.load(Ordering::Acquire) {
+                        break;
+                    }
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             stream.set_nonblocking(false).unwrap();
@@ -117,9 +119,9 @@ impl Fixture {
                                 .unwrap();
                             let mut request = String::new();
                             BufReader::new(&stream).read_line(&mut request).unwrap();
-                            assert_eq!(request, request_line);
+                            assert_eq!(&request, request_line);
                             writeln!(stream, "{body}").unwrap();
-                            break;
+                            next = replies.next();
                         }
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {
                             thread::park_timeout(Duration::from_millis(5));
@@ -357,10 +359,10 @@ fn item(id: &str, title: &str, source: Option<&str>) -> Value {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     });
-    json!({"source_key":key,"workspace_id":WORKSPACE,"session_id":id,"revision":REVISION,"title":title,"author":{"user_id":THIRD,"display_name":"Robin Vale"},"agent":{"name":null,"version":null},"activity_started_at":"1970-01-01T00:00:15Z","activity_ended_at":"1970-01-02T02:00:00Z","match":null})
+    json!({"source_key":key,"workspace_id":WORKSPACE,"session_id":id,"revision":REVISION,"title":title,"author":{"user_id":THIRD,"display_name":"Robin Vale"},"agent":{"name":null,"version":null},"started_at":null,"activity_started_at":"1970-01-01T00:00:15Z","activity_ended_at":"1970-01-02T02:00:00Z","match":null})
 }
 fn search_page(items: Vec<Value>, size: u16, next: Option<&str>) -> Value {
-    json!({"items":items,"page":{"size":size,"next_cursor":next,"previous_cursor":null,"total_count":null},"author_filter_applied":false,"rank_version":1})
+    json!({"schema_version":1,"items":items,"page":{"limit":size,"next_cursor":next,"previous_cursor":null},"rank_version":1})
 }
 fn list(workspace: &str, mut items: Vec<Value>) -> String {
     for item in &mut items {
@@ -417,7 +419,9 @@ fn a_cloud_access_denial_never_returns_local_content() {
     assert_private_error(output, "Cloud access denied");
     assert_cloud_request(
         server,
-        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+        &format!(
+            "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?message_view=conversation"
+        ),
     );
 }
 
@@ -482,7 +486,9 @@ fn reports_cloud_timeout_without_returning_response_data() {
         );
         assert_cloud_request(
             server,
-            &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+            &format!(
+                "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?message_view=conversation"
+            ),
         );
     }
 }
@@ -735,6 +741,7 @@ fn document(session: &str, text: &str) -> Value {
         "session_id": session,
         "revision": REVISION,
         "stale": true,
+        "message_view": "conversation",
         "document": {
             "version": 1,
             "header": {"agent": {"name": "claude-code", "version": null}},
@@ -771,13 +778,16 @@ fn reads_one_document_and_drops_unknown_fields() {
     assert_eq!(read_success(output), document(SESSION, message));
     assert_cloud_request(
         server,
-        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+        &format!(
+            "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?message_view=conversation"
+        ),
     );
 }
 
 #[test]
 fn preserves_projected_sections_and_semantic_numbers() {
     let mut body = document(SESSION, "Synthetic reply.");
+    body["message_view"] = json!("original");
     let number = "90071992547409931234567890";
     body["document"]["messages"][0]["parts"]
         .as_array_mut()
@@ -806,11 +816,19 @@ fn preserves_projected_sections_and_semantic_numbers() {
         json!([{"area": "messages", "reason": "synthetic_gap"}]);
     let (origin, server) = serve(http("200 OK", &body.to_string()));
     let fixture = Fixture::new(&origin);
-    let result = read_success(fixture.run(&["get", SESSION, "--source", "cloud"]));
+    let result = read_success(fixture.run(&[
+        "get",
+        SESSION,
+        "--source",
+        "cloud",
+        "--full",
+        "--message-view",
+        "original",
+    ]));
     assert_eq!(result, body);
     assert_cloud_request(
         server,
-        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?message_view=original"),
     );
 }
 
@@ -855,7 +873,9 @@ fn reads_a_document_at_the_wire_size_limit() {
         }
         assert_cloud_request(
             server,
-            &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+            &format!(
+                "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?message_view=conversation"
+            ),
         );
     }
 }
@@ -890,7 +910,9 @@ fn displays_document_status_and_escapes_text() {
     assert!(!text.contains('\x1b'));
     assert_cloud_request(
         server,
-        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+        &format!(
+            "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?message_view=conversation"
+        ),
     );
 }
 
@@ -911,7 +933,9 @@ fn an_unknown_cloud_display_title_does_not_fall_back_to_the_recorded_header() {
     assert!(!text.contains("Recorded title"));
     assert_cloud_request(
         server,
-        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+        &format!(
+            "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?message_view=conversation"
+        ),
     );
 }
 
@@ -933,7 +957,9 @@ fn rejects_wrong_document_identity_and_version() {
         );
         assert_cloud_request(
             server,
-            &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+            &format!(
+                "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?message_view=conversation"
+            ),
         );
     }
 }
@@ -966,7 +992,9 @@ fn reports_cloud_version_errors_even_if_v1_fields_are_invalid() {
         );
         assert_cloud_request(
             server,
-            &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+            &format!(
+                "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?message_view=conversation"
+            ),
         );
     }
 }
@@ -975,45 +1003,29 @@ fn reports_cloud_version_errors_even_if_v1_fields_are_invalid() {
 fn rejects_overlong_cloud_requests_before_network_io() {
     let fixture = Fixture::new("http://127.0.0.1:1");
     for args in [
-        ["search", &"a".repeat(201), "--source", "cloud"],
-        ["search", &"©".repeat(101), "--source", "cloud"],
+        ["search", &"a".repeat(1025), "--source", "cloud"],
+        ["search", &"©".repeat(513), "--source", "cloud"],
     ] {
         assert_private_error(
             fixture.run(&args),
-            "Cloud search allows queries up to 200 bytes; use --source local",
+            "search query must contain 1 to 1024 bytes after trimming",
         );
     }
 }
 
 #[test]
-fn overlong_default_search_requires_explicit_local_source() {
+fn cloud_feature_preserves_the_local_query_limit() {
+    let query = "a".repeat(513);
     let fixture = Fixture::new("http://127.0.0.1:1");
-    let query = "a".repeat(201);
-    let database = fixture.local_database(&fixture.origin);
-    Connection::open(database)
-        .unwrap()
-        .execute(
-            "UPDATE session SET title=?1 WHERE session_id=?2",
-            params![query, SESSION],
-        )
-        .unwrap();
-
     assert_private_error(
-        fixture.run(&["search", &query]),
-        "Cloud search allows queries up to 200 bytes; use --source local",
-    );
-    let local = read_success(fixture.run(&["search", &query, "--source", "local"]));
-    assert_eq!(local["source"], "local");
-    assert_eq!(local["sessions"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        local["sessions"][0]["local"]["identity"]["session_id"],
-        SESSION
+        fixture.run(&["search", &query, "--source", "local"]),
+        "local search accepts at most 512 UTF-8 bytes",
     );
 }
 
 #[test]
-fn accepts_a_cloud_query_of_200_utf8_bytes() {
-    let query = "©".repeat(100);
+fn accepts_a_cloud_query_of_1024_utf8_bytes() {
+    let query = "©".repeat(512);
     let (origin, server) = serve(list(WORKSPACE, Vec::new()));
     let fixture = Fixture::new(&origin);
     let result = read_success(fixture.run(&["search", &query, "--source", "cloud"]));
@@ -1038,7 +1050,9 @@ fn rejects_an_oversized_declared_document_body_before_reading_it() {
     );
     assert_cloud_request(
         server,
-        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+        &format!(
+            "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?message_view=conversation"
+        ),
     );
 }
 
@@ -1065,7 +1079,9 @@ fn rejects_an_oversized_chunked_document_body_without_showing_it() {
     );
     assert_cloud_request(
         server,
-        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+        &format!(
+            "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?message_view=conversation"
+        ),
     );
 }
 
@@ -1079,7 +1095,9 @@ fn rejects_a_malformed_success_body_without_showing_it() {
     );
     assert_cloud_request(
         server,
-        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+        &format!(
+            "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?message_view=conversation"
+        ),
     );
 }
 
@@ -1250,7 +1268,7 @@ fn expect_search(
 }
 
 #[test]
-fn personal_search_keeps_the_null_author_and_reports_the_ignored_filter() {
+fn personal_search_keeps_the_null_author_for_an_exact_filter() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
     let args = [
@@ -1263,30 +1281,18 @@ fn personal_search_keeps_the_null_author_and_reports_the_ignored_filter() {
     ];
     let mut row = item(SESSION, "Sample session", None);
     row["author"] = Value::Null;
-    let page = search_page(vec![row.clone()], 20, None);
+    let mut page = search_page(vec![row.clone()], 20, None);
+    page["author_filter_applied"] = json!(true);
     let result = expect_search(
         &listener,
         &fixture,
         &args,
-        json!({"q":"sample","filter":{"author":{"id":THIRD}},"page":{"size":20}}),
-        page.clone(),
+        json!({"view":"flat","query":"sample","author_id":THIRD,"limit":20}),
+        page,
     );
     row.as_object_mut().unwrap().remove("source_key");
     assert_eq!(result["sessions"][0]["cloud"], row);
-    assert_eq!(result["author_filter_applied"], false);
-
-    let server = serve_on(listener, http("200 OK", &page.to_string()));
-    let output = fixture.run_connected(fixture.command().args(args));
-    assert_cloud_post(
-        server,
-        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
-    );
-    assert!(output.status.success());
-    assert!(output.stderr.is_empty());
-    let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains("Sample session"));
-    assert!(text.contains("results are not attributed to that author"));
-    assert!(!text.contains(THIRD));
+    assert_eq!(result["author_filter_applied"], true);
 }
 
 #[test]
@@ -1313,11 +1319,11 @@ fn cloud_text_hint_keeps_the_page_size_after_the_config_changes() {
     )
     .unwrap();
     let mut reply = search_page(vec![], 7, Some("-next"));
-    reply["page"]["total_count"] = json!(12);
+    reply["page"]["total_count"] = json!("12");
     let server = serve_request(listener.try_clone().unwrap(), move |stream, bytes| {
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({"q":"sample", "page":{"size":7}})
+            json!({"view":"flat", "query":"sample", "limit":7})
         );
         stream
             .write_all(http("200 OK", &reply.to_string()).as_bytes())
@@ -1336,7 +1342,7 @@ fn cloud_text_hint_keeps_the_page_size_after_the_config_changes() {
     .unwrap();
     let server = serve_search_page(
         &listener,
-        json!({"q":"sample", "page":{"size":7,"after":"-next"}}),
+        json!({"view":"flat", "query":"sample", "limit":7, "after":"-next"}),
         search_page(vec![], 7, None),
     );
     let next = follow_search_hint(
@@ -1400,19 +1406,19 @@ fn scoped_search_hints_keep_the_query_and_filters_as_literal_shell_arguments() {
     )
     .unwrap();
     let query = r#"--notes "literal" ' \ $(printf expanded) `printf expanded` ; & * !"#;
-    let author = "Robin's $name";
+    let repository = "example/synthetic";
     let after = "-next ' $(printf expanded)";
     let before = "--";
-    let mut request = json!({
-        "q":query,
-        "filter":{
-            "author":{"name":author},
-            "active_from":"2026-11-20T00:00:00Z",
-            "active_before":"2026-11-21T00:00:00Z"
-        },
-        "page":{"size":3}
+    let request = json!({
+        "view":"flat",
+        "query":query,
+        "repository":repository,
+        "active_from":"2026-11-20T00:00:00Z",
+        "active_before":"2026-11-21T00:00:00Z",
+        "limit":3
     });
     let mut reply = search_page(vec![], 3, Some(after));
+    reply["catalog_coverage"] = json!("current");
     reply["page"]["previous_cursor"] = json!(before);
     let server = serve_search_page(&listener, request.clone(), reply);
     let first = fixture.run_connected(fixture.command().args([
@@ -1425,8 +1431,8 @@ fn scoped_search_hints_keep_the_query_and_filters_as_literal_shell_arguments() {
         "2026-11-20T00:00:00Z",
         "--active-before",
         "2026-11-21T00:00:00Z",
-        "--author-name",
-        author,
+        "--repo",
+        repository,
         "--",
         query,
     ]));
@@ -1436,9 +1442,12 @@ fn scoped_search_hints_keep_the_query_and_filters_as_literal_shell_arguments() {
         ("Continue with ", "after", after),
         ("Previous page: ", "before", before),
     ] {
-        request["page"] = json!({"size":3, direction:cursor});
-        let server = serve_search_page(&listener, request.clone(), search_page(vec![], 3, None));
-        let output = follow_search_hint(&fixture, &first, label, "device-read-authors-v1\n");
+        let mut request = request.clone();
+        request[direction] = json!(cursor);
+        let mut reply = search_page(vec![], 3, None);
+        reply["catalog_coverage"] = json!("current");
+        let server = serve_search_page(&listener, request, reply);
+        let output = follow_search_hint(&fixture, &first, label, "device-read-session-v1\n");
         assert!(output.status.success(), "{:?}", output.stderr);
         assert_cloud_post(server, &target);
     }
@@ -1455,7 +1464,7 @@ fn local_continuation_rechecks_access_with_one_cloud_row() {
         &listener,
         &fixture,
         &args,
-        json!({"q":"sample","page":{"size":3}}),
+        json!({"view":"flat","query":"sample","limit":3}),
         search_page(vec![item(SESSION, "Cloud match", None)], 3, None),
     );
     args.extend(["--after", first["next_cursor"].as_str().unwrap()]);
@@ -1463,7 +1472,7 @@ fn local_continuation_rechecks_access_with_one_cloud_row() {
         &listener,
         &fixture,
         &args,
-        json!({"q":"sample","page":{"size":1}}),
+        json!({"view":"flat","query":"sample","limit":1}),
         search_page(vec![item(SESSION, "Cloud match", None)], 1, None),
     );
     let rows = page["sessions"].as_array().unwrap();
@@ -1477,6 +1486,8 @@ fn scoped_author_activity_and_reverse_page_use_the_search_wire_contract() {
     let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
     let mut row = item(SESSION, "Supply list", None);
     row["match"] = json!({"field":"title","turn_ref":null});
+    let mut reply = search_page(vec![row.clone()], 100, None);
+    reply["author_filter_applied"] = json!(true);
     let response = expect_search(
         &listener,
         &fixture,
@@ -1489,42 +1500,53 @@ fn scoped_author_activity_and_reverse_page_use_the_search_wire_contract() {
             "2026-11-20T00:00:00Z",
             "--active-before",
             "2026-11-21T00:00:00Z",
-            "--author-name",
-            "Robin Vale",
+            "--author-id",
+            THIRD,
             "--before",
             "-x+/=",
             "--limit",
             "100",
         ],
-        json!({"q":"suply","filter":{"active_from":"2026-11-20T00:00:00Z","active_before":"2026-11-21T00:00:00Z","author":{"name":"Robin Vale"}},"page":{"before":"-x+/=","size":100}}),
-        search_page(vec![row.clone()], 100, None),
+        json!({"view":"flat","query":"suply","active_from":"2026-11-20T00:00:00Z","active_before":"2026-11-21T00:00:00Z","author_id":THIRD,"before":"-x+/=","limit":100}),
+        reply,
     );
-    assert_eq!(response["author_filter_applied"], false);
+    assert_eq!(response["author_filter_applied"], true);
     row.as_object_mut().unwrap().remove("source_key");
     assert_eq!(response["sessions"][0]["cloud"], row);
     expect_search(
         &listener,
         &fixture,
         &["search", "--source", "cloud", "--after", "-next"],
-        json!({"page":{"after":"-next","size":20}}),
+        json!({"view":"flat","after":"-next","limit":20}),
         search_page(vec![], 20, None),
     );
-    for (flag, key, value) in [
-        ("--author-id", "id", OTHER),
-        ("--author-email", "email", "robin@example.test"),
-    ] {
-        let mut reply = search_page(vec![], 20, None);
-        reply["author_filter_applied"] = json!(true);
-        let result = expect_search(
-            &listener,
-            &fixture,
-            &["search", flag, value],
-            json!({"filter":{"author":{key:value}},"page":{"size":20}}),
-            reply,
-        );
-        assert_eq!(result["author_filter_applied"], true);
-        assert_eq!(result["sessions"], json!([]));
-    }
+    let mut reply = search_page(vec![], 20, None);
+    reply["author_filter_applied"] = json!(true);
+    let result = expect_search(
+        &listener,
+        &fixture,
+        &["search", "--author-id", OTHER],
+        json!({"view":"flat","author_id":OTHER,"limit":20}),
+        reply,
+    );
+    assert_eq!(result["author_filter_applied"], true);
+    assert_eq!(result["sessions"], json!([]));
+}
+
+#[test]
+fn exact_author_requires_explicit_server_confirmation() {
+    let (origin, server) = serve(http(
+        "200 OK",
+        &search_page(vec![item(SESSION, "Synthetic", None)], 20, None).to_string(),
+    ));
+    assert_private_error(
+        Fixture::new(&origin).run(&["search", "sample", "--author-id", THIRD]),
+        "author_filter_unavailable",
+    );
+    assert_cloud_post(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+    );
 }
 
 #[test]
@@ -1541,9 +1563,9 @@ fn combined_one_row_pages_exhaust_cloud_before_each_distinct_local_identity() {
         if let Some(cursor) = &cursor {
             cmd.extend(["--after", cursor]);
         }
-        let mut query = json!({"q":"sample","page":{"size":1}});
+        let mut query = json!({"view":"flat","query":"sample","limit":1});
         if index == 1 {
-            query["page"]["after"] = json!("server-cursor");
+            query["after"] = json!("server-cursor");
         }
         let id = if index == 1 { OTHER } else { SESSION };
         let reply = search_page(
@@ -1597,7 +1619,7 @@ fn combined_limit_one_skips_only_a_local_identity_on_a_previously_emitted_pair()
             &listener,
             &fixture,
             &cmd,
-            json!({"q":"sample","page":{"size":1}}),
+            json!({"view":"flat","query":"sample","limit":1}),
             search_page(vec![row.clone()], 1, None),
         );
         assert_eq!(result["sessions"].as_array().unwrap().len(), 1);
@@ -1630,9 +1652,9 @@ fn duplicate_cloud_keys_on_different_pages_never_hide_an_eligible_row() {
         if let Some(cursor) = cursor.as_deref() {
             args.extend(["--after", cursor]);
         }
-        let mut body = json!({"page":{"size":1}});
+        let mut body = json!({"view":"flat","limit":1});
         if (1..35).contains(&index) {
-            body["page"]["after"] = json!(index.to_string());
+            body["after"] = json!(index.to_string());
         }
         let next = (index < 34).then(|| (index + 1).to_string());
         let id = format!("81000000-0000-4000-8000-{index:012}");
@@ -1696,7 +1718,7 @@ fn combined_search_checks_receipts_only_for_a_requested_source_key() {
         &listener,
         &fixture,
         &["search", "sample", "--source", "all"],
-        json!({"q":"sample","page":{"size":20}}),
+        json!({"view":"flat","query":"sample","limit":20}),
         search_page(
             vec![item(SESSION, "Cloud match", Some("scope/sample-one"))],
             20,
@@ -1714,7 +1736,7 @@ fn combined_search_checks_receipts_only_for_a_requested_source_key() {
 }
 
 #[test]
-fn search_requires_a_nullable_lowercase_digest_without_printing_it() {
+fn flat_search_accepts_an_absent_pairing_key_but_rejects_a_malformed_key() {
     for key in [None, Some("ABC"), Some("not-a-digest")] {
         let mut hit = item(SESSION, "Synthetic", None);
         hit.as_object_mut().unwrap().remove("source_key");
@@ -1725,15 +1747,14 @@ fn search_requires_a_nullable_lowercase_digest_without_printing_it() {
         let output = Fixture::new(&origin).run(&["search", "Synthetic", "--source", "cloud"]);
         if let Some(key) = key {
             assert!(!String::from_utf8_lossy(&output.stderr).contains(key));
+            assert_private_error(output, "does not match the request");
+        } else {
+            assert!(
+                read_success(output)["sessions"][0]["cloud"]
+                    .get("source_key")
+                    .is_none()
+            );
         }
-        assert_private_error(
-            output,
-            if key.is_some() {
-                "does not match the request"
-            } else {
-                "invalid response"
-            },
-        );
         assert_cloud_post(
             server,
             &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
@@ -1748,7 +1769,7 @@ fn a_local_continuation_does_not_pair_a_new_hit_from_its_access_check() {
     let fixture = Fixture::new(&origin);
     fixture.local_database(&origin);
     let args = ["search", "sample", "--source", "all", "--limit", "1"];
-    let body = json!({"q":"sample","page":{"size":1}});
+    let body = json!({"view":"flat","query":"sample","limit":1});
     let first = expect_search(
         &listener,
         &fixture,
@@ -1792,7 +1813,7 @@ fn a_pair_cannot_hide_a_local_hit_after_the_publication_changes() {
         &listener,
         &fixture,
         &args,
-        json!({"q":"sample","page":{"size":2}}),
+        json!({"view":"flat","query":"sample","limit":2}),
         search_page(vec![row.clone()], 2, None),
     );
     let mut next = vec!["search", "sample", "--source", "all", "--limit", "1"];
@@ -1801,7 +1822,7 @@ fn a_pair_cannot_hide_a_local_hit_after_the_publication_changes() {
         &listener,
         &fixture,
         &next,
-        json!({"q":"sample","page":{"size":2}}),
+        json!({"view":"flat","query":"sample","limit":2}),
         search_page(vec![row.clone()], 2, None),
     );
     assert_eq!(continued["sessions"].as_array().unwrap().len(), 1);
@@ -1860,7 +1881,7 @@ fn changing_readers_invalidates_the_cursor_but_does_not_change_the_upload_bindin
         &listener,
         &fixture,
         &args,
-        json!({"q":"sample-one","page":{"size":1}}),
+        json!({"view":"flat","query":"sample-one","limit":1}),
         page.clone(),
     );
     let changed_reader = |extra: &[&str]| {
@@ -1912,7 +1933,6 @@ fn multiple_accepted_upload_accounts_for_the_same_local_path_stay_separate() {
 #[test]
 fn search_reports_pinned_errors_without_disclosing_local_results() {
     for (status, code) in [
-        ("400 Bad Request", "invalid_query"),
         (
             "401 Unauthorized",
             "unauthenticated: sign in to Antiburn Desktop and try again",
@@ -1934,11 +1954,376 @@ fn search_reports_pinned_errors_without_disclosing_local_results() {
 }
 
 #[test]
+fn flat_reads_keep_public_metadata_and_omit_unknown_nested_fields() {
+    let repository = json!({
+        "repository_id":"9007199254740999",
+        "slug":"example/synthetic",
+        "url":"https://github.com/example/synthetic"
+    });
+    let pull_request = json!({
+        "repository_id":"9007199254740999","number":42,"title":null,
+        "url":"https://github.com/example/synthetic/pull/42","state":"merged",
+        "merged_at":"2026-01-01T00:00:00Z"
+    });
+    let mut expected = item(SESSION, "Synthetic checkout", None);
+    expected.as_object_mut().unwrap().remove("source_key");
+    expected["repositories"] = json!([repository]);
+    expected["pull_requests"] = json!([pull_request]);
+    expected["links"] = json!({
+        "repositories":[repository],"repositories_truncated":false,
+        "pull_requests":[pull_request],"pull_requests_truncated":true
+    });
+    expected["catalog_coverage"] = json!("current");
+    expected["usage"] = json!({
+        "scope":"owned_requests","coverage":"partial","input_uncached":"0",
+        "output":"9007199254740999","cache_read":null,"cache_write":null,
+        "coverage_reasons":["unknown_request"],"input_total":"0","output_reasoning":null,
+        "native_session":{
+            "coverage":"partial","input_tokens":null,"output_tokens":null,
+            "reasoning_tokens":"2",
+            "cache_read_tokens":null,"cache_write_tokens":null,"total_tokens":"9007199254740999"
+        }
+    });
+    expected["cost"] = json!({
+        "known_usd":"0.000001","coverage":"partial","rate_coverage":"complete",
+        "currency":"USD","calculation_id":"synthetic","price_version":"synthetic-v1",
+        "price_source":"https://example.test/rates","price_effective_on":"2026-01-01"
+    });
+    expected["observed_models"] =
+        json!({"items":[{"provider":null,"model":"synthetic"}],"truncated":true});
+    expected["relationships"] = json!({
+        "is_delegated":true,"is_fork":false,"is_side_chat":null,
+        "parent_session_id":OTHER,"forked_from_session_id":null,"side_chat_host_session_id":null
+    });
+    let mut row = expected.clone();
+    row["source_key"] =
+        item(SESSION, "Synthetic checkout", Some("scope/sample"))["source_key"].clone();
+    row["project_path"] = json!("/synthetic/private/path");
+    row["coverage"] = json!({"private":"omit"});
+    row["models"] = json!([{"private":"omit"}]);
+    for path in [
+        "/repositories/0",
+        "/pull_requests/0",
+        "/links",
+        "/links/repositories/0",
+        "/links/pull_requests/0",
+        "/usage",
+        "/usage/native_session",
+        "/cost",
+        "/observed_models/items/0",
+        "/relationships",
+    ] {
+        row.pointer_mut(path).unwrap()["private"] = json!({"nested":"omit"});
+    }
+    let mut reply = search_page(vec![row], 2, Some("next+/="));
+    reply["catalog_coverage"] = json!("current");
+    reply["page"]["previous_cursor"] = json!("prior");
+    reply["page"]["total"] = json!("13");
+    let (origin, server) = serve(http("200 OK", &reply.to_string()));
+    let result = read_success(Fixture::new(&origin).run(&[
+        "list",
+        "--workspace",
+        WORKSPACE,
+        "--limit",
+        "2",
+        "--repo",
+        "example/synthetic",
+        "--agent",
+        "opencode",
+        "--before=-prior",
+    ]));
+    assert_cloud_request(
+        server,
+        &format!(
+            "{ROUTE_PREFIX}/{WORKSPACE}/sessions?view=flat&limit=2&agent=opencode&repository=example%2Fsynthetic&before=-prior"
+        ),
+    );
+    assert_eq!(result["schema_version"], 1);
+    assert_eq!(result["page"], reply["page"]);
+    assert_eq!(result["items"][0], expected);
+
+    let (origin, server) = serve(http("200 OK", &reply.to_string()));
+    let search =
+        read_success(Fixture::new(&origin).run(&["search", "--source", "cloud", "--limit", "2"]));
+    assert_cloud_post(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+    );
+    assert_eq!(search["sessions"][0]["cloud"], expected);
+    assert_eq!(search["catalog_coverage"], "current");
+}
+
+#[test]
+fn repository_filter_requires_current_catalog_proof() {
+    let (origin, server) = serve(http(
+        "200 OK",
+        &search_page(vec![item(SESSION, "Synthetic", None)], 20, None).to_string(),
+    ));
+    assert_private_error(
+        Fixture::new(&origin).run(&["search", "sample", "--repo", "example/synthetic"]),
+        "catalog_unavailable",
+    );
+    assert_cloud_post(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+    );
+}
+
+#[test]
+fn older_cloud_retries_only_with_equivalent_filters() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let target = format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search");
+    let old_error = http(
+        "400 Bad Request",
+        r#"{"code":"invalid_query","message":"private-synthetic-body"}"#,
+    );
+    for applied in [true, false] {
+        let legacy = json!({
+            "items":[item(SESSION, "Synthetic", None)],
+            "author_filter_applied":applied,
+            "rank_version":1,
+            "page":{"size":20,"next_cursor":null,"previous_cursor":null}
+        });
+        let first = serve_on(listener.try_clone().unwrap(), old_error.clone());
+        let output = thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                Fixture::run_with_scopes(
+                    fixture
+                        .command()
+                        .args(["search", "sample", "--author-id", THIRD, "--json"]),
+                    &fixture.root.path().join("ai.antiburn.desktop"),
+                    &[
+                        ("device-read-session-v1\n", fixture.connected_reply()),
+                        ("device-read-authors-v1\n", fixture.connected_reply()),
+                    ],
+                )
+            });
+            assert_cloud_post(first, &target);
+            let server = serve_search_page(
+                &listener,
+                json!({"q":"sample","filter":{"author":{"id":THIRD}},"page":{"size":20}}),
+                legacy,
+            );
+            assert_cloud_post(server, &target);
+            run.join().unwrap()
+        });
+        if applied {
+            assert_eq!(read_success(output)["author_filter_applied"], true);
+        } else {
+            assert_private_error(output, "author_filter_unavailable");
+        }
+    }
+    let rejected = serve_on(listener, old_error);
+    assert_private_error(
+        fixture.run(&["search", "sample", "--repo", "example/synthetic"]),
+        "invalid_query",
+    );
+    assert_cloud_post(rejected, &target);
+}
+
+#[test]
+fn list_resolves_an_exact_display_name_without_using_prefix_matches() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let directory_reply = json!({
+        "items":[{"user_id":OTHER,"display_name":"Robin Sample Jr"},{"user_id":THIRD,"display_name":"Robin Sample"}],
+        "page":{"size":100,"next_cursor":null,"previous_cursor":null,"total_count":null}
+    });
+    let first = serve_request(listener.try_clone().unwrap(), move |stream, bytes| {
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"name_prefix":"Robin Sample","page":{"size":100}})
+        );
+        stream
+            .write_all(http("200 OK", &directory_reply.to_string()).as_bytes())
+            .unwrap();
+    });
+    let output = thread::scope(|scope| {
+        let run = scope.spawn(|| {
+            Fixture::run_with_scopes(
+                fixture.command().args([
+                    "list",
+                    "--workspace",
+                    WORKSPACE,
+                    "--author-name",
+                    "Robin Sample",
+                    "--json",
+                ]),
+                &fixture.root.path().join("ai.antiburn.desktop"),
+                &[
+                    ("device-read-session-v1\n", fixture.connected_reply()),
+                    ("device-read-members-v1\n", fixture.connected_reply()),
+                ],
+            )
+        });
+        assert_cloud_post(first, &format!("{ROUTE_PREFIX}/{WORKSPACE}/members/search"));
+        let mut reply = search_page(vec![item(SESSION, "Synthetic", None)], 20, None);
+        reply["author_filter_applied"] = json!(true);
+        let server = serve_on(listener, http("200 OK", &reply.to_string()));
+        assert_cloud_request(
+            server,
+            &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions?view=flat&limit=20&author_id={THIRD}"),
+        );
+        run.join().unwrap()
+    });
+    assert_eq!(read_success(output)["items"][0]["author"]["user_id"], THIRD);
+}
+
+#[test]
+fn list_and_search_keep_exact_requested_totals_before_paging() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let mut reply = search_page(vec![item(SESSION, "Synthetic", None)], 1, Some("next"));
+    reply["index_incomplete"] = json!(true);
+    reply["summary"] = json!({
+        "status":"complete", "sessions":"5", "recorded_authors":"4",
+        "sessions_with_usage":"2", "sessions_missing_index":"1", "input_uncached":"9007199254740999",
+        "output":"0", "cache_read":null, "cache_write":null, "token_scope":"whole_publications",
+        "input_total":"9007199254741000", "output_reasoning":null
+    });
+    let search = expect_search(
+        &listener,
+        &fixture,
+        &[
+            "search",
+            "--workspace",
+            WORKSPACE,
+            "--limit",
+            "1",
+            "--summary",
+        ],
+        json!({"view":"flat","limit":1,"summary":true}),
+        reply.clone(),
+    );
+    assert_eq!(search["summary"], reply["summary"]);
+    assert_eq!(search["index_incomplete"], true);
+    let server = serve_on(listener, http("200 OK", &reply.to_string()));
+    let browse = read_success(fixture.run(&[
+        "list",
+        "--workspace",
+        WORKSPACE,
+        "--limit",
+        "1",
+        "--summary",
+    ]));
+    assert_cloud_request(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions?view=flat&limit=1&summary=true"),
+    );
+    assert_eq!(browse["summary"], reply["summary"]);
+    assert_eq!(browse["items"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn summary_text_keeps_exact_counts_and_distinguishes_unknown_from_zero() {
+    let mut reply = search_page(vec![], 20, None);
+    reply["summary"] = json!({
+        "status":"complete","sessions":"5","recorded_authors":null,
+        "sessions_with_usage":"2","sessions_with_complete_usage":"1","sessions_missing_index":"0",
+        "input_uncached":"9007199254740999","output":"0","cache_read":null,"cache_write":"17"
+    });
+    for command in ["list", "search"] {
+        let (origin, server) = serve(http("200 OK", &reply.to_string()));
+        let fixture = Fixture::new(&origin);
+        let output = fixture.run_connected(fixture.command().args([
+            command,
+            "--workspace",
+            WORKSPACE,
+            "--summary",
+        ]));
+        server.join().unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("Sessions with known usage: 2."));
+        assert!(text.contains("Sessions with complete usage: 1."));
+        assert!(text.contains(
+            "Token counts: uncached input 9007199254740999, output 0, cache read unknown, cache write 17."
+        ));
+    }
+}
+
+#[test]
+fn costs_keeps_exact_amounts_and_distinguishes_unknown_from_zero() {
+    let coverage = json!({
+        "matched_sessions":"2", "priced_sessions":"1","estimate_complete":"0",
+        "estimate_partial":"1","estimate_unknown":"1","summary_missing":"1",
+        "usage_complete":"0","usage_partial":"1","usage_unknown":"1",
+        "rates_complete":"0","rates_partial":"1","rates_unknown":"1"
+    });
+    let mut reply = json!({
+        "schema_version":1,"workspace_id":WORKSPACE,"from":"2026-01-01","until":"2026-02-01",
+        "timezone":"America/Chicago","period_partial":false,"group_by":"author","known_usd":"0",
+        "coverage":coverage,"excluded":{"pending_or_unpublished":"0","undated":"1"},
+        "buckets":[{
+            "key":THIRD,"label":"Synthetic author","url":null,"period":null,
+            "known_usd":null,"coverage":coverage
+        }],
+        "price":{"version":"example-v1","source":"https://example.test/rates",
+                 "effective_on":"2026-01-01","currency":"USD","calculation_id":"example-v1"}
+    });
+    let (origin, server) = serve(http("200 OK", &reply.to_string()));
+    let args = [
+        "costs",
+        "--workspace",
+        WORKSPACE,
+        "--group-by",
+        "author",
+        "--from",
+        "2026-01-01",
+        "--until",
+        "2026-02-01",
+        "--repo",
+        "example/widgets",
+        "--author-id",
+        THIRD,
+    ];
+    let result = read_success(Fixture::new(&origin).run(&args));
+    assert_cloud_request(
+        server,
+        &format!(
+            "{ROUTE_PREFIX}/{WORKSPACE}/costs?group_by=author&from=2026-01-01&until=2026-02-01&author_id={THIRD}&repository=example%2Fwidgets"
+        ),
+    );
+    assert_eq!(result, reply);
+    reply["known_usd"] = json!("1.000000000000000000001");
+    let (origin, server) = serve(http("200 OK", &reply.to_string()));
+    let fixture = Fixture::new(&origin);
+    let output = fixture.run_connected(fixture.command().args(args));
+    server.join().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("1.000000000000000000001 USD"));
+    assert!(text.contains("Synthetic author: unknown"));
+}
+
+#[test]
+fn costs_denial_never_falls_back_and_recommends_a_non_cost_query() {
+    let (origin, server) = serve(http(
+        "403 Forbidden",
+        r#"{"code":"costs_unavailable","message":"private-synthetic-body"}"#,
+    ));
+    let output = Fixture::new(&origin).run(&["costs", "--workspace", WORKSPACE]);
+    assert_private_error(
+        output,
+        "costs_unavailable: you cannot read Costs for this workspace; use list or search with --summary",
+    );
+    assert_cloud_request(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/costs?group_by=day"),
+    );
+}
+
+#[test]
 fn cloud_get_options_are_rejected_before_loading_the_local_profile() {
     let fixture = Fixture::new("http://127.0.0.1");
     std::fs::write(&fixture.config, "invalid config").unwrap();
     for source in [vec![], vec!["--source", "local"]] {
-        for (option, value) in [("--workspace", WORKSPACE), ("--matched-revision", REVISION)] {
+        for (option, value) in [
+            ("--workspace", WORKSPACE),
+            ("--matched-revision", REVISION),
+            ("--message-view", "original"),
+        ] {
             let output = fixture
                 .command()
                 .args(["get", SESSION, option, value])
@@ -1953,7 +2338,6 @@ fn cloud_get_options_are_rejected_before_loading_the_local_profile() {
 
 #[test]
 fn a_list_hit_selects_the_document_and_revision_used_for_a_citation() {
-    // Metadata listing is a separate client. The CLI accepts the returned identifiers.
     let list_path = format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions");
     for title in [Some("Display title"), None] {
         let list = json!({"items":[{"session_id":SESSION,"title":title,"revision":REVISION}]});
@@ -1972,7 +2356,12 @@ fn a_list_hit_selects_the_document_and_revision_used_for_a_citation() {
             "--matched-revision",
             hit["revision"].as_str().unwrap(),
         ]));
-        assert_cloud_request(server, &format!("{list_path}/{SESSION}/document"));
+        assert_cloud_request(
+            server,
+            &format!(
+                "{list_path}/{SESSION}/document?expected_revision={REVISION}&message_view=conversation"
+            ),
+        );
         assert_eq!(result["revision"], REVISION);
         assert_eq!(result["session_id"], SESSION);
         assert_eq!(result.get("title"), Some(&json!(title)));
@@ -2003,7 +2392,9 @@ fn a_document_with_only_the_legacy_display_title_cannot_supply_a_citation() {
     );
     assert_cloud_request(
         server,
-        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+        &format!(
+            "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?expected_revision={REVISION}&message_view=conversation"
+        ),
     );
 }
 
@@ -2031,9 +2422,364 @@ fn changed_revision_requires_reading_the_current_document_before_citation() {
         }
         assert_cloud_request(
             server,
-            &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document"),
+            &format!(
+                "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?expected_revision={expected}&message_view=conversation"
+            ),
         );
     }
+}
+
+#[test]
+fn tool_search_returns_a_target_for_a_revision_pinned_evidence_read() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let mut row = item(SESSION, "Synthetic tool error", None);
+    let target = json!({"kind":"part","message_id":"message:1","part_id":"part:1"});
+    let event = json!({
+        "message_id":"message:1","part_id":"part:1","tool":"example",
+        "operation":"command","outcome":"failed","event_at":"2026-01-02T12:00:00Z"
+    });
+    row["matched_event"] = event.clone();
+    let mut search_reply = search_page(vec![row], 20, None);
+    search_reply["event_coverage"] = json!({
+        "missing_index":true,"legacy_index":false,"missing_event_time":false,"unknown_outcome":true
+    });
+    search_reply["summary"] = json!({
+        "status":"complete","sessions":"1","recorded_authors":null,
+        "sessions_with_usage":"0","sessions_with_complete_usage":"0","sessions_missing_index":"0",
+        "input_uncached":null,"output":null,"cache_read":null,"cache_write":null,
+        "token_scope":"whole_publications",
+        "events":{"status":"complete","matched_events":"2","unknown_outcomes":"0"}
+    });
+    let result = expect_search(
+        &listener,
+        &fixture,
+        &[
+            "search",
+            "--source",
+            "cloud",
+            "--tool",
+            "example",
+            "--outcome",
+            "failed",
+            "--summary",
+            "--event-from",
+            "2026-01-01T00:00:00Z",
+        ],
+        json!({"view":"flat","limit":20,"tool":"example","outcome":"failed","event_from":"2026-01-01T00:00:00Z","summary":true}),
+        search_reply.clone(),
+    );
+    assert_eq!(result["event_coverage"], search_reply["event_coverage"]);
+    assert_eq!(result["summary"], search_reply["summary"]);
+    let hit = &result["sessions"][0]["cloud"];
+    assert_eq!(hit["matched_event"], event);
+    let mut reply = evidence_page();
+    reply["continuation"] = Value::Null;
+    reply["summary"] = item(SESSION, "Synthetic tool error", Some("scope/sample"));
+    reply["content"]["document"]["messages"][0]["turn_id"] = json!("turn:1");
+    reply["content"]["document"]["messages"][0]["parts"][0]["input"] =
+        json!({"format":"json_text","value":"{\"arg\":1,\"arg\":2}","validity":"valid"});
+    reply["events"] = json!({"indexed":true,"truncated":false,"items":[event]});
+    let server = serve_on(listener, http("200 OK", &reply.to_string()));
+    let evidence = read_success(fixture.run(&[
+        "get",
+        hit["session_id"].as_str().unwrap(),
+        "--source",
+        "cloud",
+        "--matched-revision",
+        hit["revision"].as_str().unwrap(),
+        "--message-id",
+        target["message_id"].as_str().unwrap(),
+        "--part-id",
+        target["part_id"].as_str().unwrap(),
+    ]));
+    assert_cloud_request(
+        server,
+        &format!(
+            "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?view=evidence&expected_revision={REVISION}&message_id=message%3A1&part_id=part%3A1&message_view=conversation"
+        ),
+    );
+    assert_eq!(evidence["continuation"], Value::Null);
+    assert_eq!(
+        evidence["content"]["document"]["messages"][0]["turn_id"],
+        "turn:1"
+    );
+    assert_eq!(evidence["events"], reply["events"]);
+    assert_eq!(evidence["content"], reply["content"]);
+    assert!(evidence["summary"].get("source_key").is_none());
+}
+
+#[test]
+fn evidence_never_returns_an_older_full_response_or_discloses_a_failed_read() {
+    let full = document(SESSION, "private-synthetic-body").to_string();
+    for (status, body, error) in [
+        ("200 OK", full.as_str(), "evidence_unavailable"),
+        ("409 Conflict", "private-synthetic-body", "revision_changed"),
+        ("404 Not Found", "private-synthetic-body", "not found"),
+        (
+            "400 Bad Request",
+            r#"{"code":"invalid_continuation","message":"private-synthetic-body"}"#,
+            "invalid_continuation",
+        ),
+    ] {
+        let (origin, server) = serve(http(status, body));
+        assert_private_error(
+            Fixture::new(&origin).run(&[
+                "get",
+                SESSION,
+                "--source",
+                "cloud",
+                "--continuation=-next+/=",
+            ]),
+            error,
+        );
+        assert_cloud_request(
+            server,
+            &format!(
+                "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?view=evidence&continuation=-next%2B%2F%3D"
+            ),
+        );
+    }
+}
+
+fn evidence_page() -> Value {
+    json!({
+        "schema_version":1, "source":"cloud","workspace_id":WORKSPACE,"session_id":SESSION,
+        "revision":REVISION,"title":"Synthetic tool error","stale":false,"message_view":"conversation",
+        "content":{"kind":"segment","document":{
+            "messages":[{"id":"message:1","role":"assistant","parts":[{"id":"part:1","type":"tool_call"}]}]
+        },"ranges":[{"path":"/messages","start":0}],"fragments":[]},
+        "events":null,"continuation":null
+    })
+}
+
+#[test]
+fn evidence_rejects_invalid_range_and_fragment_paths() {
+    for path in [
+        "",
+        "messages/0/parts/0/text",
+        "/unrecognized_section/0",
+        "/messages/first/parts/0/text",
+        "/messages/0/parts/01/text",
+        "/messages/0/parts/0/input/value/bad~2key",
+    ] {
+        for key in ["ranges", "fragments"] {
+            let mut reply = evidence_page();
+            reply["content"][key] = if key == "ranges" {
+                json!([{"path":path,"start":0}])
+            } else {
+                json!([{"path":path,"encoding":"utf8","offset_bytes":0,
+                        "data":"private-synthetic-body","complete":false}])
+            };
+            let (origin, server) = serve(http("200 OK", &reply.to_string()));
+            assert_private_error(
+                Fixture::new(&origin).run(&["get", SESSION, "--source", "cloud", "--evidence"]),
+                "invalid evidence paths",
+            );
+            assert_cloud_request(
+                server,
+                &format!(
+                    "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?view=evidence&message_view=conversation"
+                ),
+            );
+        }
+    }
+}
+
+#[test]
+fn evidence_rejects_malformed_or_unproved_selected_records() {
+    for (document, fragment_path, select_part) in [
+        (json!({}), None, false),
+        (json!({"messages":[]}), Some("/header/title"), false),
+        (json!({"messages":null}), Some("/messages/0"), false),
+        (json!({"messages":{}}), None, true),
+        (json!({"messages":[false]}), None, false),
+        (
+            json!({"messages":[{"id":true}]}),
+            Some("/messages/0"),
+            false,
+        ),
+        (
+            json!({"messages":[{"id":"other"}]}),
+            Some("/messages/0"),
+            false,
+        ),
+        (
+            json!({"messages":[{"id":"message:1"}]}),
+            Some("/messages/0/role"),
+            true,
+        ),
+        (
+            json!({"messages":[{"id":"message:1","parts":{}}]}),
+            None,
+            true,
+        ),
+        (
+            json!({"messages":[{"id":"message:1","parts":[false]}]}),
+            None,
+            true,
+        ),
+        (
+            json!({"messages":[{"id":"message:1","parts":[{"id":"other"}]}]}),
+            Some("/messages/0/parts/0"),
+            true,
+        ),
+    ] {
+        let mut reply = evidence_page();
+        reply["content"]["document"] = document;
+        if let Some(path) = fragment_path {
+            reply["content"]["fragments"] = json!([
+                {"path":path,"encoding":"json","offset_bytes":0,
+                 "data":"private-synthetic-body","complete":false}
+            ]);
+        }
+        assert_private_error(
+            read_targeted_evidence(&reply, select_part),
+            "evidence does not match the request",
+        );
+    }
+}
+
+#[test]
+fn evidence_accepts_a_selected_part_without_its_container_id() {
+    let mut reply = evidence_page();
+    reply["content"]["document"]["messages"] = json!([
+        {"parts":[{"id":"part:1","type":"text","content_state":"complete","text":"Sample note"}]}
+    ]);
+    reply["content"]["ranges"] = json!([
+        {"path":"/messages","start":6},
+        {"path":"/messages/6/parts","start":2}
+    ]);
+    reply["events"] = json!({"indexed":true,"truncated":false,"items":[]});
+    assert_eq!(read_success(read_targeted_evidence(&reply, true)), reply);
+
+    assert_private_error(
+        read_targeted_evidence(&reply, false),
+        "evidence does not match the request",
+    );
+    for (path, value) in [
+        (
+            "/content/document/messages/0/parts/0/id",
+            json!("other-part"),
+        ),
+        ("/content/document/messages/0/parts/0/id", Value::Null),
+        ("/content/ranges/1/path", json!("/messages/5/parts")),
+    ] {
+        let mut wrong = reply.clone();
+        *wrong.pointer_mut(path).unwrap() = value;
+        assert_private_error(
+            read_targeted_evidence(&wrong, true),
+            "evidence does not match the request",
+        );
+    }
+    reply["content"]["document"]["messages"][0]["id"] = json!("other-message");
+    assert_private_error(
+        read_targeted_evidence(&reply, true),
+        "evidence does not match the request",
+    );
+}
+
+#[test]
+fn evidence_accepts_partial_targets_with_fragments_at_the_selected_indices() {
+    let mut reply = evidence_page();
+    reply["content"]["document"] = json!({
+        "messages":[{"id":"message:1","turn_id":"turn:1","parts":[]}],
+        "coverage":{"source":"partial","projection":"partial","ordering":"presentation"}
+    });
+    reply["content"]["ranges"] = json!([
+        {"path":"/messages","start":4},
+        {"path":"/messages/4/parts","start":9}
+    ]);
+    reply["content"]["fragments"] = json!([
+        {"path":"/messages/4/parts/9/input/value/example~1key~0",
+         "encoding":"json","offset_bytes":0,"data":"{\"example\":","complete":false}
+    ]);
+    reply["continuation"] = json!("next+/=");
+    assert_eq!(read_success(read_targeted_evidence(&reply, true)), reply);
+
+    for path in [
+        "/messages/5/parts/9/input/value",
+        "/messages/4/parts/8/input/value",
+    ] {
+        reply["content"]["fragments"][0]["path"] = json!(path);
+        assert_private_error(
+            read_targeted_evidence(&reply, true),
+            "evidence does not match the request",
+        );
+    }
+
+    reply["content"]["document"]
+        .as_object_mut()
+        .unwrap()
+        .remove("messages");
+    reply["content"]["fragments"][0]["path"] = json!("/messages/4/parts/9");
+    reply["content"]["fragments"][0]["encoding"] = json!("utf8");
+    assert_private_error(
+        read_targeted_evidence(&reply, true),
+        "evidence does not match the request",
+    );
+
+    reply["content"]["fragments"][0]["path"] = json!("/messages/4");
+    reply["content"]["fragments"][0]["encoding"] = json!("json");
+    assert_eq!(read_success(read_targeted_evidence(&reply, true)), reply);
+}
+
+fn read_targeted_evidence(reply: &Value, select_part: bool) -> Output {
+    let (origin, server) = serve(http("200 OK", &reply.to_string()));
+    let mut args = vec![
+        "get",
+        SESSION,
+        "--source",
+        "cloud",
+        "--matched-revision",
+        REVISION,
+        "--message-id",
+        "message:1",
+    ];
+    let part = if select_part {
+        args.extend(["--part-id", "part:1"]);
+        "&part_id=part%3A1"
+    } else {
+        ""
+    };
+    let output = Fixture::new(&origin).run(&args);
+    assert_cloud_request(
+        server,
+        &format!(
+            "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?view=evidence&expected_revision={REVISION}&message_id=message%3A1{part}&message_view=conversation"
+        ),
+    );
+    output
+}
+
+#[test]
+fn evidence_preserves_fragment_offsets_and_opaque_continuation() {
+    let mut reply = evidence_page();
+    reply["message_view"] = json!("original");
+    reply["content"]["document"] = json!({});
+    reply["content"]["ranges"] = json!([]);
+    reply["content"]["fragments"] = json!([
+        {"path":"/messages/0/parts/0/text","encoding":"utf8","offset_bytes":7,"data":"café","complete":false},
+        {"path":"/messages/0/parts/1/output/0/value","encoding":"json","offset_bytes":15,"data":"\"end\"}","complete":true}
+    ]);
+    reply["continuation"] = json!("next+/=");
+    let (origin, server) = serve(http("200 OK", &reply.to_string()));
+    let result = read_success(Fixture::new(&origin).run(&[
+        "get",
+        SESSION,
+        "--source",
+        "cloud",
+        "--message-view",
+        "original",
+        "--continuation=opaque+/=",
+    ]));
+    assert_cloud_request(
+        server,
+        &format!(
+            "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?view=evidence&continuation=opaque%2B%2F%3D"
+        ),
+    );
+    assert_eq!(result, reply);
 }
 
 fn member_exchange(args: &[&str], query: Value, status: &str, response: &str) -> Output {

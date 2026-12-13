@@ -664,17 +664,59 @@ pub fn user_message_titles_from_content(content: &str) -> Vec<String> {
 ///   2. `event_msg` with `payload.type == "user_message"` → `payload.message`
 fn codex_user_message_text(value: &serde_json::Value) -> Option<String> {
     let payload = value.get("payload")?;
-    if is_user_role(payload)
-        && let Some(text) = extract_content_text(payload.get("content"))
+    if value
+        .pointer("/metadata/inherited_user_message")
+        .is_some_and(|flag| flag != false)
     {
-        return Some(text);
+        return None;
     }
-    if payload.get("type").and_then(|v| v.as_str()) == Some("user_message")
-        && let Some(msg) = payload.get("message").and_then(|v| v.as_str())
-    {
-        return Some(msg.to_string());
+    if value["type"] == "event_msg" && payload["type"] == "user_message" {
+        return payload["message"].as_str().map(str::to_owned);
     }
-    None
+    if value["type"] != "response_item" || !is_user_role(payload) {
+        return None;
+    }
+    let content = payload.get("content")?;
+    let kinds = payload.pointer("/internal_chat_message_metadata_passthrough/content_item_kinds");
+    if let Some(kinds) = kinds {
+        let content = content.as_array()?;
+        let kinds = kinds
+            .as_array()
+            .filter(|kinds| kinds.len() == content.len())?;
+        return content.iter().zip(kinds).find_map(|(part, kind)| {
+            (kind == "user.text" && part["type"] == "input_text")
+                .then(|| part["text"].as_str())
+                .flatten()
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_owned)
+        });
+    }
+    if let Some(parts) = content.as_array() {
+        return parts.iter().find_map(|part| {
+            let text = part
+                .get("text")
+                .or_else(|| part.get("input_text"))?
+                .as_str()?;
+            (!text.trim().is_empty() && !codex_setup_title(text)).then(|| text.to_owned())
+        });
+    }
+    content
+        .as_str()
+        .filter(|text| !codex_setup_title(text))
+        .map(str::to_owned)
+}
+
+/// Recognize the full Codex AGENTS.md setup envelope in untagged title input.
+pub fn codex_setup_title(text: &str) -> bool {
+    let Some((heading, body)) = text.trim().split_once("\n\n<INSTRUCTIONS>\n") else {
+        return false;
+    };
+    let instructions = "# AGENTS.md instructions";
+    (heading == instructions
+        || heading
+            .strip_prefix("# AGENTS.md instructions for ")
+            .is_some_and(|directory| !directory.is_empty() && !directory.contains('\n')))
+        && body.ends_with("\n</INSTRUCTIONS>")
 }
 
 /// Typed `data` envelope (for example Copilot CLI): extract the user prompt from
@@ -2306,6 +2348,35 @@ also not json {{{{
         assert_eq!(
             metadata.title.as_deref(),
             Some("add a session title interface")
+        );
+    }
+
+    #[test]
+    fn codex_title_skips_setup_and_inherited_text() {
+        use serde_json::json;
+
+        let setup =
+            "# AGENTS.md instructions for /work\n\n<INSTRUCTIONS>\nRun the tests.\n</INSTRUCTIONS>";
+        let part = |text| json!({"type": "input_text", "text": text});
+        let untagged = json!({"type": "response_item", "payload": {"role": "user",
+            "content": [part(setup)]}});
+        assert!(
+            parse_session_metadata_str(&untagged.to_string())
+                .title
+                .is_none()
+        );
+        let inherited = json!({"type": "event_msg", "metadata": {"inherited_user_message": true},
+            "payload": {"type": "user_message", "message": "Older request"}});
+        let mixed = json!({"type": "response_item", "payload": {"role": "user",
+            "internal_chat_message_metadata_passthrough": {
+                "content_item_kinds": ["agents_md.instructions", "user.text"]
+            },
+            "content": [part(setup), part("Add a test for AGENTS.md")]}});
+        assert_eq!(
+            parse_session_metadata_str(&format!("{untagged}\n{inherited}\n{mixed}\n"))
+                .title
+                .as_deref(),
+            Some("Add a test for AGENTS.md"),
         );
     }
 

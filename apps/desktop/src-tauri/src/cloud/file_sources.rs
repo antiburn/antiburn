@@ -7,6 +7,10 @@ pub(super) mod tree_scan;
 #[path = "file_sources/tests/root_access_tests.rs"]
 mod root_access_tests;
 
+#[cfg(all(test, unix))]
+#[path = "file_sources/tests/codex_admission_integration_tests.rs"]
+mod codex_admission_tests;
+
 pub(super) use tree_scan::TreeScan;
 
 use crate::store::cloud_capture::{SourceKind, SourceSelection};
@@ -19,8 +23,8 @@ use antiburn_local::discovery::{
     AgentExplorer,
     agents::{
         codex::{
-            CodexExplorer, CodexRolloutKind, CodexState, classify_rollout_origin,
-            codex_state_exclusions_for_root,
+            CodexExplorer, CodexRolloutKind, CodexState, CodexThreadState, classify_rollout_origin,
+            codex_home_from_rollout, codex_thread_state_for_root,
         },
         omp::OmpExplorer,
         pi::PiExplorer,
@@ -28,10 +32,10 @@ use antiburn_local::discovery::{
     source_path_access,
 };
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// List the local Codex and Pi roots. Report blocked roots separately from roots
@@ -248,23 +252,38 @@ fn paths(
     Ok(files)
 }
 
-pub(super) fn check_codex_header(payload: &serde_json::Value) -> Result<(), Error> {
-    match classify_rollout_origin(payload) {
-        CodexRolloutKind::TopLevel => Ok(()),
-        CodexRolloutKind::Subagent | CodexRolloutKind::Internal => Err(Error::SourceExcluded),
-        CodexRolloutKind::Unverified => Err(Error::EligibilityUnverified),
-    }
-}
-
-/// Read exclusions from the state database that owns this Codex root.
-/// An unreadable or unsupported database does not grant permission.
-pub(super) fn read_codex_exclusions(
-    root: &Path,
-    deadline: Option<Instant>,
-) -> Result<HashSet<String>, Error> {
-    match codex_state_exclusions_for_root(root, deadline).map_err(codex_state_error)? {
-        CodexState::Missing => Ok(HashSet::new()),
-        CodexState::Present(result) => result.map_err(codex_state_error),
+/// Apply the same rule to candidate and frozen headers. A spawned thread needs
+/// the matching edge and rollout path from its own native store.
+pub(super) fn check_codex_header(path: &Path, id: &str, payload: &str) -> Result<(), Error> {
+    let parent = match classify_rollout_origin(payload, id) {
+        CodexRolloutKind::TopLevel => None,
+        CodexRolloutKind::Spawned(parent) => Some(parent),
+        CodexRolloutKind::Guardian | CodexRolloutKind::Internal => {
+            return Err(Error::SourceExcluded);
+        }
+        CodexRolloutKind::ClientLabeled | CodexRolloutKind::Unverified => {
+            return Err(Error::EligibilityUnverified);
+        }
+    };
+    let root = codex_home_from_rollout(path)
+        .ok_or(Error::EligibilityUnverified)?
+        .join("sessions");
+    let state = codex_thread_state_for_root(
+        &root,
+        id,
+        path,
+        parent.as_deref(),
+        Instant::now() + Duration::from_millis(25),
+    )
+    .map_err(codex_state_error)?;
+    match (state, parent) {
+        (CodexState::Missing, None) => Ok(()),
+        (CodexState::Present(result), parent) => match result.map_err(codex_state_error)? {
+            CodexThreadState::Eligible => Ok(()),
+            CodexThreadState::Unrecorded if parent.is_none() => Ok(()),
+            _ => Err(Error::EligibilityUnverified),
+        },
+        (CodexState::Missing, Some(_)) => Err(Error::EligibilityUnverified),
     }
 }
 
@@ -277,25 +296,19 @@ fn codex_state_error(error: std::io::Error) -> Error {
     }
 }
 
-fn exclusions(kind: SourceKind, root: &Path) -> Result<HashSet<String>, Error> {
-    if kind == SourceKind::CodexJsonl {
-        read_codex_exclusions(root, None)
-    } else {
-        Ok(HashSet::new())
-    }
-}
-
 fn open_listed(
     kind: SourceKind,
+    root: &Path,
     path: Option<&Path>,
     id: &str,
     limits: &Limits,
-    excluded: &HashSet<String>,
 ) -> Result<Candidate, Error> {
-    if excluded.contains(id) {
-        return Err(Error::SourceExcluded);
-    }
     let path = path.ok_or(Error::SourceChanged)?;
+    if kind == SourceKind::CodexJsonl
+        && !codex_home_from_rollout(path).is_some_and(|home| home.join("sessions") == root)
+    {
+        return Err(Error::EligibilityUnverified);
+    }
     open(kind, path, id, limits)
 }
 
@@ -352,7 +365,6 @@ pub(super) fn discover_page(
     let mut partial = false;
     let mut visited = 0;
     let files = paths(kind, root, limits)?;
-    let excluded = exclusions(kind, root)?;
     for (id, path) in files.into_iter().rev() {
         if after.is_some_and(|after| id.as_str() >= after) {
             continue;
@@ -366,7 +378,7 @@ pub(super) fn discover_page(
             });
         }
         visited += 1;
-        match open_listed(kind, path.as_deref(), &id, limits, &excluded) {
+        match open_listed(kind, root, path.as_deref(), &id, limits) {
             Ok(candidate) => candidates.push(candidate),
             Err(Error::SourceExcluded) => {}
             Err(_) => partial = true,

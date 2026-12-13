@@ -28,6 +28,137 @@ fn editor_availability_preserves_access_reasons_without_capture() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_title_home_needs_a_scope_without_previous_approvals() {
+    let directory = tokio::task::spawn_blocking(tempfile::tempdir)
+        .await
+        .unwrap()
+        .unwrap();
+    let root = directory.path();
+    let queue = open_queue(root.join("sync.sqlite3")).await.unwrap();
+    let owner = PolicyOwner {
+        issuer: "https://auth.example.test".into(),
+        resource: "https://api.example.test".into(),
+        account_id: "account".into(),
+    };
+    let workspace = Workspace {
+        owner: owner.clone(),
+        id: "personal".into(),
+        membership_generation: None,
+    };
+    let scope = "codex-store".to_owned();
+    let save = |revision, folder_ids: &[&str], codex_title_homes| {
+        let mut review = FolderReview {
+            expected_revision: revision,
+            policy_revision: revision,
+            selection: Selection::default(),
+            folders: BTreeMap::new(),
+            choices: BTreeMap::new(),
+            authority: SaveAuthority {
+                workspaces: [workspace.clone()].into(),
+                ..SaveAuthority::default()
+            },
+            codex_title_homes,
+            onboarding: None,
+        };
+        for &folder_id in folder_ids {
+            let id = folder_id.to_owned();
+            review.selection.roots.push(selection::Root {
+                folder_id: id.clone(),
+                workspace_id: workspace.id.clone(),
+            });
+            review.selection.reviewed_ids.insert(id.clone());
+            review.folders.insert(
+                id.clone(),
+                SavedFolder {
+                    path: root.join(folder_id),
+                    directory_id: Some(id.clone()),
+                },
+            );
+            review.choices.insert(
+                id.clone(),
+                FolderChoice {
+                    id: id.clone(),
+                    parent: None,
+                    decision: FolderDecision::Approved {
+                        workspace: workspace.clone(),
+                        source_scopes: [scope.clone()].into(),
+                        inherited: false,
+                        routes: FolderRoutes::Full { origin: None },
+                    },
+                },
+            );
+            review.authority.folder_scopes.insert((id, scope.clone()));
+        }
+        let account = owner.clone();
+        queue.write(move |tx| review.commit(tx, &account, 1_800_000_000_000 + revision))
+    };
+
+    save(0, &["first"], BTreeMap::new()).await.unwrap().unwrap();
+    let (first_policy, _) = load(&queue, &owner).await.unwrap();
+    let home = create_codex_title_home(root.to_owned()).await;
+    let title_homes = BTreeMap::from([(scope.clone(), home)]);
+
+    save(1, &["first", "second"], title_homes.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let (policy, saved) = load(&queue, &owner).await.unwrap();
+    assert!(policy.approvals.iter().any(|entry| {
+        entry.id == first_policy.approvals[0].id && entry.folders.contains("first")
+    }));
+    assert!(
+        policy
+            .approvals
+            .iter()
+            .any(|entry| entry.folders.contains("second"))
+    );
+    assert!(saved.codex_title_homes.is_empty());
+
+    save(2, &[], BTreeMap::new()).await.unwrap().unwrap();
+    let (policy, _) = load(&queue, &owner).await.unwrap();
+    assert!(policy.approvals.is_empty());
+    save(3, &["second"], title_homes.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let (policy, saved) = load(&queue, &owner).await.unwrap();
+    assert_eq!(saved.codex_title_homes, title_homes);
+
+    let scan_revision = policy.revision;
+    let scan_can_read_title = || {
+        let account = owner.clone();
+        queue.read(move |tx| {
+            Ok::<_, anyhow::Error>(observe::codex_title_policy_is_current(
+                tx,
+                &account,
+                scan_revision,
+            ))
+        })
+    };
+    assert!(scan_can_read_title().await.unwrap());
+    save(4, &[], BTreeMap::new()).await.unwrap().unwrap();
+    assert!(!scan_can_read_title().await.unwrap());
+}
+
+#[cfg(unix)]
+async fn create_codex_title_home(
+    directory: PathBuf,
+) -> antiburn_cloud_capture::title::CodexTitleHome {
+    use antiburn_cloud_capture::title::CodexTitleHome;
+    use std::os::unix::fs::MetadataExt;
+
+    tokio::task::spawn_blocking(move || {
+        let sessions = directory.canonicalize().unwrap().join("codex/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let metadata = sessions.metadata().unwrap();
+        CodexTitleHome::admit(&sessions, (metadata.dev(), metadata.ino())).unwrap()
+    })
+    .await
+    .unwrap()
+}
+
 #[test]
 fn workspace_checks_keep_the_latest_verified_membership() {
     let owner = PolicyOwner {
@@ -132,9 +263,16 @@ async fn editor_revision_and_folder_approval_commit_together() {
         grant_id: "grant-1".into(),
         grant_expires_at: 123,
     };
+    #[cfg(unix)]
+    let title_homes = BTreeMap::from([(
+        "codex-store".to_owned(),
+        create_codex_title_home(directory.path().to_owned()).await,
+    )]);
+    #[cfg(not(unix))]
+    let title_homes = BTreeMap::new();
     let review = |path| {
         let id = "folder".to_owned();
-        let scope = "pi-store".to_owned();
+        let scope = "codex-store".to_owned();
         FolderReview {
             expected_revision: 0,
             policy_revision: 0,
@@ -173,6 +311,7 @@ async fn editor_revision_and_folder_approval_commit_together() {
                 folder_scopes: [(id, scope)].into(),
                 ..SaveAuthority::default()
             },
+            codex_title_homes: title_homes.clone(),
             onboarding: Some(binding.clone()),
         }
     };
@@ -253,6 +392,7 @@ async fn editor_revision_and_folder_approval_commit_together() {
     );
     let (policy, saved) = load(&queue, &owner).await.unwrap();
     assert_eq!(saved.revision, receipt.revision);
+    assert_eq!(saved.codex_title_homes, title_homes);
     assert!(!policy.approvals.is_empty());
     assert!(
         policy

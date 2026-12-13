@@ -113,9 +113,19 @@ A digest proves a byte binding, not the truth of a claim.
 Desktop can add the optional `antiburn.git-checkout` section just before a new
 capture. It uses the first admitted recorded working directory in path order
 and checks that it is still a local directory without aliases. The checkout
-root must also be inside a folder selected for upload. Desktop makes bounded
-local Git reads and checks the commit and checkout again before saving. If
-these checks fail, capture proceeds without the Git section.
+root must have a live folder approval for this delivery. A repository-origin
+approval can still qualify an inherited worktree for upload, but it does not
+qualify that worktree for this section.
+
+Desktop does not open Git metadata at an unapproved checkout. For an approved
+linked worktree, it checks the registration and backlink before reading shared
+config and refs. Local path exclusions apply to the working directory, its Git
+marker, and each metadata path, including paths in the common Git directory.
+
+Desktop reads only regular Git metadata files with one hard link. It does not
+follow symlinks or open Git's object store. It reads detached `HEAD` or the exact
+loose or packed branch ref, then checks the ref and checkout again before saving.
+Other ref layouts and failed checks leave the section unavailable.
 
 This observation describes the local checkout at capture time. It does not
 prove which commit, branch, or worktree the session used earlier. The recorded
@@ -124,7 +134,7 @@ collect Git state on its own.
 
 | Data field | Rule |
 | --- | --- |
-| `commit` | Required. The checked-out commit as 40 or 64 lowercase hex digits. |
+| `commit` | Required. The commit ID recorded by `HEAD` or its branch ref, as 40 or 64 lowercase hex digits. |
 | `kind` | Required. `checkout` for a regular checkout or `worktree` for a linked Git worktree. |
 | `branch` | Optional. The checked-out branch name, up to 255 UTF-8 bytes. Absent for detached HEAD. |
 | `repository` | Optional. The `owner` and `name` from a supported `github.com` address in the local `origin` configuration. Desktop does not verify the repository on GitHub. |
@@ -151,6 +161,40 @@ contains no raw remote URL, URL credentials, or local paths.
   }
 }
 ```
+
+## Desktop session title
+
+Desktop can include `antiburn.session-title.v1` for a title stored outside
+the retained Codex or Cursor CLI transcript. Use `antiburn.session-title.v1`
+as both the section key and `schema`. Use `observed_at` and one
+`local_observation` with method `session-title`. The producer is
+`antiburn-desktop`.
+
+The UTF-8 JSON `data` object has two required fields:
+
+| Field | Rule |
+| --- | --- |
+| `native_session_id` | Exact native session ID from the admitted source. It must equal `CaptureMetadata.native_session_id`. |
+| `title` | A nonempty string of at most 1024 UTF-8 bytes, or `null` for a clear proved by the title source. |
+
+The compact JSON for the entire section value, including its envelope, must
+fit in 4096 bytes. Omit the section if the title source is missing, unreadable,
+unsupported, ambiguous, or outside the approved source root. An omitted
+section does not clear a title from a prior accepted capture of the same
+source. Use `null` only when the exact source record proves the clear.
+
+Read only a provider title bound to the approved source and exact native
+session. Do not use a local display label, prompt excerpt, related session's
+title, or a title lookup from another store. Do not upload the title store or
+its other fields. The observation time describes the read, not when the
+provider recorded the title. Pending retries keep the saved section bytes.
+
+The synthetic [recorded title][title-recorded] and [clear][title-cleared]
+fixtures contain complete section values. A capture with an unavailable title
+omits the map entry.
+
+[title-recorded]: ../../fixtures/cloud/session-title/recorded.json
+[title-cleared]: ../../fixtures/cloud/session-title/cleared.json
 
 ## Session billing evidence example
 
@@ -234,8 +278,8 @@ historical truth, or provider billing semantics.
 
 Flexible JSON does not authorize reading billing accounts, extra files, or URLs.
 The host owns consent, source scope, reviewed data contracts, and minimal
-collection. Omit credentials, signed URLs, and unneeded paths. The capture library
-adds no billing collector, Git collector, network request, or extra source access.
+collection. Omit credentials, signed URLs, and unneeded paths. The envelope does
+not grant access to title companions, billing accounts, or Git repositories.
 
 ## Fingerprints and retries
 

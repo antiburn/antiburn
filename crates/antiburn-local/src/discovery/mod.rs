@@ -2267,6 +2267,17 @@ impl Explorers {
             .into_iter()
             .find(|info| info.distribution.eq_ignore_ascii_case(distro))?;
         let logs = self.discover_wsl_file_sessions_in(&info, now, now).await;
+        if *agent == AgentKind::Codex {
+            for log in logs {
+                if log.agent_type == AgentKind::Codex
+                    && let SessionSource::File(path) = &log.source
+                    && agents::codex::is_top_level_rollout(path, session_id).await
+                {
+                    return Some(log.source);
+                }
+            }
+            return None;
+        }
         logs.into_iter()
             .filter(|log| log.agent_type == *agent)
             .filter(|log| {

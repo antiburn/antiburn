@@ -74,6 +74,7 @@ pub struct DispatchGuard {
     queue: Queue,
     owner_lock: Arc<super::QueueOwner>,
     reconcile: bool,
+    status_only: bool,
 }
 
 /// The row before and after charging one recovery request. The count can
@@ -88,6 +89,18 @@ impl DispatchGuard {
     /// saved reservation, read its status, or request its cancellation.
     pub fn is_reconciliation(&self) -> bool {
         self.reconcile
+    }
+
+    /// Read an existing plan's receipt while the current route cannot send.
+    /// Keep the normal queue fence, including pause and approval checks.
+    pub(crate) fn for_saved_status(mut self) -> Self {
+        self.status_only = true;
+        self
+    }
+
+    /// A status probe can read its exact plan and cannot renew or register it.
+    pub fn is_status_only(&self) -> bool {
+        self.status_only
     }
 
     /// Validate the saved destination, selection, and current approval.
@@ -415,6 +428,7 @@ impl Queue {
             queue: self.clone(),
             owner_lock,
             reconcile,
+            status_only: false,
         }
     }
 

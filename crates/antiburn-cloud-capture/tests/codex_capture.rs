@@ -205,7 +205,8 @@ fn spawn_is_an_independent_session_without_inherited_project_permission() {
     );
 }
 
-fn reject_synthetic_spawn(payload: &serde_json::Value) -> Result<()> {
+fn reject_synthetic_spawn(_: &Path, _: &str, payload: &str) -> Result<()> {
+    let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
     if payload.pointer("/source/subagent/thread_spawn").is_some() {
         return Err(Error::SourceExcluded);
     }
@@ -262,14 +263,21 @@ fn frozen_codex_policy_uses_the_saved_identity_and_checked_header() {
         .unwrap();
 
     fs::write(&rollout, header("synthetic-spawn", &root)).unwrap();
+    let locator = SourceLocator {
+        format: CaptureSourceKind::CodexJsonl,
+        location: rollout,
+        native_session_id: "synthetic-spawn".into(),
+        native_agent_id: None,
+        source_scope_id: "synthetic-root".into(),
+    };
     assert!(matches!(
-        spool.check_saved_codex_header(&identity, reject_synthetic_spawn),
+        spool.check_saved_codex_header(&identity, &locator, reject_synthetic_spawn),
         Err(Error::SourceExcluded)
     ));
     let mut wrong = identity.clone();
     wrong.account_id = "different-account".into();
     assert!(matches!(
-        spool.check_saved_codex_header(&wrong, reject_synthetic_spawn),
+        spool.check_saved_codex_header(&wrong, &locator, reject_synthetic_spawn),
         Err(Error::IdentityMismatch)
     ));
 
@@ -278,9 +286,68 @@ fn frozen_codex_policy_uses_the_saved_identity_and_checked_header() {
     bytes[0] ^= 1;
     fs::write(chunk, bytes).unwrap();
     assert!(matches!(
-        spool.check_saved_codex_header(&identity, reject_synthetic_spawn),
+        spool.check_saved_codex_header(&identity, &locator, reject_synthetic_spawn),
         Err(Error::CorruptSpool)
     ));
+}
+
+#[test]
+fn forked_child_captures_its_owned_activity_and_keeps_the_spawn_edge() {
+    use antiburn_cloud_capture::activity::ActivityEvidence;
+
+    let (_temporary, root) = temporary();
+    let id = "synthetic-spawn";
+    let rollout = root.join("rollout-synthetic-spawn.jsonl");
+    let first = json!({"type": "session_meta", "ordinal": 0, "payload": {
+        "id": id, "cwd": root, "cli_version": "0.169.1",
+        "thread_source": "subagent", "history_mode": "paginated",
+        "subagent_history_start_ordinal": 2, "forked_from_id": "synthetic-fork",
+        "source": {"subagent": {"thread_spawn": {"parent_thread_id": "synthetic-parent", "depth": 1}}}
+    }});
+    let response = |ordinal, second| {
+        json!({"type": "response_item", "ordinal": ordinal,
+        "timestamp": format!("2026-01-01T00:00:{second:02}Z"),
+        "payload": {"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "Check the fixture."}]}})
+    };
+    let inherited = response(1, 30);
+    let owned = response(2, 10);
+    let bytes = format!("{first}\n{inherited}\n{owned}\n");
+    fs::write(&rollout, &bytes).unwrap();
+    let candidate = candidate(&rollout, id);
+    let limits = Limits::default();
+    let ActivityEvidence::Verified {
+        latest_unix_millis, ..
+    } = candidate.activity_evidence(&limits).unwrap()
+    else {
+        panic!("expected owned activity");
+    };
+    assert_eq!(latest_unix_millis, 1_767_225_610_000);
+    let spool_path = root.join("spool");
+    let mut spool = Spool::open(&spool_path, limits).unwrap();
+    let identity = identity(&candidate, "forked-child");
+    let entry = spool
+        .capture(
+            identity.clone(),
+            &candidate,
+            MetadataSections::new(),
+            &mut Reservation(|_| {}),
+        )
+        .unwrap();
+    let manifest = entry.manifest.unwrap();
+    let metadata: CaptureMetadata =
+        serde_json::from_slice(&expanded(&spool_path, &identity, &manifest.streams[1])).unwrap();
+    assert_eq!(
+        metadata.relationship,
+        Relationship::Child {
+            parent_source_id: "synthetic-root/codex/synthetic-parent".into(),
+            proof: "codex-session-meta-thread-spawn-v1".into(),
+        }
+    );
+    assert_eq!(
+        expanded(&spool_path, &identity, &manifest.streams[0]),
+        bytes.as_bytes()
+    );
 }
 
 #[test]

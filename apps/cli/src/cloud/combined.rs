@@ -2,7 +2,7 @@
 //! Cursors contain page coordinates and a checksum, never local paths or source keys.
 use std::collections::{HashMap, HashSet};
 
-use super::{receipt::ReceiptLookup, search::CloudSession};
+use super::{CloudSession, receipt::ReceiptLookup};
 use crate::{
     checks::SessionIdentity,
     config::Config,
@@ -92,10 +92,7 @@ pub(super) fn combine(
         .map_err(|_| "could not read the local search index")?;
     let mut emitted = HashSet::new();
     let (mut sessions, matched) = if complete_first_page && (!local_phase || matched.is_some()) {
-        let keys = items
-            .iter()
-            .filter_map(|row| row.source_key.as_deref())
-            .collect();
+        let keys = items.iter().filter_map(CloudSession::source_key).collect();
         let matches = local_matches(&db, &query, &workspace.to_string(), &origin, &keys)
             .map_err(|_| "could not check local upload bindings")?;
         let (rows, checksum) = pair_rows(items, &matches, &mut emitted)?;
@@ -221,16 +218,15 @@ fn pair_rows(
     emitted: &mut HashSet<SessionIdentity>,
 ) -> Result<(Vec<SessionMatch>, Option<String>), String> {
     let mut count = HashMap::new();
-    for key in rows.iter().filter_map(|row| row.source_key.clone()) {
-        *count.entry(key).or_insert(0usize) += 1;
+    for key in rows.iter().filter_map(CloudSession::source_key) {
+        *count.entry(key.to_owned()).or_insert(0usize) += 1;
     }
     let mut checksum = Sha256::new();
     let mut paired = false;
     let mut sessions = Vec::new();
     for row in rows {
         let local = row
-            .source_key
-            .as_ref()
+            .source_key()
             .filter(|key| count[*key] == 1)
             .and_then(|key| matches.get(key))
             .and_then(Option::as_ref);
@@ -242,7 +238,7 @@ fn pair_rows(
                 serde_json::to_vec(&(
                     row.session_id,
                     row.revision,
-                    &row.source_key,
+                    row.source_key(),
                     &local.identity,
                 ))
                 .map_err(|_| STALE)?,

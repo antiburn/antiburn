@@ -6,6 +6,9 @@ use crate::{Error, Limits, Result};
 use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 use std::time::Instant;
 
+const MAX_ACTIVITY_PAYLOAD_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_LARGE_JSON_DELIMITERS: usize = 32_768;
+
 impl OpenCodeSource {
     /// Read message activity using the owner and sequence keys in one snapshot.
     pub(crate) fn activity_evidence(
@@ -101,7 +104,7 @@ impl MessageScan {
         let mut data_query = db
             .prepare(&format!(
                 "SELECT CASE WHEN octet_length(data) <= ?2 THEN data END,
-                   coalesce(octet_length(data) > ?2, 0)
+                    coalesce(octet_length(data) > ?2, 0)
                  FROM main.{table} WHERE rowid = ?1"
             ))
             .map_err(sql_error)?;
@@ -125,7 +128,7 @@ impl MessageScan {
             let created = time(row.get_ref(3).map_err(sql_error)?);
             let updated = time(row.get_ref(4).map_err(sql_error)?);
             let rowid: i64 = row.get(5).map_err(sql_error)?;
-            let cell_limit = self.bytes_left.min(crate::PROJECT_RECORD_BYTES as u64);
+            let cell_limit = self.bytes_left.min(MAX_ACTIVITY_PAYLOAD_BYTES);
             let mut payload_rows = data_query
                 .query(params![rowid, cell_limit])
                 .map_err(sql_error)?;
@@ -144,43 +147,81 @@ impl MessageScan {
                 .bytes_left
                 .checked_sub(data.len() as u64)
                 .ok_or(Error::Limit)?;
-            let mut data: serde_json::Value =
-                serde_json::from_slice(data).map_err(|_| Error::InvalidSource)?;
-            let fields: &[&str] = match (table, kind) {
-                ("session_part", "tool") => &["id", "name", "state"],
-                ("session_part", _) => &["text"],
-                _ => {
-                    if let Some(parts) = data
-                        .get_mut("content")
-                        .and_then(|value| value.as_array_mut())
-                    {
-                        for part in parts.iter_mut().filter_map(|part| part.as_object_mut()) {
-                            if matches!(
-                                part.get("type").and_then(|kind| kind.as_str()),
-                                Some("text" | "reasoning" | "tool")
-                            ) {
-                                part.remove("time");
-                            }
-                        }
-                    }
-                    &["text", "content", "files"]
-                }
-            };
-            let payload = event_fields(&data, fields)?;
-            self.activity.event(
-                created
-                    .zip(updated)
-                    .map(|(created, updated)| created.max(updated)),
-                &[
-                    table.as_bytes(),
-                    key.as_bytes(),
-                    &position.to_le_bytes(),
-                    kind.as_bytes(),
-                    &payload,
-                ],
-            );
+            let large = data.len() > crate::PROJECT_RECORD_BYTES;
+            if large {
+                check_large_json(data)?;
+            }
+            let mut value = serde_json::from_slice(data).map_err(|_| Error::InvalidSource)?;
+            let names = activity_fields(&mut value, table, kind);
+            let timestamp = created
+                .zip(updated)
+                .map(|(created, updated)| created.max(updated));
+            let position = position.to_le_bytes();
+            let fields = [table.as_bytes(), key.as_bytes(), &position, kind.as_bytes()];
+            if large {
+                self.activity
+                    .event_with_json_fields(timestamp, &fields, &value, names)?;
+            } else {
+                let payload = event_fields(&value, names)?;
+                let [table, key, position, kind] = fields;
+                self.activity
+                    .event(timestamp, &[table, key, position, kind, &payload]);
+            }
         }
         Ok(())
+    }
+}
+
+/// Cap the nodes that serde_json can allocate for large payloads. String bytes
+/// are already bounded by the input size. Serde still validates the full JSON.
+fn check_large_json(data: &[u8]) -> Result<()> {
+    if data.len() as u64 > MAX_ACTIVITY_PAYLOAD_BYTES {
+        return Err(Error::Limit);
+    }
+    let mut delimiters_left = MAX_LARGE_JSON_DELIMITERS;
+    let mut inside_string = false;
+    let mut escaped = false;
+    for &byte in data {
+        if escaped {
+            escaped = false;
+        } else if byte == b'"' {
+            inside_string = !inside_string;
+        } else if inside_string {
+            escaped = byte == b'\\';
+        } else if matches!(byte, b'{' | b'[' | b',' | b':') {
+            delimiters_left = delimiters_left.checked_sub(1).ok_or(Error::Limit)?;
+        }
+    }
+    Ok(())
+}
+
+fn activity_fields(
+    data: &mut serde_json::Value,
+    table: &str,
+    kind: &str,
+) -> &'static [&'static str] {
+    match (table, kind) {
+        ("session_part", "tool") => &["id", "name", "state"],
+        ("session_part", _) => &["text"],
+        _ => {
+            if let Some(parts) = data
+                .get_mut("content")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for part in parts
+                    .iter_mut()
+                    .filter_map(serde_json::Value::as_object_mut)
+                {
+                    if matches!(
+                        part.get("type").and_then(serde_json::Value::as_str),
+                        Some("text" | "reasoning" | "tool")
+                    ) {
+                        part.remove("time");
+                    }
+                }
+            }
+            &["text", "content", "files"]
+        }
     }
 }
 

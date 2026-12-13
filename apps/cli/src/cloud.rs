@@ -7,13 +7,17 @@ use reqwest::{Client, RequestBuilder, StatusCode, Url, header::HeaderValue, redi
 use uuid::Uuid;
 
 use crate::{
+    cli::MessageView,
     config::Config,
     document::{MAX_DOCUMENT_BYTES, SessionDocument},
 };
 
 mod combined;
+pub(crate) mod costs;
 mod device;
+pub(crate) mod evidence;
 pub(crate) mod members;
+pub(crate) mod query;
 mod receipt;
 mod search;
 pub(crate) mod workspaces;
@@ -21,7 +25,8 @@ pub(crate) mod workspaces;
 /// Maximum body size for Cloud search and workspace list pages.
 const MAX_PAGE_BYTES: usize = 512 * 1024;
 
-pub(crate) use search::{CloudSession, SearchRequest, SessionFilters, search};
+pub(crate) use query::CloudSession;
+pub(crate) use search::{SearchRequest, search};
 
 /// Shown when no signed-in Cloud device is available.
 pub(crate) const SIGNED_OUT: &str =
@@ -36,6 +41,7 @@ pub(crate) const UPDATE_REQUIRED: &str =
 pub(crate) const ACCESS_DENIED: &str = "Cloud access denied";
 
 const NOT_FOUND_SESSION: &str = "Cloud session or document not found";
+const REVISION_CHANGED: &str = "revision_changed: the matched revision changed; read the current document again without --matched-revision and locate the evidence before citing it";
 
 /// Restrict Cloud requests to the service and workspace from the device connection.
 pub(crate) struct CloudClient {
@@ -50,12 +56,6 @@ impl CloudClient {
     /// Load the app's current access proof. Absence means Cloud is not available.
     pub(crate) async fn connect(config: &Config) -> Result<Option<Self>, String> {
         Self::connect_for(config, device::ReadScope::Sessions).await
-    }
-
-    pub(crate) async fn connect_author_search(config: &Config) -> Result<Self, String> {
-        Self::connect_for(config, device::ReadScope::AuthorSearch)
-            .await?
-            .ok_or_else(|| SIGNED_OUT.into())
     }
 
     async fn connect_for(
@@ -117,39 +117,93 @@ impl CloudClient {
             .header(reqwest::header::ACCEPT, "application/json")
     }
 
-    /// `GET /v1/workspaces/{workspace_id}/sessions/{session_id}/document`.
-    fn sessions_document(&self, workspace_id: Uuid, session_id: Uuid) -> RequestBuilder {
-        let mut url = self.origin.clone();
-        url.set_path(&format!(
-            "/v1/workspaces/{workspace_id}/sessions/{session_id}/document"
-        ));
-        self.authed(self.http.get(url))
+    /// A second broker read must resolve to the same signed-in account and service.
+    fn verify_connection(&self, current: &Self) -> Result<(), String> {
+        if self.origin != current.origin
+            || self.personal_workspace_id != current.personal_workspace_id
+        {
+            return Err("the Cloud connection changed; retry the command".into());
+        }
+        Ok(())
     }
 
     fn get(&self, url: Url) -> RequestBuilder {
         self.authed(self.http.get(url))
     }
+
+    fn document_url(&self, workspace_id: Uuid, session_id: Uuid) -> Url {
+        let mut url = self.origin.clone();
+        url.set_path(&format!(
+            "/v1/workspaces/{workspace_id}/sessions/{session_id}/document"
+        ));
+        url
+    }
+
+    /// Send the view on the first read. A continuation already pins the view.
+    /// Old servers reject the new query field on the first read.
+    async fn read_document_body(
+        &self,
+        url: Url,
+        message_view: Option<MessageView>,
+        max_bytes: usize,
+        endpoint: Endpoint,
+    ) -> Result<Vec<u8>, String> {
+        let Some(message_view) = message_view else {
+            return read_body(self.get(url), max_bytes, endpoint).await;
+        };
+        let request = self
+            .get(url.clone())
+            .query(&[("message_view", message_view.as_str())]);
+        let response = send(request).await?;
+        if message_view == MessageView::Original && response.status() == StatusCode::BAD_REQUEST {
+            let code = error_code(response).await;
+            if code.as_deref() == Some("invalid_query") {
+                return read_body(self.get(url), max_bytes, endpoint).await;
+            }
+            return Err(bad_document_query(endpoint, code.as_deref()).into());
+        }
+        checked_body(response, max_bytes, endpoint).await
+    }
 }
 
-/// Read one complete Cloud response for the selected UUID, with no local fallback.
+/// Read a complete public document. Never substitute local data.
 pub(crate) async fn get(
     session_id: &str,
     workspace_id: Uuid,
+    expected_revision: Option<Uuid>,
+    message_view: MessageView,
     client: CloudClient,
 ) -> Result<SessionDocument, String> {
-    let session_id = Uuid::parse_str(session_id).map_err(|_| "select a Cloud session UUID")?;
-    if session_id.is_nil() {
-        return Err("select a non-nil Cloud session UUID".into());
+    let session_id = parse_session_id(session_id)?;
+    let mut url = client.document_url(workspace_id, session_id);
+    if let Some(revision) = expected_revision {
+        url.query_pairs_mut()
+            .append_pair("expected_revision", &revision.to_string());
     }
-    let body = read_body(
-        client.sessions_document(workspace_id, session_id),
-        MAX_DOCUMENT_BYTES,
-        Endpoint::Document,
-    )
-    .await?;
+    let body = client
+        .read_document_body(
+            url,
+            Some(message_view),
+            MAX_DOCUMENT_BYTES,
+            Endpoint::Document,
+        )
+        .await?;
     let document = SessionDocument::decode_cloud(&body)?;
     document.validate_cloud(workspace_id, session_id)?;
+    message_view.validate_echo(document.message_view)?;
+    // Older services can ignore expected_revision on a full read.
+    if expected_revision.is_some() && expected_revision != document.cloud_revision() {
+        return Err(REVISION_CHANGED.into());
+    }
     Ok(document)
+}
+
+fn parse_session_id(value: &str) -> Result<Uuid, String> {
+    let id = Uuid::parse_str(value).map_err(|_| "select a Cloud session UUID")?;
+    if id.is_nil() {
+        return Err("select a non-nil Cloud session UUID".into());
+    }
+    Ok(id)
 }
 
 fn validate_origin(value: &str) -> Result<Url, String> {
@@ -173,9 +227,13 @@ fn validate_origin(value: &str) -> Result<Url, String> {
 
 enum Endpoint {
     Document,
+    Evidence,
     Search,
     Workspaces,
 }
+
+const CATALOG_UNAVAILABLE: &str =
+    "catalog_unavailable: Cloud could not confirm repository access; try again";
 
 /// Read only the expected success body. Never put response details in diagnostics.
 async fn read_body(
@@ -184,8 +242,39 @@ async fn read_body(
     endpoint: Endpoint,
 ) -> Result<Vec<u8>, String> {
     let response = send(request).await?;
+    checked_body(response, max_bytes, endpoint).await
+}
+
+fn bad_document_query(endpoint: Endpoint, code: Option<&str>) -> &'static str {
+    match (endpoint, code) {
+        (Endpoint::Evidence, Some("invalid_continuation")) => {
+            "invalid_continuation: restart the evidence read without the continuation"
+        }
+        (Endpoint::Evidence, _) => "invalid_query: Cloud rejected the evidence query",
+        _ => "Cloud rejected the request",
+    }
+}
+
+async fn checked_body(
+    response: reqwest::Response,
+    max_bytes: usize,
+    endpoint: Endpoint,
+) -> Result<Vec<u8>, String> {
     let status = response.status();
     if status != StatusCode::OK {
+        if status == StatusCode::SERVICE_UNAVAILABLE && matches!(endpoint, Endpoint::Search) {
+            return Err(
+                if error_code(response).await.as_deref() == Some("catalog_unavailable") {
+                    CATALOG_UNAVAILABLE.into()
+                } else {
+                    "service_unavailable: Cloud is unavailable; try again".into()
+                },
+            );
+        }
+        if status == StatusCode::BAD_REQUEST && matches!(endpoint, Endpoint::Evidence) {
+            let code = error_code(response).await;
+            return Err(bad_document_query(endpoint, code.as_deref()).into());
+        }
         let (code, message) = match status {
             StatusCode::BAD_REQUEST => (
                 "invalid_query",
@@ -194,12 +283,16 @@ async fn read_body(
                     _ => "Cloud rejected the request",
                 },
             ),
+            StatusCode::UNPROCESSABLE_ENTITY if matches!(endpoint, Endpoint::Search) => (
+                "invalid_query",
+                "Cloud rejected the session query; check the options and Cloud version",
+            ),
             StatusCode::UNAUTHORIZED => ("unauthenticated", SIGN_IN_GUIDANCE),
             StatusCode::FORBIDDEN => ("forbidden", ACCESS_DENIED),
             StatusCode::NOT_FOUND => (
                 "not_found",
                 match endpoint {
-                    Endpoint::Document => NOT_FOUND_SESSION,
+                    Endpoint::Document | Endpoint::Evidence => NOT_FOUND_SESSION,
                     Endpoint::Search => {
                         "Cloud workspace not found or session read access unavailable"
                     }
@@ -210,8 +303,11 @@ async fn read_body(
                 "author_ambiguous",
                 "select an exact account ID or verified email",
             ),
+            StatusCode::CONFLICT if matches!(endpoint, Endpoint::Document | Endpoint::Evidence) => {
+                return Err(REVISION_CHANGED.into());
+            }
             StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY
-                if matches!(endpoint, Endpoint::Document) =>
+                if matches!(endpoint, Endpoint::Document | Endpoint::Evidence) =>
             {
                 return Err("Cloud cannot read this document format or size".into());
             }
@@ -226,6 +322,18 @@ async fn read_body(
         });
     }
     bounded_body(response, max_bytes).await
+}
+
+/// Extract a bounded public code. Callers only print recognized codes and fixed messages.
+async fn error_code(response: reqwest::Response) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct ErrorCode {
+        code: String,
+    }
+    let bytes = bounded_body(response, 4096).await.ok()?;
+    serde_json::from_slice::<ErrorCode>(&bytes)
+        .ok()
+        .map(|error| error.code)
 }
 
 async fn send(request: RequestBuilder) -> Result<reqwest::Response, String> {

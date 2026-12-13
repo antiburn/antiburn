@@ -74,6 +74,24 @@ pub(crate) fn safe_text(value: &str) -> impl std::fmt::Display + '_ {
     })
 }
 
+/// Describe a public attachment marker without opening the attachment.
+#[cfg(feature = "cloud")]
+pub(crate) fn attachment_label<'a>(
+    filename: Option<&'a str>,
+    file_type: Option<&'a str>,
+) -> impl std::fmt::Display + 'a {
+    std::fmt::from_fn(move |output| {
+        output.write_str("Attachment")?;
+        if let Some(filename) = filename {
+            write!(output, ": {}", safe_text(filename))?;
+        }
+        if let Some(file_type) = file_type {
+            write!(output, " ({})", safe_text(file_type))?;
+        }
+        output.write_str(" [bytes unavailable]")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2624,7 +2624,7 @@ async fn duplicate_rollouts_use_the_claimed_file_and_keep_change_detection() {
         "synthetic",
         None,
         ClaimedSource {
-            path: Some(first.clone()),
+            path: Some(first),
             fingerprint: None,
             generation: 0,
             inline_claude_desktop: false,
@@ -2635,7 +2635,8 @@ async fn duplicate_rollouts_use_the_claimed_file_and_keep_change_detection() {
     )
     .await;
     assert_eq!(missing.outcome, PassOutcome::SourceMissing);
-    assert_eq!(missing.analysis.source_path.as_deref(), first.to_str());
+    assert!(missing.analysis.source_path.is_none());
+    assert!(missing.evidence.is_none());
     assert!(second.is_file());
 }
 

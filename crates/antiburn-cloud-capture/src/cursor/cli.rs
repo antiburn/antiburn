@@ -289,6 +289,44 @@ impl CliSource {
         ])
     }
 
+    /// Look up the title in the same session directory as the verified sidecar.
+    #[cfg(unix)]
+    pub(super) fn title(
+        &self,
+        limits: &Limits,
+        allowed: &dyn Fn(&Path) -> bool,
+        deadline: Instant,
+    ) -> Result<Option<serde_json::Value>> {
+        let proof = self.chat_proof(limits, deadline)?;
+        let chats = self
+            .root
+            .path
+            .ancestors()
+            .nth(3)
+            .ok_or(Error::InvalidSource)?
+            .join("chats");
+        self.root.chats.verify_path(&chats)?;
+        let session = self
+            .root
+            .chats
+            .source_dir(&proof.workspace)?
+            .source_dir(&self.id)?;
+        let directory = chats.join(&proof.workspace).join(&self.id);
+        let path = directory.join("store.db");
+        if !crate::title::database_allowed(&path, allowed) {
+            return Ok(None);
+        }
+        let title = crate::title::cursor_store_title(
+            &path,
+            &self.id,
+            session.physical_identity()?,
+            deadline,
+        )?;
+        session.verify_path(&directory)?;
+        self.chat_proof(limits, deadline)?;
+        Ok(title.filter(|_| crate::title::database_allowed(&path, allowed)))
+    }
+
     /// Check the current exact sidecar without opening the transcript.
     pub(super) fn project_evidence(
         &self,
