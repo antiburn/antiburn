@@ -114,6 +114,7 @@
 }
 .folder-sync-row {
   --folder-depth: 0;
+  --folder-sync-disclosure-size: 40px;
   position: relative;
   min-height: 44px;
   display: grid;
@@ -121,7 +122,7 @@
   gap: 12px;
   align-items: center;
   padding-block: 2px;
-  padding-inline: calc(26px + var(--folder-depth) * 22px) 8px;
+  padding-inline: calc(var(--folder-sync-disclosure-size) + var(--folder-depth) * 22px) 8px;
 }
 .folder-sync-identity {
   min-width: 0;
@@ -217,8 +218,8 @@
   inset-inline-start: calc(var(--folder-depth) * 22px);
   inset-block: 0;
   margin-block: auto;
-  width: 40px;
-  height: 40px;
+  width: var(--folder-sync-disclosure-size);
+  height: var(--folder-sync-disclosure-size);
   display: flex;
   align-items: center;
   padding-inline-start: 7px;
@@ -243,7 +244,7 @@
     --folder-indent: calc(min(var(--folder-depth), 2) * 14px);
     grid-template-columns: 20px minmax(0, 1fr);
     gap: 0 8px;
-    padding-inline-start: calc(22px + var(--folder-indent));
+    padding-inline-start: calc(var(--folder-sync-disclosure-size) + var(--folder-indent));
   }
   .folder-sync-settings .folder-sync-disclosure {
     inset-inline-start: var(--folder-indent);
