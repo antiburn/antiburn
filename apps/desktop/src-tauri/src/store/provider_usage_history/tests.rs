@@ -280,11 +280,16 @@ mod history_tests {
         let store = store();
         let reading = snapshot(ACCOUNT_A, NOW, "unknown", None, None, Some(50.0));
 
+        let saved = store
+            .save_provider_usage_snapshots(std::slice::from_ref(&reading))
+            .unwrap();
+        assert!(saved.wrote_observation);
+        assert!(saved.changed_periods.is_empty());
         assert!(
-            store
-                .record_provider_usage_snapshots(&[reading])
+            !store
+                .save_provider_usage_snapshots(&[reading])
                 .unwrap()
-                .is_empty()
+                .wrote_observation
         );
         let connection = store.lock();
         let period: Option<i64> = connection

@@ -50,6 +50,7 @@ async fn scan_at(store: &Store, home: &std::path::Path, logs: Vec<SessionLog>, e
             reports: Arc::new(Mutex::new(Vec::new())),
             now: Arc::new(AtomicI64::new(epoch)),
             cancel_after_report: false,
+            storage_app: None,
         },
         store,
         previous_records: HashMap::new(),

@@ -33,6 +33,8 @@ export interface ActivityEntryPayload {
   surface: string
   wslDistro: string | null
   remoteHostId?: string | null
+  /** Opaque identity of the local source used to qualify Cloud status. */
+  sourceRevision?: string
   title: string | null
   hasForkParent: boolean
   forkChildCount: number

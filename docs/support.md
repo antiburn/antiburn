@@ -431,20 +431,19 @@ and antiburn stops asking, reads no credential or saved reading, and has no
 plan limits to show.
 
 **Notifications are local.** antiburn shows them in its own small notification
-window and posts exactly these: an update check that found a newer version, the
-first scan failure of a run, free disk space dropping below your threshold, a
-usage milestone, the first-run menu-bar location, and the test button's own
-sample. Milestones need readings that keep moving, so they fire only while
-Settings → Usage is set to refresh; with that off they stay silent. By default,
-they fire at every 10% of a limit and compare limit used with time elapsed in
-that limit's window. Settings → Notifications offers every 5% step, plus
-select-all and clear-all controls. Every successful live reading checks for a
-crossing, and the hidden background monitor checks at most every five minutes.
+window. It notifies you before an automatic update, when free disk space drops
+below your threshold on macOS, and when usage reaches a milestone. You can
+send a test notification from Settings.
+Milestones need live readings, so they fire only while Settings → Usage is
+set to refresh. By default, they fire at every 10% of a limit and compare
+limit used with time elapsed in that limit's window. Settings → Notifications
+offers every 5% step, plus select-all and clear-all controls. Every successful
+live reading checks for a crossing, and the hidden background monitor checks
+at most every five minutes.
 When usage jumps between readings, the notification names both the crossed
 milestone and the provider's current percentage. antiburn constructs each
 notification on this machine, and nothing about it leaves the machine. The test
-and first-run location ignore the master switch because both follow a direct
-action.
+notification ignores the master switch because it follows a direct action.
 
 **Notifications respect Focus and Do Not Disturb.** Immediately before an
 automated notification appears, antiburn asks your operating system whether

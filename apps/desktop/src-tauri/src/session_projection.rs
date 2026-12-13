@@ -559,11 +559,17 @@ impl RowLoader for Store {
     /// remain absent and cause a list refresh.
     fn load(&self, keys: &[SessionKey], now: i64) -> LoadResult {
         let repositories = self.repositories()?;
-        let records = self.session_records_for_session_keys(keys)?;
+        let records = self.activity_records_for_session_keys(keys)?;
         let mut entries = HashMap::with_capacity(records.len());
-        for record in records {
+        for (record, incarnation) in records {
             let key = record.key.clone();
-            match crate::commands::activity_entry(self, &repositories, record, now) {
+            match crate::commands::activity_entry(
+                self,
+                &repositories,
+                record,
+                Some(incarnation),
+                now,
+            ) {
                 Ok(entry) => {
                     entries.insert(key, entry);
                 }

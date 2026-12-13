@@ -1,4 +1,7 @@
 //! Persisted strict fingerprint work and completion fences.
+//!
+//! Check scan ownership under the store lock. A dropped scan can leave a
+//! blocking task that finishes after a new scan starts.
 
 use super::*;
 use antiburn_local::analysis::SourceFormat;
@@ -37,11 +40,20 @@ impl Store {
             .filter(|pending| pending.fingerprint.is_none()))
     }
 
+    /// Read the snapshot for a fingerprint claim without claiming the row.
+    #[cfg(test)]
     pub(super) fn source_fingerprint_snapshot(
         &self,
         key: &SessionKey,
     ) -> Result<Option<PendingSourceFingerprint>> {
-        let connection = self.lock();
+        self.source_fingerprint_snapshot_in(&self.lock(), key)
+    }
+
+    fn source_fingerprint_snapshot_in(
+        &self,
+        connection: &Connection,
+        key: &SessionKey,
+    ) -> Result<Option<PendingSourceFingerprint>> {
         Ok(connection
             .query_row(
                 "SELECT incarnation, source_generation, source_label, admission_revision,
@@ -98,9 +110,11 @@ impl Store {
         pending: &PendingSourceFingerprint,
         fingerprint: &str,
         now: i64,
+        stopped: impl FnOnce() -> bool,
     ) -> Result<bool> {
         let mut connection = self.lock();
-        if self.destructive_write_epoch.load(Ordering::Acquire) != pending.global_fence {
+        if stopped() || self.destructive_write_epoch.load(Ordering::Acquire) != pending.global_fence
+        {
             return Ok(false);
         }
         let next_attempt = now + reconciliation_delay(pending.updated_at_epoch, now);
@@ -144,16 +158,49 @@ impl Store {
         )?)
     }
 
+    /// Clear in-flight flags at the start of a scan pass, after the prior owner
+    /// stops claiming work. Keep each session's retry schedule.
+    pub(crate) fn release_interrupted_fingerprint_claims(
+        &self,
+        is_current_owner: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        let connection = self.lock();
+        if !is_current_owner() {
+            return Ok(());
+        }
+        let has_claims = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session WHERE fingerprint_in_flight = 1)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if has_claims {
+            connection.execute(
+                "UPDATE session SET fingerprint_in_flight = 0 WHERE fingerprint_in_flight = 1",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Return snapshots only after all claims in this batch commit.
+    /// An error rolls back the batch so the scan owner can retry it.
+    /// Check the owner under the store lock so a dropped task cannot claim work
+    /// after the next scan has checked for interrupted claims.
     pub(crate) fn claim_source_fingerprints(
         &self,
         now: i64,
         excluded: &HashSet<SessionKey>,
         limit: usize,
         pass_started_at: i64,
+        stopped: impl FnOnce() -> bool,
     ) -> Result<Vec<PendingSourceFingerprint>> {
+        let mut connection = self.lock();
+        if stopped() {
+            return Ok(Vec::new());
+        }
+        let transaction = connection.transaction()?;
         let keys = {
-            let connection = self.lock();
-            let mut statement = connection.prepare(
+            let mut statement = transaction.prepare(
                 "SELECT environment_key, agent, session_id FROM session
                   WHERE fingerprint_source_path IS NOT NULL AND fingerprint_in_flight = 0
                     AND environment_key = 'native' AND agent = 'opencode' AND source_kind = 'providerDb'
@@ -182,10 +229,10 @@ impl Store {
             .filter(|key| !excluded.contains(key))
             .take(limit)
         {
-            if let Some(pending) = self.source_fingerprint_snapshot(&key)?
+            if let Some(pending) = self.source_fingerprint_snapshot_in(&transaction, &key)?
                 && pending.source_path.is_some()
             {
-                let claimed = self.lock().execute(
+                let claimed = transaction.execute(
                     "UPDATE session SET fingerprint_in_flight = 1 WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
                        AND incarnation = ?4 AND source_generation = ?5 AND admission_revision = ?6
                        AND source_fingerprint IS ?7 AND fingerprint_in_flight = 0
@@ -201,6 +248,7 @@ impl Store {
                 }
             }
         }
+        transaction.commit()?;
         Ok(work)
     }
 
@@ -209,8 +257,13 @@ impl Store {
         pending: &PendingSourceFingerprint,
         now: i64,
         cancelled: bool,
+        is_current_owner: impl FnOnce() -> bool,
     ) -> Result<()> {
-        self.lock().execute(
+        let connection = self.lock();
+        if !is_current_owner() {
+            return Ok(());
+        }
+        connection.execute(
             "UPDATE session SET fingerprint_in_flight = 0,
                     fingerprint_next_attempt_at_epoch = MAX(COALESCE(fingerprint_next_attempt_at_epoch, 0),
                         ?4 + CASE WHEN ?5 THEN 0 ELSE MIN(300, 1 << MIN(fingerprint_retry_count, 9)) END),
@@ -229,8 +282,13 @@ impl Store {
     pub(crate) fn quarantine_missing_source_fingerprint(
         &self,
         pending: &PendingSourceFingerprint,
+        is_current_owner: impl FnOnce() -> bool,
     ) -> Result<()> {
-        self.lock().execute(
+        let connection = self.lock();
+        if !is_current_owner() {
+            return Ok(());
+        }
+        connection.execute(
             "UPDATE session SET fingerprint_source_path = NULL,
                      source_fingerprint = CASE
                          WHEN admission_revision LIKE 'opencode-admission-v1:%'
@@ -259,8 +317,13 @@ impl Store {
         &self,
         pending: &PendingSourceFingerprint,
         now: i64,
+        is_current_owner: impl FnOnce() -> bool,
     ) -> Result<()> {
-        self.lock().execute(
+        let connection = self.lock();
+        if !is_current_owner() {
+            return Ok(());
+        }
+        connection.execute(
             "UPDATE session SET fingerprint_next_attempt_at_epoch = MAX(
                 COALESCE(fingerprint_next_attempt_at_epoch, 0),
                 ?4 + MIN(300, 1 << MIN(fingerprint_retry_count - 1, 9)))
@@ -280,6 +343,10 @@ impl Store {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "tests/source_fingerprint_integration_tests.rs"]
+mod integration_tests;
 
 #[cfg(test)]
 mod tests {

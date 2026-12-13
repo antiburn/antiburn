@@ -1350,7 +1350,7 @@ fn repository_refresh_publishes_only_against_the_policy_generation_it_read() {
         store
             .publish_repository_refresh(policy.generation, &[], Vec::new(),)
             .unwrap(),
-        RepositoryPolicyPublishOutcome::Superseded
+        (RepositoryPolicyPublishOutcome::Superseded, false)
     );
     let current = store.repository_policy_snapshot().unwrap();
     assert!(current.ignored_paths.contains("/home/avery/code/widgets"));
@@ -1367,7 +1367,7 @@ fn a_folder_grant_invalidates_an_in_flight_repository_refresh() {
         store
             .publish_repository_refresh(policy.generation, &[], Vec::new())
             .unwrap(),
-        RepositoryPolicyPublishOutcome::Superseded
+        (RepositoryPolicyPublishOutcome::Superseded, false)
     );
     assert!(
         store

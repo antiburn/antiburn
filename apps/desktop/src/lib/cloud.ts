@@ -6,6 +6,50 @@ import type { LocalToolsStatus } from "./ipcPayloads"
 import { desktopLocalTools } from "./localToolsIpc"
 import type { CloudFolderSyncPort } from "./cloudFolderSync"
 
+import type { LocalSessionIdentity } from "./types/session"
+
+type SessionCloudWorkspace = { kind: "personal" } | { kind: "team"; name: string | null }
+
+/** Upload activity and acceptance are independent for a session with multiple versions. */
+export interface SessionCloudSyncStatus {
+  /** Workspace access could not be verified for this read. */
+  workspaceCheckPending?: boolean
+  /** A Team copy can affect membership and needs periodic access checks. */
+  workspaceCheckRequired?: boolean
+  copy: "local" | "synced" | "unknown"
+  uploading: boolean
+  /** Active upload destination, with a verified name when available for a Team. */
+  uploadWorkspace?: SessionCloudWorkspace
+  /** Workspace kinds and Team names for accessible accepted copies. */
+  syncedWorkspaces?: SessionCloudWorkspace[]
+}
+
+/** Read Antiburn Cloud evidence in request order, or null when there is no account. */
+export function readSessionCloudSync(
+  sessions: (LocalSessionIdentity & { sourceRevision?: string })[],
+) {
+  return folderSyncCommand<SessionCloudSyncStatus[] | null>("cloud_session_sync", {
+    sessions,
+  })
+}
+
+/** Observe status invalidations without receiving Cloud source identities. */
+export async function watchSessionCloudSync(invalidate: (workspaceChanged?: boolean) => void) {
+  if (!(await cloudBuildEnabled())) return
+  const subscriptions = await Promise.allSettled([
+    listen("cloud:session-sync-changed", () => invalidate()),
+    listen("cloud:session-sync-workspaces-changed", () => invalidate(true)),
+  ])
+  const cleanup = () => {
+    for (const sub of subscriptions) if (sub.status === "fulfilled") sub.value()
+  }
+  if (subscriptions.some((sub) => sub.status === "rejected")) {
+    cleanup()
+    throw new Error("Could not watch Cloud sync status.")
+  }
+  return cleanup
+}
+
 /** Closed desktop auth states. A signed-in account still needs content consent. */
 export type CloudStatus =
   | "idle"
@@ -59,6 +103,8 @@ export interface CloudSnapshot {
   grantId?: string | null
   grantExpiresAt?: number | null
   destination?: CloudWorkspace | null
+  /** A verified sign-in scope for local receipt display, including offline. */
+  sessionReceiptScope?: { key: string; expiresAt: number; live: boolean } | null
   setupError?: string | null
   draft: CloudDraft
 }

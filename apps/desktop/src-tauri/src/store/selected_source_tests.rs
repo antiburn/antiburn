@@ -193,7 +193,7 @@ fn v2_selection_survives_session_deletion_and_restart_but_clear_resets_it() {
     assert!(allowed(&store, &v2));
     assert!(
         !store
-            .complete_source_fingerprint(&old, "stale", 1000)
+            .complete_source_fingerprint(&old, "stale", 1000, || false)
             .unwrap()
     );
     assert!(
@@ -452,7 +452,7 @@ fn fingerprint_scheduling_accepts_only_exact_native_versioned_labels() {
     }
     assert_eq!(store.next_source_fingerprint_attempt().unwrap(), Some(0));
     let work = store
-        .claim_source_fingerprints(1000, &HashSet::new(), 20, 1000)
+        .claim_source_fingerprints(1000, &HashSet::new(), 20, 1000, || false)
         .unwrap();
     assert_eq!(work.len(), 2);
     assert!(
@@ -467,7 +467,7 @@ fn fingerprint_scheduling_accepts_only_exact_native_versioned_labels() {
     for pending in work {
         assert!(
             store
-                .complete_source_fingerprint(&pending, "strict", 1000)
+                .complete_source_fingerprint(&pending, "strict", 1000, || false)
                 .unwrap()
         );
     }

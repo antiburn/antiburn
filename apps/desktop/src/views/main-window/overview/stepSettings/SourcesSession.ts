@@ -3,6 +3,7 @@ import {
   getFolderPermissions,
   listScanRoots,
   listSessionFolders,
+  onFolderPermissionsChanged,
   recheckFolderPermissions,
   refreshRepositories,
   removeScanRoot,
@@ -21,7 +22,7 @@ export type SourcesSnapshot = {
   folderError?: string | undefined
 }
 
-/** Read and update local scan choices for Settings. */
+/** Read and update local scan choices. Watch folder permissions while Settings subscribes. */
 export class SourcesSession {
   private snapshot: SourcesSnapshot = {
     permissions: { deferred: [], granted: [], supported: false },
@@ -29,34 +30,61 @@ export class SourcesSession {
     scanRoots: [],
   }
   private listeners = new Set<() => void>()
-  private readId = 0
+  private generation = 0
+  private stopPermissionUpdates: (() => void) | null = null
+  private scanSettingsReadId = 0
+  private permissionReadId = 0
 
   getSnapshot = () => this.snapshot
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener)
-    if (this.listeners.size === 1) void this.reloadScanSettings()
+    if (this.listeners.size === 1) void this.start()
     return () => {
       this.listeners.delete(listener)
-      if (this.listeners.size === 0) ++this.readId
+      if (this.listeners.size === 0) {
+        ++this.generation
+        ++this.scanSettingsReadId
+        ++this.permissionReadId
+        this.stopPermissionUpdates?.()
+        this.stopPermissionUpdates = null
+      }
     }
+  }
+
+  private async start() {
+    const generation = this.generation
+    const unlisten = await onFolderPermissionsChanged(() => {
+      if (generation === this.generation) void this.reloadPermissions()
+    }).catch(() => null)
+    if (generation !== this.generation) {
+      unlisten?.()
+      return
+    }
+    this.stopPermissionUpdates = unlisten
+    await this.reloadScanSettings()
+  }
+
+  private async reloadPermissions() {
+    const id = ++this.permissionReadId
+    const permissions = await getFolderPermissions().catch(() => null)
+    if (permissions && id === this.permissionReadId) this.update({ permissions })
   }
 
   /** Read saved scan settings and folder access without rebuilding discovery. */
   reloadScanSettings = async () => {
-    const id = ++this.readId
+    const id = ++this.scanSettingsReadId
     const previous = this.snapshot
-    const [permissions, folders, roots] = await Promise.all([
-      getFolderPermissions().catch(() => null),
+    const [folders, roots] = await Promise.all([
       listSessionFolders().catch(() => null),
       listScanRoots().catch(() => null),
+      this.reloadPermissions(),
     ])
-    if (id !== this.readId) return
+    if (id !== this.scanSettingsReadId) return
 
     const current = this.snapshot
     // Do not replace a saved change with a read that started before it.
     this.update({
-      permissions: permissions ?? current.permissions,
       excludedFolders:
         folders && current.excludedFolders === previous.excludedFolders
           ? folders.filter((folder) => !folder.enabled)

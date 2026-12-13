@@ -123,6 +123,14 @@ struct PeriodAssignment {
     detaches_existing: bool,
 }
 
+/// The result of saving provider observations.
+pub(crate) struct ProviderUsageWrite {
+    /// True when the committed transaction saved an observation.
+    pub wrote_observation: bool,
+    /// Periods whose inputs changed, including periods an observation left.
+    pub changed_periods: Vec<i64>,
+}
+
 impl Store {
     /// Persist opaque-account readings and return periods whose inputs changed.
     ///
@@ -132,8 +140,20 @@ impl Store {
         &self,
         snapshots: &[ProviderUsageSnapshot],
     ) -> Result<Vec<i64>> {
+        Ok(self
+            .save_provider_usage_snapshots(snapshots)?
+            .changed_periods)
+    }
+
+    /// Save usage observations and report whether the transaction made a write.
+    /// A saved observation can have no period when its reset time is unknown.
+    pub(crate) fn save_provider_usage_snapshots(
+        &self,
+        snapshots: &[ProviderUsageSnapshot],
+    ) -> Result<ProviderUsageWrite> {
         let mut connection = self.lock();
         let tx = connection.transaction()?;
+        let mut wrote_observation = false;
         let mut changed_periods = Vec::new();
 
         for snapshot in snapshots {
@@ -152,6 +172,7 @@ impl Store {
                 let old_period_id = existing.as_ref().and_then(|row| row.period_id);
                 let period_id = assignment.id.or(old_period_id);
                 write_observation(&tx, &reading, assignment.id, assignment.detaches_existing)?;
+                wrote_observation = true;
                 if let Some(period_id) = period_id {
                     changed_periods.push(period_id);
                 }
@@ -166,7 +187,10 @@ impl Store {
         changed_periods.sort_unstable();
         changed_periods.dedup();
         tx.commit()?;
-        Ok(changed_periods)
+        Ok(ProviderUsageWrite {
+            wrote_observation,
+            changed_periods,
+        })
     }
 
     /// Load one complete period without reconstructing a current live snapshot.

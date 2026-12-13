@@ -147,6 +147,7 @@ describe("sessionFilterCounts", () => {
 
       result: { all: 0, failing: 0, passing: 0 },
       spend: { all: 0, notable: 0, material: 0 },
+      cloudSync: { all: 0, local: 0, synced: 0 },
       agents: {},
     })
   })
@@ -257,6 +258,7 @@ describe("composable facets and contextual counts", () => {
 
       result: { all: 1, failing: 1, passing: 0 },
       spend: { all: 1, material: 1, notable: 1 },
+      cloudSync: { all: 1, local: 0, synced: 0 },
     })
     expect(
       sessionFilterCounts(sessions, hygiene, { ...filters, result: "all" }).agents,
@@ -271,6 +273,55 @@ describe("composable facets and contextual counts", () => {
     expect(counts.matching).toBe(2)
     expect(counts.result).toEqual({ all: 3, failing: 0, passing: 2 })
     expect(counts.agents).toEqual({ codex: 1, "claude-code": 1, cursor: 0 })
+  })
+})
+
+describe("Cloud sync filters", () => {
+  it("counts accepted copies and first uploads in context and omits unknowns from narrower choices", () => {
+    const make = (id: string, cloudSync: SessionListEntry["cloudSync"], extra = {}) =>
+      entry({
+        sessionId: id,
+        agent: "codex",
+        cost: { totalUsd: 2, figureLabel: "Estimated cost" },
+        ...(cloudSync ? { cloudSync } : {}),
+        ...extra,
+      })
+    const first = make("first", { copy: "local", uploading: true })
+    const again = make("again", { copy: "synced", uploading: true })
+    const unknown = make("unknown", { copy: "unknown", uploading: false })
+    const pending = make("pending", undefined)
+    const otherAgent = make("agent", again.cloudSync, { agent: "cursor" })
+    const cheap = make("cheap", again.cloudSync, { cost: null })
+    const passed = make("passed", again.cloudSync)
+    const entries = [first, again, unknown, pending, otherAgent, cheap, passed]
+    const hygiene = new Map(
+      entries.flatMap((session) => [
+        ...hygieneSnapshotFor(session, hygienePayload(1, session === passed ? 0 : 1)),
+      ]),
+    )
+    const filters = {
+      agents: ["codex"],
+      result: "failing" as const,
+      spend: "material" as const,
+    }
+    expect(sessionFilterCounts(entries, hygiene, filters).cloudSync).toEqual({
+      all: 4,
+      local: 1,
+      synced: 1,
+    })
+    expect(filterSessionEntries(entries, hygiene, filters)).toEqual([
+      first,
+      again,
+      unknown,
+      pending,
+    ])
+    expect(filterSessionEntries(entries, hygiene, { ...filters, cloudSync: "local" })).toEqual([
+      first,
+    ])
+    const synced = { ...filters, cloudSync: "synced" as const }
+    expect(filterSessionEntries(entries, hygiene, synced)).toEqual([again])
+    expect(parseSessionFilters(serializeSessionFilters(synced))).toEqual(synced)
+    expect(parseSessionFilters(serializeSessionFilters(filters))).toEqual(filters)
   })
 })
 

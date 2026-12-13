@@ -44,6 +44,7 @@
   --color-surface-card: var(--color-bg-card);
   --color-stats-edge: var(--color-stats-edge-val);
   --color-session-card: var(--color-bg-session-card);
+  --color-session-sync-pill: var(--color-bg-session-sync-pill);
   /* A translucent white pill over a chart, the same in both themes: it lifts
      a key off the bars without a card's edge. */
   --color-surface-key: var(--color-bg-key);
@@ -207,6 +208,7 @@
   --color-bg-card: hsl(0 0% 0% / 0.04);
   --color-stats-edge-val: hsl(0 0% 0% / 0.04);
   --color-bg-session-card: hsl(0 0% 0% / 0.02);
+  --color-bg-session-sync-pill: hsl(0 0% 100% / 0.45);
   --color-bg-key: hsl(0 0% 100% / 0.2);
 
   --color-bg-header: hsl(0 0% 0% / 0.025);
@@ -376,6 +378,7 @@
     --color-bg-card: hsl(0 0% 100% / 0.08);
     --color-stats-edge-val: hsl(0 0% 100% / 0.05);
     --color-bg-session-card: hsl(0 0% 100% / 0.03);
+    --color-bg-session-sync-pill: hsl(0 0% 100% / 0.072);
     --color-bg-key: hsl(0 0% 100% / 0.2);
     --color-bg-header: hsl(0 0% 100% / 0.03);
     --color-bg-input: hsl(240 1.6% 23%);
@@ -482,6 +485,7 @@
   --color-bg-row-hover: hsl(0 0% 0% / 0.04);
   --color-bg-card: hsl(0 0% 0% / 0.04);
   --color-bg-session-card: hsl(0 0% 0% / 0.02);
+  --color-bg-session-sync-pill: hsl(0 0% 100% / 0.45);
   --color-bg-key: hsl(0 0% 100% / 0.2);
   --color-bg-header: hsl(0 0% 0% / 0.025);
   --color-bg-input: hsl(0 0% 100%);
@@ -598,6 +602,7 @@
   --color-bg-row-hover: hsl(0 0% 100% / 0.04);
   --color-bg-card: hsl(0 0% 100% / 0.08);
   --color-bg-session-card: hsl(0 0% 100% / 0.03);
+  --color-bg-session-sync-pill: hsl(0 0% 100% / 0.072);
   --color-bg-key: hsl(0 0% 100% / 0.2);
   --color-bg-header: hsl(0 0% 100% / 0.03);
   --color-bg-input: hsl(240 1.6% 23%);

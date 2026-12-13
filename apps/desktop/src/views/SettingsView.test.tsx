@@ -65,7 +65,6 @@ const SETTINGS = {
   discoveryPaused: false,
   notificationsEnabled: true,
   notifyUpdateAvailable: true,
-  notifyScanFailure: true,
   nudgePlacement: "menuBar" as const,
   nudgeAutoDismissSecs: 10,
   notificationSound: true,
@@ -1408,18 +1407,17 @@ describe("SettingsView — notifications", () => {
     mockCommands()
   })
 
-  it("names every notification rather than describing a category", async () => {
+  it("names the events that trigger automatic notifications", async () => {
     mockCommands({ app_info: { ...INFO, updatesSupported: true } })
     render(<SettingsView />)
 
     fireEvent.click(screen.getByRole("tab", { name: "Notifications" }))
 
     expect(await screen.findByRole("switch", { name: "Notify me" })).toBeChecked()
-    // The update and scan kinds have no rows; the master switch's own copy
-    // names them, so allowing notifications is still informed consent.
     expect(
-      screen.getByText(/a newer version, a scan that could not finish/i),
+      screen.getByText(/before automatic updates and when usage reaches a milestone/i),
     ).toBeInTheDocument()
+    expect(screen.getByText(/on macOS.*when disk space is low/i)).toBeInTheDocument()
     const fiveHour = screen.getByRole("group", {
       name: "Five-hour milestone thresholds",
     })

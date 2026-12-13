@@ -15,6 +15,8 @@ use crate::cloud::{
     work::BlockingWork,
 };
 use antiburn_cloud_capture::{Limits, ProjectSelection, activity::ActivityEvidence};
+#[cfg(unix)]
+use antiburn_cloud_sync::policy::{PolicyOwner, PolicyStore};
 use antiburn_cloud_sync::{
     policy::{
         Activity, CoverageGap, FolderEvidence, ObservationFence, PolicySnapshot, RepositoryId,
@@ -37,7 +39,7 @@ pub(super) async fn observe(
     account: &Access,
     saved: &SavedEditor,
     policy: &PolicySnapshot,
-    source: ListedSource,
+    (source, root): (ListedSource, &Path),
     limits: Limits,
 ) -> Result<Option<SourceObservation>, CoverageGap> {
     let controller = app.state::<Controller>();
@@ -54,9 +56,17 @@ pub(super) async fn observe(
     let app = app.clone();
     let generation = account.generation;
     let owner = account.owner.clone();
+    #[cfg(unix)]
+    let policy_revision = policy.revision;
+    #[cfg(unix)]
+    let codex_title_home = saved
+        .codex_title_homes
+        .get(&source.locator.source_scope_id)
+        .cloned();
     let read = {
         let app = app.clone();
         let limits = limits.clone();
+        let root = root.to_owned();
         reads
             .run(move || {
                 let controller = app.state::<crate::cloud::Controller>();
@@ -73,17 +83,65 @@ pub(super) async fn observe(
                     if !matches_open_store(&owner, &locator, &source.candidate) {
                         return Err(None);
                     }
+                    let binding = super::super::session_sync::indexed_binding(
+                        &app.state::<crate::store::Store>(),
+                        &locator,
+                        &source.candidate,
+                        &root,
+                    )
+                    .ok()
+                    .flatten();
                     let read =
                         read_source(source, &limits, &current).map_err(|(_, activity)| activity)?;
                     if !matches_open_store(&owner, &locator, &read.candidate) {
                         return Err(Some(read.activity));
                     }
-                    Ok(read)
+                    #[cfg(unix)]
+                    let read = {
+                        let mut read = read;
+                        read.title_fingerprint = super::source_scan::observe_title(
+                            &app,
+                            &owner,
+                            &locator,
+                            &read.candidate,
+                            || {
+                                codex_title_home.as_ref().filter(|_| {
+                                    let store = app.state::<crate::store::Store>();
+                                    store.lock().transaction().is_ok_and(|tx| {
+                                        codex_title_policy_is_current(&tx, &owner, policy_revision)
+                                    })
+                                })
+                            },
+                            &limits,
+                            &current,
+                        )
+                        .and_then(|section| {
+                            antiburn_cloud_capture::title::fingerprint(
+                                &section,
+                                &locator.native_session_id,
+                            )
+                            .map(str::to_owned)
+                        });
+                        read
+                    };
+                    let binding = binding.filter(|before| {
+                        super::super::session_sync::indexed_binding(
+                            &app.state::<crate::store::Store>(),
+                            &locator,
+                            &read.candidate,
+                            &root,
+                        )
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                            == Some(before)
+                    });
+                    Ok((read, binding))
                 })())
             })
             .await
     };
-    let read = match read {
+    let (source, binding) = match read {
         Ok(Ok(read)) => read,
         Ok(Err(activity)) => {
             if let Some(activity) = activity {
@@ -103,8 +161,8 @@ pub(super) async fn observe(
             return Err(CoverageGap::SourceAccess);
         }
     };
-    make_observation(
-        (read, read_at_ms),
+    let observation = make_observation(
+        (source, read_at_ms),
         saved,
         policy,
         limits,
@@ -112,8 +170,42 @@ pub(super) async fn observe(
         fence,
         queue,
     )
-    .await
-    .map(Some)
+    .await?;
+    if let Some(binding) = binding {
+        let handle = app.clone();
+        let owner = account.owner.clone();
+        let source_id = observation.source_id.clone();
+        let source_version = observation.source_version.clone();
+        if reads
+            .run(move || {
+                super::super::session_sync::bind_observation(
+                    &handle,
+                    &owner,
+                    generation,
+                    binding,
+                    &source_id,
+                    &source_version,
+                )
+            })
+            .await
+            .is_err()
+        {
+            tracing::warn!("Could not save the session Cloud observation");
+        }
+    }
+    Ok(Some(observation))
+}
+
+/// The editor saves the home proof and its approvals in one transaction.
+/// A stale or paused scan must skip title admission.
+#[cfg(unix)]
+pub(super) fn codex_title_policy_is_current(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &PolicyOwner,
+    revision: i64,
+) -> bool {
+    PolicyStore::revision(tx, owner).is_ok_and(|current| current == revision)
+        && Queue::paused_in(tx, owner).is_ok_and(|paused| !paused)
 }
 
 /// Save the first-read boundary before measuring an export or checking CWDs.
@@ -134,6 +226,7 @@ pub(super) async fn make_observation(
         activity,
         pi_routing,
         file_generation,
+        title_fingerprint,
     } = read;
     let activity = save_read_activity(queue, &fence, activity, read_at_ms).await?;
     let mut routes = Vec::new();
@@ -238,6 +331,7 @@ pub(super) async fn make_observation(
         source_id,
         locator,
         source_version,
+        title_fingerprint,
         evidence,
         capture_folders,
         recorded_cwds: Some(recorded_cwds),

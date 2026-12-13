@@ -24,6 +24,8 @@ macro_rules! with_app_commands {
             #[cfg(feature = "cloud")]
             cloud::folder_sync::cloud_folder_sync_refresh_workspaces => "cloud_folder_sync_refresh_workspaces",
             #[cfg(feature = "cloud")]
+            cloud::session_sync::cloud_session_sync => "cloud_session_sync",
+            #[cfg(feature = "cloud")]
             cloud::folder_sync::status::cloud_folder_sync_status => "cloud_folder_sync_status",
             #[cfg(feature = "cloud")]
             cloud::folder_sync::cloud_folder_sync_inspect => "cloud_folder_sync_inspect",

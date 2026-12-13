@@ -27,7 +27,7 @@
 //!    discovery must drop any rollout whose thread id is a `child_thread_id`
 //!    or whose `threads.thread_source` is `subagent` (see
 //!    [`top_level_excluded_thread_ids`], used by `CodexExplorer::discover_recent`)
-//!    so a sub-agent never surfaces as a top-level session or uploads.
+//!    so a sub-agent stays with its parent in the local session list.
 //!
 //! Mounted WSL stores are deliberately file-only: modern rollout
 //! `parent_thread_id` / `source.subagent.thread_spawn` metadata supplies the
@@ -46,7 +46,8 @@ use rusqlite::{Connection, OpenFlags, params};
 use super::codex::{CodexState, CodexThreadState};
 
 use super::codex::{
-    all_log_dirs, find_session_file_by_id, session_title_text, state_db_paths_resolved,
+    codex_home_from_rollout, find_session_file_by_id, log_dirs_for_rollout, rollout_origin,
+    session_title_text, state_db_paths_resolved,
 };
 use crate::discovery::extract_json_string_field;
 
@@ -62,7 +63,25 @@ pub(super) async fn list_subagents(parent_transcript: &Path) -> Vec<PathBuf> {
     {
         return list_subagents_from_rollouts(parent_transcript).await;
     }
-    list_subagents_in(parent_transcript, &state_db_paths_resolved(), all_log_dirs).await
+    let Some(home) = codex_home_from_rollout(parent_transcript) else {
+        return Vec::new();
+    };
+    let parent = rollout_origin(parent_transcript).await;
+    let Some(parent_id) = parent.thread_id.filter(|_| !parent.internal) else {
+        return Vec::new();
+    };
+    let paths = list_subagents_in(parent_transcript, &[home.join("state_5.sqlite")], || {
+        log_dirs_for_rollout(parent_transcript)
+    })
+    .await;
+    let sessions = home.join("sessions");
+    let mut children = Vec::new();
+    for path in paths {
+        if native_child_matches(&path, &sessions, &parent_id).await {
+            children.push(path);
+        }
+    }
+    children
 }
 
 /// Resolve a single sub-agent's rollout by `(parent_transcript, subagent_id)`,
@@ -78,14 +97,38 @@ pub(super) async fn locate_subagent(
     {
         return locate_subagent_from_rollouts(parent_transcript, subagent_id).await;
     }
-    let dirs = all_log_dirs().await;
-    locate_subagent_in(
+    let home = codex_home_from_rollout(parent_transcript)?;
+    let parent = rollout_origin(parent_transcript).await;
+    let parent_id = parent.thread_id.filter(|_| !parent.internal)?;
+    let dirs = log_dirs_for_rollout(parent_transcript).await;
+    let path = locate_subagent_in(
         parent_transcript,
         subagent_id,
-        &state_db_paths_resolved(),
+        &[home.join("state_5.sqlite")],
         &dirs,
     )
-    .await
+    .await?;
+    if thread_id_from_rollout_path(&path).as_deref() != Some(subagent_id) {
+        return None;
+    }
+    native_child_matches(&path, &home.join("sessions"), &parent_id)
+        .await
+        .then_some(path)
+}
+
+/// The native roster also has an exact SQLite edge. A child can lack the
+/// modern header edge, but cannot declare an internal origin or another parent.
+async fn native_child_matches(path: &Path, sessions: &Path, parent_id: &str) -> bool {
+    if !path.starts_with(sessions) {
+        return false;
+    }
+    let child = rollout_origin(path).await;
+    !child.internal
+        && child.thread_id.as_deref().is_some_and(|id| id != parent_id)
+        && child
+            .parent_thread_id
+            .as_deref()
+            .is_none_or(|parent| parent == parent_id)
 }
 
 /// The Codex thread UUID that identifies a sub-agent for deep-linking, parsed
@@ -121,7 +164,7 @@ pub(super) async fn subagent_label(path: &Path) -> String {
 
 async fn list_subagents_from_rollouts(parent_transcript: &Path) -> Vec<PathBuf> {
     let parent = super::codex::rollout_origin(parent_transcript).await;
-    let Some(parent_id) = parent.thread_id else {
+    let Some(parent_id) = parent.thread_id.filter(|_| !parent.internal) else {
         return Vec::new();
     };
     let mut children = Vec::new();
@@ -135,7 +178,9 @@ async fn list_subagents_from_rollouts(parent_transcript: &Path) -> Vec<PathBuf> 
                 continue;
             }
             let origin = super::codex::rollout_origin(&path).await;
-            if origin.parent_thread_id.as_deref() == Some(parent_id.as_str()) {
+            if origin.thread_id.is_some()
+                && origin.parent_thread_id.as_deref() == Some(parent_id.as_str())
+            {
                 children.push(path);
             }
         }
@@ -166,7 +211,7 @@ async fn locate_subagent_from_rollouts(
     None
 }
 
-/// Every thread id that must be excluded from top-level discovery/upload across
+/// Every thread ID that must be excluded from top-level discovery across
 /// Codex's state DB(s). Includes regular spawned children from
 /// `thread_spawn_edges.child_thread_id` and guardian/approval-review threads
 /// that Codex marks directly as `threads.thread_source = 'subagent'` without a
@@ -452,7 +497,7 @@ pub(super) async fn top_level_excluded_thread_ids_in(db_paths: &[PathBuf]) -> Ha
 }
 
 const SPAWN_EXCLUSIONS: &str = "SELECT child_thread_id FROM thread_spawn_edges";
-const THREAD_EXCLUSIONS: &str = "SELECT id FROM threads WHERE thread_source = 'subagent'";
+const THREAD_EXCLUSIONS: &str = "SELECT id FROM threads WHERE thread_source IN ('subagent', 'guardian_review', 'memory_consolidation')";
 
 #[cfg(test)]
 fn top_level_excluded_thread_ids_for_db(path: &Path) -> std::io::Result<HashSet<String>> {
@@ -485,11 +530,47 @@ pub(super) fn scoped_codex_state_exclusions(
 pub(super) fn codex_thread_state_in_db(
     path: &Path,
     id: &str,
+    rollout: &Path,
+    expected_parent: Option<&str>,
+    deadline: Instant,
 ) -> std::io::Result<CodexState<CodexThreadState>> {
     with_scoped_state(
         path,
-        None,
+        Some(deadline),
         |snapshot, has_thread_source, has_spawn_edges| {
+            if let Some(parent) = expected_parent {
+                if !has_spawn_edges {
+                    return Ok(CodexThreadState::Excluded);
+                }
+                // The native state schema uses unique thread and child IDs.
+                // Check both records in the same snapshot, including their exact path binding.
+                let label = if has_thread_source {
+                    "t.thread_source"
+                } else {
+                    "NULL"
+                };
+                let sql = format!(
+                    "SELECT e.parent_thread_id, t.rollout_path, {label} FROM threads t
+                     JOIN thread_spawn_edges e ON e.child_thread_id = t.id WHERE t.id = ?1"
+                );
+                let mut statement = snapshot.prepare(&sql)?;
+                let mut rows = statement.query([id])?;
+                let matched = if let Some(row) = rows.next()? {
+                    let recorded_parent: String = row.get(0)?;
+                    let recorded_path: String = row.get(1)?;
+                    let source: Option<String> = row.get(2)?;
+                    recorded_parent == parent
+                        && rollout.as_os_str() == recorded_path.as_str()
+                        && matches!(source.as_deref(), None | Some("" | "subagent"))
+                } else {
+                    false
+                };
+                return Ok(if matched && rows.next()?.is_none() {
+                    CodexThreadState::Eligible
+                } else {
+                    CodexThreadState::Excluded
+                });
+            }
             if has_spawn_edges
                 && snapshot.query_row(
                     "SELECT EXISTS(SELECT 1 FROM thread_spawn_edges WHERE child_thread_id = ?1)",
@@ -500,7 +581,8 @@ pub(super) fn codex_thread_state_in_db(
                 return Ok(CodexThreadState::Excluded);
             }
             let query = if has_thread_source {
-                "SELECT max(thread_source IS 'subagent') FROM threads WHERE id = ?1"
+                "SELECT max(thread_source IN ('subagent', 'guardian_review', 'memory_consolidation'))
+                 FROM threads WHERE id = ?1"
             } else {
                 "SELECT max(0) FROM threads WHERE id = ?1"
             };
@@ -561,7 +643,23 @@ fn read_scoped_state<T>(
     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return Err(std::io::ErrorKind::TimedOut.into());
     }
-    let conn = open_state_db(path).map_err(state_read_error)?;
+    let files =
+        crate::discovery::source_fs::admit_native_database(path).map_err(state_read_error)?;
+    for (index, file) in files.iter().enumerate() {
+        match file.symlink_metadata() {
+            Ok(metadata) if trusted_state_file(&metadata) => {}
+            Err(error) if index > 0 && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err(std::io::Error::other("Invalid Codex state file")),
+        }
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(state_read_error)?;
     if let Some(deadline) = deadline {
         conn.busy_timeout(Duration::ZERO)
             .map_err(state_read_error)?;
@@ -580,6 +678,17 @@ fn read_scoped_state<T>(
     }
 
     read(&snapshot, has_thread_source, has_spawn_edges).map_err(state_read_error)
+}
+
+fn trusted_state_file(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return false;
+        }
+    }
+    metadata.is_file()
 }
 
 fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<HashSet<String>> {
@@ -858,10 +967,11 @@ mod tests {
     #[test]
     fn scoped_state_exclusions_distinguish_absent_legacy_and_unreadable_state() {
         let temporary = TempDir::new().unwrap();
-        let database = temporary.path().join("state_5.sqlite");
+        let home = temporary.path().canonicalize().unwrap();
+        let database = home.join("state_5.sqlite");
         let missing_root = top_level_excluded_thread_ids_for_db(&database).unwrap_err();
         assert_eq!(missing_root.kind(), std::io::ErrorKind::WouldBlock);
-        std::fs::create_dir(temporary.path().join("sessions")).unwrap();
+        std::fs::create_dir(home.join("sessions")).unwrap();
         assert!(
             top_level_excluded_thread_ids_for_db(&database)
                 .unwrap()
@@ -916,6 +1026,7 @@ mod tests {
         let parent = sessions.join(rollout_name(PARENT));
         let child = sessions.join(rollout_name(CHILD_A));
         let legacy = sessions.join(rollout_name(CHILD_B));
+        let guardian = sessions.join(rollout_name(GUARDIAN));
         tokio::fs::write(
             &parent,
             format!(r#"{{"type":"session_meta","payload":{{"id":"{PARENT}","source":"cli"}}}}"#),
@@ -930,13 +1041,32 @@ mod tests {
         .unwrap();
         tokio::fs::write(
             &legacy,
-            format!(r#"{{"type":"session_meta","payload":{{"id":"{CHILD_B}","source":{{"subagent":{{"legacy":true}}}}}}}}"#),
+            format!(r#"{{"type":"session_meta","payload":{{"id":"{CHILD_B}","parent_thread_id":"{PARENT}","source":{{"subagent":{{"legacy":true}}}}}}}}"#),
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            &guardian,
+            format!(
+                "{}\n{}",
+                serde_json::json!({"type": "session_meta", "payload": {
+                    "id": GUARDIAN, "parent_thread_id": PARENT, "source": {"subagent": {"other": "guardian"}}
+                }}),
+                serde_json::json!({"type": "session_meta", "payload": {
+                    "id": GUARDIAN, "source": {"subagent": {"thread_spawn": {"parent_thread_id": PARENT}}}
+                }})
+            ),
         )
         .await
         .unwrap();
 
         let children = list_subagents_from_rollouts(&parent).await;
-        assert_eq!(children, vec![child]);
-        assert!(!children.contains(&legacy));
+        assert_eq!(children, vec![child.clone()]);
+        assert_eq!(
+            locate_subagent_from_rollouts(&parent, CHILD_A).await,
+            Some(child)
+        );
+        assert_eq!(locate_subagent_from_rollouts(&parent, GUARDIAN).await, None);
+        assert_eq!(locate_subagent_from_rollouts(&parent, CHILD_B).await, None);
     }
 }

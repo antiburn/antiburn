@@ -14,7 +14,38 @@ impl Store {
                 workspace_id TEXT NOT NULL,
                 draft_json TEXT NOT NULL CHECK(length(CAST(draft_json AS BLOB)) <= 524288),
                 PRIMARY KEY (account_id, workspace_id)
-            );",
+            );
+             CREATE TABLE IF NOT EXISTS cloud_session_observation_binding (
+                issuer TEXT NOT NULL,
+                resource TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                source_version TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                source_revision TEXT NOT NULL,
+                PRIMARY KEY(issuer, resource, account_id, source_id, source_version)
+             );
+             CREATE INDEX IF NOT EXISTS cloud_session_observation_row
+                ON cloud_session_observation_binding(issuer, resource, account_id, agent, session_id, source_revision);
+             CREATE TABLE IF NOT EXISTS cloud_session_workspace_access (
+                account_id TEXT NOT NULL,
+                issuer_origin TEXT NOT NULL,
+                resource_origin TEXT NOT NULL,
+                personal_destination_id TEXT NOT NULL,
+                team_ids_json TEXT NOT NULL CHECK(length(team_ids_json) <= 65536),
+                PRIMARY KEY(account_id, issuer_origin, resource_origin, personal_destination_id)
+             );
+             CREATE TABLE IF NOT EXISTS cloud_session_workspace_names (
+                account_id TEXT NOT NULL,
+                issuer_origin TEXT NOT NULL,
+                resource_origin TEXT NOT NULL,
+                personal_destination_id TEXT NOT NULL,
+                team_names_json TEXT NOT NULL CHECK(length(team_names_json) <= 65536),
+                PRIMARY KEY(account_id, issuer_origin, resource_origin, personal_destination_id),
+                FOREIGN KEY(account_id, issuer_origin, resource_origin, personal_destination_id)
+                    REFERENCES cloud_session_workspace_access ON DELETE CASCADE
+             );",
         )?;
         Ok(())
     }

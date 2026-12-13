@@ -10,12 +10,15 @@ import { localToolsStatus } from "../../../../onboarding/__tests__/cloudAccountF
  * The Sessions step owns the activity window, monitoring, scanning, and retention.
  */
 
-const invoke = vi.hoisted(() => vi.fn())
+const { invoke, listen } = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  listen: vi.fn<
+    (name: string, handler: (event: { payload: null }) => void) => Promise<() => void>
+  >(async () => () => {}),
+}))
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri: () => true }))
-vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(async () => () => {}),
-}))
+vi.mock("@tauri-apps/api/event", () => ({ listen }))
 
 const SCAN_STATUS = {
   running: false,
@@ -327,6 +330,27 @@ describe("SessionsStepSettings scanning", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Rescan" }))
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("scan_now"))
+  })
+
+  it("clears the folder access notice when saved permissions change", async () => {
+    let deferred = [{ dir: "Documents", pathCount: 1 }]
+    const listFolders = vi.fn(() => [])
+    mockCommands({
+      get_folder_permissions: () => ({ supported: true, deferred, granted: [] }),
+      list_session_folders: listFolders,
+    })
+    render(<SessionsStepSettings />)
+    const notice = "antiburn can’t read Documents yet."
+    expect(await screen.findByText(notice)).toBeVisible()
+
+    deferred = []
+    const handler = listen.mock.calls.find(
+      ([name]) => name === "folder-permissions:changed",
+    )?.[1]
+    await act(async () => handler?.({ payload: null }))
+
+    expect(screen.queryByText(notice)).not.toBeInTheDocument()
+    expect(listFolders).toHaveBeenCalledOnce()
   })
 
   it("says so plainly while discovery is paused", async () => {

@@ -326,6 +326,7 @@ jobs:
 
       - name: Check eight Cloud worker receipts
         if: contains(format(',{0},', needs.classify.outputs.engine_workspaces), ',cloud-sync,')
+        shell: bash
         working-directory: crates/antiburn-cloud-sync
         run: >-
           cargo nextest run --locked --features cloud --no-tests=fail
@@ -468,14 +469,14 @@ jobs:
         working-directory: apps/desktop/src-tauri
         run: >-
           cargo nextest run --locked --features cloud --lib --no-tests=fail
-          -E 'test(=cloud::folder_sync::tests::editor_revision_and_folder_approval_commit_together)'
+          -E 'test(/^cloud::folder_sync::tests::/)'
 
       - name: Check Desktop Cloud receipts from reviewed folders
         if: matrix.part.name == 'shell' && runner.os != 'Windows'
         working-directory: apps/desktop/src-tauri
         run: >-
           cargo nextest run --locked --features cloud --lib --no-tests=fail
-          -E 'test(=cloud::folder_sync::receipts::reviewed_desktop_folder_reaches_eight_provider_receipts)'
+          -E 'test(/^cloud::folder_sync::receipts::/)'
 
   desktop-frontend:
     name: desktop app (frontend, ${{ matrix.name }})

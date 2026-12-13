@@ -1,0 +1,1 @@
+{"schema":"antiburn.session-title.v1","producer":{"name":"antiburn-desktop","version":"1.0.0"},"observation":{"kind":"observed_at","unix_millis":1767225601000},"evidence":[{"kind":"local_observation","method":"session-title","data_sha256":"2d0a7273a4b993e539e8901ee8c9cfbdfd59d154f106db8854480cdc8328e15f"}],"data":{"native_session_id":"synthetic-title-session","title":null}}

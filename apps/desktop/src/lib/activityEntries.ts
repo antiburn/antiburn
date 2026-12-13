@@ -46,6 +46,7 @@ export function toActivityEntry(
     surface: surfaceOf(payload),
     wslDistro: payload.wslDistro,
     remoteHostId: payload.remoteHostId,
+    sourceRevision: payload.sourceRevision,
     ...(payload.title ? { title: payload.title } : {}),
     hasForkParent: payload.hasForkParent,
     forkChildCount: payload.forkChildCount,

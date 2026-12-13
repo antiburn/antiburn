@@ -254,7 +254,8 @@ deliberate gesture changes the canonical filter state. This records intent;
 a settings write failure does not turn it into a persistence-success event.
 The closed `label` values are `agent_added`, `agent_removed`, `agents_all`,
 `result_failing`, `result_passing`, `result_all`, `spend_notable`,
-`spend_material`, `spend_all`, and `cleared_all`. Only agent add/remove may carry
+`spend_material`, `spend_all`, `cloud_sync_all`, `cloud_sync_local`,
+`cloud_sync_synced`, and `cleared_all`. Only agent add/remove may carry
 `detail`, using the existing known AgentKind vocabulary. Unknown agent slugs
 remain local and omit `detail`. The Rust boundary rejects unknown actions and
 agent values, drops agent detail for non-agent actions, and rejects extra fields.
@@ -263,9 +264,9 @@ Clear all and All agents each emit at most one event for the gesture, regardless
 of chip count. Chip removal uses its facet's reset action or `agent_removed`.
 Explicit search navigation that changes the facets records one filter gesture.
 The action compares the previous and destination facets; an unchanged agent
-selection does not override a changed result or spend action. Multi-facet
-navigation uses clear-all first, then agent changes, result changes, and spend
-changes. Agent detail identifies a single added or removed agent, never an
+selection does not override a changed result, spend, or Cloud sync action. Multi-facet
+navigation uses clear-all first, followed by agent, result, spend, and Cloud sync
+changes in that order. Agent detail identifies a single added or removed agent, never an
 unchanged selection.
 No-op reselection, automatic restoration or migration, history navigation, remounts,
 hidden-window updates, settings replies, and refreshes emit nothing. Settings

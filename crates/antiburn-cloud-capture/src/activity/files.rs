@@ -4,10 +4,12 @@ use super::{ActivityEvidence, ActivityScan, event_fields, parse_timestamp};
 use crate::discovery::ClaudeSource;
 use crate::filesystem::FileGeneration;
 use crate::header_file::{HeaderFileSource, parse_object};
+use crate::metadata::unique_json_fields;
 use crate::opencode::check_deadline;
 use crate::{CodexHeaderPolicy, Error, Limits, PROJECT_RECORD_BYTES, Result};
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::time::Instant;
@@ -18,6 +20,7 @@ struct Record<'a> {
     #[serde(rename = "type")]
     kind: Option<String>,
     timestamp: Option<Value>,
+    ordinal: Option<Value>,
     id: Option<String>,
     uuid: Option<String>,
     session_id: Option<String>,
@@ -30,6 +33,14 @@ struct Record<'a> {
     message: Option<&'a RawValue>,
     #[serde(borrow)]
     payload: Option<&'a RawValue>,
+    #[serde(borrow)]
+    metadata: Option<&'a RawValue>,
+}
+
+impl Record<'_> {
+    fn ordinal(&self) -> Option<u64> {
+        self.ordinal.as_ref()?.as_u64()
+    }
 }
 
 #[derive(Deserialize)]
@@ -38,12 +49,203 @@ struct MessageRole {
 }
 
 #[derive(Deserialize)]
-struct CodexPayload<'a> {
+struct CodexPayload {
     #[serde(rename = "type")]
     kind: Option<String>,
     role: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CodexActivityHeader<'a> {
     #[serde(borrow)]
     forked_from_id: Option<&'a RawValue>,
+    #[serde(default)]
+    attached_thread: bool,
+    thread_source: Option<String>,
+    history_mode: Option<String>,
+    #[serde(borrow)]
+    history_base: Option<&'a RawValue>,
+    // An explicit null leaves the copied history boundary unproved.
+    #[serde(default, deserialize_with = "present_start_ordinal")]
+    subagent_history_start_ordinal: Option<Option<u64>>,
+}
+
+fn present_start_ordinal<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<u64>>, D::Error> {
+    Option::<u64>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+struct CodexEventMetadata {
+    inherited_user_message: Option<Value>,
+}
+
+enum CodexActivityScope {
+    Owned,
+    Unproved,
+    SpawnTail { start: u64, next: u64 },
+    SideChat(SideChatBootstrap),
+}
+
+impl CodexActivityScope {
+    fn from_header(record: &Record<'_>, spawned: bool, id: &str) -> Result<Self> {
+        let raw = record.payload.ok_or(Error::InvalidSource)?;
+        let header =
+            parse_object::<CodexActivityHeader<'_>>(raw.get()).ok_or(Error::InvalidSource)?;
+        let fork = header.forked_from_id.is_some();
+        let valid_fork = header
+            .forked_from_id
+            .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
+            .is_some_and(|parent| parent != id && crate::contract::safe_id(&parent));
+        if header.attached_thread || header.thread_source.as_deref() == Some("tui_side_chat") {
+            let attached = header.attached_thread
+                && header.thread_source.as_deref() == Some("tui_side_chat")
+                && valid_fork;
+            return Ok(if attached {
+                Self::SideChat(SideChatBootstrap::OwnedSettings)
+            } else {
+                Self::Unproved
+            });
+        }
+        if spawned
+            && header.thread_source.as_deref() == Some("subagent")
+            && header.history_mode.as_deref() == Some("paginated")
+            && header.history_base.is_none()
+            && (!fork || valid_fork)
+            && record.ordinal() == Some(0)
+            && let Some(Some(start)) = header.subagent_history_start_ordinal
+            && start > 0
+        {
+            return Ok(Self::SpawnTail { start, next: 1 });
+        }
+        Ok(
+            if fork
+                || header.history_base.is_some()
+                || header.subagent_history_start_ordinal.is_some()
+            {
+                Self::Unproved
+            } else {
+                Self::Owned
+            },
+        )
+    }
+
+    /// Check every saved ordinal, including the copied records before the boundary.
+    /// Once the sequence breaks, later records cannot prove ownership.
+    fn includes(&mut self, record: &Record<'_>, thread: &str) -> bool {
+        match self {
+            Self::Owned => true,
+            Self::Unproved => false,
+            Self::SpawnTail { start, next } => {
+                let owned = *next >= *start;
+                let kind = record.kind.as_deref();
+                if record.ordinal() != Some(*next)
+                    || matches!(
+                        kind,
+                        None | Some("" | "history_base" | "invalid_or_unfinished_json")
+                    )
+                    || (owned && kind == Some("session_meta"))
+                {
+                    *self = Self::Unproved;
+                    return false;
+                }
+                *next += 1;
+                owned
+            }
+            Self::SideChat(bootstrap) => {
+                if bootstrap.ends_at(record, thread, [SIDE_CHAT_POLICY, SIDE_CHAT_BOUNDARY]) {
+                    *self = Self::Owned;
+                }
+                false
+            }
+        }
+    }
+}
+
+// Codex c376cf7396eff83ce4c6ac61b9553df142e7a0be writes these two complete
+// messages in this order before its first side-chat turn.
+const SIDE_CHAT_POLICY: &str = "85f60c1cbaaa657cdb2fd17ef1356e3fa90405e87e71d3f9679743b05ad348c8";
+const SIDE_CHAT_BOUNDARY: &str = "fa04c84686daa9d52d0f6703dab85bf3db3a3c4976f2fb70d84a8713e779b1d7";
+
+enum SideChatBootstrap {
+    OwnedSettings,
+    Policy,
+    Boundary,
+    Unproved,
+}
+
+impl SideChatBootstrap {
+    /// Codex writes the child's settings after the copied prefix. Only the
+    /// exact bootstrap immediately after those settings proves the owned tail.
+    fn ends_at(&mut self, record: &Record<'_>, thread: &str, digests: [&str; 2]) -> bool {
+        if matches!(self, Self::Unproved) {
+            return false;
+        }
+        let Some(payload) = record.payload.and_then(unique_json_fields) else {
+            if !matches!(self, Self::OwnedSettings) {
+                *self = Self::Unproved;
+            }
+            return false;
+        };
+        let field = |key| {
+            payload
+                .get(key)
+                .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+        };
+        let kind = field("type");
+        if record.kind.as_deref() == Some("event_msg")
+            && field("thread_id").as_deref() == Some(thread)
+        {
+            if kind.as_deref() == Some("thread_settings_applied")
+                && matches!(self, Self::OwnedSettings | Self::Policy)
+                && payload
+                    .get("thread_settings")
+                    .is_some_and(|raw| raw.get().trim_start().starts_with('{'))
+            {
+                // Codex can save the same settings again with the injected batch.
+                *self = Self::Policy;
+                return false;
+            }
+            if matches!(kind.as_deref(), Some("task_started" | "turn_started")) {
+                *self = Self::Unproved;
+            }
+        }
+        if matches!(self, Self::OwnedSettings | Self::Unproved) {
+            return false;
+        }
+        let digest = if record.kind.as_deref() == Some("response_item")
+            && kind.as_deref() == Some("message")
+        {
+            payload
+                .get("content")
+                .and_then(|raw| serde_json::from_str::<[&RawValue; 1]>(raw.get()).ok())
+                .and_then(|[part]| unique_json_fields(part))
+                .and_then(|part| {
+                    if serde_json::from_str::<String>(part.get("type")?.get())
+                        .ok()?
+                        .as_str()
+                        != "input_text"
+                    {
+                        return None;
+                    }
+                    serde_json::from_str::<String>(part.get("text")?.get()).ok()
+                })
+                .map(|text| crate::contract::hex(&Sha256::digest(text.as_bytes())))
+        } else {
+            None
+        };
+        match (&self, field("role").as_deref(), digest.as_deref()) {
+            (Self::Policy, Some("developer"), Some(digest)) if digest == digests[0] => {
+                *self = Self::Boundary;
+            }
+            (Self::Boundary, Some("user"), Some(digest)) if digest == digests[1] => {
+                return true;
+            }
+            _ => *self = Self::Unproved,
+        }
+        false
+    }
 }
 
 /// Read only the supported event fields. Reject duplicate evidence fields.
@@ -102,31 +304,42 @@ pub(super) fn codex(
     deadline: Instant,
 ) -> Result<ActivityEvidence> {
     let mut scan = ActivityScan::new("codex");
-    let mut fork = false;
+    let mut scope = CodexActivityScope::Unproved;
     scan_file(
         || source.pin(limits).map(|(file, _)| file),
         limits,
         deadline,
         |first, raw| {
+            let record = record(raw)?;
             if first {
                 let mut header = raw;
-                crate::codex::read_header(&mut header, &source.native_session_id, policy)?;
-            }
-            let record = record(raw)?;
-            let time = timestamp(record.timestamp.as_ref());
-            if first {
-                let payload: CodexPayload<'_> =
-                    parse_object(record.payload.ok_or(Error::InvalidSource)?.get())
-                        .ok_or(Error::InvalidSource)?;
-                fork = payload.forked_from_id.is_some();
+                let header = crate::codex::read_header(
+                    &mut header,
+                    &source.native_session_id,
+                    policy.map(|policy| (source.path.as_path(), policy)),
+                )?;
+                scope = CodexActivityScope::from_header(
+                    &record,
+                    header.is_spawn(&source.native_session_id),
+                    &source.native_session_id,
+                )?;
                 return Ok(());
             }
-            // Codex can replay parent items without a per-record thread ID.
-            if fork || record.kind.as_deref() != Some("response_item") {
+            if !scope.includes(&record, &source.native_session_id)
+                || record.kind.as_deref() != Some("response_item")
+            {
+                return Ok(());
+            }
+            if let Some(metadata) = record.metadata
+                && parse_object::<CodexEventMetadata>(metadata.get())
+                    .ok_or(Error::InvalidSource)?
+                    .inherited_user_message
+                    .is_some_and(|flag| flag != false)
+            {
                 return Ok(());
             }
             let raw_payload = record.payload.ok_or(Error::InvalidSource)?;
-            let payload: CodexPayload<'_> =
+            let payload: CodexPayload =
                 parse_object(raw_payload.get()).ok_or(Error::InvalidSource)?;
             let kind = payload.kind.as_deref().unwrap_or_default();
             let fields: &[&str] = match kind {
@@ -141,13 +354,63 @@ pub(super) fn codex(
                 _ => return Ok(()),
             };
             scan.event(
-                time,
+                timestamp(record.timestamp.as_ref()),
                 &[kind.as_bytes(), &payload_bytes(raw_payload, fields)?],
             );
             Ok(())
         },
     )?;
     Ok(scan.finish(None))
+}
+
+#[cfg(test)]
+#[test]
+fn side_chat_ignores_copied_bootstrap_and_starts_before_the_owned_settings() {
+    use serde_json::json;
+
+    let event = |kind, thread| {
+        json!({"type": "event_msg", "payload": {
+            "type": kind, "thread_id": thread, "thread_settings": {"model": "invented"}
+        }})
+    };
+    let message = |role, text| {
+        json!({"type": "response_item", "payload": {
+            "type": "message", "role": role, "content": [{"type": "input_text", "text": text}]
+        }})
+    };
+    let digest = |text: &str| crate::contract::hex(&Sha256::digest(text.as_bytes()));
+    let digests = [digest("invented policy"), digest("invented boundary")];
+    let policy = message("developer", "invented policy");
+    let boundary = message("user", "invented boundary");
+    let owned = event("thread_settings_applied", "side");
+    let mut bootstrap = SideChatBootstrap::OwnedSettings;
+    let advance = |bootstrap: &mut SideChatBootstrap, frame: &Value| {
+        let raw = frame.to_string();
+        bootstrap.ends_at(
+            &record(raw.as_bytes()).unwrap(),
+            "side",
+            [&digests[0], &digests[1]],
+        )
+    };
+    for copied in [
+        event("thread_settings_applied", "parent"),
+        json!({"type": "turn_context", "payload": {"thread_id": "side"}}),
+        policy.clone(),
+        boundary.clone(),
+        event("task_started", "parent"),
+        json!({"type": "event_msg", "payload": {"type": "turn_started", "turn_id": "copied"}}),
+    ] {
+        assert!(!advance(&mut bootstrap, &copied));
+    }
+    for frame in [&owned, &owned, &policy] {
+        assert!(!advance(&mut bootstrap, frame));
+    }
+    assert!(advance(&mut bootstrap, &boundary));
+
+    let mut bootstrap = SideChatBootstrap::OwnedSettings;
+    for frame in [&event("turn_started", "side"), &owned, &policy, &boundary] {
+        assert!(!advance(&mut bootstrap, frame));
+    }
 }
 
 pub(super) fn pi(

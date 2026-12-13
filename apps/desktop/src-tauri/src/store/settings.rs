@@ -209,10 +209,6 @@ pub(super) fn read_settings(connection: &Connection) -> Result<AppSettings> {
             .get("notifyUpdateAvailable")
             .map(|value| value == "true")
             .unwrap_or(defaults.notify_update_available),
-        notify_scan_failure: stored
-            .get("notifyScanFailure")
-            .map(|value| value == "true")
-            .unwrap_or(defaults.notify_scan_failure),
         nudge_placement: stored
             .get("nudgePlacement")
             .and_then(|value| NudgePlacement::parse(value))
@@ -350,10 +346,6 @@ fn write_settings(transaction: &rusqlite::Transaction<'_>, settings: &AppSetting
     put.execute(params![
         "notifyUpdateAvailable",
         bool_text(settings.notify_update_available)
-    ])?;
-    put.execute(params![
-        "notifyScanFailure",
-        bool_text(settings.notify_scan_failure)
     ])?;
     put.execute(params!["nudgePlacement", settings.nudge_placement.as_str()])?;
     put.execute(params![

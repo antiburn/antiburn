@@ -54,6 +54,19 @@ impl CursorSource {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn title(
+        &self,
+        limits: &Limits,
+        allowed: &dyn Fn(&Path) -> bool,
+        deadline: Instant,
+    ) -> Result<Option<serde_json::Value>> {
+        match &self.0 {
+            CursorProvider::Ide(_) => Ok(None),
+            CursorProvider::Cli(source) => source.title(limits, allowed, deadline),
+        }
+    }
+
     /// Identify the native store layout without reading its payload.
     pub(crate) fn kind(&self) -> CaptureSourceKind {
         match &self.0 {

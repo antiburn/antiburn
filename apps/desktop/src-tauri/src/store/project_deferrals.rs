@@ -43,20 +43,21 @@ impl ProjectDeferrals {
             .and_then(|value| serde_json::from_str(&value).ok()))
     }
 
-    pub(super) fn write(&self, connection: &Connection) -> Result<()> {
-        connection.execute(
+    /// Save the observations and summary. Return true if either row changed.
+    pub(super) fn write(&self, connection: &Connection) -> Result<bool> {
+        let observations_changed = connection.execute(
             "INSERT INTO setting (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value
                WHERE setting.value <> excluded.value",
             params![OWNED_DEFERRALS_KEY, serde_json::to_string(self)?],
-        )?;
-        write_deferred_permission_dirs_in(connection, &self.summaries())?;
-        Ok(())
+        )? != 0;
+        let summary_changed = write_deferred_permission_dirs_in(connection, &self.summaries())?;
+        Ok(observations_changed || summary_changed)
     }
 
     pub(super) fn update_sessions(
         &mut self,
-        changes: HashMap<SessionKey, (Incarnation, Option<DeferredProtectedPath>)>,
+        changes: &HashMap<SessionKey, (Incarnation, Option<DeferredProtectedPath>)>,
     ) -> bool {
         let previous_count = self.sessions.len();
         self.sessions.retain(|entry| {
@@ -65,13 +66,13 @@ impl ProjectDeferrals {
                 .is_some_and(|(incarnation, _)| incarnation.0 == entry.incarnation)
         });
         let mut additions: Vec<_> = changes
-            .into_iter()
+            .iter()
+            .filter(|(key, _)| key.environment_key == "native")
             .filter_map(|(key, (incarnation, path))| {
-                let path = path?;
-                (key.environment_key == "native").then_some(SessionDeferral {
-                    key,
+                path.as_ref().map(|path| SessionDeferral {
+                    key: key.clone(),
                     incarnation: incarnation.0,
-                    path,
+                    path: path.clone(),
                 })
             })
             .collect();

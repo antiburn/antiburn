@@ -117,6 +117,8 @@ SessionFilterControl {
     AllAgents => "all_agents", AgentOption => "agent_option",
     ResultAll => "result_all", ResultPassing => "result_passing", ResultFailing => "result_failing",
     SpendAll => "spend_all", SpendNotable => "spend_notable", SpendMaterial => "spend_material",
+    CloudSyncAll => "cloud_sync_all", CloudSyncLocal => "cloud_sync_local",
+    CloudSyncSynced => "cloud_sync_synced", RemoveCloudSyncChip => "remove_cloud_sync_chip",
     RemoveAgentChip => "remove_agent_chip", RemoveResultChip => "remove_result_chip",
     RemoveSpendChip => "remove_spend_chip", ClearFilters => "clear_filters",
     ChangeTimeRange => "change_time_range", FindOlderMatches => "find_older_matches",

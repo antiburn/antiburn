@@ -790,7 +790,7 @@ pub(crate) fn recent_activity_entries(
     let repositories = store.repositories()?;
     sessions
         .into_iter()
-        .map(|session| activity_entry(store, &repositories, session, now))
+        .map(|session| activity_entry(store, &repositories, session, None, now))
         .collect()
 }
 
@@ -803,6 +803,7 @@ pub(crate) fn activity_entry(
     store: &Store,
     repositories: &[RepositoryRecord],
     session: SessionRecord,
+    _source_incarnation: Option<i64>,
     now: i64,
 ) -> anyhow::Result<ActivityEntry> {
     let analysis = store.analysis(&session.key)?;
@@ -841,6 +842,10 @@ pub(crate) fn activity_entry(
         surface: session.surface.clone(),
         wsl_distro: session.wsl_distro.clone(),
         remote_host_id: session.key.remote_host_id().map(str::to_owned),
+        #[cfg(feature = "cloud")]
+        source_revision: _source_incarnation.and_then(|incarnation| {
+            crate::cloud::session_sync::activity_source_revision(&session, incarnation)
+        }),
         title: session.title.clone(),
         has_fork_parent: session.fork_parent_session_id.is_some(),
         fork_child_count: store.fork_children(&session.key)?.len() as u32,
@@ -2294,7 +2299,9 @@ pub const BURN_CHECK_SNOOZES_CHANGED_EVENT: &str = "checks:snoozes-changed";
 /// Re-derive the repository list from what is on disk right now.
 #[tauri::command]
 pub async fn refresh_repositories(app: tauri::AppHandle) -> CommandResult<Vec<RepositoryItem>> {
-    repositories::refresh(&app).await.map_err(fail)?;
+    repositories::refresh(&app, repositories::RepositoryRefreshTrigger::Manual)
+        .await
+        .map_err(fail)?;
     list_repositories(app).await
 }
 

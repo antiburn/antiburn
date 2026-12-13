@@ -13,6 +13,7 @@ const COUNTS: SessionFilterCounts = {
   agents: { codex: 2, "claude-code": 1, "future-agent": 0 },
   result: { all: 6, failing: 3, passing: 2 },
   spend: { all: 5, notable: 3, material: 4 },
+  cloudSync: { all: 5, local: 3, synced: 1 },
 }
 
 function props(overrides: Partial<SessionFiltersHeaderProps> = {}): SessionFiltersHeaderProps {
@@ -31,7 +32,7 @@ function props(overrides: Partial<SessionFiltersHeaderProps> = {}): SessionFilte
   }
 }
 
-function StatefulHeader({ initial }: { initial: SessionFilters }) {
+function StatefulHeader({ initial, cloud }: { initial: SessionFilters; cloud?: boolean }) {
   const [filters, setFilters] = useState(initial)
   return (
     <SessionFiltersHeader
@@ -49,6 +50,17 @@ function StatefulHeader({ initial }: { initial: SessionFilters }) {
       onResetAgents={() => setFilters((current) => ({ ...current, agents: [] }))}
       onResultChange={(result) => setFilters((current) => ({ ...current, result }))}
       onSpendChange={(spend) => setFilters((current) => ({ ...current, spend }))}
+      {...(cloud
+        ? {
+            onCloudSyncChange: (value) =>
+              setFilters(({ agents, result, spend }) => ({
+                agents,
+                result,
+                spend,
+                ...(value === "all" ? {} : { cloudSync: value }),
+              })),
+          }
+        : {})}
       onClear={() => setFilters({ agents: [], result: "all", spend: "all" })}
       highCostThresholdUsd={7.25}
       days={7}
@@ -97,6 +109,46 @@ describe("SessionFiltersHeader", () => {
     const announcement = screen.getByText("12 total sessions, 3 matching")
     rerender(<SessionFiltersHeader {...props({ counts: { ...COUNTS, matching: 0 } })} />)
     expect(announcement).toHaveTextContent("12 total sessions, 0 matching")
+  })
+
+  it("selects one Cloud sync choice and keeps the filter menu open", async () => {
+    render(
+      <StatefulHeader
+        cloud
+        initial={{ agents: [], result: "all", spend: "all", cloudSync: "local" }}
+      />,
+    )
+    openFilters()
+    const local = await screen.findByRole("menuitemradio", { name: /Local only/ })
+    const synced = screen.getByRole("menuitemradio", { name: /Synced/ })
+    const radios = screen.getAllByRole("menuitemradio")
+    expect(radios.indexOf(synced)).toBeLessThan(
+      radios.indexOf(screen.getByRole("menuitemradio", { name: /All costs/ })),
+    )
+    expect(local.querySelector("svg.lucide-laptop")).toHaveAttribute("aria-hidden", "true")
+    expect(synced.querySelector("svg.lucide-cloud-check")).toHaveAttribute(
+      "aria-hidden",
+      "true",
+    )
+    expect(local).toHaveAttribute("aria-checked", "true")
+    fireEvent.click(synced)
+    expect(screen.getByRole("menuitemradio", { name: /Synced/ })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    )
+    expect(screen.getByRole("menuitemradio", { name: /Local only/ })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    )
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" })
+    const chip = await screen.findByRole("button", { name: "Remove Synced filter" })
+    fireEvent.click(chip)
+    expect(chip).not.toBeInTheDocument()
+    openFilters()
+    expect(await screen.findByRole("menuitemradio", { name: /All sessions/ })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    )
   })
 
   it.each([

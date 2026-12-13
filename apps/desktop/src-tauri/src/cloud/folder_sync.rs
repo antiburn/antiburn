@@ -123,7 +123,7 @@ impl Host {
         }
     }
 
-    async fn queue(&self) -> Result<&Queue, String> {
+    pub(super) async fn queue(&self) -> Result<&Queue, String> {
         self.queue
             .get_or_try_init(|| async {
                 open_queue(crate::store::database_path(&self.directory))
@@ -137,6 +137,7 @@ impl Host {
         self.wake.notify_one();
         let _ = app.emit(EVENT_CHANGED, ());
         status::notify(app);
+        super::session_sync::notify(app);
     }
 
     async fn roots(&self, app: &AppHandle) -> &FolderRoots {
@@ -144,6 +145,26 @@ impl Host {
             .get_or_init(|| FolderRoots::from_desktop(app))
             .await
     }
+}
+
+/// Snapshot worker activity for the exact account and service under review.
+pub(super) fn session_transfers(
+    host: &Host,
+    generation: u64,
+    owner: &PolicyOwner,
+) -> BTreeSet<String> {
+    host.uploads
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .values()
+        .filter(|upload| {
+            upload.generation == generation
+                && upload.service.issuer == owner.issuer
+                && upload.service.resource == owner.resource
+                && upload.account_id == owner.account_id
+        })
+        .map(|upload| upload.capture_id.clone())
+        .collect()
 }
 
 /// Start the one device-local suggestion task after Desktop registers the
@@ -240,7 +261,14 @@ async fn open_queue(path: PathBuf) -> anyhow::Result<Queue> {
                 ) STRICT;
                 CREATE TABLE IF NOT EXISTS cloud_codex_state_seen (
                     scope TEXT PRIMARY KEY NOT NULL
-                ) STRICT;",
+                ) STRICT;
+                CREATE INDEX IF NOT EXISTS cloud_session_receipt_locator
+                  ON sync_deliveries (
+                    issuer, resource, account_id,
+                    json_extract(CAST(selection AS TEXT), '$.locator.format'),
+                    COALESCE('agent-' || json_extract(CAST(selection AS TEXT), '$.locator.native_agent_id'),
+                             json_extract(CAST(selection AS TEXT), '$.locator.native_session_id'))
+                  ) WHERE state = 'accepted' AND receipt IS NOT NULL;",
             )?;
             Ok::<_, anyhow::Error>(())
         })
@@ -471,7 +499,8 @@ async fn access(app: &AppHandle, binding: Binding, allow_cached: bool) -> Result
             let account_current =
                 || controller.account_generation.load(Ordering::Acquire) == generation;
             let host = &controller.folder_sync;
-            let mut engine = SharedEngine::new(&controller.engine, generation);
+            let mut engine =
+                SharedEngine::new(&controller.engine, generation).with_session_sync_app(&app);
             let (session, check) = engine
                 .with_engine(|engine| {
                     engine
@@ -575,6 +604,10 @@ struct SavedEditor {
     revision: i64,
     selection: Selection,
     folders: BTreeMap<String, SavedFolder>,
+    /// Local companion proofs. An existing source scope keeps the home that
+    /// was observed when it first gained title access.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    codex_title_homes: BTreeMap<String, antiburn_cloud_capture::title::CodexTitleHome>,
 }
 
 struct FolderReview {
@@ -584,6 +617,7 @@ struct FolderReview {
     folders: BTreeMap<String, SavedFolder>,
     choices: BTreeMap<String, FolderChoice>,
     authority: SaveAuthority,
+    codex_title_homes: BTreeMap<String, antiburn_cloud_capture::title::CodexTitleHome>,
     onboarding: Option<Binding>,
 }
 
@@ -605,13 +639,14 @@ impl FolderReview {
         {
             return Ok(None);
         }
+        let previous = PolicyStore::load(transaction, owner)?;
         let paths = self
             .folders
             .iter()
             .map(|(id, folder)| (id.clone(), folder.path.clone()))
             .collect();
         Queue::set_folder_paths_in(transaction, owner, &paths)?;
-        Queue::save_policy_in(
+        let policy = Queue::save_policy_in(
             transaction,
             owner,
             self.policy_revision,
@@ -619,6 +654,25 @@ impl FolderReview {
             &self.authority,
             approved_at_ms,
         )?;
+        let approved_scopes: BTreeSet<_> = policy
+            .approvals
+            .iter()
+            .map(|approval| approval.source_scope.as_str())
+            .collect();
+        saved
+            .codex_title_homes
+            .retain(|scope, _| approved_scopes.contains(scope.as_str()));
+        // A scope-wide proof must not grant title access to an older approval.
+        for (scope, home) in self.codex_title_homes {
+            if approved_scopes.contains(scope.as_str())
+                && !previous
+                    .approvals
+                    .iter()
+                    .any(|approval| approval.source_scope == scope)
+            {
+                saved.codex_title_homes.entry(scope).or_insert(home);
+            }
+        }
         saved.revision = saved
             .revision
             .checked_add(1)
@@ -1085,14 +1139,14 @@ async fn save_confirmed(
     if !approve.is_empty() && account.review_revision(expected)? != confirmation.expected_revision {
         return Ok(SaveResult::Conflict);
     }
-    let scopes = if approve.is_empty() {
-        BTreeSet::new()
+    let (scopes, codex_title_homes) = if approve.is_empty() {
+        (BTreeSet::new(), BTreeMap::new())
     } else {
-        source_scan::inventory(app, account, &controller.sync_work)
-            .await?
-            .roots
-            .into_keys()
-            .collect()
+        let inventory = source_scan::inventory(app, account, &controller.sync_work).await?;
+        (
+            inventory.roots.into_keys().collect(),
+            inventory.codex_title_homes,
+        )
     };
     if !approve.is_empty() && scopes.is_empty() {
         return Ok(SaveResult::Blocked {
@@ -1188,6 +1242,7 @@ async fn save_confirmed(
         folders,
         choices,
         authority,
+        codex_title_homes,
         onboarding: onboarding.then(|| account.grant.clone()),
     };
     let admission = lock_reviewed_account(app, account).await?;

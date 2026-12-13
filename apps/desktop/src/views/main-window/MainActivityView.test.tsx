@@ -7,6 +7,7 @@ import type * as SubjectModule from "../../lib/sessionSubject"
 import * as SnoozedBurnChecks from "../../lib/snoozedBurnChecks"
 import * as InsightsIpc from "../../lib/insightsIpc"
 import type { SessionHygienePayload } from "../../lib/insightsIpc"
+import * as Cloud from "../../lib/cloud"
 import { type ActivityEntryPayload, DEFAULT_SETTINGS } from "../../lib/ipc"
 import { localSessionKey } from "../../lib/presentation/localIdentity"
 import { serializeSessionFilters, type SessionFilters } from "../../lib/sessionFilters"
@@ -589,6 +590,170 @@ describe("MainActivityView", () => {
         identities.map((row: { sessionId: string }) => row.sessionId),
       ),
     ).toEqual([["nearer"], ["middle"], ["nearer"]])
+  })
+
+  it.each([
+    { result: "all", nearerEvidence: "ready", target: "nearer", reads: 2 },
+    { result: "failing", nearerEvidence: "ready", target: "farther", reads: 1 },
+    { result: "failing", nearerEvidence: "failed", target: "nearer", reads: 2 },
+  ] as const)(
+    "navigates to $target under $result with $nearerEvidence Check evidence and pending nearer Cloud status",
+    async ({ result, nearerEvidence, target, reads }) => {
+      const current = entry("current", { timestamp: daysAgo(1) })
+      const nearer = entry("nearer", { timestamp: daysAgo(2) })
+      const farther = entry("farther", { timestamp: daysAgo(3) })
+      mocks.getSettings.mockResolvedValue({
+        ...DEFAULT_SETTINGS,
+        sessionFilter: serializeSessionFilters({
+          agents: [],
+          result,
+          spend: "all",
+          cloudSync: "synced",
+        }),
+      })
+      mocks.listRecentSessions.mockResolvedValue([current, nearer, farther])
+      vi.spyOn(Cloud.desktopCloudPort, "read").mockResolvedValue({
+        authEnabled: true,
+        status: "signed_in",
+        identity: { id: "test-account", login: "fixture" },
+        grantId: "grant",
+        sessionReceiptScope: { key: "grant", expiresAt: 2_000_000_000, live: true },
+        draft: { screen: "complete" },
+      })
+      const synced = { copy: "synced", uploading: false } as const
+      const read = vi
+        .spyOn(Cloud, "readSessionCloudSync")
+        .mockResolvedValueOnce([
+          synced,
+          { copy: "unknown", uploading: false, workspaceCheckPending: true },
+          synced,
+        ])
+        .mockResolvedValueOnce([synced, synced, synced])
+      const finding: SessionHygienePayload = {
+        ...cleanHygiene,
+        badges: [{ id: "obsoleteModel", status: "finding", notAssessedReason: null }],
+      }
+      let badges = hygieneFor([
+        [current, finding],
+        [
+          nearer,
+          nearerEvidence === "failed"
+            ? { ...cleanHygiene, badges: [], evidenceState: "failed" }
+            : cleanHygiene,
+        ],
+        [farther, finding],
+      ])
+      const resolve = vi
+        .fn<SessionHygieneResource["resolve"]>()
+        .mockImplementation(async () => {
+          badges = hygieneFor([
+            [current, finding],
+            [nearer, finding],
+            [farther, finding],
+          ])
+          return true
+        })
+      const { session } = renderActivity(badges, {
+        snapshot: badges,
+        getSnapshot: () => badges,
+        resolve,
+      })
+      await ready(session)
+      await screen.findByText("Could not load Cloud sync status.")
+      act(() => session.selectEntry(session.getSnapshot().entries![0]!))
+
+      fireEvent.keyDown(await screen.findByText("Detail: current"), { key: "ArrowRight" })
+      expect(await screen.findByText(`Detail: ${target}`)).toBeVisible()
+      expect(read).toHaveBeenCalledTimes(reads)
+      if (nearerEvidence === "failed") {
+        expect(resolve).toHaveBeenCalledWith(
+          [expect.objectContaining({ sessionId: "nearer" })],
+          expect.any(AbortSignal),
+          expect.any(Function),
+        )
+      } else {
+        expect(resolve).not.toHaveBeenCalled()
+      }
+    },
+  )
+
+  it("shows pending Cloud feedback before searching for older sessions", async () => {
+    const newest = entry("newest", { timestamp: daysAgo(1) })
+    mocks.getSettings.mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      sessionFilter: serializeSessionFilters({
+        agents: [],
+        result: "all",
+        spend: "all",
+        cloudSync: "synced",
+      }),
+    })
+    const read = vi.fn().mockResolvedValue({ entries: [newest], exhausted: false })
+    mocks.openSessionActivityStream.mockReturnValueOnce({ read, close: vi.fn() })
+    vi.spyOn(Cloud.desktopCloudPort, "read").mockResolvedValue({
+      authEnabled: true,
+      status: "signed_in",
+      identity: { id: "test-account", login: "fixture" },
+      sessionReceiptScope: { key: "grant", expiresAt: 2_000_000_000, live: true },
+      draft: { screen: "complete" },
+    })
+    let finish!: (statuses: Cloud.SessionCloudSyncStatus[]) => void
+    const pending = new Promise<Cloud.SessionCloudSyncStatus[]>((resolve) => {
+      finish = resolve
+    })
+    vi.spyOn(Cloud, "readSessionCloudSync").mockReturnValue(pending)
+    renderActivity()
+
+    const message = await screen.findByText("Checking Cloud sync status.")
+    expect(message).toHaveAttribute("role", "status")
+    expect(message).toBeVisible()
+    expect(screen.queryByText("No matching sessions")).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Find older matches" })).not.toBeInTheDocument()
+    expect(read).toHaveBeenCalledTimes(1)
+
+    await act(async () => finish([{ copy: "synced", uploading: false }]))
+    expect(await screen.findByText("newest")).toBeVisible()
+    expect(screen.queryByText("Checking Cloud sync status.")).not.toBeInTheDocument()
+  })
+
+  it("lets a Cloud filter load older sessions while a Team status is unavailable", async () => {
+    const team = entry("unverified-team", { timestamp: daysAgo(1) })
+    const personal = entry("older-personal", { timestamp: daysAgo(2) })
+    mocks.getSettings.mockResolvedValue({
+      ...DEFAULT_SETTINGS,
+      sessionFilter: serializeSessionFilters({
+        agents: [],
+        result: "all",
+        spend: "all",
+        cloudSync: "synced",
+      }),
+    })
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce({ entries: [team], exhausted: false })
+      .mockResolvedValueOnce({ entries: [personal], exhausted: true })
+    mocks.openSessionActivityStream.mockReturnValueOnce({ read, close: vi.fn() })
+    vi.spyOn(Cloud.desktopCloudPort, "read").mockResolvedValue({
+      authEnabled: true,
+      status: "signed_in",
+      identity: { id: "test-account", login: "fixture" },
+      sessionReceiptScope: { key: "grant", expiresAt: 2_000_000_000, live: true },
+      draft: { screen: "complete" },
+    })
+    vi.spyOn(Cloud, "readSessionCloudSync").mockImplementation(async (rows) =>
+      rows.map((row) =>
+        row.sessionId === team.sessionId
+          ? { copy: "unknown", uploading: false, workspaceCheckPending: true }
+          : { copy: "synced", uploading: false },
+      ),
+    )
+    const { session } = renderActivity()
+    await ready(session)
+    await screen.findByText("Could not load Cloud sync status.")
+    fireEvent.click(screen.getByRole("button", { name: "Find older matches" }))
+    expect(await screen.findByText("older-personal")).toBeVisible()
+    expect(screen.queryByText("unverified-team")).not.toBeInTheDocument()
+    expect(read).toHaveBeenCalledTimes(2)
   })
 
   it.each([

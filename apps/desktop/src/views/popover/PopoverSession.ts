@@ -84,7 +84,7 @@ export interface PopoverSnapshot {
   /** Whether a `refreshUsage` call is in flight, for the limits section's spinner. */
   usageRefreshing: boolean
   storage: StorageHealthPayload
-  /** Banners the reader has waved away this run. */
+  /** Banners the reader dismissed. A new storage warning clears its dismissal. */
   dismissed: readonly AttentionKind[]
   /**
    * A timestamp bumped every `NOW_TICK_MS` while the popover is visible.
@@ -275,7 +275,7 @@ export class PopoverSession {
       .catch(() => {})
   }
 
-  /** Run a discovery pass. The source-access banner's only action. */
+  /** Run a discovery pass to retry a failed scan operation. */
   rescan = async (): Promise<void> => {
     await scanNow().catch(() => null)
   }
@@ -372,10 +372,8 @@ export class PopoverSession {
     ])
     if (generation !== this.generation) return
     applyTheme(stored.theme)
-    this.update({
-      settings: stored,
-      storage: health,
-    })
+    this.update({ settings: stored })
+    this.applyStorageHealth(health)
     // The repository list is read on first paint rather than waiting for a
     // scan to finish, because the source-access banner needs it — a blocked
     // repository is exactly the case where no scan will ever complete to
@@ -562,18 +560,31 @@ export class PopoverSession {
   private listenStorageHealth = async (generation: number): Promise<void> => {
     const unlisten = await onStorageHealth((status) => {
       if (generation !== this.generation) return
-      this.update({ storage: status })
-      // A failure that recovers should not leave its banner dismissed, or the
-      // next failure would arrive silently.
-      if (!status.failing) {
-        this.update({ dismissed: this.snapshot.dismissed.filter((id) => id !== "storage") })
-      }
+      this.applyStorageHealth(status)
     })
     if (generation !== this.generation) {
       unlisten()
       return
     }
     this.stopStorageHealthListening = unlisten
+  }
+
+  private applyStorageHealth(storage: StorageHealthPayload): void {
+    const current = this.snapshot.storage
+    const revision = storage.revision ?? 0
+    const currentRevision = current.revision ?? 0
+    if (revision < currentRevision) return
+
+    const sameWarning =
+      storage.failing === current.failing &&
+      storage.message === current.message &&
+      (storage.operation ?? null) === (current.operation ?? null)
+    if (sameWarning && revision === currentRevision) return
+
+    this.update({
+      storage,
+      dismissed: this.snapshot.dismissed.filter((id) => id !== "storage"),
+    })
   }
 
   // The shell's own signal that the popover just reached the screen — no
@@ -771,7 +782,9 @@ export class PopoverSession {
     this.requestSessionLimitAllocationRefresh(true, true)
   }
 
-  private refreshUsage = async (generation = this.generation): Promise<void> => {
+  /** Refresh local usage and provider limits. This also retries saving provider usage history. */
+  refreshUsage = async (): Promise<void> => {
+    const generation = this.generation
     // Counted rather than flagged directly, and flushed to the snapshot as
     // `count > 0`: the popover-shown signal and an index-changed event can
     // each start a refresh close together, and the first call to settle must

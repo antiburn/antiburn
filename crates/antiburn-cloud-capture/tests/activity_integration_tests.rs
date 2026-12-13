@@ -1,8 +1,9 @@
 #![cfg(all(unix, feature = "cloud"))]
 
 use antiburn_cloud_capture::{
-    Candidate, CaptureSourceKind, Error, Limits, activity::ActivityEvidence, reopen_claude,
-    reopen_codex, reopen_cursor_cli, reopen_cursor_ide, reopen_opencode, reopen_pi,
+    Candidate, CaptureSourceKind, Error, Limits, PROJECT_RECORD_BYTES, ProjectSelection,
+    activity::ActivityEvidence, reopen_claude, reopen_codex, reopen_cursor_cli, reopen_cursor_ide,
+    reopen_opencode, reopen_pi,
 };
 use rusqlite::Connection;
 use std::fs;
@@ -165,6 +166,99 @@ fn codex_uses_owned_rollout_items_and_pi_uses_branch_messages() {
 }
 
 #[test]
+fn codex_attached_fork_without_a_proved_bootstrap_has_no_activity() {
+    let (_directory, root) = materialize(CaptureSourceKind::CodexJsonl);
+    let path = root.join("rollout-invented-side-chat.jsonl");
+    fs::write(&path, concat!(
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"invented-side-chat\",\"source\":\"cli\",\"thread_source\":\"tui_side_chat\",\"forked_from_id\":\"invented-parent\",\"attached_thread\":true}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_started\"}}\n",
+        "{\"type\":\"response_item\",\"timestamp\":\"2026-01-01T00:01:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"An invented request\"}]}}\n",
+    )).unwrap();
+    let limits = Limits::default();
+    let side_chat = reopen_codex(&path, "invented-side-chat", &limits).unwrap();
+    assert_eq!(
+        side_chat.activity_evidence(&limits).unwrap(),
+        ActivityEvidence::Unknown
+    );
+}
+
+#[test]
+fn codex_child_activity_requires_continuous_ordinals_from_header_zero() {
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("rollout-synthetic-child.jsonl");
+    let limits = Limits::default();
+    let id = "synthetic-child";
+    let header = json!({"type": "session_meta", "ordinal": 0, "payload": {
+        "id": id, "thread_source": "subagent", "history_mode": "paginated",
+        "subagent_history_start_ordinal": 2,
+        "source": {"subagent": {"thread_spawn": {"parent_thread_id": "synthetic-parent"}}}
+    }});
+    let copied = json!({"type": "session_meta", "ordinal": 1, "payload": {
+        "id": "synthetic-parent"
+    }});
+    let response = |ordinal, timestamp| {
+        json!({"type": "response_item", "ordinal": ordinal, "timestamp": timestamp,
+            "payload": {"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": "Review a fixture"}]}})
+    };
+    let recent = "2026-01-01T00:00:10Z";
+    fs::write(
+        &path,
+        format!("{header}\n{copied}\n{}\n", response(3, recent)),
+    )
+    .unwrap();
+    let child = reopen_codex(&path, id, &limits).unwrap();
+    assert_eq!(
+        child.activity_evidence(&limits).unwrap(),
+        ActivityEvidence::Unknown
+    );
+
+    fs::write(&path, format!("{header}\n{}\n", response(2, recent))).unwrap();
+    assert_eq!(
+        child.activity_evidence(&limits).unwrap(),
+        ActivityEvidence::Unknown
+    );
+
+    let older = response(2, "2026-01-01T00:00:02Z");
+    fs::write(&path, format!("{header}\n{copied}\n{older}\n")).unwrap();
+    let proved = verified(&child);
+    assert_eq!(proved.0, JANUARY_FIRST + 2_000);
+    append(
+        &path,
+        &format!("{}\n{}\n", response(4, recent), response(3, recent)),
+    );
+    assert_eq!(verified(&child), proved);
+
+    let mut wrong_header = header.clone();
+    wrong_header["ordinal"] = json!(1);
+    fs::write(&path, format!("{wrong_header}\n{copied}\n{older}\n")).unwrap();
+    assert_eq!(
+        child.activity_evidence(&limits).unwrap(),
+        ActivityEvidence::Unknown
+    );
+
+    for (field, value) in [
+        ("thread_source", json!("user")),
+        ("subagent_history_start_ordinal", json!(null)),
+    ] {
+        let mut wrong_header = header.clone();
+        wrong_header["payload"][field] = value;
+        fs::write(&path, format!("{wrong_header}\n{copied}\n{older}\n")).unwrap();
+        assert_eq!(
+            child.activity_evidence(&limits).unwrap(),
+            ActivityEvidence::Unknown,
+            "invalid {field}"
+        );
+    }
+}
+
+#[test]
 fn opencode_activity_uses_message_owner_and_ignores_wal_and_extras() {
     let (_directory, path) = materialize(CaptureSourceKind::OpenCodeSqliteV2);
     let db = Connection::open(&path).unwrap();
@@ -194,6 +288,112 @@ fn opencode_activity_uses_message_owner_and_ignores_wal_and_extras() {
     let next = verified(&candidate);
     assert_eq!(next.0, first.0);
     assert_ne!(next.1, first.1);
+}
+
+#[test]
+fn opencode_large_parent_message_proves_activity_and_remains_exportable() {
+    let (directory, path) = materialize(CaptureSourceKind::OpenCodeSqliteV2);
+    let project = directory.path().canonicalize().unwrap().join("project");
+    let db = Connection::open(&path).unwrap();
+    let limits = Limits::default();
+    let parent = reopen_opencode(&path, "synthetic-opencode-parent", &limits).unwrap();
+    let child = reopen_opencode(&path, "synthetic-opencode-session", &limits).unwrap();
+    let child_activity = verified(&child);
+    let selection = ProjectSelection::new(vec![project.clone()]).unwrap();
+    assert!(selection.admit(&parent).unwrap().is_none());
+    db.execute(
+        "UPDATE session_v2 SET directory = ?1 WHERE id = 'synthetic-opencode-parent'",
+        [project.to_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE session_message
+         SET data = json_object('text', 'request'), time_created = ?1, time_updated = ?1
+         WHERE id = 'synthetic-parent-msg'",
+        [JANUARY_FIRST],
+    )
+    .unwrap();
+    let observed = verified(&parent);
+    db.execute(
+        "UPDATE session_message
+         SET data = json_set(data, '$.metadata.ignored', printf('%.*c', ?1, 'x'))
+         WHERE id = 'synthetic-parent-msg'",
+        [18 * 1024 * 1024],
+    )
+    .unwrap();
+    assert_eq!(verified(&parent), observed);
+    db.execute_batch(
+        "UPDATE session_message SET data = char(10) || json_set(data, '$.time.updated', 1)
+         WHERE id = 'synthetic-parent-msg';",
+    )
+    .unwrap();
+    assert_eq!(verified(&parent), observed);
+    assert_eq!(verified(&child), child_activity);
+    assert!(parent.opencode_content_digest(&limits, &selection).is_ok());
+
+    let small_limits = Limits {
+        source_bytes: PROJECT_RECORD_BYTES as u64,
+        ..limits.clone()
+    };
+    assert!(matches!(
+        parent.activity_evidence(&small_limits),
+        Err(Error::Limit)
+    ));
+    db.execute_batch(
+        "UPDATE session_message SET time_updated = time_updated + 1
+         WHERE id = 'synthetic-parent-msg';",
+    )
+    .unwrap();
+    assert_eq!(verified(&parent), (JANUARY_FIRST + 1, observed.1.clone()));
+    db.execute_batch(
+        "UPDATE session_message SET data = json_set(data, '$.text', 'new request')
+         WHERE id = 'synthetic-parent-msg';",
+    )
+    .unwrap();
+    assert_ne!(verified(&parent).1, observed.1);
+    db.execute_batch(
+        r#"UPDATE session_message SET data = replace(data, '"new request"', '"\uD800"')
+         WHERE id = 'synthetic-parent-msg';"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        parent.activity_evidence(&limits),
+        Err(Error::InvalidSource)
+    ));
+    db.execute(
+        r#"UPDATE session_message
+           SET data = '{"text":"' || CAST(x'ff' AS TEXT) || printf('%.*c', ?1, 'x') || '"}'
+           WHERE id = 'synthetic-parent-msg'"#,
+        [PROJECT_RECORD_BYTES],
+    )
+    .unwrap();
+    assert!(matches!(
+        parent.activity_evidence(&limits),
+        Err(Error::InvalidSource)
+    ));
+    db.execute(
+        "UPDATE session_message
+         SET data = json_object('text', printf('%.*c', ?1, 'x'))
+         WHERE id = 'synthetic-parent-msg'",
+        [21 * 1024 * 1024],
+    )
+    .unwrap();
+    assert!(matches!(
+        parent.activity_evidence(&limits),
+        Err(Error::Limit)
+    ));
+    db.execute(
+        r#"UPDATE session_message
+           SET data = '{"metadata":[' || replace(printf('%.*c', 32769, 'x'), 'x', '0,') ||
+                      '0],"text":"' || printf('%.*c', ?1, 'x') || '"}'
+           WHERE id = 'synthetic-parent-msg'"#,
+        [PROJECT_RECORD_BYTES],
+    )
+    .unwrap();
+    assert!(matches!(
+        parent.activity_evidence(&limits),
+        Err(Error::Limit)
+    ));
 }
 
 #[test]

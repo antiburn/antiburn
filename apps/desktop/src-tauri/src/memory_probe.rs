@@ -120,6 +120,8 @@ fn generate_sessions(
             ActivityEntry {
                 agent: agent.to_string(),
                 session_id: format!("probe-{seed:08x}-{index:04}"),
+                #[cfg(feature = "cloud")]
+                source_revision: None,
                 remote_host_id: None,
                 repo: if shape.is_multiple_of(9) {
                     "deterministic-repository-with-a-long-display-name".to_string()

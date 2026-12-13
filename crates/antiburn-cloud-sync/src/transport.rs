@@ -6,8 +6,9 @@ use crate::{
     runtime::{RetryWait, TransportFactory},
 };
 use antiburn_cloud_capture::{
-    CaptureIdentity, CaptureManifest, Chunk, ChunkKey, Error as CaptureError, QueueEntry,
-    ReservationRequest, ServerStatus, Transport, TransportError, UploadAttempt, UploadPlan,
+    CaptureIdentity, CaptureManifest, Chunk, ChunkKey, Error as CaptureError, MetadataSections,
+    QueueEntry, ReservationRequest, ServerStatus, Transport, TransportError, UploadAttempt,
+    UploadPlan,
 };
 use async_trait::async_trait;
 use reqwest::{Client, Method, Request, Response, Url, header::HeaderMap};
@@ -18,7 +19,7 @@ use std::{
     future::{Future, poll_fn},
     io::{self, Read},
     pin::{Pin, pin},
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll, ready},
     time::{Duration, SystemTime},
 };
@@ -30,6 +31,9 @@ use tokio::{
 };
 use tokio_util::io::ReaderStream;
 
+#[cfg(test)]
+#[path = "tests/transport_saved_part_tests.rs"]
+mod saved_part_tests;
 mod signed;
 
 const MAX_API_BYTES: usize = 2 * 1024 * 1024;
@@ -120,6 +124,16 @@ pub trait Authority: Send + Sync {
         Ok(())
     }
 
+    /// Observe optional metadata for a new, admitted capture. The host is
+    /// responsible for consent for each additional read.
+    fn capture_sections(
+        &self,
+        _: &Delivery,
+        _: &antiburn_cloud_capture::Candidate,
+    ) -> MetadataSections {
+        MetadataSections::new()
+    }
+
     /// Supply the bearer and request fence after checking this operation for
     /// the saved delivery. For `Put`, the adapter uses only the fence.
     /// Do not hold a database transaction while refreshing credentials.
@@ -201,6 +215,14 @@ impl TransportFactory for HttpTransportFactory {
             return Err(TransportError::Unauthorized);
         }
         self.authority.check_open_source(delivery, candidate)
+    }
+
+    fn capture_sections(
+        &self,
+        delivery: &Delivery,
+        candidate: &antiburn_cloud_capture::Candidate,
+    ) -> MetadataSections {
+        self.authority.capture_sections(delivery, candidate)
     }
 
     fn connect(
@@ -359,6 +381,9 @@ impl<'a> Binding<'a> {
 
 impl HttpTransport {
     fn authorize(&self, operation: Operation) -> Result<RequestAuthorization, TransportError> {
+        if self.dispatch.is_status_only() && operation != Operation::Status {
+            return Err(TransportError::Unauthorized);
+        }
         self.runtime.block_on(async {
             tokio::time::timeout(TIMEOUT, self.authority.authorize(&self.delivery, operation))
                 .await
@@ -597,12 +622,9 @@ impl HttpTransport {
     ) -> Result<ServerStatus, E> {
         self.check_identity(&manifest.identity)?;
         let route = Route::Status(plan);
+        let may_repair = !self.dispatch.is_reconciliation() && !self.dispatch.is_status_only();
         let mut response = match self.request(route, &(), check_spool) {
-            Err(error)
-                if error.is_conflict()
-                    && !self.finalization_intent
-                    && !self.dispatch.is_reconciliation() =>
-            {
+            Err(error) if error.is_conflict() && may_repair && !self.finalization_intent => {
                 self.renew(&Binding::new(reservation, Some(plan)), check_spool)?;
                 if let Some(attempt) = &self.latest_attempt {
                     save_attempt(attempt.clone())?;
@@ -611,7 +633,7 @@ impl HttpTransport {
             }
             result => result?,
         };
-        if !self.dispatch.is_reconciliation()
+        if may_repair
             && let Some((previous, reported)) =
                 self.known_attempt.as_ref().zip(response.attempt.as_ref())
             && reported.is_newer_than(previous)
@@ -634,16 +656,15 @@ impl HttpTransport {
             response = self.request(route, &(), check_spool)?;
         }
         if self.known_attempt.is_some() && response.attempt != self.known_attempt {
-            if self.dispatch.is_reconciliation()
+            if !may_repair
                 && self
                     .known_attempt
                     .as_ref()
                     .zip(response.attempt.as_ref())
                     .is_some_and(|(saved, reported)| reported.is_newer_than(saved))
             {
-                // A lost renewal reply can leave the service on a newer
-                // attempt. Reconciliation can cancel the saved plan, but
-                // cannot read back the plan to verify the new attempt.
+                // A read-only probe cannot post the manifest to verify a
+                // newer attempt. Keep the saved attempt and report a conflict.
                 return Err(TransportError::Conflict.into());
             }
             return Err(TransportError::Offline.into());
@@ -956,8 +977,11 @@ impl Transport for HttpTransport {
         file: File,
         check_spool: &dyn Fn() -> Result<(), CaptureError>,
     ) -> Result<(), CaptureError> {
-        let file = ExactPartReader::new(tokio::fs::File::from_std(file), part.1.compressed_bytes);
-        self.put(reservation, manifest, plan, part, file, check_spool)
+        let file = SavedPartFile::new(file);
+        let reader = ExactPartReader::new(file.clone(), part.1.compressed_bytes);
+        let result = self.put(reservation, manifest, plan, part, reader, check_spool);
+        self.runtime.block_on(file.close());
+        result
     }
 
     fn complete(
@@ -978,6 +1002,45 @@ impl Transport for HttpTransport {
         check_spool: &dyn Fn() -> Result<(), CaptureError>,
     ) -> Result<(), CaptureError> {
         self.finalize(reservation, manifest, plan, check_spool)
+    }
+}
+
+/// Let the caller close a saved part even if HTTP keeps the request body alive
+/// after a timeout. On Windows, a live chunk handle can block spool cleanup.
+#[derive(Clone)]
+struct SavedPartFile(Arc<Mutex<Option<tokio::fs::File>>>);
+
+impl SavedPartFile {
+    fn new(file: File) -> Self {
+        Self(Arc::new(Mutex::new(Some(tokio::fs::File::from_std(file)))))
+    }
+
+    /// Stop new reads and close the handle after any pending file read finishes.
+    async fn close(self) {
+        let file = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("the upload owner closes the part once");
+        drop(file.into_std().await);
+    }
+}
+
+impl AsyncRead for SavedPartFile {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut file = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(file) = file.as_mut() else {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        };
+        Pin::new(file).poll_read(context, buffer)
     }
 }
 

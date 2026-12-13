@@ -1,7 +1,7 @@
 //! Check the upload and queue limits with synthetic sources and loopback HTTP.
 
 use super::*;
-use std::{future::poll_fn, io::Write, task::Poll};
+use std::io::Write;
 use tokio::sync::oneshot;
 
 fn large_pi(tree: &Tree, server: &Loopback, id: &str, order: i64) -> Delivery {
@@ -31,7 +31,7 @@ async fn await_receipt(queue: &Queue, delivery: &Delivery) {
     let mut changes = queue.subscribe_changes();
     loop {
         let id = &delivery.identity.capture_id;
-        if let Some(saved) = queue.status(id).await.unwrap()
+        if let Some(saved) = live_delivery_status(queue, id).await
             && saved.spool_released
         {
             let verified = saved.receipt.unwrap();
@@ -80,59 +80,77 @@ async fn stalled_body_retries_without_blocking_other_lane() {
     let queue = Queue::open(tree.db_path()).await.unwrap();
     let stalled = large_pi(&tree, &server, "stalled", 2);
     let ready = tree.pi(&server.service, "ready", 1);
-    let release = Arc::new(Semaphore::new(0));
-    server
-        .state
-        .lock()
-        .unwrap()
-        .stalled_bodies
-        .insert("stalled".into(), release.clone());
-    queue
-        .enqueue(vec![stalled.clone(), ready.clone()])
-        .await
-        .unwrap();
-    let (stop, worker) = start(
+    let first_body_stalled = server.stall_first_put_body("stalled");
+    queue.enqueue(vec![stalled.clone()]).await.unwrap();
+    let (stop, mut worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
     );
-    until(async || {
+    let stalled_body_starts = || {
         server
             .state
             .lock()
             .unwrap()
             .put_body_starts
             .iter()
-            .any(|id| id == "stalled")
-    })
-    .await;
-    tokio::time::timeout(Duration::from_secs(10), await_receipt(&queue, &ready))
-        .await
-        .unwrap();
-    assert!(
-        queue
-            .status("stalled")
+            .filter(|id| *id == "stalled")
+            .count()
+    };
+    let verify_uploads = async {
+        tokio::time::timeout(Duration::from_secs(30), first_body_stalled)
             .await
-            .unwrap()
-            .unwrap()
-            .receipt
-            .is_none()
-    );
-    tokio::time::timeout(Duration::from_secs(30), await_receipt(&queue, &stalled))
+            .expect("first PUT did not reach the body stall")
+            .unwrap();
+        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            queue.enqueue(vec![ready.clone()]).await.unwrap();
+            await_receipt(&queue, &ready).await;
+        })
         .await
-        .unwrap();
-    release.add_permits(1);
+        .expect("the other lane did not complete while the first PUT was stalled");
+        assert_eq!(
+            read_live_queue(
+                async || test_failures(&queue, "stalled").await,
+                QueueError::Unavailable,
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            stalled_body_starts(),
+            1,
+            "the other lane must finish before the retry"
+        );
+        assert!(
+            live_delivery_status(&queue, "stalled")
+                .await
+                .unwrap()
+                .receipt
+                .is_none()
+        );
+
+        // Start the receipt deadline when the retried request reaches storage.
+        tokio::time::timeout_at(retry_deadline, async {
+            while stalled_body_starts() == 1 {
+                server.check();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the stalled PUT did not retry");
+        tokio::time::timeout(Duration::from_secs(30), await_receipt(&queue, &stalled))
+            .await
+            .expect("the retried upload did not reach an integrity receipt");
+    };
+    tokio::select! {
+        result = &mut worker => panic!("upload worker stopped before both receipts: {result:?}"),
+        () = verify_uploads => {}
+    }
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
+    assert_eq!(stalled_body_starts(), 4);
     let state = server.state.lock().unwrap();
     assert_eq!(state.reserves.len(), 2);
-    assert_eq!(
-        state
-            .put_body_starts
-            .iter()
-            .filter(|id| *id == "stalled")
-            .count(),
-        4
-    );
     assert_eq!(
         state.put_order.iter().filter(|id| *id == "stalled").count(),
         3
@@ -156,12 +174,57 @@ async fn advance_retry(queue: &Queue, advance_send_time: bool) {
 }
 
 async fn retry_is_parked(queue: &Queue, failures: i64) -> bool {
-    queue.read::<_, antiburn_cloud_sync::queue::QueueError>(move |tx| {
-        Ok(tx.query_row(
-            "SELECT ready_at_ms > 0 AND failures >= ?1 FROM sync_deliveries WHERE capture_id = 'finalize'",
-            [failures], |row| row.get(0),
-        )?)
-    }).await.unwrap()
+    read_live_queue(
+        async || {
+            queue.read(move |tx| {
+                Ok(tx.query_row(
+                    "SELECT ready_at_ms > 0 AND failures >= ?1 FROM sync_deliveries WHERE capture_id = 'finalize'",
+                    [failures], |row| row.get(0),
+                )?)
+            }).await
+        },
+        QueueError::Unavailable,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn frozen_checkout_section_keeps_its_bytes_on_restart() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    server.state.lock().unwrap().failed_finalizations = 2;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let delivery = tree.pi(&server.service, "finalize", 1);
+    let head = tree.project.join("synthetic-head");
+    fs::write(&head, "a".repeat(40)).unwrap();
+    queue.enqueue(vec![delivery]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until(async || retry_is_parked(&queue, 1).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let capture = tree.spool().join("finalize");
+    let metadata = capture.join("chunk-capture-metadata-00000.gz");
+    let manifest = capture.join("record.json");
+    let frozen_metadata = fs::read(&metadata).unwrap();
+    let frozen_manifest = fs::read(&manifest).unwrap();
+
+    fs::write(&head, "b".repeat(40)).unwrap();
+    advance_retry(&queue, true).await;
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, Providers::new(), true)
+            .await,
+    );
+    until(async || retry_is_parked(&queue, 2).await).await;
+    assert_eq!(fs::read(&metadata).unwrap(), frozen_metadata);
+    // Finalization updates retry state in the record, but not the manifest.
+    let before: QueueEntry = serde_json::from_slice(&frozen_manifest).unwrap();
+    let after: QueueEntry = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(before.manifest, after.manifest);
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -259,10 +322,8 @@ async fn pending_expired_attempt_replays_only_an_unconfirmed_finalize() {
             until(async || retry_is_parked(&queue, 1).await).await;
             assert_eq!(server.state.lock().unwrap().finalizations.len(), 1);
             assert!(
-                queue
-                    .status("finalize")
+                live_delivery_status(&queue, "finalize")
                     .await
-                    .unwrap()
                     .unwrap()
                     .receipt
                     .is_none()
@@ -320,7 +381,7 @@ async fn full_spool_waits_without_reopening_sources_and_wakes_newest_on_release(
             server.service.clone(),
             Arc::new(TestAuthority {
                 online: true,
-                malformed_manifest_bearer: false,
+                malformed_manifest_authorized: None,
             }),
         )
         .unwrap(),
@@ -398,7 +459,7 @@ async fn a_capture_that_exceeds_the_spool_budget_yields_to_a_smaller_capture() {
             server.service.clone(),
             Arc::new(TestAuthority {
                 online: true,
-                malformed_manifest_bearer: false,
+                malformed_manifest_authorized: None,
             }),
         )
         .unwrap(),
@@ -474,6 +535,7 @@ async fn paused_receipt_expiry_during_a_queue_read_still_notifies() {
     let server = Loopback::start().await;
     server.state.lock().unwrap().hold_integrity = true;
     let queue = Queue::open(tree.db_path()).await.unwrap();
+    let expiry_queue = Queue::open(tree.db_path()).await.unwrap();
     let delivery = tree.pi(&server.service, "finalize", 1);
     queue.enqueue(vec![delivery.clone()]).await.unwrap();
     let (stop, worker) = start(
@@ -481,30 +543,22 @@ async fn paused_receipt_expiry_during_a_queue_read_still_notifies() {
             .await,
     );
     until(async || retry_is_parked(&queue, 1).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+
     let owner = antiburn_cloud_sync::policy::PolicyOwner {
         issuer: delivery.service.issuer.clone(),
         resource: delivery.service.resource.clone(),
         account_id: delivery.identity.account_id.clone(),
     };
-    let (writing, write_started) = oneshot::channel();
-    let (commit, commit_allowed) = oneshot::channel();
-    let write_queue = queue.clone();
-    let write = tokio::spawn(async move {
-        write_queue.write::<_, antiburn_cloud_sync::policy::PolicyError>(move |tx| {
-            Queue::set_paused_in(tx, &owner, true)?;
-            writing.send(()).unwrap();
-            commit_allowed.blocking_recv().unwrap();
-            tx.execute(
-                "UPDATE sync_deliveries SET attempt_expires_at_ms = cast(unixepoch('subsec') * 1000 AS INTEGER) + 400
-                 WHERE capture_id = 'finalize'", [],
-            )?;
-            Ok(())
-        }).await.unwrap();
-    });
-    write_started.await.unwrap();
+    queue
+        .write(move |tx| Queue::set_paused_in(tx, &owner, true))
+        .await
+        .unwrap();
+    let runtime = tree
+        .open(queue.clone(), &server.service, providers(), true)
+        .await;
 
-    // Queue this reader ahead of the worker's commit wake. The worker cannot
-    // see the new deadline until the receipt has already expired.
     let (observed, observed_before_expiry) = oneshot::channel();
     let (release, release_read) = oneshot::channel();
     let service = delivery.service.clone();
@@ -516,31 +570,37 @@ async fn paused_receipt_expiry_during_a_queue_read_still_notifies() {
         release_read.blocking_recv().unwrap();
         Ok(())
     });
-    tokio::pin!(read);
-    poll_fn(|cx| {
-        assert!(read.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
-    commit.send(()).unwrap();
-
     let probes = server.state.lock().unwrap().status_reads.len();
     let wait_for_expiry = async {
-        write.await.unwrap();
         let confirmed = observed_before_expiry.await.unwrap();
         assert_eq!(
             (confirmed.measured_uploads, confirmed.measured_bytes),
             (1, 0)
         );
         let mut changes = queue.subscribe_changes();
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        let running = start(runtime);
+        // Expire the receipt through a separate queue while the reader still
+        // holds the worker's queue permit. This write cannot notify its watchers.
+        expiry_queue
+            .write::<_, QueueError>(|tx| {
+                tx.execute(
+                    "UPDATE sync_deliveries
+                     SET attempt_expires_at_ms = cast(unixepoch('subsec') * 1000 AS INTEGER)
+                     WHERE capture_id = 'finalize'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
         release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), changes.changed())
             .await
             .unwrap()
             .unwrap();
+        running
     };
-    let (result, ()) = tokio::join!(read, wait_for_expiry);
+    let (result, (stop, worker)) = tokio::join!(read, wait_for_expiry);
     result.unwrap();
     let bytes = queue
         .read::<_, antiburn_cloud_sync::queue::QueueError>(move |tx| {

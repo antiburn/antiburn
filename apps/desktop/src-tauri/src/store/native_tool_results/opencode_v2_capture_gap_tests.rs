@@ -375,7 +375,7 @@ fn publish_stored_v2_metrics_with_batch(
         .unwrap();
     assert!(
         store
-            .complete_source_fingerprint(&pending, "synthetic-strict", 101)
+            .complete_source_fingerprint(&pending, "synthetic-strict", 101, || false)
             .unwrap()
     );
     let claim = store

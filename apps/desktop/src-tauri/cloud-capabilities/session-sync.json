@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "cloud-session-sync",
+  "description": "Read Cloud sync evidence for desktop Sessions.",
+  "windows": ["main"],
+  "permissions": ["allow-cloud-session-sync"]
+}

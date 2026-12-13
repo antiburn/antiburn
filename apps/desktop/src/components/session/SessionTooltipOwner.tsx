@@ -176,14 +176,21 @@ export function SessionTooltipOwner({ children }: { children: ReactNode }) {
     onFocusCapture: (event) => {
       child.props.onFocusCapture?.(event)
       if (event.defaultPrevented) return
-      const node = triggerFrom(event.target)
+      const node = event.target.matches("[data-session-row]:focus-visible")
+        ? event.target.querySelector<HTMLElement>("[data-session-sync-badge]")
+        : triggerFrom(event.target)
       if (node) show(node, false)
     },
     onBlurCapture: (event) => {
       child.props.onBlurCapture?.(event)
       if (event.defaultPrevented) return
       const node = triggerFrom(event.target)
-      if (node && node !== triggerFrom(event.relatedTarget)) close()
+      if (
+        (node && node !== triggerFrom(event.relatedTarget)) ||
+        (event.target.matches("[data-session-row]") &&
+          currentNode.current?.hasAttribute("data-session-sync-badge"))
+      )
+        close()
     },
     onScrollCapture: (event) => {
       child.props.onScrollCapture?.(event)

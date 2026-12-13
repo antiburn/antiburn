@@ -1,6 +1,7 @@
 import { Flame } from "lucide-react"
 
 import { Tooltip } from "../../presentation/Tooltip"
+import { SESSION_PILL_SHAPE } from "./sessionPill"
 
 /**
  * A session's estimated share of one provider limit lane.
@@ -77,7 +78,7 @@ export function SessionLimitBadge({
             ? // The pill keeps the tracking of type-footnote. Tighter
               // tracking moves the wide percent sign into the last digit,
               // because the monospace cell is already full.
-              "flex shrink-0 items-center gap-0.5 rounded-full bg-brand-tint px-1.5 py-px font-mono type-footnote font-medium! leading-[13px] text-white tabular-nums"
+              `flex shrink-0 items-center gap-0.5 ${SESSION_PILL_SHAPE} bg-brand-tint font-mono type-footnote font-medium! leading-[13px] text-white tabular-nums`
             : // The same 13px line box as the pill, so the two states of
               // the badge occupy one box.
               "font-mono type-footnote leading-[13px] tabular-nums text-label-secondary")

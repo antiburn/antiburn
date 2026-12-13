@@ -67,6 +67,14 @@ before reservation to find all recorded owned CWDs. No metadata scan uploads
 content. The host owns bounded metadata caches and project/worktree grouping;
 this library performs no Git reads or background discovery.
 
+The worker dates OpenCode activity using owned user and assistant messages and
+their supported split parts. Activity uses the same logical fields at every
+supported size. A payload over 8 MiB can qualify up to 20 MiB and 32,768 JSON
+structure delimiters outside strings. Above those limits, Desktop cannot prove
+activity. The total read limit and deadline still apply, and the timestamp
+must qualify under the session's own folder approval. The activity read does
+not change the exported bytes.
+
 ## Structural V2 support
 
 Capture selects by proved schema capabilities, not an installed release

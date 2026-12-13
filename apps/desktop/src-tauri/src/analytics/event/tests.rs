@@ -1663,6 +1663,9 @@ fn session_filters_changed_uses_closed_actions_and_scopes_agent_detail() {
         SessionFilterAction::SpendNotable,
         SessionFilterAction::SpendMaterial,
         SessionFilterAction::SpendAll,
+        SessionFilterAction::CloudSyncAll,
+        SessionFilterAction::CloudSyncLocal,
+        SessionFilterAction::CloudSyncSynced,
         SessionFilterAction::ClearedAll,
     ] {
         let (_, facts) = Interaction::SessionFiltersChanged {

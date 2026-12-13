@@ -7,17 +7,18 @@ use serde::Serialize;
 #[cfg(feature = "cloud")]
 mod paging;
 
-#[cfg(feature = "cloud")]
 use crate::{
-    cli::SearchMode,
-    cloud::{self, CloudSession},
-};
-use crate::{
+    CliError,
     cli::{GetArgs, GetSource, SearchArgs},
     config::Config,
     document::SessionDocument,
     search::{self, SearchSession},
     terminal::safe_text,
+};
+#[cfg(feature = "cloud")]
+use crate::{
+    cli::SearchMode,
+    cloud::{self, CloudSession},
 };
 
 /// A result carries each source identity separately. Only a confirmed match has both.
@@ -69,6 +70,16 @@ impl SessionMatch {
                 cloud.workspace_id,
                 cloud.revision
             );
+            if let Some((kind, message_id, part_id)) = cloud.evidence_target() {
+                let _ = write!(text, "  Match: {}", safe_text(kind));
+                if let Some(id) = message_id {
+                    let _ = write!(text, " · message {}", safe_text(id));
+                }
+                if let Some(id) = part_id {
+                    let _ = write!(text, " · part {}", safe_text(id));
+                }
+                text.push('\n');
+            }
         }
     }
 }
@@ -109,6 +120,24 @@ pub(crate) struct SearchResponse {
     /// Whether the service applied a requested author filter. Absent when no author filter was set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author_filter_applied: Option<bool>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<cloud::query::Page>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_incomplete: Option<bool>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_coverage: Option<String>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_coverage: Option<cloud::query::EventCoverage>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<cloud::query::SelectionSummary>,
 }
 
 /// Keep the requested display mode with the typed session result.
@@ -119,7 +148,7 @@ pub struct SessionOutput {
 
 enum SessionResult {
     Search {
-        response: SearchResponse,
+        response: Box<SearchResponse>,
         #[cfg(feature = "cloud")]
         paging: Option<Box<paging::Context>>,
     },
@@ -150,7 +179,7 @@ impl SessionOutput {
                         debug_terminal,
                     })
                 }),
-                response,
+                response: Box::new(response),
             },
         }
     }
@@ -187,6 +216,15 @@ impl SessionOutput {
                 for session in &response.sessions {
                     session.write_summary(&mut text, terminal);
                 }
+                #[cfg(feature = "cloud")]
+                {
+                    if let Some(summary) = &response.summary {
+                        summary.write_text(&mut text);
+                    }
+                    if response.index_incomplete == Some(true) {
+                        text.push_str("Some matching sessions lack a current search index.\n");
+                    }
+                }
                 if response.truncated {
                     text.push_str("More matches may exist. Narrow the query or raise --limit.\n");
                 }
@@ -213,68 +251,72 @@ pub(crate) async fn search(
     args: &SearchArgs,
     limit: u16,
     config: Config,
-) -> Result<SearchResponse, String> {
+) -> Result<SearchResponse, CliError> {
     let query = args.query.as_deref().unwrap_or_default();
     #[cfg(feature = "cloud")]
     {
-        let filters = cloud::SessionFilters {
-            active_from: args.active_from.as_deref(),
-            active_before: args.active_before.as_deref(),
-            author_id: args.author_id.as_deref(),
-            author_name: args.author_name.as_deref(),
-            author_email: args.author_email.as_deref(),
-        };
+        let filters = &args.filters;
+        let explicit_workspace = args
+            .workspace
+            .or_else(|| config.cloud.as_ref()?.workspace_id);
+        if explicit_workspace.is_none() && filters.needs_workspace() {
+            return Err(CliError::usage(
+                "select a workspace with --workspace or cloud.workspace_id for this query",
+            ));
+        }
         let cloud_only = args.workspace.is_some()
-            || filters.has_author()
-            || filters.active_from.is_some()
-            || filters.active_before.is_some()
-            || args.before.is_some();
+            || filters.uses_cloud()
+            || args.page.before.is_some()
+            || args.page.sort.is_some();
         let mut source = args.source;
         if cloud_only {
             if matches!(source, Some(SearchMode::Local | SearchMode::All)) {
-                return Err(
-                    "workspace, time, author and backward paging require Cloud search".into(),
-                );
+                return Err(CliError::usage(
+                    "workspace, structured filters, sorting and backward paging require Cloud search",
+                ));
             }
             source = Some(SearchMode::Cloud);
         }
-        if args.after.is_some() && source.is_none() {
+        if args.page.after.is_some() && source.is_none() {
             source = Some(SearchMode::All);
         }
-        if args.after.is_some() && matches!(source, Some(SearchMode::Local)) {
-            return Err("--after requires Cloud or combined search".into());
+        if args.page.after.is_some() && matches!(source, Some(SearchMode::Local)) {
+            return Err(CliError::usage("--after requires Cloud or combined search"));
         }
         let client = match source {
             Some(SearchMode::Local) => None,
-            Some(_) if filters.has_author() => {
-                Some(cloud::CloudClient::connect_author_search(&config).await?)
-            }
-            Some(_) => Some(cloud_client(&config).await?),
-            None => cloud::CloudClient::connect(&config).await?,
+            Some(_) => Some(cloud_client(&config).await.map_err(CliError::runtime)?),
+            None => cloud::CloudClient::connect(&config)
+                .await
+                .map_err(CliError::runtime)?,
         };
         if let Some(client) = client {
-            let workspace_id = args.workspace.unwrap_or_else(|| client.workspace_id());
+            let workspace_id = explicit_workspace.unwrap_or_else(|| client.workspace_id());
             return cloud::search(
                 source.unwrap_or(SearchMode::All),
                 cloud::SearchRequest {
                     query,
                     limit,
                     filters,
-                    after: args.after.as_deref(),
-                    before: args.before.as_deref(),
+                    page: &args.page,
                     workspace_id,
                 },
                 config,
                 client,
             )
-            .await;
+            .await
+            .map_err(CliError::runtime);
         }
     }
-    local_search(query, limit, config).await
-}
-
-async fn local_search(query: &str, limit: u16, config: Config) -> Result<SearchResponse, String> {
-    let result = search::lookup_page(query.to_owned(), limit, config, None).await?;
+    #[cfg(feature = "cloud")]
+    if query.len() > 512 {
+        return Err(CliError::usage(
+            "local search accepts at most 512 UTF-8 bytes",
+        ));
+    }
+    let result = search::lookup_page(query.to_owned(), limit, config, None)
+        .await
+        .map_err(CliError::runtime)?;
     Ok(SearchResponse {
         source: "local",
         sources: SearchSources {
@@ -296,6 +338,18 @@ async fn local_search(query: &str, limit: u16, config: Config) -> Result<SearchR
         previous_cursor: None,
         rank_version: None,
         author_filter_applied: None,
+        #[cfg(feature = "cloud")]
+        schema_version: None,
+        #[cfg(feature = "cloud")]
+        page: None,
+        #[cfg(feature = "cloud")]
+        index_incomplete: None,
+        #[cfg(feature = "cloud")]
+        catalog_coverage: None,
+        #[cfg(feature = "cloud")]
+        event_coverage: None,
+        #[cfg(feature = "cloud")]
+        summary: None,
     })
 }
 
@@ -310,6 +364,10 @@ pub(crate) async fn get(args: GetArgs, config: Config) -> Result<SessionOutput, 
         workspace,
         #[cfg(feature = "cloud")]
         matched_revision,
+        #[cfg(feature = "cloud")]
+        message_view,
+        #[cfg(feature = "cloud")]
+            evidence: _,
         json,
     } = args;
     let response = match source {
@@ -323,13 +381,14 @@ pub(crate) async fn get(args: GetArgs, config: Config) -> Result<SessionOutput, 
             }
             let client = cloud_client(&config).await?;
             let workspace_id = workspace.unwrap_or_else(|| client.workspace_id());
-            let doc = cloud::get(&session_id, workspace_id, client).await?;
-            if let Some(expected) = matched_revision
-                && doc.cloud_revision() != Some(expected)
-            {
-                return Err("the matched revision changed; read the current document again without --matched-revision and locate the evidence before citing it".into());
-            }
-            doc
+            cloud::get(
+                &session_id,
+                workspace_id,
+                matched_revision,
+                message_view.unwrap_or_default(),
+                client,
+            )
+            .await?
         }
     };
     Ok(SessionOutput {

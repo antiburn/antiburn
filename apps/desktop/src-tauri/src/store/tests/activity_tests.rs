@@ -651,8 +651,8 @@ fn activity_stream_walks_past_the_list_cap_with_identical_recency_and_ids() {
             .stream_recent_sessions(1_000, 50, &DisabledAgents::default(), position.as_ref())
             .unwrap();
         assert_eq!(rows.len(), expected);
-        keys.extend(rows.iter().map(|row| row.key.environment_key.clone()));
-        position = rows.last().map(|row| ActiveCursor {
+        keys.extend(rows.iter().map(|(row, _)| row.key.environment_key.clone()));
+        position = rows.last().map(|(row, _)| ActiveCursor {
             epoch: row.updated_at_epoch.unwrap(),
             session_id: row.key.session_id.clone(),
             environment_key: row.key.environment_key.clone(),

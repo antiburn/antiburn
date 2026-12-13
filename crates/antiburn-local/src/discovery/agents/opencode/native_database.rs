@@ -153,6 +153,23 @@ pub(super) fn query_recent_db_session_sources(root: &Path, cutoff: i64) -> DbSou
     query_recent_db_session_sources_cancellable(root, cutoff, Arc::new(AtomicBool::new(false)))
 }
 
+/// Use the production SQLite instruction budget for one fixture database.
+/// Omit the wall-clock deadline so test runner load does not affect the result.
+#[cfg(test)]
+pub(super) fn query_recent_db_session_sources_without_deadline(
+    db_path: &Path,
+    cutoff: i64,
+) -> DbSourceRead {
+    query_recent_db_session_sources_at_path(db_path, cutoff, |conn| {
+        QueryBudget::with_limits(
+            conn,
+            Arc::new(AtomicBool::new(false)),
+            sqlite_budget::QUERY_INSTRUCTION_LIMIT,
+            Duration::MAX,
+        )
+    })
+}
+
 pub(super) async fn read_recent_db_session_sources(
     root: PathBuf,
     cutoff: i64,
@@ -181,7 +198,9 @@ fn query_recent_db_session_sources_cancellable(
         if cancelled.load(Ordering::Acquire) {
             return DbSourceRead::Failed("cancelled");
         }
-        match query_recent_db_session_sources_at_path(&path, cutoff, cancelled.clone()) {
+        match query_recent_db_session_sources_at_path(&path, cutoff, |conn| {
+            QueryBudget::new(conn, cancelled.clone())
+        }) {
             DbSourceRead::Ready(found) => {
                 ready = true;
                 logs.extend(found);
@@ -212,7 +231,7 @@ fn query_recent_db_session_sources_cancellable(
 fn query_recent_db_session_sources_at_path(
     db_path: &Path,
     cutoff: i64,
-    cancelled: Arc<AtomicBool>,
+    make_budget: impl FnOnce(&Connection) -> QueryBudget<'_>,
 ) -> DbSourceRead {
     match crate::discovery::source_fs::metadata(db_path) {
         Ok(_) => {}
@@ -231,7 +250,7 @@ fn query_recent_db_session_sources_at_path(
     if conn.busy_timeout(Duration::from_millis(250)).is_err() {
         return DbSourceRead::Failed("busy_timeout");
     }
-    let budget = QueryBudget::new(&conn, cancelled);
+    let budget = make_budget(&conn);
     let result = query_recent_db_session_sources_connection(&conn, db_path, cutoff, &budget);
     if let Err(stage) = budget.check() {
         return DbSourceRead::Failed(stage);

@@ -111,7 +111,12 @@ fn complete_metadata_scan_keeps_old_message_updates_appends_and_mixed_v1_activit
          INSERT INTO message VALUES ('msg_v1', 'ses_v1_child', 1600000000000, 1700000040000, '{}');
          INSERT INTO part VALUES ('part_v1', 'msg_v1', 'ses_v1_child', 1600000000000, 1700000050000, '{}');",
     ).unwrap();
-    let found = sources(&discover(directory.path()));
+    let logs = match query_recent_db_session_sources_without_deadline(&path, 1_699_999_999) {
+        DbSourceRead::Ready(logs) => logs,
+        DbSourceRead::Failed(stage) => panic!("discovery failed at {stage}"),
+        _ => panic!("discovery did not return sources"),
+    };
+    let found = sources(&logs);
     assert_eq!(found.len(), 4);
     assert_eq!(
         found["ses_old_1"],

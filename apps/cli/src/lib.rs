@@ -58,7 +58,7 @@ pub enum Response {
     Delivery(delivery::DeliveryResponse),
     Sessions(sessions::SessionOutput),
     #[cfg(feature = "cloud")]
-    Workspaces(String),
+    CloudOutput(String),
 }
 
 impl Response {
@@ -100,7 +100,7 @@ impl Response {
                     .map_err(|error| format!("could not flush delivery response: {error}"))
             }
             #[cfg(feature = "cloud")]
-            Self::Workspaces(text) => write_output(writer, text.as_bytes()).await,
+            Self::CloudOutput(text) => write_output(writer, text.as_bytes()).await,
             Self::Sessions(response) => response.write(writer, terminal).await,
         }
     }
@@ -157,9 +157,7 @@ async fn run_command(
         Command::Search(args) => {
             let profile = load_config(config.as_deref(), debug_terminal).await?;
             let limit = args.limit.unwrap_or(profile.search_limit);
-            let response = sessions::search(&args, limit, profile)
-                .await
-                .map_err(CliError::runtime)?;
+            let response = sessions::search(&args, limit, profile).await?;
             return Ok(Response::Sessions(sessions::SessionOutput::from_search(
                 args,
                 response,
@@ -176,7 +174,7 @@ async fn run_command(
             let config = load_config(config.as_deref(), debug_terminal).await?;
             return cloud::workspaces::list(args, &config)
                 .await
-                .map(Response::Workspaces)
+                .map(Response::CloudOutput)
                 .map_err(CliError::runtime);
         }
         #[cfg(feature = "cloud")]
@@ -184,7 +182,26 @@ async fn run_command(
             let config = load_config(config.as_deref(), debug_terminal).await?;
             return cloud::members::list(args, &config)
                 .await
-                .map(Response::Workspaces)
+                .map(Response::CloudOutput)
+                .map_err(CliError::runtime);
+        }
+        #[cfg(feature = "cloud")]
+        Command::List(args) => {
+            let config = load_config(config.as_deref(), debug_terminal).await?;
+            return cloud::query::list(args, &config)
+                .await
+                .map(Response::CloudOutput)
+                .map_err(CliError::runtime);
+        }
+        #[cfg(feature = "cloud")]
+        Command::Costs(args) => {
+            if matches!((&args.from, &args.until), (Some(from), Some(until)) if from >= until) {
+                return Err(CliError::usage("--from must be before --until"));
+            }
+            let config = load_config(config.as_deref(), debug_terminal).await?;
+            return cloud::costs::get(args, &config)
+                .await
+                .map(Response::CloudOutput)
                 .map_err(CliError::runtime);
         }
         Command::Get(args) => {
@@ -198,9 +215,25 @@ async fn run_command(
                         "--matched-revision requires --source cloud",
                     ));
                 }
+                if args.message_view.is_some() {
+                    return Err(CliError::usage("--message-view requires --source cloud"));
+                }
+                if args.evidence.is_evidence() || args.evidence.full {
+                    return Err(CliError::usage(
+                        "document view options require --source cloud",
+                    ));
+                }
             }
             validate_id(&args.session_id).map_err(CliError::usage)?;
-            return sessions::get(args, load_config(config.as_deref(), debug_terminal).await?)
+            let profile = load_config(config.as_deref(), debug_terminal).await?;
+            #[cfg(feature = "cloud")]
+            if args.evidence.is_evidence() {
+                return cloud::evidence::get(args, &profile)
+                    .await
+                    .map(Response::CloudOutput)
+                    .map_err(CliError::runtime);
+            }
+            return sessions::get(args, profile)
                 .await
                 .map(Response::Sessions)
                 .map_err(CliError::runtime);

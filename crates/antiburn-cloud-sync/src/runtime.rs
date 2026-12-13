@@ -9,8 +9,8 @@ use crate::{
 };
 use antiburn_cloud_capture::{
     Candidate, CaptureProvider, CaptureSourceKind, CaptureState, ConcurrentSpool,
-    Error as CaptureError, FinalizationReplay, Limits, ProjectSelection, QueueEntry, SpoolClaim,
-    Transport, TransportError,
+    Error as CaptureError, FinalizationReplay, Limits, MetadataSections, ProjectSelection,
+    QueueEntry, SpoolClaim, Transport, TransportError,
 };
 use rusqlite::Transaction;
 use std::{
@@ -67,10 +67,20 @@ pub trait TransportFactory: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Read optional observations for a new capture on its blocking worker.
+    /// The candidate already passed source and project admission. Check that
+    /// any additional reads are allowed for this delivery. Frozen retries never
+    /// call this method.
+    fn capture_sections(&self, _: &Delivery, _: &Candidate) -> MetadataSections {
+        MetadataSections::new()
+    }
+
     /// Build an adapter from the saved delivery. Do not substitute a current
     /// default workspace or restart the session under another reservation ID.
     /// The adapter must supply the exact replayable reservation request.
     /// Check `dispatch` before every request, including after host refresh.
+    /// When `dispatch.is_status_only()` is true, allow only exact plan status
+    /// reads. This also forbids renewal and manifest readback after conflicts.
     fn connect(
         &self,
         delivery: &Delivery,
@@ -424,6 +434,8 @@ impl<T: TransportFactory> Runtime<T> {
             .spawn(move || {
                 let _enter = handle.enter();
                 let result = worker.step(work);
+                // Release the lane's owner reference before shutdown can finish.
+                drop(worker);
                 let _ = send.send(result);
             })
             .map_err(|_| RuntimeError::WorkerStopped)?;
@@ -516,6 +528,17 @@ impl<T: TransportFactory> Worker<T> {
         };
         let outcome = match result {
             Ok(outcome) => outcome,
+            Err(CaptureError::SourceExcluded)
+                if work.state == DeliveryState::Frozen
+                    || (work.state == DeliveryState::Selected && work.export_started) =>
+            {
+                // Only the recovery lane may contact the service now. It can
+                // read the exact receipt or cancel, but cannot send content.
+                Outcome::RecoveryRequired
+            }
+            Err(CaptureError::SourceExcluded) if work.state == DeliveryState::Selected => {
+                Outcome::Blocked
+            }
             Err(CaptureError::InterruptedCapture | CaptureError::CorruptSpool)
                 if matches!(work.state, DeliveryState::Selected | DeliveryState::Frozen) =>
             {
@@ -580,26 +603,31 @@ impl<T: TransportFactory> Worker<T> {
         let mut transport = self.transport.connect(delivery, guard.clone())?;
         let _preparing = self.transport.preparing(delivery);
         let result = (|| {
-            let candidate =
-                match self.prepare(delivery, &mut claim, &mut transport, check_activity, &guard) {
-                    Ok(candidate) => candidate,
-                    Err(error) => {
-                        if self.transport.retry_wait(&transport).is_none()
-                            && saved.is_some_and(|entry| entry.can_replay_reservation())
+            let (candidate, sections) = match self
+                .prepare(delivery, &mut claim, &mut transport, check_activity, &guard)
+                .and_then(|candidate| {
+                    let sections =
+                        self.observe_sections(delivery, &candidate, &guard, export_started)?;
+                    Ok((candidate, sections))
+                }) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    if self.transport.retry_wait(&transport).is_none()
+                        && saved.is_some_and(|entry| entry.can_replay_reservation())
+                    {
+                        match self
+                            .queue
+                            .mark_reservation_intent(delivery, false, &self.owner)
                         {
-                            match self
-                                .queue
-                                .mark_reservation_intent(delivery, false, &self.owner)
-                            {
-                                Ok(()) => {}
-                                Err(QueueError::InvalidState) => return Err(CaptureError::Busy),
-                                Err(error) => return Ok(Outcome::QueueFailed(error)),
-                            }
-                            claim.replay_reservation(&mut transport)?;
+                            Ok(()) => {}
+                            Err(QueueError::InvalidState) => return Err(CaptureError::Busy),
+                            Err(error) => return Ok(Outcome::QueueFailed(error)),
                         }
-                        return changed_source_outcome(error, delivery, &claim, export_started);
+                        claim.replay_reservation(&mut transport)?;
                     }
-                };
+                    return changed_source_outcome(error, delivery, &claim, export_started);
+                }
+            };
             let expected_generation = delivery
                 .source_version
                 .starts_with(antiburn_cloud_capture::FILE_GENERATION_PREFIX)
@@ -609,7 +637,7 @@ impl<T: TransportFactory> Worker<T> {
             let entry = claim.capture(
                 &candidate,
                 expected_generation,
-                Default::default(),
+                sections,
                 &mut transport,
                 || {
                     self.queue
@@ -636,6 +664,36 @@ impl<T: TransportFactory> Worker<T> {
         })();
         *wait = self.transport.retry_wait(&transport);
         result
+    }
+
+    /// Bind any selected title before reserve. A new scan can replace unstarted
+    /// work. A preparation with a possible reservation must reconcile first.
+    fn observe_sections(
+        &self,
+        delivery: &Delivery,
+        candidate: &Candidate,
+        guard: &DispatchGuard,
+        export_started: bool,
+    ) -> Result<MetadataSections, CaptureError> {
+        use antiburn_cloud_capture::title;
+
+        guard.check(delivery)?;
+        let mut sections = self.transport.capture_sections(delivery, candidate);
+        guard.check(delivery)?;
+        let Some(expected) = delivery.selected_title_fingerprint() else {
+            sections.remove(title::SECTION_KEY);
+            return Ok(sections);
+        };
+        let observed = sections
+            .get(title::SECTION_KEY)
+            .and_then(|section| title::fingerprint(section, candidate.native_session_id()));
+        match observed {
+            Some(observed) if observed == expected => Ok(sections),
+            Some(_) if export_started => Err(CaptureError::SourceChanged),
+            // An unavailable observation is not a new source generation. Keep
+            // the selected title and any reservation so a later read can resume.
+            _ => Err(CaptureError::Busy),
+        }
     }
 
     fn prepare(
@@ -717,6 +775,40 @@ impl<T: TransportFactory> Worker<T> {
             .queue
             .dispatch_guard(self.owner.database.clone(), false);
         guard.check(delivery)?;
+        if delivery.locator.format == CaptureSourceKind::CodexJsonl {
+            let admission = (|| {
+                self.transport.check_source(delivery)?;
+                self.providers
+                    .get(&delivery.locator.format)
+                    .ok_or(CaptureError::UnsupportedSource)?
+                    .check_frozen(&delivery.locator, &claim)
+            })();
+            match admission {
+                Ok(()) => {}
+                Err(
+                    error @ (CaptureError::SourceExcluded
+                    | CaptureError::CorruptSpool
+                    | CaptureError::InterruptedCapture),
+                ) => return Err(error),
+                Err(_) if saved.upload_plan.is_some() => {
+                    // A temporary loss of source proof must not cancel the plan
+                    // or strand a finalization that already reached the service.
+                    let mut transport =
+                        self.transport.connect(delivery, guard.for_saved_status())?;
+                    let entry = claim.reconcile_only(&mut transport);
+                    *wait = self.transport.retry_wait(&transport);
+                    let entry = entry?;
+                    let accepted = entry.state == CaptureState::Accepted;
+                    return Ok(Outcome::Saved {
+                        entry: Box::new(entry),
+                        backoff: !accepted,
+                        observed_acceptance: accepted
+                            && saved.state == CaptureState::AwaitingIntegrity,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let mut transport = self.transport.connect(delivery, guard.clone())?;
         if saved.upload_plan.is_none() && !self.transport.tracks_manifest_dispatch() {
             claim.check_owner()?;
@@ -875,6 +967,9 @@ fn changed_source_outcome(
     claim: &SpoolClaim,
     reservation_started: bool,
 ) -> Result<Outcome, CaptureError> {
+    if matches!(error, CaptureError::SourceExcluded) && reservation_started {
+        return Ok(Outcome::RecoveryRequired);
+    }
     if matches!(
         error,
         CaptureError::SourceChanged | CaptureError::FileGenerationChanged

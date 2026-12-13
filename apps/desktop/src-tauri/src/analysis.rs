@@ -2309,6 +2309,15 @@ pub async fn analyze_for_evidence(
     fork_parent_session_id: Option<String>,
 ) -> EvidencePass {
     let source = match &claimed.path {
+        Some(path)
+            if agent == AgentKind::Codex
+                && !antiburn_local::discovery::agents::codex::is_top_level_rollout(
+                    path, session_id,
+                )
+                .await =>
+        {
+            return unavailable_evidence_pass(PassOutcome::SourceMissing, None, None);
+        }
         Some(path) => SessionSource::File(path.clone()),
         None => {
             let located = match evidence_lookup(agent, &claimed, wsl_distro) {
