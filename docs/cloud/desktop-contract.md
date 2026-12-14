@@ -148,8 +148,8 @@ before it verifies account and workspace access. A changed grant, account,
 scope, or fixed deadline cannot restore the saved connection. Settings checks
 the actions supported on this platform. If any are missing, Settings shows one
 **Update device access** button, regardless of workspace or role. Onboarding
-does not ask for an access update. If all
-actions are present, Settings shows no update prompt.
+does not ask for an access update. If all actions are present, Settings shows
+no update prompt.
 Desktop asks the same account to approve the union of its existing actions and
 all required actions. This preserves existing actions, including unknown ones.
 If that scope exceeds the service limit, Desktop stops before opening approval.
@@ -188,8 +188,8 @@ The label is sent when starting browser approval and is saved for that
 connection. A rename does not change labels on existing connections.
 
 Token, session, workspace list, and logout requests send no cookies or Origin
-header. Token and logout proof does not use a bearer header. Desktop requests do
-not follow redirects or retry automatically.
+header. Token and logout proof does not use a bearer header. The HTTP client
+does not follow redirects or automatically resend a request.
 
 Desktop ignores unknown JSON fields in Cloud API responses. It still requires
 and validates the fields it uses. A legacy workspace-scoped grant is not an
@@ -238,9 +238,11 @@ folder choices.
 A workspace list response of `401` clears cached access so Desktop can
 refresh the saved grant. The same rule applies to a Cloud upload API or a
 CLI token request that rejects the current device bearer with `401`. A late
-response for an older token cannot clear newer access. A `403` tells the user that
-workspace access is denied without changing the connection. Neither response
-grants upload permission.
+response for an older token cannot clear newer access. A `403` tells the user
+that workspace access is denied without changing the connection. Neither
+response grants upload permission. An open folder editor retries a temporary
+workspace or upload availability check failure. Saves still require a fresh
+authority check.
 
 One account approval covers Personal and current or future Teams where the
 account can upload. Approval does not turn on uploads or approve a folder. Each
@@ -354,9 +356,9 @@ credential before dispatch, the credential remains unused.
 
 When Desktop gets a matching rotation reply, it saves the new refresh proof
 in the OS credential store and commits the active generation. Recovery after
-restart requires both writes to complete. A temporary
-failure during account or workspace verification keeps the saved proof. It
-does not permit Cloud reads or uploads with the new access token. Desktop
+restart requires both writes to complete. A temporary failure during account
+or workspace verification keeps the saved proof. It does not permit Cloud
+reads or uploads with the new access token. Desktop
 retries verification with increasing delays of up to 30 seconds between
 attempts, and checks for recovery in the background. If Desktop restarts
 or the unverified access token expires, it uses only the saved successor on
