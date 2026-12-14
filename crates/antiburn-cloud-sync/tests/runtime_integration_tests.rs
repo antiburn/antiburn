@@ -13,6 +13,7 @@ use antiburn_cloud_sync::{
 };
 use async_trait::async_trait;
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -1646,6 +1647,107 @@ async fn new_capture_retries_when_an_earlier_upload_releases_the_source() {
     let state = server.state.lock().unwrap();
     assert_eq!(state.reserves.len(), 2);
     assert_eq!(state.reserves[0], state.reserves[1]);
+}
+
+#[derive(Default)]
+struct BearerRejectionAuthority {
+    rejected_captures: Arc<Mutex<BTreeSet<String>>>,
+}
+
+#[async_trait]
+impl Authority for BearerRejectionAuthority {
+    fn check_source(&self, _: &Delivery) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    async fn authorize(
+        &self,
+        delivery: &Delivery,
+        _: Operation,
+    ) -> Result<RequestAuthorization, TransportError> {
+        Ok(RequestAuthorization::new(
+            "synthetic-access".into(),
+            RecordBearerRejection {
+                capture_id: delivery.identity.capture_id.clone(),
+                rejected_captures: self.rejected_captures.clone(),
+            },
+        ))
+    }
+
+    fn authorize_upload_target(
+        &self,
+        delivery: &Delivery,
+        origin: &str,
+        path: &str,
+    ) -> Result<(), TransportError> {
+        TestAuthority {
+            online: true,
+            malformed_manifest_authorized: None,
+        }
+        .authorize_upload_target(delivery, origin, path)
+    }
+}
+
+struct RecordBearerRejection {
+    capture_id: String,
+    rejected_captures: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl RequestFence for RecordBearerRejection {
+    fn admit(&self, start: &mut dyn FnMut()) -> Result<(), TransportError> {
+        AllowRequest.admit(start)
+    }
+
+    fn bearer_rejected(&self, bearer: &str) {
+        assert_eq!(bearer, "synthetic-access");
+        self.rejected_captures
+            .lock()
+            .unwrap()
+            .insert(self.capture_id.clone());
+    }
+}
+
+#[tokio::test]
+async fn only_an_api_401_reports_a_rejected_bearer() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    {
+        let mut state = server.state.lock().unwrap();
+        state.reservation_failures.extend([
+            ("api-401".into(), ("401 Unauthorized", "60")),
+            ("api-403".into(), ("403 Forbidden", "60")),
+        ]);
+        state.refuse_put = true;
+    }
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue
+        .enqueue(vec![
+            tree.pi(&server.service, "api-401", 5),
+            tree.pi(&server.service, "api-403", 4),
+            tree.pi(&server.service, "storage-401", 3),
+        ])
+        .await
+        .unwrap();
+    let authority = Arc::new(BearerRejectionAuthority::default());
+    let factory = HttpTransportFactory::new(server.service.clone(), authority.clone()).unwrap();
+    let runtime = Runtime::open(queue, tree.spool(), Limits::default(), providers(), factory)
+        .await
+        .unwrap();
+    let (stop, worker) = start(runtime);
+    until_checked(&server, async || {
+        let state = server.state.lock().unwrap();
+        state.refused_reservations.iter().any(|id| id == "api-401")
+            && state.refused_reservations.iter().any(|id| id == "api-403")
+            && state.put_order.iter().any(|id| id == "storage-401")
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+
+    assert_eq!(
+        *authority.rejected_captures.lock().unwrap(),
+        BTreeSet::from(["api-401".into()])
+    );
 }
 
 #[tokio::test]

@@ -174,6 +174,7 @@ fn workspace_checks_keep_the_latest_verified_membership() {
     let mut account = Access {
         owner,
         generation: 1,
+        access_revision: 1,
         grant: Binding {
             account_id: "account".into(),
             destination_id: "personal".into(),
@@ -203,14 +204,15 @@ fn workspace_checks_keep_the_latest_verified_membership() {
         ],
     };
 
+    let now = Instant::now();
     let mut editor = EditorAccess::default();
     let older = editor.start();
     let newer = editor.start();
     let previous_membership = account.clone();
     assert!(!previous_membership.has_destination_gap([&team]));
     account.workspaces[1].membership_generation = Some("new-membership".into());
-    assert!(editor.finish(newer, &account));
-    assert!(!editor.finish(older, &previous_membership));
+    assert!(editor.finish(newer, &account, false, now));
+    assert!(!editor.finish(older, &previous_membership, false, now));
     assert!(
         editor
             .cached(&account)
@@ -222,15 +224,164 @@ fn workspace_checks_keep_the_latest_verified_membership() {
     account.availability = Availability::WorkspaceAccess;
     account.workspaces.clear();
     assert!(!account.has_destination_gap([&team]));
-    assert!(!editor.finish(failed, &account));
+    let retry_at = now + INITIAL_EDITOR_RETRY_DELAY;
+    assert!(!editor.finish(failed, &account, true, now));
+    assert!(editor.end(failed));
     assert!(
         editor
-            .cached(&account)
+            .cached_for_read(&account, now)
             .unwrap()
             .has_destination_gap([&team])
     );
-    account.grant.grant_id = "replacement".into();
-    assert!(editor.cached(&account).is_none());
+    assert!(editor.cached_for_read(&account, retry_at).is_none());
+    let refreshing = editor.start();
+    assert!(
+        editor
+            .cached_for_read(&account, retry_at)
+            .unwrap()
+            .has_destination_gap([&team])
+    );
+    let mut replacement = account.clone();
+    replacement.grant.grant_id = "replacement".into();
+    assert!(editor.cached_for_read(&replacement, retry_at).is_none());
+    let mut signed_in_again = account.clone();
+    signed_in_again.generation += 1;
+    assert!(editor.cached_for_read(&signed_in_again, retry_at).is_none());
+
+    // The same grant can resume with only Personal access.
+    let resumed = Access {
+        access_revision: account.access_revision + 1,
+        availability: Availability::Ready,
+        workspaces: vec![previous_membership.workspaces[0].clone()],
+        ..account
+    };
+    assert!(editor.cached_for_read(&resumed, retry_at).is_none());
+    assert!(editor.end(refreshing));
+    let refreshed = editor.start();
+    assert!(editor.finish(refreshed, &resumed, false, now));
+    assert!(!editor.finish(older, &previous_membership, false, now));
+    let cached = editor.cached(&resumed).unwrap();
+    assert!(cached.has_destination_gap([&team]));
+    assert_eq!(cached.workspaces.len(), 1);
+    assert_eq!(cached.workspaces[0].workspace.id, "personal");
+    assert!(editor.cached(&previous_membership).is_none());
+}
+
+fn ready_access() -> Access {
+    Access {
+        owner: PolicyOwner {
+            issuer: "https://auth.example.test".into(),
+            resource: "https://api.example.test".into(),
+            account_id: "account".into(),
+        },
+        generation: 1,
+        access_revision: 1,
+        grant: Binding {
+            account_id: "account".into(),
+            destination_id: "personal".into(),
+            grant_id: "grant".into(),
+            grant_expires_at: 100,
+        },
+        availability: Availability::Ready,
+        workspaces: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn dropped_editor_check_wakes_reads_without_a_result() {
+    let host = Host::new(Path::new(""));
+    let check = EditorCheck {
+        host: &host,
+        id: host.editor_access().start(),
+    };
+    let done = host.editor_check_done.notified();
+
+    drop(check);
+
+    tokio::time::timeout(Duration::from_secs(1), done)
+        .await
+        .unwrap();
+    let editor = host.editor_access();
+    assert!(!editor.checking);
+    assert!(editor.cached(&ready_access()).is_none());
+}
+
+#[test]
+fn editor_backs_off_after_transient_failures_and_resets_after_recovery() {
+    let ready = ready_access();
+    for availability in [
+        Availability::WorkspaceAccess,
+        Availability::CaptureUnavailable,
+    ] {
+        let mut now = Instant::now();
+        let mut editor = EditorAccess::default();
+        let failed = Access {
+            availability,
+            ..ready.clone()
+        };
+        for seconds in [5, 10, 20, 30, 30] {
+            let check = editor.start();
+            editor.finish(check, &failed, true, now);
+            assert!(editor.end(check));
+            let retry_at = now + Duration::from_secs(seconds);
+            assert_eq!(editor.retry.unwrap().at, retry_at);
+            assert!(editor.cached_for_read(&ready, now).is_some());
+            assert!(editor.cached_for_read(&ready, retry_at).is_none());
+            now = retry_at;
+        }
+
+        let retry = editor.start();
+        assert!(editor.finish(retry, &ready, false, now));
+        assert!(!editor.finish(retry - 1, &failed, true, now));
+        assert!(editor.retry.is_none());
+        let cached = editor
+            .cached_for_read(&ready, now + MAX_EDITOR_RETRY_DELAY)
+            .unwrap();
+        assert!(cached.availability == Availability::Ready);
+
+        let next_failure = editor.start();
+        editor.finish(next_failure, &failed, true, now);
+        assert_eq!(editor.retry.unwrap().at, now + INITIAL_EDITOR_RETRY_DELAY);
+
+        let mut replacement = failed.clone();
+        replacement.grant.grant_id = "replacement".into();
+        let replacement_failure = editor.start();
+        editor.finish(replacement_failure, &replacement, true, now);
+        assert_eq!(editor.retry.unwrap().at, now + INITIAL_EDITOR_RETRY_DELAY);
+        assert!(editor.cached(&ready).is_none());
+    }
+}
+
+#[test]
+fn editor_notifies_account_when_a_check_loses_its_session() {
+    use crate::cloud::{auth::HttpTransport, state::StateStore, tests::MemoryVault};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut engine = Engine::new(
+        None,
+        Box::new(std::sync::Arc::new(MemoryVault::default())),
+        Box::new(HttpTransport),
+        StateStore::new(directory.path()),
+    );
+    let access = ready_access();
+    for (status, expected) in [
+        (AuthStatus::SignedIn, "Cloud is reconnecting."),
+        (AuthStatus::Offline, "Cloud access changed."),
+        (
+            AuthStatus::ReauthRequired,
+            "Cloud workspace sign-in required.",
+        ),
+    ] {
+        engine.status = status;
+        let mut notified = false;
+        assert_eq!(
+            access
+                .verify_check(&engine, || notified = true)
+                .unwrap_err(),
+            expected
+        );
+        assert!(notified);
+    }
 }
 
 #[tokio::test]

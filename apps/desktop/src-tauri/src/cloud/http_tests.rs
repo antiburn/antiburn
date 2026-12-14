@@ -418,20 +418,22 @@ fn cloud_http_refresh_distinguishes_connection_failure_from_a_lost_reply() {
 
 #[test]
 fn cloud_http_session_sends_only_the_access_bearer() {
-    let (config, worker) = server(403, "{}");
-    assert!(matches!(
-        HttpTransport.session(&config, "synthetic-access"),
-        Err(Failure::Rejected)
-    ));
-    let request = worker.join().unwrap();
-    assert_eq!(request.line, "GET /v1/devices/grants/current HTTP/1.1");
-    request.native_only();
-    assert!(request.header("antiburn-device-metadata").is_none());
-    assert_eq!(
-        request.header("authorization"),
-        Some("Bearer synthetic-access")
-    );
-    assert!(request.body.is_empty());
+    for (status, failure) in [(401, Failure::ReauthRequired), (403, Failure::Rejected)] {
+        let (config, worker) = server(status, "{}");
+        assert_eq!(
+            HttpTransport.session(&config, "synthetic-access").err(),
+            Some(failure)
+        );
+        let request = worker.join().unwrap();
+        assert_eq!(request.line, "GET /v1/devices/grants/current HTTP/1.1");
+        request.native_only();
+        assert!(request.header("antiburn-device-metadata").is_none());
+        assert_eq!(
+            request.header("authorization"),
+            Some("Bearer synthetic-access")
+        );
+        assert!(request.body.is_empty());
+    }
 }
 
 #[test]

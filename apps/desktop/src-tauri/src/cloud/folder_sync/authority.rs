@@ -91,6 +91,17 @@ impl RequestFence for AccountRequestFence {
         self.activity(false)
             .map(|guard| Box::new(guard) as Box<dyn Send>)
     }
+
+    fn bearer_rejected(&self, bearer: &str) {
+        let controller = self.app.state::<Controller>();
+        let current = || controller.account_generation.load(Ordering::Acquire) == self.generation;
+        if current()
+            && let Ok(mut engine) = controller.engine.lock()
+            && current()
+        {
+            engine.reject_bearer(self.generation, bearer);
+        }
+    }
 }
 
 impl AccountRequestFence {
@@ -213,13 +224,15 @@ impl Authority for DesktopAuthority {
                 move || {
                     let delivery = selected;
                     let controller = app.state::<Controller>();
+                    let account_current =
+                        || controller.account_generation.load(Ordering::Acquire) == generation;
                     let current = || {
-                        controller.account_generation.load(Ordering::Acquire) == generation
+                        account_current()
                             && (reconcile || upload_allowed(&app, &delivery).unwrap_or(false))
                     };
                     let mut engine = SharedEngine::new(&controller.engine, generation)
                         .with_session_sync_app(&app);
-                    let bearer = match engine.capture_token(&delivery, &current) {
+                    let bearer = match engine.capture_token(&delivery, &account_current, &current) {
                         Ok(bearer) => bearer,
                         Err(error) => return Ok(Err(error)),
                     };

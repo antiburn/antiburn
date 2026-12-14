@@ -98,6 +98,8 @@ export interface CloudSnapshot {
   accessUpdateAvailable?: boolean
   accessUpdate?: "waiting" | "denied" | "failed" | null
   status: CloudStatus
+  /** A saved connection can recover without approval. This does not grant access. */
+  reconnecting?: boolean
   identity: { id: string; login: string; avatarUrl?: string | null } | null
   expiresAt?: number | null
   grantId?: string | null
@@ -112,13 +114,18 @@ export interface CloudSnapshot {
 /** Additional actions a signed-in device can request in the browser. */
 export type CloudAccessUpdate = "required"
 
+/** Skip the reconnect delay for an explicit account check. */
+export interface CloudReadOptions {
+  retryNow: boolean
+}
+
 /** Attach watch before read. Desktop commands can emit new state before replying. */
 export interface CloudPort {
   folderSync?: CloudFolderSyncPort
   openDashboard?(): Promise<void>
   /** List eligible destinations for the current account. This does not change consent. */
   workspaces(binding: CloudDestinationBinding): Promise<CloudWorkspace[] | null>
-  read(): Promise<CloudSnapshot>
+  read(options?: CloudReadOptions): Promise<CloudSnapshot>
   watch(listener: (value: CloudSnapshot) => void): Promise<() => void>
   begin(accessUpdate?: CloudAccessUpdate): Promise<CloudSnapshot>
   cancel(): Promise<CloudSnapshot>
@@ -224,7 +231,8 @@ export const desktopCloudPort: CloudPort = {
     (await cloudBuildEnabled())
       ? invoke<CloudWorkspace[] | null>("cloud_workspaces", { binding })
       : null,
-  read: () => cloudCommand("cloud_status"),
+  read: (options) =>
+    cloudCommand("cloud_status", options?.retryNow ? { retryNow: true } : undefined),
   watch: async (listener) =>
     (await cloudBuildEnabled())
       ? listen<CloudSnapshot>("cloud:changed", (event) => listener(event.payload))

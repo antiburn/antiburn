@@ -106,11 +106,14 @@ it.each(["offline", "waiting", "waitlist"] as const)(
     fireEvent.click(await screen.findByRole("button", { name: "Set up Sync" }))
     expect(await screen.findByRole("main", { name: "Antiburn sync setup" })).toBeVisible()
     if (cloudState !== "waitlist") {
-      expect(
-        await screen.findByRole("button", {
-          name: cloudState === "waiting" ? "Cancel sign-in" : "Sign in with GitHub",
-        }),
-      ).toBeVisible()
+      if (cloudState === "waiting") {
+        expect(await screen.findByRole("button", { name: "Cancel sign-in" })).toBeVisible()
+      } else {
+        expect(
+          await screen.findByRole("heading", { name: "Cloud is temporarily unavailable" }),
+        ).toBeVisible()
+        expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled()
+      }
       expect(screen.queryByRole("button", { name: "Continue locally" })).not.toBeInTheDocument()
       expect(screen.queryByRole("button", { name: "Done" })).not.toBeInTheDocument()
       fireEvent.click(screen.getByRole("button", { name: "Back" }))

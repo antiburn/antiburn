@@ -5,6 +5,9 @@ use auth::{
 };
 use std::sync::{Arc, atomic::AtomicBool};
 
+#[path = "tests/refresh_tests.rs"]
+mod refresh_tests;
+
 #[test]
 fn cloud_reports_browser_return_before_exchanging_the_code() {
     let mut fixture = Fixture::new();
@@ -174,7 +177,7 @@ struct FakeTransport {
     fail_exchange: AtomicBool,
     fail_before_send: AtomicBool,
     fail_revoke: AtomicBool,
-    fail_session: AtomicBool,
+    session_failure: Mutex<Option<Failure>>,
     generation: Option<Arc<AtomicU64>>,
     on_exchange: Option<Arc<dyn Fn() + Send + Sync>>,
     on_session: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -190,6 +193,8 @@ struct FakeTransport {
     token_expires_in: Mutex<Option<u64>>,
     fail_revoke_for: Mutex<Option<String>>,
     seen: Mutex<Vec<String>>,
+    session_bearers: Mutex<Vec<String>>,
+    workspace_bearers: Mutex<Vec<String>>,
 }
 
 impl Transport for Arc<FakeTransport> {
@@ -236,15 +241,16 @@ impl Transport for Arc<FakeTransport> {
             iss: config().issuer,
         })
     }
-    fn session(&self, _: &Config, _: &str) -> Result<AccountSession, Failure> {
+    fn session(&self, _: &Config, bearer: &str) -> Result<AccountSession, Failure> {
+        self.session_bearers.lock().unwrap().push(bearer.to_owned());
         if let Some(action) = &self.on_session {
             action();
         }
         if let Some(generation) = &self.generation {
             generation.fetch_add(1, Ordering::AcqRel);
         }
-        if self.fail_session.load(Ordering::Acquire) {
-            return Err(Failure::Offline);
+        if let Some(failure) = *self.session_failure.lock().unwrap() {
+            return Err(failure);
         }
         Ok(self
             .returned_session
@@ -267,7 +273,11 @@ impl Transport for Arc<FakeTransport> {
         }
         Ok(())
     }
-    fn workspaces(&self, _: &Config, _: &str) -> Result<Vec<EligibleWorkspace>, Failure> {
+    fn workspaces(&self, _: &Config, bearer: &str) -> Result<Vec<EligibleWorkspace>, Failure> {
+        self.workspace_bearers
+            .lock()
+            .unwrap()
+            .push(bearer.to_owned());
         let failure = *self.workspace_failure.lock().unwrap();
         if let Some(action) = &self.on_workspaces {
             action();
@@ -324,15 +334,16 @@ fn cloud_slow_workspace_reply_cannot_block_another_read_or_clear_rotated_access(
         destination_id: session().workspace.id,
     };
     std::thread::scope(|scope| {
-        let old =
-            scope.spawn(|| SharedEngine::new(&engine, 0).eligible_workspaces(&binding, &|| true));
+        let old = scope.spawn(|| {
+            SharedEngine::new(&engine, 0).eligible_workspaces(&binding, &|| true, &|| true)
+        });
         start
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         *fixture.transport.workspace_failure.lock().unwrap() = None;
         engine.lock().unwrap().refresh(145, || true).unwrap();
         let new = SharedEngine::new(&engine, 0)
-            .eligible_workspaces(&binding, &|| true)
+            .eligible_workspaces(&binding, &|| true, &|| true)
             .unwrap();
         assert_eq!(new[0].workspace.id, binding.destination_id);
         release.send(()).unwrap();
@@ -340,6 +351,41 @@ fn cloud_slow_workspace_reply_cannot_block_another_read_or_clear_rotated_access(
         assert!(engine.lock().unwrap().session().is_some());
         assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 2);
     });
+}
+
+#[test]
+fn superseded_workspace_read_keeps_the_account_connected() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    let read_current = Arc::new(AtomicBool::new(true));
+    let supersede_read = read_current.clone();
+    let transport = Arc::new(FakeTransport {
+        calls: AtomicU64::new(1),
+        on_session: Some(Arc::new(move || {
+            supersede_read.store(false, Ordering::Release);
+        })),
+        ..FakeTransport::default()
+    });
+    fixture.engine.transport = Arc::new(transport.clone());
+    fixture.engine = fixture.engine.with_clock(|| 200);
+    let binding = DestinationBinding {
+        account_id: session().user.id,
+        destination_id: session().workspace.id,
+    };
+
+    assert!(matches!(
+        fixture.engine.eligible_workspaces(&binding, &|| true, &|| {
+            read_current.load(Ordering::Acquire)
+        }),
+        Err(Failure::Cancelled)
+    ));
+    assert!(fixture.engine.session().is_some());
+    assert_eq!(
+        fixture.vault.read().unwrap().unwrap().refresh_token,
+        "synthetic-refresh-1"
+    );
+    fixture.engine.wait_remote_logout();
+    assert!(transport.revoked.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -356,16 +402,14 @@ fn cloud_workspace_unauthorized_closes_cached_access_without_revoking_the_grant(
         assert_eq!(
             fixture
                 .engine
-                .eligible_workspaces(&binding, &|| true)
+                .eligible_workspaces(&binding, &|| true, &|| true)
                 .unwrap_err(),
             failure
         );
         let unauthorized = failure == Failure::ReauthRequired;
         assert_eq!(fixture.engine.session().is_none(), unauthorized);
-        assert_eq!(
-            fixture.engine.status == AuthStatus::ReauthRequired,
-            unauthorized
-        );
+        assert!(fixture.engine.status == AuthStatus::SignedIn);
+        assert_eq!(fixture.engine.reconnecting(), unauthorized);
     }
     assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 1);
     assert_eq!(
@@ -377,7 +421,7 @@ fn cloud_workspace_unauthorized_closes_cached_access_without_revoking_the_grant(
     *fixture.transport.workspace_failure.lock().unwrap() = None;
     fixture
         .engine
-        .eligible_workspaces(&binding, &|| true)
+        .eligible_workspaces(&binding, &|| true, &|| true)
         .unwrap();
     assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 2);
     let active = fixture.engine.session().unwrap();
@@ -770,11 +814,11 @@ fn cloud_rotates_under_shared_state_and_keeps_access_only_in_memory() {
 }
 
 #[test]
-fn cloud_expired_exchange_session_or_vault_work_never_installs_access() {
+fn cloud_expired_auth_work_never_installs_access() {
     use std::sync::atomic::AtomicI64;
 
     for refresh in [false, true] {
-        for stage in ["exchange", "session", "vault"] {
+        for stage in ["exchange", "session", "workspaces", "vault"] {
             let mut fixture = Fixture::new();
             if refresh {
                 fixture.sign_in();
@@ -785,13 +829,16 @@ fn cloud_expired_exchange_session_or_vault_work_never_installs_access() {
             fixture.engine = fixture
                 .engine
                 .with_clock(move || read_clock.load(Ordering::Acquire));
-            let expire: Arc<dyn Fn() + Send + Sync> =
-                Arc::new(move || clock.store(started_at + 1, Ordering::Release));
+            let expiry_clock = clock.clone();
+            let expire: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                expiry_clock.fetch_max(started_at + 1, Ordering::AcqRel);
+            });
             fixture.transport = Arc::new(FakeTransport {
                 calls: AtomicU64::new(u64::from(refresh)),
                 token_expires_in: Mutex::new(Some(1)),
                 on_exchange: (stage == "exchange").then(|| expire.clone()),
                 on_session: (stage == "session").then(|| expire.clone()),
+                on_workspaces: (stage == "workspaces").then(|| expire.clone()),
                 fail_revoke: AtomicBool::new(true),
                 ..FakeTransport::default()
             });
@@ -814,22 +861,46 @@ fn cloud_expired_exchange_session_or_vault_work_never_installs_access() {
                     || true,
                 )
             };
-            assert_eq!(result, Err(Failure::ReauthRequired), "{refresh}/{stage}");
+            let expected = if refresh {
+                Failure::Offline
+            } else {
+                Failure::ReauthRequired
+            };
+            assert_eq!(result, Err(expected), "{refresh}/{stage}");
             assert!(fixture.engine.session().is_none(), "{refresh}/{stage}");
-            assert!(fixture.vault.read().unwrap().is_none());
-            fixture.restart();
-            fixture.engine.refresh(started_at + 2, || true).unwrap();
-            assert!(fixture.engine.session().is_none());
+            fixture.engine.wait_remote_logout();
+            let saved = fixture.vault.read().unwrap();
             assert_eq!(
-                fixture.transport.calls.load(Ordering::Acquire),
-                1 + u64::from(refresh)
+                saved
+                    .as_ref()
+                    .map(|credential| credential.refresh_token.as_str()),
+                refresh.then_some("synthetic-refresh-1"),
+                "{refresh}/{stage}"
             );
-            fixture
-                .transport
-                .fail_revoke
-                .store(false, Ordering::Release);
-            fixture.engine.sign_out().unwrap();
-            assert!(fixture.vault.read().unwrap().is_none());
+
+            let retry_at = started_at + 2;
+            *fixture.transport.token_expires_in.lock().unwrap() = None;
+            clock.store(retry_at, Ordering::Release);
+            let retry_clock = clock.clone();
+            fixture.engine = fixture
+                .reopen()
+                .with_clock(move || retry_clock.load(Ordering::Acquire));
+            fixture.engine.refresh(retry_at, || true).unwrap();
+            let seen = fixture.transport.seen.lock().unwrap();
+            if refresh {
+                assert_eq!(*seen, ["synthetic-refresh-0", "synthetic-refresh-1"]);
+                clock.store(retry_at + 1, Ordering::Release);
+                assert!(fixture.engine.session().is_some(), "{stage}");
+                assert_eq!(
+                    fixture.vault.read().unwrap().unwrap().refresh_token,
+                    "synthetic-refresh-2"
+                );
+                assert!(fixture.transport.revoked.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(*seen, ["code"]);
+                assert!(fixture.engine.session().is_none());
+                assert!(fixture.vault.read().unwrap().is_none());
+            }
         }
     }
 }
@@ -1000,9 +1071,8 @@ fn cloud_offline_receipt_principal_requires_a_current_unexpired_grant() {
         .transport
         .fail_before_send
         .store(true, Ordering::Release);
-    let result = fixture.engine.refresh(200, || true);
-    assert_eq!(result, Err(Failure::Offline));
-    fixture.engine.status = result.unwrap_err().into();
+    assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+    assert!(fixture.engine.status == AuthStatus::Offline);
     assert!(fixture.engine.session().is_none());
     let principal = fixture.engine.session_receipt_principal().unwrap();
     assert!(principal.same_grant(&session()));
@@ -1195,7 +1265,7 @@ fn cloud_folder_draft_rejects_grant_replaced_after_destination_check() {
     assert!(
         fixture
             .engine
-            .eligible_workspaces(&binding, &|| true)
+            .eligible_workspaces(&binding, &|| true, &|| true)
             .is_ok()
     );
     let attempt = begin_session_access_update(&mut fixture);
@@ -1210,7 +1280,7 @@ fn cloud_folder_draft_rejects_grant_replaced_after_destination_check() {
 
     fixture
         .engine
-        .eligible_workspaces(&binding, &|| true)
+        .eligible_workspaces(&binding, &|| true, &|| true)
         .unwrap();
     let current = fixture.engine.session().unwrap();
     let mut refreshed_grant = DraftGrantBinding {
@@ -1332,7 +1402,7 @@ fn sign_in_restores_the_saved_grant_after_cancelling_an_offline_access_update() 
     assert!(
         fixture
             .engine
-            .begin_account_sign_in(202, 4, || true)
+            .begin_account_sign_in(203, 4, || true)
             .unwrap()
             .is_none()
     );
@@ -1757,7 +1827,10 @@ fn cloud_rejected_refresh_removes_proof_even_if_state_write_fails() {
     let blocked = temporary.clone();
     let transport = Arc::new(FakeTransport {
         calls: AtomicU64::new(1),
-        token_grant: Mutex::new(Some("another-grant".into())),
+        returned_session: Mutex::new(Some(Session {
+            grant_id: "another-grant".into(),
+            ..session()
+        })),
         on_session: Some(Arc::new(move || {
             std::fs::create_dir(&blocked).unwrap();
         })),
@@ -2179,6 +2252,7 @@ fn cloud_snapshot_includes_grant_identifier_without_credentials() {
         capture_enabled: true,
         folder_sync_version: 1,
         status: AuthStatus::SignedIn,
+        reconnecting: false,
         identity: Some(Identity::from(&session())),
         expires_at: None,
         grant_expires_at: Some(10_000),
@@ -2190,6 +2264,7 @@ fn cloud_snapshot_includes_grant_identifier_without_credentials() {
     };
     let encoded = serde_json::to_value(&value).unwrap();
     assert_eq!(encoded["accessUpdateAvailable"], false);
+    assert_eq!(encoded["reconnecting"], false);
     // Onboarding uses this identifier to ignore workspace results for an old grant.
     assert_eq!(encoded["grantId"], "synthetic-grant");
     for field in [
@@ -2659,10 +2734,7 @@ fn rejected_refresh_keeps_staged_proof_under_a_closed_marker_for_revocation() {
     fixture.sign_in();
     let saved = save_staged_grant(&fixture);
     fixture.transport.fail_revoke.store(true, Ordering::Release);
-    fixture
-        .transport
-        .fail_session
-        .store(true, Ordering::Release);
+    *fixture.transport.workspace_failure.lock().unwrap() = Some(Failure::ReauthRequired);
     assert_eq!(
         fixture.engine.refresh(200, || true),
         Err(Failure::ReauthRequired)
@@ -2709,20 +2781,14 @@ fn repeat_sign_out_and_fresh_sign_in_keep_a_staged_grant_until_attempted() {
         save_staged_grant(&fixture);
         let proof = "synthetic-staged-proof";
         let blocked = fixture.engine.pause_remote_logout();
-        fixture
-            .transport
-            .fail_session
-            .store(true, Ordering::Release);
+        *fixture.transport.workspace_failure.lock().unwrap() = Some(Failure::ReauthRequired);
         assert_eq!(
             fixture.engine.refresh(200, || true),
             Err(Failure::ReauthRequired)
         );
         assert!(fixture.engine.sign_out().unwrap().is_none());
         if reconnect {
-            fixture
-                .transport
-                .fail_session
-                .store(false, Ordering::Release);
+            *fixture.transport.workspace_failure.lock().unwrap() = None;
             fixture.sign_in();
             assert!(fixture.engine.session().is_some());
         }
@@ -2885,7 +2951,10 @@ fn restart_recovers_logout_only_proofs_from_a_rejected_refresh() {
     let blocked_state = temporary.clone();
     fixture.engine.transport = Arc::new(Arc::new(FakeTransport {
         calls: AtomicU64::new(1),
-        token_grant: Mutex::new(Some("wrong-grant".into())),
+        returned_session: Mutex::new(Some(Session {
+            grant_id: "wrong-grant".into(),
+            ..session()
+        })),
         on_session: Some(Arc::new(move || {
             std::fs::create_dir(&blocked_state).unwrap()
         })),

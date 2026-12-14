@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(debug_assertions)]
+use crate::cloud::AuthStatus;
 use crate::cloud::{
     auth::{
         AccountSession, CAPTURE_AND_SESSION_SCOPE, CAPTURE_SCOPE,
@@ -9,7 +11,13 @@ use crate::cloud::{
     state::{Phase, StateStore},
     tests::{MemoryVault, session},
 };
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 #[cfg(debug_assertions)]
 #[path = "device_broker_grant_integration_tests.rs"]
@@ -20,9 +28,12 @@ const CLI_SCOPE: &str = "sessions:list sessions:read";
 #[cfg(debug_assertions)]
 const AUTHOR_SCOPE: &str = "members:read sessions:list sessions:read";
 
-struct NoRequests;
+#[derive(Default)]
+struct NoRequests {
+    revocation_attempted: AtomicBool,
+}
 
-impl crate::cloud::auth::Transport for NoRequests {
+impl crate::cloud::auth::Transport for Arc<NoRequests> {
     fn exchange(&self, _: &Config, _: &TokenRequest<'_>) -> Result<Tokens, Failure> {
         panic!("a cached, unexpired token does not need to rotate")
     }
@@ -36,6 +47,7 @@ impl crate::cloud::auth::Transport for NoRequests {
     }
 
     fn revoke(&self, _: &Config, _: &str) -> Result<(), Failure> {
+        self.revocation_attempted.store(true, Ordering::Release);
         panic!("a broker request does not revoke a grant")
     }
 }
@@ -51,7 +63,7 @@ impl Engine {
         let mut engine = Self::new(
             Some(config),
             Box::new(Arc::new(MemoryVault::default())),
-            Box::new(NoRequests),
+            Box::new(Arc::new(NoRequests::default())),
             state,
         )
         .with_clock(|| 1);
@@ -137,7 +149,7 @@ fn never_falls_back_to_device_proof_when_token_is_unavailable() {
     for (status, reply, expected) in [
         (404, "{}", Failure::Unavailable),
         (403, "{}", Failure::Rejected),
-        (401, "{}", Failure::ReauthRequired),
+        (401, "{}", Failure::Offline),
         // Legacy server: no `scope` echo -> failure.
         (200, r#"{"access_token":"x"}"#, Failure::InvalidResponse),
         // Extra echoed scope -> failure.
@@ -174,11 +186,17 @@ fn never_falls_back_to_device_proof_when_token_is_unavailable() {
         let directory = tempfile::tempdir().unwrap();
         let mut engine =
             Engine::with_test_cli_grant(directory.path(), CAPTURE_SESSION_AND_TEAM_JOIN_SCOPE);
+        let transport = Arc::new(NoRequests::default());
+        engine.transport = Arc::new(transport.clone());
         engine.config = Some(config);
         assert!(matches!(
             engine.cli_device_session(ReadScope::Sessions, &|| true),
             Err(error) if error == expected
         ));
+        assert_eq!(engine.session().is_none(), status == 401);
+        assert!(engine.status == AuthStatus::SignedIn);
+        engine.wait_remote_logout();
+        assert!(!transport.revocation_attempted.load(Ordering::Acquire));
         let request = worker.join().unwrap();
         assert_eq!(
             request.line,

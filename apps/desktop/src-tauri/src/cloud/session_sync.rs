@@ -902,6 +902,7 @@ fn read_workspaces(
                             destination_id: principal.workspace.id.clone(),
                         },
                         current,
+                        current,
                     )
                     .map(|_| ())
             },
