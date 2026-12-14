@@ -1,0 +1,198 @@
+use super::*;
+use std::sync::Barrier;
+
+#[test]
+fn refresh_saves_the_successor_before_retrying_verification() {
+    for (session_failure, workspace_failure) in [
+        (Some(Failure::Offline), None),
+        (None, Some(Failure::OfflineBeforeSend)),
+    ] {
+        let mut fixture = Fixture::new();
+        let vault = fixture.vault.clone();
+        let proof_at_session = Arc::new(Mutex::new(None));
+        let observed_proof = proof_at_session.clone();
+        fixture.transport = Arc::new(FakeTransport {
+            on_session: Some(Arc::new(move || {
+                *observed_proof.lock().unwrap() = vault
+                    .read()
+                    .unwrap()
+                    .map(|credential| credential.refresh_token);
+            })),
+            ..FakeTransport::default()
+        });
+        fixture.restart();
+        fixture.sign_in();
+        *fixture.transport.session_failure.lock().unwrap() = session_failure;
+        *fixture.transport.workspace_failure.lock().unwrap() = workspace_failure;
+
+        assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+        assert_eq!(
+            proof_at_session.lock().unwrap().as_deref(),
+            Some("synthetic-refresh-1")
+        );
+        let record = fixture.engine.state.lock().unwrap().read().unwrap();
+        let saved = fixture.vault.read().unwrap().unwrap();
+        assert!(record.phase == state::Phase::Active && record.epoch == saved.epoch);
+        assert_eq!(saved.refresh_token, "synthetic-refresh-1");
+        assert!(fixture.engine.status == AuthStatus::Offline);
+        assert!(fixture.engine.session().is_none());
+        assert!(fixture.engine.reconnecting());
+
+        *fixture.transport.session_failure.lock().unwrap() = None;
+        *fixture.transport.workspace_failure.lock().unwrap() = None;
+        fixture.engine.refresh(201, || true).unwrap();
+        assert!(fixture.engine.status == AuthStatus::SignedIn);
+        assert!(fixture.engine.session().unwrap().same_grant(&saved.session));
+        assert!(!fixture.engine.reconnecting());
+        assert_eq!(
+            *fixture.transport.seen.lock().unwrap(),
+            ["code", "synthetic-refresh-0"]
+        );
+        assert_eq!(
+            *fixture.transport.session_bearers.lock().unwrap(),
+            [
+                "synthetic-access-0",
+                "synthetic-access-1",
+                "synthetic-access-1"
+            ]
+        );
+        let workspaces = fixture.transport.workspace_bearers.lock().unwrap();
+        assert_eq!(
+            workspaces.len(),
+            2 + usize::from(workspace_failure.is_some())
+        );
+        assert!(
+            workspaces[1..]
+                .iter()
+                .all(|bearer| bearer == "synthetic-access-1")
+        );
+        assert!(fixture.transport.revoked.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn concurrent_refreshes_respect_verification_backoff() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    *fixture.transport.workspace_failure.lock().unwrap() = Some(Failure::Offline);
+    assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+    assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+    assert_eq!(fixture.transport.workspace_bearers.lock().unwrap().len(), 2);
+
+    let engine = Mutex::new(fixture.engine);
+    let start = Barrier::new(4);
+    std::thread::scope(|scope| {
+        let calls: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    engine.lock().unwrap().refresh(201, || true)
+                })
+            })
+            .collect();
+        for call in calls {
+            assert_eq!(call.join().unwrap(), Err(Failure::Offline));
+        }
+    });
+    assert_eq!(fixture.transport.workspace_bearers.lock().unwrap().len(), 3);
+
+    *fixture.transport.workspace_failure.lock().unwrap() = None;
+    let mut engine = engine.into_inner().unwrap();
+    assert_eq!(engine.refresh(202, || true), Err(Failure::Offline));
+    assert_eq!(fixture.transport.workspace_bearers.lock().unwrap().len(), 3);
+    engine.refresh(203, || true).unwrap();
+    assert!(engine.session().is_some());
+    assert_eq!(fixture.transport.workspace_bearers.lock().unwrap().len(), 4);
+    assert_eq!(
+        *fixture.transport.seen.lock().unwrap(),
+        ["code", "synthetic-refresh-0"]
+    );
+}
+
+#[test]
+fn refresh_rotates_the_saved_successor_after_restart_or_expiry() {
+    for (restart, retry_at) in [(true, 201), (false, 260)] {
+        let mut fixture = Fixture::new();
+        fixture.sign_in();
+        *fixture.transport.session_failure.lock().unwrap() = Some(Failure::Offline);
+        assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+        assert!(fixture.engine.session().is_none());
+
+        *fixture.transport.session_failure.lock().unwrap() = None;
+        if restart {
+            fixture.restart();
+        }
+        fixture.engine.refresh(retry_at, || true).unwrap();
+        assert!(fixture.engine.session().is_some());
+        assert_eq!(
+            *fixture.transport.seen.lock().unwrap(),
+            ["code", "synthetic-refresh-0", "synthetic-refresh-1"]
+        );
+        assert_eq!(
+            *fixture.transport.session_bearers.lock().unwrap(),
+            [
+                "synthetic-access-0",
+                "synthetic-access-1",
+                "synthetic-access-2"
+            ]
+        );
+        assert_eq!(
+            fixture.vault.read().unwrap().unwrap().refresh_token,
+            "synthetic-refresh-2"
+        );
+    }
+}
+
+#[test]
+fn unauthorized_verification_closes_the_saved_successor() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    *fixture.transport.workspace_failure.lock().unwrap() = Some(Failure::Offline);
+    assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+
+    *fixture.transport.workspace_failure.lock().unwrap() = Some(Failure::ReauthRequired);
+    assert_eq!(
+        fixture.engine.refresh(201, || true),
+        Err(Failure::ReauthRequired)
+    );
+    assert!(fixture.engine.status == AuthStatus::ReauthRequired);
+    assert!(fixture.engine.session().is_none());
+    assert!(fixture.vault.read().unwrap().is_none());
+    fixture.engine.wait_remote_logout();
+    assert_eq!(
+        *fixture.transport.revoked.lock().unwrap(),
+        ["synthetic-refresh-1"]
+    );
+    fixture.restart();
+    fixture.engine.refresh(202, || true).unwrap();
+    assert!(fixture.engine.session().is_none());
+    assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn offline_sign_out_uses_the_saved_successor_for_revocation() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    *fixture.transport.workspace_failure.lock().unwrap() = Some(Failure::Offline);
+    fixture.transport.fail_revoke.store(true, Ordering::Release);
+    assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+
+    let proof = fixture.engine.sign_out().unwrap().unwrap();
+    assert!(fixture.vault.read().unwrap().is_none());
+    fixture.engine.revoke_in_background(proof);
+    fixture.engine.wait_remote_logout();
+    assert_eq!(
+        *fixture.transport.revoked.lock().unwrap(),
+        ["synthetic-refresh-1"]
+    );
+
+    *fixture.transport.workspace_failure.lock().unwrap() = None;
+    fixture.engine.refresh(201, || true).unwrap();
+    assert!(fixture.engine.status == AuthStatus::SignedOut);
+    assert!(fixture.engine.session().is_none());
+    fixture.restart();
+    fixture.engine.refresh(202, || true).unwrap();
+    assert!(fixture.engine.status == AuthStatus::SignedOut);
+    assert!(fixture.engine.session().is_none());
+    assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 2);
+}

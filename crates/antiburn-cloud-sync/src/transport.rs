@@ -11,7 +11,7 @@ use antiburn_cloud_capture::{
     UploadPlan,
 };
 use async_trait::async_trait;
-use reqwest::{Client, Method, Request, Response, Url, header::HeaderMap};
+use reqwest::{Client, Method, Request, Response, StatusCode, Url, header::HeaderMap};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     cell::Cell,
@@ -60,12 +60,12 @@ pub enum Operation {
 
 /// Guard admission against changes to the host's account access.
 ///
-/// The HTTP adapter calls this under the queue writer lock for the first request
-/// poll. It also calls this on network workers before reading more PUT content.
-/// Use a nonblocking account check. Do not start I/O or acquire a queue
-/// transaction. Call `start` exactly once while access is valid and fenced,
-/// then return `Ok(())`. If access is invalid or busy, return an error without
-/// calling `start`. The callback polls once and never waits for I/O.
+/// The HTTP adapter calls admission methods under the queue writer lock for the
+/// first request poll and on network workers before reading more PUT content.
+/// For admission, use a nonblocking account check. Do not start I/O or acquire a
+/// queue transaction. Call `start` exactly once while access is valid and
+/// fenced, then return `Ok(())`. If access is invalid or busy, return an error
+/// without calling `start`. The callback polls once and never waits for I/O.
 pub trait RequestFence: Send + Sync {
     /// Recheck saved host policy in the existing queue transaction before the
     /// first poll. Read only through `tx`. Do not acquire another store lock.
@@ -88,6 +88,11 @@ pub trait RequestFence: Send + Sync {
     fn part_body_started(&self) -> Option<Box<dyn Send>> {
         None
     }
+
+    /// Observe a 401 from the configured Cloud API on the blocking transport
+    /// worker, outside the dispatch transaction. Use the bearer only to
+    /// invalidate matching cached access.
+    fn bearer_rejected(&self, _: &str) {}
 }
 
 /// A bearer and the host fence for the same account access and operation.
@@ -434,7 +439,7 @@ impl HttpTransport {
         self.dispatch.check(&self.delivery)?;
         let RequestAuthorization { bearer, fence } = self.authorize(operation)?;
         let request = request
-            .bearer_auth(bearer)
+            .bearer_auth(&bearer)
             .build()
             .map_err(|_| TransportError::Offline)?;
         let recovery_operation = match route {
@@ -477,9 +482,14 @@ impl HttpTransport {
                     .refund_recovery(&self.delivery, attempt, operation, charge)?;
             }
         }
+        let response = response?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            fence.bearer_rejected(&bearer);
+            return Err(TransportError::Unauthorized.into());
+        }
         let response = self
             .runtime
-            .block_on(read_api(response?, route, &mut self.retry_wait))?;
+            .block_on(read_api(response, route, &mut self.retry_wait))?;
         self.dispatch.check_owner()?;
         Ok(response)
     }
@@ -1222,7 +1232,6 @@ async fn read_api(
 ) -> Result<ApiResponse, TransportError> {
     let status = response.status().as_u16();
     match status {
-        401 => return Err(TransportError::Unauthorized),
         403 => {
             let minimum = Duration::from_secs(60);
             let delay = retry_after(response.headers())

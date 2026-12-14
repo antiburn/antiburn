@@ -14,6 +14,9 @@ import { cloudReadScopeMessage, retryCloudRead } from "./cloudReadRetry"
 /** Use the same browser sign-in label in onboarding and Settings. */
 export const cloudGithubSignInLabel = "Sign in with GitHub"
 
+/** Use the same connection status in onboarding and Settings. */
+export const cloudOfflineTitle = "Cloud is temporarily unavailable"
+
 const statusMessages: Record<CloudSnapshot["status"], string> = {
   idle: "",
   opening: "Opening your browser…",
@@ -24,7 +27,7 @@ const statusMessages: Record<CloudSnapshot["status"], string> = {
   cancelled: "Sign-in cancelled.",
   expired: "This browser link expired. Try again to open a new link.",
   browser_failed: "Your browser could not open. Try again.",
-  offline: "Cloud could not connect. Check your connection and try again.",
+  offline: "Try again in a moment.",
   rejected: "Cloud could not verify this connection. Sign in again to continue.",
   invalid_response: "Cloud returned an unexpected response. Try again later.",
   credential_failed:

@@ -5,7 +5,12 @@ import { CloudAccountAvatar } from "../components/CloudAccountAvatar"
 import type { CloudPort } from "../lib/cloud"
 import { cloudFolderSyncBinding, folderSyncUploadScope } from "../lib/cloudFolderSync"
 import { noteCloudAction } from "../lib/onboardingAnalytics"
-import { CloudSession, cloudGithubSignInLabel, cloudStatusMessage } from "./CloudSession"
+import {
+  CloudSession,
+  cloudGithubSignInLabel,
+  cloudOfflineTitle,
+  cloudStatusMessage,
+} from "./CloudSession"
 import { CloudFolderSyncHost } from "./CloudFolderSyncHost"
 import { CloudOnboardingLocalTools } from "./CloudOnboardingLocalTools"
 import "./onboarding.css"
@@ -30,9 +35,11 @@ const focusHeading = (node: HTMLHeadingElement | null) => node?.focus()
 
 function CloudHandoff({
   authEnabled,
+  offline,
   children,
 }: {
   authEnabled: boolean
+  offline: boolean
   children: ReactNode
 }) {
   return (
@@ -40,12 +47,18 @@ function CloudHandoff({
       <div className="cloud-connection">
         <img className="cloud-app-icon" src={appIcon} alt="" />
         <h1 className="type-onboarding-title" tabIndex={-1} ref={focusHeading}>
-          {authEnabled ? "Sign in to Antiburn" : "Session sync is coming soon"}
+          {offline
+            ? cloudOfflineTitle
+            : authEnabled
+              ? "Sign in to Antiburn"
+              : "Session sync is coming soon"}
         </h1>
         <p className="type-onboarding-body text-onboarding-muted">
-          {authEnabled
-            ? "Sign in with GitHub, then approve this device in your browser. Choose which folders to sync in Desktop."
-            : "Learn about bringing your session insights together across devices."}
+          {offline
+            ? "Go back to use Antiburn locally."
+            : authEnabled
+              ? "Sign in with GitHub, then approve this device in your browser. Choose which folders to sync in Desktop."
+              : "Learn about bringing your session insights together across devices."}
         </p>
         {children}
       </div>
@@ -147,16 +160,12 @@ export function CloudOnboarding({
   const waiting =
     !accessUpdateWaiting && cloud.authEnabled && ["waiting", "opening"].includes(cloud.status)
   const checkingSignIn = cloud.authEnabled && cloud.status === "returned"
+  const offline = cloud.status === "offline"
   const signInFailed =
     value.loaded &&
-    [
-      "expired",
-      "browser_failed",
-      "offline",
-      "rejected",
-      "invalid_response",
-      "credential_failed",
-    ].includes(cloud.status)
+    ["expired", "browser_failed", "rejected", "invalid_response", "credential_failed"].includes(
+      cloud.status,
+    )
   const footerError = error ?? (!complete ? value.error : null)
 
   function finish() {
@@ -197,7 +206,7 @@ export function CloudOnboarding({
         >
           <div className="onboarding-drag-region" data-tauri-drag-region />
           {screen === "handoff" ? (
-            <CloudHandoff authEnabled={cloud.authEnabled}>
+            <CloudHandoff authEnabled={cloud.authEnabled} offline={offline}>
               {waiting ? (
                 <button
                   className="onboarding-secondary"
@@ -206,7 +215,8 @@ export function CloudOnboarding({
                 >
                   Cancel sign-in
                 </button>
-              ) : !accessUpdateWaiting &&
+              ) : !offline &&
+                !accessUpdateWaiting &&
                 !checkingSignIn &&
                 (cloud.authEnabled || waitlisted) ? (
                 <button
@@ -306,7 +316,8 @@ export function CloudOnboarding({
                     {footerError}
                   </span>
                 )}
-                {(showFolders ||
+                {(offline ||
+                  showFolders ||
                   (screen === "identity" && !canContinue) ||
                   value.accountReadFailed) && (
                   <button

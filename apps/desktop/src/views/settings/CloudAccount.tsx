@@ -10,6 +10,7 @@ import {
 } from "../../onboarding/CloudFolderSyncHost"
 import {
   cloudGithubSignInLabel,
+  cloudOfflineTitle,
   cloudStatusMessage,
   type CloudSession,
   type CloudViewSnapshot,
@@ -148,8 +149,11 @@ export function CloudAccount({
   const checkingAccount = accountLoading && !cloud.identity && !waitingForBrowser
   const readFailed = accountReadFailed && !waitingForBrowser
   const signedIn = cloud.status === "signed_in"
+  const offline = cloud.status === "offline"
   const needsSignOut =
-    !!cloud.identity || ["reauth_required", "credential_failed"].includes(cloud.status)
+    !!cloud.identity ||
+    !!cloud.reconnecting ||
+    ["reauth_required", "credential_failed"].includes(cloud.status)
   const accountMessage = readFailed
     ? "Could not check Cloud sign-in."
     : (value.error ??
@@ -181,13 +185,15 @@ export function CloudAccount({
           >
             {checkingAccount
               ? "Checking Cloud sign-in…"
-              : cloud.identity
-                ? `Signed in as ${cloud.identity.login}`
-                : readFailed
-                  ? "Cloud account"
-                  : cloud.authEnabled
-                    ? "Not signed in"
-                    : "Antiburn Cloud is coming soon"}
+              : offline
+                ? cloudOfflineTitle
+                : cloud.identity
+                  ? `Signed in as ${cloud.identity.login}`
+                  : readFailed
+                    ? "Cloud account"
+                    : cloud.authEnabled
+                      ? "Not signed in"
+                      : "Antiburn Cloud is coming soon"}
           </p>
           {workspaces?.workspaceCount != null && (
             <p className="type-footnote text-label-secondary" aria-live="polite">
@@ -209,7 +215,7 @@ export function CloudAccount({
             </p>
           )}
         </div>
-        {(readFailed || checkingAccount) && (
+        {(readFailed || checkingAccount || offline) && (
           <PushButton
             className="shrink-0"
             disabled={accountLoading}
@@ -218,7 +224,7 @@ export function CloudAccount({
             Check again
           </PushButton>
         )}
-        {!checkingAccount && !readFailed && !cloud.authEnabled && !needsSignOut && (
+        {!checkingAccount && !readFailed && !offline && !cloud.authEnabled && !needsSignOut && (
           <button
             className="inline-flex min-h-10 shrink-0 items-center gap-1 rounded-control type-callout text-label-secondary hover:text-label disabled:opacity-50"
             disabled={accountBusy}
@@ -230,6 +236,7 @@ export function CloudAccount({
         {!checkingAccount &&
           cloud.authEnabled &&
           !readFailed &&
+          !offline &&
           !cloud.identity &&
           !accessUpdateWaiting &&
           !checkingSignIn && (
@@ -314,9 +321,11 @@ export function CloudAccount({
                   : binding
                     ? "Cloud folder setup is unavailable."
                     : "Could not verify your Cloud workspaces."
-                : cloud.authEnabled
-                  ? "Sign in to manage Cloud folders."
-                  : "Uploads are unavailable on this device."
+                : offline
+                  ? "Cloud folders are unavailable."
+                  : cloud.authEnabled
+                    ? "Sign in to manage Cloud folders."
+                    : "Uploads are unavailable on this device."
             }
           >
             {signedIn && !readFailed && (

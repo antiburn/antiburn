@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { useSyncExternalStore } from "react"
 import { expect, it, vi } from "vitest"
+import { emptyCloudSnapshot } from "../../lib/cloud"
 import { CloudSession } from "../../onboarding/CloudSession"
 import { cloudAccountFixture } from "../../onboarding/__tests__/cloudAccountFixture"
 import { CloudAccount } from "./CloudAccount"
@@ -34,6 +35,35 @@ it("keeps sign-in available when opening the browser fails", async () => {
   fireEvent.click(signIn)
   expect(port.begin).toHaveBeenCalledTimes(2)
   await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument())
+})
+
+it("checks an offline Cloud connection again without asking the user to sign in", async () => {
+  const { port } = cloudAccountFixture()
+  const healthy = await port.read()
+  vi.mocked(port.read)
+    .mockResolvedValueOnce({
+      ...emptyCloudSnapshot,
+      authEnabled: true,
+      status: "offline",
+      reconnecting: true,
+    })
+    .mockResolvedValueOnce(healthy)
+  render(<Account session={new CloudSession(port, { analytics: false })} />)
+
+  expect(await screen.findByText("Cloud is temporarily unavailable")).toBeVisible()
+  expect(screen.getByText("Cloud folders are unavailable.")).toBeVisible()
+  expect(screen.queryByText("Not signed in")).not.toBeInTheDocument()
+  expect(screen.queryByRole("button", { name: "Sign in with GitHub" })).not.toBeInTheDocument()
+  expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled()
+  expect(screen.queryByRole("switch")).not.toBeInTheDocument()
+
+  const check = screen.getByRole("button", { name: "Check again" })
+  fireEvent.click(check)
+  expect(check).toBeDisabled()
+  expect(await screen.findByText("Signed in as Example")).toBeVisible()
+  expect(screen.queryByText("Cloud is temporarily unavailable")).not.toBeInTheDocument()
+  expect(port.begin).not.toHaveBeenCalled()
+  expect(port.save).not.toHaveBeenCalled()
 })
 
 it.each([

@@ -98,6 +98,8 @@ export interface CloudSnapshot {
   accessUpdateAvailable?: boolean
   accessUpdate?: "waiting" | "denied" | "failed" | null
   status: CloudStatus
+  /** A saved connection can recover without approval. This does not grant access. */
+  reconnecting?: boolean
   identity: { id: string; login: string; avatarUrl?: string | null } | null
   expiresAt?: number | null
   grantId?: string | null

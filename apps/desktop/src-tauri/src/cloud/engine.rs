@@ -70,6 +70,29 @@ struct Access {
     session: Session,
 }
 
+/// Keep a bounded retry delay and reuse the rotated access proof while it is fresh.
+/// The vault already holds the successor. This state never grants request authority.
+struct RefreshRetry {
+    epoch: String,
+    at: i64,
+    delay: i64,
+    verification: Option<RefreshVerification>,
+}
+
+const MAX_REFRESH_RETRY_SECONDS: i64 = 30;
+
+struct RefreshVerification {
+    tokens: auth::Tokens,
+    started_at: i64,
+}
+
+impl RefreshVerification {
+    fn access_deadline(&self) -> i64 {
+        self.started_at
+            .saturating_add(self.tokens.expires_in as i64)
+    }
+}
+
 /// In-flight HTTP authority. Only the engine can accept or invalidate its result.
 pub(super) struct AccessRequest {
     config: Config,
@@ -137,10 +160,11 @@ pub(super) trait RequestAuthority {
     ) -> Result<T, Failure>;
 
     /// Fetch eligible destinations without exposing the bearer. A current 401
-    /// closes cached access without revoking the stored grant.
+    /// clears cached access and leaves the saved grant available for refresh.
     fn eligible_workspaces(
         &mut self,
         binding: &super::DestinationBinding,
+        account_current: &dyn Fn() -> bool,
         current: &dyn Fn() -> bool,
     ) -> Result<Vec<EligibleWorkspace>, Failure> {
         let generation = self.expected_generation();
@@ -148,7 +172,7 @@ pub(super) trait RequestAuthority {
             if engine.generation != generation {
                 return Err(Failure::Cancelled);
             }
-            engine.workspace_request(binding, current)
+            engine.workspace_request(binding, account_current, current)
         })??;
         let observation = super::session_sync::begin_workspace_check();
         let result = request.workspaces(transport.as_ref(), &|| {
@@ -185,15 +209,27 @@ pub(super) trait RequestAuthority {
 
     /// Retain the validated Team list used for the worker's authority check.
     fn capture_workspaces(
-        &self,
+        &mut self,
         request: &AccessRequest,
         transport: &dyn Transport,
         current: &dyn Fn() -> bool,
     ) -> Result<Vec<EligibleWorkspace>, Failure> {
         let check = super::session_sync::begin_workspace_check();
-        let result = request.workspaces(transport, current);
+        let result = request.workspaces(transport, &|| {
+            current()
+                && self
+                    .with_engine(|engine| engine.request_current(request))
+                    .unwrap_or(false)
+        });
         if current() {
             self.observe_workspaces(&request.access.session, check, &result, current);
+            if matches!(result, Err(Failure::ReauthRequired)) {
+                self.with_engine_mut(|engine| {
+                    if current() {
+                        engine.reject_bearer(request.generation, &request.access.token);
+                    }
+                })?;
+            }
         }
         result
     }
@@ -218,6 +254,15 @@ pub(super) trait RequestAuthority {
                 engine.capture_access(account_id, resource_origin, account_current, current)
             })
             .map_err(|_| TransportError::Unauthorized)??;
+        request.verify_capture_workspace(
+            || {
+                self.capture_workspaces(&request, transport.as_ref(), &|| {
+                    account_current() && current()
+                })
+            },
+            destination.0,
+            destination.1,
+        )?;
         let live = || {
             account_current()
                 && current()
@@ -225,11 +270,6 @@ pub(super) trait RequestAuthority {
                     .with_engine(|engine| engine.request_current(&request))
                     .unwrap_or(false)
         };
-        request.verify_capture_workspace(
-            || self.capture_workspaces(&request, transport.as_ref(), &live),
-            destination.0,
-            destination.1,
-        )?;
         let response = super::upload::api_request(&request.config, &request.access.token, || {
             if live() {
                 Ok(())
@@ -270,6 +310,7 @@ impl<'a> SharedEngine<'a> {
     pub(super) fn capture_token(
         &mut self,
         delivery: &antiburn_cloud_sync::queue::Delivery,
+        account_current: &dyn Fn() -> bool,
         current: &dyn Fn() -> bool,
     ) -> Result<String, antiburn_cloud_capture::TransportError> {
         use antiburn_cloud_capture::TransportError;
@@ -285,22 +326,22 @@ impl<'a> SharedEngine<'a> {
                 engine.capture_access(
                     &delivery.identity.account_id,
                     &delivery.service.resource,
-                    current,
+                    account_current,
                     current,
                 )
             })
             .map_err(|_| TransportError::Unauthorized)??;
+        request.verify_capture_workspace(
+            || self.capture_workspaces(&request, transport.as_ref(), current),
+            &delivery.identity.destination_id,
+            delivery.membership_generation.as_deref(),
+        )?;
         let live = || {
             current()
                 && self
                     .with_engine(|engine| engine.request_current(&request))
                     .unwrap_or(false)
         };
-        request.verify_capture_workspace(
-            || self.capture_workspaces(&request, transport.as_ref(), &live),
-            &delivery.identity.destination_id,
-            delivery.membership_generation.as_deref(),
-        )?;
         if !live() {
             return Err(TransportError::Unauthorized);
         }
@@ -370,6 +411,7 @@ pub struct Engine {
     pub attempt: Option<Attempt>,
     pub(super) access_update: Option<AccessUpdateStatus>,
     access: Option<Arc<Access>>,
+    refresh_retry: Option<RefreshRetry>,
     offline_receipt_principal: Option<(u64, Session)>,
     clock: Box<dyn Fn() -> i64 + Send>,
     pub status: AuthStatus,
@@ -398,6 +440,7 @@ impl Engine {
             attempt: None,
             access_update: None,
             access: None,
+            refresh_retry: None,
             offline_receipt_principal: None,
             clock: Box::new(super::now),
             status: AuthStatus::Idle,
@@ -430,6 +473,35 @@ impl Engine {
             .map(|access| &access.session)
     }
 
+    /// Identify a saved connection that can reconnect without browser approval.
+    pub(super) fn reconnecting(&self) -> bool {
+        self.refresh_retry.is_some()
+            || (self.status == AuthStatus::SignedIn && self.session().is_none())
+    }
+
+    /// Restore on startup and retry temporary storage or connection failures.
+    pub(super) fn needs_refresh(&self) -> bool {
+        !self.sign_out_marker_failed
+            && (self.reconnecting()
+                || matches!(
+                    self.status,
+                    AuthStatus::Idle | AuthStatus::CredentialFailed | AuthStatus::Unavailable
+                ))
+    }
+
+    /// Invalidate only the bearer that received a Cloud API 401. A late reply
+    /// cannot clear a newer access token or revoke the stored grant.
+    pub(super) fn reject_bearer(&mut self, generation: u64, bearer: &str) {
+        if self.generation == generation
+            && self
+                .access
+                .as_ref()
+                .is_some_and(|access| access.token == bearer)
+        {
+            self.access = None;
+        }
+    }
+
     /// Identify a current sign-in for receipt display. A retry-safe offline
     /// refresh can establish this binding even when no token is available.
     pub(super) fn session_receipt_principal(&self) -> Option<&Session> {
@@ -454,12 +526,13 @@ impl Engine {
     fn workspace_request(
         &mut self,
         binding: &super::DestinationBinding,
+        account_current: &dyn Fn() -> bool,
         current: &dyn Fn() -> bool,
     ) -> Result<(AccessRequest, Arc<dyn Transport>), Failure> {
         if !current() {
             return Err(Failure::Cancelled);
         }
-        self.refresh((self.clock)(), current)?;
+        self.refresh((self.clock)(), account_current)?;
         let request = self.access_request()?;
         if !current() || !binding.matches(&request.access.session) {
             return Err(Failure::Cancelled);
@@ -481,7 +554,6 @@ impl Engine {
                 return Err(Failure::Cancelled);
             }
             self.access = None;
-            self.status = AuthStatus::ReauthRequired;
         }
         result
     }
@@ -526,12 +598,9 @@ impl Engine {
             return Err(TransportError::Unauthorized);
         }
         self.refresh((self.clock)(), account_current)
-            .map_err(|failure| {
-                self.status = failure.into();
-                match failure {
-                    Failure::Offline | Failure::OfflineBeforeSend => TransportError::Offline,
-                    _ => TransportError::Unauthorized,
-                }
+            .map_err(|failure| match failure {
+                Failure::Offline | Failure::OfflineBeforeSend => TransportError::Offline,
+                _ => TransportError::Unauthorized,
             })?;
         let request = self
             .access_request()
@@ -563,7 +632,6 @@ impl Engine {
         }
         if response.status == 401 && self.request_current(request) {
             self.access = None;
-            self.status = AuthStatus::ReauthRequired;
         }
         if !current() || self.session().is_none() {
             return Err(TransportError::Unauthorized);
@@ -584,6 +652,7 @@ impl Engine {
         });
         if state.is_err() {
             self.access = None;
+            self.refresh_retry = None;
         }
         state
     }
@@ -626,6 +695,7 @@ impl Engine {
         // An explicit sign-in replaces any pending listener, including one lost on restart.
         self.attempt = None;
         self.access_update = None;
+        self.refresh_retry = None;
         let mut saved = self.vault.read()?;
         if saved
             .as_ref()
@@ -1138,7 +1208,7 @@ impl Engine {
             .validate(config, started_at)
             .and_then(|()| {
                 if started_at.saturating_add(tokens.expires_in as i64) <= (self.clock)() {
-                    return Err(Failure::InvalidResponse);
+                    return Err(Failure::Offline);
                 }
                 if !current() {
                     return Err(Failure::Cancelled);
@@ -1150,6 +1220,13 @@ impl Engine {
                     move |transport| transport.session(&config, &access),
                     |_, _| {},
                 )
+                .inspect_err(|failure| {
+                    tracing::debug!(
+                        stage = "account_session",
+                        ?failure,
+                        "Cloud verification failed"
+                    );
+                })
             })
             .and_then(|account| {
                 if !tokens.matches_session(&account) {
@@ -1160,20 +1237,33 @@ impl Engine {
                 }
                 let origin = config.clone();
                 let access = tokens.access_token.clone();
-                let eligible = self.auth_request(
-                    current,
-                    move |transport| transport.workspaces(&origin, &access),
-                    |_, _| {},
-                )?;
+                let eligible = self
+                    .auth_request(
+                        current,
+                        move |transport| transport.workspaces(&origin, &access),
+                        |_, _| {},
+                    )
+                    .inspect_err(|failure| {
+                        tracing::debug!(
+                            stage = "workspaces",
+                            ?failure,
+                            "Cloud verification failed"
+                        );
+                    })?;
                 let session = account.with_personal(personal_anchor(&eligible)?.clone())?;
                 let checked_at = started_at.max((self.clock)());
-                session.validate(config, checked_at)?;
+                session.validate_grant(config, checked_at)?;
+                if session.access_expires_at <= started_at
+                    || session.access_expires_at > session.expires_at
+                {
+                    return Err(Failure::InvalidResponse);
+                }
                 let expires_at = started_at
                     .saturating_add(tokens.expires_in as i64)
                     .min(session.expires_at)
                     .min(session.access_expires_at);
                 if expires_at <= checked_at {
-                    return Err(Failure::InvalidResponse);
+                    return Err(Failure::Offline);
                 }
                 Ok((session, expires_at))
             })
@@ -1191,21 +1281,7 @@ impl Engine {
         current: impl Fn() -> bool,
     ) -> Result<(), Failure> {
         let config = self.config.clone().ok_or(Failure::Unavailable)?;
-        let session = self
-            .verify_tokens(&config, &tokens, started_at, &current)
-            .and_then(|(session, expires_at)| {
-                if previous
-                    .filter(|old| !old.logout_only)
-                    .is_some_and(|previous| {
-                        !previous.session.same_grant(&session)
-                            || previous.refresh_token == tokens.refresh_token
-                    })
-                {
-                    Err(Failure::InvalidResponse)
-                } else {
-                    Ok((session, expires_at))
-                }
-            });
+        let session = self.verify_tokens(&config, &tokens, started_at, &current);
         if !current() || session.is_err() {
             self.discard_tokens(guard, &config, &tokens, previous)?;
             return Err(if current() {
@@ -1248,14 +1324,19 @@ impl Engine {
                 Failure::ReauthRequired
             });
         }
+        self.install_access(tokens.access_token, expires_at, record.epoch, session);
+        Ok(())
+    }
+
+    fn install_access(&mut self, token: String, expires_at: i64, epoch: String, session: Session) {
         self.access = Some(Arc::new(Access {
-            token: tokens.access_token,
+            token,
             expires_at,
-            epoch: record.epoch,
+            epoch,
             session,
         }));
+        self.refresh_retry = None;
         self.status = AuthStatus::SignedIn;
-        Ok(())
     }
 
     /// Close local access without waiting for the network. A saved pair stays
@@ -1268,6 +1349,7 @@ impl Engine {
         previous: Option<&Credential>,
     ) -> Result<(), Failure> {
         self.access = None;
+        self.refresh_retry = None;
         let mut proofs = Vec::new();
         if let Some(old) = previous.filter(|old| old.refresh_token != tokens.refresh_token) {
             proofs.push(old.refresh_token.clone());
@@ -1358,6 +1440,23 @@ impl Engine {
     /// Restore or rotate one fixed grant inside the worker. Persist uncertainty
     /// before exchange; never retry a predecessor after an uncertain response.
     pub fn refresh(&mut self, started_at: i64, current: impl Fn() -> bool) -> Result<(), Failure> {
+        let result = self.refresh_grant(started_at, &current);
+        if matches!(result, Err(Failure::ReauthRequired | Failure::Cancelled)) {
+            self.refresh_retry = None;
+        }
+        if let Err(failure) = result
+            && current()
+        {
+            self.status = failure.into();
+        }
+        result
+    }
+
+    fn refresh_grant(
+        &mut self,
+        started_at: i64,
+        current: &impl Fn() -> bool,
+    ) -> Result<(), Failure> {
         self.offline_receipt_principal = None;
         let Some(config) = self.config.clone() else {
             return Ok(());
@@ -1369,10 +1468,11 @@ impl Engine {
                 Err(Failure::CredentialFailed)
             };
         }
-        let (mut guard, mut record) = self.read_state()?;
+        let (mut guard, record) = self.read_state()?;
         let checked_at = started_at.max((self.clock)());
         if record.phase != Phase::Active {
             self.access = None;
+            self.refresh_retry = None;
             self.status = match record.phase {
                 Phase::SignedOut => {
                     self.reclaim_closed(record);
@@ -1410,6 +1510,7 @@ impl Engine {
         }
         if !current() {
             self.access = None;
+            self.refresh_retry = None;
             return Err(Failure::Cancelled);
         }
         if self.access.as_ref().is_some_and(|access| {
@@ -1424,6 +1525,7 @@ impl Engine {
         self.access = None;
         let Some(saved) = self.vault.read()? else {
             guard.replace(Phase::SignedOut)?;
+            self.refresh_retry = None;
             self.status = AuthStatus::SignedOut;
             return Ok(());
         };
@@ -1447,12 +1549,55 @@ impl Engine {
         {
             return Err(Failure::ReauthRequired);
         }
+        if let Some(retry) = &mut self.refresh_retry {
+            if retry.epoch != record.epoch {
+                self.refresh_retry = None;
+            } else if retry.at > checked_at
+                && retry.at <= checked_at.saturating_add(MAX_REFRESH_RETRY_SECONDS)
+            {
+                self.offline_receipt_principal = Some((self.generation, credential.session));
+                return Err(Failure::Offline);
+            } else if let Some(verification) = retry.verification.take()
+                && verification.access_deadline() > checked_at
+                && verification.tokens.refresh_token == credential.refresh_token
+            {
+                return self.verify_refresh(
+                    &mut guard,
+                    &config,
+                    &credential,
+                    verification,
+                    current,
+                );
+            }
+        }
+        let started_at = started_at.max((self.clock)());
+        self.rotate_refresh(
+            &mut guard,
+            record,
+            &config,
+            &credential,
+            started_at,
+            current,
+        )
+    }
+
+    /// Commit a matching successor before the independent reads. A restart can
+    /// restore the saved grant only through another verified rotation.
+    fn rotate_refresh(
+        &mut self,
+        guard: &mut Guard,
+        mut record: Record,
+        config: &Config,
+        credential: &Credential,
+        started_at: i64,
+        current: &impl Fn() -> bool,
+    ) -> Result<(), Failure> {
         // After dispatch, a lost response can mean the refresh proof was consumed.
         record.phase = Phase::ReauthRequired;
         guard.write(&record)?;
         let refresh = credential.refresh_token.clone();
         let tokens = match self.exchange(
-            &config,
+            config,
             move |transport, origin| {
                 transport.exchange(
                     origin,
@@ -1462,7 +1607,7 @@ impl Engine {
                 )
             },
             None,
-            &current,
+            current,
         ) {
             Ok(tokens) => tokens,
             Err(Failure::OfflineBeforeSend) if current() => {
@@ -1474,20 +1619,140 @@ impl Engine {
                     guard.write(&record)?;
                     return Err(Failure::Cancelled);
                 }
-                self.offline_receipt_principal = Some((self.generation, credential.session));
-                return Err(Failure::Offline);
+                tracing::debug!(
+                    stage = "token_exchange",
+                    failure = "before_send",
+                    "Cloud refresh deferred"
+                );
+                return Err(self.defer_refresh(credential, None, started_at));
             }
             Err(_) if !current() => return Err(Failure::Cancelled),
-            Err(_) => return Err(Failure::ReauthRequired),
+            Err(failure) => {
+                tracing::warn!(
+                    stage = "token_exchange",
+                    ?failure,
+                    "Cloud refresh requires sign-in"
+                );
+                return Err(Failure::ReauthRequired);
+            }
         };
-        self.accept(
-            &mut guard,
-            record,
-            tokens,
-            Some(&credential),
-            started_at,
-            current,
-        )
+        let verification = RefreshVerification { tokens, started_at };
+        let tokens = &verification.tokens;
+        let now = started_at.max((self.clock)());
+        if !current()
+            || tokens.validate(config, now).is_err()
+            || !tokens.matches_grant(&credential.session)
+            || tokens.refresh_token == credential.refresh_token
+        {
+            return self.reject_refresh(guard, config, tokens, credential, current);
+        }
+
+        // Save the successor with the last verified binding before the read-only
+        // checks. Restart can rotate the successor, but cannot use unverified access.
+        let successor = Credential {
+            refresh_token: tokens.refresh_token.clone(),
+            ..credential.clone()
+        };
+        if self.vault.write(Some(&successor)).is_err() {
+            tracing::warn!(
+                stage = "save_credential",
+                "Cloud refresh could not save the credential"
+            );
+            self.discard_tokens(guard, config, tokens, Some(credential))?;
+            return Err(Failure::CredentialFailed);
+        }
+        record.phase = Phase::Active;
+        if !current() {
+            return self.reject_refresh(guard, config, tokens, credential, current);
+        }
+        if let Err(failure) = guard.write(&record) {
+            tracing::warn!(
+                stage = "save_state",
+                ?failure,
+                "Cloud refresh could not save auth state"
+            );
+            self.discard_tokens(guard, config, tokens, Some(credential))?;
+            return Err(failure);
+        }
+        self.verify_refresh(guard, config, &successor, verification, current)
+    }
+
+    /// Retry read-only checks on demand. Bound the request rate without holding a
+    /// worker or the engine lock between attempts.
+    fn defer_refresh(
+        &mut self,
+        credential: &Credential,
+        verification: Option<RefreshVerification>,
+        checked_at: i64,
+    ) -> Failure {
+        let delay = self
+            .refresh_retry
+            .as_ref()
+            .map_or(1, |retry| (retry.delay * 2).min(MAX_REFRESH_RETRY_SECONDS));
+        self.refresh_retry = Some(RefreshRetry {
+            epoch: credential.epoch.clone(),
+            at: checked_at.max((self.clock)()).saturating_add(delay),
+            delay,
+            verification,
+        });
+        self.offline_receipt_principal = Some((self.generation, credential.session.clone()));
+        Failure::Offline
+    }
+
+    fn verify_refresh(
+        &mut self,
+        guard: &mut Guard,
+        config: &Config,
+        successor: &Credential,
+        verification: RefreshVerification,
+        current: &impl Fn() -> bool,
+    ) -> Result<(), Failure> {
+        let tokens = &verification.tokens;
+        if !current() {
+            return self.reject_refresh(guard, config, tokens, successor, current);
+        }
+        let verified = self.verify_tokens(config, tokens, verification.started_at, current);
+        let expired_bearer = verification.access_deadline() <= (self.clock)();
+        match verified {
+            Ok((session, expires_at)) if current() && successor.session.same_grant(&session) => {
+                self.install_access(
+                    verification.tokens.access_token,
+                    expires_at,
+                    successor.epoch.clone(),
+                    session,
+                );
+                Ok(())
+            }
+            Err(Failure::Offline | Failure::OfflineBeforeSend) if current() => {
+                let started_at = verification.started_at;
+                Err(self.defer_refresh(successor, Some(verification), started_at))
+            }
+            Err(Failure::Rejected | Failure::ReauthRequired) if current() && expired_bearer => {
+                let started_at = verification.started_at;
+                Err(self.defer_refresh(successor, None, started_at))
+            }
+            _ => self.reject_refresh(guard, config, tokens, successor, current),
+        }
+    }
+
+    fn reject_refresh(
+        &mut self,
+        guard: &mut Guard,
+        config: &Config,
+        tokens: &auth::Tokens,
+        previous: &Credential,
+        current: &impl Fn() -> bool,
+    ) -> Result<(), Failure> {
+        self.discard_tokens(guard, config, tokens, Some(previous))?;
+        if current() {
+            tracing::warn!(
+                stage = "verify_rotation",
+                "Cloud refresh rejected the credential"
+            );
+            Err(Failure::ReauthRequired)
+        } else {
+            Err(Failure::Cancelled)
+        }
     }
 
     fn finish_logout_only(
@@ -1498,6 +1763,7 @@ impl Engine {
         config: &Config,
     ) -> Result<(), Failure> {
         self.schedule_saved_logout(saved, config);
+        self.refresh_retry = None;
         let closed = record.closed()?;
         guard.write(&closed)?;
         self.reclaim_closed(closed);
@@ -1572,6 +1838,7 @@ impl Engine {
     /// A durable closed marker permits retrying a failed keyring deletion.
     pub(super) fn sign_out(&mut self) -> Result<Option<RemoteLogout>, Failure> {
         self.access = None;
+        self.refresh_retry = None;
         self.attempt = None;
         self.access_update = None;
         self.sign_out_marker_failed = true;

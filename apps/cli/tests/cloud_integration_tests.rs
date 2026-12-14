@@ -2936,14 +2936,27 @@ fn default_search_falls_back_only_when_the_broker_reports_disconnection() {
         json!({"status":"not_connected"}),
     );
     assert_eq!(read_success(output)["source"], "local");
-    let output = fixture.run_with_broker_reply(
-        fixture.command().args(["search", "sample", "--json"]),
-        json!({"status":"reauth_required"}),
-    );
-    assert_private_error(
-        output,
-        "reauth_required: sign in to Antiburn Desktop and try again",
-    );
+    for (status, expected) in [
+        (
+            "reauth_required",
+            "reauth_required: sign in to Antiburn Desktop and try again",
+        ),
+        (
+            "unavailable",
+            "temporarily_unavailable: Desktop could not verify Cloud access; try again",
+        ),
+    ] {
+        let output = fixture.run_with_broker_reply(
+            fixture.command().args(["search", "sample", "--json"]),
+            json!({"status":status}),
+        );
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).trim(),
+            format!("antiburn: {expected}"),
+        );
+    }
 }
 
 #[test]

@@ -322,6 +322,42 @@ it("ignores a workspace list from a replaced grant", async () => {
   expect(screen.queryByRole("button", { name: "Start syncing" })).not.toBeInTheDocument()
 })
 
+it("offers an account check and Back while Cloud is offline", async () => {
+  const { port } = cloudAccountFixture()
+  vi.mocked(port.read).mockResolvedValue({
+    ...emptyCloudSnapshot,
+    authEnabled: true,
+    status: "offline",
+  })
+  const onBack = vi.fn()
+  render(<CloudOnboarding port={port} analytics={false} onBack={onBack} onComplete={vi.fn()} />)
+  expect(
+    await screen.findByRole("heading", { name: "Cloud is temporarily unavailable" }),
+  ).toBeVisible()
+  expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled()
+  expect(screen.queryByRole("button", { name: "Sign in with GitHub" })).not.toBeInTheDocument()
+  expect(screen.queryByRole("button", { name: "Continue to folders" })).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole("button", { name: "Back" }))
+  expect(onBack).toHaveBeenCalledOnce()
+})
+
+it("offers another browser attempt after a failed first sign-in and a fresh account check", async () => {
+  const { port } = cloudAccountFixture()
+  const signedOut = { ...emptyCloudSnapshot, authEnabled: true, status: "signed_out" } as const
+  vi.mocked(port.read)
+    .mockResolvedValueOnce({ ...signedOut, status: "offline" })
+    .mockResolvedValueOnce(signedOut)
+  vi.mocked(port.begin).mockResolvedValueOnce({ ...signedOut, status: "waiting" })
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+
+  fireEvent.click(await screen.findByRole("button", { name: "Check again" }))
+  fireEvent.click(await screen.findByRole("button", { name: "Sign in with GitHub" }))
+  expect(await screen.findByRole("button", { name: "Cancel sign-in" })).toBeEnabled()
+  expect(port.begin).toHaveBeenCalledOnce()
+})
+
 it("keeps Cancel sign-in available during browser approval", async () => {
   const { port } = fixture({ status: "waiting", identity: null, destination: null })
   port.cancel = vi.fn(async () => ({
@@ -338,7 +374,7 @@ it("keeps Cancel sign-in available during browser approval", async () => {
 })
 
 it.each([
-  ["offline", "Cloud could not connect. Check your connection and try again."],
+  ["offline", "Try again in a moment."],
   ["browser_failed", "Your browser could not open. Try again."],
   ["reauth_required", "Sign in again to use Antiburn Cloud."],
   ["waiting", "Complete sign-in in your browser, then return here."],

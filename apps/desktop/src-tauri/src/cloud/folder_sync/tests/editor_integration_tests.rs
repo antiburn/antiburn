@@ -209,8 +209,8 @@ fn workspace_checks_keep_the_latest_verified_membership() {
     let previous_membership = account.clone();
     assert!(!previous_membership.has_destination_gap([&team]));
     account.workspaces[1].membership_generation = Some("new-membership".into());
-    assert!(editor.finish(newer, &account));
-    assert!(!editor.finish(older, &previous_membership));
+    assert!(editor.finish(newer, &account, None));
+    assert!(!editor.finish(older, &previous_membership, None));
     assert!(
         editor
             .cached(&account)
@@ -222,15 +222,62 @@ fn workspace_checks_keep_the_latest_verified_membership() {
     account.availability = Availability::WorkspaceAccess;
     account.workspaces.clear();
     assert!(!account.has_destination_gap([&team]));
-    assert!(!editor.finish(failed, &account));
+    let now = Instant::now();
+    let retry_at = now + EDITOR_RETRY_DELAY;
+    assert!(!editor.finish(failed, &account, Some(retry_at)));
     assert!(
         editor
-            .cached(&account)
+            .cached_for_read(&account, now)
             .unwrap()
             .has_destination_gap([&team])
     );
+    assert!(editor.cached_for_read(&account, retry_at).is_none());
     account.grant.grant_id = "replacement".into();
     assert!(editor.cached(&account).is_none());
+}
+
+#[test]
+fn editor_retries_first_transient_access_failure_and_keeps_recovered_result() {
+    let ready = Access {
+        owner: PolicyOwner {
+            issuer: "https://auth.example.test".into(),
+            resource: "https://api.example.test".into(),
+            account_id: "account".into(),
+        },
+        generation: 1,
+        grant: Binding {
+            account_id: "account".into(),
+            destination_id: "personal".into(),
+            grant_id: "grant".into(),
+            grant_expires_at: 100,
+        },
+        availability: Availability::Ready,
+        workspaces: Vec::new(),
+    };
+    let now = Instant::now();
+    let retry_at = now + EDITOR_RETRY_DELAY;
+    for availability in [
+        Availability::WorkspaceAccess,
+        Availability::CaptureUnavailable,
+    ] {
+        let mut editor = EditorAccess::default();
+        let failed = Access {
+            availability,
+            ..ready.clone()
+        };
+        let first = editor.start();
+        assert!(editor.finish(first, &failed, Some(retry_at)));
+        assert!(editor.cached_for_read(&ready, now).is_some());
+        assert!(editor.cached_for_read(&ready, retry_at).is_none());
+
+        let retry = editor.start();
+        assert!(editor.finish(retry, &ready, None));
+        assert!(!editor.finish(first, &failed, Some(retry_at)));
+        let cached = editor
+            .cached_for_read(&ready, retry_at + EDITOR_RETRY_DELAY)
+            .unwrap();
+        assert!(cached.availability == Availability::Ready);
+    }
 }
 
 #[tokio::test]

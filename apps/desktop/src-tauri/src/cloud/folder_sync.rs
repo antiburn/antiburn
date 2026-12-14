@@ -13,12 +13,13 @@ pub(super) use worker::start;
 
 use super::{
     AuthStatus, Controller, DestinationBinding, DraftGrantBinding, SavedDraft, Screen,
-    auth::{DeviceAction, EligibleWorkspace, Session, WorkspaceKind},
+    auth::{DeviceAction, EligibleWorkspace, Failure, Session, WorkspaceKind},
     engine::{RequestAuthority, SharedEngine},
     folder_catalog::{
         CatalogStatus, FolderCatalog, FolderPage, FolderRoots, inspect_folder_pick,
         inspect_saved_folder,
     },
+    upload,
 };
 use antiburn_cloud_sync::{
     policy::{
@@ -41,11 +42,13 @@ use std::{
 use tauri::{AppHandle, Emitter, Listener, Manager};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tokio::sync::{Mutex, Notify, OnceCell};
+use tokio::time::Instant;
 
 // Desktop capture needs source discovery and folder identity checks that the
 // headless worker does not provide.
 pub(super) const CAPTURE_SUPPORTED: bool = cfg!(unix);
 const EVENT_CHANGED: &str = "cloud:folder-sync-changed";
+const EDITOR_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// Hold one account-bound editor catalog and one connection to the shared
 /// queue. The durable approval revision belongs to SQLite.
@@ -363,6 +366,7 @@ impl Access {
 struct EditorAccess {
     latest_check: u64,
     saved: Option<Access>,
+    retry_at: Option<Instant>,
 }
 
 impl EditorAccess {
@@ -378,13 +382,22 @@ impl EditorAccess {
             .cloned()
     }
 
-    fn finish(&mut self, check: u64, access: &Access) -> bool {
-        if check != self.latest_check
-            || (access.availability == Availability::WorkspaceAccess
-                && self
-                    .saved
-                    .as_ref()
-                    .is_some_and(|saved| saved.same_connection(access)))
+    /// Keep the cached list for display while allowing reads to retry a failure.
+    fn cached_for_read(&self, account: &Access, now: Instant) -> Option<Access> {
+        self.cached(account)
+            .filter(|_| self.retry_at.is_none_or(|retry_at| now < retry_at))
+    }
+
+    fn finish(&mut self, check: u64, access: &Access, retry_at: Option<Instant>) -> bool {
+        if check != self.latest_check {
+            return false;
+        }
+        self.retry_at = retry_at;
+        if access.availability == Availability::WorkspaceAccess
+            && self
+                .saved
+                .as_ref()
+                .is_some_and(|saved| saved.same_connection(access))
         {
             return false;
         }
@@ -463,11 +476,14 @@ async fn account_access(app: &AppHandle, binding: Binding) -> Result<Access, Str
         .await
 }
 
-/// Use the last checked workspaces for catalog reads. A save uses fresh authority.
+/// Use the last checked workspaces until a failed check is due for retry.
 async fn editor_access(app: &AppHandle, binding: Binding) -> Result<Access, String> {
     let account = account_access(app, binding.clone()).await?;
     let controller = app.state::<Controller>();
-    let cached = controller.folder_sync.editor_access().cached(&account);
+    let cached = controller
+        .folder_sync
+        .editor_access()
+        .cached_for_read(&account, Instant::now());
     if let Some(cached) = cached {
         return Ok(cached);
     }
@@ -525,31 +541,37 @@ async fn access(app: &AppHandle, binding: Binding, allow_cached: bool) -> Result
                 account_id: session.user.id.clone(),
             };
             let mut workspaces = Vec::new();
-            let availability = if !session.allows(DeviceAction::CaptureWrite) {
-                Availability::DeviceAccess
+            let (availability, retry) = if !session.allows(DeviceAction::CaptureWrite) {
+                (Availability::DeviceAccess, false)
             } else {
                 let destination = DestinationBinding {
                     account_id: binding.account_id.clone(),
                     destination_id: binding.destination_id.clone(),
                 };
-                match engine.eligible_workspaces(&destination, &current) {
+                match engine.eligible_workspaces(&destination, &account_current, &current) {
                     Ok(eligible) => {
                         workspaces = eligible;
-                        if super::upload::capabilities(
+                        match upload::capabilities(
                             &mut engine,
                             &binding.account_id,
                             (&binding.destination_id, None),
+                            &account_current,
                             &current,
-                            &current,
-                        )
-                        .is_ok()
-                        {
-                            Availability::Ready
-                        } else {
-                            Availability::CaptureUnavailable
+                        ) {
+                            Ok(()) => (Availability::Ready, false),
+                            Err(error) => (
+                                Availability::CaptureUnavailable,
+                                matches!(
+                                    error,
+                                    upload::Failure::Offline | upload::Failure::Backpressure
+                                ),
+                            ),
                         }
                     }
-                    Err(_) => Availability::WorkspaceAccess,
+                    Err(error) => (
+                        Availability::WorkspaceAccess,
+                        matches!(error, Failure::Offline | Failure::OfflineBeforeSend),
+                    ),
                 }
             };
             engine
@@ -587,8 +609,13 @@ async fn access(app: &AppHandle, binding: Binding, allow_cached: bool) -> Result
                     .flatten()
                     .ok_or_else(|| "A newer workspace check is in progress.".into());
             }
-            let changed = account_current() && editor.finish(check, &access);
+            let retry_at = retry.then(|| Instant::now() + EDITOR_RETRY_DELAY);
+            let account_current = account_current();
+            let changed = account_current && editor.finish(check, &access, retry_at);
             drop(editor);
+            if account_current && let Some(retry_at) = retry_at {
+                notify_editor_retry(&app, generation, check, retry_at);
+            }
             if changed {
                 let _ = app.emit(EVENT_CHANGED, ());
                 status::notify(&app);
@@ -596,6 +623,22 @@ async fn access(app: &AppHandle, binding: Binding, allow_cached: bool) -> Result
             Ok(access)
         })
         .await
+}
+
+/// Wake the open editor through its existing watch. A closed editor does not read.
+fn notify_editor_retry(app: &AppHandle, generation: u64, check: u64, retry_at: Instant) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep_until(retry_at).await;
+        let controller = app.state::<Controller>();
+        let still_due = {
+            let editor = controller.folder_sync.editor_access();
+            editor.latest_check == check && editor.retry_at == Some(retry_at)
+        };
+        if controller.account_generation.load(Ordering::Acquire) == generation && still_due {
+            let _ = app.emit(EVENT_CHANGED, ());
+        }
+    });
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]

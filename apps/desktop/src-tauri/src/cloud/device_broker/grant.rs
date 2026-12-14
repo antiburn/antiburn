@@ -5,7 +5,7 @@
 
 use super::{AccessRequest, Engine, RequestAuthority, SharedEngine};
 use crate::cloud::auth::{self, DeviceAction, Failure, WorkspaceKind};
-use crate::cloud::{AuthStatus, device_broker::ReadScope};
+use crate::cloud::device_broker::ReadScope;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
@@ -35,10 +35,7 @@ impl Engine {
         if !current() {
             return Err(Failure::Cancelled);
         }
-        if let Err(error) = self.refresh((self.clock)(), current) {
-            self.status = error.into();
-            return Err(error);
-        }
+        self.refresh((self.clock)(), current)?;
         if !current() {
             return Err(Failure::Cancelled);
         }
@@ -67,8 +64,7 @@ impl Engine {
         }
         if matches!(result, Err(Failure::ReauthRequired)) {
             self.access = None;
-            self.status = AuthStatus::ReauthRequired;
-            return Err(Failure::ReauthRequired);
+            return Err(Failure::Offline);
         }
         Ok((
             request.config.resource.clone(),

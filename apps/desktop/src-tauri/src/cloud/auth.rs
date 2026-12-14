@@ -470,6 +470,16 @@ impl Tokens {
             && self.resource == session.resource
             && self.iss == session.iss
     }
+
+    /// Check a rotation reply against the last verified grant before saving its proof.
+    pub(super) fn matches_grant(&self, session: &Session) -> bool {
+        self.grant_id == session.grant_id
+            && self.user_id == session.user.id
+            && deadline(&self.grant_expires_at) == Ok(session.expires_at)
+            && same_actions(&self.scope, &session.scope)
+            && self.resource == session.resource
+            && self.iss == session.iss
+    }
 }
 
 /// Account session wire response. Reject legacy workspace authority claims.
@@ -855,13 +865,22 @@ fn exchange_failure(error: reqwest::Error) -> Failure {
 
 impl Transport for HttpTransport {
     fn exchange(&self, config: &Config, request: &TokenRequest<'_>) -> Result<Tokens, Failure> {
-        let tokens: Tokens = decode(
-            client(&config.token)?
-                .post(config.token.clone())
-                .json(request)
-                .send()
-                .map_err(exchange_failure)?,
-        )?;
+        let response = client(&config.token)
+            .map_err(|failure| match failure {
+                Failure::Offline => Failure::OfflineBeforeSend,
+                other => other,
+            })?
+            .post(config.token.clone())
+            .json(request)
+            .send()
+            .map_err(exchange_failure)?;
+        if response.status() != reqwest::StatusCode::OK {
+            tracing::debug!(
+                status = response.status().as_u16(),
+                "Cloud token exchange failed"
+            );
+        }
+        let tokens: Tokens = decode(response)?;
         // Keep usable logout proof until the engine decides whether to accept it.
         if !bounded(&tokens.refresh_token, 16_384) {
             return Err(Failure::InvalidResponse);

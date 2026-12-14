@@ -214,6 +214,7 @@ pub struct Snapshot {
     capture_enabled: bool,
     folder_sync_version: u8,
     status: AuthStatus,
+    reconnecting: bool,
     identity: Option<Identity>,
     expires_at: Option<i64>,
     grant_expires_at: Option<i64>,
@@ -325,10 +326,11 @@ fn snapshot(app: &tauri::AppHandle, engine: &Engine) -> Snapshot {
         status: if !current {
             AuthStatus::Cancelled
         } else if engine.status == AuthStatus::SignedIn && session.is_none() {
-            AuthStatus::ReauthRequired
+            AuthStatus::Offline
         } else {
             engine.status
         },
+        reconnecting: current && session.is_none() && engine.reconnecting(),
         identity: session.map(Identity::from),
         expires_at: engine
             .attempt
@@ -445,6 +447,9 @@ pub fn initialize(
     });
     #[cfg(unix)]
     device_broker::start(app.clone(), directory.to_path_buf());
+    if config.is_some() {
+        tauri::async_runtime::spawn(recover_account(app.clone()));
+    }
     folder_sync::start(app.clone(), config);
     Ok(())
 }
@@ -456,22 +461,47 @@ pub async fn cloud_status(app: tauri::AppHandle) -> Result<Snapshot, String> {
     let work = app.state::<Controller>().reads.clone();
     work.run(move || {
         let controller = app.state::<Controller>();
-        let generation = controller.account_generation.load(Ordering::Acquire);
         let mut engine = controller
             .engine
             .lock()
             .map_err(|_| "Cloud is unavailable.")?;
-        if engine.generation != generation {
-            return Ok(snapshot(&app, &engine));
-        }
-        if let Err(error) = engine.refresh(now(), || {
-            controller.account_generation.load(Ordering::Acquire) == generation
-        }) {
-            engine.status = error.into();
-        }
-        Ok(emit_snapshot(&app, snapshot(&app, &engine)))
+        Ok(refresh_account(&app, &mut engine))
     })
     .await
+}
+
+fn refresh_account(app: &tauri::AppHandle, engine: &mut Engine) -> Snapshot {
+    let controller = app.state::<Controller>();
+    let generation = engine.generation;
+    let current = || controller.account_generation.load(Ordering::Acquire) == generation;
+    if !current() {
+        return snapshot(app, engine);
+    }
+    let _ = engine.refresh(now(), current);
+    emit_snapshot(app, snapshot(app, engine))
+}
+
+/// Retry a previously active connection even when Settings is closed or sync
+/// cannot start. Leave new sign-in attempts to their caller.
+async fn recover_account(app: tauri::AppHandle) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        let work = app.state::<Controller>().reads.clone();
+        let app = app.clone();
+        let _ = work
+            .run(move || {
+                let controller = app.state::<Controller>();
+                let mut engine = controller
+                    .engine
+                    .lock()
+                    .map_err(|_| "Cloud is unavailable.")?;
+                if engine.needs_refresh() {
+                    refresh_account(&app, &mut engine);
+                }
+                Ok(())
+            })
+            .await;
+    }
 }
 
 /// Read current workspace choices without creating a grant or changing consent.
@@ -490,7 +520,7 @@ pub async fn cloud_workspaces(
         let current = || controller.account_generation.load(Ordering::Acquire) == generation;
         let mut engine =
             SharedEngine::new(&controller.engine, generation).with_session_sync_app(&app);
-        let result = engine.eligible_workspaces(&binding, &current);
+        let result = engine.eligible_workspaces(&binding, &current, &current);
         let result = engine
             .with_engine(|engine| {
                 emit_snapshot(&app, snapshot(&app, engine));
@@ -509,7 +539,9 @@ pub async fn cloud_workspaces(
         result.map_err(|failure| {
             match failure {
                 Failure::Cancelled => "Cloud account changed.",
-                Failure::ReauthRequired => "Cloud workspace sign-in required.",
+                Failure::ReauthRequired => {
+                    "Could not verify Cloud access. Check your account status."
+                }
                 Failure::Rejected => "Cloud workspace access denied.",
                 _ => "Could not verify Cloud workspaces.",
             }
