@@ -1566,6 +1566,7 @@ impl Engine {
                     &config,
                     &credential,
                     verification,
+                    checked_at,
                     current,
                 );
             }
@@ -1674,7 +1675,7 @@ impl Engine {
             self.discard_tokens(guard, config, tokens, Some(credential))?;
             return Err(failure);
         }
-        self.verify_refresh(guard, config, &successor, verification, current)
+        self.verify_refresh(guard, config, &successor, verification, started_at, current)
     }
 
     /// Retry read-only checks on demand. Bound the request rate without holding a
@@ -1705,6 +1706,7 @@ impl Engine {
         config: &Config,
         successor: &Credential,
         verification: RefreshVerification,
+        checked_at: i64,
         current: &impl Fn() -> bool,
     ) -> Result<(), Failure> {
         let tokens = &verification.tokens;
@@ -1724,12 +1726,10 @@ impl Engine {
                 Ok(())
             }
             Err(Failure::Offline | Failure::OfflineBeforeSend) if current() => {
-                let started_at = verification.started_at;
-                Err(self.defer_refresh(successor, Some(verification), started_at))
+                Err(self.defer_refresh(successor, Some(verification), checked_at))
             }
             Err(Failure::Rejected | Failure::ReauthRequired) if current() && expired_bearer => {
-                let started_at = verification.started_at;
-                Err(self.defer_refresh(successor, None, started_at))
+                Err(self.defer_refresh(successor, None, checked_at))
             }
             _ => self.reject_refresh(guard, config, tokens, successor, current),
         }
