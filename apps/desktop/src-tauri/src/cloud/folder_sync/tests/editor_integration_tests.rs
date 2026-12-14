@@ -226,6 +226,7 @@ fn workspace_checks_keep_the_latest_verified_membership() {
     assert!(!account.has_destination_gap([&team]));
     let retry_at = now + INITIAL_EDITOR_RETRY_DELAY;
     assert!(!editor.finish(failed, &account, true, now));
+    assert!(editor.end(failed));
     assert!(
         editor
             .cached_for_read(&account, now)
@@ -233,9 +234,19 @@ fn workspace_checks_keep_the_latest_verified_membership() {
             .has_destination_gap([&team])
     );
     assert!(editor.cached_for_read(&account, retry_at).is_none());
+    let refreshing = editor.start();
+    assert!(
+        editor
+            .cached_for_read(&account, retry_at)
+            .unwrap()
+            .has_destination_gap([&team])
+    );
     let mut replacement = account.clone();
     replacement.grant.grant_id = "replacement".into();
-    assert!(editor.cached(&replacement).is_none());
+    assert!(editor.cached_for_read(&replacement, retry_at).is_none());
+    let mut signed_in_again = account.clone();
+    signed_in_again.generation += 1;
+    assert!(editor.cached_for_read(&signed_in_again, retry_at).is_none());
 
     // The same grant can resume with only Personal access.
     let resumed = Access {
@@ -244,7 +255,8 @@ fn workspace_checks_keep_the_latest_verified_membership() {
         workspaces: vec![previous_membership.workspaces[0].clone()],
         ..account
     };
-    assert!(editor.cached_for_read(&resumed, now).is_none());
+    assert!(editor.cached_for_read(&resumed, retry_at).is_none());
+    assert!(editor.end(refreshing));
     let refreshed = editor.start();
     assert!(editor.finish(refreshed, &resumed, false, now));
     assert!(!editor.finish(older, &previous_membership, false, now));
@@ -275,6 +287,25 @@ fn ready_access() -> Access {
     }
 }
 
+#[tokio::test]
+async fn dropped_editor_check_wakes_reads_without_a_result() {
+    let host = Host::new(Path::new(""));
+    let check = EditorCheck {
+        host: &host,
+        id: host.editor_access().start(),
+    };
+    let done = host.editor_check_done.notified();
+
+    drop(check);
+
+    tokio::time::timeout(Duration::from_secs(1), done)
+        .await
+        .unwrap();
+    let editor = host.editor_access();
+    assert!(!editor.checking);
+    assert!(editor.cached(&ready_access()).is_none());
+}
+
 #[test]
 fn editor_backs_off_after_transient_failures_and_resets_after_recovery() {
     let ready = ready_access();
@@ -291,6 +322,7 @@ fn editor_backs_off_after_transient_failures_and_resets_after_recovery() {
         for seconds in [5, 10, 20, 30, 30] {
             let check = editor.start();
             editor.finish(check, &failed, true, now);
+            assert!(editor.end(check));
             let retry_at = now + Duration::from_secs(seconds);
             assert_eq!(editor.retry.unwrap().at, retry_at);
             assert!(editor.cached_for_read(&ready, now).is_some());

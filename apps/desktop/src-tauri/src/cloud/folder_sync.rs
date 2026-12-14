@@ -69,6 +69,7 @@ pub(super) struct Host {
     catalog_started: AtomicBool,
     local_scan_changed: Notify,
     editor_access: std::sync::Mutex<EditorAccess>,
+    editor_check_done: Notify,
     sequence: AtomicU64,
     status_sequence: AtomicU64,
     checks: std::sync::Mutex<status::Checks>,
@@ -124,6 +125,7 @@ impl Host {
             catalog_started: AtomicBool::new(false),
             local_scan_changed: Notify::new(),
             editor_access: std::sync::Mutex::default(),
+            editor_check_done: Notify::new(),
             sequence: AtomicU64::new(0),
             status_sequence: AtomicU64::new(0),
             checks: std::sync::Mutex::default(),
@@ -440,10 +442,12 @@ impl EditorAccess {
         self.latest_check
     }
 
-    fn end(&mut self, check: u64) {
-        if check == self.latest_check {
-            self.checking = false;
+    fn end(&mut self, check: u64) -> bool {
+        if check != self.latest_check {
+            return false;
         }
+        self.checking = false;
+        true
     }
 
     fn cached(&self, account: &Access) -> Option<Access> {
@@ -453,10 +457,10 @@ impl EditorAccess {
             .cloned()
     }
 
-    /// Keep the cached list for display while allowing reads to retry a failure.
+    /// Let a read retry an expired failure only if no check is already running.
     fn cached_for_read(&self, account: &Access, now: Instant) -> Option<Access> {
         self.cached(account)
-            .filter(|_| self.retry.is_none_or(|retry| now < retry.at))
+            .filter(|_| self.checking || self.retry.is_none_or(|retry| now < retry.at))
     }
 
     /// Increase the delay after each transient failure for the same grant.
@@ -493,7 +497,7 @@ impl EditorAccess {
     }
 }
 
-/// Clear the active check even if the request loses its account or access token.
+/// Clear the active check and wake waiting reads even if the check fails.
 struct EditorCheck<'a> {
     host: &'a Host,
     id: u64,
@@ -501,7 +505,10 @@ struct EditorCheck<'a> {
 
 impl Drop for EditorCheck<'_> {
     fn drop(&mut self) {
-        self.host.editor_access().end(self.id);
+        let ended = self.host.editor_access().end(self.id);
+        if ended {
+            self.host.editor_check_done.notify_waiters();
+        }
     }
 }
 
@@ -584,24 +591,44 @@ enum AccessCheck {
 enum EditorCheckStart<'a> {
     Cached(Access),
     Check(Access, EditorCheck<'a>),
+    Wait,
 }
 
-/// Check current workspace access. Ordinary reads cannot replace an active check,
-/// and saves cannot fall back to a cached list.
+/// Let a read wait for an active check without holding a blocking slot.
+/// Saves always check fresh workspace access.
 async fn access(app: &AppHandle, binding: Binding, mode: AccessCheck) -> Result<Access, String> {
+    let controller = app.state::<Controller>();
+    let generation = controller.account_generation.load(Ordering::Acquire);
+    loop {
+        // Subscribe before the attempt so completion cannot race the wait.
+        let done = controller.folder_sync.editor_check_done.notified();
+        if let Some(access) = check_access(app, &binding, mode, generation).await? {
+            return Ok(access);
+        }
+        done.await;
+    }
+}
+
+/// Return `None` when a read must wait and check the current account again.
+async fn check_access(
+    app: &AppHandle,
+    binding: &Binding,
+    mode: AccessCheck,
+    generation: u64,
+) -> Result<Option<Access>, String> {
     let app = app.clone();
+    let binding = binding.clone();
     let reads = app.state::<Controller>().reads.clone();
     reads
         .run(move || {
             let controller = app.state::<Controller>();
-            let generation = controller.account_generation.load(Ordering::Acquire);
             let account_current =
                 || controller.account_generation.load(Ordering::Acquire) == generation;
             let host = &controller.folder_sync;
             let mut engine =
                 SharedEngine::new(&controller.engine, generation).with_session_sync_app(&app);
             let start = engine
-                .with_engine(|engine| {
+                .with_engine(|engine| -> Result<EditorCheckStart<'_>, &str> {
                     let session = engine
                         .session()
                         .filter(|session| {
@@ -617,7 +644,7 @@ async fn access(app: &AppHandle, binding: Binding, mode: AccessCheck) -> Result<
                             return Ok(EditorCheckStart::Cached(cached));
                         }
                         if editor.checking {
-                            return Err("A workspace check is in progress.");
+                            return Ok(EditorCheckStart::Wait);
                         }
                     }
                     // Start under the same engine lock that applies workspace 401s.
@@ -629,8 +656,9 @@ async fn access(app: &AppHandle, binding: Binding, mode: AccessCheck) -> Result<
                 })
                 .map_err(|_| "Cloud is unavailable.")??;
             let (mut access, check) = match start {
-                EditorCheckStart::Cached(access) => return Ok(access),
+                EditorCheckStart::Cached(access) => return Ok(Some(access)),
                 EditorCheckStart::Check(access, check) => (access, check),
+                EditorCheckStart::Wait => return Ok(None),
             };
             let current = || account_current() && host.editor_access().latest_check == check.id;
             let (availability, retry) = if access.availability == Availability::DeviceAccess {
@@ -673,7 +701,7 @@ async fn access(app: &AppHandle, binding: Binding, mode: AccessCheck) -> Result<
                 }
             };
             access.availability = availability;
-            let (access, changed, retry_at) = engine
+            let result = engine
                 .with_engine(|engine| {
                     if !account_current() || engine.generation != generation {
                         return Err("Cloud account changed.");
@@ -683,16 +711,22 @@ async fn access(app: &AppHandle, binding: Binding, mode: AccessCheck) -> Result<
                     })?;
                     let mut editor = host.editor_access();
                     if check.id != editor.latest_check {
-                        return (mode != AccessCheck::Save)
+                        let cached = (mode != AccessCheck::Save)
                             .then(|| editor.cached(&access))
                             .flatten()
-                            .map(|cached| (cached, false, None))
-                            .ok_or("A newer workspace check is in progress.");
+                            .map(|cached| (cached, false, None));
+                        if cached.is_none() && mode != AccessCheck::Read {
+                            return Err("A newer workspace check is in progress.");
+                        }
+                        return Ok(cached);
                     }
                     let changed = editor.finish(check.id, &access, retry, Instant::now());
-                    Ok((access, changed, editor.retry.map(|retry| retry.at)))
+                    Ok(Some((access, changed, editor.retry.map(|retry| retry.at))))
                 })
                 .map_err(|_| "Cloud is unavailable.")??;
+            let Some((access, changed, retry_at)) = result else {
+                return Ok(None);
+            };
             let check_id = check.id;
             drop(check);
             if let Some(retry_at) = retry_at {
@@ -701,7 +735,7 @@ async fn access(app: &AppHandle, binding: Binding, mode: AccessCheck) -> Result<
             if changed {
                 notify_access_changed(&app);
             }
-            Ok(access)
+            Ok(Some(access))
         })
         .await
 }
@@ -978,23 +1012,33 @@ async fn snapshot(
             state.counts_sequence = sequence;
         }
     }
-    let latest_access = {
-        let engine = controller
-            .engine
-            .try_lock()
-            .map_err(|_| "Could not verify Cloud access.")?;
-        if controller.account_generation.load(Ordering::Acquire) != account.generation
-            || engine.access_revision() != account.access_revision
-            || !engine
-                .session()
-                .is_some_and(|session| account.grant.matches(session))
-        {
-            return Err("Cloud access changed.".into());
-        }
-        host.editor_access().cached(account)
-    };
-    let account = latest_access.as_ref().unwrap_or(account);
-    let workspaces = workspace_rows(account, &policy);
+    let app = app.clone();
+    let account = account.clone();
+    let account = controller
+        .reads
+        .run(move || {
+            let controller = app.state::<Controller>();
+            let engine = controller
+                .engine
+                .lock()
+                .map_err(|_| "Could not verify Cloud access.")?;
+            if controller.account_generation.load(Ordering::Acquire) != account.generation
+                || engine.generation != account.generation
+                || engine.access_revision() != account.access_revision
+                || !engine
+                    .session()
+                    .is_some_and(|session| account.grant.matches(session))
+            {
+                return Err("Cloud access changed.".into());
+            }
+            Ok(controller
+                .folder_sync
+                .editor_access()
+                .cached(&account)
+                .unwrap_or(account))
+        })
+        .await?;
+    let workspaces = workspace_rows(&account, &policy);
     let availability = account
         .availability
         .with_capture_worker(host.ready.load(Ordering::Acquire));

@@ -101,6 +101,19 @@ fn cloud_capabilities_reuses_the_workspace_bearer_inside_the_refresh_window() {
     assert!(request.header("origin").is_none());
     assert!(request.header("content-type").is_none());
     assert!(request.body.is_empty());
+
+    engine = engine.with_clock(|| 900);
+    assert_eq!(
+        upload::capabilities(
+            &mut engine,
+            ACCOUNT,
+            (PERSONAL, None),
+            &|| true,
+            &|| true,
+            Some(revision)
+        ),
+        Err(upload::Failure::Unauthorized)
+    );
 }
 
 #[test]
