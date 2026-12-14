@@ -629,10 +629,9 @@ Onboarding **Start syncing** emits `start_sync`. It measures an explicit action,
 not saved consent, content capture, or upload acceptance. Settings capture
 actions emit no dedicated outcome event. These events include no request IDs,
 source IDs, roots, or content.
-**Continue locally** in configured Cloud setup uses `use_locally` on the current
-Cloud screen. It does not report capture or upload success.
-No callback URLs or authorization codes are collected. See the
-[onboarding measurement contract](analytics-measurement.md#desktop-onboarding).
+No callback URLs or authorization codes are collected. The
+[onboarding measurement contract](analytics-measurement.md#desktop-onboarding)
+defines how to count **Back** and **Use locally for now**.
 
 ## What the endpoint also records
 

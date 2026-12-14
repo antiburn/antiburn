@@ -74,7 +74,6 @@ function callbacks(overrides: Partial<FolderSyncActions> = {}): FolderSyncAction
     requestAccess: vi.fn(() => "denied" as const),
     startSync: vi.fn(),
     onBack: vi.fn(),
-    onContinueLocally: vi.fn(),
     ...overrides,
   }
 }
@@ -431,11 +430,10 @@ it("submits an immutable zero-session choice once and keeps local navigation sep
   )
   expect(Object.isFrozen(startSync.mock.calls[0]![0])).toBe(true)
   expect(Object.isFrozen(startSync.mock.calls[0]![0][0])).toBe(true)
-  await waitFor(() =>
-    expect(screen.getByRole("button", { name: "Continue locally" })).toBeEnabled(),
-  )
-  fireEvent.click(screen.getByRole("button", { name: "Continue locally" }))
-  expect(actions.onContinueLocally).toHaveBeenCalledOnce()
+  await waitFor(() => expect(screen.getByRole("button", { name: "Back" })).toBeEnabled())
+  expect(screen.queryByRole("button", { name: "Continue locally" })).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole("button", { name: "Back" }))
+  expect(actions.onBack).toHaveBeenCalledOnce()
   expect(startSync).toHaveBeenCalledOnce()
 })
 it("returns picker cancellation to its opener and ignores a late result after unmount", async () => {

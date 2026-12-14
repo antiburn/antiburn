@@ -175,12 +175,12 @@ test("runs a zero-session draft without discovery, host actions, or external req
   await expect(page.getByText("Access needed", { exact: true })).toBeVisible()
   await expect(startSync(page)).toBeDisabled()
 
-  await page.getByRole("button", { name: "Continue locally" }).click()
-  await expect(
-    page.getByRole("heading", { name: "Continue using Antiburn locally" }),
-  ).toBeVisible()
-  await page.getByRole("button", { name: "Back to folders" }).click()
+  await expect(page.getByRole("button", { name: "Continue locally" })).toHaveCount(0)
+  await page.getByRole("button", { name: "Back" }).click()
+  await expect(page.getByRole("heading", { name: "Signed in to Antiburn" })).toBeVisible()
+  await page.getByRole("button", { name: "Continue to folders" }).click()
   await expect(addFolder(page)).toBeFocused()
+  await expect(page.getByText("Access needed", { exact: true })).toBeVisible()
 
   await pickFolder(page, "/Example/New project")
   await expect(page.getByText("0 sessions")).toBeVisible()

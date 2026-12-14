@@ -4,6 +4,8 @@ Cloud is optional and [waitlisted](https://antiburn.com/cloud/). Standard
 builds show the information screen. Select **Learn more** for the waitlist
 or **Done** to open Sessions. In a Cloud-enabled development build, you can
 finish locally without signing in, joining a workspace, or enabling sync.
+Select **Use locally for now** on **Sync all your sessions**. If you already
+selected **Set up Sync**, use **Back** to return to that screen.
 
 ## Sign in
 
@@ -18,7 +20,8 @@ finish locally without signing in, joining a workspace, or enabling sync.
 3. Select **Continue to folders**. Desktop checks which workspaces can accept
    uploads before it shows folder choices. If Desktop asks you to sign in
    again, select **Sign in with GitHub**. If the check fails and you are still
-   signed in, select **Continue to folders** again or choose **Continue locally**.
+   signed in, select **Continue to folders** again. Select **Back** to return
+   to the sync introduction.
 
 When signed in to a verified Personal workspace, select **Refresh workspaces**
 in **Settings > Sessions** to check for new destinations. A workspace appears
@@ -39,8 +42,11 @@ destinations. Desktop needs folder approval before it can sync.
    > Privacy & Security > Files and Folders**, then check again in Desktop.
    You can leave that folder out and sync other folders.
 4. Select **Start syncing** to approve your reviewed choices. Select **Back**
-   to return to account setup or **Continue locally** to finish without
-   approving the draft. Desktop saves the choices and the confirmation together.
+   to return to account setup. If you select **Continue to folders** again
+   from there with the same device access, the unapproved draft is still
+   available. To finish locally, select **Back** from account setup and
+   choose **Use locally for now**. Desktop saves
+   the choices and the confirmation together when you select **Start syncing**.
    If you close onboarding before **Done**, it opens on the confirmation again.
    If a save reports a conflict, select **Reload saved folders** and review your
    choices before trying again.
