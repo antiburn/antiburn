@@ -864,6 +864,85 @@ it("allows capture recovery with the same draft and keeps Back free of upload co
   expect(folderSync.save).not.toHaveBeenCalled()
 })
 
+it("saves the current onboarding choices against the first verified workspace revision", async () => {
+  const { port, folderSync, publish } = fixture()
+  const initial = await folderSync.read(binding)
+  const otherFolder = {
+    ...emptyFolder,
+    id: "other",
+    name: "Other folder",
+    displayPath: "/Example/Other folder",
+  }
+  const inputs = { ...initial.inputs, folders: [emptyFolder, otherFolder] }
+  publish({
+    revision: "0:unchecked",
+    workspaceCount: null,
+    availability: "workspace-access",
+    inputs: {
+      ...inputs,
+      workspaces: [{ ...inputs.workspaces[0]!, unavailableReason: "workspace-access" }],
+    },
+    saved: {
+      roots: inputs.folders.map(({ id }) => ({
+        folderId: id,
+        workspaceId: binding.destinationId,
+      })),
+      reviewedIds: inputs.folders.map(({ id }) => id),
+    },
+  })
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  fireEvent.click(await screen.findByRole("button", { name: "Remove Other folder" }))
+  const start = screen.getByRole("button", { name: "Start syncing" })
+  expect(start).toBeDisabled()
+  const read = folderSync.read.getMockImplementation()!
+  folderSync.read.mockImplementationOnce(async (...args) => {
+    publish({
+      revision: "0:verified",
+      workspaceCount: initial.workspaceCount,
+      availability: "ready",
+      inputs,
+    })
+    return read(...args)
+  })
+
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }))
+  await waitFor(() => expect(start).toBeEnabled())
+  expect(screen.queryByText("Other folder")).not.toBeInTheDocument()
+  fireEvent.click(start)
+  expect(
+    await screen.findByRole("heading", { name: "Your folder choices are saved" }),
+  ).toBeVisible()
+  expect(folderSync.save).toHaveBeenCalledExactlyOnceWith(
+    binding,
+    expect.objectContaining({
+      expectedRevision: "0:verified",
+      approveFolderIds: [emptyFolder.id],
+    }),
+  )
+})
+
+it("requires another review when verified workspace membership changes during onboarding", async () => {
+  const { port, folderSync, publish } = fixture()
+  folderSync.save.mockResolvedValueOnce({ outcome: "conflict" })
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  fireEvent.click(await screen.findByRole("button", { name: "Add folder" }))
+  const workspace = await screen.findByRole("button", {
+    name: "Workspace for Empty folder, Personal",
+  })
+  await act(async () => publish({ revision: "0:changed-membership" }))
+  fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+  expect(await screen.findByRole("button", { name: "Reload saved folders" })).toBeVisible()
+  expect(workspace).toBeVisible()
+  expect(folderSync.save).toHaveBeenCalledExactlyOnceWith(
+    binding,
+    expect.objectContaining({ expectedRevision: "0:initial" }),
+  )
+})
+
 it("shows how to leave folder setup when device access needs an update", async () => {
   const { port, folderSync, publish } = fixture()
   const onBack = vi.fn()

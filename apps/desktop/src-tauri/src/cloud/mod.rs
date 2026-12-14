@@ -426,6 +426,16 @@ pub fn initialize(
         #[cfg(windows)]
         state.clone(),
     );
+    let engine = Engine::new(
+        config.clone(),
+        Box::new(vault),
+        Box::new(HttpTransport),
+        state,
+    )
+    .with_access_observer({
+        let app = app.clone();
+        move || folder_sync::notify_access_changed(&app)
+    });
     app.manage(Controller {
         auth_changes: BlockingWork::default(),
         sync_work: BlockingWork::default(),
@@ -433,12 +443,7 @@ pub fn initialize(
         setup_ready: AtomicBool::new(false),
         folder_sync: folder_sync::Host::new(directory),
         session_sync: session_sync::WorkspaceCache::default(),
-        engine: Mutex::new(Engine::new(
-            config.clone(),
-            Box::new(vault),
-            Box::new(HttpTransport),
-            state,
-        )),
+        engine: Mutex::new(engine),
         attempt_generation: AtomicU64::new(0),
         sign_in_generation: AtomicU64::new(0),
         account_generation: AtomicU64::new(0),

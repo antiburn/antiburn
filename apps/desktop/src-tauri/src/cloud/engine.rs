@@ -98,6 +98,7 @@ pub(super) struct AccessRequest {
     config: Config,
     access: Arc<Access>,
     generation: u64,
+    revision: u64,
 }
 
 impl AccessRequest {
@@ -167,6 +168,18 @@ pub(super) trait RequestAuthority {
         account_current: &dyn Fn() -> bool,
         current: &dyn Fn() -> bool,
     ) -> Result<Vec<EligibleWorkspace>, Failure> {
+        self.eligible_workspaces_with_revision(binding, account_current, current)
+            .map(|(workspaces, _)| workspaces)
+    }
+
+    /// Return the access revision that verified the list. An editor can then
+    /// reject results from a bearer that changed before it publishes the list.
+    fn eligible_workspaces_with_revision(
+        &mut self,
+        binding: &super::DestinationBinding,
+        account_current: &dyn Fn() -> bool,
+        current: &dyn Fn() -> bool,
+    ) -> Result<(Vec<EligibleWorkspace>, u64), Failure> {
         let generation = self.expected_generation();
         let (request, transport) = self.with_engine_mut(|engine| {
             if engine.generation != generation {
@@ -184,7 +197,7 @@ pub(super) trait RequestAuthority {
         let result =
             self.with_engine_mut(|engine| engine.finish_workspaces(&request, current, result))?;
         self.observe_workspaces(&request.access.session, observation, &result, current);
-        result
+        result.map(|workspaces| (workspaces, request.revision))
     }
 
     /// Retain validated workspace-list evidence for local display.
@@ -411,6 +424,8 @@ pub struct Engine {
     pub attempt: Option<Attempt>,
     pub(super) access_update: Option<AccessUpdateStatus>,
     access: Option<Arc<Access>>,
+    access_revision: u64,
+    access_observer: Option<Box<dyn Fn() + Send>>,
     refresh_retry: Option<RefreshRetry>,
     offline_receipt_principal: Option<(u64, Session)>,
     clock: Box<dyn Fn() -> i64 + Send>,
@@ -440,6 +455,8 @@ impl Engine {
             attempt: None,
             access_update: None,
             access: None,
+            access_revision: 0,
+            access_observer: None,
             refresh_retry: None,
             offline_receipt_principal: None,
             clock: Box::new(super::now),
@@ -449,6 +466,18 @@ impl Engine {
             reclaimed_epoch: None,
             closed_logout: None,
         }
+    }
+
+    /// Notify the desktop when verified access changes. The observer must not
+    /// acquire the engine lock or wait for another Cloud request.
+    pub(super) fn with_access_observer(mut self, observe: impl Fn() + Send + 'static) -> Self {
+        self.access_observer = Some(Box::new(observe));
+        self
+    }
+
+    /// Identify the verified access token without exposing it.
+    pub(super) fn access_revision(&self) -> u64 {
+        self.access_revision
     }
 
     /// Use a deterministic clock for synthetic authority tests.
@@ -568,6 +597,7 @@ impl Engine {
             config,
             access,
             generation: self.generation,
+            revision: self.access_revision,
         })
     }
 
@@ -1069,13 +1099,7 @@ impl Engine {
             return Err(Failure::Cancelled);
         }
         self.track_obsolete_grant(&config, &saved.epoch, &saved.refresh_token);
-        self.access = Some(Arc::new(Access {
-            token: tokens.access_token,
-            expires_at,
-            epoch: replacement.epoch,
-            session,
-        }));
-        self.status = AuthStatus::SignedIn;
+        self.install_access(tokens.access_token, expires_at, replacement.epoch, session);
         self.access_update = None;
         Ok(())
     }
@@ -1329,6 +1353,7 @@ impl Engine {
     }
 
     fn install_access(&mut self, token: String, expires_at: i64, epoch: String, session: Session) {
+        self.access_revision += 1;
         self.access = Some(Arc::new(Access {
             token,
             expires_at,
@@ -1337,6 +1362,9 @@ impl Engine {
         }));
         self.refresh_retry = None;
         self.status = AuthStatus::SignedIn;
+        if let Some(observe) = &self.access_observer {
+            observe();
+        }
     }
 
     /// Close local access without waiting for the network. A saved pair stays
@@ -1728,7 +1756,7 @@ impl Engine {
             Err(Failure::Offline | Failure::OfflineBeforeSend) if current() => {
                 Err(self.defer_refresh(successor, Some(verification), checked_at))
             }
-            Err(Failure::Rejected | Failure::ReauthRequired) if current() && expired_bearer => {
+            Err(Failure::ReauthRequired) if current() && expired_bearer => {
                 Err(self.defer_refresh(successor, None, checked_at))
             }
             _ => self.reject_refresh(guard, config, tokens, successor, current),

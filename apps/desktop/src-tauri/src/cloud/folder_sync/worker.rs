@@ -160,6 +160,7 @@ async fn connected_account(app: &AppHandle) -> Result<Option<Access>, String> {
                         account_id: session.user.id.clone(),
                     },
                     generation,
+                    access_revision: engine.access_revision(),
                     grant: Binding {
                         account_id: session.user.id.clone(),
                         destination_id: session.workspace.id.clone(),

@@ -170,6 +170,41 @@ fn unauthorized_verification_closes_the_saved_successor() {
 }
 
 #[test]
+fn expired_bearer_can_recover_from_401_but_not_403() {
+    use std::sync::atomic::AtomicI64;
+
+    for (failure, expected) in [
+        (Failure::ReauthRequired, Failure::Offline),
+        (Failure::Rejected, Failure::ReauthRequired),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.sign_in();
+        let clock = Arc::new(AtomicI64::new(200));
+        let expire = clock.clone();
+        fixture.transport = Arc::new(FakeTransport {
+            calls: AtomicU64::new(1),
+            on_session: Some(Arc::new(move || expire.store(260, Ordering::Release))),
+            session_failure: Mutex::new(Some(failure)),
+            ..FakeTransport::default()
+        });
+        fixture.engine.transport = Arc::new(fixture.transport.clone());
+        fixture.engine = fixture
+            .engine
+            .with_clock(move || clock.load(Ordering::Acquire));
+        assert_eq!(fixture.engine.refresh(200, || true), Err(expected));
+        assert!(fixture.engine.session().is_none());
+        assert_eq!(
+            fixture.vault.read().unwrap().is_some(),
+            expected == Failure::Offline
+        );
+        assert_eq!(
+            fixture.engine.session_receipt_principal().is_some(),
+            expected == Failure::Offline
+        );
+    }
+}
+
+#[test]
 fn offline_sign_out_uses_the_saved_successor_for_revocation() {
     let mut fixture = Fixture::new();
     fixture.sign_in();

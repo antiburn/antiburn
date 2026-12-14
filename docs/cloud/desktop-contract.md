@@ -241,8 +241,9 @@ CLI token request that rejects the current device bearer with `401`. A late
 response for an older token cannot clear newer access. A `403` tells the user
 that workspace access is denied without changing the connection. Neither
 response grants upload permission. An open folder editor retries a temporary
-workspace or upload availability check failure. Saves still require a fresh
-authority check.
+workspace or upload availability check failure. It keeps unsaved choices
+during a disconnect and resumes editing only when the same grant returns.
+Saves still require a fresh authority check.
 
 One account approval covers Personal and current or future Teams where the
 account can upload. Approval does not turn on uploads or approve a folder. Each

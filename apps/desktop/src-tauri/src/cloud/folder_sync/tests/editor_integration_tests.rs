@@ -174,6 +174,7 @@ fn workspace_checks_keep_the_latest_verified_membership() {
     let mut account = Access {
         owner,
         generation: 1,
+        access_revision: 1,
         grant: Binding {
             account_id: "account".into(),
             destination_id: "personal".into(),
@@ -232,8 +233,26 @@ fn workspace_checks_keep_the_latest_verified_membership() {
             .has_destination_gap([&team])
     );
     assert!(editor.cached_for_read(&account, retry_at).is_none());
-    account.grant.grant_id = "replacement".into();
-    assert!(editor.cached(&account).is_none());
+    let mut replacement = account.clone();
+    replacement.grant.grant_id = "replacement".into();
+    assert!(editor.cached(&replacement).is_none());
+
+    // The same grant can resume with only Personal access.
+    let resumed = Access {
+        access_revision: account.access_revision + 1,
+        availability: Availability::Ready,
+        workspaces: vec![previous_membership.workspaces[0].clone()],
+        ..account
+    };
+    assert!(editor.cached_for_read(&resumed, now).is_none());
+    let refreshed = editor.start();
+    assert!(editor.finish(refreshed, &resumed, None));
+    assert!(!editor.finish(older, &previous_membership, None));
+    let cached = editor.cached(&resumed).unwrap();
+    assert!(cached.has_destination_gap([&team]));
+    assert_eq!(cached.workspaces.len(), 1);
+    assert_eq!(cached.workspaces[0].workspace.id, "personal");
+    assert!(editor.cached(&previous_membership).is_none());
 }
 
 #[test]
@@ -245,6 +264,7 @@ fn editor_retries_first_transient_access_failure_and_keeps_recovered_result() {
             account_id: "account".into(),
         },
         generation: 1,
+        access_revision: 1,
         grant: Binding {
             account_id: "account".into(),
             destination_id: "personal".into(),

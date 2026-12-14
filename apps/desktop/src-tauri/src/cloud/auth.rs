@@ -893,6 +893,9 @@ impl Transport for HttpTransport {
             .bearer_auth(access)
             .send()
             .map_err(|_| Failure::Offline)?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(Failure::ReauthRequired);
+        }
         let session: AccountSession = decode(response)?;
         deadline(&session.grant_expires_at)?;
         deadline(&session.access_expires_at)?;

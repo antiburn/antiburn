@@ -24,6 +24,16 @@ function fixture(patch: Partial<CloudSnapshot> = {}) {
   return fixture
 }
 
+const reconnectingAccount: Partial<CloudSnapshot> = {
+  ...emptyCloudSnapshot,
+  authEnabled: true,
+  status: "offline",
+  reconnecting: true,
+  destination: null,
+  grantId: null,
+  grantExpiresAt: null,
+}
+
 it("offers folder selection and Back after sign-in without another browser step", async () => {
   const { port } = fixture({
     draft: { screen: "identity" },
@@ -137,6 +147,72 @@ it("keeps the folder draft, focus, and scroll when a background account event ca
   )
   expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled()
 })
+
+it("hides the folder editor during reconnect and resumes the same draft for the same grant", async () => {
+  const { port, emit } = fixture()
+  const connected = await port.read()
+  const folderSync = createCloudDevPort("empty", async () => "/Example/Project").folderSync!
+  const read = vi.spyOn(folderSync, "read")
+  const save = vi.spyOn(folderSync, "save")
+  port.folderSync = folderSync
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  fireEvent.click(await screen.findByRole("button", { name: "Add folder" }))
+  const workspace = await screen.findByRole("button", {
+    name: "Workspace for Project, Personal",
+  })
+  const viewport = screen.getByRole("region", { name: "Folders to sync and suggestions" })
+  viewport.scrollTop = 80
+  fireEvent.keyDown(workspace, { key: "ArrowDown" })
+  expect(await screen.findByRole("menu")).toBeVisible()
+
+  read.mockClear()
+  act(() => emit(reconnectingAccount))
+  expect(
+    screen.getByRole("heading", { name: "Cloud is temporarily unavailable" }),
+  ).toBeVisible()
+  expect(screen.queryByRole("menu")).not.toBeInTheDocument()
+  expect(workspace).toBeInTheDocument()
+  expect(workspace).not.toBeVisible()
+  expect(screen.queryByRole("button", { name: "Start syncing" })).not.toBeInTheDocument()
+  expect(read).not.toHaveBeenCalled()
+  expect(save).not.toHaveBeenCalled()
+
+  act(() => emit({ ...connected, reconnecting: false }))
+  expect(workspace).toBeVisible()
+  expect(viewport.scrollTop).toBe(80)
+  expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled()
+  expect(screen.queryByRole("menu")).not.toBeInTheDocument()
+})
+
+it.each(["sign-out", "grant replacement"])(
+  "discards a reconnecting folder draft after %s",
+  async (change) => {
+    const { port, emit } = fixture()
+    const connected = await port.read()
+    port.folderSync = createCloudDevPort("empty", async () => "/Example/Project").folderSync!
+    render(
+      <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+    )
+    fireEvent.click(await screen.findByRole("button", { name: "Add folder" }))
+    const workspace = await screen.findByRole("button", {
+      name: "Workspace for Project, Personal",
+    })
+    act(() => emit(reconnectingAccount))
+    expect(workspace).toBeInTheDocument()
+
+    if (change === "sign-out") {
+      act(() => emit({ ...reconnectingAccount, status: "signed_out", reconnecting: false }))
+      expect(workspace).not.toBeInTheDocument()
+      expect(screen.getByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
+    }
+    act(() => emit({ ...connected, grantId: "replacement-grant", reconnecting: false }))
+    expect(workspace).not.toBeInTheDocument()
+    expect(screen.getByText("No folders added yet")).toBeVisible()
+    expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
+  },
+)
 
 it("returns from folders to sign-in when the account needs reauthentication", async () => {
   const { port, emit } = fixture()

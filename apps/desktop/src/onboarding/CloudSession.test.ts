@@ -70,6 +70,26 @@ it("restores the current account when sign-out fails", async () => {
   stop()
 })
 
+it("does not restore a reconnecting editor during sign-out", async () => {
+  const { port, emit } = fixture(signedIn)
+  const session = new CloudSession(port)
+  const stop = session.subscribe(vi.fn())
+  await settle()
+  expect(session.getSnapshot().folderEditorBinding?.grantId).toBe(signedIn.grantId)
+  emit({ ...emptyCloudSnapshot, authEnabled: true, status: "offline", reconnecting: true })
+  expect(session.getSnapshot().folderEditorBinding?.grantId).toBe(signedIn.grantId)
+
+  let finish!: (account: CloudSnapshot) => void
+  vi.mocked(port.signOut).mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+  const signedOut = session.signOut()
+  emit(signedIn)
+  expect(session.getSnapshot().folderEditorBinding).toBeNull()
+  expect(session.getSnapshot().cloud.identity).toBeNull()
+  finish({ ...emptyCloudSnapshot, authEnabled: true, status: "signed_out" })
+  expect(await signedOut).toBe(true)
+  stop()
+})
+
 it("releases account actions when the failed sign-out recovery read stalls", async () => {
   const { port } = fixture(signedIn)
   port.signOut = vi.fn().mockRejectedValue(new Error("Synthetic sign-out failure"))

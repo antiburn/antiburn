@@ -140,7 +140,7 @@ export function CloudAccount({
   session: CloudSession
   value: CloudViewSnapshot
 }) {
-  const { cloud, accountBusy, accountLoading, accountReadFailed } = value
+  const { cloud, folderEditorBinding, accountBusy, accountLoading, accountReadFailed } = value
   const binding = cloudFolderSyncBinding(cloud)
   const folderSync = session.folderSyncPort
   const accessUpdateWaiting = cloud.accessUpdate === "waiting"
@@ -272,37 +272,7 @@ export function CloudAccount({
   )
   return (
     <>
-      {binding && folderSync ? (
-        <CloudFolderSyncHost
-          key={JSON.stringify(binding)}
-          port={folderSync}
-          binding={binding}
-          renderAccount={renderAccount}
-          deviceRecovery={
-            (accessUpdateWaiting || cloud.accessUpdateAvailable) && (
-              <PushButton
-                disabled={accountBusy}
-                onClick={() =>
-                  void (accessUpdateWaiting ? session.cancel() : session.begin("required"))
-                }
-              >
-                {accessUpdateWaiting ? "Cancel access update" : "Update device access"}
-              </PushButton>
-            )
-          }
-          wrapEditor={(editor, loading) => (
-            <SettingsRow
-              searchId="cloudFolders"
-              label={loading === undefined ? <span aria-hidden /> : undefined}
-              aria-busy={loading}
-              className="border-t border-separator"
-            >
-              {editor}
-            </SettingsRow>
-          )}
-          settingsControls={CloudFolderPauseControl}
-        />
-      ) : (
+      {(!binding || !folderSync) && (
         <>
           {signedIn ? (
             renderAccount()
@@ -335,6 +305,40 @@ export function CloudAccount({
             )}
           </SettingsRow>
         </>
+      )}
+      {folderEditorBinding && folderSync && (
+        <div hidden={!binding} className={binding ? "contents" : undefined}>
+          <CloudFolderSyncHost
+            key={JSON.stringify(folderEditorBinding)}
+            port={folderSync}
+            binding={folderEditorBinding}
+            active={binding !== null}
+            renderAccount={renderAccount}
+            deviceRecovery={
+              (accessUpdateWaiting || cloud.accessUpdateAvailable) && (
+                <PushButton
+                  disabled={accountBusy}
+                  onClick={() =>
+                    void (accessUpdateWaiting ? session.cancel() : session.begin("required"))
+                  }
+                >
+                  {accessUpdateWaiting ? "Cancel access update" : "Update device access"}
+                </PushButton>
+              )
+            }
+            wrapEditor={(editor, loading) => (
+              <SettingsRow
+                searchId="cloudFolders"
+                label={loading === undefined ? <span aria-hidden /> : undefined}
+                aria-busy={loading}
+                className="border-t border-separator"
+              >
+                {editor}
+              </SettingsRow>
+            )}
+            settingsControls={CloudFolderPauseControl}
+          />
+        </div>
       )}
     </>
   )

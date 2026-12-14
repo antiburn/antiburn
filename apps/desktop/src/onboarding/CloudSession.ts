@@ -43,6 +43,8 @@ export const cloudStatusMessage = (status: CloudSnapshot["status"]) => statusMes
 export interface CloudViewSnapshot {
   cloud: CloudSnapshot
   screen: CloudScreen
+  /** Keep the editor mounted during reconnect. Only the current Cloud snapshot grants access. */
+  folderEditorBinding: CloudFolderSyncBinding | null
   localTools: LocalToolsStatus | null
   accountLoading: boolean
   accountReadFailed: boolean
@@ -95,6 +97,7 @@ export class CloudSession {
   private snapshot: CloudViewSnapshot = {
     cloud: emptyCloudSnapshot,
     screen: "handoff",
+    folderEditorBinding: null,
     localTools: null,
     accountLoading: false,
     accountReadFailed: false,
@@ -253,6 +256,11 @@ export class CloudSession {
     this.publish({
       cloud: value,
       screen,
+      folderEditorBinding:
+        cloudFolderSyncBinding(value) ??
+        (value.status === "offline" && value.reconnecting
+          ? this.snapshot.folderEditorBinding
+          : null),
       loaded: true,
       accountReadFailed: false,
       ...(this.snapshot.accountReadFailed ? { error: null } : {}),
@@ -430,8 +438,11 @@ export class CloudSession {
     const current = () => this.active && generation === this.generation
     this.publish({ accountBusy: true, error: null, accountReadFailed: false })
     if (action === "sign_out") {
-      const { identity, grantId, authEnabled } = this.snapshot.cloud
-      this.closingGrant = identity ? { accountId: identity.id, grantId } : undefined
+      const { cloud, folderEditorBinding } = this.snapshot
+      this.closingGrant = cloud.identity
+        ? { accountId: cloud.identity.id, grantId: cloud.grantId }
+        : (folderEditorBinding ?? undefined)
+      const { authEnabled } = cloud
       this.receive({ ...emptyCloudSnapshot, authEnabled })
     }
     const revision = ++this.revision

@@ -121,7 +121,7 @@ function CloudCompletion() {
   )
 }
 
-/** Keep the folder editor mounted through Back so it retains choices for the same grant. */
+/** Keep folder choices through Back and a temporary disconnect for the same grant. */
 export function CloudOnboarding({
   onBack,
   onComplete,
@@ -147,7 +147,7 @@ export function CloudOnboarding({
     session.getSnapshot,
     session.getSnapshot,
   )
-  const { cloud, screen } = value
+  const { cloud, screen, folderEditorBinding } = value
   const showFolders = screen === "folders"
   const complete = screen === "complete"
   const waitlisted =
@@ -184,17 +184,19 @@ export function CloudOnboarding({
 
   return (
     <div className="contents" ref={() => session.setVisible(visible)}>
-      {binding && folderSync && (
+      {folderEditorBinding && folderSync && (
         <CloudFolderSyncHost
-          key={JSON.stringify(binding)}
+          key={JSON.stringify(folderEditorBinding)}
           port={folderSync}
-          binding={binding}
-          active={visible && showFolders}
+          binding={folderEditorBinding}
+          active={visible && showFolders && binding !== null}
           onBack={() => void back()}
           onStart={() => {
             if (analytics) noteCloudAction("folders", "start_sync")
           }}
-          onStarted={() => session.completeFolderSync(binding)}
+          onStarted={() => {
+            if (binding) session.completeFolderSync(binding)
+          }}
         />
       )}
       {(!showFolders || !binding || !folderSync) && (
