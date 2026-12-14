@@ -42,15 +42,55 @@ fn capability_body(maximum: u64, formats: &[&str]) -> Value {
 }
 
 #[test]
-fn cloud_capabilities_get_sends_only_the_account_bearer() {
+fn cloud_capabilities_reuses_the_workspace_bearer_inside_the_refresh_window() {
     let body = capability_body(256 * 1024 * 1024, &["ClaudeJsonl", "OpenCodeSqliteV2"]);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let worker =
-        std::thread::spawn(move || http_tests::serve_one(&listener, Some((200, body.to_string()))));
+    let worker = std::thread::spawn(move || {
+        let destinations = json!({"workspaces": [
+            {"workspace_id": PERSONAL, "name": "Personal", "type": "personal", "membership_generation": null}
+        ]});
+        let workspace = http_tests::serve_one(&listener, Some((200, destinations.to_string())));
+        assert_eq!(workspace.line, "GET /v1/captures/destinations HTTP/1.1");
+        assert_eq!(
+            workspace.header("authorization"),
+            Some("Bearer synthetic-api-access")
+        );
+        http_tests::serve_one(&listener, Some((200, body.to_string())))
+    });
     let directory = tempfile::tempdir().unwrap();
     let mut engine = connected(directory.path(), &origin);
-    upload::capabilities(&mut engine, ACCOUNT, (PERSONAL, None), &|| true, &|| true).unwrap();
+    let (_, revision) = engine
+        .eligible_workspaces_with_revision(
+            &crate::cloud::DestinationBinding {
+                account_id: ACCOUNT.into(),
+                destination_id: PERSONAL.into(),
+            },
+            &|| true,
+            &|| true,
+        )
+        .unwrap();
+    engine = engine.with_clock(|| 880);
+    assert_eq!(
+        upload::capabilities(
+            &mut engine,
+            ACCOUNT,
+            (PERSONAL, None),
+            &|| true,
+            &|| true,
+            Some(revision + 1)
+        ),
+        Err(upload::Failure::Unauthorized)
+    );
+    upload::capabilities(
+        &mut engine,
+        ACCOUNT,
+        (PERSONAL, None),
+        &|| true,
+        &|| true,
+        Some(revision),
+    )
+    .unwrap();
     let request = worker.join().unwrap();
     assert_eq!(request.line, "GET /v1/captures/capabilities HTTP/1.1");
     assert_eq!(
@@ -117,8 +157,14 @@ fn cloud_capabilities_keep_denial_separate_from_account_loss() {
         });
         let directory = tempfile::tempdir().unwrap();
         let mut engine = connected(directory.path(), &origin);
-        let result =
-            upload::capabilities(&mut engine, ACCOUNT, (PERSONAL, None), &|| true, &|| true);
+        let result = upload::capabilities(
+            &mut engine,
+            ACCOUNT,
+            (PERSONAL, None),
+            &|| true,
+            &|| true,
+            None,
+        );
         assert_eq!(result, Err(expected));
         assert_eq!(engine.session().is_none(), status == 401);
         assert!(engine.state.lock().unwrap().read().unwrap().phase == Phase::Active);
@@ -159,6 +205,7 @@ fn cloud_capabilities_require_current_team_membership() {
         (team, Some("old-membership")),
         &|| true,
         &|| true,
+        None,
     );
     assert_eq!(stale, Err(upload::Failure::Unauthorized));
     assert!(
@@ -168,6 +215,7 @@ fn cloud_capabilities_require_current_team_membership() {
             (team, Some(membership)),
             &|| true,
             &|| true,
+            None,
         )
         .is_ok()
     );
@@ -192,6 +240,7 @@ fn cloud_capabilities_reject_changed_authority_before_dispatch() {
                 (destination, None),
                 bound_origin,
                 (&|| account_current, &|| current),
+                None,
             ),
             Err(TransportError::Unauthorized)
         ));

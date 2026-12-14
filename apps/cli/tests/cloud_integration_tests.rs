@@ -2948,14 +2948,14 @@ fn default_search_falls_back_only_when_the_broker_reports_disconnection() {
     ] {
         let output = fixture.run_with_broker_reply(
             fixture.command().args(["search", "sample", "--json"]),
-            json!({"status":status}),
+            json!({"status":status,"read_token":KEY,"detail":"private-synthetic-body"}),
         );
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr).trim(),
-            format!("antiburn: {expected}"),
-        );
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!error.contains(KEY), "{error}");
+        assert!(!error.contains("private-synthetic-body"), "{error}");
+        assert_eq!(error.trim(), format!("antiburn: {expected}"));
     }
 }
 

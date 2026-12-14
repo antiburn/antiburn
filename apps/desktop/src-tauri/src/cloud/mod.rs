@@ -462,27 +462,37 @@ pub fn initialize(
 /// Refresh native authority and notify all account surfaces, including when a
 /// status read closes access. Callers must attach their event listener first.
 #[tauri::command]
-pub async fn cloud_status(app: tauri::AppHandle) -> Result<Snapshot, String> {
-    let work = app.state::<Controller>().reads.clone();
+pub async fn cloud_status(
+    app: tauri::AppHandle,
+    retry_now: Option<bool>,
+) -> Result<Snapshot, String> {
+    let controller = app.state::<Controller>();
+    let generation = controller.account_generation.load(Ordering::Acquire);
+    let work = controller.reads.clone();
     work.run(move || {
         let controller = app.state::<Controller>();
         let mut engine = controller
             .engine
             .lock()
             .map_err(|_| "Cloud is unavailable.")?;
-        Ok(refresh_account(&app, &mut engine))
+        let retry_now = retry_now == Some(true) && engine.generation == generation;
+        Ok(refresh_account(&app, &mut engine, retry_now))
     })
     .await
 }
 
-fn refresh_account(app: &tauri::AppHandle, engine: &mut Engine) -> Snapshot {
+fn refresh_account(app: &tauri::AppHandle, engine: &mut Engine, retry_now: bool) -> Snapshot {
     let controller = app.state::<Controller>();
     let generation = engine.generation;
     let current = || controller.account_generation.load(Ordering::Acquire) == generation;
     if !current() {
         return snapshot(app, engine);
     }
-    let _ = engine.refresh(now(), current);
+    let _ = if retry_now {
+        engine.retry_refresh(now(), current)
+    } else {
+        engine.refresh(now(), current)
+    };
     emit_snapshot(app, snapshot(app, engine))
 }
 
@@ -501,7 +511,7 @@ async fn recover_account(app: tauri::AppHandle) {
                     .lock()
                     .map_err(|_| "Cloud is unavailable.")?;
                 if engine.needs_refresh() {
-                    refresh_account(&app, &mut engine);
+                    refresh_account(&app, &mut engine, false);
                 }
                 Ok(())
             })

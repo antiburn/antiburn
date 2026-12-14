@@ -110,6 +110,87 @@ fn concurrent_refreshes_respect_verification_backoff() {
 }
 
 #[test]
+fn explicit_retry_can_check_before_the_automatic_retry() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    *fixture.transport.workspace_failure.lock().unwrap() = Some(Failure::Offline);
+    assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+
+    *fixture.transport.workspace_failure.lock().unwrap() = None;
+    assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+    fixture.engine.retry_refresh(200, || true).unwrap();
+    assert!(fixture.engine.session().is_some());
+    assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn rejected_bearer_recovers_without_clearing_newer_access() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    fixture.engine.reject_bearer(1, "synthetic-access-0");
+    assert!(fixture.engine.session().is_some());
+
+    fixture.engine.reject_bearer(0, "synthetic-access-0");
+    assert!(fixture.engine.session().is_none());
+    assert!(fixture.engine.reconnecting());
+    assert!(fixture.engine.needs_refresh());
+    fixture.engine.refresh(102, || true).unwrap();
+
+    fixture.engine.reject_bearer(0, "synthetic-access-0");
+    assert!(fixture.engine.session().is_some());
+    assert!(!fixture.engine.reconnecting());
+    assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn background_recovery_leaves_browser_failure_and_cancellation_visible() {
+    let mut fixture = Fixture::new();
+    assert!(fixture.engine.needs_refresh());
+    for status in [
+        AuthStatus::BrowserFailed,
+        AuthStatus::Expired,
+        AuthStatus::Cancelled,
+    ] {
+        fixture.engine.status = status;
+        assert!(!fixture.engine.needs_refresh());
+    }
+}
+
+#[test]
+fn upload_policy_gates_refresh_without_cancelling_a_rotation_in_flight() {
+    use antiburn_cloud_capture::TransportError;
+
+    for allowed_before_refresh in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.sign_in();
+        let allowed = Arc::new(AtomicBool::new(allowed_before_refresh));
+        let deny = allowed.clone();
+        fixture.transport = Arc::new(FakeTransport {
+            calls: AtomicU64::new(1),
+            on_exchange: Some(Arc::new(move || deny.store(false, Ordering::Release))),
+            ..FakeTransport::default()
+        });
+        fixture.engine.transport = Arc::new(fixture.transport.clone());
+        fixture.engine = fixture.engine.with_clock(|| 200);
+        let session = session();
+        let result = fixture.engine.capture_request(
+            &session.user.id,
+            (&session.workspace.id, None),
+            &session.resource,
+            (&|| true, &|| allowed.load(Ordering::Acquire)),
+            None,
+        );
+        assert!(matches!(result, Err(TransportError::Unauthorized)));
+        assert_eq!(
+            fixture.transport.calls.load(Ordering::Acquire),
+            1 + u64::from(allowed_before_refresh)
+        );
+        assert_eq!(fixture.engine.session().is_some(), allowed_before_refresh);
+        assert!(fixture.transport.revoked.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn refresh_rotates_the_saved_successor_after_restart_or_expiry() {
     for (restart, retry_at) in [(true, 201), (false, 260)] {
         let mut fixture = Fixture::new();
@@ -141,6 +222,27 @@ fn refresh_rotates_the_saved_successor_after_restart_or_expiry() {
             "synthetic-refresh-2"
         );
     }
+}
+
+#[test]
+fn refresh_respects_the_shorter_session_deadline_after_a_failed_workspace_check() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    let mut account = session();
+    account.access_expires_at = 202;
+    *fixture.transport.returned_session.lock().unwrap() = Some(account);
+    *fixture.transport.workspace_failure.lock().unwrap() = Some(Failure::Offline);
+    assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+
+    *fixture.transport.returned_session.lock().unwrap() = None;
+    *fixture.transport.workspace_failure.lock().unwrap() = None;
+    fixture.engine.refresh(203, || true).unwrap();
+    assert!(fixture.engine.session().is_some());
+    assert_eq!(
+        *fixture.transport.seen.lock().unwrap(),
+        ["code", "synthetic-refresh-0", "synthetic-refresh-1"]
+    );
+    assert!(fixture.transport.revoked.lock().unwrap().is_empty());
 }
 
 #[test]

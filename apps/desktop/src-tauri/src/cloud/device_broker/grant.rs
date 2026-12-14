@@ -63,7 +63,9 @@ impl Engine {
             return Err(Failure::Cancelled);
         }
         if matches!(result, Err(Failure::ReauthRequired)) {
-            self.access = None;
+            // A mint 401 rejects the bearer. The next request refreshes the saved
+            // grant and reports whether the user needs to sign in again.
+            self.reject_bearer(request.generation, &request.access.token);
             return Err(Failure::Offline);
         }
         Ok((

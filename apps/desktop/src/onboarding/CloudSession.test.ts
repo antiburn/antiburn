@@ -190,6 +190,24 @@ it("continues to receive verified account events after the first read times out"
   stop()
 })
 
+it("skips the reconnect delay once when an explicit account check needs follow-up reads", async () => {
+  vi.useFakeTimers()
+  const { port } = fixture(signedIn)
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    const read = vi.mocked(port.read)
+    read.mockResolvedValueOnce({ ...signedIn, destination: null })
+    const check = session.load({ retryNow: true })
+    await vi.advanceTimersByTimeAsync(150)
+    await check
+    expect(read.mock.calls).toEqual([[], [{ retryNow: true }], []])
+  } finally {
+    stop()
+  }
+})
+
 it("does not replace a newer verified event with a late browser launch response", async () => {
   const { port, emit } = fixture()
   let resolve!: (value: CloudSnapshot) => void

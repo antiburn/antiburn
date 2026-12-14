@@ -485,7 +485,6 @@ impl HttpTransport {
         let response = response?;
         if response.status() == StatusCode::UNAUTHORIZED {
             fence.bearer_rejected(&bearer);
-            return Err(TransportError::Unauthorized.into());
         }
         let response = self
             .runtime
@@ -1232,6 +1231,7 @@ async fn read_api(
 ) -> Result<ApiResponse, TransportError> {
     let status = response.status().as_u16();
     match status {
+        401 => return Err(TransportError::Unauthorized),
         403 => {
             let minimum = Duration::from_secs(60);
             let delay = retry_after(response.headers())

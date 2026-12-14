@@ -3,6 +3,7 @@ import {
   emptyCloudSnapshot,
   type CloudAccessUpdate,
   type CloudPort,
+  type CloudReadOptions,
   type CloudScreen,
   type CloudSnapshot,
 } from "../lib/cloud"
@@ -15,7 +16,8 @@ import { cloudReadScopeMessage, retryCloudRead } from "./cloudReadRetry"
 export const cloudGithubSignInLabel = "Sign in with GitHub"
 
 /** Use the same connection status in onboarding and Settings. */
-export const cloudOfflineTitle = "Cloud is temporarily unavailable"
+export const cloudOfflineTitle = (reconnecting?: boolean) =>
+  reconnecting ? "Reconnecting to Cloud" : "Cloud is temporarily unavailable"
 
 const statusMessages: Record<CloudSnapshot["status"], string> = {
   idle: "",
@@ -37,7 +39,10 @@ const statusMessages: Record<CloudSnapshot["status"], string> = {
 }
 
 /** Map closed desktop states to safe copy without exposing service errors. */
-export const cloudStatusMessage = (status: CloudSnapshot["status"]) => statusMessages[status]
+export const cloudStatusMessage = (status: CloudSnapshot["status"], reconnecting?: boolean) =>
+  status === "offline" && reconnecting
+    ? "Antiburn will try to restore your saved connection."
+    : statusMessages[status]
 
 /** Cloud account and onboarding state. The folder editor owns its own draft and status. */
 export interface CloudViewSnapshot {
@@ -364,8 +369,8 @@ export class CloudSession {
       void this.loadLocalTools()
   }
 
-  /** Attach account events before reading. Keep already verified data during a refresh. */
-  load = async () => {
+  /** Attach account events before reading. Only the first read can skip the reconnect delay. */
+  load = async (options?: CloudReadOptions) => {
     if (!this.active) return
     const generation = this.generation
     this.accountRead?.abort()
@@ -403,8 +408,13 @@ export class CloudSession {
       }
       revision = this.revision
       startedDuringAction = this.snapshot.accountBusy
+      let retryNow = options?.retryNow === true
       const value = await retryCloudRead(
-        () => waitForRead(this.port.read(), signal),
+        () => {
+          const request = retryNow ? this.port.read({ retryNow }) : this.port.read()
+          retryNow = false
+          return waitForRead(request, signal)
+        },
         signal,
         (value) => value.status === "signed_in" && !value.destination,
       )

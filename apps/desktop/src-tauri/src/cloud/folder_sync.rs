@@ -14,7 +14,7 @@ pub(super) use worker::start;
 use super::{
     AuthStatus, Controller, DestinationBinding, DraftGrantBinding, SavedDraft, Screen,
     auth::{DeviceAction, EligibleWorkspace, Failure, Session, WorkspaceKind},
-    engine::{RequestAuthority, SharedEngine},
+    engine::{Engine, RequestAuthority, SharedEngine},
     folder_catalog::{
         CatalogStatus, FolderCatalog, FolderPage, FolderRoots, inspect_folder_pick,
         inspect_saved_folder,
@@ -48,7 +48,8 @@ use tokio::time::Instant;
 // headless worker does not provide.
 pub(super) const CAPTURE_SUPPORTED: bool = cfg!(unix);
 const EVENT_CHANGED: &str = "cloud:folder-sync-changed";
-const EDITOR_RETRY_DELAY: Duration = Duration::from_secs(5);
+const INITIAL_EDITOR_RETRY_DELAY: Duration = Duration::from_secs(5);
+const MAX_EDITOR_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Refresh open folder views and upload status after Cloud access changes.
 pub(super) fn notify_access_changed(app: &AppHandle) {
@@ -331,10 +332,57 @@ struct Access {
 }
 
 impl Access {
+    fn from_session(engine: &Engine, session: &Session, grant: Binding) -> Self {
+        Self {
+            owner: PolicyOwner {
+                resource: session.resource.clone(),
+                issuer: session.iss.clone(),
+                account_id: session.user.id.clone(),
+            },
+            generation: engine.generation,
+            access_revision: engine.access_revision(),
+            grant,
+            availability: if session.allows(DeviceAction::CaptureWrite) {
+                Availability::Ready
+            } else {
+                Availability::DeviceAccess
+            },
+            workspaces: Vec::new(),
+        }
+    }
+
+    fn same_grant(&self, other: &Self) -> bool {
+        self.generation == other.generation && self.grant == other.grant
+    }
+
     fn same_editor_access(&self, other: &Self) -> bool {
-        self.generation == other.generation
-            && self.grant == other.grant
-            && self.access_revision == other.access_revision
+        self.same_grant(other) && self.access_revision == other.access_revision
+    }
+
+    /// Notify the account view if the session is lost, even if a newer editor
+    /// check has started. Require live access to use this workspace result.
+    fn verify_check(
+        &self,
+        engine: &Engine,
+        notify_account: impl FnOnce(),
+    ) -> Result<(), &'static str> {
+        let session = engine.session();
+        if engine.status == AuthStatus::ReauthRequired || session.is_none() {
+            notify_account();
+            return Err(if engine.status == AuthStatus::ReauthRequired {
+                "Cloud workspace sign-in required."
+            } else if engine.reconnecting() {
+                "Cloud is reconnecting."
+            } else {
+                "Cloud access changed."
+            });
+        }
+        if engine.access_revision() != self.access_revision
+            || !session.is_some_and(|session| self.grant.matches(session))
+        {
+            return Err("Cloud access changed.");
+        }
+        Ok(())
     }
 
     /// A checked list can rule out an approval. An unknown list cannot.
@@ -376,7 +424,13 @@ struct EditorAccess {
     latest_check: u64,
     checking: bool,
     saved: Option<Access>,
-    retry_at: Option<Instant>,
+    retry: Option<EditorRetry>,
+}
+
+#[derive(Clone, Copy)]
+struct EditorRetry {
+    at: Instant,
+    delay: Duration,
 }
 
 impl EditorAccess {
@@ -402,14 +456,30 @@ impl EditorAccess {
     /// Keep the cached list for display while allowing reads to retry a failure.
     fn cached_for_read(&self, account: &Access, now: Instant) -> Option<Access> {
         self.cached(account)
-            .filter(|_| self.retry_at.is_none_or(|retry_at| now < retry_at))
+            .filter(|_| self.retry.is_none_or(|retry| now < retry.at))
     }
 
-    fn finish(&mut self, check: u64, access: &Access, retry_at: Option<Instant>) -> bool {
+    /// Increase the delay after each transient failure for the same grant.
+    fn finish(&mut self, check: u64, access: &Access, retry: bool, now: Instant) -> bool {
         if check != self.latest_check {
             return false;
         }
-        self.retry_at = retry_at;
+        self.retry = retry.then(|| {
+            let delay = self
+                .retry
+                .filter(|_| {
+                    self.saved
+                        .as_ref()
+                        .is_some_and(|saved| saved.same_grant(access))
+                })
+                .map_or(INITIAL_EDITOR_RETRY_DELAY, |previous| {
+                    (previous.delay * 2).min(MAX_EDITOR_RETRY_DELAY)
+                });
+            EditorRetry {
+                at: now + delay,
+                delay,
+            }
+        });
         if access.availability == Availability::WorkspaceAccess
             && self
                 .saved
@@ -470,7 +540,7 @@ impl Availability {
     }
 }
 
-/// Verify the signed-in grant without asking Cloud or reading any folders.
+/// Verify the signed-in grant for a status read without contacting Cloud.
 async fn account_access(app: &AppHandle, binding: Binding) -> Result<Access, String> {
     let app = app.clone();
     let reads = app.state::<Controller>().reads.clone();
@@ -486,38 +556,9 @@ async fn account_access(app: &AppHandle, binding: Binding) -> Result<Access, Str
                 .session()
                 .filter(|session| engine.generation == generation && binding.matches(session))
                 .ok_or("Sign in to Cloud again.")?;
-            Ok(Access {
-                owner: PolicyOwner {
-                    resource: session.resource.clone(),
-                    issuer: session.iss.clone(),
-                    account_id: session.user.id.clone(),
-                },
-                generation,
-                access_revision: engine.access_revision(),
-                grant: binding,
-                availability: if session.allows(DeviceAction::CaptureWrite) {
-                    Availability::Ready
-                } else {
-                    Availability::DeviceAccess
-                },
-                workspaces: Vec::new(),
-            })
+            Ok(Access::from_session(&engine, session, binding))
         })
         .await
-}
-
-/// Use the last checked workspaces until a failed check is due for retry.
-async fn editor_access(app: &AppHandle, binding: Binding) -> Result<Access, String> {
-    let account = account_access(app, binding.clone()).await?;
-    let controller = app.state::<Controller>();
-    let cached = controller
-        .folder_sync
-        .editor_access()
-        .cached_for_read(&account, Instant::now());
-    if let Some(cached) = cached {
-        return Ok(cached);
-    }
-    access(app, binding, AccessCheck::Read).await
 }
 
 /// Refresh workspace membership independently of the folder crawl.
@@ -540,6 +581,11 @@ enum AccessCheck {
     Save,
 }
 
+enum EditorCheckStart<'a> {
+    Cached(Access),
+    Check(Access, EditorCheck<'a>),
+}
+
 /// Check current workspace access. Ordinary reads cannot replace an active check,
 /// and saves cannot fall back to a cached list.
 async fn access(app: &AppHandle, binding: Binding, mode: AccessCheck) -> Result<Access, String> {
@@ -554,7 +600,7 @@ async fn access(app: &AppHandle, binding: Binding, mode: AccessCheck) -> Result<
             let host = &controller.folder_sync;
             let mut engine =
                 SharedEngine::new(&controller.engine, generation).with_session_sync_app(&app);
-            let (session, mut access_revision, check) = engine
+            let start = engine
                 .with_engine(|engine| {
                     let session = engine
                         .session()
@@ -564,26 +610,30 @@ async fn access(app: &AppHandle, binding: Binding, mode: AccessCheck) -> Result<
                                 && binding.matches(session)
                         })
                         .ok_or("Sign in to Cloud again.")?;
+                    let account = Access::from_session(engine, session, binding.clone());
                     let mut editor = host.editor_access();
-                    if mode == AccessCheck::Read && editor.checking {
-                        return Err("A workspace check is in progress.");
+                    if mode == AccessCheck::Read {
+                        if let Some(cached) = editor.cached_for_read(&account, Instant::now()) {
+                            return Ok(EditorCheckStart::Cached(cached));
+                        }
+                        if editor.checking {
+                            return Err("A workspace check is in progress.");
+                        }
                     }
                     // Start under the same engine lock that applies workspace 401s.
                     let check = EditorCheck {
                         host,
                         id: editor.start(),
                     };
-                    Ok((session.clone(), engine.access_revision(), check))
+                    Ok(EditorCheckStart::Check(account, check))
                 })
                 .map_err(|_| "Cloud is unavailable.")??;
-            let current = || account_current() && host.editor_access().latest_check == check.id;
-            let owner = PolicyOwner {
-                resource: session.resource.clone(),
-                issuer: session.iss.clone(),
-                account_id: session.user.id.clone(),
+            let (mut access, check) = match start {
+                EditorCheckStart::Cached(access) => return Ok(access),
+                EditorCheckStart::Check(access, check) => (access, check),
             };
-            let mut workspaces = Vec::new();
-            let (availability, retry) = if !session.allows(DeviceAction::CaptureWrite) {
+            let current = || account_current() && host.editor_access().latest_check == check.id;
+            let (availability, retry) = if access.availability == Availability::DeviceAccess {
                 (Availability::DeviceAccess, false)
             } else {
                 let destination = DestinationBinding {
@@ -596,14 +646,15 @@ async fn access(app: &AppHandle, binding: Binding, mode: AccessCheck) -> Result<
                     &current,
                 ) {
                     Ok((eligible, revision)) => {
-                        workspaces = eligible;
-                        access_revision = revision;
+                        access.workspaces = eligible;
+                        access.access_revision = revision;
                         match upload::capabilities(
                             &mut engine,
                             &binding.account_id,
                             (&binding.destination_id, None),
                             &account_current,
                             &current,
+                            Some(revision),
                         ) {
                             Ok(()) => (Availability::Ready, false),
                             Err(error) => (
@@ -621,32 +672,15 @@ async fn access(app: &AppHandle, binding: Binding, mode: AccessCheck) -> Result<
                     ),
                 }
             };
-            let access = Access {
-                owner,
-                generation,
-                access_revision,
-                grant: binding,
-                availability,
-                workspaces,
-            };
+            access.availability = availability;
             let (access, changed, retry_at) = engine
                 .with_engine(|engine| {
                     if !account_current() || engine.generation != generation {
                         return Err("Cloud account changed.");
                     }
-                    // Reauthentication still needs to reach the account observer if another
-                    // check started after this request's 401 cleared the session.
-                    if engine.status == AuthStatus::ReauthRequired {
+                    access.verify_check(engine, || {
                         super::emit_snapshot(&app, super::snapshot(&app, engine));
-                        return Err("Cloud workspace sign-in required.");
-                    }
-                    if engine.access_revision() != access.access_revision
-                        || !engine
-                            .session()
-                            .is_some_and(|session| access.grant.matches(session))
-                    {
-                        return Err("Cloud access changed.");
-                    }
+                    })?;
                     let mut editor = host.editor_access();
                     if check.id != editor.latest_check {
                         return (mode != AccessCheck::Save)
@@ -655,9 +689,8 @@ async fn access(app: &AppHandle, binding: Binding, mode: AccessCheck) -> Result<
                             .map(|cached| (cached, false, None))
                             .ok_or("A newer workspace check is in progress.");
                     }
-                    let retry_at = retry.then(|| Instant::now() + EDITOR_RETRY_DELAY);
-                    let changed = editor.finish(check.id, &access, retry_at);
-                    Ok((access, changed, retry_at))
+                    let changed = editor.finish(check.id, &access, retry, Instant::now());
+                    Ok((access, changed, editor.retry.map(|retry| retry.at)))
                 })
                 .map_err(|_| "Cloud is unavailable.")??;
             let check_id = check.id;
@@ -681,7 +714,7 @@ fn notify_editor_retry(app: &AppHandle, generation: u64, check: u64, retry_at: I
         let controller = app.state::<Controller>();
         let still_due = {
             let editor = controller.folder_sync.editor_access();
-            editor.latest_check == check && editor.retry_at == Some(retry_at)
+            editor.latest_check == check && editor.retry.is_some_and(|retry| retry.at == retry_at)
         };
         if controller.account_generation.load(Ordering::Acquire) == generation && still_due {
             let _ = app.emit(EVENT_CHANGED, ());
@@ -878,7 +911,7 @@ pub(crate) async fn cloud_folder_sync_read(
     let account = if refresh {
         access(&app, binding, AccessCheck::Refresh).await?
     } else {
-        editor_access(&app, binding).await?
+        access(&app, binding, AccessCheck::Read).await?
     };
     snapshot(&app, &account, refresh, None).await
 }
@@ -1036,7 +1069,7 @@ pub(crate) async fn cloud_folder_sync_inspect(
     caller: tauri::WebviewWindow,
     binding: Binding,
 ) -> Result<Option<PickedFolder>, String> {
-    let account = editor_access(&app, binding).await?;
+    let account = access(&app, binding, AccessCheck::Read).await?;
     let controller = app.state::<Controller>();
     let request = begin_folder_access(&controller, &account, caller.label()).await?;
     let (send, receive) = tokio::sync::oneshot::channel();
@@ -1083,7 +1116,7 @@ pub(crate) async fn cloud_folder_sync_request_access(
     binding: Binding,
     folder_id: String,
 ) -> Result<Snapshot, String> {
-    let account = editor_access(&app, binding).await?;
+    let account = access(&app, binding, AccessCheck::Read).await?;
     let controller = app.state::<Controller>();
     let request = begin_folder_access(&controller, &account, caller.label()).await?;
     let path = {

@@ -3,6 +3,7 @@ import { useRef, useState } from "react"
 import { CloudAccountAvatar } from "../../components/CloudAccountAvatar"
 import { PushButton } from "../../components/ui/PushButton"
 import { cloudFolderSyncBinding } from "../../lib/cloudFolderSync"
+import { CloudAccountCheckButton } from "../../onboarding/CloudAccountCheckButton"
 import {
   CloudFolderSyncHost,
   type FolderSyncSettingsAccount,
@@ -146,10 +147,11 @@ export function CloudAccount({
   const accessUpdateWaiting = cloud.accessUpdate === "waiting"
   const waitingForBrowser = ["opening", "waiting"].includes(cloud.status)
   const checkingSignIn = cloud.status === "returned"
-  const checkingAccount = accountLoading && !cloud.identity && !waitingForBrowser
   const readFailed = accountReadFailed && !waitingForBrowser
   const signedIn = cloud.status === "signed_in"
   const offline = cloud.status === "offline"
+  const checkingAccount = accountLoading && !cloud.identity && !waitingForBrowser && !offline
+  const accountHeadline = useRef<HTMLParagraphElement>(null)
   const needsSignOut =
     !!cloud.identity ||
     !!cloud.reconnecting ||
@@ -160,7 +162,7 @@ export function CloudAccount({
       (waitingForBrowser
         ? cloudStatusMessage("waiting")
         : !["idle", "signed_in", "signed_out"].includes(cloud.status)
-          ? cloudStatusMessage(cloud.status)
+          ? cloudStatusMessage(cloud.status, cloud.reconnecting)
           : null))
 
   if (!value.loaded)
@@ -182,11 +184,13 @@ export function CloudAccount({
           <p
             className="type-headline text-label wrap-anywhere"
             role={checkingAccount ? "status" : undefined}
+            ref={accountHeadline}
+            tabIndex={-1}
           >
             {checkingAccount
               ? "Checking Cloud sign-in…"
               : offline
-                ? cloudOfflineTitle
+                ? cloudOfflineTitle(cloud.reconnecting)
                 : cloud.identity
                   ? `Signed in as ${cloud.identity.login}`
                   : readFailed
@@ -216,13 +220,12 @@ export function CloudAccount({
           )}
         </div>
         {(readFailed || checkingAccount || offline) && (
-          <PushButton
-            className="shrink-0"
-            disabled={accountLoading}
-            onClick={() => void session.load()}
-          >
-            Check again
-          </PushButton>
+          <CloudAccountCheckButton
+            session={session}
+            className="ui-push-button shrink-0 whitespace-nowrap"
+            disabled={accountLoading || accountBusy}
+            focusAfter={accountHeadline}
+          />
         )}
         {!checkingAccount && !readFailed && !offline && !cloud.authEnabled && !needsSignOut && (
           <button
@@ -299,9 +302,12 @@ export function CloudAccount({
             }
           >
             {signedIn && !readFailed && (
-              <PushButton disabled={accountLoading} onClick={() => void session.load()}>
-                Check again
-              </PushButton>
+              <CloudAccountCheckButton
+                session={session}
+                className="ui-push-button whitespace-nowrap"
+                disabled={accountLoading || accountBusy}
+                focusAfter={accountHeadline}
+              />
             )}
           </SettingsRow>
         </>
@@ -313,7 +319,7 @@ export function CloudAccount({
             port={folderSync}
             binding={folderEditorBinding}
             active={binding !== null}
-            renderAccount={renderAccount}
+            renderAccount={(workspaces) => (binding ? renderAccount(workspaces) : null)}
             deviceRecovery={
               (accessUpdateWaiting || cloud.accessUpdateAvailable) && (
                 <PushButton

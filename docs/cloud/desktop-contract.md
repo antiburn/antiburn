@@ -361,7 +361,8 @@ restart requires both writes to complete. A temporary failure during account
 or workspace verification keeps the saved proof. It does not permit Cloud
 reads or uploads with the new access token. Desktop
 retries verification with increasing delays of up to 30 seconds between
-attempts, and checks for recovery in the background. If Desktop restarts
+attempts, and checks for recovery in the background. **Check again** requests
+an immediate attempt. If Desktop restarts
 or the unverified access token expires, it uses only the saved successor on
 the next exchange. A rejected or mismatched verification still closes the grant.
 Settings and the CLI distinguish temporary unavailability from a requirement

@@ -83,13 +83,21 @@ const MAX_REFRESH_RETRY_SECONDS: i64 = 30;
 
 struct RefreshVerification {
     tokens: auth::Tokens,
-    started_at: i64,
+    lifetime: AccessLifetime,
 }
 
-impl RefreshVerification {
-    fn access_deadline(&self) -> i64 {
-        self.started_at
-            .saturating_add(self.tokens.expires_in as i64)
+/// Track the earliest known bearer deadline even if a later read fails.
+struct AccessLifetime {
+    started_at: i64,
+    expires_at: i64,
+}
+
+impl AccessLifetime {
+    fn new(started_at: i64, tokens: &auth::Tokens) -> Self {
+        Self {
+            started_at,
+            expires_at: started_at.saturating_add_unsigned(tokens.expires_in),
+        }
     }
 }
 
@@ -255,6 +263,7 @@ pub(super) trait RequestAuthority {
         destination: (&str, Option<&str>),
         resource_origin: &str,
         authority: (&dyn Fn() -> bool, &dyn Fn() -> bool),
+        expected_revision: Option<u64>,
     ) -> Result<super::upload::ApiResponse, antiburn_cloud_capture::TransportError> {
         use antiburn_cloud_capture::TransportError;
         let (account_current, current) = authority;
@@ -264,7 +273,13 @@ pub(super) trait RequestAuthority {
                 if engine.generation != generation {
                     return Err(TransportError::Unauthorized);
                 }
-                engine.capture_access(account_id, resource_origin, account_current, current)
+                engine.capture_access(
+                    account_id,
+                    resource_origin,
+                    account_current,
+                    current,
+                    expected_revision,
+                )
             })
             .map_err(|_| TransportError::Unauthorized)??;
         request.verify_capture_workspace(
@@ -341,6 +356,7 @@ impl<'a> SharedEngine<'a> {
                     &delivery.service.resource,
                     account_current,
                     current,
+                    None,
                 )
             })
             .map_err(|_| TransportError::Unauthorized)??;
@@ -622,16 +638,26 @@ impl Engine {
         resource_origin: &str,
         account_current: &dyn Fn() -> bool,
         current: &dyn Fn() -> bool,
+        expected_revision: Option<u64>,
     ) -> Result<(AccessRequest, Arc<dyn Transport>), antiburn_cloud_capture::TransportError> {
         use antiburn_cloud_capture::TransportError;
         if !account_current() || !current() || self.resource_origin() != Some(resource_origin) {
             return Err(TransportError::Unauthorized);
         }
-        self.refresh((self.clock)(), account_current)
-            .map_err(|failure| match failure {
-                Failure::Offline | Failure::OfflineBeforeSend => TransportError::Offline,
-                _ => TransportError::Unauthorized,
-            })?;
+        if let Some(revision) = expected_revision {
+            // A compound check must use the bearer that verified its workspace list.
+            if revision != self.access_revision {
+                return Err(TransportError::Unauthorized);
+            }
+        } else {
+            // A later delivery policy change stops the upload without cancelling
+            // the account's rotation.
+            self.refresh((self.clock)(), account_current)
+                .map_err(|failure| match failure {
+                    Failure::Offline | Failure::OfflineBeforeSend => TransportError::Offline,
+                    _ => TransportError::Unauthorized,
+                })?;
+        }
         let request = self
             .access_request()
             .map_err(|_| TransportError::Unauthorized)?;
@@ -1033,8 +1059,12 @@ impl Engine {
             Ok((config, saved, prior_workspace, tokens))
         })()?;
         let result = (|| {
-            let (session, expires_at) =
-                self.verify_tokens(&config, &tokens, started_at, &current)?;
+            let (session, expires_at) = self.verify_tokens(
+                &config,
+                &tokens,
+                &mut AccessLifetime::new(started_at, &tokens),
+                &current,
+            )?;
             if session.user.id != upgrade.account_id
                 || session.workspace.id != prior_workspace
                 || auth::scope_names(&session.scope) != auth::scope_names(&upgrade.requested_scope)
@@ -1225,13 +1255,14 @@ impl Engine {
         &self,
         config: &Config,
         tokens: &auth::Tokens,
-        started_at: i64,
+        lifetime: &mut AccessLifetime,
         current: &impl Fn() -> bool,
     ) -> Result<(Session, i64), Failure> {
         tokens
-            .validate(config, started_at)
+            .validate(config, lifetime.started_at)
             .and_then(|()| {
-                if started_at.saturating_add(tokens.expires_in as i64) <= (self.clock)() {
+                lifetime.expires_at = lifetime.expires_at.min(tokens.grant_deadline()?);
+                if lifetime.expires_at <= (self.clock)() {
                     return Err(Failure::Offline);
                 }
                 if !current() {
@@ -1256,8 +1287,14 @@ impl Engine {
                 if !tokens.matches_session(&account) {
                     return Err(Failure::InvalidResponse);
                 }
+                lifetime.expires_at = lifetime
+                    .expires_at
+                    .min(account.bearer_deadline(lifetime.started_at)?);
                 if !current() {
                     return Err(Failure::Cancelled);
+                }
+                if lifetime.expires_at <= (self.clock)() {
+                    return Err(Failure::Offline);
                 }
                 let origin = config.clone();
                 let access = tokens.access_token.clone();
@@ -1275,21 +1312,12 @@ impl Engine {
                         );
                     })?;
                 let session = account.with_personal(personal_anchor(&eligible)?.clone())?;
-                let checked_at = started_at.max((self.clock)());
+                let checked_at = lifetime.started_at.max((self.clock)());
                 session.validate_grant(config, checked_at)?;
-                if session.access_expires_at <= started_at
-                    || session.access_expires_at > session.expires_at
-                {
-                    return Err(Failure::InvalidResponse);
-                }
-                let expires_at = started_at
-                    .saturating_add(tokens.expires_in as i64)
-                    .min(session.expires_at)
-                    .min(session.access_expires_at);
-                if expires_at <= checked_at {
+                if lifetime.expires_at <= checked_at {
                     return Err(Failure::Offline);
                 }
-                Ok((session, expires_at))
+                Ok((session, lifetime.expires_at))
             })
     }
 
@@ -1305,7 +1333,12 @@ impl Engine {
         current: impl Fn() -> bool,
     ) -> Result<(), Failure> {
         let config = self.config.clone().ok_or(Failure::Unavailable)?;
-        let session = self.verify_tokens(&config, &tokens, started_at, &current);
+        let session = self.verify_tokens(
+            &config,
+            &tokens,
+            &mut AccessLifetime::new(started_at, &tokens),
+            &current,
+        );
         if !current() || session.is_err() {
             self.discard_tokens(guard, &config, &tokens, previous)?;
             return Err(if current() {
@@ -1480,6 +1513,21 @@ impl Engine {
         result
     }
 
+    /// An explicit status check can retry now, subject to the same credential
+    /// and account checks as an automatic refresh.
+    pub(super) fn retry_refresh(
+        &mut self,
+        started_at: i64,
+        current: impl Fn() -> bool,
+    ) -> Result<(), Failure> {
+        if current()
+            && let Some(retry) = &mut self.refresh_retry
+        {
+            retry.at = started_at;
+        }
+        self.refresh(started_at, current)
+    }
+
     fn refresh_grant(
         &mut self,
         started_at: i64,
@@ -1586,7 +1634,7 @@ impl Engine {
                 self.offline_receipt_principal = Some((self.generation, credential.session));
                 return Err(Failure::Offline);
             } else if let Some(verification) = retry.verification.take()
-                && verification.access_deadline() > checked_at
+                && verification.lifetime.expires_at > checked_at
                 && verification.tokens.refresh_token == credential.refresh_token
             {
                 return self.verify_refresh(
@@ -1665,7 +1713,10 @@ impl Engine {
                 return Err(Failure::ReauthRequired);
             }
         };
-        let verification = RefreshVerification { tokens, started_at };
+        let verification = RefreshVerification {
+            lifetime: AccessLifetime::new(started_at, &tokens),
+            tokens,
+        };
         let tokens = &verification.tokens;
         let now = started_at.max((self.clock)());
         if !current()
@@ -1733,7 +1784,7 @@ impl Engine {
         guard: &mut Guard,
         config: &Config,
         successor: &Credential,
-        verification: RefreshVerification,
+        mut verification: RefreshVerification,
         checked_at: i64,
         current: &impl Fn() -> bool,
     ) -> Result<(), Failure> {
@@ -1741,8 +1792,8 @@ impl Engine {
         if !current() {
             return self.reject_refresh(guard, config, tokens, successor, current);
         }
-        let verified = self.verify_tokens(config, tokens, verification.started_at, current);
-        let expired_bearer = verification.access_deadline() <= (self.clock)();
+        let verified = self.verify_tokens(config, tokens, &mut verification.lifetime, current);
+        let expired_bearer = verification.lifetime.expires_at <= (self.clock)();
         match verified {
             Ok((session, expires_at)) if current() && successor.session.same_grant(&session) => {
                 self.install_access(

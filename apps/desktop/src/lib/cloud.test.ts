@@ -73,6 +73,15 @@ it("opens the dashboard without passing a URL or account proof", async () => {
   expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("cloud_open_dashboard")
 })
 
+it("sends retryNow to Desktop only for an explicit Cloud check", async () => {
+  await desktopCloudPort.read()
+  await desktopCloudPort.read({ retryNow: true })
+  expect(mocks.invoke.mock.calls).toEqual([
+    ["cloud_status"],
+    ["cloud_status", { retryNow: true }],
+  ])
+})
+
 it("saves the onboarding screen with the exact grant", async () => {
   const binding = { accountId: "synthetic-account", destinationId: "synthetic-personal" }
   const value = { screen: "folders" as const }

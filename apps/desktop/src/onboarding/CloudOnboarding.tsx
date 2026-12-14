@@ -1,10 +1,19 @@
-import { useMemo, useSyncExternalStore, type CSSProperties, type ReactNode } from "react"
+import {
+  useCallback,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+  type CSSProperties,
+  type ReactNode,
+  type Ref,
+} from "react"
 import { ArrowUp, ArrowUpRight, Check, Plus } from "lucide-react"
 import appIcon from "../assets/app-icon.png"
 import { CloudAccountAvatar } from "../components/CloudAccountAvatar"
 import type { CloudPort } from "../lib/cloud"
 import { cloudFolderSyncBinding, folderSyncUploadScope } from "../lib/cloudFolderSync"
 import { noteCloudAction } from "../lib/onboardingAnalytics"
+import { CloudAccountCheckButton } from "./CloudAccountCheckButton"
 import {
   CloudSession,
   cloudGithubSignInLabel,
@@ -35,26 +44,25 @@ const focusHeading = (node: HTMLHeadingElement | null) => node?.focus()
 
 function CloudHandoff({
   authEnabled,
-  offline,
+  offlineTitle,
+  headingRef,
   children,
 }: {
   authEnabled: boolean
-  offline: boolean
+  offlineTitle: string | null
+  headingRef: Ref<HTMLHeadingElement>
   children: ReactNode
 }) {
   return (
     <section className="cloud-setup" aria-label="Account connection">
       <div className="cloud-connection">
         <img className="cloud-app-icon" src={appIcon} alt="" />
-        <h1 className="type-onboarding-title" tabIndex={-1} ref={focusHeading}>
-          {offline
-            ? cloudOfflineTitle
-            : authEnabled
-              ? "Sign in to Antiburn"
-              : "Session sync is coming soon"}
+        <h1 className="type-onboarding-title" tabIndex={-1} ref={headingRef}>
+          {offlineTitle ??
+            (authEnabled ? "Sign in to Antiburn" : "Session sync is coming soon")}
         </h1>
         <p className="type-onboarding-body text-onboarding-muted">
-          {offline
+          {offlineTitle
             ? "Go back to use Antiburn locally."
             : authEnabled
               ? "Sign in with GitHub, then approve this device in your browser. Choose which folders to sync in Desktop."
@@ -148,6 +156,11 @@ export function CloudOnboarding({
     session.getSnapshot,
   )
   const { cloud, screen, folderEditorBinding } = value
+  const accountHeading = useRef<HTMLHeadingElement>(null)
+  const attachAccountHeading = useCallback((node: HTMLHeadingElement | null) => {
+    accountHeading.current = node
+    focusHeading(node)
+  }, [])
   const showFolders = screen === "folders"
   const complete = screen === "complete"
   const waitlisted =
@@ -208,7 +221,11 @@ export function CloudOnboarding({
         >
           <div className="onboarding-drag-region" data-tauri-drag-region />
           {screen === "handoff" ? (
-            <CloudHandoff authEnabled={cloud.authEnabled} offline={offline}>
+            <CloudHandoff
+              authEnabled={cloud.authEnabled}
+              offlineTitle={offline ? cloudOfflineTitle(cloud.reconnecting) : null}
+              headingRef={attachAccountHeading}
+            >
               {waiting ? (
                 <button
                   className="onboarding-secondary"
@@ -242,7 +259,7 @@ export function CloudOnboarding({
                   ? accessUpdateWaiting
                     ? "Go Back and finish onboarding locally, then open Settings > Sessions to cancel the pending device access update."
                     : cloud.authEnabled || cloud.status === "browser_failed"
-                      ? cloudStatusMessage(cloud.status)
+                      ? cloudStatusMessage(cloud.status, cloud.reconnecting)
                       : ""
                   : "Checking sign-in availability…"}
               </p>
@@ -255,7 +272,7 @@ export function CloudOnboarding({
                     <Check size={16} aria-hidden />
                   </span>
                 </CloudAccountAvatar>
-                <h1 className="type-onboarding-title" tabIndex={-1} ref={focusHeading}>
+                <h1 className="type-onboarding-title" tabIndex={-1} ref={attachAccountHeading}>
                   You’re signed in to antiburn
                 </h1>
                 {canContinue ? (
@@ -274,7 +291,7 @@ export function CloudOnboarding({
             </section>
           ) : showFolders ? (
             <section className="cloud-setup">
-              <h1 className="type-onboarding-title" tabIndex={-1} ref={focusHeading}>
+              <h1 className="type-onboarding-title" tabIndex={-1} ref={attachAccountHeading}>
                 Cloud folder setup is unavailable
               </h1>
               <p className="type-onboarding-body text-onboarding-muted">
@@ -322,13 +339,12 @@ export function CloudOnboarding({
                   showFolders ||
                   (screen === "identity" && !canContinue) ||
                   value.accountReadFailed) && (
-                  <button
+                  <CloudAccountCheckButton
+                    session={session}
                     className="onboarding-secondary"
                     disabled={disabled || value.accountLoading}
-                    onClick={() => void session.load()}
-                  >
-                    Check again
-                  </button>
+                    focusAfter={accountHeading}
+                  />
                 )}
                 {(complete || waitlisted) && (
                   <button

@@ -94,6 +94,22 @@ it("explains why folders are unavailable without a verified Personal workspace",
   expect(onBack).toHaveBeenCalledOnce()
 })
 
+it("returns focus to the identity heading when the workspace becomes available", async () => {
+  const { port, emit } = fixture({ draft: { screen: "identity" } })
+  const { destination } = await port.read()
+  emit({ destination: null })
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  const check = await screen.findByRole("button", { name: "Check again" })
+  check.focus()
+  act(() => emit({ destination: destination ?? null }))
+  await waitFor(() =>
+    expect(screen.getByRole("heading", { name: "You’re signed in to antiburn" })).toHaveFocus(),
+  )
+  expect(screen.getByRole("button", { name: "Continue to folders" })).toBeEnabled()
+})
+
 it("lets Back leave folders when the account has no workspace binding", async () => {
   const { port } = fixture({
     draft: { screen: "folders" },
@@ -169,9 +185,7 @@ it("hides the folder editor during reconnect and resumes the same draft for the 
 
   read.mockClear()
   act(() => emit(reconnectingAccount))
-  expect(
-    screen.getByRole("heading", { name: "Cloud is temporarily unavailable" }),
-  ).toBeVisible()
+  expect(screen.getByRole("heading", { name: "Reconnecting to Cloud" })).toBeVisible()
   expect(screen.queryByRole("menu")).not.toBeInTheDocument()
   expect(workspace).toBeInTheDocument()
   expect(workspace).not.toBeVisible()
@@ -428,10 +442,39 @@ it("offers another browser attempt after a failed first sign-in and a fresh acco
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
   )
 
-  fireEvent.click(await screen.findByRole("button", { name: "Check again" }))
-  fireEvent.click(await screen.findByRole("button", { name: "Sign in with GitHub" }))
+  const check = await screen.findByRole("button", { name: "Check again" })
+  check.focus()
+  fireEvent.click(check)
+  expect(check).toHaveFocus()
+  expect(check).toHaveAttribute("aria-disabled", "true")
+  expect(vi.mocked(port.read).mock.calls).toEqual([[], [{ retryNow: true }]])
+
+  const signIn = await screen.findByRole("button", { name: "Sign in with GitHub" })
+  expect(screen.getByRole("heading", { name: "Sign in to Antiburn" })).toHaveFocus()
+  fireEvent.click(signIn)
   expect(await screen.findByRole("button", { name: "Cancel sign-in" })).toBeEnabled()
   expect(port.begin).toHaveBeenCalledOnce()
+})
+
+it("keeps focus on Back if the user moves there while Check again runs", async () => {
+  const { port } = cloudAccountFixture()
+  const signedOut = { ...emptyCloudSnapshot, authEnabled: true, status: "signed_out" } as const
+  let finishRead!: (value: CloudSnapshot) => void
+  vi.mocked(port.read)
+    .mockResolvedValueOnce({ ...signedOut, status: "offline" })
+    .mockImplementationOnce(() => new Promise((resolve) => (finishRead = resolve)))
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+
+  const check = await screen.findByRole("button", { name: "Check again" })
+  check.focus()
+  fireEvent.click(check)
+  const back = screen.getByRole("button", { name: "Back" })
+  back.focus()
+  await act(async () => finishRead(signedOut))
+  expect(screen.getByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
+  expect(back).toHaveFocus()
 })
 
 it("keeps Cancel sign-in available during browser approval", async () => {

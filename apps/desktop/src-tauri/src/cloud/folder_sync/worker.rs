@@ -141,7 +141,7 @@ async fn connected_account(app: &AppHandle) -> Result<Option<Access>, String> {
             if engine.generation != generation {
                 return Ok(None);
             }
-            if engine.session().is_none() {
+            if engine.needs_refresh() {
                 let previous = engine.status;
                 let _ = engine.refresh(super::super::now(), current);
                 if previous != engine.status || engine.session().is_some() {
