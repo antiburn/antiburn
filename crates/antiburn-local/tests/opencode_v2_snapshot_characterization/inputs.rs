@@ -31,8 +31,8 @@ fn six_route_fixture_reads_owned_split_text_once_and_tracks_edits() {
     let path = directory.path().join("native.db");
     let db = Connection::open(&path).unwrap();
     db.execute_batch(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../fixtures/cloud/six-routes/opencode/opencode.sql"
+        env!("ANTIBURN_TEST_FIXTURES"),
+        "/cloud/six-routes/opencode/opencode.sql"
     )))
     .unwrap();
     let input = SessionInput {

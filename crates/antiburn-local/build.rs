@@ -1,4 +1,4 @@
-//! Stages the tool catalogue the engine embeds with `include_str!`.
+//! Stage the tool catalogue and locate shared test fixtures for `include_str!`.
 //!
 //! `ANTIBURN_TOOL_CATALOG` names a catalogue JSON file that
 //! `scripts/build-tool-catalog.mjs` wrote from an `antiburn/systemprompts`
@@ -18,6 +18,16 @@ fn main() {
 
     let manifest_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
+    // The standalone archive puts shared fixtures beside Cargo.toml.
+    let mut fixtures = manifest_dir.join("fixtures");
+    if !fixtures.is_dir() {
+        fixtures = manifest_dir.join("../../fixtures");
+    }
+    println!(
+        "cargo:rustc-env=ANTIBURN_TEST_FIXTURES={}",
+        fixtures.display()
+    );
+
     let source = match env::var_os(CATALOG_ENV) {
         Some(path) if !path.is_empty() => PathBuf::from(path),
         _ => manifest_dir.join(FIXTURE),
