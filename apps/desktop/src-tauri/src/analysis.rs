@@ -478,7 +478,7 @@ struct PublishedSource {
     #[serde(flatten)]
     summary: SessionSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pricing: Option<HashMap<String, ModelTokens>>,
+    pricing: Option<BTreeMap<String, ModelTokens>>,
 }
 
 impl SessionAnalysis {
@@ -551,8 +551,14 @@ impl SessionAnalysis {
             key: key.clone(),
             model_breakdown_json: serde_json::to_string(&self.inclusive_model_breakdown)
                 .unwrap_or_else(|_| "{}".to_string()),
-            pricing_breakdown_json: serde_json::to_string(&self.inclusive_pricing_breakdown)
-                .unwrap_or_else(|_| "{}".to_string()),
+            // Full reads and resumed reads must publish identical JSON.
+            pricing_breakdown_json: serde_json::to_string(
+                &self
+                    .inclusive_pricing_breakdown
+                    .iter()
+                    .collect::<BTreeMap<_, _>>(),
+            )
+            .unwrap_or_else(|_| "{}".to_string()),
             inclusive_models_json: serde_json::to_string(&self.model_runs)
                 .unwrap_or_else(|_| "[]".to_string()),
             initial_context_json,
@@ -2959,7 +2965,7 @@ fn published_sources(
     summaries
         .into_iter()
         .map(|(id, summary)| {
-            let pricing = prices.remove(&id);
+            let pricing = prices.remove(&id).map(|rates| rates.into_iter().collect());
             (id, PublishedSource { summary, pricing })
         })
         .collect()
@@ -2982,7 +2988,7 @@ fn replay_sources(
     let mut prices = Vec::new();
     for (id, source) in sources {
         if let Some(pricing) = source.pricing {
-            prices.push((id.clone(), pricing));
+            prices.push((id.clone(), pricing.into_iter().collect()));
         }
         summaries.insert(id, source.summary);
     }
