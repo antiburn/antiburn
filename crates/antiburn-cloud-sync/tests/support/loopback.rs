@@ -34,7 +34,8 @@ pub struct State {
     pub put_order: Vec<String>,
     pub stalled: BTreeMap<String, Arc<Semaphore>>,
     pub slow_bodies: BTreeSet<String>,
-    stalled_bodies: BTreeMap<String, oneshot::Sender<()>>,
+    /// Signal the test after the first PUT block, then stop reading until shutdown.
+    pub(super) stalled_bodies: BTreeMap<String, oneshot::Sender<()>>,
     pub put_body_starts: Vec<String>,
     pub in_flight: usize,
     pub peak_puts: usize,
@@ -131,18 +132,6 @@ impl Loopback {
             .stalled
             .insert(id.to_owned(), release.clone());
         release
-    }
-
-    /// Stop reading the first PUT after its first block. Signal the test
-    /// once that block arrives. Server shutdown drops the stalled connection.
-    pub fn stall_first_put_body(&self, id: &str) -> oneshot::Receiver<()> {
-        let (stalled, wait) = oneshot::channel();
-        self.state
-            .lock()
-            .unwrap()
-            .stalled_bodies
-            .insert(id.to_owned(), stalled);
-        wait
     }
 
     pub fn accept_integrity(&self, id: &str) {

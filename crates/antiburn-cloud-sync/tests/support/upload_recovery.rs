@@ -80,7 +80,13 @@ async fn stalled_body_retries_without_blocking_other_lane() {
     let queue = Queue::open(tree.db_path()).await.unwrap();
     let stalled = large_pi(&tree, &server, "stalled", 2);
     let ready = tree.pi(&server.service, "ready", 1);
-    let first_body_stalled = server.stall_first_put_body("stalled");
+    let (signal, first_body_stalled) = oneshot::channel();
+    server
+        .state
+        .lock()
+        .unwrap()
+        .stalled_bodies
+        .insert("stalled".to_owned(), signal);
     queue.enqueue(vec![stalled.clone()]).await.unwrap();
     let (stop, mut worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
