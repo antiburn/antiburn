@@ -8,20 +8,26 @@ use std::sync::{Arc, atomic::AtomicBool};
 #[path = "tests/refresh_tests.rs"]
 mod refresh_tests;
 
-/// Windows runner temp folders can grant access outside the current account.
-/// Create a profile that inherits from a private parent, like Desktop app data.
+/// Create the existing store that the Desktop queue requires. On Windows,
+/// set the owner of both objects instead of relying on the runner's defaults.
 pub(super) fn desktop_profile(temp: &tempfile::TempDir) -> std::path::PathBuf {
     let root = super::file_sources::provider_test_path(temp.path());
+    let profile = root.join("desktop");
+    let database = crate::store::database_path(&profile);
     #[cfg(windows)]
     {
-        let parent = root.join("private");
-        antiburn_cloud_capture::windows::PrivateDirectory::open(&parent).unwrap();
-        let profile = parent.join("desktop");
-        std::fs::create_dir(&profile).unwrap();
-        profile
+        use antiburn_cloud_capture::windows::{PrivateDirectory, QueueDatabaseAccess};
+        let directory = PrivateDirectory::open(&profile).unwrap();
+        let name = database.file_name().unwrap().to_str().unwrap();
+        directory.file(name, true).unwrap();
+        QueueDatabaseAccess::pin_desktop(&database).expect("verify the Windows queue fixture");
     }
     #[cfg(not(windows))]
-    root
+    {
+        std::fs::create_dir(&profile).unwrap();
+        std::fs::File::create(database).unwrap();
+    }
+    profile
 }
 
 #[test]

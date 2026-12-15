@@ -30,8 +30,7 @@ async fn codex_title_home_needs_a_scope_without_previous_approvals() {
         .unwrap()
         .unwrap();
     let root = crate::cloud::tests::desktop_profile(&directory);
-    let database = root.join("sync.sqlite3");
-    tokio::fs::File::create(&database).await.unwrap();
+    let database = crate::store::database_path(&root);
     let queue = open_queue(database).await.unwrap();
     let owner = PolicyOwner {
         issuer: "https://auth.example.test".into(),
