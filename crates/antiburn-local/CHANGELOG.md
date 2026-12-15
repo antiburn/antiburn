@@ -17,17 +17,28 @@ version and refuses the release if there is none.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-15
+
 ### Added
 
-- The `kiro` agent now also discovers **Kiro Crew** session logs under
-  `~/.kiro/crew/sessions/<name>.jsonl` (the autonomous-layer front-end), in
-  addition to the existing Kiro IDE and Kiro CLI sources. All Kiro surfaces
-  continue to report under the single `kiro` agent. New discovery root
-  `~/.kiro/crew/sessions`; `cron_*`, lock, and `.index/` files are skipped. New
-  `SourceFormat::KiroCrewJsonl` (`kiro_crew_jsonl`), appended last so existing
-  variants keep their index-based (postcard) encoding. Crew logs carry no
-  per-turn token usage, so the reader records model identity only — no usage,
-  cost, prompt, message, or tool-payload retention.
+- The `kiro` agent discovers Kiro Crew logs in `~/.kiro/crew/sessions/<name>.jsonl`.
+  It skips `cron_*`, lock, and `.index/` files. Crew logs provide model identity
+  but no per-turn usage. The reader retains no prompts, messages, or tool payloads.
+  Handle `SourceFormat::KiroCrewJsonl` (`kiro_crew_jsonl`) in exhaustive matches.
+  Existing postcard variant indices stay the same.
+- Use `discovery::session_history` to read directories and activity times from
+  session files. Separate APIs page through Cursor composers and OpenCode databases.
+
+### Changed
+
+- Update struct literals for `NormalizedEvent` with `missing_usage` and
+  `cumulative_delta`, and for `StepAccounting` with `pricing_speed`. Cost
+  estimates now account for speed tiers and request length.
+- Reparse saved sources for parser revision 68 and rebuild metrics for schema
+  11. Discard resume snapshots older than version 26.
+- `discover_recent_batches` does not guarantee activity order across pages.
+  Regenerate saved `SessionLog::dedupe_key` values for database sessions.
+  The key now includes the provider database path.
 
 ## [0.15.4] - 2026-12-02
 
