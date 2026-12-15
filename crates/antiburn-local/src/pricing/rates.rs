@@ -174,6 +174,46 @@ fn from_fixed([input, output, read, write]: [u64; 4]) -> ModelPricing {
     }
 }
 
+/// Savings require a listed price on the observed route. Never substitute a
+/// benchmark, a different provider, or a multiplier for a missing tier.
+pub(crate) fn listed_rate(
+    key: &str,
+    runtime: &HashMap<String, ModelPricing>,
+) -> Option<ModelPricing> {
+    let key = key.to_ascii_lowercase();
+    let key = match key.rsplit_once('@') {
+        Some((base, speed @ ("fast" | "ultrafast"))) => format!("{base}-{speed}"),
+        Some((base, "promo")) => base.to_owned(),
+        _ => key,
+    };
+    // The bundled Ultrafast offer depends on the request date. A turn key
+    // without that date cannot prove the price paid.
+    if let Some(base) = key.strip_suffix("-ultrafast")
+        && CATALOG
+            .promotion
+            .models
+            .contains(&canonical_model_key(base))
+    {
+        return None;
+    }
+    if let Some(rate) = super::lookup_pricing(&key, runtime) {
+        return Some(rate.clone());
+    }
+    let canonical = qualified(&key);
+    if let Some((provider, _)) = key.split_once('/')
+        && !canonical.starts_with(&format!("{provider}/"))
+    {
+        return None;
+    }
+    let bundled = CATALOG.rates.get(&canonical)?;
+    Some(
+        runtime
+            .get(&canonical)
+            .cloned()
+            .unwrap_or_else(|| from_fixed(*bundled)),
+    )
+}
+
 /// Prefer the provider's own prices before equivalent models. A dated rate
 /// always wins over a cached tier.
 pub(crate) fn resolve(

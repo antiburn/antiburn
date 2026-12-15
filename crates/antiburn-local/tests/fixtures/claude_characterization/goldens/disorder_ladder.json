@@ -5425,9 +5425,9 @@
           "cost": {
             "cacheReadUsd": 0.0,
             "cacheWriteUsd": 0.0,
-            "inputUsd": 0.00032500000000000004,
+            "inputUsd": 0.000325,
             "outputUsd": 0.000025,
-            "totalUsd": 0.00035000000000000005
+            "totalUsd": 0.00035
           },
           "hasThinking": false,
           "isCacheRehydration": false,
@@ -5455,9 +5455,9 @@
       "cost": {
         "cacheReadUsd": 0.0,
         "cacheWriteUsd": 0.0,
-        "inputUsd": 0.00033000000000000005,
+        "inputUsd": 0.00033,
         "outputUsd": 0.00005,
-        "totalUsd": 0.0003800000000000001
+        "totalUsd": 0.00038
       },
       "durationSecs": 125,
       "efficiency": {

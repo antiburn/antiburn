@@ -750,7 +750,7 @@ fn provider_effort_and_tier_changes_stay_on_their_own_requests() {
         controls,
         vec![
             (Some("openai"), Some("responses"), Some("high"), None),
-            (Some("custom"), None, Some("low"), Some("fast")),
+            (Some("custom"), None, Some("low"), None),
             (
                 Some("openai"),
                 Some("responses"),
@@ -984,7 +984,10 @@ fn fork_requests_inherit_explicit_provider_and_controls_without_parent_usage() {
             (provider == "openai").then_some("responses")
         );
         assert_eq!(row.effort.as_deref(), Some("high"));
-        assert_eq!(row.speed.as_deref(), Some("fast"));
+        assert_eq!(
+            row.speed.as_deref(),
+            (provider == "openai").then_some("fast")
+        );
         assert_eq!(row.turns.main_loop, 1);
     }
 }

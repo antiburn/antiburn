@@ -4167,7 +4167,15 @@
     "modelBreakdown": {},
     "modelRuns": [],
     "peakContextTokens": 0,
-    "pricingBreakdown": {},
+    "pricingBreakdown": {
+      "model-a": {
+        "cache_creation_1h_tokens": 0,
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "input_tokens": 0,
+        "output_tokens": 9
+      }
+    },
     "sessionId": "content_blocks",
     "tokensIn": 0,
     "tokensOut": 0

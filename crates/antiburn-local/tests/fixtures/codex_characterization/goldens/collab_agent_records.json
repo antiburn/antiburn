@@ -535,6 +535,13 @@
         "compactionPreTokens": null,
         "compactionTrigger": null,
         "contextTokens": 500,
+        "cost": {
+          "cacheReadUsd": 0.00001,
+          "cacheWriteUsd": 0.0,
+          "inputUsd": 0.0008,
+          "outputUsd": 0.0004,
+          "totalUsd": 0.0012100000000000001
+        },
         "hasThinking": false,
         "isCacheRehydration": false,
         "isCacheRoutingMiss": false,
@@ -1063,6 +1070,13 @@
         "compactionPreTokens": null,
         "compactionTrigger": null,
         "contextTokens": 560,
+        "cost": {
+          "cacheReadUsd": 0.00001,
+          "cacheWriteUsd": 0.0,
+          "inputUsd": 0.00092,
+          "outputUsd": 0.00045,
+          "totalUsd": 0.0013800000000000002
+        },
         "hasThinking": false,
         "isCacheRehydration": false,
         "isCacheRoutingMiss": false,
@@ -4232,7 +4246,13 @@
     "contextAvailable": true,
     "contextWindow": 200000,
     "contextWindowSource": "reported",
-    "cost": null,
+    "cost": {
+      "cacheReadUsd": 0.00002,
+      "cacheWriteUsd": 0.0,
+      "inputUsd": 0.001732,
+      "outputUsd": 0.00128,
+      "totalUsd": 0.003032
+    },
     "durationSecs": 15,
     "efficiency": {
       "carryUsd": 0.0,
@@ -4270,8 +4290,8 @@
         "cache_creation_1h_tokens": 0,
         "cache_creation_tokens": 0,
         "cache_read_tokens": 200,
-        "input_tokens": 860,
-        "output_tokens": 85
+        "input_tokens": 866,
+        "output_tokens": 128
       }
     },
     "sessionId": "collab_agent_records",

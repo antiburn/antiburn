@@ -145,6 +145,7 @@ pub use model::{
     EventSource, ModelRun, NormalizedEvent, NormalizedSession, Role, ToolCall, ToolCategory, Usage,
 };
 pub use modes::{ModeSample, WorkMode, mode_samples};
+pub(crate) use pricing::comparison_rates;
 pub use pricing::{
     install_runtime_pricing, lookup_pricing, lookup_turn_pricing, price_breakdown,
     pricing_generation, strip_window_tag, turn_pricing_key,
@@ -445,11 +446,26 @@ pub fn analyze_sources_with(
     // Normalize each source in isolation. A panic in one vendor adapter (an
     // arithmetic overflow on a malformed transcript, an unexpected shape) must
     // drop only that session — not fail the whole command for every live session.
-    let sessions: Vec<NormalizedSession> = inputs
+    let sessions: Vec<SessionMetrics> = inputs
         .iter()
         .filter_map(|input| {
             match catch_unwind(AssertUnwindSafe(|| {
-                vendors::reader_for_input(input).normalize(input)
+                let reader = vendors::reader_for_input(input);
+                if input.agent == "codex" {
+                    // Codex emits response text and counters separately. The
+                    // normalized session discards the text needed for gaps.
+                    let mut sink = SessionMetricsAccumulator::new(&input.agent, &input.session_id);
+                    reader.visit(input, &mut sink)?;
+                    let mut metrics = sink.metrics();
+                    if !want_initial_context {
+                        metrics.initial_context = None;
+                    }
+                    Ok(metrics)
+                } else {
+                    reader
+                        .normalize(input)
+                        .map(|session| engine::analyze_session(&session))
+                }
             })) {
                 Ok(Ok(session)) => Some(session),
                 // An unreadable source affects one session only.
@@ -473,7 +489,7 @@ pub fn analyze_sources_with(
             }
         })
         .collect();
-    let mut summary = engine::aggregate(&sessions);
+    let mut summary = engine::aggregate(sessions);
 
     if !want_initial_context {
         return summary;

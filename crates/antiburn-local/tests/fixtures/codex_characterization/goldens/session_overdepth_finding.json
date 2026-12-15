@@ -244,6 +244,13 @@
         "compactionPreTokens": null,
         "compactionTrigger": null,
         "contextTokens": 450000,
+        "cost": {
+          "cacheReadUsd": 0.0,
+          "cacheWriteUsd": 0.0,
+          "inputUsd": 0.9,
+          "outputUsd": 0.0005,
+          "totalUsd": 0.9005
+        },
         "hasThinking": false,
         "isCacheRehydration": false,
         "isCacheRoutingMiss": false,
@@ -4204,7 +4211,13 @@
     "contextAvailable": true,
     "contextWindow": 600000,
     "contextWindowSource": "reported",
-    "cost": null,
+    "cost": {
+      "cacheReadUsd": 0.0,
+      "cacheWriteUsd": 0.0,
+      "inputUsd": 0.9,
+      "outputUsd": 0.0005,
+      "totalUsd": 0.9005
+    },
     "durationSecs": 0,
     "efficiency": {
       "carryUsd": 0.0,

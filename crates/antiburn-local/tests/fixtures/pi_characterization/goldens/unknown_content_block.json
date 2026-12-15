@@ -215,6 +215,13 @@
         "compactionPreTokens": null,
         "compactionTrigger": null,
         "contextTokens": 8,
+        "cost": {
+          "cacheReadUsd": 3e-7,
+          "cacheWriteUsd": 0.00001,
+          "inputUsd": 2e-6,
+          "outputUsd": 0.00002,
+          "totalUsd": 0.000032300000000000006
+        },
         "hasThinking": false,
         "isCacheRehydration": false,
         "isCacheRoutingMiss": false,

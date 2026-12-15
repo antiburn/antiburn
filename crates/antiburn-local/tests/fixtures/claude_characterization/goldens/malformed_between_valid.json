@@ -4010,7 +4010,7 @@
           "cost": {
             "cacheReadUsd": 0.0,
             "cacheWriteUsd": 0.0,
-            "inputUsd": 0.000019999999999999998,
+            "inputUsd": 0.00002,
             "outputUsd": 0.000048,
             "totalUsd": 0.000068
           },
@@ -4039,7 +4039,7 @@
       "cost": {
         "cacheReadUsd": 0.0,
         "cacheWriteUsd": 0.0,
-        "inputUsd": 0.000019999999999999998,
+        "inputUsd": 0.00002,
         "outputUsd": 0.000048,
         "totalUsd": 0.000068
       },

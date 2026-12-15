@@ -216,6 +216,18 @@ pub fn lookup_turn_pricing(model: &str, speed: Option<&str>) -> Option<ModelPric
     lookup_pricing(&turn_pricing_key(model, speed))
 }
 
+/// Read both listed prices from one snapshot for a savings comparison.
+pub(crate) fn comparison_rates(
+    actual: &str,
+    replacement: &str,
+) -> Option<(ModelPricing, ModelPricing)> {
+    let table = pricing_table()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let rate = |key| crate::pricing::rates::listed_rate(key, &table.models);
+    rate(actual).zip(rate(replacement))
+}
+
 /// Estimate a complete per-model token breakdown.
 pub fn price_breakdown(breakdown: &HashMap<String, ModelTokens>) -> Option<SessionCost> {
     if breakdown.is_empty() {

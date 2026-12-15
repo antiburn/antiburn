@@ -201,7 +201,7 @@ impl CodexSessionReader {
     /// [rp]: crate::analysis::source_validity::ResumePoint
     pub fn empty_adapter_snapshot() -> crate::analysis::resume::AdapterSnapshot {
         crate::analysis::resume::AdapterSnapshot(
-            postcard::to_allocvec(&public::ReadState::default())
+            postcard::to_allocvec(&(public::ReadState::default(), Usage::default()))
                 .expect("a default CodexStreamState always encodes"),
         )
     }
@@ -300,9 +300,10 @@ impl CodexSessionReader {
                     });
                 }
             };
-            let initial_state: public::ReadState = postcard::from_bytes(&resume.adapter.0)
-                .context("decoding Codex adapter snapshot")?;
-            let mut initial_state = initial_state;
+            let (mut initial_state, baseline): (public::ReadState, Usage) =
+                postcard::from_bytes(&resume.adapter.0)
+                    .context("decoding Codex adapter snapshot")?;
+            initial_state.cumulative_usage = baseline;
             initial_state.session_id = input.session_id.clone();
             initial_state.source_format =
                 input.source_format_or(crate::analysis::SourceFormat::CodexRolloutJsonl);
@@ -336,8 +337,8 @@ impl CodexSessionReader {
             let settled_resume = if pending {
                 None
             } else {
-                let adapter =
-                    postcard::to_allocvec(&state).context("encoding Codex adapter snapshot")?;
+                let adapter = postcard::to_allocvec(&(&state, state.cumulative_usage))
+                    .context("encoding Codex adapter snapshot")?;
                 let point = pinned.resume_point()?;
                 Some(AdapterResume {
                     point,
@@ -473,6 +474,9 @@ struct CodexStreamState {
     current_provider: Option<String>,
     current_thinking_mode: Option<String>,
     current_speed: Option<String>,
+    // The live cursor embeds this parser but never processes usage. Keep
+    // its postcard layout stable and save the baseline only in batch resumes.
+    #[serde(skip)]
     cumulative_usage: Usage,
     #[serde(skip)]
     pending_cumulative: Option<Box<NormalizedEvent>>,
@@ -5009,6 +5013,47 @@ mod tests {
                 },
                 adapter: CodexSessionReader::empty_adapter_snapshot(),
             })
+        }
+
+        #[test]
+        fn append_charges_only_the_increase_since_the_saved_response() {
+            let directory = TempDir::new().unwrap();
+            let first = r#"{"timestamp":"2026-01-01T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":50},"total_token_usage":{"input_tokens":150}}}}"#;
+            let path = write_source(&directory, format!("{first}\n").as_bytes());
+            let input = file_input(&path);
+            let visit = CodexSessionReader
+                .visit_claimed_resumed(
+                    &input,
+                    &claim_for_path(&path),
+                    &fresh_snapshot(),
+                    &|| false,
+                    &mut SessionCollector::new("codex", "claimed-session"),
+                )
+                .unwrap();
+            let snapshot = snapshot_from(visit.resume.unwrap());
+            let next = r#"{"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":160}}}}"#;
+            writeln!(
+                OpenOptions::new().append(true).open(&path).unwrap(),
+                "{next}"
+            )
+            .unwrap();
+            let mut collector = SessionCollector::new("codex", "claimed-session");
+            let visit = CodexSessionReader
+                .visit_claimed_resumed(
+                    &input,
+                    &claim_for_path(&path),
+                    &snapshot,
+                    &|| false,
+                    &mut collector,
+                )
+                .unwrap();
+            assert!(
+                visit.resume.is_none(),
+                "a later response can replace the delta"
+            );
+            let session = collector.into_session().unwrap();
+            assert_eq!(session.events.len(), 1);
+            assert_eq!(session.events[0].usage.input_tokens, 10);
         }
 
         #[test]

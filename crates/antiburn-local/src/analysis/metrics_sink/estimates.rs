@@ -30,7 +30,6 @@ pub(super) struct Gaps {
     input: u64,
     role: Option<Role>,
     pending: Option<Gap>,
-    pending_reasoning: bool,
 }
 
 impl Gaps {
@@ -49,34 +48,53 @@ impl Gaps {
         // Codex emits the content and usage of one response on separate
         // lines. Keep the characters until the counters arrive, including
         // when a file append resumes between those lines.
-        let continuation = self.codex
-            && event.role == Role::Assistant
-            && !event.is_compaction_boundary
-            && (self.pending_reasoning || event.usage != super::Usage::default())
+        self.role = Some(event.role);
+        let provisional = self.codex
             && self
                 .pending
                 .as_ref()
                 .is_some_and(|gap| gap.missing == [true; 4]);
-        let content = if continuation {
+        if provisional
+            && matches!(event.role, Role::Tool | Role::System)
+            && !event.is_compaction_boundary
+        {
+            // A tool result can precede the usage line for its call.
+            return;
+        }
+        if event.role != Role::Assistant {
+            self.finish_pending();
+            return;
+        }
+        let model = event.model.as_deref().map(pricing::strip_window_tag);
+        let measured = event.usage != super::Usage::default();
+        let continuation = provisional
+            && !event.is_compaction_boundary
+            && (measured
+                || (event.missing_usage == [true; 4]
+                    && self
+                        .pending
+                        .as_ref()
+                        .and_then(|gap| gap.model)
+                        .map(|id| models.get(id))
+                        == model));
+        let previous = if continuation {
             self.pending.take()
         } else {
             None
         };
         self.finish_pending();
-        self.pending_reasoning = event.has_thinking;
-        self.role = Some(event.role);
-        if event.role != Role::Assistant {
-            return;
+        let mut input = std::mem::take(&mut self.input);
+        let mut output = 0;
+        if let Some(turn) = previous {
+            input = input.saturating_add(turn.input);
+            output = turn.output;
         }
-        let input = std::mem::take(&mut self.input);
-        let (input, output) = content.map_or((input, 0), |turn| (turn.input, turn.output));
         if !event.missing_usage.contains(&true)
             || (self.codex && !event.missing_usage[..2].contains(&true))
         {
             self.role = None;
             return;
         }
-        let model = event.model.as_deref().map(pricing::strip_window_tag);
         self.pending = Some(Gap {
             model: model.and_then(|s| models.intern(s)),
             rate: pricing::request_rate(

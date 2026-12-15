@@ -254,6 +254,13 @@
         "compactionPreTokens": null,
         "compactionTrigger": null,
         "contextTokens": 60000,
+        "cost": {
+          "cacheReadUsd": 0.0058,
+          "cacheWriteUsd": 0.0,
+          "inputUsd": 0.008,
+          "outputUsd": 0.001,
+          "totalUsd": 0.0148
+        },
         "hasThinking": false,
         "isCacheRehydration": false,
         "isCacheRoutingMiss": false,
@@ -4192,6 +4199,13 @@
         "compactionPreTokens": null,
         "compactionTrigger": null,
         "contextTokens": 60000,
+        "cost": {
+          "cacheReadUsd": 0.0,
+          "cacheWriteUsd": 0.0,
+          "inputUsd": 0.12,
+          "outputUsd": 0.0007,
+          "totalUsd": 0.1207
+        },
         "hasThinking": false,
         "isCacheRehydration": false,
         "isCacheRoutingMiss": false,
@@ -4215,7 +4229,13 @@
     "contextAvailable": true,
     "contextWindow": 200000,
     "contextWindowSource": "reported",
-    "cost": null,
+    "cost": {
+      "cacheReadUsd": 0.0058,
+      "cacheWriteUsd": 0.0,
+      "inputUsd": 0.128,
+      "outputUsd": 0.0017,
+      "totalUsd": 0.1355
+    },
     "durationSecs": 601,
     "efficiency": {
       "carryUsd": 0.0,
