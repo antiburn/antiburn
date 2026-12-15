@@ -47,8 +47,6 @@ import type {
  * out below because it is easy to get subtly wrong.
  */
 
-export type { SessionSubject } from "../../lib/sessionSubject"
-
 export interface SessionPaneProps {
   subject: SessionSubject
   /** The subject's loaded analysis, or null while loading or on failure. */
