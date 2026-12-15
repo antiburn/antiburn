@@ -70,6 +70,9 @@ jobs:
       - name: Check design-contract drift
         run: node scripts/check-design-drift.mjs
 
+      - name: Check public contracts and client release files
+        run: node --test scripts/public-client-inventory.test.mjs
+
       # These tests run on every event, not only in ci-scripts. They scan the
       # Rust sources for files read outside a workspace, path dependencies,
       # and doctests, so a Rust-only change cannot skip them. They need no

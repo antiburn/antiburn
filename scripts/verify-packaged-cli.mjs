@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, readFile } from "node:fs/promises";
+import { lstat, readFile, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { targets } from "./build-cli-sidecar.mjs";
@@ -14,6 +14,12 @@ export async function verifyPackagedCli(payload, target, sealedManifest) {
   }
   const windows = target.includes("windows");
   const name = windows ? "antiburn-cli.exe" : "antiburn-cli";
+  const allowed = new Set([name, "manifest.json", "native-dependencies.json"]);
+  for (const file of await readdir(payload, { withFileTypes: true })) {
+    if (!file.isFile() || !allowed.has(file.name)) {
+      throw new Error("Unexpected file in the packaged CLI payload");
+    }
+  }
   const manifestPath = join(payload, "manifest.json");
   const bytes = await readFile(manifestPath);
   if (!bytes.equals(await readFile(sealedManifest))) {

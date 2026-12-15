@@ -117,8 +117,7 @@ reconstruction are outside this accepted subset.
 
 `retained_native_results.jsonl` is synthetic. Its envelopes, origin markers,
 Read payload, Bash payload, and failed Skill result follow local CLI 2.1.278
-records inspected on 2026-10-07. The local root Read records were in the
-`antiburn-cloud` project, not the `antiburn` project named in the research lead.
+records inspected on 2026-10-07. The Read examples represent root sessions.
 No private transcript text, paths, IDs, or command output is copied here.
 The private producer has no public schema pin. This is an accepted-log shape,
 not a supported historical release range.

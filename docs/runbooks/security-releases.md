@@ -1,9 +1,7 @@
 # Shipping a security fix
 
-A vulnerability report has arrived and a fix has to reach people. This runbook
-covers the release side of that; the reporting side belongs to
-[`SECURITY.md`](../../SECURITY.md), which is where reporters are sent and which
-is the only channel antiburn asks them to use.
+Use this guide for client security releases. See
+[`SECURITY.md`](../../SECURITY.md) for reporting instructions.
 
 If a signing key or a published artifact may be in someone else's hands, this is
 not the runbook — start at
@@ -11,19 +9,19 @@ not the runbook — start at
 
 ## Receiving a report
 
-Reports arrive as private GitHub security advisories. On arrival:
+Reports arrive by email or through the private GitHub form. Keep reports
+private. Send Cloud service reports to the Cloud maintainers. For client
+reports, use a private GitHub security advisory to coordinate the fix.
 
 1. **Acknowledge within a day**, even if the answer is "we are still reading
    it". A reporter who hears nothing assumes nothing is happening and starts
    thinking about disclosure.
 2. **Reproduce it**, and say whether you could. A report you cannot reproduce is
    not a report you can dismiss — ask for the missing detail.
-3. **Decide the severity in terms of this application.** antiburn runs
-   on-device, as the reader, and needs no connection to any service of ours;
-   the one call it makes on its own account is the update check. The classes
-   that matter most, from `SECURITY.md`:
-   - anything that sends session content, credentials, or anything else about
-     the reader to a service of ours, or to any third party;
+3. **Decide the severity in terms of this application.** Compare the report
+   with [expected network activity](../../SECURITY.md#expected-network-activity).
+   Check for:
+   - uploads without approval or to the wrong workspace;
    - anything that causes network egress from `antiburn-local`, which is
      supposed to have none;
    - discovery escaping its documented provider roots, following a symlink out
@@ -37,11 +35,11 @@ Reports arrive as private GitHub security advisories. On arrival:
 
 ## Fixing it in private
 
-Use a **private fork** of the advisory (GitHub creates one from the advisory
-itself). Develop and review the fix there. Nothing about the vulnerability goes
-into a public branch, issue, commit message, or changelog entry before the fix
-is published — a public commit that says "bounds-check the transcript path" is a
-disclosure with a countdown attached.
+Develop, test, and review the fix in the private fork of the GitHub advisory.
+Prepare the version bump, changelog, and advisory there. Coordinate the
+release with the reporter. The first public commit or pull request can reveal
+the fault before users can install the fix. Wait until the release team is
+ready before making the change public.
 
 Keep the fix as small as the fault. A security release is the worst possible
 place to also land a refactor: the reviewers are working under time pressure and
@@ -51,17 +49,14 @@ Write a test that fails without the fix. Test the behavior at the narrowest
 stable interface. A boundary that was crossed once had a gap in it, and the
 test closes the gap rather than only covering the patch.
 
-One distinction to make before you harden anything: antiburn has **one**
-outbound channel besides the update check — the anonymised analytics publisher
-in `src-tauri/src/analytics`. Traffic from it is not a breach. What _would_ be a breach
-is that channel carrying a field its event schema does not name, reaching an
-endpoint the build did not inject, sending before setup, or sending while the
-analytics setting is off. Check the schema and the gate before concluding the
-boundary held.
+For analytics reports, check the event schema and the send conditions in
+`apps/desktop/src-tauri/src/analytics`. Look for fields outside the schema,
+requests to an endpoint the build did not specify, or requests before setup
+or while analytics is off.
 
 ## Releasing it
 
-An ordinary release, cut per [`release.md`](release.md), with three differences.
+Follow the [release guide](release.md).
 
 1. **Version.** A patch bump on the supported line. Security fixes target the
    latest release, as `SECURITY.md` states — antiburn does not maintain
@@ -70,9 +65,15 @@ An ordinary release, cut per [`release.md`](release.md), with three differences.
 2. **Notes.** Say what the fault allowed, in the reader's terms, and what to do.
    Credit the reporter by name unless they asked otherwise. Include the advisory
    identifier once it exists. Do not include the exploit.
-3. **Timing.** Merge the fix to `main`, tag, and publish in one sitting. The
-   window between a public fix commit and a published release is the window in
-   which the fault is known and unfixed for everyone.
+3. **Public review and merge.** Use the required pull request and review
+   process to merge the fix and release metadata to `main`. Keep the report
+   and exploit details private.
+4. **Build.** Push an annotated release tag for the merged commit. Before
+   signing, the release workflow waits for successful `main` push CI on that
+   exact commit. Pull request CI cannot replace it.
+5. **Publish.** Monitor the checks and builds. Resolve failures before
+   proceeding. Verify the draft and publish the release promptly to limit
+   the time users must wait for the fix after the code becomes public.
 
 ## Publishing the advisory
 
@@ -83,27 +84,16 @@ carry:
 - what an affected reader is exposed to, stated plainly;
 - how to tell whether they are affected, if that is knowable;
 - the fix — normally "update to X.Y.Z";
-- credit for the reporter.
+- credit for the reporter unless they asked to remain anonymous or declined credit.
 
 Then, if the fault reached a shipped release, mention it in the following
 release's notes as well. Readers who skipped a version still need to know.
-
-## Ordering, and why it is this way
-
-```text
-report → acknowledge → reproduce → private fix → release → advisory
-```
-
-The release comes before the advisory because the advisory is what makes the
-fault public, and a public fault with no available fix helps only whoever is
-looking for one. The acknowledgement comes first because a reporter's patience
-is the only thing keeping that order intact.
 
 ## What is never done
 
 - A silent fix. If a shipped version was vulnerable, the advisory is published
   even when the fault was found internally and never reported.
-- A fix committed publicly before the release that carries it.
+- Publishing the advisory before users can install the fix.
 - Asking a reporter to sign anything, or offering payment in exchange for
   silence.
 - Shipping a security fix in a release that also carries unrelated risk.

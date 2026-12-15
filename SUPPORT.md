@@ -1,7 +1,10 @@
 # Support
 
-**[Report security vulnerabilities privately](SECURITY.md).** Do not open a
-public issue for a security problem.
+Report security problems privately by email at
+[security@antiburn.com](mailto:security@antiburn.com) or through the
+[private GitHub form](https://github.com/antiburn/antiburn/security/advisories/new).
+See [what to include for Cloud, Desktop, or the CLI](SECURITY.md).
+Do not open a public issue or run scanners against Antiburn services.
 
 Check the [support matrix](docs/support.md) for supported agents and platforms,
 data locations, network activity, and known limits. For details on what
