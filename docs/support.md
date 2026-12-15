@@ -304,6 +304,19 @@ locations. If you decline, the folder is simply left alone; you can change your 
 in the Sessions step settings, or revoke access in System Settings, and antiburn will notice
 the next time it looks.
 
+## Why a Burn Check has no result
+
+Built-in checks use the evidence saved for each session. Open a session to
+see which checks ran. Incomplete records can support a finding without
+proving a pass. Check the reason shown for each unassessed check.
+
+Installed checks use new activity after activation. Loading a definition
+does not run it against older sessions. Check **Settings → Checks →
+Model-based checks** for the selected connection and **Run checks**.
+Open the installed check to see whether it needs more activity.
+`antiburn checks SESSION_ID` reads one session. It does not start a check
+or scan your history.
+
 ## Network
 
 **Model-based checks** can send an authored YAML check's selected tool results,
@@ -336,16 +349,15 @@ Partial history and fields are identified; missing images are not analyzed.
 Provider usage charges can apply. See
 [Burn Checks](burn-check/README.md) and the [privacy policy](privacy-policy.md).
 
-antiburn needs no account or backend for its main work. The connections it makes
-beyond analytics and updates are yours, not ours: reading
-a provider's own figures with your own credentials is traffic between this machine
-and a provider you already use. antiburn also downloads a public model-price catalog
+Local analysis works without an account. If you choose Cloud, Desktop connects
+to Antiburn for sign-in and workspace access. Session uploads require
+[folder approval](cloud/onboarding.md#choose-folders). Provider usage reads
+go directly to your provider. antiburn also downloads a public model-price catalog
 from models.dev at startup and hourly while it runs. That request sends no session
-data or credentials, and the last valid copy stays on this machine. The application's
-own connection to a service of
-ours are analytics and the updater. The updater asks GitHub Releases whether a newer
+data or credentials. The app uses bundled prices when no saved catalog is available.
+The updater asks GitHub Releases whether a newer
 version exists. When automatic updates are enabled, it downloads and installs the
-signed bundle and restarts antiburn. The app never depends on either connection.
+signed bundle and restarts antiburn.
 
 - The check sends nothing about you, your machine, or your sessions.
 - It runs on a schedule only while "Install updates automatically" is on, and can
@@ -357,7 +369,7 @@ signed bundle and restarts antiburn. The app never depends on either connection.
 - Development builds carry no updater at all.
 - Linux AppImage releases update in the app. Debian packages remain install-only
   and require the next package to be installed manually.
-- **Anonymised product analytics** are the one thing antiburn reports to us.
+- **Anonymised product analytics** are separate from Cloud sync.
   Official release builds start with it on, including during the first run. The switch
   is in Settings → Privacy. The event schema has thirty-three fields and
   no others: the constant `desktop`; a random per-message id used to discard

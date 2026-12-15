@@ -714,6 +714,51 @@ fn published_replay_requires_a_publication_and_an_analysis_record() {
 }
 
 #[test]
+fn published_replay_marks_failed_upgrades_stale_without_a_source_change() {
+    let current = crate::analysis::projection_revisions();
+    for (revision, parser, analyzer, metrics) in [
+        ("parser", 1, 0, 0),
+        ("analyzer", 0, 1, 0),
+        ("metrics", 0, 0, 1),
+    ] {
+        let store = store();
+        let (mut record, claim) = claimed_projection(&store, revision, 100, 60);
+        record.parser_revision -= parser;
+        record.analyzer_revision -= analyzer;
+        record.metrics_schema_revision -= metrics;
+        let completion = evidence_completion(
+            &claim,
+            PublishedEvidence::Ready,
+            crate::store::test_support::evidence_json(&record.key),
+        );
+        assert!(
+            store
+                .publish_projections(&record, None, &completion, &[], &[])
+                .unwrap()
+        );
+        let agents = &["claude-code"];
+        assert_eq!(
+            store.reconcile_evidence_revisions(agents, current).unwrap(),
+            1
+        );
+        let upgrade = store.claim_next_evidence(agents, 200, 60).unwrap().unwrap();
+        assert_eq!(upgrade.source_generation, record.analyzed_generation);
+        assert!(
+            store
+                .fail_evidence(
+                    &upgrade,
+                    EvidenceFailure::Failed { revisions: current },
+                    "source-unreadable",
+                )
+                .unwrap()
+        );
+        let replay = store.published_replay(&record.key).unwrap().unwrap();
+        assert_eq!(replay.record, record);
+        assert!(replay.stale && replay.refresh_failed, "{revision}");
+    }
+}
+
+#[test]
 fn published_replay_keeps_rows_summaries_and_relations_in_one_publication() {
     use std::sync::Barrier;
 

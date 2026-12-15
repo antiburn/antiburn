@@ -3157,19 +3157,26 @@ impl Store {
         let Some(record) = analysis_in(&connection, key)? else {
             return Ok(None);
         };
-        // A failed pass can update the evidence generation without replacing
-        // the analysis. Compare the generation of the rows we actually serve.
+        // A failed pass can advance evidence revisions without replacing the
+        // published analysis. Check the same revision set as reconciliation.
+        let current_analysis = revision_sql::current_analysis("a", "s");
+        let revisions = crate::analysis::projection_revisions();
         let (stale, failed, cursor) = connection.query_row(
-            "SELECT e.status IN ('pending', 'processing')
-                    OR s.strict_fingerprint_pending = 1 OR s.source_generation <> ?4,
+            &format!(
+                "SELECT e.status IN ('pending', 'processing')
+                    OR s.strict_fingerprint_pending = 1 OR NOT ({current_analysis}),
                     e.status = 'failed', s.activity_cursor
                FROM session s JOIN session_evidence e USING (environment_key, agent, session_id)
-              WHERE s.environment_key = ?1 AND s.agent = ?2 AND s.session_id = ?3",
-            params![
-                key.environment_key,
-                key.agent,
-                key.session_id,
-                record.analyzed_generation
+               JOIN session_analysis a USING (environment_key, agent, session_id)
+              WHERE s.environment_key = :environment AND s.agent = :agent AND s.session_id = :id"
+            ),
+            named_params![
+                ":environment": key.environment_key,
+                ":agent": key.agent,
+                ":id": key.session_id,
+                ":parser_revision": revisions.parser_revision,
+                ":analyzer_revision": revisions.analyzer_revision,
+                ":metrics_schema_revision": revisions.metrics_schema_revision,
             ],
             |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)),
         )?;

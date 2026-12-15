@@ -114,7 +114,10 @@ agent setting on your computer. It shows the setting, scope, current value, and
 new value before the change. It does not modify a source transcript. Burn Check
 attempts, safe display facts, and verified savings stay in the local database.
 
-Antiburn does not require an account. It does not use a third-party analytics,
+Local analysis does not require an account. If you sign in to Antiburn Cloud,
+Desktop uploads sessions only from folders you approve for sync. See
+[folder selection and sync scope](cloud/onboarding.md#choose-folders).
+Antiburn does not use a third-party analytics,
 telemetry, crash-reporting, or session-replay SDK.
 
 SSH collection has been retired. Upgrade cleanup removes previously synced SSH
@@ -248,8 +251,8 @@ deletion schedule. We retain them until we delete them.
 
 Turning analytics off deletes the installation identifier and unsent events on
 your computer. It does not delete events that have already reached us. Contact
-us to request deletion of received data. Because Antiburn has no account and the
-installation identifier is random, we might not be able to identify which
+us to request deletion of received data. Because the installation identifier
+is random, we might not be able to identify which
 events belong to you.
 
 ## Who receives the data
