@@ -136,6 +136,7 @@
 
 /* Main navigation uses a denser rhythm than the Settings source list. */
 .main-window-sidebar {
+  --main-window-nav-row-height: calc(var(--space-2xl) + var(--space-xs));
   --main-window-nav-icon-size: 14px;
   /* A nested row starts its label at the parent label column, past the icon. */
   --main-window-nav-indent: calc(
@@ -144,7 +145,7 @@
 }
 
 .main-window-sidebar [role="tab"] {
-  block-size: calc(var(--space-2xl) + var(--space-xs));
+  block-size: var(--main-window-nav-row-height);
   flex-shrink: 0;
   gap: var(--space-sm);
   padding-inline: var(--space-sm);

@@ -1972,7 +1972,7 @@ The main-window promotion panel uses a 320 × 440 logical-pixel frame in both
 announcement and setup views. It sits 8px from the left and bottom window edges,
 covering the sidebar footer while open. The covered footer stays hidden and leaves
 the tab order until the panel closes. Settings remains below the footer separator.
-One YAML-defined promo card appears above the Settings separator when its audience
+One YAML-defined promo card appears above the usage controls when its audience
 matches. Highest priority wins, with ascending promotion ID as the tie-breaker.
 The shipped Claude Mod card targets detected Claude users.
 Use `rounded-popover`, `surface-card`, `p-3` padding and `gap-1` between
@@ -1985,14 +1985,14 @@ Keep this in one text block. Append the optional YAML link label with a 12px rig
 using `font-medium`, secondary `label-secondary` ink and a `space-xs` label-to-icon gap. Keep the
 affordance label and arrow together as the description wraps.
 Keep it inside the card's open button. Put the dismiss X in a sibling button
-with a 40px target at the upper-right edge. Give the usage controls `space-md`
-bottom padding when the promo is present. Extend the target above the card into
+with a 40px target at the upper-right edge. Reserve `space-md` above the card
+when the promo is present. Extend the target above the card into
 that space so the description can use the full content width. Center the X glyph
 on the first header line with the icon, title and badge.
 Reveal the X on hover of the card or its full dismissal target, or on keyboard
 focus within the card. Keep it visible
-on devices without hover. Use `space-md` between the card and separator
-to optically balance the separator-to-Settings content gap.
+on devices without hover. Keep the usage controls and Settings in the same
+positions when the card appears or is hidden.
 In light mode, use `surface-overlay` to match the larger promo panel’s near-white fill.
 Use a 6% `brand-tint` upper-left radial glow fading to transparent at 45%, with
 a 1px inset edge using 65% `separator` ink. Do not add an outer shadow. On hover, add
@@ -2043,14 +2043,32 @@ use muted text, 4px horizontal and 8px vertical padding, and retain selectable w
 
 ## Sidebar usage limits
 
-Usage limits sit above the promotion card and Settings. Compact dials use three
+Usage limits sit below the promotion card and above Settings. Compact dials use three
 columns; brand-tint bars use two. Indicators have 40px targets and scroll within
-a 160px maximum height. Empty selection uses a centered, content-width pin
-control with tertiary ink at 40% inner opacity. Fine pointers reveal it on
-sidebar hover; only control hover or focus brightens it and expands its label.
-Use duration-fast and duration-medium; keyboard focus reveals immediately and
-reduced motion disables transitions. The Usage limits dialog uses the existing
-provider meters, ghost pin/refresh/close controls, and a Sidebar display selector.
+a 160px maximum height. An empty selection uses a full-width, 40px minimum
+“Pin usage limits” row. Align the visible icon and label with Settings and use
+secondary ink. Use the same slot for one row of meters and reserve `space-xs`
+above the slot when a promotion appears. Keep Settings anchored.
+With a visible promotion, keep the icon and label visible in secondary ink.
+On hover-capable fine pointers, show a centered 28px-high `surface-hover` fill
+inside the 40px target, matching navigation rows and Settings. Transition only
+the background over `duration-fast` with `ease-out`.
+Without a visible promotion, a hover-capable fine pointer reveals the
+left-aligned pin on sidebar entry. Hovering the pin expands and fades in its
+label. Fade over `duration-fast` and expand over `duration-medium` with
+`ease-out`. Keep the row’s target and icon position fixed. Show the label at
+rest on touch. Keyboard focus reveals the control immediately and reduced
+motion applies all hover feedback instantly.
+Keep the row and the dialog’s pin toggles at full opacity while pressed. In
+the dialog, the pin’s fill indicates whether the limit is pinned.
+
+When the pointer activates Close after pinning the first meter or removing the
+last, restore focus and then fade the incoming usage content from 60% of its
+resting opacity to its resting opacity over `duration-quick` with `ease-out-quart`.
+Keep the slot and focus indicator steady. Cancel the fade on reopen. Keyboard
+or backdrop dismissal, reduced motion, and other usage changes appear immediately.
+The Usage limits dialog uses the existing provider meters, ghost
+pin/refresh/close controls, and a Sidebar display selector.
 
 Initial pins select up to three distinct vendors, with Claude and Codex first
 when their account-wide weekly limits are available. Their default pins use

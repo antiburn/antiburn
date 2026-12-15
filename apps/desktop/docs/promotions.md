@@ -248,7 +248,7 @@ The desktop imports valid pairs, including past revisions and absent campaigns, 
 
 ### Sidebar selection and opening
 
-The sidebar shows one eligible card above Settings. A definition qualifies when it
+The sidebar shows one eligible card above the usage controls. A definition qualifies when it
 has `sidebar` content, is not development-only, its audience matches, and the
 reader has not hidden it. The
 highest `sidebar.priority` wins; ties use ascending promotion ID, independent of
