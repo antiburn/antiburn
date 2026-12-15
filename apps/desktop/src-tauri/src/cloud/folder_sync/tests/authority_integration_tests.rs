@@ -54,10 +54,11 @@ fn only_owned_cwds_can_supply_checkout_metadata() {
     let approve = |cwd: &Path| {
         assert!(!cwd.starts_with(&unrelated));
         if cwd == unborn {
-            return Some((unborn.as_path(), 1, Default::default()));
+            return Ok((unborn.as_path(), 1, Default::default()));
         }
         cwd.starts_with(&fork)
             .then_some((fork.as_path(), 1, Default::default()))
+            .ok_or(CheckoutError::Absent)
     };
     let section = checkout_section(&candidate, approve).unwrap();
     assert_eq!(section.data["repository"]["owner"], "fork-owner");
@@ -78,9 +79,27 @@ fn only_owned_cwds_can_supply_checkout_metadata() {
     assert!(
         checkout_section(&candidate, |cwd| {
             let approval = approve(cwd)?;
-            (!revoked.replace(true)).then_some(approval)
+            (!revoked.replace(true))
+                .then_some(approval)
+                .ok_or(CheckoutError::Absent)
         })
-        .is_none()
+        .is_err()
+    );
+    fs::write(fork.join(".git/HEAD"), "ref: refs/tags/example\n").unwrap();
+    assert_eq!(
+        checkout_section(&candidate, approve).unwrap_err(),
+        CheckoutError::Absent
+    );
+    fs::remove_file(fork.join(".git/HEAD")).unwrap();
+    assert_eq!(
+        checkout_section(&candidate, approve).unwrap_err(),
+        CheckoutError::Retry
+    );
+    fs::create_dir_all(unborn.join(".git/refs/heads")).unwrap();
+    fs::write(unborn.join(".git/refs/heads/main"), format!("{commit}\n")).unwrap();
+    assert_eq!(
+        checkout_section(&candidate, approve).unwrap().data["branch"],
+        "main"
     );
 }
 

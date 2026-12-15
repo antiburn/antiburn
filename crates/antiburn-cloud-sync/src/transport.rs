@@ -3,7 +3,7 @@
 
 use crate::{
     queue::{Delivery, DispatchGuard, Service, encode_bounded},
-    runtime::{RetryWait, TransportFactory},
+    runtime::{CaptureObservations, RetryWait, TransportFactory},
 };
 use antiburn_cloud_capture::{
     CaptureIdentity, CaptureManifest, Chunk, ChunkKey, Error as CaptureError, MetadataSections,
@@ -139,6 +139,18 @@ pub trait Authority: Send + Sync {
         MetadataSections::new()
     }
 
+    /// Override this instead of `capture_sections` to report temporary Git failures.
+    fn observe_capture(
+        &self,
+        delivery: &Delivery,
+        candidate: &antiburn_cloud_capture::Candidate,
+    ) -> CaptureObservations {
+        CaptureObservations {
+            sections: self.capture_sections(delivery, candidate),
+            retry_checkout: false,
+        }
+    }
+
     /// Supply the bearer and request fence after checking this operation for
     /// the saved delivery. For `Put`, the adapter uses only the fence.
     /// Do not hold a database transaction while refreshing credentials.
@@ -227,7 +239,15 @@ impl TransportFactory for HttpTransportFactory {
         delivery: &Delivery,
         candidate: &antiburn_cloud_capture::Candidate,
     ) -> MetadataSections {
-        self.authority.capture_sections(delivery, candidate)
+        self.authority.observe_capture(delivery, candidate).sections
+    }
+
+    fn observe_capture(
+        &self,
+        delivery: &Delivery,
+        candidate: &antiburn_cloud_capture::Candidate,
+    ) -> CaptureObservations {
+        self.authority.observe_capture(delivery, candidate)
     }
 
     fn connect(

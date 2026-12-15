@@ -8,7 +8,9 @@ use antiburn_cloud_capture::{
 use antiburn_cloud_sync::{
     policy::{PolicyError, PolicyOwner},
     queue::{AcceptedSource, Delivery, DeliveryState, DeliveryStatus, Queue, QueueError, Service},
-    runtime::{DeliveryActivity, Providers, Runtime, RuntimeError, SyncObserver},
+    runtime::{
+        CaptureObservations, DeliveryActivity, Providers, Runtime, RuntimeError, SyncObserver,
+    },
     transport::{Authority, HttpTransportFactory, Operation, RequestAuthorization, RequestFence},
 };
 use async_trait::async_trait;
@@ -242,6 +244,13 @@ impl Authority for TestAuthority {
         }
     }
 
+    fn observe_capture(&self, delivery: &Delivery, candidate: &Candidate) -> CaptureObservations {
+        CaptureObservations {
+            sections: self.capture_sections(delivery, candidate),
+            retry_checkout: delivery.identity.capture_id == "review",
+        }
+    }
+
     fn capture_sections(
         &self,
         delivery: &Delivery,
@@ -256,7 +265,7 @@ impl Authority for TestAuthority {
                 .unwrap_or_default();
         }
         if delivery.identity.capture_id != "finalize"
-            && !delivery.activity_key.contains(":checkout-v1:")
+            && !delivery.activity_key.contains(":checkout-v")
         {
             return Default::default();
         }
@@ -524,9 +533,20 @@ async fn checkout_review_retries_after_restart_and_skips_an_already_observed_che
         .unwrap()
         .receipt
         .unwrap();
-    delivery.identity.capture_id = "review".into();
+    delivery.identity.capture_id = "absent".into();
     delivery.activity_key = format!(
         "activity-original:checkout-v1:{}",
+        original.fingerprint.source_fingerprint
+    );
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    until_checked(&server, async || {
+        live_delivery_status(&queue, "absent").await.unwrap().state == DeliveryState::Stale
+    })
+    .await;
+    assert_eq!(test_failures(&queue, "absent").await.unwrap(), 0);
+    delivery.identity.capture_id = "review".into();
+    delivery.activity_key = format!(
+        "activity-original:checkout-v2:{}",
         original.fingerprint.source_fingerprint
     );
     queue.enqueue(vec![delivery.clone()]).await.unwrap();

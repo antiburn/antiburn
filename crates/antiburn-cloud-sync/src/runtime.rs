@@ -52,6 +52,16 @@ pub trait DeliveryActivity: Send + Sync {
     fn accepted(&self, source: AcceptedSource);
 }
 
+/// Local observations for one capture. Only the sections go on the wire.
+#[derive(Default)]
+pub struct CaptureObservations {
+    /// Verified metadata for the admitted candidate.
+    pub sections: MetadataSections,
+    /// A temporary failure prevented a checkout observation. Only a review
+    /// needs to wait for it. New activity can upload without Git metadata.
+    pub retry_checkout: bool,
+}
+
 /// Supply current host access and one short-lived protocol adapter per claim.
 /// Methods run on a bounded blocking worker. Implementors must recheck live
 /// consent and route membership before each request, including signed PUTs.
@@ -73,6 +83,14 @@ pub trait TransportFactory: Send + Sync + 'static {
     /// call this method.
     fn capture_sections(&self, _: &Delivery, _: &Candidate) -> MetadataSections {
         MetadataSections::new()
+    }
+
+    /// Override this instead of `capture_sections` to report temporary Git failures.
+    fn observe_capture(&self, delivery: &Delivery, candidate: &Candidate) -> CaptureObservations {
+        CaptureObservations {
+            sections: self.capture_sections(delivery, candidate),
+            retry_checkout: false,
+        }
     }
 
     /// Build an adapter from the saved delivery. Do not substitute a current
@@ -684,7 +702,10 @@ impl<T: TransportFactory> Worker<T> {
         use antiburn_cloud_capture::title;
 
         guard.check(delivery)?;
-        let mut sections = self.transport.capture_sections(delivery, candidate);
+        let CaptureObservations {
+            mut sections,
+            retry_checkout,
+        } = self.transport.observe_capture(delivery, candidate);
         guard.check(delivery)?;
         if let Some(expected) = delivery.selected_title_fingerprint() {
             let observed = sections
@@ -708,10 +729,17 @@ impl<T: TransportFactory> Worker<T> {
                 return Err(CaptureError::SourceChanged);
             }
             guard.check(delivery)?;
-            sections.insert(
-                "antiburn.git-checkout".into(),
-                checkout.ok_or(CaptureError::Busy)?,
-            );
+            // Retire only this review key. New activity, title selection or
+            // reader version can select work again. A prior reservation needs
+            // the same recovery as any other changed source.
+            let Some(checkout) = checkout else {
+                return Err(if retry_checkout {
+                    CaptureError::Busy
+                } else {
+                    CaptureError::SourceChanged
+                });
+            };
+            sections.insert("antiburn.git-checkout".into(), checkout);
         }
         Ok(sections)
     }

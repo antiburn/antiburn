@@ -111,6 +111,14 @@ pub(super) async fn lookup_checkout_origin(cwd: &Path) -> CheckoutOrigin {
     CheckoutOriginCache::default().lookup(cwd).await
 }
 
+/// Only a failed read or a changing snapshot needs a retry.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CheckoutError {
+    Absent,
+    Retry,
+}
+
 /// Observe the current commit and checkout only at the caller's approved root.
 /// Call on new capture with the current exclusions, after verifying the saved
 /// folder proof. The caller must check that approval and exclusions still apply
@@ -120,7 +128,7 @@ pub(super) async fn capture_section(
     cwd: &Path,
     approved_root: &Path,
     ignored: HashSet<String>,
-) -> Option<antiburn_cloud_capture::MetadataSection> {
+) -> Result<antiburn_cloud_capture::MetadataSection, CheckoutError> {
     unix::capture_section(cwd, approved_root, Arc::new(ignored)).await
 }
 
@@ -184,6 +192,29 @@ mod unix {
         ignored: &'a HashSet<String>,
     }
 
+    /// Keep a local exclusion distinct from a temporary OS permission failure.
+    #[derive(Debug)]
+    struct ExcludedPath;
+
+    impl std::fmt::Display for ExcludedPath {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Local policy excludes this Git path")
+        }
+    }
+
+    impl std::error::Error for ExcludedPath {}
+
+    fn capture_error(error: io::Error) -> CheckoutError {
+        if error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<ExcludedPath>())
+        {
+            CheckoutError::Absent
+        } else {
+            CheckoutError::Retry
+        }
+    }
+
     impl<'a> CheckoutAccess<'a> {
         fn new(ignored: &'a HashSet<String>) -> Self {
             Self {
@@ -194,7 +225,10 @@ mod unix {
 
         fn check_exclusion(&self, path: &Path) -> io::Result<()> {
             if is_ignored(path, self.ignored) {
-                return Err(invalid_checkout());
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    ExcludedPath,
+                ));
             }
             Ok(())
         }
@@ -212,22 +246,26 @@ mod unix {
         cwd: &Path,
         approved_root: &Path,
         ignored: Arc<HashSet<String>>,
-    ) -> Option<MetadataSection> {
+    ) -> Result<MetadataSection, CheckoutError> {
+        use CheckoutError::{Absent, Retry};
         let deadline = Instant::now() + LOOKUP_TIMEOUT;
         let _permit = timeout_at(deadline, LOOKUP_SLOTS.acquire())
             .await
-            .ok()?
-            .ok()?;
+            .map_err(|_| Retry)?
+            .map_err(|_| Retry)?;
         let first = capture_snapshot(cwd, approved_root, Arc::clone(&ignored), deadline).await?;
         let (checkout, commit) = &first;
-        let (config, _) = inspect_config(checkout, &ParsedOrigins::new(), deadline).await?;
+        let (config, _) = inspect_config(checkout, &ParsedOrigins::new(), deadline)
+            .await
+            .ok_or(Retry)?;
         if capture_snapshot(cwd, approved_root, ignored, deadline)
             .await
-            .as_ref()
-            != Some(&first)
+            .map_err(|_| Retry)?
+            != first
         {
-            return None;
+            return Err(Retry);
         }
+        let commit = commit.as_ref().ok_or(Absent)?;
         let kind = if checkout.git_path == checkout.common_path {
             "checkout"
         } else {
@@ -235,7 +273,7 @@ mod unix {
         };
         let mut data = json!({ "commit": commit, "kind": kind });
         if let Some(branch) = path_record(&checkout.head.bytes)
-            .ok()?
+            .map_err(|_| Retry)?
             .strip_prefix("ref: refs/heads/")
             .filter(|branch| !branch.is_empty() && branch.len() <= 255)
         {
@@ -266,12 +304,12 @@ mod unix {
         }
         let unix_millis =
             u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
-                .ok()?;
-        let data_sha256 = Sha256::digest(serde_json::to_vec(&data).ok()?)
+                .map_err(|_| Retry)?;
+        let data_sha256 = Sha256::digest(serde_json::to_vec(&data).map_err(|_| Retry)?)
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        Some(MetadataSection {
+        Ok(MetadataSection {
             schema: "antiburn.git-checkout.v1".into(),
             producer: MetadataProducer {
                 name: "antiburn-desktop".into(),
@@ -300,27 +338,33 @@ mod unix {
         approved_root: &Path,
         ignored: Arc<HashSet<String>>,
         deadline: Instant,
-    ) -> Option<(Checkout, String)> {
+    ) -> Result<(Checkout, Option<String>), CheckoutError> {
+        use CheckoutError::{Absent, Retry};
         let cwd = cwd.to_owned();
         let approved_root = approved_root.to_owned();
         tokio::task::spawn_blocking(move || {
             let access = CheckoutAccess::new(&ignored);
-            let checkout = checkout(&cwd, Some(&approved_root), &access, deadline).ok()??;
-            let head = path_record(&checkout.head.bytes).ok()?;
+            let checkout = checkout(&cwd, Some(&approved_root), &access, deadline)
+                .map_err(capture_error)?
+                .ok_or(Absent)?;
+            let head = path_record(&checkout.head.bytes).map_err(|_| Retry)?;
             let commit = if let Some(reference) = head.strip_prefix("ref: ") {
-                read_branch_head(&checkout.common_path, reference, &access, deadline)?
+                read_branch_head(&checkout.common_path, reference, &access, deadline)
+                    .map_err(capture_error)?
             } else {
-                head.to_owned()
+                Some(head.to_owned())
             };
-            (matches!(commit.len(), 40 | 64)
-                && commit
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-                && Instant::now() < deadline)
-                .then_some((checkout, commit))
+            check_deadline(deadline).map_err(|_| Retry)?;
+            let commit = commit.filter(|commit| {
+                matches!(commit.len(), 40 | 64)
+                    && commit
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            });
+            Ok((checkout, commit))
         })
         .await
-        .ok()?
+        .map_err(|_| Retry)?
     }
 
     fn read_branch_head(
@@ -328,8 +372,10 @@ mod unix {
         reference: &str,
         access: &CheckoutAccess<'_>,
         deadline: Instant,
-    ) -> Option<String> {
-        let branch = reference.strip_prefix("refs/heads/")?;
+    ) -> io::Result<Option<String>> {
+        let Some(branch) = reference.strip_prefix("refs/heads/") else {
+            return Ok(None);
+        };
         if branch.len() > 255
             || branch
                 .split('/')
@@ -339,31 +385,40 @@ mod unix {
             || branch.contains("@{")
             || branch.ends_with('.')
         {
-            return None;
+            return Ok(None);
         }
         match read_file(&common.join(reference), MAX_POINTER_BYTES, access, deadline) {
-            Ok(file) => return path_record(&file.bytes).ok().map(str::to_owned),
+            Ok(file) => return Ok(path_record(&file.bytes).ok().map(str::to_owned)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return None,
+            Err(error) => return Err(error),
         }
-        let packed = read_file(
+        let packed = match read_file(
             &common.join("packed-refs"),
             MAX_PACKED_REFS_BYTES,
             access,
             deadline,
-        )
-        .ok()?;
+        ) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
         let mut matching = packed
             .bytes
-            .strip_suffix(b"\n")?
+            .strip_suffix(b"\n")
+            .ok_or_else(invalid_checkout)?
             .split(|byte| *byte == b'\n')
             .filter_map(|line| {
                 let mut fields = line.splitn(2, |byte| *byte == b' ');
                 let commit = fields.next()?;
                 (fields.next()? == reference.as_bytes()).then_some(commit)
             });
-        let commit = std::str::from_utf8(matching.next()?).ok()?;
-        matching.next().is_none().then(|| commit.to_owned())
+        let Some(commit) = matching.next() else {
+            return Ok(None);
+        };
+        Ok(std::str::from_utf8(commit)
+            .ok()
+            .filter(|_| matching.next().is_none())
+            .map(str::to_owned))
     }
 
     #[derive(PartialEq, Eq)]
@@ -995,7 +1050,7 @@ mod tests {
         assert!(
             capture_section(&nested, &nested, HashSet::new())
                 .await
-                .is_none()
+                .is_err()
         );
         let section = capture_section(&nested, &project, HashSet::new())
             .await
@@ -1079,8 +1134,11 @@ mod tests {
             loose.clone(),
         ] {
             let ignored = [excluded.to_str().unwrap().into()].into();
-            assert!(
-                capture_section(&linked, &linked, ignored).await.is_none(),
+            assert_eq!(
+                capture_section(&linked, &linked, ignored)
+                    .await
+                    .unwrap_err(),
+                CheckoutError::Absent,
                 "{excluded:?}"
             );
         }
@@ -1091,7 +1149,12 @@ mod tests {
             .unwrap();
         assert_eq!(metadata.data["commit"], COMMIT);
         let ignored = [packed.to_str().unwrap().into()].into();
-        assert!(capture_section(&linked, &linked, ignored).await.is_none());
+        assert_eq!(
+            capture_section(&linked, &linked, ignored)
+                .await
+                .unwrap_err(),
+            CheckoutError::Absent
+        );
     }
 
     #[tokio::test]
@@ -1118,7 +1181,7 @@ mod tests {
         assert!(
             capture_section(&submodule, &project, HashSet::new())
                 .await
-                .is_none()
+                .is_err()
         );
         let section = capture_section(&submodule, &submodule, HashSet::new())
             .await

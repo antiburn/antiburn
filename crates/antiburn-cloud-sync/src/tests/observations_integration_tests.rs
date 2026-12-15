@@ -183,7 +183,7 @@ async fn only_an_older_accepted_capture_needs_one_checkout_review_after_restart(
         )
         .await;
     let time = now_ms() - 100;
-    for expected in [3, 1, 0] {
+    for (pass, expected) in [3, 1, 0, 1, 0].into_iter().enumerate() {
         let mut observations = Vec::new();
         for source in ["legacy", "current", "other-workspace"] {
             let routes = if source == "other-workspace" {
@@ -219,14 +219,14 @@ async fn only_an_older_accepted_capture_needs_one_checkout_review_after_restart(
         }
         let page = fixture.submit(policy.revision, observations).await;
         assert_eq!(page.new_deliveries, expected);
-        if expected == 3 {
+        if pass == 0 {
             fixture.queue.write(|tx| {
                 tx.execute("UPDATE sync_deliveries SET state = 'accepted', receipt = CAST(json_object('fingerprint', json_object('source_fingerprint', ?1)) AS BLOB)", ["a".repeat(64)])?;
                 tx.execute("UPDATE sync_delivery_policy SET evidence = CAST(json_remove(CAST(evidence AS TEXT), '$.checkout_scan_version') AS BLOB)
                     WHERE capture_id IN (SELECT capture_id FROM sync_deliveries WHERE source_id != 'current')", [])?;
                 Ok::<_, PolicyError>(())
             }).await.unwrap();
-        } else if expected == 1 {
+        } else if pass == 1 {
             // Restart with an older review already waiting for a retry.
             fixture.queue.write(|tx| {
                 assert_eq!(tx.execute(
@@ -239,6 +239,22 @@ async fn only_an_older_accepted_capture_needs_one_checkout_review_after_restart(
                 )?, 1);
                 Ok::<_, PolicyError>(())
             }).await.unwrap();
+        } else if pass == 2 || pass == 3 {
+            // Only the newer reader can reconsider an absent checkout.
+            fixture
+                .queue
+                .write(|tx| {
+                    assert_eq!(
+                        tx.execute(
+                            "UPDATE sync_deliveries SET state = 'stale' WHERE state = 'selected'",
+                            []
+                        )?,
+                        1
+                    );
+                    Ok::<_, PolicyError>(())
+                })
+                .await
+                .unwrap();
         }
         fixture.queue = Queue::open(fixture.temp.path().join("cloud.sqlite"))
             .await
@@ -248,7 +264,7 @@ async fn only_an_older_accepted_capture_needs_one_checkout_review_after_restart(
         .queue
         .read(|tx| {
             let bytes: Vec<u8> = tx.query_row(
-                "SELECT selection FROM sync_deliveries WHERE state='selected' AND failures=1",
+                "SELECT selection FROM sync_deliveries WHERE state='stale' AND failures=1",
                 [],
                 |row| row.get(0),
             )?;
