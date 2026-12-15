@@ -416,7 +416,7 @@ async fn editor_revision_and_folder_approval_commit_together() {
         account_id: owner.account_id.clone(),
         destination_id: workspace.id.clone(),
         grant_id: "grant-1".into(),
-        grant_expires_at: 123,
+        grant_expires_at: 1_800_000_100,
     };
     let title_homes = BTreeMap::from([(
         "codex-store".to_owned(),
@@ -468,6 +468,16 @@ async fn editor_revision_and_folder_approval_commit_together() {
         }
     };
     let approved_at = 1_800_000_000_000;
+    let expired = review(folder.clone());
+    let account = owner.clone();
+    assert!(
+        queue
+            .write(move |tx| expired.commit(tx, &account, 1_800_000_100_000))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(load(&queue, &owner).await.unwrap().0.approvals.is_empty());
     let mut invalid = review(folder.clone());
     invalid.folders.get_mut("folder").unwrap().directory_id = Some("x".repeat(512 * 1024));
     let account = owner.clone();
@@ -517,18 +527,31 @@ async fn editor_revision_and_folder_approval_commit_together() {
 
     let first = review(folder.clone());
     let account = owner.clone();
-    let receipt = queue
-        .write(move |tx| first.commit(tx, &account, approved_at))
-        .await
-        .unwrap()
+    // Start syncing while a scan owns the writer. A pending save must not
+    // publish completion or require another click when the writer releases.
+    let mut writer = rusqlite::Connection::open(&database).unwrap();
+    let transaction = writer
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
+    let mut save = std::pin::pin!(queue.write(move |tx| first.commit(tx, &account, approved_at)));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut save)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.cloud_draft("account", "personal").unwrap().as_deref(),
+        Some(r#"{"screen":"folders"}"#)
+    );
+    transaction.commit().unwrap();
+    let receipt = save.await.unwrap().unwrap();
     assert_eq!(receipt.revision, 1);
     assert_eq!(receipt.selection.roots[0].folder_id, "folder");
     let complete = SavedDraft::decode(store.cloud_draft("account", "personal").unwrap()).unwrap();
     assert!(complete.screen_for(&binding.draft_grant()) == Screen::Complete);
     let replacement = DraftGrantBinding {
         grant_id: "grant-2".into(),
-        grant_expires_at: 123,
+        grant_expires_at: binding.grant_expires_at,
     };
     assert!(complete.screen_for(&replacement) == Screen::Identity);
 

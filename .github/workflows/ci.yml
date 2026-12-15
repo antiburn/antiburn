@@ -473,12 +473,12 @@ jobs:
         shell: bash
         run: bash scripts/test-windows-device-reads.sh
 
-      - name: Check Desktop Cloud folder approval
+      - name: Check workspace onboarding and folder approval
         if: matrix.part.name == 'shell'
         working-directory: apps/desktop/src-tauri
         run: >-
           cargo nextest run --locked --features cloud --lib --no-tests=fail
-          -E 'test(/^cloud::folder_sync::tests::/)'
+          -E 'test(/^cloud::folder_sync::tests::/) | test(/^store::cloud_setup::tests::/) | test(onboarding_finishes_while_the_session_database_is_locked)'
 
       - name: Check Desktop Cloud receipts from reviewed folders
         if: matrix.part.name == 'shell'

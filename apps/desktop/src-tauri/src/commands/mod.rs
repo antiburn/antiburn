@@ -409,28 +409,33 @@ pub async fn set_onboarding_state(
         crate::cloud::cancel_onboarding_browser(app.clone(), attempt);
     }
     let record_app = app.clone();
-    let (saved, completion) = run_blocking(move || {
+    let (previous, saved, completion) = run_blocking(move || {
         let onboarding = record_app.state::<crate::onboarding_window::OnboardingWindowState>();
-        let (previous, saved, completion) =
-            onboarding.save(&store, generation, state).map_err(fail)?;
-        if saved == OnboardingState::Completed && previous != OnboardingState::Completed {
-            crate::analytics::record_onboarding_completed(&record_app);
-            #[cfg(target_os = "macos")]
-            {
-                let hud_app = record_app.clone();
-                if let Err(error) =
-                    record_app.run_on_main_thread(move || crate::hud::restore_if_enabled(&hud_app))
-                {
-                    ::tracing::warn!(event = "hud_onboarding_restore_failed", error = %error);
-                }
-            }
-        }
-        Ok((saved, completion))
+        onboarding.save(&store, generation, state).map_err(fail)
     })
     .await?;
     app.emit("onboarding:changed", ()).map_err(fail)?;
     if state == OnboardingState::Completed {
-        crate::onboarding_window::finish(&app, completion).await?;
+        let result = crate::onboarding_window::finish(&app, completion).await;
+        if previous != OnboardingState::Completed {
+            // Neither the analytics write nor the HUD preference read may
+            // delay opening Sessions while the session database is busy.
+            let analytics_app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::analytics::record_onboarding_completed(&analytics_app);
+            });
+            #[cfg(target_os = "macos")]
+            {
+                let hud_app = app.clone();
+                if app
+                    .run_on_main_thread(move || crate::hud::restore_if_enabled(&hud_app))
+                    .is_err()
+                {
+                    ::tracing::warn!(event = "hud_onboarding_restore_failed");
+                }
+            }
+        }
+        result?;
     }
     Ok(saved)
 }

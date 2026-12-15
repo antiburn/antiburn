@@ -1,8 +1,9 @@
 //! Store the onboarding screen preference for an account and Personal workspace.
 
 use super::Store;
+use antiburn_cloud_sync::queue::begin_desktop_write;
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 impl Store {
     /// Initialize onboarding storage before reading or saving the draft.
@@ -65,7 +66,7 @@ impl Store {
         update: impl FnOnce(Option<String>) -> Result<Option<String>>,
     ) -> Result<()> {
         let mut connection = self.lock();
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = begin_desktop_write(&mut connection)?;
         if let Some(draft) = update(Self::cloud_draft_in(&tx, account, workspace)?)? {
             Self::write_cloud_draft_in(&tx, account, workspace, &draft)?;
         }

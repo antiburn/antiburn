@@ -28,6 +28,34 @@ use tokio::sync::{Notify, Semaphore, watch};
 
 const CLOUD_WAIT_MIN_MS: i64 = 5_000;
 
+/// Acquire the shared Desktop writer on a blocking thread. Retry only before
+/// reading a revision or applying a choice. Never replay a commit. Bound the
+/// wait so a persistent lock still lets the user leave setup.
+pub fn begin_desktop_write(connection: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    let started = std::time::Instant::now();
+    for delay in [50, 150, 350] {
+        // The exclusive borrow above rules out nested transactions. Borrow
+        // immutably here so a failed BEGIN can release its borrow and retry.
+        match Transaction::new_unchecked(connection, TransactionBehavior::Immediate) {
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                // The connection's busy handler can already have waited five
+                // seconds. Allow one more such wait, not four in succession.
+                if started.elapsed() >= Duration::from_secs(6) {
+                    return Err(error);
+                }
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
+}
+
 /// Bound each page a producer can submit to the delivery queue.
 pub const MAX_BATCH_DELIVERIES: usize = 64;
 /// Bound the serialized locators and routing evidence in one submitted page.
@@ -844,9 +872,12 @@ impl Queue {
     {
         let queue = self.clone();
         self.run::<_, E>(move |connection| {
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(QueueError::from)?;
+            let transaction = if queue.desktop {
+                begin_desktop_write(connection)
+            } else {
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)
+            }
+            .map_err(QueueError::from)?;
             let result = work(&transaction)?;
             transaction.commit().map_err(QueueError::from)?;
             queue.publish_change();

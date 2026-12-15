@@ -63,6 +63,12 @@ During setup, **Back** returns to the sync introduction from
 sign-in or account setup. Choose **Use locally for now** there to finish
 onboarding without source or content consent.
 
+Desktop saves introduction progress separately from the session database.
+**Done** can open Sessions while a scan holds the database lock. Workspace
+setup waits and retries if another writer has the database. **Start syncing**
+saves folder approvals and the completed setup step together. If the save
+fails, retry with the same choices. No new uploads start from unsaved choices.
+
 When Rust debug assertions are enabled (`cfg(debug_assertions)`), the issuer
 and resource both default to `http://localhost:3000` when neither
 `ANTIBURN_CLOUD_ISSUER` nor `ANTIBURN_CLOUD_RESOURCE` is set. The local service

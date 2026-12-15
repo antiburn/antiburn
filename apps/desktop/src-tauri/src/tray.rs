@@ -1178,9 +1178,12 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
         }
         #[cfg(debug_assertions)]
         MENU_RESET_ONBOARDING => {
-            if let Err(error) = crate::onboarding_window::reset(app) {
-                ::tracing::error!(event = "onboarding_reset_failed", error = %error);
-            }
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if crate::onboarding_window::reset(&app).is_err() {
+                    ::tracing::error!(event = "onboarding_reset_failed");
+                }
+            });
         }
         #[cfg(debug_assertions)]
         MENU_RANDOM_USAGE => {

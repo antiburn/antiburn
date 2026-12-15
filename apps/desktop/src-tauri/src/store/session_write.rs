@@ -87,6 +87,15 @@ pub(crate) struct SessionTitleRefreshGuard {
     pub(super) key_fence: u64,
 }
 
+/// Session metadata and evidence that must commit together.
+pub(crate) struct ScannedSession<'a> {
+    pub record: &'a SessionRecord,
+    pub evidence_agents: &'a [&'a str],
+    pub source_confirmed: bool,
+    pub folder_evidence: Option<&'a folder_session_evidence::FolderSessionEvidence>,
+    pub checkout: Option<&'a model::PiCheckoutCheck>,
+}
+
 impl Store {
     /// Remove an earlier count proof when this source's new version cannot
     /// enter the active window. Keep the local session and its cached display.
@@ -233,23 +242,61 @@ impl Store {
         folder_evidence: Option<&folder_session_evidence::FolderSessionEvidence>,
         checkout: Option<&model::PiCheckoutCheck>,
     ) -> Result<SessionCommitOutcome> {
+        self.save_scanned_session(
+            guard,
+            ScannedSession {
+                record,
+                evidence_agents,
+                source_confirmed,
+                folder_evidence,
+                checkout,
+            },
+            || false,
+        )
+    }
+
+    /// Check the scan owner and stored binding after SQLite grants the writer lock.
+    pub(crate) fn save_scanned_session(
+        &self,
+        guard: &SessionWriteGuard,
+        session: ScannedSession<'_>,
+        stopped: impl Fn() -> bool,
+    ) -> Result<SessionCommitOutcome> {
+        let ScannedSession {
+            record,
+            evidence_agents,
+            source_confirmed,
+            folder_evidence,
+            checkout,
+        } = session;
         let mut connection = self.lock();
         if guard.key != record.key || guard.source_label != record.source_label {
             return Ok(SessionCommitOutcome::Rejected(
                 SessionCommitRejection::SourceChanged,
             ));
         }
-        if let Some(rejection) = self.session_write_rejection(&connection, guard)? {
+        if let Some(rejection) = self.session_write_preflight(guard, stopped()) {
             return Ok(SessionCommitOutcome::Rejected(rejection));
         }
-        let result = upsert_sessions_locked(
-            &mut connection,
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if stopped() {
+            return Ok(SessionCommitOutcome::Rejected(
+                SessionCommitRejection::Superseded,
+            ));
+        }
+        if let Some(rejection) = self.session_write_rejection(&tx, guard)? {
+            return Ok(SessionCommitOutcome::Rejected(rejection));
+        }
+        let rows = upsert_sessions_in(
+            &tx,
             std::slice::from_ref(record),
             evidence_agents,
             source_confirmed,
             folder_evidence,
             checkout,
         )?;
+        tx.commit()?;
+        let result = (rows, revision_of(&connection));
         if let Some(physical_source) = &guard.physical_source {
             self.session_write_state
                 .lock()
@@ -270,15 +317,25 @@ impl Store {
         Ok(SessionCommitOutcome::Upserted(result))
     }
 
-    /// Delete one session only while its source read remains current. Save a
-    /// verified repository exclusion for the indexed source in the same commit.
+    #[cfg(test)]
     pub(crate) fn delete_session_if_current(
         &self,
         guard: &SessionWriteGuard,
         excluded_group: Option<&repositories::ExcludedSessionGroup>,
     ) -> Result<SessionCommitOutcome> {
+        self.delete_scanned_session(guard, excluded_group, || false)
+    }
+
+    /// Recheck ownership and the source binding after the writer wait. Save the
+    /// repository exclusion and delete the matching session in the same commit.
+    pub(crate) fn delete_scanned_session(
+        &self,
+        guard: &SessionWriteGuard,
+        excluded_group: Option<&repositories::ExcludedSessionGroup>,
+        stopped: impl Fn() -> bool,
+    ) -> Result<SessionCommitOutcome> {
         let mut connection = self.lock();
-        if let Some(rejection) = self.session_write_rejection(&connection, guard)? {
+        if let Some(rejection) = self.session_write_preflight(guard, stopped()) {
             return Ok(SessionCommitOutcome::Rejected(rejection));
         }
         if guard.stored_binding.as_ref().is_some_and(|binding| {
@@ -291,7 +348,15 @@ impl Store {
                 SessionCommitRejection::SourceChanged,
             ));
         }
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if stopped() {
+            return Ok(SessionCommitOutcome::Rejected(
+                SessionCommitRejection::Superseded,
+            ));
+        }
+        if let Some(rejection) = self.session_write_rejection(&tx, guard)? {
+            return Ok(SessionCommitOutcome::Rejected(rejection));
+        }
         if let Some(group) = excluded_group {
             tx.execute(
                 "INSERT OR REPLACE INTO excluded_session_group
@@ -360,26 +425,53 @@ impl Store {
         Ok(true)
     }
 
-    pub(super) fn session_write_rejection(
+    /// Reject known stale work without competing for SQLite's writer lock.
+    fn session_write_preflight(
         &self,
-        connection: &Connection,
         guard: &SessionWriteGuard,
-    ) -> Result<Option<SessionCommitRejection>> {
-        if self.destructive_write_epoch.load(Ordering::Acquire) != guard.global_fence {
-            return Ok(Some(SessionCommitRejection::GlobalFenceChanged));
+        stopped: bool,
+    ) -> Option<SessionCommitRejection> {
+        if stopped {
+            return Some(SessionCommitRejection::Superseded);
         }
         let state = self
             .session_write_state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.session_fence_rejection(&state, guard)
+    }
+
+    fn session_fence_rejection(
+        &self,
+        state: &SessionWriteState,
+        guard: &SessionWriteGuard,
+    ) -> Option<SessionCommitRejection> {
+        if self.destructive_write_epoch.load(Ordering::Acquire) != guard.global_fence {
+            return Some(SessionCommitRejection::GlobalFenceChanged);
+        }
         if state.key_fences.get(&guard.key).copied().unwrap_or(0) != guard.key_fence {
-            return Ok(Some(SessionCommitRejection::Deleted));
+            return Some(SessionCommitRejection::Deleted);
         }
         if !Arc::ptr_eq(&self.session_write_state, &guard.state)
             || guard.completed.load(Ordering::Acquire)
             || state.attempts.get(&guard.key).copied() != Some(guard.attempt)
         {
-            return Ok(Some(SessionCommitRejection::Superseded));
+            return Some(SessionCommitRejection::Superseded);
+        }
+        None
+    }
+
+    fn session_write_rejection(
+        &self,
+        connection: &Connection,
+        guard: &SessionWriteGuard,
+    ) -> Result<Option<SessionCommitRejection>> {
+        let state = self
+            .session_write_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(rejection) = self.session_fence_rejection(&state, guard) {
+            return Ok(Some(rejection));
         }
         if session_source_binding_in(connection, &state, &guard.key)? != guard.stored_binding {
             return Ok(Some(SessionCommitRejection::SourceChanged));

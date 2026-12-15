@@ -329,6 +329,12 @@ jobs:
         with:
           tool: cargo-nextest
 
+      - name: Check workspace onboarding and folder approval
+        working-directory: apps/desktop/src-tauri
+        run: >-
+          cargo nextest run --locked --features cloud --lib --no-tests=fail
+          -E 'test(/^cloud::folder_sync::tests::/) | test(/^store::cloud_setup::tests::/) | test(onboarding_finishes_while_the_session_database_is_locked)'
+
       - name: Check Desktop Cloud receipts from reviewed folders
         working-directory: apps/desktop/src-tauri
         run: >-

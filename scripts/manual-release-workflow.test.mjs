@@ -75,6 +75,10 @@ test("Windows release signing requires the Desktop and CLI checks from CI", () =
 
   for (const [command, condition] of [
     [
+      "onboarding_finishes_while_the_session_database_is_locked",
+      "matrix.part.name == 'shell'",
+    ],
+    [
       "reviewed_desktop_folder_reaches_provider_receipts",
       "matrix.part.name == 'shell'",
     ],

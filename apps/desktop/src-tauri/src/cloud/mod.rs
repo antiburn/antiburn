@@ -986,25 +986,51 @@ pub async fn cloud_save_draft(
         }
         let store = app.state::<crate::store::Store>();
         ensure_cloud_setup(&controller.setup_ready, &store)?;
-        let previous = draft(&app, Some(session))?;
-        validate_draft_grant(
-            session,
-            expected_grant.as_ref(),
-            value.screen == Screen::Folders && previous.screen != Screen::Folders,
-        )?;
-        let grant = DraftGrantBinding::for_session(session);
+        let session = session.clone();
+        let grant = DraftGrantBinding::for_session(&session);
+        // The writer may be busy. Let sign-out proceed while we wait, then
+        // fence the draft against the account and grant inside the transaction.
+        drop(engine);
+        let mut admission = None;
         store
-            .update_cloud_draft(&session.user.id, &session.workspace.id, |stored| {
-                let previous = SavedDraft::decode(stored)?;
-                if previous.screen_for(&grant) == Screen::Complete {
+            .update_cloud_draft(&binding.account_id, &binding.destination_id, |stored| {
+                admission = Some(controller.account_admission.try_lock()?);
+                anyhow::ensure!(
+                    generation == controller.account_generation.load(Ordering::Acquire)
+                        && grant.grant_expires_at > now(),
+                    "Device access changed"
+                );
+                let previous = SavedDraft::decode(stored)?.screen_for(&grant);
+                if previous == Screen::Complete {
                     return Ok(None);
                 }
+                validate_draft_grant(
+                    &session,
+                    expected_grant.as_ref(),
+                    value.screen == Screen::Folders && previous != Screen::Folders,
+                )
+                .map_err(anyhow::Error::msg)?;
                 Ok(Some(serde_json::to_string(&SavedDraft {
                     screen: value.screen,
                     grant: Some(grant),
                 })?))
             })
-            .map_err(|_| "Could not save Cloud setup.")?;
+            .map_err(|error| {
+                tracing::warn!(
+                    event = "cloud_setup_save_failed",
+                    folder_step,
+                    sqlite_code = crate::storage_health::sqlite_contention(&error),
+                );
+                "Could not save workspace setup."
+            })?;
+        drop(admission);
+        let engine = controller
+            .engine
+            .lock()
+            .map_err(|_| "Cloud is unavailable.")?;
+        if generation != controller.account_generation.load(Ordering::Acquire) {
+            return Err("Cloud account changed. Choose folders again.".into());
+        }
         Ok(publish(&app, &engine))
     });
     let result = save.await;
