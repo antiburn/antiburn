@@ -532,6 +532,10 @@ impl QueueDatabaseAccess {
                     true,
                     SHARE_ALL,
                 )
+            })
+            .inspect_err(|_error| {
+                #[cfg(debug_assertions)]
+                eprintln!("Cloud queue sidecar check failed: {suffix}");
             })?;
         }
         let database = private_open(

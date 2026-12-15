@@ -263,7 +263,10 @@ async fn crawl_folders(app: AppHandle) {
 
 /// Set up only the new editor and source tables beside the standalone queue.
 async fn open_queue(path: PathBuf) -> anyhow::Result<Queue> {
-    let queue = Queue::open_desktop(path).await?;
+    use anyhow::Context;
+    let queue = Queue::open_desktop(path)
+        .await
+        .context("Open the Desktop sync queue")?;
     queue
         .write(|transaction| {
             transaction.execute_batch(
@@ -284,7 +287,8 @@ async fn open_queue(path: PathBuf) -> anyhow::Result<Queue> {
             )?;
             Ok::<_, anyhow::Error>(())
         })
-        .await?;
+        .await
+        .context("Initialize the folder editor tables")?;
     Ok(queue)
 }
 
