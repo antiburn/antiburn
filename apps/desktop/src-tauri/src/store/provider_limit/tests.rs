@@ -2314,8 +2314,15 @@ fn quota_history_index_upgrade_preserves_timed_usage() {
             params![AGENT, PROVIDER, account('a')],
         )
         .unwrap();
+    // Version 80 has no aliases. Expose every row to the current quota reader.
+    connection
+        .execute_batch("CREATE TEMP VIEW current_session AS SELECT * FROM main.session")
+        .unwrap();
     let before = read_quota_turn_input(&connection, 0, 1_000, MAX_QUOTA_TURNS)
         .unwrap()
+        .unwrap();
+    connection
+        .execute_batch("DROP VIEW temp.current_session")
         .unwrap();
     assert_eq!(before.rows.len(), 1);
     assert!(!before.rows[0].timed_tokens.is_empty());
