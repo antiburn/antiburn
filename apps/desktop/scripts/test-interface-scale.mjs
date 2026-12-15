@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const require = createRequire(import.meta.url)
-const compilerPackage = require.resolve("@typescript/native/package.json")
+const compilerPackage = require.resolve("typescript-native/package.json")
 const compiler = resolve(dirname(compilerPackage), require(compilerPackage).bin.tsc)
 const playwright = require.resolve("@playwright/test/cli")
 const args = process.argv.slice(2)

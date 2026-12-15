@@ -370,10 +370,7 @@ export function routeChanges(files) {
       route.installers = true;
     } else if (FULL_RUN_SCRIPTS.includes(file)) {
       route.full = true;
-    } else if (
-      LICENSE_SCRIPT_FILES.includes(file) ||
-      file.startsWith("scripts/third-party-license-overrides/")
-    ) {
+    } else if (LICENSE_SCRIPT_FILES.includes(file)) {
       route.ci_scripts = true;
       route.licenses = true;
     } else if (

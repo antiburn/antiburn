@@ -173,43 +173,40 @@ Frontend packages
 @floating-ui/dom@1.8.0 | MIT | https://floating-ui.com
 @floating-ui/react-dom@2.1.9 | MIT | https://floating-ui.com/docs/react-dom
 @floating-ui/utils@0.2.12 | MIT | https://floating-ui.com
-@fontsource-variable/bitcount-prop-single@5.3.0 | OFL-1.1 | https://fontsource.org/fonts/bitcount-prop-single
-@radix-ui/number@1.1.3 | MIT | https://radix-ui.com/primitives
-@radix-ui/primitive@1.2.0 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-arrow@1.1.17 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-collection@1.2.0 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-compose-refs@1.1.5 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-context@1.3.0 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-direction@1.2.0 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-dismissable-layer@1.2.1 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-dropdown-menu@2.2.1 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-focus-guards@1.2.0 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-focus-scope@1.3.1 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-id@1.1.4 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-menu@2.2.1 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-popper@1.4.0 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-portal@1.2.0 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-presence@1.1.11 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-primitive@2.2.0 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-roving-focus@1.2.1 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-scroll-area@1.4.0 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-slot@1.5.0 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-switch@1.4.1 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-tooltip@1.4.1 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-use-callback-ref@1.1.5 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-use-controllable-state@1.3.0 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-use-effect-event@0.0.5 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-use-is-hydrated@0.1.3 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-use-layout-effect@1.1.4 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-use-rect@1.1.4 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-use-size@1.1.5 | MIT | https://radix-ui.com/primitives
-@radix-ui/react-visually-hidden@1.2.13 | MIT | https://radix-ui.com/primitives
-@radix-ui/rect@1.1.3 | MIT | https://radix-ui.com/primitives
-@reduxjs/toolkit@2.12.0 | MIT | https://redux-toolkit.js.org
+@fontsource-variable/bitcount-prop-single@5.3.1 | OFL-1.1 | https://fontsource.org/fonts/bitcount-prop-single
+@radix-ui/react-arrow@1.1.20 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-collection@1.2.3 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-compose-refs@1.1.7 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-context@1.3.2 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-direction@1.2.2 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-dismissable-layer@1.2.4 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-dropdown-menu@2.2.4 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-focus-guards@1.2.2 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-focus-scope@1.3.4 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-id@1.1.6 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-menu@2.2.4 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-popper@1.4.3 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-portal@1.2.3 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-presence@1.1.13 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-primitive@2.2.3 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-roving-focus@1.2.4 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-scroll-area@1.4.3 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-slot@1.5.3 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-switch@1.4.4 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-tooltip@1.4.4 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-use-callback-ref@1.1.7 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-use-controllable-state@1.3.3 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-use-effect-event@0.0.7 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-use-is-hydrated@0.1.5 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-use-layout-effect@1.1.6 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-use-size@1.1.7 | MIT | https://radix-ui.com/primitives
+@radix-ui/react-visually-hidden@1.2.16 | MIT | https://radix-ui.com/primitives
+@radix-ui/utils@0.0.5 | MIT | https://radix-ui.com/primitives
+@reduxjs/toolkit@2.16.0 | MIT | https://redux-toolkit.js.org
 @standard-schema/spec@1.1.0 | MIT | https://standardschema.dev
 @standard-schema/utils@0.3.0 | MIT | https://github.com/standard-schema/standard-schema#readme
-@tanstack/react-virtual@3.14.24 | MIT | https://tanstack.com/virtual
-@tanstack/virtual-core@3.19.9 | MIT | https://tanstack.com/virtual
+@tanstack/react-virtual@3.14.34 | MIT | https://tanstack.com/virtual
+@tanstack/virtual-core@3.20.0 | MIT | https://tanstack.com/virtual
 @tauri-apps/api@2.12.4 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri#readme
 @tauri-apps/plugin-clipboard-manager@2.5.0 | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace#readme
 @tauri-apps/plugin-dialog@2.8.4 | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace#readme
@@ -219,53 +216,51 @@ Frontend packages
 @types/d3-interpolate@3.0.4 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-interpolate
 @types/d3-path@3.1.1 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-path
 @types/d3-scale@4.0.9 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-scale
-@types/d3-shape@3.1.8 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-shape
+@types/d3-shape@3.2.0 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-shape
 @types/d3-time@3.0.4 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-time
 @types/d3-timer@3.0.2 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/d3-timer
 @types/react-dom@19.3.0 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/react-dom
-@types/react@19.3.0 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/react
+@types/react@19.3.3 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/react
 @types/use-sync-external-store@0.0.6 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped/tree/master/types/use-sync-external-store
-aria-hidden@1.2.6 | MIT | https://github.com/theKashey/aria-hidden#readme
-clsx@2.1.1 | MIT | https://github.com/lukeed/clsx#readme
-csstype@3.2.3 | MIT | https://github.com/frenic/csstype#readme
-d3-array@3.2.4 | ISC | https://d3js.org/d3-array/
-d3-color@3.1.0 | ISC | https://d3js.org/d3-color/
-d3-ease@3.0.1 | BSD-3-Clause | https://d3js.org/d3-ease/
-d3-format@3.1.2 | ISC | https://d3js.org/d3-format/
-d3-interpolate@3.0.1 | ISC | https://d3js.org/d3-interpolate/
-d3-path@3.1.0 | ISC | https://d3js.org/d3-path/
-d3-scale@4.0.2 | ISC | https://d3js.org/d3-scale/
-d3-shape@3.2.0 | ISC | https://d3js.org/d3-shape/
-d3-time-format@4.1.0 | ISC | https://d3js.org/d3-time-format/
-d3-time@3.1.0 | ISC | https://d3js.org/d3-time/
-d3-timer@3.0.1 | ISC | https://d3js.org/d3-timer/
+csstype@3.2.4 | MIT | https://github.com/frenic/csstype#readme
+d3-array@3.2.5 | ISC | https://d3js.org/d3-array/
+d3-color@3.1.1 | ISC | https://d3js.org/d3-color/
+d3-ease@3.0.2 | BSD-3-Clause | https://d3js.org/d3-ease/
+d3-format@3.1.3 | ISC | https://d3js.org/d3-format/
+d3-interpolate@3.0.2 | ISC | https://d3js.org/d3-interpolate/
+d3-path@3.1.1 | ISC | https://d3js.org/d3-path/
+d3-scale@4.0.3 | ISC | https://d3js.org/d3-scale/
+d3-shape@3.2.1 | ISC | https://d3js.org/d3-shape/
+d3-time-format@4.1.1 | ISC | https://d3js.org/d3-time-format/
+d3-time@3.1.1 | ISC | https://d3js.org/d3-time/
+d3-timer@3.0.2 | ISC | https://d3js.org/d3-timer/
 decimal.js-light@2.5.1 | MIT | https://github.com/MikeMcl/decimal.js-light#readme
 detect-node-es@1.1.0 | MIT | https://github.com/thekashey/detect-node
-es-toolkit@1.50.0 | MIT | https://es-toolkit.dev
+es-toolkit@1.54.0 | MIT | https://es-toolkit.dev
 eventemitter3@5.0.4 | MIT | https://github.com/primus/eventemitter3#readme
 get-nonce@1.0.1 | MIT | https://github.com/theKashey/get-nonce
-immer@11.1.16 | MIT | https://github.com/immerjs/immer#readme
+immer@11.2.14 | MIT | https://github.com/immerjs/immer#readme
 internmap@2.0.3 | ISC | https://github.com/mbostock/internmap/
-lucide-react@1.64.0 | ISC | https://lucide.dev
+lucide-react@1.89.0 | ISC | https://lucide.dev
 react-dom@19.3.1 | MIT | https://react.dev/
 react-is@17.0.2 | MIT | https://reactjs.org/
-react-redux@9.3.0 | MIT | https://github.com/reduxjs/react-redux
-react-remove-scroll-bar@2.3.8 | MIT | https://github.com/theKashey/react-remove-scroll-bar#readme
+react-redux@9.3.1 | MIT | https://github.com/reduxjs/react-redux
+react-remove-scroll-bar@2.3.9 | MIT | https://github.com/theKashey/react-remove-scroll-bar#readme
 react-remove-scroll@2.7.2 | MIT | https://github.com/theKashey/react-remove-scroll#readme
 react-style-singleton@2.2.3 | MIT | https://github.com/theKashey/react-style-singleton#readme
 react@19.3.1 | MIT | https://react.dev/
-recharts@3.10.1 | MIT | https://github.com/recharts/recharts
+recharts@3.11.3 | MIT | https://github.com/recharts/recharts
 redux-thunk@3.1.0 | MIT | https://github.com/reduxjs/redux-thunk
 redux@5.0.1 | MIT | http://redux.js.org
 reselect@5.2.0 | MIT | https://github.com/reduxjs/reselect#readme
 scheduler@0.28.0 | MIT | https://react.dev/
-simple-icons@16.36.0 | CC0-1.0 | https://simpleicons.org
+simple-icons@16.41.0 | CC0-1.0 | https://simpleicons.org
 tiny-invariant@1.3.3 | MIT | https://github.com/alexreardon/tiny-invariant#readme
-tslib@2.8.1 | 0BSD | https://www.typescriptlang.org/
+tslib@2.9.1 | 0BSD | https://www.typescriptlang.org/
 use-callback-ref@1.3.3 | MIT | https://github.com/theKashey/use-callback-ref#readme
 use-sidecar@1.1.3 | MIT | https://github.com/theKashey/use-sidecar
-use-sync-external-store@1.6.0 | MIT | https://github.com/facebook/react#readme
-victory-vendor@37.3.6 | MIT AND ISC | https://commerce.nearform.com/open-source/victory
+use-sync-external-store@1.7.0 | MIT | https://github.com/react/react#readme
+victory-vendor@38.2.0 | MIT AND ISC AND BSD-3-Clause | https://commerce.nearform.com/open-source/victory
 
 Rust crates
 -----------
@@ -284,6 +279,7 @@ anstyle-query@1.1.5 | MIT OR Apache-2.0 | https://github.com/rust-cli/anstyle.gi
 anstyle-wincon@3.0.11 | MIT OR Apache-2.0 | https://github.com/rust-cli/anstyle.git
 anstyle@1.0.14 | MIT OR Apache-2.0 | https://github.com/rust-cli/anstyle.git
 anyhow@1.0.104 | MIT OR Apache-2.0 | https://github.com/dtolnay/anyhow
+anyhow@1.0.105 | MIT OR Apache-2.0 | https://github.com/dtolnay/anyhow
 arboard@3.6.1 | MIT OR Apache-2.0 | https://github.com/1Password/arboard
 arraydeque@0.5.1 | MIT OR Apache-2.0 | https://github.com/andylokandy/arraydeque
 arrayvec@0.7.8 | MIT OR Apache-2.0 | https://github.com/bluss/arrayvec
@@ -327,7 +323,7 @@ cargo-platform@0.1.9 | MIT OR Apache-2.0 | https://github.com/rust-lang/cargo
 cargo_metadata@0.19.2 | MIT | https://github.com/oli-obk/cargo_metadata
 cargo_toml@1.0.1 | Apache-2.0 OR MIT | https://gitlab.com/lib.rs/cargo_toml
 cbc@0.1.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/block-modes
-cc@1.4.2 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs
+cc@1.14.0 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs
 cc@1.8.0 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs
 cfb@0.14.0 | MIT | https://github.com/mdsteele/rust-cfb
 cfg-expr@0.15.8 | MIT OR Apache-2.0 | https://github.com/EmbarkStudios/cfg-expr
@@ -347,7 +343,7 @@ cobs@0.3.0 | MIT OR Apache-2.0 | https://github.com/jamesmunns/cobs.rs
 colorchoice@1.0.5 | MIT OR Apache-2.0 | https://github.com/rust-cli/anstyle.git
 concurrent-queue@2.5.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/concurrent-queue
 const-oid@0.10.2 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats
-cookie@0.18.3 | MIT OR Apache-2.0 | https://github.com/SergioBenitez/cookie-rs
+cookie@0.18.4 | MIT OR Apache-2.0 | https://github.com/SergioBenitez/cookie-rs
 core-foundation-sys@0.8.7 | MIT OR Apache-2.0 | https://github.com/servo/core-foundation-rs
 core-foundation@0.10.1 | MIT OR Apache-2.0 | https://github.com/servo/core-foundation-rs
 core-foundation@0.9.4 | MIT OR Apache-2.0 | https://github.com/servo/core-foundation-rs
@@ -401,6 +397,7 @@ enumflags2_derive@0.7.12 | MIT OR Apache-2.0 | https://github.com/meithecatte/en
 equivalent@1.0.2 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/equivalent
 erased-serde@0.4.10 | MIT OR Apache-2.0 | https://github.com/dtolnay/erased-serde
 errno@0.3.14 | MIT OR Apache-2.0 | https://github.com/lambda-fairy/rust-errno
+errno@0.3.15 | MIT OR Apache-2.0 | https://github.com/lambda-fairy/rust-errno
 error-code@3.4.0 | BSL-1.0 | https://github.com/DoumanAsh/error-code
 event-listener-strategy@0.5.4 | Apache-2.0 OR MIT | https://github.com/smol-rs/event-listener-strategy
 event-listener@5.4.2 | Apache-2.0 OR MIT | https://github.com/smol-rs/event-listener
@@ -413,11 +410,11 @@ fdeflate@0.3.7 | MIT OR Apache-2.0 | https://github.com/image-rs/fdeflate
 fft-convolver@0.3.0 | MIT | https://github.com/neodsp/fft-convolver
 field-offset@0.3.6 | MIT OR Apache-2.0 | https://github.com/Diggsey/rust-field-offset
 filedescriptor@0.8.3 | MIT | https://github.com/wezterm/wezterm
-filetime@0.2.29 | MIT OR Apache-2.0 | https://github.com/alexcrichton/filetime
-find-msvc-tools@0.1.10 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs
+filetime@0.2.30 | MIT OR Apache-2.0 | https://github.com/alexcrichton/filetime
 find-msvc-tools@0.1.14 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs
+find-msvc-tools@0.1.18 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs
 fixedbitset@0.5.7 | MIT OR Apache-2.0 | https://github.com/petgraph/fixedbitset
-flate2@1.1.9 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs
+flate2@1.1.11 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs
 fnv@1.0.7 | Apache-2.0  OR  MIT | https://github.com/servo/rust-fnv
 foldhash@0.1.5 | Zlib | https://github.com/orlp/foldhash
 foldhash@0.2.0 | Zlib | https://github.com/orlp/foldhash
@@ -449,10 +446,11 @@ gethostname@1.1.0 | Apache-2.0 | https://codeberg.org/swsnr/gethostname.rs.git
 getrandom@0.2.17 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom
 getrandom@0.3.4 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom
 getrandom@0.4.3 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom
+getrandom@0.4.4 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom
 gio-sys@0.18.1 | MIT | https://github.com/gtk-rs/gtk-rs-core
 gio-sys@0.22.9 | MIT | https://github.com/gtk-rs/gtk-rs-core
 gio@0.18.4 | MIT | https://github.com/gtk-rs/gtk-rs-core
-gio@0.22.10 | MIT | https://github.com/gtk-rs/gtk-rs-core
+gio@0.22.11 | MIT | https://github.com/gtk-rs/gtk-rs-core
 glam@0.28.0 | MIT OR Apache-2.0 | https://github.com/bitshifter/glam-rs
 glib-macros@0.18.5 | MIT | https://github.com/gtk-rs/gtk-rs-core
 glib-macros@0.22.9 | MIT | https://github.com/gtk-rs/gtk-rs-core
@@ -493,7 +491,7 @@ hyper-util@0.1.20 | MIT | https://github.com/hyperium/hyper-util
 hyper-util@0.1.21 | MIT | https://github.com/hyperium/hyper-util
 hyper@1.11.0 | MIT | https://github.com/hyperium/hyper
 hyper@1.12.0 | MIT | https://github.com/hyperium/hyper
-ico@0.5.0 | MIT | https://github.com/mdsteele/rust-ico
+ico@0.6.0 | MIT | https://github.com/mdsteele/rust-ico
 icu_collections@2.2.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 icu_collections@2.4.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 icu_locale_core@2.2.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x
@@ -561,6 +559,7 @@ microfft@0.6.0 | MIT | https://gitlab.com/teskje/microfft-rs
 mime@0.3.17 | MIT OR Apache-2.0 | https://github.com/hyperium/mime
 minisign-verify@0.3.0 | MIT | https://github.com/jedisct1/rust-minisign-verify
 miniz_oxide@0.8.9 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
+miniz_oxide@0.9.1 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
 mio@1.2.2 | MIT | https://github.com/tokio-rs/mio
 mio@1.2.4 | MIT | https://github.com/tokio-rs/mio
 moxcms@0.8.1 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/moxcms.git
@@ -570,7 +569,7 @@ nix@0.28.0 | MIT | https://github.com/nix-rust/nix
 nix@0.31.3 | MIT | https://github.com/nix-rust/nix
 nom@8.0.0 | MIT | https://github.com/rust-bakery/nom
 notify-types@2.1.0 | MIT OR Apache-2.0 | https://github.com/notify-rs/notify.git
-notify@8.2.1 | CC0-1.0 | https://github.com/notify-rs/notify.git
+notify@8.2.2 | CC0-1.0 | https://github.com/notify-rs/notify.git
 nu-ansi-term@0.50.3 | MIT | https://github.com/nushell/nu-ansi-term
 num-bigint@0.4.8 | MIT OR Apache-2.0 | https://github.com/rust-num/num-bigint
 num-complex@0.4.6 | MIT OR Apache-2.0 | https://github.com/rust-num/num-complex
@@ -630,14 +629,13 @@ pin-project-internal@1.1.13 | Apache-2.0 OR MIT | https://github.com/taiki-e/pin
 pin-project-lite@0.2.17 | Apache-2.0 OR MIT | https://github.com/taiki-e/pin-project-lite
 pin-project@1.1.13 | Apache-2.0 OR MIT | https://github.com/taiki-e/pin-project
 piper@0.2.5 | MIT OR Apache-2.0 | https://github.com/smol-rs/piper
-pkg-config@0.3.33 | MIT OR Apache-2.0 | https://github.com/rust-lang/pkg-config-rs
 pkg-config@0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/pkg-config-rs
 plist@1.10.0 | MIT | https://github.com/ebarnard/rust-plist/
-png@0.17.16 | MIT OR Apache-2.0 | https://github.com/image-rs/image-png
 png@0.18.1 | MIT OR Apache-2.0 | https://github.com/image-rs/image-png
 polling@3.11.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/polling
 portable-pty@0.9.0 | MIT | https://github.com/wezterm/wezterm
 postcard@1.1.3 | MIT OR Apache-2.0 | https://github.com/jamesmunns/postcard
+postcard@1.2.0 | MIT OR Apache-2.0 | https://github.com/jamesmunns/postcard
 potential_utf@0.1.5 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 potential_utf@0.1.6 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 powerfmt@0.2.0 | MIT OR Apache-2.0 | https://github.com/jhpratt/powerfmt
@@ -682,11 +680,12 @@ rustls-platform-verifier@0.7.0 | MIT OR Apache-2.0 | https://github.com/rustls/r
 rustls-webpki@0.103.16 | ISC | https://github.com/rustls/webpki
 rustls-webpki@0.103.17 | ISC | https://github.com/rustls/webpki
 rustls@0.23.46 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls
+rustls@0.23.47 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls
 rustversion@1.0.23 | MIT OR Apache-2.0 | https://github.com/dtolnay/rustversion
 ryu@1.0.23 | Apache-2.0 OR BSL-1.0 | https://github.com/dtolnay/ryu
 safe_arch@1.1.0 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/safe_arch
 same-file@1.0.6 | Unlicense OR MIT | https://github.com/BurntSushi/same-file
-saphyr-parser@0.3.3 | MIT OR Apache-2.0 | https://github.com/saphyr-rs/saphyr
+saphyr-parser@0.3.4 | MIT OR Apache-2.0 | https://github.com/saphyr-rs/saphyr
 schannel@0.1.29 | MIT | https://github.com/steffengy/schannel-rs
 schemars@0.8.22 | MIT | https://github.com/GREsau/schemars
 schemars_derive@0.8.22 | MIT | https://github.com/GREsau/schemars
@@ -697,13 +696,17 @@ selectors@0.38.0 | MPL-2.0 | https://github.com/servo/stylo
 semver@1.0.28 | MIT OR Apache-2.0 | https://github.com/dtolnay/semver
 serde-untagged@0.1.9 | MIT OR Apache-2.0 | https://github.com/dtolnay/serde-untagged
 serde@1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde
+serde@1.0.230 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde
 serde_core@1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde
+serde_core@1.0.230 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde
 serde_derive@1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde
+serde_derive@1.0.230 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde
 serde_derive_internals@0.29.1 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde
 serde_json@1.0.157 | MIT OR Apache-2.0 | https://github.com/serde-rs/json
 serde_repr@0.1.21 | MIT OR Apache-2.0 | https://github.com/dtolnay/serde-repr
 serde_spanned@0.6.9 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 serde_spanned@1.1.2 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
+serde_spanned@1.1.3 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 serde_urlencoded@0.7.1 | MIT OR Apache-2.0 | https://github.com/nox/serde_urlencoded
 serde_with@3.22.0 | MIT OR Apache-2.0 | https://github.com/jonasbb/serde_with/
 serde_with_macros@3.22.0 | MIT OR Apache-2.0 | https://github.com/jonasbb/serde_with/
@@ -714,6 +717,7 @@ serialize-to-javascript@0.1.2 | MIT OR Apache-2.0 | https://github.com/chippers/
 servo_arc@0.4.3 | MIT OR Apache-2.0 | https://github.com/servo/stylo
 sha2@0.10.9 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes
 sha2@0.11.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes
+sha2@0.11.3 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes
 sharded-slab@0.1.7 | MIT | https://github.com/hawkw/sharded-slab
 shared_library@0.1.9 | Apache-2.0 OR MIT | https://github.com/tomaka/shared_library/
 shell-words@1.1.1 | MIT OR Apache-2.0 | https://github.com/tmiasko/shell-words
@@ -731,6 +735,7 @@ soup3-sys@0.5.0 | MIT | https://gitlab.gnome.org/World/Rust/soup3-rs
 soup3@0.5.0 | MIT | https://gitlab.gnome.org/World/Rust/soup3-rs
 stable_deref_trait@1.2.1 | MIT OR Apache-2.0 | https://github.com/storyyeller/stable_deref_trait
 static_assertions@1.1.0 | MIT OR Apache-2.0 | https://github.com/nvzqz/static-assertions-rs
+static_vcruntime@3.0.0 | MIT OR Apache-2.0 OR Zlib | https://github.com/ChrisDenton/static_vcruntime
 strength_reduce@0.2.4 | MIT OR Apache-2.0 | http://github.com/ejmahler/strength_reduce
 string_cache@0.9.0 | MIT OR Apache-2.0 | https://github.com/servo/string-cache
 string_cache_codegen@0.6.1 | MIT OR Apache-2.0 | https://github.com/servo/string-cache
@@ -738,7 +743,7 @@ strsim@0.11.1 | MIT | https://github.com/rapidfuzz/strsim-rs
 strum@0.28.0 | MIT | https://github.com/Peternator7/strum
 strum_macros@0.28.0 | MIT | https://github.com/Peternator7/strum
 subtle@2.6.1 | BSD-3-Clause | https://github.com/dalek-cryptography/subtle
-swift-rs@1.0.8 | MIT OR Apache-2.0 | https://github.com/Brendonovich/swift-rs
+swift-rs@1.0.9 | MIT OR Apache-2.0 | https://github.com/Brendonovich/swift-rs
 symphonia-bundle-flac@0.5.5 | MPL-2.0 | https://github.com/pdeljanov/Symphonia
 symphonia-bundle-mp3@0.5.5 | MPL-2.0 | https://github.com/pdeljanov/Symphonia
 symphonia-codec-aac@0.5.5 | MPL-2.0 | https://github.com/pdeljanov/Symphonia
@@ -770,23 +775,23 @@ tao@0.37.1 | Apache-2.0 | https://github.com/tauri-apps/tao
 tar@0.4.46 | MIT OR Apache-2.0 | https://github.com/composefs/tar-rs
 target-lexicon@0.12.16 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/target-lexicon
 target-lexicon@0.13.5 | Apache-2.0 WITH LLVM-exception | https://github.com/bytecodealliance/target-lexicon
-tauri-build@2.7.2 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri
-tauri-codegen@2.7.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri
-tauri-macros@2.7.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri
+tauri-build@2.7.6 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri
+tauri-codegen@2.7.6 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri
+tauri-macros@2.7.6 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri
 tauri-nspanel@2.1.0 | MIT OR Apache-2.0 | https://crates.io/crates/tauri-nspanel/2.1.0
 tauri-plugin-clipboard-manager@2.5.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace
 tauri-plugin-dialog@2.8.4 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace
 tauri-plugin-fs@2.7.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace
-tauri-plugin-opener@2.7.2 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace
-tauri-plugin-prevent-default@6.0.1 | MIT | https://github.com/ferreira-tb/tauri-plugin-prevent-default
+tauri-plugin-opener@2.7.3 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace
+tauri-plugin-prevent-default@6.0.2 | MIT | https://github.com/ferreira-tb/tauri-plugin-prevent-default
 tauri-plugin-single-instance@2.5.5 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace
 tauri-plugin-updater@2.14.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/plugins-workspace
 tauri-plugin@2.7.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri
-tauri-runtime-wry@2.12.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri
-tauri-runtime@2.12.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri
-tauri-utils@2.10.1 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri
+tauri-runtime-wry@2.12.5 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri
+tauri-runtime@2.12.4 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri
+tauri-utils@2.10.4 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri
 tauri-winres@0.3.6 | MIT | https://github.com/tauri-apps/winres
-tauri@2.12.2 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri
+tauri@2.12.7 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri
 tempfile@3.27.0 | MIT OR Apache-2.0 | https://github.com/Stebalien/tempfile
 tendril@0.5.1 | MIT OR Apache-2.0 | https://github.com/servo/html5ever
 terminal_size@0.4.4 | MIT OR Apache-2.0 | https://github.com/eminence/terminal-size
@@ -808,18 +813,22 @@ tinyvec_macros@0.1.1 | MIT OR Apache-2.0 OR Zlib | https://github.com/Soveu/tiny
 tokio-macros@2.7.2 | MIT | https://github.com/tokio-rs/tokio
 tokio-rustls@0.26.4 | MIT OR Apache-2.0 | https://github.com/rustls/tokio-rustls
 tokio-rustls@0.26.6 | MIT OR Apache-2.0 | https://github.com/rustls/tokio-rustls
-tokio-util@0.7.19 | MIT | https://github.com/tokio-rs/tokio
+tokio-util@0.7.20 | MIT | https://github.com/tokio-rs/tokio
 tokio@1.53.3 | MIT | https://github.com/tokio-rs/tokio
-tokio@1.54.1 | MIT | https://github.com/tokio-rs/tokio
+tokio@1.54.2 | MIT | https://github.com/tokio-rs/tokio
 toml@0.8.2 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 toml@1.1.8+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
+toml@1.2.3+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 toml_datetime@0.6.3 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 toml_datetime@1.1.2+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
+toml_datetime@1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 toml_edit@0.19.15 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 toml_edit@0.20.2 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 toml_edit@0.25.17+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 toml_parser@1.1.5+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
+toml_parser@1.1.7+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 toml_writer@1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
+toml_writer@1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 tower-http@0.6.11 | MIT | https://github.com/tower-rs/tower-http
 tower-layer@0.3.3 | MIT | https://github.com/tower-rs/tower
 tower-service@0.3.3 | MIT | https://github.com/tower-rs/tower
@@ -850,7 +859,7 @@ urlpattern@0.6.0 | MIT | https://github.com/denoland/rust-urlpattern
 utf8_iter@1.0.4 | Apache-2.0 OR MIT | https://github.com/hsivonen/utf8_iter
 utf8parse@0.2.2 | Apache-2.0 OR MIT | https://github.com/alacritty/vte
 uuid@1.28.0 | Apache-2.0 OR MIT | https://github.com/uuid-rs/uuid
-uuid@1.29.0 | Apache-2.0 OR MIT | https://github.com/uuid-rs/uuid
+uuid@1.29.3 | Apache-2.0 OR MIT | https://github.com/uuid-rs/uuid
 vcpkg@0.2.15 | MIT OR Apache-2.0 | https://github.com/mcgoo/vcpkg-rs
 version-compare@0.2.1 | MIT | https://gitlab.com/timvisee/version-compare
 version_check@0.9.5 | MIT OR Apache-2.0 | https://github.com/SergioBenitez/version_check
@@ -922,12 +931,12 @@ yoke-derive@0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 yoke@0.8.3 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 yoke@0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 zbus@5.19.0 | MIT | https://github.com/z-galaxy/zbus/
-zbus@6.2.0 | MIT | https://github.com/z-galaxy/zbus/
+zbus@6.6.0 | MIT | https://github.com/z-galaxy/zbus/
 zbus_macros@5.19.0 | MIT | https://github.com/z-galaxy/zbus/
-zbus_macros@6.2.0 | MIT | https://github.com/z-galaxy/zbus/
+zbus_macros@6.6.0 | MIT | https://github.com/z-galaxy/zbus/
 zbus_names@4.3.4 | MIT | https://github.com/z-galaxy/zbus/
-zbus_utils@6.1.0 | MIT | https://github.com/z-galaxy/zbus/
-zcheapstr@1.1.0 | MIT | https://github.com/z-galaxy/zcheapstr/
+zbus_utils@6.2.0 | MIT | https://github.com/z-galaxy/zbus/
+zcheapstr@1.4.0 | MIT | https://github.com/z-galaxy/zcheapstr/
 zerocopy-derive@0.8.56 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy
 zerocopy@0.8.56 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy
 zerocopy@0.8.63 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy
@@ -985,7 +994,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ========================================
 
 Used by:
-  @fontsource-variable/bitcount-prop-single@5.3.0
+  @fontsource-variable/bitcount-prop-single@5.3.1
 
 Copyright 2024 The Bitcount Project Authors (https://github.com/petrvanblokland/TYPETR-Bitcount)
 
@@ -1084,37 +1093,34 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 ========================================
 
 Used by:
-  @radix-ui/number@1.1.3
-  @radix-ui/primitive@1.2.0
-  @radix-ui/react-arrow@1.1.17
-  @radix-ui/react-collection@1.2.0
-  @radix-ui/react-compose-refs@1.1.5
-  @radix-ui/react-context@1.3.0
-  @radix-ui/react-direction@1.2.0
-  @radix-ui/react-dismissable-layer@1.2.1
-  @radix-ui/react-dropdown-menu@2.2.1
-  @radix-ui/react-focus-guards@1.2.0
-  @radix-ui/react-focus-scope@1.3.1
-  @radix-ui/react-id@1.1.4
-  @radix-ui/react-menu@2.2.1
-  @radix-ui/react-popper@1.4.0
-  @radix-ui/react-portal@1.2.0
-  @radix-ui/react-presence@1.1.11
-  @radix-ui/react-primitive@2.2.0
-  @radix-ui/react-roving-focus@1.2.1
-  @radix-ui/react-scroll-area@1.4.0
-  @radix-ui/react-slot@1.5.0
-  @radix-ui/react-switch@1.4.1
-  @radix-ui/react-tooltip@1.4.1
-  @radix-ui/react-use-callback-ref@1.1.5
-  @radix-ui/react-use-controllable-state@1.3.0
-  @radix-ui/react-use-effect-event@0.0.5
-  @radix-ui/react-use-is-hydrated@0.1.3
-  @radix-ui/react-use-layout-effect@1.1.4
-  @radix-ui/react-use-rect@1.1.4
-  @radix-ui/react-use-size@1.1.5
-  @radix-ui/react-visually-hidden@1.2.13
-  @radix-ui/rect@1.1.3
+  @radix-ui/react-arrow@1.1.20
+  @radix-ui/react-collection@1.2.3
+  @radix-ui/react-compose-refs@1.1.7
+  @radix-ui/react-context@1.3.2
+  @radix-ui/react-direction@1.2.2
+  @radix-ui/react-dismissable-layer@1.2.4
+  @radix-ui/react-dropdown-menu@2.2.4
+  @radix-ui/react-focus-guards@1.2.2
+  @radix-ui/react-focus-scope@1.3.4
+  @radix-ui/react-id@1.1.6
+  @radix-ui/react-menu@2.2.4
+  @radix-ui/react-popper@1.4.3
+  @radix-ui/react-portal@1.2.3
+  @radix-ui/react-presence@1.1.13
+  @radix-ui/react-primitive@2.2.3
+  @radix-ui/react-roving-focus@1.2.4
+  @radix-ui/react-scroll-area@1.4.3
+  @radix-ui/react-slot@1.5.3
+  @radix-ui/react-switch@1.4.4
+  @radix-ui/react-tooltip@1.4.4
+  @radix-ui/react-use-callback-ref@1.1.7
+  @radix-ui/react-use-controllable-state@1.3.3
+  @radix-ui/react-use-effect-event@0.0.7
+  @radix-ui/react-use-is-hydrated@0.1.5
+  @radix-ui/react-use-layout-effect@1.1.6
+  @radix-ui/react-use-size@1.1.7
+  @radix-ui/react-visually-hidden@1.2.16
+  @radix-ui/utils@0.0.5
 
 MIT License
 
@@ -1141,7 +1147,7 @@ SOFTWARE.
 ========================================
 
 Used by:
-  @reduxjs/toolkit@2.12.0
+  @reduxjs/toolkit@2.16.0
 
 MIT License
 
@@ -1222,8 +1228,8 @@ SOFTWARE.
 ========================================
 
 Used by:
-  @tanstack/react-virtual@3.14.24
-  @tanstack/virtual-core@3.19.9
+  @tanstack/react-virtual@3.14.34
+  @tanstack/virtual-core@3.20.0
 
 MIT License
 
@@ -1459,13 +1465,13 @@ Creator: Person: Daniel Thompson-Yvetot
 
 Used by:
   @tauri-apps/api@2.12.4
-  tauri-build@2.7.2
-  tauri-codegen@2.7.1
-  tauri-macros@2.7.1
-  tauri-runtime-wry@2.12.1
-  tauri-runtime@2.12.1
-  tauri-utils@2.10.1
-  tauri@2.12.2
+  tauri-build@2.7.6
+  tauri-codegen@2.7.6
+  tauri-macros@2.7.6
+  tauri-runtime-wry@2.12.5
+  tauri-runtime@2.12.4
+  tauri-utils@2.10.4
+  tauri@2.12.7
 
 MIT License
 
@@ -1525,11 +1531,11 @@ Used by:
   @types/d3-interpolate@3.0.4
   @types/d3-path@3.1.1
   @types/d3-scale@4.0.9
-  @types/d3-shape@3.1.8
+  @types/d3-shape@3.2.0
   @types/d3-time@3.0.4
   @types/d3-timer@3.0.2
   @types/react-dom@19.3.0
-  @types/react@19.3.0
+  @types/react@19.3.3
   @types/use-sync-external-store@0.0.6
 
 MIT License
@@ -1560,6 +1566,7 @@ Used by:
   adler2@2.0.1
   allocator-api2@0.2.21
   anyhow@1.0.104
+  anyhow@1.0.105
   async-channel@2.5.0
   async-executor@1.14.0
   async-io@2.6.0
@@ -1611,8 +1618,11 @@ Used by:
   semver@1.0.28
   serde-untagged@0.1.9
   serde@1.0.229
+  serde@1.0.230
   serde_core@1.0.229
+  serde_core@1.0.230
   serde_derive@1.0.229
+  serde_derive@1.0.230
   serde_derive_internals@0.29.1
   serde_json@1.0.157
   serde_repr@0.1.21
@@ -1865,14 +1875,19 @@ Used by:
   once_cell_polyfill@1.70.2
   serde_spanned@0.6.9
   serde_spanned@1.1.2
+  serde_spanned@1.1.3
   toml@0.8.2
   toml@1.1.8+spec-1.1.0
+  toml@1.2.3+spec-1.1.0
   toml_datetime@1.1.2+spec-1.1.0
+  toml_datetime@1.1.3+spec-1.1.0
   toml_edit@0.19.15
   toml_edit@0.20.2
   toml_edit@0.25.17+spec-1.1.0
   toml_parser@1.1.5+spec-1.1.0
+  toml_parser@1.1.7+spec-1.1.0
   toml_writer@1.1.3+spec-1.1.0
+  toml_writer@1.2.0+spec-1.1.0
 
 Copyright (c) Individual contributors
 
@@ -1902,37 +1917,6 @@ Used by:
 MIT License
 
 Copyright (c) 2022 The Arboard contributors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-========================================
-
-Used by:
-  aria-hidden@1.2.6
-  react-remove-scroll@2.7.2
-  react-style-singleton@2.2.3
-  use-callback-ref@1.3.3
-  use-sidecar@1.1.3
-
-MIT License
-
-Copyright (c) 2017 Anton Korzunov
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -2054,7 +2038,7 @@ Used by:
   gio-sys@0.18.1
   gio-sys@0.22.9
   gio@0.18.4
-  gio@0.22.10
+  gio@0.22.11
   glib-macros@0.18.5
   glib-macros@0.22.9
   glib-sys@0.18.1
@@ -2404,12 +2388,12 @@ Used by:
   objc2-web-kit@0.3.2
   objc2@0.6.5
   realfft@3.5.0
-  saphyr-parser@0.3.3
+  saphyr-parser@0.3.4
   siphasher@1.0.3
   tauri-plugin-clipboard-manager@2.5.0
   tauri-plugin-dialog@2.8.4
   tauri-plugin-fs@2.7.1
-  tauri-plugin-opener@2.7.2
+  tauri-plugin-opener@2.7.3
   tauri-plugin-single-instance@2.5.5
   tauri-plugin-updater@2.14.1
   tauri-plugin@2.7.1
@@ -2567,15 +2551,14 @@ DEALINGS IN THE SOFTWARE.
 ========================================
 
 Used by:
-  cc@1.4.2
+  cc@1.14.0
   cc@1.8.0
   cfg-if@1.0.4
   cfg-if@1.0.5
-  filetime@0.2.29
-  find-msvc-tools@0.1.10
+  filetime@0.2.30
   find-msvc-tools@0.1.14
+  find-msvc-tools@0.1.18
   openssl-probe@0.2.1
-  pkg-config@0.3.33
   pkg-config@0.3.34
   socket2@0.6.5
   toml_datetime@0.6.3
@@ -2761,21 +2744,6 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ========================================
 
 Used by:
-  clsx@2.1.1
-
-MIT License
-
-Copyright (c) Luke Edwards <luke.edwards05@gmail.com> (lukeed.com)
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-========================================
-
-Used by:
   cmov@0.5.4
   hybrid-array@0.4.14
   hybrid-array@0.4.15
@@ -2866,7 +2834,7 @@ DEALINGS IN THE SOFTWARE.
 ========================================
 
 Used by:
-  cookie@0.18.3
+  cookie@0.18.4
 
 Copyright (c) 2017 Sergio Benitez
 Copyright (c) 2014 Alex Crichton
@@ -3716,7 +3684,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 ========================================
 
 Used by:
-  csstype@3.2.3
+  csstype@3.2.4
 
 Copyright (c) 2017-2018 Fredrik Nicol
 
@@ -3784,31 +3752,17 @@ DEALINGS IN THE SOFTWARE.
 ========================================
 
 Used by:
-  d3-array@3.2.4
+  d3-array@3.2.5
+  d3-color@3.1.1
+  d3-format@3.1.3
+  d3-interpolate@3.0.2
+  d3-scale@4.0.3
+  d3-shape@3.2.1
+  d3-time-format@4.1.1
+  d3-time@3.1.1
+  d3-timer@3.0.2
 
-Copyright 2010-2023 Mike Bostock
-
-Permission to use, copy, modify, and/or distribute this software for any purpose
-with or without fee is hereby granted, provided that the above copyright notice
-and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
-REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
-FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
-INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
-OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
-TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
-THIS SOFTWARE.
-
-========================================
-
-Used by:
-  d3-color@3.1.0
-  d3-shape@3.2.0
-  d3-time@3.1.0
-  victory-vendor@37.3.6
-
-Copyright 2010-2022 Mike Bostock
+Copyright 2010-2026 Mike Bostock
 
 Permission to use, copy, modify, and/or distribute this software for any purpose
 with or without fee is hereby granted, provided that the above copyright notice
@@ -3825,10 +3779,9 @@ THIS SOFTWARE.
 ========================================
 
 Used by:
-  d3-ease@3.0.1
-  victory-vendor@37.3.6
+  d3-ease@3.0.2
 
-Copyright 2010-2021 Mike Bostock
+Copyright 2010-2026 Mike Bostock
 Copyright 2001 Robert Penner
 All rights reserved.
 
@@ -3860,51 +3813,9 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ========================================
 
 Used by:
-  d3-format@3.1.2
+  d3-path@3.1.1
 
-Copyright 2010-2026 Mike Bostock
-
-Permission to use, copy, modify, and/or distribute this software for any purpose
-with or without fee is hereby granted, provided that the above copyright notice
-and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
-REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
-FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
-INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
-OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
-TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
-THIS SOFTWARE.
-
-========================================
-
-Used by:
-  d3-interpolate@3.0.1
-  d3-scale@4.0.2
-  d3-time-format@4.1.0
-  d3-timer@3.0.1
-  victory-vendor@37.3.6
-
-Copyright 2010-2021 Mike Bostock
-
-Permission to use, copy, modify, and/or distribute this software for any purpose
-with or without fee is hereby granted, provided that the above copyright notice
-and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
-REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
-FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
-INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
-OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
-TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
-THIS SOFTWARE.
-
-========================================
-
-Used by:
-  d3-path@3.1.0
-
-Copyright 2015-2022 Mike Bostock
+Copyright 2015-2026 Mike Bostock
 
 Permission to use, copy, modify, and/or distribute this software for any purpose
 with or without fee is hereby granted, provided that the above copyright notice
@@ -4834,6 +4745,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
   errno@0.3.14
+  errno@0.3.15
 
 Copyright (c) 2014 Chris Wong
 
@@ -4893,7 +4805,7 @@ DEALINGS IN THE SOFTWARE.
 ========================================
 
 Used by:
-  es-toolkit@1.50.0
+  es-toolkit@1.54.0
 
 MIT License
 
@@ -4916,6 +4828,51 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+========================================
+
+Used by:
+  es-toolkit@1.54.0
+
+es-toolkit
+
+Parts of the test suite and compatibility layer in es-toolkit/compat are
+derived from Lodash (https://github.com/lodash/lodash).
+
+Lodash copyright notice and MIT permission notice:
+
+Copyright OpenJS Foundation and other contributors <https://openjsf.org/>
+
+Based on Underscore.js, copyright Jeremy Ashkenas,
+DocumentCloud and Investigative Reporters & Editors <http://underscorejs.org/>
+
+This software consists of voluntary contributions made by many
+individuals. For exact contribution history, see the revision history
+available at https://github.com/lodash/lodash
+
+The following license applies to all parts of this software except as
+documented below:
+
+====
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ========================================
 
@@ -5184,7 +5141,7 @@ DEALINGS IN THE SOFTWARE.
 ========================================
 
 Used by:
-  flate2@1.1.9
+  flate2@1.1.11
 
 Copyright (c) 2014-2026 Alex Crichton
 
@@ -5697,6 +5654,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
   getrandom@0.4.3
+  getrandom@0.4.4
 
 Copyright (c) 2018-2026 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
@@ -6067,6 +6025,7 @@ Used by:
   hyper-rustls@0.27.9
   rustls-native-certs@0.8.4
   rustls@0.23.46
+  rustls@0.23.47
 
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
 
@@ -6150,7 +6109,7 @@ THE SOFTWARE.
 ========================================
 
 Used by:
-  ico@0.5.0
+  ico@0.6.0
 
 MIT License
 
@@ -6327,7 +6286,7 @@ DEALINGS IN THE SOFTWARE.
 ========================================
 
 Used by:
-  immer@11.1.16
+  immer@11.2.14
 
 MIT License
 
@@ -6466,7 +6425,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
   internmap@2.0.3
-  victory-vendor@37.3.6
+  victory-vendor@38.2.0
 
 Copyright 2021 Mike Bostock
 
@@ -6906,7 +6865,7 @@ DEALINGS IN THE SOFTWARE.
 ========================================
 
 Used by:
-  lucide-react@1.64.0
+  lucide-react@1.89.0
 
 ISC License
 
@@ -7013,6 +6972,7 @@ SOFTWARE.
 Used by:
   md-5@0.11.0
   sha2@0.11.1
+  sha2@0.11.3
 
 Copyright (c) 2016-2026 The RustCrypto Project Developers
 Copyright (c) 2016 Artyom Pavlov
@@ -7124,6 +7084,7 @@ THE SOFTWARE.
 
 Used by:
   miniz_oxide@0.8.9
+  miniz_oxide@0.9.1
 
 MIT License
 
@@ -7155,6 +7116,7 @@ SOFTWARE.
 
 Used by:
   miniz_oxide@0.8.9
+  miniz_oxide@0.9.1
 
 MIT License
 
@@ -7562,7 +7524,7 @@ DEALINGS IN THE SOFTWARE.
 ========================================
 
 Used by:
-  notify@8.2.1
+  notify@8.2.2
 
 Creative Commons CC0 1.0 Universal
 
@@ -8225,7 +8187,6 @@ SOFTWARE.
 ========================================
 
 Used by:
-  png@0.17.16
   png@0.18.1
 
 Copyright (c) 2015 nwin
@@ -8258,6 +8219,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
   postcard@1.1.3
+  postcard@1.2.0
 
 Copyright (c) 2019 Anthony James Munns
 
@@ -8511,7 +8473,7 @@ Used by:
   react-dom@19.3.1
   react@19.3.1
   scheduler@0.28.0
-  use-sync-external-store@1.6.0
+  use-sync-external-store@1.7.0
 
 MIT License
 
@@ -8565,7 +8527,7 @@ SOFTWARE.
 ========================================
 
 Used by:
-  react-redux@9.3.0
+  react-redux@9.3.1
   redux-thunk@3.1.0
   redux@5.0.1
 
@@ -8594,11 +8556,11 @@ SOFTWARE.
 ========================================
 
 Used by:
-  react-remove-scroll-bar@2.3.8
+  react-remove-scroll-bar@2.3.9
 
 MIT License
 
-Copyright (c) Anton Korzunov <thekashey@gmail.com>
+Copyright (c) 2025 Anton Korzunov <thekashey@gmail.com>
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -8621,7 +8583,37 @@ SOFTWARE.
 ========================================
 
 Used by:
-  recharts@3.10.1
+  react-remove-scroll@2.7.2
+  react-style-singleton@2.2.3
+  use-callback-ref@1.3.3
+  use-sidecar@1.1.3
+
+MIT License
+
+Copyright (c) 2017 Anton Korzunov
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+========================================
+
+Used by:
+  recharts@3.11.3
 
 The MIT License (MIT)
 
@@ -10205,7 +10197,7 @@ SOFTWARE.
 ========================================
 
 Used by:
-  simple-icons@16.36.0
+  simple-icons@16.41.0
 
 # CC0 1.0 Universal
 
@@ -10414,6 +10406,21 @@ SOFTWARE.
 ========================================
 
 Used by:
+  static_vcruntime@3.0.0
+
+MIT License
+
+Copyright (c) 2021 Chris Denton.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice (including the next paragraph) shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+========================================
+
+Used by:
   strsim@0.11.1
 
 The MIT License (MIT)
@@ -10506,7 +10513,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ========================================
 
 Used by:
-  swift-rs@1.0.8
+  swift-rs@1.0.9
 
 Copyright (c) 2023 The swift-rs Developers
 
@@ -10860,7 +10867,7 @@ SOFTWARE.
 ========================================
 
 Used by:
-  tauri-plugin-prevent-default@6.0.1
+  tauri-plugin-prevent-default@6.0.2
 
 MIT License
 
@@ -11231,9 +11238,9 @@ DEALINGS IN THE SOFTWARE.
 ========================================
 
 Used by:
-  tokio-util@0.7.19
+  tokio-util@0.7.20
   tokio@1.53.3
-  tokio@1.54.1
+  tokio@1.54.2
 
 MIT License
 
@@ -11471,7 +11478,7 @@ THE SOFTWARE.
 ========================================
 
 Used by:
-  tslib@2.8.1
+  tslib@2.9.1
 
 Copyright (c) Microsoft Corporation.
 
@@ -11667,7 +11674,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
   uuid@1.28.0
-  uuid@1.29.0
+  uuid@1.29.3
 
 Copyright (c) 2014 The Rust Project Developers
 Copyright (c) 2018 Ashley Mannix, Christopher Armstrong, Dylan DPC, Hunar Roop Kahlon
@@ -11780,7 +11787,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ========================================
 
 Used by:
-  victory-vendor@37.3.6
+  victory-vendor@38.2.0
 
 Copyright 2010-2016 Mike Bostock
 All rights reserved.
@@ -11836,7 +11843,79 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ========================================
 
 Used by:
-  victory-vendor@37.3.6
+  victory-vendor@38.2.0
+
+Copyright 2010-2021 Mike Bostock
+
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted, provided that the above copyright notice
+and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+
+========================================
+
+Used by:
+  victory-vendor@38.2.0
+
+Copyright 2010-2021 Mike Bostock
+Copyright 2001 Robert Penner
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+* Neither the name of the author nor the names of contributors may be used to
+  endorse or promote products derived from this software without specific prior
+  written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+========================================
+
+Used by:
+  victory-vendor@38.2.0
+
+Copyright 2010-2022 Mike Bostock
+
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted, provided that the above copyright notice
+and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+
+========================================
+
+Used by:
+  victory-vendor@38.2.0
 
 Copyright 2015-2021 Mike Bostock
 
@@ -11851,6 +11930,162 @@ INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
 OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
 TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
+
+========================================
+
+Used by:
+  victory-vendor@38.2.0
+
+The MIT License (MIT)
+
+Copyright (c) 2015-2026 Nearform.
+
+Copyright (c) 2016-2020 Alexey Svetliakov <https://github.com/asvetliakov>,
+snerks <https://github.com/snerks>, Krzysztof Cebula <https://github.com
+Havret>, Vitaliy Polyanskiy <https://github.com/alreadyExisted>, James Lismore
+<https://github.com/jlismore>, Stack Builders <https://github.com
+stackbuilders>, Esteban Ibarra <https://github.com/ibarrae>, Dominic Lee
+<https://github.com/dominictwlee>, Dave Vedder <https://github.com
+veddermatic>, Alec Flett <https://github.com/alecf> and potentially other
+DefinitelyTyped contributors.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+================================================================================
+Third-party software
+================================================================================
+
+`victory-vendor` bundles transpiled copies of the following libraries in
+`lib-vendor/` (used by the CommonJS build). Their licenses are reproduced
+below. The original license file for each library is also available at
+`lib-vendor/<library>/LICENSE`.
+
+--------------------------------------------------------------------------------
+d3-array (ISC), d3-color (ISC), d3-format (ISC), d3-interpolate (ISC),
+d3-path (ISC), d3-scale (ISC), d3-shape (ISC), d3-time (ISC),
+d3-time-format (ISC), d3-timer (ISC), internmap (ISC)
+--------------------------------------------------------------------------------
+
+Copyright 2010-2022 Mike Bostock
+Copyright 2010-2021 Mike Bostock
+Copyright 2015-2021 Mike Bostock
+Copyright 2021 Mike Bostock
+
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted, provided that the above copyright notice
+and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+
+--------------------------------------------------------------------------------
+d3-ease (BSD-3-Clause)
+--------------------------------------------------------------------------------
+
+Copyright 2010-2021 Mike Bostock
+Copyright 2001 Robert Penner
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+* Neither the name of the author nor the names of contributors may be used to
+  endorse or promote products derived from this software without specific prior
+  written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+--------------------------------------------------------------------------------
+d3-voronoi (BSD-3-Clause)
+--------------------------------------------------------------------------------
+
+Copyright 2010-2016 Mike Bostock
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+* Neither the name of the author nor the names of contributors may be used to
+  endorse or promote products derived from this software without specific prior
+  written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Copyright (C) 2010-2013 Raymond Hill
+https://github.com/gorhill/Javascript-Voronoi
+
+Licensed under The MIT License
+http://en.wikipedia.org/wiki/MIT_License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ========================================
 
@@ -12371,11 +12606,11 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
   zbus@5.19.0
-  zbus@6.2.0
+  zbus@6.6.0
   zbus_macros@5.19.0
-  zbus_macros@6.2.0
+  zbus_macros@6.6.0
   zbus_names@4.3.4
-  zbus_utils@6.1.0
+  zbus_utils@6.2.0
   zvariant@5.14.0
   zvariant_derive@5.14.0
 
@@ -12408,7 +12643,7 @@ DEALINGS IN THE SOFTWARE.
 ========================================
 
 Used by:
-  zcheapstr@1.1.0
+  zcheapstr@1.4.0
 
 Copyright (c) 2026 Zeeshan Ali Khan & zcheapstr contributors
 

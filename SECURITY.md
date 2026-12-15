@@ -2,12 +2,19 @@
 
 ## Reporting a vulnerability
 
-**[Report a vulnerability privately on GitHub](https://github.com/antiburn/antiburn/security/advisories/new).**
-Do not open a public issue. For other bugs and feature requests, see
-[Support](SUPPORT.md).
+Email [security@antiburn.com](mailto:security@antiburn.com) or use the
+[private GitHub form](https://github.com/antiburn/antiburn/security/advisories/new).
+Use either contact for Antiburn Cloud, Desktop, or the CLI. Do not open a
+public issue. For other bugs and feature requests, see [Support](SUPPORT.md).
 
-We will acknowledge your report promptly and keep you informed of progress.
-We will credit you in the release notes for the fix unless you prefer otherwise.
+Describe the impact and how to reproduce the problem with made-up data.
+Leave out credentials, real transcripts, and customer data.
+
+- For Antiburn Cloud, include the affected host, the action you took, and
+  when it happened, with the time zone.
+- For Desktop or the CLI, include the client version and operating system.
+
+Do not run scanners against any Antiburn service.
 
 ## Scope
 
@@ -45,13 +52,22 @@ what Antiburn stores and sends.
 
 ## Supported versions
 
-Security fixes target the latest release. We publish fixes in new releases
-instead of replacing files under an existing tag.
+We fix Antiburn Cloud issues in the hosted service. Desktop and CLI security
+fixes target the latest release. We publish fixes in new releases instead of
+replacing files under an existing tag.
 
 ## What happens after you report
 
-Our [security release guide](docs/runbooks/security-releases.md) explains how
-we review reports, prepare fixes privately, and publish releases and advisories.
+We aim to acknowledge your report within two business days and keep you
+informed of progress. Tell us if you prefer anonymity or no credit.
+
+For Cloud, the Cloud maintainers review your report privately and let you
+know when they deploy a fix. If we publish a notice about the fix, we will
+credit you there unless you prefer otherwise.
+
+For Desktop and the CLI, we credit you in the release notes and advisory
+unless you prefer otherwise. Our [security release guide](docs/runbooks/security-releases.md)
+explains how we prepare fixes privately and publish releases and advisories.
 We also document how we:
 
 - [Respond to a compromised release or signing key](docs/runbooks/compromised-release.md).

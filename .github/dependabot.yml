@@ -11,17 +11,18 @@ updates:
     open-pull-requests-limit: 5
     groups:
       pnpm:
-        patterns:
-          - "*"
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      pnpm-security:
+        applies-to: security-updates
+        patterns: ["*"]
 
   - package-ecosystem: "cargo"
     directories:
-      - "/crates/antiburn-local"
-      - "/crates/antiburn-checks"
+      - "/crates/*"
+      - "/apps/cli"
       - "/apps/desktop/src-tauri"
-      - "/apps/desktop/src-tauri/crates/nudge"
-      - "/apps/desktop/src-tauri/crates/main-window"
-      - "/apps/desktop/src-tauri/crates/sound"
+      - "/apps/desktop/src-tauri/crates/*"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -30,8 +31,11 @@ updates:
     open-pull-requests-limit: 5
     groups:
       cargo:
-        patterns:
-          - "*"
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      cargo-security:
+        applies-to: security-updates
+        patterns: ["*"]
     ignore:
       # `libsqlite3-sys` sets `links = "sqlite3"`, so a dependency graph may
       # contain exactly one version of it — a resolution rule that binds our
@@ -43,3 +47,19 @@ updates:
       # dependency in crates/antiburn-local/Cargo.toml.
       - dependency-name: "rusqlite"
       - dependency-name: "libsqlite3-sys"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Australia/Melbourne"
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      actions-security:
+        applies-to: security-updates
+        patterns: ["*"]

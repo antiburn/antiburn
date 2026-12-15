@@ -1,7 +1,10 @@
 # Support
 
-**[Report security vulnerabilities privately](SECURITY.md).** Do not open a
-public issue for a security problem.
+[Report security problems privately](SECURITY.md#reporting-a-vulnerability)
+for Cloud, Desktop, or the CLI.
+Do not open a public issue or run scanners against Antiburn services.
+
+## Product support
 
 Check the [support matrix](docs/support.md) for supported agents and platforms,
 data locations, network activity, and known limits. For details on what
@@ -17,4 +20,5 @@ names, and private file paths.
 - [Request a feature](https://github.com/antiburn/antiburn/issues/new?template=feature_request.yml).
   Describe one problem you want Antiburn to solve.
 
-We do not offer private product support or guarantee a response time.
+We do not offer private product support or guarantee a response time for
+public issues.

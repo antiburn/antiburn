@@ -10,15 +10,6 @@ const GENERATED_START = "----- BEGIN GENERATED DEPENDENCY NOTICES -----";
 const GENERATED_END = "----- END GENERATED DEPENDENCY NOTICES -----";
 const LEGAL_FILE = /^(licen[cs]e|copying|notice|copyright)(?:[._-].*)?$/i;
 const VENDORED_RUST_CRATES = new Set(["tray-icon", "libsqlite3-sys"]);
-const FRONTEND_LICENSE_OVERRIDES = new Map([
-  [
-    "react-remove-scroll-bar@2.3.8",
-    resolve(
-      ROOT,
-      "scripts/third-party-license-overrides/react-remove-scroll-bar-2.3.8.txt",
-    ),
-  ],
-]);
 
 const ALLOWED_FRONTEND_LICENSES = new Set([
   "0BSD",
@@ -28,6 +19,7 @@ const ALLOWED_FRONTEND_LICENSES = new Set([
   "ISC",
   "MIT",
   "MIT AND ISC",
+  "MIT AND ISC AND BSD-3-Clause",
   "MIT OR Apache-2.0",
   "OFL-1.1",
 ]);
@@ -111,10 +103,7 @@ function collectLegalTexts(directory, depth = 0) {
 }
 
 export function frontendLegalTexts(key, paths) {
-  const override = FRONTEND_LICENSE_OVERRIDES.get(key);
-  const texts = override
-    ? [normalizeLegalText(readFileSync(override, "utf8"))]
-    : paths.flatMap((path) => collectLegalTexts(path));
+  const texts = paths.flatMap((path) => collectLegalTexts(path));
   const unique = [...new Set(texts)].sort(compareText);
   if (unique.length === 0) {
     throw new Error(`${key} has no distributable frontend license text`);

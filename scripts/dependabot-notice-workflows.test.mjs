@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { posix } from "node:path";
 import test from "node:test";
 import { parse } from "yaml";
 
@@ -72,11 +74,24 @@ test("notice generation runs only for same-repository Dependabot pull requests",
   assert.equal(job.permissions, undefined);
 });
 
-test("Dependabot checks the Burn Check validator Cargo workspace", () => {
+test("Dependabot covers each maintained Rust lockfile", () => {
   const cargo = dependabot.updates.find(
     (update) => update["package-ecosystem"] === "cargo",
   );
-  assert.ok(cargo.directories.includes("/crates/antiburn-checks"));
+  const files = execFileSync(
+    "git",
+    ["ls-files", "-z", "--", "*Cargo.lock", ":!**/vendor/**", ":!**/tests/**"],
+    { cwd: new URL("../", import.meta.url), encoding: "utf8" },
+  );
+  for (const file of files.split("\0").filter(Boolean)) {
+    const root = posix.dirname(`/${file}`);
+    assert.equal(
+      cargo.directories.filter((pattern) => posix.matchesGlob(root, pattern))
+        .length,
+      1,
+      `Expected one Dependabot entry for ${root}`,
+    );
+  }
 });
 
 test("generation fetches each Rust notice workspace before generating notices", () => {

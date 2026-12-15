@@ -483,15 +483,10 @@ test("routes frontend, Node manifest, and license inputs", () => {
     assert.equal(outputs.run_desktop, "false", file);
   }
 
-  for (const file of [
-    "scripts/third-party-notices.mjs",
-    "scripts/third-party-license-overrides/react-remove-scroll-bar-2.3.8.txt",
-  ]) {
-    const outputs = plan("ready", [file]);
-    assert.equal(outputs.run_licenses, "true", file);
-    assert.equal(outputs.run_frontend, "false", file);
-    assert.equal(outputs.run_desktop, "false", file);
-  }
+  const notices = plan("ready", ["scripts/third-party-notices.mjs"]);
+  assert.equal(notices.run_licenses, "true");
+  assert.equal(notices.run_frontend, "false");
+  assert.equal(notices.run_desktop, "false");
 });
 
 test("routes the root legal files to the frontend and the shell", () => {
