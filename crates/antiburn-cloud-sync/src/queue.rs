@@ -93,18 +93,7 @@ impl fmt::Display for QueueError {
 impl std::error::Error for QueueError {}
 
 impl From<rusqlite::Error> for QueueError {
-    #[track_caller]
-    fn from(_error: rusqlite::Error) -> Self {
-        #[cfg(all(windows, debug_assertions))]
-        {
-            // SQLite error text can contain paths or session data.
-            let code = _error.sqlite_error().map(|error| error.extended_code);
-            eprintln!(
-                "Cloud queue SQLite failure at line {}: kind={:?}, code={code:?}",
-                std::panic::Location::caller().line(),
-                std::mem::discriminant(&_error),
-            );
-        }
+    fn from(_: rusqlite::Error) -> Self {
         Self::Unavailable
     }
 }
@@ -730,11 +719,7 @@ impl Queue {
                          json_extract(CAST(selection AS TEXT), '$.activity_key')
                      ) WHERE state = 'accepted';",
                 )?;
-                policy::migrate(connection).map_err(|_error| {
-                    #[cfg(all(windows, debug_assertions))]
-                    eprintln!("Cloud queue policy migration failed: {_error:?}");
-                    QueueError::Unavailable
-                })?;
+                policy::migrate(connection).map_err(|_| QueueError::Unavailable)?;
                 observations::migrate(connection)?;
                 Ok(())
             })
@@ -1683,15 +1668,7 @@ fn open(queue: &Queue) -> rusqlite::Result<QueueConnection> {
         } else {
             QueueDatabaseAccess::pin(path)
         }
-        .map_err(|_error| {
-            #[cfg(debug_assertions)]
-            eprintln!(
-                "Cloud queue pin failed: kind={:?}, code={:?}",
-                _error.kind(),
-                _error.raw_os_error()
-            );
-            rusqlite::Error::InvalidPath(path.to_path_buf())
-        })?
+        .map_err(|_| rusqlite::Error::InvalidPath(path.to_path_buf()))?
     };
     let connection = if queue.desktop {
         Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?

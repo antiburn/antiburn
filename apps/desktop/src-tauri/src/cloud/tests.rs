@@ -8,9 +8,16 @@ use std::sync::{Arc, atomic::AtomicBool};
 #[path = "tests/refresh_tests.rs"]
 mod refresh_tests;
 
-/// Create the existing store that the Desktop queue requires. On Windows,
-/// set the owner of both objects instead of relying on the runner's defaults.
+/// Create the existing store that the Desktop queue requires.
 pub(super) fn desktop_profile(temp: &tempfile::TempDir) -> std::path::PathBuf {
+    desktop_profile_with(temp, |_| {})
+}
+
+/// Seed legacy tables before SQLite starts using the private WAL files.
+pub(super) fn desktop_profile_with(
+    temp: &tempfile::TempDir,
+    seed: impl FnOnce(&std::path::Path),
+) -> std::path::PathBuf {
     let root = super::file_sources::provider_test_path(temp.path());
     let profile = root.join("desktop");
     let database = crate::store::database_path(&profile);
@@ -20,12 +27,23 @@ pub(super) fn desktop_profile(temp: &tempfile::TempDir) -> std::path::PathBuf {
         let directory = PrivateDirectory::open(&profile).unwrap();
         let name = database.file_name().unwrap().to_str().unwrap();
         directory.file(name, true).unwrap();
+        seed(&database);
+        // SQLite can delete an empty database's WAL. Write the header first,
+        // then give both sidecars the same owner and ACL as the database.
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute_batch("PRAGMA journal_mode = WAL;")
+            .unwrap();
+        for suffix in ["-wal", "-shm"] {
+            directory.file(&format!("{name}{suffix}"), true).unwrap();
+        }
         QueueDatabaseAccess::pin_desktop(&database).expect("verify the Windows queue fixture");
     }
     #[cfg(not(windows))]
     {
         std::fs::create_dir(&profile).unwrap();
-        std::fs::File::create(database).unwrap();
+        std::fs::File::create(&database).unwrap();
+        seed(&database);
     }
     profile
 }
