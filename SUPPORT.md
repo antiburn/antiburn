@@ -1,10 +1,10 @@
 # Support
 
-Report security problems privately by email at
-[security@antiburn.com](mailto:security@antiburn.com) or through the
-[private GitHub form](https://github.com/antiburn/antiburn/security/advisories/new).
-See [what to include for Cloud, Desktop, or the CLI](SECURITY.md).
+[Report security problems privately](SECURITY.md#reporting-a-vulnerability)
+for Cloud, Desktop, or the CLI.
 Do not open a public issue or run scanners against Antiburn services.
+
+## Product support
 
 Check the [support matrix](docs/support.md) for supported agents and platforms,
 data locations, network activity, and known limits. For details on what
@@ -20,4 +20,5 @@ names, and private file paths.
 - [Request a feature](https://github.com/antiburn/antiburn/issues/new?template=feature_request.yml).
   Describe one problem you want Antiburn to solve.
 
-We do not offer private product support or guarantee a response time.
+We do not offer private product support or guarantee a response time for
+public issues.

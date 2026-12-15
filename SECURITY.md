@@ -16,9 +16,6 @@ Leave out credentials, real transcripts, and customer data.
 
 Do not run scanners against any Antiburn service.
 
-We will acknowledge your report promptly and keep you informed of progress.
-We will credit you in the release notes for the fix unless you prefer otherwise.
-
 ## Scope
 
 Please report any of these problems:
@@ -61,8 +58,16 @@ replacing files under an existing tag.
 
 ## What happens after you report
 
-Our [security release guide](docs/runbooks/security-releases.md) explains how
-we review client reports, prepare fixes privately, and publish releases and advisories.
+We aim to acknowledge your report within two business days and keep you
+informed of progress. Tell us if you prefer anonymity or no credit.
+
+For Cloud, the Cloud maintainers review your report privately and let you
+know when they deploy a fix. If we publish a notice about the fix, we will
+credit you there unless you prefer otherwise.
+
+For Desktop and the CLI, we credit you in the release notes and advisory
+unless you prefer otherwise. Our [security release guide](docs/runbooks/security-releases.md)
+explains how we prepare fixes privately and publish releases and advisories.
 We also document how we:
 
 - [Respond to a compromised release or signing key](docs/runbooks/compromised-release.md).

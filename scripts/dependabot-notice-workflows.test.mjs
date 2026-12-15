@@ -83,11 +83,15 @@ test("Dependabot covers each maintained Rust lockfile", () => {
     ["ls-files", "-z", "--", "*Cargo.lock", ":!**/vendor/**", ":!**/tests/**"],
     { cwd: new URL("../", import.meta.url), encoding: "utf8" },
   );
-  const roots = files
-    .split("\0")
-    .filter(Boolean)
-    .map((file) => posix.dirname(`/${file}`));
-  assert.deepEqual(cargo.directories.toSorted(), roots.toSorted());
+  for (const file of files.split("\0").filter(Boolean)) {
+    const root = posix.dirname(`/${file}`);
+    assert.equal(
+      cargo.directories.filter((pattern) => posix.matchesGlob(root, pattern))
+        .length,
+      1,
+      `Expected one Dependabot entry for ${root}`,
+    );
+  }
 });
 
 test("generation fetches each Rust notice workspace before generating notices", () => {

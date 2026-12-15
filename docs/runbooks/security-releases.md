@@ -9,16 +9,19 @@ not the runbook — start at
 
 ## Receiving a report
 
-Reports arrive by email or through the private GitHub form. Keep reports
-private. Send Cloud service reports to the Cloud maintainers. For client
-reports, use a private GitHub security advisory to coordinate the fix.
+Keep reports private. Acknowledge each report within two business days,
+even if you are still investigating. Ask how the reporter wants credit.
 
-1. **Acknowledge within a day**, even if the answer is "we are still reading
-   it". A reporter who hears nothing assumes nothing is happening and starts
-   thinking about disclosure.
-2. **Reproduce it**, and say whether you could. A report you cannot reproduce is
-   not a report you can dismiss — ask for the missing detail.
-3. **Decide the severity in terms of this application.** Compare the report
+Send Cloud reports and credit preferences privately to the Cloud maintainers.
+They update the reporter on progress, confirm when they deploy a fix, and
+honor the reporter's credit preferences in any public notice.
+
+For Desktop and CLI reports, coordinate the fix in a private GitHub security
+advisory.
+
+1. Try to reproduce the problem. Tell the reporter what you found and ask for
+   any missing details.
+2. **Decide the severity in terms of this application.** Compare the report
    with [expected network activity](../../SECURITY.md#expected-network-activity).
    Check for:
    - uploads without approval or to the wrong workspace;
@@ -58,16 +61,17 @@ or while analytics is off.
 
 Follow the [release guide](release.md).
 
-1. **Version.** A patch bump on the supported line. Security fixes target the
-   latest release, as `SECURITY.md` states — antiburn does not maintain
-   long-term branches, so "backporting" means telling people to move to the
-   current version.
-2. **Notes.** Say what the fault allowed, in the reader's terms, and what to do.
-   Credit the reporter by name unless they asked otherwise. Include the advisory
-   identifier once it exists. Do not include the exploit.
-3. **Public review and merge.** Use the required pull request and review
-   process to merge the fix and release metadata to `main`. Keep the report
-   and exploit details private.
+1. **Version.** Bump the patch version of the latest Desktop and CLI release.
+2. **Notes.** Use a neutral entry such as "This update fixes a bug" in
+   `CHANGELOG.md`. The workflow copies it into the release notes and updater
+   metadata. Draft the full notes privately. Explain the impact and what
+   users should do. Omit exploit details.
+3. **Public review and merge.** Before opening the public pull request,
+   confirm that reviewers and a maintainer who can tag and publish are
+   available, CI and signing are operational, and the team can stay through
+   publication. Wait if any of these conditions are missing. Keep the pull
+   request description and commit messages neutral. Use the required review
+   process and confirm readiness again before merging to `main`.
 4. **Build.** Push an annotated release tag for the merged commit. Before
    signing, the release workflow waits for successful `main` push CI on that
    exact commit. Pull request CI cannot replace it.
@@ -77,14 +81,19 @@ Follow the [release guide](release.md).
 
 ## Publishing the advisory
 
-Publish the GitHub advisory once the release is out, not before. It should
-carry:
+Verify that users can download the signed release before publishing the
+GitHub advisory. Include:
 
 - affected versions and the fixed version;
 - what an affected reader is exposed to, stated plainly;
 - how to tell whether they are affected, if that is knowable;
 - the fix — normally "update to X.Y.Z";
 - credit for the reporter unless they asked to remain anonymous or declined credit.
+
+Add the full notes and advisory ID to the GitHub release description and,
+through a follow-up pull request, to `CHANGELOG.md`. Credit the reporter
+unless they asked otherwise. Leave the published tag and files, including
+`latest.json`, unchanged.
 
 Then, if the fault reached a shipped release, mention it in the following
 release's notes as well. Readers who skipped a version still need to know.

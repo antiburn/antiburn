@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process"
 import { EventEmitter } from "node:events"
 import { createRequire } from "node:module"
 import path from "node:path"
@@ -6,7 +7,10 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const mocks = vi.hoisted(() => ({ spawn: vi.fn(), spawnSync: vi.fn() }))
-vi.mock("node:child_process", () => ({ ...mocks, default: mocks }))
+vi.mock(import("node:child_process"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  ...mocks,
+}))
 
 const launcher = pathToFileURL(
   path.resolve(
@@ -15,8 +19,6 @@ const launcher = pathToFileURL(
   ),
 )
 const require = createRequire(launcher)
-const compilerPackage = require.resolve("typescript-native/package.json")
-const compiler = path.resolve(path.dirname(compilerPackage), require(compilerPackage).bin.tsc)
 const playwright = require.resolve("@playwright/test/cli")
 const originalArgv = process.argv
 const originalExitCode = process.exitCode
@@ -53,9 +55,15 @@ describe("interface-scale visual test launcher", () => {
     }
     expect(mocks.spawnSync).toHaveBeenCalledExactlyOnceWith(
       process.execPath,
-      [compiler, "--project", "tests/visual/tsconfig.json"],
+      [expect.any(String), "--project", "tests/visual/tsconfig.json"],
       options,
     )
+    // The visual tests need TypeScript 7, not the app's TypeScript 6 compiler.
+    const [compiler] = mocks.spawnSync.mock.calls[0]![1]
+    expect(path.isAbsolute(compiler)).toBe(true)
+    expect(
+      execFileSync(process.execPath, [compiler, "--version"], { encoding: "utf8" }),
+    ).toMatch(/^Version 7\./)
     expect(mocks.spawn).toHaveBeenCalledExactlyOnceWith(
       process.execPath,
       [playwright, "test", "--config", "playwright.config.ts"],

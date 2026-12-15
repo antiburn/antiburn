@@ -19,20 +19,10 @@ updates:
 
   - package-ecosystem: "cargo"
     directories:
-      - "/crates/antiburn-local"
-      - "/crates/antiburn-checks"
-      - "/crates/antiburn-checks-store"
-      - "/crates/antiburn-cli-runtime"
-      - "/crates/antiburn-cloud-capture"
-      - "/crates/antiburn-cloud-sync"
+      - "/crates/*"
       - "/apps/cli"
       - "/apps/desktop/src-tauri"
-      - "/apps/desktop/src-tauri/crates/anchored-window"
-      - "/apps/desktop/src-tauri/crates/hud"
-      - "/apps/desktop/src-tauri/crates/nudge"
-      - "/apps/desktop/src-tauri/crates/main-window"
-      - "/apps/desktop/src-tauri/crates/sound"
-      - "/apps/desktop/src-tauri/crates/trace"
+      - "/apps/desktop/src-tauri/crates/*"
     schedule:
       interval: "weekly"
       day: "monday"
