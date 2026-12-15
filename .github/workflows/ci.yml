@@ -473,6 +473,13 @@ jobs:
         shell: bash
         run: bash scripts/test-windows-device-reads.sh
 
+      - name: Check OpenCode replay with workspace capture enabled
+        if: matrix.part.name == 'shell'
+        working-directory: apps/desktop/src-tauri
+        run: >-
+          cargo nextest run --locked --features cloud --lib --no-tests=fail
+          -E 'test(/^analysis::opencode_v2_tests::/)'
+
       - name: Check workspace onboarding and folder approval
         if: matrix.part.name == 'shell'
         working-directory: apps/desktop/src-tauri

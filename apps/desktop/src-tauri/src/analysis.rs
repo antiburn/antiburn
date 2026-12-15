@@ -473,7 +473,7 @@ pub struct SessionAnalysis {
 
 /// Keep the original summary fields readable by older Desktop builds.
 /// Turn rows omit the text weights and request context used to allocate prices.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize)]
 struct PublishedSource {
     #[serde(flatten)]
     summary: SessionSummary,
@@ -2982,21 +2982,24 @@ fn replay_sources(
     BTreeMap<String, SessionSummary>,
     BTreeMap<String, SessionMetrics>,
 )> {
-    let sources: BTreeMap<String, PublishedSource> =
-        serde_json::from_str(record.source_summaries_json.as_deref()?).ok()?;
-    let mut summaries = BTreeMap::new();
-    let mut prices = Vec::new();
-    for (id, source) in sources {
-        if let Some(pricing) = source.pricing {
-            prices.push((id.clone(), pricing.into_iter().collect()));
-        }
-        summaries.insert(id, source.summary);
+    // Workspace capture enables serde_json's arbitrary_precision. Serde's
+    // flatten buffer cannot decode decimal costs in that mode. Read each
+    // projection directly from the same JSON so old publications still work.
+    #[derive(serde::Deserialize)]
+    struct SourcePrices {
+        pricing: Option<BTreeMap<String, ModelTokens>>,
     }
+    let json = record.source_summaries_json.as_deref()?;
+    let summaries: BTreeMap<String, SessionSummary> = serde_json::from_str(json).ok()?;
+    let prices: BTreeMap<String, SourcePrices> = serde_json::from_str(json).ok()?;
     let mut metrics = metrics_by_source_with_summaries(agent, session_id, rows, &summaries);
-    for (id, pricing) in prices {
+    for (id, source_prices) in prices {
+        let Some(pricing) = source_prices.pricing else {
+            continue;
+        };
         let source = metrics.get_mut(&id)?;
-        source.cost = price_breakdown(&pricing);
-        source.pricing_breakdown = pricing;
+        source.pricing_breakdown = pricing.into_iter().collect();
+        source.cost = price_breakdown(&source.pricing_breakdown);
     }
     Some((summaries, metrics))
 }
