@@ -50,7 +50,9 @@ for client work.
    sessions with people who have access there.
 3. Review the subfolders under each parent. A subfolder can use the parent's
    workspace, use a different workspace, or stay local.
-4. During setup, select **Start syncing** to approve all your choices.
+4. During setup, workspace changes update the draft immediately. Subfolders
+   follow their parent unless they have a separate workspace choice.
+   Select **Start syncing** to approve your reviewed choices.
    In Settings, confirm each folder or workspace change in its dialog.
 
 Installing or upgrading Antiburn, joining a workspace, and granting file

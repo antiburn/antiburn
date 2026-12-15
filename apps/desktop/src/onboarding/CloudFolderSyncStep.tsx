@@ -1022,7 +1022,7 @@ export function CloudFolderSyncStep({
       document
         .getElementById(rowId(row.folder.id))
         ?.querySelector<HTMLElement>(".folder-sync-picker") ?? null
-    if (settings || (row.assignment === "inherited" && parent)) {
+    if (settings) {
       setPending({
         kind: "workspace",
         folder: row.folder,

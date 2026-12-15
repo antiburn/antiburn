@@ -36,7 +36,7 @@ async function chooseWorkspace(page: Page, folder: string, label: "Personal" | "
 async function addStudioWithWorkspaceOverride(page: Page) {
   await page.getByRole("button", { name: "Add Studio", exact: true }).click()
   await chooseWorkspace(page, "Brand", "Studio Team")
-  await page.getByRole("button", { name: "Use Studio Team" }).click()
+  await expect(workspace(page, "Brand")).toHaveAccessibleName(/Studio Team/)
 }
 
 async function capture(page: Page, testInfo: TestInfo, name: string) {
@@ -227,14 +227,16 @@ test("keeps child removal reversible and confirms an all-or-nothing parent remov
   await pickFolder(page, "/Users/fixture/Studio/Campaigns")
   await expect(removeCampaigns).toBeVisible()
 
+  const dimensions = () =>
+    workspace(page, "Brand").evaluate((picker) => [
+      picker.closest(".folder-sync-row")!.getBoundingClientRect().height,
+      picker.getBoundingClientRect().height,
+    ])
+  const before = await dimensions()
   await chooseWorkspace(page, "Brand", "Personal")
-  const workspaceDialog = page.getByRole("dialog", { name: /Change Brand/ })
-  await expect(workspaceDialog).toContainText("Personal")
-  await expect(workspaceDialog).toContainText("Studio")
-  await workspaceDialog.getByRole("button", { name: "Cancel" }).click()
-  await expect(workspace(page, "Brand")).toHaveAccessibleName(/Studio Team/)
-  await chooseWorkspace(page, "Brand", "Personal")
-  await workspaceDialog.getByRole("button", { name: "Use Personal" }).click()
+  await expect(page.getByRole("dialog")).toHaveCount(0)
+  expect(await dimensions()).toEqual(before)
+  await expect(workspace(page, "Brand")).toHaveAccessibleName(/Personal/)
 
   await removeStudio.click()
   const removal = page.getByRole("dialog", { name: "Remove Studio?" })
@@ -258,7 +260,7 @@ test("keeps child removal reversible and confirms an all-or-nothing parent remov
 
   await openFolders(page, "removal")
   await chooseWorkspace(page, "Brand", "Personal")
-  await workspaceDialog.getByRole("button", { name: "Use Personal" }).click()
+  await expect(workspace(page, "Brand")).toHaveAccessibleName(/Personal/)
   await removeStudio.click()
   await removal.getByRole("button", { name: "Remove all" }).click()
   await expect(workspace(page, "Brand")).toHaveCount(0)

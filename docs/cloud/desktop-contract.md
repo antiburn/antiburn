@@ -408,7 +408,8 @@ to choose a project directory, or **Add** next to a suggestion. Choose Personal
 or an eligible Team. A suggestion, a workspace badge, or an operating system
 access grant gives no upload permission.
 
-In onboarding, **Start syncing** saves the reviewed selections, dated approvals,
+In onboarding, workspace changes update the draft and its inheriting subfolders
+without a dialog. **Start syncing** saves the reviewed selections, dated approvals,
 and account-bound confirmation in one transaction. A lost reply can restore
 that confirmation without another approval. **Back** returns to account setup
 and keeps the unapproved draft in memory for the current device grant. If
