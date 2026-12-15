@@ -1,60 +1,90 @@
-.sidebar-usage-limits:has(+ .promotion-launcher) {
-  padding-block-end: var(--space-md);
+.sidebar-usage-limits [data-usage-limits-trigger] {
+  min-block-size: calc(2 * var(--space-xl));
 }
 
-.sidebar-pin-usage-label {
-  max-inline-size: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  opacity: 0;
-  transition:
-    max-inline-size var(--duration-medium) ease-out,
-    opacity var(--duration-fast) ease-out;
+.promotion-launcher + .sidebar-usage-limits {
+  margin-block-start: var(--space-xs);
 }
 
-.sidebar-pin-usage:is(:hover, :focus-visible) .sidebar-pin-usage-label {
-  max-inline-size: 10rem;
+.sidebar-pin-usage {
+  position: relative;
+  isolation: isolate;
+  transition-property: none;
+}
+
+.sidebar-pin-usage::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  block-size: var(--main-window-nav-row-height);
+  margin-block: auto;
+  border-radius: inherit;
+  pointer-events: none;
+  transition-property: none;
+}
+
+.sidebar-usage-pin-toggle {
+  transition-property: background-color;
+}
+
+.sidebar-pin-usage:active,
+.sidebar-usage-pin-toggle:active {
   opacity: 1;
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .sidebar-pin-usage {
+  .promotion-launcher + .sidebar-usage-limits > .sidebar-pin-usage:hover::before {
+    background-color: var(--color-surface-hover);
+  }
+
+  .main-window-sidebar:not(:hover)
+    .sidebar-usage-limits:not(.promotion-launcher + .sidebar-usage-limits)
+    > .sidebar-pin-usage:not(:focus) {
     opacity: 0;
     pointer-events: none;
+  }
+
+  .sidebar-usage-limits:not(.promotion-launcher + .sidebar-usage-limits)
+    > .sidebar-pin-usage:not(:hover, :focus-visible)
+    > svg {
+    opacity: 0.4;
+  }
+
+  .sidebar-usage-limits:not(.promotion-launcher + .sidebar-usage-limits)
+    > .sidebar-pin-usage
+    > span {
+    max-inline-size: 10rem;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .sidebar-usage-limits:not(.promotion-launcher + .sidebar-usage-limits)
+    > .sidebar-pin-usage:not(:hover, :focus-visible)
+    > span {
+    max-inline-size: 0;
+    opacity: 0;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .promotion-launcher + .sidebar-usage-limits > .sidebar-pin-usage::before {
+    transition: background-color var(--duration-fast) ease-out;
+  }
+
+  .sidebar-usage-limits:not(.promotion-launcher + .sidebar-usage-limits)
+    > .sidebar-pin-usage:not(:focus),
+  .sidebar-usage-limits:not(.promotion-launcher + .sidebar-usage-limits)
+    > .sidebar-pin-usage:not(:focus-visible)
+    > svg {
     transition: opacity var(--duration-fast) ease-out;
   }
 
-  .main-window-sidebar:hover .sidebar-pin-usage,
-  .sidebar-pin-usage:focus {
-    opacity: 1;
-    pointer-events: auto;
-  }
-}
-
-.sidebar-pin-usage:focus,
-.sidebar-pin-usage:focus-visible > span,
-.sidebar-pin-usage:focus-visible .sidebar-pin-usage-label {
-  transition: none;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .sidebar-pin-usage,
-  .sidebar-pin-usage-label {
-    transition: none;
-  }
-}
-
-.sidebar-pin-usage > span {
-  opacity: 0.4;
-  transition: opacity var(--duration-fast) ease-out;
-}
-
-.sidebar-pin-usage:is(:hover, :focus-visible) > span {
-  opacity: 1;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .sidebar-pin-usage > span {
-    transition: none;
+  .sidebar-usage-limits:not(.promotion-launcher + .sidebar-usage-limits)
+    > .sidebar-pin-usage:not(:focus-visible)
+    > span {
+    transition:
+      max-inline-size var(--duration-medium) ease-out,
+      opacity var(--duration-fast) ease-out;
   }
 }
