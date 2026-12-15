@@ -203,8 +203,9 @@ fn materialize_sources(root: &Path, project: &Path, owner: &PolicyOwner) -> Vec<
 }
 
 fn seed_codex_child(sessions: &Path, project: &Path) {
-    let rollout = sessions.join(format!(
-        "2026/01/01/rollout-2026-01-01T00-00-00-{CODEX_CHILD_ID}.jsonl"
+    // Codex compares the stored path byte for byte with the directory walk.
+    let rollout = sessions.join("2026").join("01").join("01").join(format!(
+        "rollout-2026-01-01T00-00-00-{CODEX_CHILD_ID}.jsonl"
     ));
     let header = serde_json::json!({"type": "session_meta", "ordinal": 0, "payload": {
         "id": CODEX_CHILD_ID, "cwd": project, "cli_version": "0.169.1",
@@ -248,6 +249,7 @@ async fn scan_sources(
     let mut found = BTreeMap::new();
     for root in sources {
         let scope = root.source_scope_id.clone();
+        let kind = root.source_kind;
         let mut scan = sources::ProviderScan::new(root).unwrap();
         let mut checkpoint = queue.load_source_cursor(owner, &scope).await.unwrap();
         loop {
@@ -256,7 +258,7 @@ async fn scan_sources(
                     false
                 })
                 .unwrap();
-            assert!(!page.partial);
+            assert!(!page.partial, "incomplete scan for {kind:?}");
             let mut observations = Vec::new();
             for source in page.sources {
                 let fence = queue
