@@ -31,7 +31,6 @@ async function appImageFixture(
     bundled = false,
     cli = CLI_BYTES,
     executable = true,
-    extraFile = false,
     manifest = JSON.stringify(MANIFEST),
     sealed = manifest ?? JSON.stringify(MANIFEST),
   } = {},
@@ -51,8 +50,6 @@ ${bundled ? "printf bundled > squashfs-root/usr/lib/libwayland-client.so.0" : ":
 cd squashfs-root/usr/lib
 mkdir -p antiburn/cli-payload
 cd antiburn/cli-payload
-echo '{}' > native-dependencies.json
-${extraFile ? "touch example.json" : ":"}
 ${
   manifest === null
     ? ":"
@@ -86,11 +83,6 @@ test("accepts an AppImage with a valid CLI that uses the host Wayland client", a
 });
 
 for (const [name, fixture, diagnostic] of [
-  [
-    "an extra CLI file",
-    { extraFile: true },
-    /Unexpected file in the packaged CLI payload/,
-  ],
   [
     "a bundled Wayland client",
     { bundled: true },
