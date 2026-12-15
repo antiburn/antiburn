@@ -13,23 +13,31 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
 
 ### Added
 
-- Search your coding sessions across computers with a personal cloud
-  workspace. Choose a team workspace to share a project's history so a
-  teammate can find what you tried and which fix worked.
-- Open **Settings > Sessions**, sign in with GitHub, and choose which folders
-  to sync and where to send them. Sync uploads full sessions. You can keep
-  using Antiburn locally without an account. Upgrading does not turn on sync.
-- Search conversations from the bundled CLI with `antiburn search "invoice retry" --source cloud`.
+- Search sessions across your computers in a personal cloud workspace. Share
+  project sessions in a team workspace so teammates can see which fixes you tried.
+- On Windows, macOS, and Linux, sign in with GitHub in **Settings > Sessions**
+  and choose a workspace for each folder. Desktop uploads full sessions only
+  after you approve a folder. You can still work locally without an account.
+- Search conversation text with the bundled CLI. Keep Desktop running and
+  signed in, then try `antiburn search "invoice retry" --source cloud`.
+  On Windows, find the CLI in **Settings > CLI > Technical details**. Open
+  PowerShell in that folder and use `.\antiburn-cli.exe` instead of `antiburn`.
 
 ### Changed
 
-- Session cost estimates now account for model speed and long requests.
-  Antiburn includes offline prices and updates them automatically.
+- Session cost estimates now use the rates for your model's speed tier and
+  request length. Desktop and the CLI include offline prices. Desktop updates
+  prices automatically.
+- Burn Checks now explain which session details are missing when a check
+  cannot run.
 
 ### Fixed
 
-- OpenCode sessions keep their last saved analysis visible during a refresh.
-  Burn Checks explain when a session lacks the details needed to run a check.
+- Select **Done** to open Sessions without waiting for a scan to finish.
+  If a scan blocks folder approval during setup, Desktop retries automatically.
+- Desktop keeps the last OpenCode V2 analysis visible during a refresh.
+- Reopening an OpenCode V2 session now shows saved session and subagent
+  costs, including fractional amounts.
 
 ## [0.13.0] - 2026-12-02
 

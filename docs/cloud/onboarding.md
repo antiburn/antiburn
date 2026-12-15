@@ -1,78 +1,71 @@
 # Choose where to keep your sessions
 
-You can use Antiburn locally without an account. The local app is open source.
-Cloud workspaces use Antiburn's commercial, closed-source hosted service.
-Official Desktop releases support folder sync and CLI workspace reads on
-macOS, Windows, and Linux. Installing, upgrading, signing in, or joining a
-workspace does not approve any folders for upload.
+You can search and review sessions on your computer without an account.
+To access sessions across devices or share them with a team, choose which
+project folders to sync. **Signing in does not approve uploads.**
 
-| Goal | Choice |
-| --- | --- |
-| Search and review sessions on this computer without uploading them | **Use locally for now** on **Sync sessions to a workspace** |
-| Access a project's sessions in your own cloud workspace | **Set up Sync**, then **Personal** for that folder |
-| Share project sessions with people who have access in a team workspace | **Set up Sync**, then the team's workspace for that folder |
+The Antiburn desktop app and CLI are open source. Optional personal and team
+cloud workspaces use Antiburn's commercial, closed-source service. Official
+releases support sync and CLI workspace access on macOS, Windows, and Linux.
 
-You can mix these choices on one computer. If you already selected **Set up
-Sync**, use **Back** to return to the local option. In a local build without
-sync, select **Done** to open Sessions or **Learn more** for details.
+On **Sync sessions to a workspace**, choose one of these options:
+
+- **Use locally for now** opens Sessions without uploading sessions. You can
+  set up sync later in **Settings > Sessions**.
+- **Set up Sync** opens the sign-in screen. Use **Back** to return to the
+  local option before you approve any folders.
+
+If your build has no sync support, select **Done** to open Sessions.
 
 ## Sign in
 
-1. Select **Sign in with GitHub** in Desktop. In your browser, verify your
-   work email if prompted. You can accept a workspace invitation or skip it.
-2. Approve the device in your browser. Return to Desktop and wait for it to
-   confirm sign-in.
-3. Select **Continue to folders**. Desktop checks which workspaces can accept
-   uploads from your account.
-
-If the link expired or you denied access, start sign-in again. If you closed
-the browser while Desktop was waiting, select **Cancel sign-in** first.
-If Desktop cannot verify your personal workspace, select **Check again**.
-If the destination check fails, retry **Continue to folders** or sign in
-again if Desktop asks.
+1. Select **Sign in with GitHub** during setup or in **Settings > Sessions**.
+2. In your browser, verify your work email if prompted. Accept a workspace
+   invitation if you want to join that team now, or skip it.
+3. Check the account, device, and requested permissions. Approve the device,
+   then return to the desktop app and wait for it to confirm sign-in.
+4. To set up uploads, select **Continue to folders** during setup or
+   **Choose a folder** in Settings.
 
 To [read workspace sessions from the CLI](desktop-contract.md#read-sessions-from-the-cli),
-keep Desktop running and signed in. You can read sessions you have access
+keep the desktop app running and signed in. You can read sessions you have access
 to without approving any local folders for upload.
 
 ## Choose folders
 
-**Review what a session contains before you approve a folder.** A folder
-selects sessions. It does not limit which parts of a session get uploaded.
-The full session can include prompts, private thinking, tool calls and
-results, secrets, and file text from outside that folder. If one session
-matches approvals for two workspaces, both can receive the full session.
-Model-based Burn Checks have [separate network controls](../../apps/desktop/README.md#data-and-network-requests).
+**Folder approval covers the full session.** A folder determines which
+sessions to upload. It does not filter their contents. Sessions can include
+prompts, private thinking, tool calls and results, secrets, and text from
+files outside the folder. If a session matches approvals for two workspaces,
+both can receive the full session.
 
-1. Select **Add folder** to pick a project, or **Add** next to a suggestion.
-   You can pick an empty folder.
-2. Choose a workspace for each folder. Expand each parent and review its
-   subfolders. A subfolder can use the parent's workspace, use another
-   workspace, or stay local. Review new folder suggestions before adding them.
-3. On macOS, select **Resolve access** if Desktop needs permission. If macOS
-   denied access, open **System Settings > Privacy & Security > Files and
-   Folders**, allow access, then check again. You can skip that folder and
-   sync others.
-4. Select **Start syncing** to save and approve your choices. To revise them
-   before approval, use **Back**. Desktop keeps your draft if you return with
-   the same device access. If another window changed the saved choices,
-   select **Reload saved folders** and review them again.
+For example, you can sync `shop/` with your team, sync `notes/` to
+**Personal**, and keep `client/` local. If you paste client logs into a
+shop session, the team can see those logs. Use a separate local session
+for client work.
 
-For example, suppose `work/` contains `shop/`, `notes/`, and `client/`.
-Choose the shop team's workspace for `work/shop/`, **Personal** for
-`work/notes/`, and leave `work/client/` local. If you paste client logs
-into a shop session, those logs go with the shop session. Start a separate
-local session for client work.
+1. Pick a project folder. Use **Add folder** to browse or **Add** next to
+   a suggestion. You can choose an empty folder.
+2. Choose **Personal** for your own workspace or a team workspace to share
+   sessions with people who have access there.
+3. Review the subfolders under each parent. A subfolder can use the parent's
+   workspace, use a different workspace, or stay local.
+4. During setup, select **Start syncing** to approve all your choices.
+   In Settings, confirm each folder or workspace change in its dialog.
+
+Installing or upgrading Antiburn, joining a workspace, and granting file
+access do not approve folders. Model-based Burn Checks have
+[separate network controls](../../apps/desktop/README.md#data-and-network-requests).
 
 ### Check the history and worktrees included
 
-Each approval includes sessions with verified activity in the 30 days before
-approval or later. The cutoff stays fixed. A session that started a year ago
-and was active yesterday can upload in full, including the older messages.
+Antiburn includes sessions with activity it can verify in the 30 days before
+approval or any time after approval. The cutoff stays fixed. If you resumed
+a year-old session yesterday, Antiburn can upload all its messages.
 
 The number beside a folder counts local sessions active in the last 30 days.
 It changes over time and does not predict the upload total. A collapsed
-parent includes its descendants. Expand it to see its own count. Desktop
+parent includes its subfolders. Expand it to see its own count. Antiburn
 shows a minimum or no count if it cannot check every source.
 
 Approving a primary Git checkout can also include sessions from linked
@@ -83,24 +76,35 @@ checkout separately. See the [folder and repository rules](desktop-contract.md#p
 
 ## Finish setup and manage sync
 
-Select **Done** as soon as you see **Ready to continue**. Desktop can sync
-while it runs, even with Settings closed. You do not need to wait for uploads
-or the CLI check. If you close setup before **Done**, Desktop reopens the
-confirmation. If Sessions fails to open, select **Open Sessions** to retry.
-For a CLI problem, use **Repair** in **Settings > CLI**.
+When you see **Your folder choices are saved**, select **Done**. You can
+open Sessions before uploads or the CLI check finish. Sync continues while
+the desktop app runs, even with Settings closed.
 
 Open **Settings > Sessions** to manage sync:
 
-- **Check progress.** Look below the upload switch for sessions uploaded,
+- **Check progress.** Look below **Upload sessions** for sessions uploaded,
   sessions left, and remaining bytes when available. **Sync now** checks
   approved folders when sync is idle. [Sync progress](desktop-contract.md#sync-progress)
-  explains when Desktop can report **Up to date**.
-- **Pause uploads.** Turn off the upload switch for this device. The pause
-  survives a restart. It cannot undo a request that already started.
-- **Add or change a destination.** With a verified personal workspace, select
-  **Refresh workspaces** after joining a team. This updates the list without
-  changing any folder. Choose a destination and confirm the change. Moving
-  a folder starts a new 30-day cutoff. It does not move or delete sessions
-  already in the previous workspace.
-- **Renew approval.** Select **Sync folder** when a saved folder needs new
-  approval. Add and approve folders from earlier prerelease versions again.
+  explains when Antiburn can report **Up to date**.
+- **Pause uploads.** Turn off **Upload sessions** on this device. Uploads
+  stay paused after a restart. A request already in progress can finish.
+- **Change workspaces.** Choose a different workspace for the folder and
+  confirm the change. This starts a new 30-day cutoff. It does not move or
+  delete sessions in the previous workspace.
+- **Stop syncing a folder.** Select **Remove folder**. If prompted, choose
+  whether to keep syncing its subfolders or remove them all.
+
+## Troubleshooting
+
+| Problem | What to do |
+| --- | --- |
+| You verified your email in another browser. | Return to the original setup tab and select **Check verification**. |
+| You closed the browser, denied access, or the link expired. | If the app is still waiting, select **Cancel sign-in**. Select **Sign in with GitHub** again. Links expire after 10 minutes. |
+| Antiburn cannot verify your personal workspace. | Select **Check again**. If the workspace list fails to load during setup, retry **Continue to folders**. |
+| A team workspace is missing. | Accept the invitation in your browser. In **Settings > Sessions**, select **Refresh workspaces**. This updates the list without changing your folders. |
+| Antiburn needs more device permissions. | During setup, use **Back** until you can select **Use locally for now**. In **Settings > Sessions**, select **Update device access** and approve the request in your browser. |
+| macOS blocks a folder. | Select **Resolve access**. If macOS denied access, allow it in **System Settings > Privacy & Security > Files and Folders**, then check again. You can skip that folder and sync others. |
+| Another window changed your folders. | Select **Reload saved folders** and review the choices again. |
+| A saved folder needs approval again. | Select **Sync folder**. For folders from an earlier prerelease, add and approve them again. |
+| Sessions did not open after setup. | Select **Open Sessions** to retry. |
+| The CLI check reports a problem. | Open **Settings > CLI** and select **Repair**. |

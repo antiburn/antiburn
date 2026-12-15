@@ -1,14 +1,20 @@
 # Antiburn
 
-**See where your coding agents spend tokens. Find the session that explains why.**
+**See where your tokens went. Find what worked last time.**
 
-Antiburn shows your usage limits, estimates the cost of each session, and flags
-expensive choices like running a whole group of subagents on a premium model.
-The desktop app and CLI are free and open source. Start locally without an account.
+Antiburn tracks usage and estimates costs for Claude Code, Codex, Cursor,
+OpenCode, and other coding agents. Check your limits in the menu bar or
+system tray. When usage jumps, open the session to see what the agent ran
+and which tasks it handed to subagents.
+
+The **desktop app and CLI are free and open source**. Use them locally without
+an account. Antiburn also offers **cloud workspaces** as an optional commercial
+service. Search across your computers or share project history with your team.
 
 [Download Antiburn](https://github.com/antiburn/antiburn/releases/latest) ·
 [Install from the terminal](#install) ·
-[Set up a workspace](docs/cloud/onboarding.md)
+[Set up sync](docs/cloud/onboarding.md) ·
+[What's open source?](#whats-open-source)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/3369144d-61b0-4b94-8373-41f2541cba95" />
@@ -20,69 +26,10 @@ The desktop app and CLI are free and open source. Start locally without an accou
 [![Release](https://img.shields.io/github/v/release/antiburn/antiburn?filter=antiburn-v*)](https://github.com/antiburn/antiburn/releases/latest)
 [![CI](https://github.com/antiburn/antiburn/actions/workflows/ci.yml/badge.svg)](https://github.com/antiburn/antiburn/actions/workflows/ci.yml)
 
-## What used up my limit?
-
-Open Antiburn from the menu bar or system tray. Check how much of your
-provider limit remains, then open a session to see what happened.
-
-- **Trace a spike.** Follow the context chart to the turn where usage jumped.
-  See which model ran, which tools it called, and how much work it delegated.
-- **Compare costs.** See what the same token usage would cost at API rates,
-  even if you pay for a subscription. [Estimates](docs/pricing.md) work
-  offline. They are separate from your provider's bill.
-- **Find a change worth making.** Burn Checks point to the sessions and
-  settings behind repeated cache writes, long conversations, and unused tools.
-
-Antiburn reads sessions from Claude Code, Codex, Cursor, GitHub Copilot,
-Cline, OpenCode, Kiro, Amp, Antigravity, Devin (Windsurf), Pi, and Oh My Pi.
-[Support varies by agent](docs/support.md). An agent can support local analysis
-without supporting uploads or every check.
-
-## Why sign in?
-
-Say you fixed a flaky test last month. You remember the error but not which
-agent you used, which machine you were on, or what finally worked.
-
-With a **personal workspace**, you can search sessions you uploaded from
-different computers. Find the error in the original conversation and pick up
-where you left off.
-
-With a **team workspace**, a teammate can find that same investigation
-without asking you to reconstruct it. Search by repository or pull request
-when GitHub links are available. Open the session to see what the agent tried
-and which tests passed. Team owners and admins can also compare estimated
-costs across projects.
-
-### Choose what to upload
-
-1. Open **Settings > Sessions** in Antiburn and sign in with GitHub.
-2. Choose a project folder. Select **Personal** or a team you belong to.
-3. Review the folders and destinations before you confirm. Linked worktrees
-   and other checkouts with the same verified Git fetch origin can count too.
-
-Installing, upgrading, or signing in does not turn on uploads. Each approval
-covers eligible sessions with activity in the previous 30 days and new
-activity from then on. Antiburn uploads the **full session**, which can
-include prompts, code, tool output, and secrets. If a session matches two
-workspaces, both can receive the full session.
-
-[Set up sync and manage folders](docs/cloud/onboarding.md) ·
-[See what gets uploaded](docs/cloud/capture.md)
-
-### What's open source?
-
-This repository contains the MIT-licensed desktop app, local analysis engine,
-CLI, and client code that prepares and uploads sessions. You can build and
-use the local tools without signing in or running a server.
-
-Personal and team cloud workspaces are part of Antiburn's optional
-commercial service. The hosted dashboard and server are closed source.
-They are not included in this repository.
-
 ## Install
 
-Download the [latest release](https://github.com/antiburn/antiburn/releases/latest)
-or use a command below. The app includes the CLI.
+[Download Antiburn for macOS, Windows, or Linux](https://github.com/antiburn/antiburn/releases/latest).
+The app includes the CLI. To install from a terminal, use the command for your platform.
 
 **macOS 13 or later, Apple silicon or Intel**
 
@@ -90,9 +37,8 @@ or use a command below. The app includes the CLI.
 brew install --cask antiburn/tap/antiburn
 ```
 
-Switching to Homebrew? Quit Antiburn and move the existing
-`/Applications/antiburn.app` to the Trash first. Keep the app data folder
-to preserve your settings and local history.
+Switching to Homebrew? Quit Antiburn and move only `/Applications/antiburn.app`
+to the Trash. Keep the app data folder to preserve your settings and history.
 
 **macOS or Linux**
 
@@ -110,14 +56,72 @@ The installers verify release checksums. macOS also checks the app signature
 with Gatekeeper. See [installation and updates](docs/support.md#installation-and-updates)
 for package choices and troubleshooting.
 
+## What used up my limit?
+
+Open **Sessions** and pick a recent conversation. Look for the point where
+the context chart jumps. Did the agent read a huge log? Did it send the
+same context to five subagents?
+
+- **Trace the spike.** Check which model ran, which tools it called, and
+  how many tokens subagents used.
+- **Compare sessions.** See what the tokens would cost at API rates, even on
+  a subscription. [Cost estimates](docs/pricing.md) work offline and are
+  separate from your provider's bill.
+- **Change the next run.** Burn Checks flag patterns like repeated cache
+  writes or using a premium model for simple subagent tasks.
+
+Antiburn reads sessions from Claude Code, Codex, Cursor, GitHub Copilot,
+Cline, OpenCode, Kiro, Amp, Antigravity, Devin (Windsurf), Pi, and Oh My Pi.
+[Check which features your agent supports](docs/support.md).
+
+## Find a fix without starting over
+
+The invoice retry test is failing again. You remember the error, but not
+which agent helped you fix it.
+
+- **On this computer**, search local session titles and IDs. Open the
+  transcript to see what the agent tried.
+- **On another computer**, search the conversations you synced to your
+  personal workspace. A line from the error message is enough to start.
+- **On your team**, search shared sessions by repository or pull request
+  when GitHub links are available. Read the investigation and see which
+  change made the test pass.
+
+### Choose what to sync
+
+Open **Settings > Sessions**, sign in with GitHub, and approve your device.
+Choose a folder and its destination, **Personal** or a team workspace.
+Review the folders before you confirm.
+
+**Uploads start only after you approve folders.** Installing, upgrading,
+signing in, or joining a team does not grant approval. Sync includes
+eligible sessions active in the past 30 days and new activity. Linked
+worktrees and other checkouts with the same verified Git fetch origin can
+also match.
+
+Antiburn uploads the **full session** to each matching workspace. It can
+include prompts, secrets, tool output, and code from outside the folder.
+
+[Manage folders and destinations](docs/cloud/onboarding.md) ·
+[See what gets uploaded](docs/cloud/capture.md)
+
+## What's open source?
+
+This repository includes the desktop app, local analysis engine, CLI, and
+upload client under the [MIT license](LICENSE). You can build and use the
+local tools without an account or a server.
+
+Antiburn hosts personal and team cloud workspaces as an optional commercial
+service. The web dashboard and server are closed source.
+
 ## Search from the terminal
 
 Local search matches session IDs and titles. Workspace search also finds
 words in the conversation. Keep Desktop running and signed in for workspace
 search. Replace `<workspace_id>` with an ID from `antiburn workspaces`.
 
-On Windows, [locate the bundled CLI](docs/cli-installation.md) and use
-`.\antiburn-cli.exe` in PowerShell in place of `antiburn`.
+On Windows, [locate the bundled CLI](docs/cli-installation.md). Open
+PowerShell in that folder and use `.\antiburn-cli.exe` in place of `antiburn`.
 
 ```sh
 antiburn search 'invoice retry' --source local --json

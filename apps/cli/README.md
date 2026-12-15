@@ -1,38 +1,62 @@
 # Antiburn CLI
 
-Use the open-source Antiburn CLI to find sessions, read a transcript, or
-check for new findings. The [desktop app installs the CLI](../../docs/cli-installation.md)
-for your user account. Local queries work without an account or network
-connection. Antiburn also offers optional personal and team cloud workspaces
-as a commercial service.
+Find a coding session, read its transcript, or check for new findings.
+The Antiburn desktop app and CLI are open source. Local queries work offline
+without an account. Personal and team cloud workspaces are an optional
+commercial service.
 
-`antiburn capabilities --json` checks the CLI without opening a database.
-`antiburn checks <session_id>` opens the local SQLite database read-only.
-It derives six checks with `antiburn-local` and compares the session's price
-with a limited set of cached sessions. It returns only new or changed
-problem findings, omits raw evidence, and tracks changes in a separate
-local state file.
+## Find your first session
 
-The CLI starts a Tokio current-thread runtime. Stdout and stderr use Tokio async I/O. The SQLite lookup runs in `spawn_blocking` because rusqlite is synchronous. The low-volume JSON Lines tracing subscriber uses its synchronous file writer for diagnostics. Argument parsing, validation, and JSON serialization remain synchronous.
+[Install Antiburn](../../README.md#install) and open the desktop app once.
+It installs the CLI for your user account and indexes local sessions.
+Check **Sessions** in the app to see which sessions it found.
 
-## Build and run
+Use `--source local` to keep a search on this computer. Without it, `search`
+also queries a [cloud workspace](#list-search-and-read-cloud-sessions) when
+the desktop app is connected. You can read workspace sessions without
+approving any uploads.
 
-From this directory:
-
-```sh
-cargo build
-cargo nextest run
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-```
-
-The executable is `target/debug/antiburn`:
+On macOS or Linux, open a new terminal. Check the installation, then list
+the five most recent local sessions:
 
 ```sh
-./target/debug/antiburn checks example-session-id
+antiburn capabilities --json
+antiburn search --source local --limit 5
 ```
 
-The successful response is one JSON object on stdout. The CLI returns only new or changed problematic checks. It omits raw evidence from the response:
+On Windows, find the executable in **Settings > CLI > Technical details**.
+Open PowerShell in that directory and use `.\antiburn-cli.exe` in place of
+`antiburn` throughout this guide:
+
+```powershell
+.\antiburn-cli.exe capabilities --json
+.\antiburn-cli.exe search --source local --limit 5
+```
+
+If the command is missing, select **Repair** in **Settings > CLI** and
+check the [installation paths](../../docs/cli-installation.md#paths-and-ownership).
+`capabilities` checks the executable without reading your profile or database.
+
+Replace `example-session-id` with an ID from the search results:
+
+```sh
+antiburn get example-session-id
+antiburn checks example-session-id
+```
+
+`get` reads the local transcript by default. [Source support](#search-and-get-local-sessions)
+varies by agent. `checks` reports only new or changed local findings. An
+empty `checks` array does not mean the session has no problems.
+
+For workspace data, see [search and access](#list-search-and-read-cloud-sessions)
+and [cost reports](#report-cloud-costs). For development, see
+[build and run](#build-and-run).
+
+## Read local findings
+
+`antiburn checks <session_id>` reads the desktop database in read-only mode.
+It tracks changes in a separate [state file](#finding-state-and-output).
+On success, it prints one JSON object without raw evidence:
 
 ```json
 {
@@ -54,20 +78,52 @@ The successful response is one JSON object on stdout. The CLI returns only new o
 }
 ```
 
-`freshness_evaluated` is always `false`. The CLI does not apply the desktop's full evidence-currentness rules. A returned evidence-derived finding reflects the stored evidence snapshot; do not describe it as current. The CLI evaluates clean states internally to detect resolution; missing, not-assessed, and incomplete checks preserve the last assessed fingerprint, but it never returns them. For persisted rows, `result_matches_input_revision` is only one part of currentness; the CLI returns a finding only when a completed result has findings. Malformed stored JSON or a missing required table returns an error on stderr and a non-zero exit code.
+`freshness_evaluated` is always `false`. The CLI reads stored evidence.
+It does not verify that the evidence covers the latest activity. Even
+`result_matches_input_revision` alone cannot establish that a result is current.
 
-Every returned item in `checks` names its source. Persisted findings come from `burn_check_assessment`. Evidence-derived findings come from the public `antiburn_local::insights::session_badges_with_selection` API, which uses the same default catalogs as the desktop. It derives `sessions_over_depth`, `model_overthinking`, `overpowered_subagents`, `old_model_usage`, `overuse_of_fast_mode`, and `cache_churn` from typed session evidence. It keeps findings from each source distinct if they share a check ID. The CLI does not implement those evidence-detector rules.
+The CLI reports saved findings only for completed assessments. It uses clean
+results to detect when a problem returns. Missing, incomplete, and unassessed
+checks preserve the previous fingerprint. Malformed stored JSON or a missing
+required table causes an error on stderr and a non-zero exit code.
 
-The CLI also returns the `session_price_outlier` source. It reprices cached `session_analysis.pricing_breakdown_json` with the adjacent `model-pricing.json` snapshot; it does not read a stored high-cost flag. The cohort contains the target and up to 15 neighboring sessions within 72 hours of the target's last-activity timestamp. The CLI orders neighbors by time distance, then activity recency. It selects at most 16 sessions before checking whether their prices are usable, so it does not reach farther back to replace an unpriced neighbor. At least 8 sessions must have fully priced breakdowns. The target is flagged only when its estimated cost is strictly greater than `max($2, 3 × median(cohort costs))`. The defaults match the desktop's numerical threshold, but the bounded target-centered cohort can differ from the desktop's visible activity-list cohort.
+Each finding names its source. The CLI keeps findings with the same check ID
+separate when their sources differ.
+
+- `predefined_yaml` reports saved [YAML check outcomes](#predefined-check-delivery-development).
+- `burn_check_assessment` holds legacy assessments. The table can be absent.
+- `session_evidence_badge` uses `antiburn_local::insights::session_badges_with_selection`
+  with the desktop's default catalogs. The library derives `sessions_over_depth`,
+  `model_overthinking`, `overpowered_subagents`, `old_model_usage`,
+  `overuse_of_fast_mode`, and `cache_churn` from stored session evidence.
+
+### How the CLI flags high costs
+
+`session_price_outlier` compares the selected session with up to 15 others.
+By default, the CLI selects sessions within 72 hours of the selected session's
+last activity. It takes the closest first and prefers recent activity for ties.
+
+The CLI reprices `session_analysis.pricing_breakdown_json` with the adjacent
+`model-pricing.json` snapshot. It does not replace sessions it cannot price.
+At least eight sessions, including the selected one, need complete prices.
+The estimate must exceed both $2 and three times the median of those prices
+to trigger a finding. The desktop uses the same default threshold but can
+compare a different set of sessions in its activity list.
 
 The CLI reads the cached pricing snapshot without refreshing it. If the file is missing, the CLI uses bundled rates. It rejects incompatible snapshot formats. If it cannot price the target or enough neighbors, it skips the check.
 
-By default, the CLI looks for `antiburn.sqlite3` under `ai.antiburn.desktop` in the platform data directory. It assumes release-build values and does not fall back to debug paths. The database is opened with SQLite read-only flags and `query_only` enabled. `antiburn-local` does not expose a reader for Antiburn's product database; its read-only source-database readers are for agent session formats. The desktop's product `Store` lives in the Tauri app, so the standalone CLI keeps a small read-only query layer for the product tables. The session ID comes only from the command argument; the CLI does not read `PI_SESSION_ID` or another harness variable. It fails closed if the ID matches multiple agent/environment identities.
+## Configure the local database
+
+The release CLI reads `ai.antiburn.desktop/antiburn.sqlite3` under the platform
+data directory. It never falls back to a debug database. The CLI uses SQLite
+read-only flags and `query_only`. It queries the product tables directly
+because the desktop `Store` depends on Tauri and `antiburn-local` reads agent
+formats, not the product database.
 
 The optional JSON config lives at `dirs::config_dir()/antiburn/cli.json`. Pass `--config PATH` to use a different file. Omitted values in a JSON config use the release defaults.
 
 On macOS and Linux, Desktop installs `antiburn-dev` with the debug app. Without
-`--config`, it uses the database in that app's data directory. Cloud builds
+`--config`, it uses the database in that app's data directory. Builds with `cloud`
 also use the broker in that directory. Its terminal state and log stay in the
 debug profile. It does not read the default release config. To select a debug
 database explicitly, use a config such as:
@@ -79,7 +135,7 @@ database explicitly, use a config such as:
   "database_filename": "antiburn-debug.sqlite3",
   "busy_timeout_ms": 5000,
   "state_file": "/Users/example/.config/antiburn/cli-state.json",
-  "pricing_snapshot_path": "/Users/example/Library/Application Support/ai.antiburn.desktop/model-pricing.json",
+  "pricing_snapshot_path": "/Users/example/Library/Application Support/ai.antiburn.desktop.debug/model-pricing.json",
   "price_outlier": {
     "max_sessions": 16,
     "max_age_hours": 72,
@@ -93,16 +149,6 @@ database explicitly, use a config such as:
 `data_root` is the directory before the app identifier. The identifier and database filename must each be one path component. If `pricing_snapshot_path` is absent, the CLI looks for `model-pricing.json` beside the selected database. The `price_outlier` values override the cohort and threshold defaults. The CLI creates its state file when it reserves delivery after a successful lookup. It does not create config, database, or pricing files. File tracing may create its diagnostic directory under the platform data root. Unknown config fields are errors. On macOS, the default platform data directory is `~/Library/Application Support`. On Linux, it is `$XDG_DATA_HOME` or `~/.local/share`. On Windows, it is the roaming application-data directory.
 
 The `checks` command initializes a JSON Lines tracing subscriber during startup. It appends structured events to `dirs::data_local_dir()/antiburn/cli/calls.log`, outside immutable runtime generations. Set `log_file` in `cli.json` to override this destination. New log directories/files use owner-only permissions on Unix; existing files are appended without changing their permissions. A successful lookup records the explicit session ID, evidence status, and number of new findings returned. It does not log evidence JSON, check results, prompts, or transcripts. If file tracing is unavailable, the CLI warns on stderr and continues. Do not commit this generated log.
-
-Run the debug binary by its full path from this crate:
-
-```sh
-cargo build
-./target/debug/antiburn capabilities --json
-```
-
-Checks write their own local diagnostic log. Capabilities does not initialize file
-logging or load config. Source builds do not install a shell command automatically.
 
 ## Search and get local sessions
 
@@ -189,7 +235,7 @@ Local `get` labels unattributed text in a user slot as `unknown` in JSON and
 `Unknown` in text. A `user` label identifies a source slot, not verified
 human authorship.
 
-## List, search, and read Cloud sessions
+## List, search, and read cloud sessions
 
 On macOS, Windows, or Linux, sign in with GitHub in **Settings > Sessions** and keep
 the desktop app open. The bundled CLI can search sessions you have permission
@@ -197,23 +243,37 @@ to read without uploading your own. Installing, upgrading, and signing in do
 not approve uploads. To sync your sessions, [approve folders and choose a
 workspace](../../docs/cloud/onboarding.md#choose-folders) in the desktop app.
 
-The default Cargo build reads only local sessions. Use the bundled CLI for
-workspace queries. On Windows, run `.\antiburn-cli.exe` in the directory
-shown in **Settings > CLI > Technical details** instead of `antiburn`.
+Use the bundled CLI for workspace queries. The default Cargo build reads
+only local sessions. To find and open a workspace session, run:
 
-If a command reports missing device access, open Antiburn Desktop Settings,
-choose **Update device access**, then retry. Settings shows one update for all
-actions missing from this release. Canceling leaves your current connection in place. The CLI
-does not ask for a separate key or store a credential. Use a matching Desktop build that
-provides a read-only token. If Cloud is disabled, the app is closed,
-or the device is not connected, search uses only the local index. If Desktop is
-connected but cannot issue a token, search reports the error. Pass
+```sh
+antiburn workspaces --json
+antiburn list --workspace '<workspace_id>' --limit 5 --json
+antiburn get '<session_id>' --source cloud --workspace '<workspace_id>'
+```
+
+Replace `<workspace_id>` with a `workspace_id` from the first command.
+Use a `session_id` from the second command in the third.
+
+### Device access
+
+If a command reports missing device access, open **Settings > Sessions**,
+choose **Update device access**, then retry. One update covers all missing
+permissions for this release. Canceling keeps your current connection.
+The CLI gets a read-only token from Desktop. It does not need a separate
+key or store a credential.
+
+By default, search uses only the local index if workspace support is disabled,
+the app is closed, or the device is not connected. If Desktop is connected
+but cannot issue a token, search reports the error. Pass
 `--source local` to keep any search query on the device.
 `get` reads a local document unless you pass `--source cloud`.
 
 The local connection trusts the current OS user. It is not an isolation
 boundary against other processes that run as that user. The app owns the
 refresh credential and sends only short-lived access proof to the CLI.
+
+### Workspaces and members
 
 List the workspaces you can read with `antiburn workspaces --limit 1 --json`. The CLI uses
 `GET /v1/me/workspaces?page%5Bsize%5D=1` with no body. It obtains its bearer
@@ -251,8 +311,12 @@ The command uses the same Desktop grant as session search, but requests only
 Settings, choose **Update device access**, and retry. Approval does not change
 your Team role.
 
-Cloud reads default to the account's Personal workspace. To select another
-workspace you can access, set `cloud.workspace_id` in the CLI configuration:
+### Select a workspace
+
+`list`, `members`, and `costs` require `--workspace`. For cloud `search` and
+`get`, `--workspace` overrides `cloud.workspace_id` in `cli.json`. If you
+omit both, ordinary cloud searches and reads use your Personal workspace.
+To set a different default:
 
 ```json
 {
@@ -284,43 +348,45 @@ available. A missing value does not establish zero usage or the absence of a lin
 Use `search` to rank matches by text. It uses
 `POST /v1/workspaces/{workspace_id}/sessions/search` and accepts up to 1,024
 UTF-8 bytes and 32 terms. A search with no text still works. JSON search
-puts the Cloud row under `sessions[].cloud` to keep the same shape for local,
-Cloud, and combined results. Flat search also returns `schema_version` and `page`.
-Older Cloud versions can answer compatible searches in the legacy format.
+puts workspace results under `sessions[].cloud`. Flat search also returns
+`schema_version` and `page`. Older servers can answer compatible searches
+in the legacy format.
 If the service cannot apply a filter, the CLI returns an error and no rows.
 
 Both commands take `--limit` from 1 to 100. Without it, the CLI uses
-`search_limit` from the config, which defaults to 20. Use `page.next_cursor`
-with `--after` and `page.previous_cursor` with `--before` for a Cloud-only page.
-Use `--sort started_at`, `--sort total_tokens`, or `--sort cost` to set the Cloud
-order. Add `-` before the field name for descending order. List defaults to
+`search_limit` from the config, which defaults to 20.
+Use `--sort started_at`, `--sort total_tokens`, or `--sort cost` to sort
+workspace results. Add `-` before the field name for descending order. List defaults to
 latest start. Search uses the service's ranking and activity order by default.
 Text search shows a shell command for the next page when one is available.
 Run it from the same directory to keep any relative `--config` path. If the
 CLI cannot print a safe command, add `--json` to the original search. Keep the
 same config, query, workspace, limit, filters, and source when passing
-`next_cursor` to `--after`. For Cloud-only searches, pass `previous_cursor` to
-`--before` to go back.
-Combined search returns Cloud hits in server order, then local hits in local
-index order. A row contains both `local` and `cloud` only when a returned Cloud
-hit and a local search result have one matching accepted upload binding.
+`page.next_cursor` to `--after`. For workspace-only results, pass
+`page.previous_cursor` to `--before` to go back.
+
+Combined search returns workspace results in server order, then local results
+in index order. A row contains both `local` and `cloud` only when one
+accepted upload links the two results.
 The CLI checks the service origin, destination, upload account, and source path.
 It supports main Claude transcripts and OpenCode V2 sessions with an indexed
 database path. Other sources, copies with a different path, and missing or
 ambiguous bindings stay separate. The upload binding does not prove that the
-local contents match the current Cloud revision.
+local contents match the current workspace revision.
 
-Combined search pairs rows only when the whole Cloud result fits on the first
+Combined search pairs rows only when all workspace results fit on the first
 page. A later page can contain another session with the same source key.
-For a multi-page Cloud result, the CLI returns every Cloud row and then the
-local rows separately. A continuation that passes local cursor validation makes
-one authorized Cloud search request. Cursors that fail those checks make no
-Cloud search request.
+For multiple pages, the CLI returns all workspace rows and then the local
+rows separately. The CLI checks the cursor locally before it requests the
+next page. If the cursor is invalid, it sends no request.
 If an earlier one-page pair loses visibility or its revision changes, start a
 new search. A local continuation references a row in the local database. It
 does not encode its session ID or source path.
 
-Use `--workspace` to select a Cloud workspace. Structured filters require a
+### Filter sessions
+
+Passing `--workspace` to `search` selects only that workspace. Do not combine
+it with `--source local` or `--source all`. Structured filters require a
 Cloud-only read. All supplied filters must match. Author, repository, pull
 request, parent, and summary queries need `--workspace` or `cloud.workspace_id`
 in the CLI configuration.
@@ -363,6 +429,8 @@ count when Cloud provides it.
 `index_incomplete: true` means some otherwise eligible sessions lack a current
 search index. An empty page with incomplete coverage does not prove the absence
 of a match.
+
+### Read a matching passage
 
 Open a search match in its workspace. For a transcript match, use the
 revision and the message or part ID from the match target:
@@ -468,8 +536,8 @@ with the signed-in device and approved `sessions:read` access. Workspace keys
 cannot read Costs.
 
 `--group-by` takes `day`, `week`, `month`, `author`, `agent`, or `repo`. The
-default is `day`. `--from` includes that start date and `--until` excludes that
-start date, both in the account time zone. Dates use `YYYY-MM-DD`. With neither
+default is `day`. The report includes `--from` and excludes `--until` in the
+account time zone. The example covers January 2026. Dates use `YYYY-MM-DD`. With neither
 date, the report covers 30 local days through today. A request can span at most
 366 days. Narrow the dates or filters if more than 10,000 sessions or 366
 buckets match. Use `--agent`, `--author-id`, or `--repo` to narrow the report.
@@ -522,19 +590,36 @@ Command hooks often receive JSON on stdin, but field names and output rules diff
 | Amp plugin `agent.end`           | In-process event contains `event.thread.id` and `event.status`.                                                                                                                                                               | Pass `event.thread.id` to the CLI; no external JSON stdin payload. [Event API](https://ampcode.com/docs/plugin-api)                                                                                 |
 | Pi extension `agent_end`         | In-process extension context exposes `ctx.sessionManager.getSessionId()`.                                                                                                                                                     | Pass the ID explicitly to the CLI; no separate shell-hook JSON payload. [Extensions](https://pi.dev/docs/latest/extensions)                                                                         |
 
-Hook schemas change. Verify the installed harness version and use a session ID from the active session, not a transcript path, turn ID, or process marker. The JSONL transcript and hook payload can contain private prompts, assistant text, file paths, and tool data; this CLI does not read or log them.
+Hook schemas change. Verify the installed harness version and use a session
+ID from the active session, not a transcript path, turn ID, or process marker.
+Pass only the ID to `checks`. Transcripts and hook payloads can contain private
+prompts, assistant text, file paths, and tool data.
 
-## Aislop
+## Build and run
 
-`apps/cli/.aislop/config.yml` was generated from the installed `aislop 0.18.1` `aislop init --strict` defaults. It enables all engines, type checking, security audit, and a CI score floor of 85. The settings are scoped to this app: Aislop selects the nearest `.aislop` directory when the target is `apps/cli`.
+`apps/cli` is a standalone Rust workspace. Run these commands there:
+
+```sh
+cargo build
+./target/debug/antiburn capabilities --json
+cargo nextest run
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+```
+
+The build does not install a shell command. Use `cargo build --features cloud`
+to include workspace commands. They require a connected desktop app.
+
+The CLI uses Tokio's current-thread runtime for async I/O, including stdout
+and stderr. It runs synchronous SQLite queries in `spawn_blocking`. The JSON
+Lines tracing subscriber uses a synchronous file writer. Argument parsing,
+validation, and JSON serialization also run synchronously.
 
 Run the strict app check from the repository root:
 
 ```sh
 pnpm exec aislop ci apps/cli
 ```
-
-The generated configuration enables Aislop telemetry, matching `init --strict`. The root `.aislop` config remains unchanged.
 
 ## Finding state and output
 

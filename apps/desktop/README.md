@@ -1,20 +1,68 @@
 # Antiburn desktop
 
-The open-source Antiburn desktop app uses [`antiburn-local`](../../crates/antiburn-local)
-to analyze coding-agent sessions on your computer. Open the main window or
-use the menu bar or system tray to review activity, Burn Check findings,
-and API-equivalent cost estimates. Local analysis needs no account.
+Open a coding session to see which models and tools used tokens and what
+that usage would cost at API rates. These [estimates](../../docs/pricing.md)
+are separate from your provider's bill.
 
-Official releases include the [open-source CLI](../cli/README.md). Antiburn
-offers optional personal and team cloud workspaces as a commercial service.
-Installing, upgrading, or signing in does not approve folders for upload.
+The desktop app and [bundled CLI](../cli/README.md) are open source.
+Local analysis needs no account. Antiburn offers personal and team cloud
+workspaces as an optional commercial service.
 
-SSH collection has ended. Upgrade cleanup removes saved SSH sessions
-and local copies; local and WSL sessions and remote originals are unchanged. See
-[remote sessions](../../docs/remote-sessions.md).
+## Start on this computer
+
+1. [Install Antiburn](../../README.md#install) on macOS, Windows, or Linux.
+   The introduction uses example sessions. Choose **Use locally for now**
+   when the app offers sync.
+2. Open **Sessions** and select a session to review your own activity.
+   If a session is missing, check [which sources Antiburn can read](../../docs/session-coverage.md).
+3. Open **Checks** to review available Burn Checks. To see your provider's
+   remaining allowance, set up live usage in **Settings > Usage**.
+
+Click the menu bar or system tray icon for a quick view. Closing the main
+window usually leaves Antiburn running. Choose **Quit** to stop it.
+
+For development, see [prerequisites](#prerequisites), [commands](#commands),
+and [debugging](#debugging).
+
+## Use a cloud workspace
+
+To [read workspace sessions with the CLI](../cli/README.md#list-search-and-read-cloud-sessions),
+sign in with GitHub in **Settings > Sessions**, approve the device in your
+browser, and keep Antiburn open. Installing, upgrading, signing in, or
+joining a workspace does not approve uploads.
+
+**Folder approval selects whole sessions.** A matching session can contain
+prompts, private thinking, tool results, secrets, and file text from outside
+the folder. If it matches approvals for two workspaces, both can receive
+the full session.
+
+To upload your sessions, choose **Set up Sync** during the introduction or
+open **Settings > Sessions** later. After sign-in, select **Continue to folders**
+during setup. Add a folder, choose **Personal** or a team workspace, and
+review its subfolders before you select **Start syncing**.
+
+Each approval includes matching sessions active in the previous 30 days
+and new activity after approval. An older session active yesterday can
+upload in full. The folder count uses a rolling 30 days, so it can differ
+from the upload total. Check [which worktrees and checkouts qualify](../../docs/cloud/onboarding.md#check-the-history-and-worktrees-included).
+
+Select **Done** without waiting for uploads. Sync continues while the app
+runs. In **Settings > Sessions**, use **Sync now** to check for changes or
+**Upload sessions** to pause or resume uploads on this device. Local
+scanning and model-based checks have separate controls.
 
 ## Data and network requests
 
+Workspace sync and model requests use separate settings. Even if you keep
+sessions local, a hosted model can receive selected content when you enable
+[model-based checks](#what-keeps-the-app-local). Tool results can include
+file text. The provider can charge for requests, including connection tests.
+
+### Local storage and session sources
+
+- **SSH sessions:** Antiburn no longer collects sessions over SSH. Upgrade
+  cleanup removes saved SSH sessions and local copies. It leaves local and
+  WSL sessions and remote originals intact. See [remote sessions](../../docs/remote-sessions.md).
 - **Local database storage:** Cleanup removes expired data and superseded analysis
   rows. SQLite can reuse the space, and the database file may retain its size.
 - **OpenCode V2 sessions:** Native stored analysis reads a bounded, read-only SQLite
@@ -29,19 +77,22 @@ and local copies; local and WSL sessions and remote originals are unchanged. See
   eligibility. See [source coverage](../../docs/session-coverage.md) for limits.
   OpenCode 2 releases are admitted by default. Required data shapes and source
   identity checks, not an exact release allowlist, control reader eligibility.
-- **Model-based checks:** A fresh setup without a connection stays off. Settings →
-  Checks preserves the saved master setting. Check cards and navigation
-  appear only for discovered definitions; Settings controls stay available.
-  The connection list under **Model-based checks** supports Jev, Ollama endpoints
-  that support System One, Cloudflare, or Custom. Add and edit use a connection
-  dialog. Inactive rows keep **Use** visible. Each row puts **Edit** and **Remove**
-  in its actions menu.
+
+### Model-based checks
+
+Checks stay off on a fresh setup without a connection. **Settings > Checks**
+remains available even if Antiburn has found no check definitions. The app
+shows cards and navigation only for definitions it finds.
+
+- **Connections:** Choose Jev, an Ollama endpoint that supports System One,
+  Cloudflare, or Custom. Open the connection's menu to edit or remove it.
   **Use** selects a saved connection. Saving an inactive connection does not select it.
   Removing the selected connection turns checks off and clears selection, even
   when other connections remain. Saved results and usage remain available. The app
   manages supported model limits; unknown Custom limits block execution.
-  Custom supports direct System One and Cloudflare-envelope responses, not arbitrary chat APIs. Credentials use native
-  credential storage or memory. Model requests contain the definition's selected
+  Custom accepts direct System One responses or a Cloudflare envelope.
+  Antiburn keeps credentials in the system credential store or in memory.
+- **Request content:** Model requests contain the definition's selected
   public messages, tool calls/results, response-cycle or session facts, current
   instruction text, and declared skill descriptions, not automatic full
   transcripts. Local status checks send no model request. They still require
@@ -51,18 +102,21 @@ and local copies; local and WSL sessions and remote originals are unchanged. See
   metadata, not full bodies; selected tool results can still contain file text. Current-file inputs
   remain frozen for delayed decisions and retries. Partial fields, truncated
   text, and source gaps are identified for the model; missing images are not analyzed.
-  Native Jev uses the saved TypeSafe credential with `jev-latest` and long
+- **Jev:** Antiburn uses the saved TypeSafe credential with `jev-latest` and long
   context enabled. New Jev releases do not require profile migrations. Requests
   retain the alias; observed served models and known prices are per attempt.
-  Provider usage charges can apply. Check files shows only enabled folders with
+- **Usage and files:** Check files shows only enabled folders with
   confirmed files and reloads when you revisit Checks settings. Model usage shows
   recorded values and omits absent estimates and unknown counts. The app retains
   the full local accounting records.
-  With **Run checks** off, the app still reads and parses bounded local YAML
+- **Paused checks:** With **Run checks** off, the app still reads and parses bounded local YAML
   definitions and watches their directories, including at cold startup. This
   supplies names, diagnostics, paused cards, and file counts. It does not restore
   provider configuration, discover model capabilities, catch up session sources,
   or run assessments.
+
+### Prices, updates, and analytics
+
 - **Model prices:** The app downloads public prices from models.dev at startup
   and once an hour while it runs. The request contains no session data or
   credentials.
@@ -76,13 +130,11 @@ and local copies; local and WSL sessions and remote originals are unchanged. See
 
 ## Sessions navigation and optional Cloud builds
 
-The main window opens Sessions immediately. Its sidebar contains Sessions,
-Checks, and Settings. Overview is no longer a navigation or search destination;
-legacy native Overview requests open Sessions. The new introduction opens in a separate native window until its local
-completion is saved. It resumes the last saved screen after closing and opens
-Sessions on completion. Checks, search, Settings, discovery, CLI installation,
-and integration startup remain independent of this introduction. Supported HUDs
-appear after completion unless an existing preference disables them.
+The main window opens Sessions. Legacy Overview requests also open Sessions.
+The introduction runs in a separate window and resumes at the last saved
+screen until you finish. Checks, search, Settings, discovery, CLI installation,
+and integration startup run independently. Supported HUDs appear after
+completion unless an existing preference disables them.
 
 The introduction uses isolated example data to demonstrate Sessions, provider
 limits, the HUD, notifications, and Checks. After Checks, official releases
@@ -108,7 +160,9 @@ parsed evidence and metrics for local session views, API-equivalent cost
 estimates, and Burn Checks. The optional `antiburn-cloud-capture` library packages
 native source and capture metadata, not these local results.
 
-`pnpm build:demo` builds current product components into a separate demo bundle.
+### Introduction demo
+
+Run `pnpm build:demo` in `apps/desktop` to build the demo bundle.
 Build aliases replace native services with synthetic adapters. The introduction
 loads one sandboxed iframe on demand, pauses it when hidden, and destroys it
 when the native window closes. Shared product components do not need demo props.
@@ -119,39 +173,28 @@ updates still require visual and motion comparisons against that reference.
 asset response. Explicit bundled asset URLs support opaque-origin frames on
 WKWebView without enabling same-origin access or network connections.
 
-Open **Settings > Sessions** to sign in with GitHub and approve the device
-in your browser. Official builds support folder sync and CLI workspace
-reads on macOS, Windows, and Linux.
+### Folder matching and upload progress
 
-During onboarding, select **Continue to folders**.
-Use **Add folder** or add a suggestion, choose **Personal** or a team workspace, and review its
-subfolders. **Start syncing** approves the reviewed choices. Settings uses the
-same editor and saves each confirmed change. Earlier prerelease folder
-selections do not carry over. Add and approve those folders again to sync them.
-See [how to choose folders](../../docs/cloud/onboarding.md).
+Official builds support folder sync and CLI workspace reads on macOS,
+Windows, and Linux. Settings uses the same [folder editor](../../docs/cloud/onboarding.md#choose-folders)
+as onboarding and saves each confirmed change. Add and approve earlier
+prerelease folder selections again to sync them.
 
-The folder count covers a rolling 30 days of local sessions. Each new folder
-approval has a fixed backfill cutoff 30 days before that approval, inclusive,
-and covers matching new activity. Desktop can sync advertised formats for
+The cutoff stays fixed at 30 days before approval, inclusive.
+Desktop can sync advertised formats for
 Claude Code, Codex, OpenCode V2, Pi, and Cursor from exact approved provider
 source scopes. A working directory must belong to the source. Pi can also
 match an approved repository through [pinned Pi routing
-evidence](../../docs/cloud/capture.md#pinned-pi-routing). A match uploads the
-full session, including private thinking and tool results, which can contain
-secrets or file text. External attachment files and URL downloads are outside
-capture.
+evidence](../../docs/cloud/capture.md#pinned-pi-routing). Capture excludes
+external attachment files and URL downloads.
 The advertised expanded byte limit applies to the whole capture, including
 metadata and any companion. See the [capture limits](../../docs/cloud/desktop-contract.md#capture-limits).
 
-The standalone worker runs while Desktop is open, even if onboarding and
-Settings are closed. **Done** does not wait for uploads. In Settings,
-**Sync now** checks approved folders for changes. **Upload sessions**
-pauses or resumes uploads for this device. The worker reports
+The standalone worker runs even when you close onboarding and Settings. It reports
 remaining sessions, uploads, and compressed bytes to transfer from its queue.
 It shows **Up to date** only when discovery is complete and no delivery is owed.
 The worker keeps saved bytes until it can verify integrity acceptance or
-confirm cancellation. Local scanning and model-based Checks have separate
-controls.
+confirm cancellation.
 
 The Desktop backend loopback test verifies eight synthetic receipts after
 saving a reviewed folder. The worker test alone does not verify Desktop uploads. See the
@@ -214,9 +257,9 @@ Run from the repository root:
 
 ```bash
 pnpm install
-pnpm --filter @antiburn/desktop dev          # Tauri debug build with local Cloud
+pnpm --filter @antiburn/desktop dev          # Tauri debug app with workspace support
 pnpm --filter @antiburn/desktop dev:web      # frontend only, in a browser
-pnpm --filter @antiburn/desktop dev:bundle   # macOS debug .app with local Cloud
+pnpm --filter @antiburn/desktop dev:bundle   # macOS debug .app with workspace support
 pnpm --filter @antiburn/desktop lint
 pnpm --filter @antiburn/desktop type-check
 pnpm --filter @antiburn/desktop test
@@ -285,7 +328,9 @@ debug feature selection. If you enable `cloud` in a build without debug
 assertions, both origins default to `https://api.antiburn.com`. Set both
 build-time origins to use a different HTTPS service.
 
-And for the shell:
+### Rust shell checks
+
+Run these commands from the repository root:
 
 ```bash
 cd apps/desktop/src-tauri
@@ -431,8 +476,8 @@ See [Desktop window renderer lifecycle](../../docs/window-renderer-lifecycle.md)
 for the shared readiness handshake, startup prewarm, popover eviction,
 Settings teardown, and the memory rules behind those policies.
 
-- **Main window.** Explicit launch opens the main window directly, on a fresh
-  install as well as every later one; there is no separate first-run window.
+- **Main window.** After you finish the introduction, opening Antiburn
+  brings up the main window.
   It uses native window controls and participates in application switching.
   Closing hides it while monitoring continues, except on Windows and Linux
   when the system-tray icon is hidden; closing then exits. Opening it again
@@ -479,8 +524,8 @@ Settings teardown, and the memory rules behind those policies.
   means "keep this on screen while I work", and a relaunch ends that work.
   Pinning also re-shows the popover, because opening the tray menu is what
   took focus away from it in the first place.
-- **Startup.** There is no FTUE, setup completion flag, or replay action.
-  Explicit launch opens Sessions. Login launch follows normal background behavior.
+- **Startup.** Opening Antiburn shows the introduction until you finish it.
+  Later launches open Sessions. Login launch runs in the background.
   Start at login defaults on in packaged builds; saved opt-outs remain respected,
   and development builds never register a login item. Provider usage still requires
   an explicit action in Settings → Usage.
@@ -488,8 +533,7 @@ Settings teardown, and the memory rules behind those policies.
   on close. A source list on the left, one pane on the right; ordinary preference
   controls write through immediately. Decision-provider drafts save explicitly;
   **Use** selects a saved connection. Saving an inactive connection preserves
-  selection. Testing does not save or select a draft. Remote-host connection forms save explicitly after
-  validation; canceling a form preserves the existing host configuration.
+  selection. Testing does not save or select a draft.
   General → Application controls the menu-bar or system-tray icon. macOS also
   controls Dock visibility and always keeps at least one entry point visible.
   Windows and Linux keep the ordinary application launcher as their recovery

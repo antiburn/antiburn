@@ -5,7 +5,12 @@ Effective: 19 November 2026
 Cadence AI (Vic) Pty Ltd operates Antiburn. This policy explains what the
 desktop app and CLI keep locally, what they send when you use a cloud
 workspace or a model provider, and what we collect through product analytics.
-Contact us at [support@teamcadence.ai](mailto:support@teamcadence.ai).
+Send privacy questions and requests to [support@teamcadence.ai](mailto:support@teamcadence.ai).
+
+Official releases start with [product analytics](#analytics-we-collect) on,
+even if you use Antiburn locally. You can [turn analytics off](#your-choices-and-rights)
+in **Settings > Privacy**. [Workspace uploads](#optional-cloud-workspaces)
+and [model-based checks](#model-based-checks) have separate controls.
 
 ## What stays on your computer
 
@@ -22,9 +27,9 @@ Installing or upgrading Antiburn, signing in, and joining a team do not
 approve any folders for upload. To sync sessions, choose a workspace for
 each folder, review its subfolders, and confirm your choices.
 
-Approval covers matching activity since 30 days before you approve the
-folder and new activity after that. Antiburn uploads the **full matching
-session**. Messages, private thinking, tool calls, tool results, and session
+Antiburn uploads the **full matching session** if it was active in the 30
+days before approval or has new activity after approval. The upload includes
+older messages too. Messages, private thinking, tool calls, tool results, and session
 metadata can contain secrets or file content from outside the folder.
 An approval can also cover linked worktrees and other checkouts with the
 same verified Git fetch origin. If a session matches two workspaces, both
@@ -41,65 +46,77 @@ on this computer. See [CLI search and access](../apps/cli/README.md#list-search-
 
 ## Model-based checks
 
-If you enable **Run checks** under **Settings > Checks > Model-based checks**, authored YAML
-definitions can review new local session activity. The provider controls under
-**Model-based checks** select Jev through TypeSafe, an Ollama endpoint that supports
-System One, Cloudflare, or a Custom System One endpoint. Custom supports direct
-System One and Cloudflare-envelope responses. Model requests go to your selected
-connection and contain the definition's selected public messages, tool arguments
-and results, response-cycle or session facts, current instruction text, and
-declared skill descriptions. Source evidence limits which event types are
-available. The app sends authored selections, not an automatic full-transcript
-upload.
+Turn on **Run checks** in **Settings > Checks > Model-based checks** to let
+YAML checks review new local session activity. You choose where requests go:
+Jev through TypeSafe, an Ollama endpoint that supports System One, Cloudflare,
+or a Custom System One endpoint. Custom supports direct System One and
+Cloudflare-envelope responses.
+
+Each YAML definition selects what the app sends to that connection. It can
+select public messages, tool arguments and results, response-cycle or session
+facts, current instruction text, and declared skill descriptions. The source
+determines which event types are available. The app does not automatically
+send the full transcript.
+
 Skill inventory inputs contain declared metadata, not full skill bodies. Selected
 tool results can still contain file text, including skill bodies. These fields
 can contain private work content, source code, paths, or credentials.
-Model requests exclude private thinking. User-slot text can include API or extension input;
-it does not prove human approval. Explicitly synthetic OpenCode text and Pi's
-inert Antiburn advisory do not become user requests. Partial history, truncated
-text, and missing fields are identified as quality limits. Missing images are
-not analyzed. See the [supported subset](burn-check/authoring.md#supported-subset)
+Model requests exclude private thinking. Text in a user message can come from
+an API or extension. It does not prove human approval. Antiburn does not treat
+explicitly synthetic OpenCode text or Pi's inert Antiburn advisory as user
+requests. It flags partial history, truncated text, and missing fields as
+limits on the assessment. It cannot analyze missing images.
+See the [supported subset](burn-check/authoring.md#supported-subset)
 and [session coverage](session-coverage.md#burn-check-source-facts).
 
 The selected provider processes these requests under its own terms, and usage
 charges can apply. An Ollama or Custom connection can use a local or remote
 endpoint; its address determines where the request goes. Provider requests and
-authentication credentials are separate from first-party analytics. Credentials
-use native credential storage or memory,
-not the session database. Turning off **Run checks** stops check execution while
-retaining saved connections and local results. The app can still read and parse
-bounded local YAML definitions and watch their directories, including at cold
+authentication credentials are separate from first-party analytics. Antiburn
+keeps credentials in the operating system's credential store or in memory,
+not in the session database.
+
+### Manage connections and checks
+
+Turning off **Run checks** stops checks but keeps saved connections and local
+results. The app can still read and parse bounded local YAML definitions
+and watch their directories, including at cold
 startup, to show names, invalid-file diagnostics, paused check cards, and file
 counts. These reads do not restore provider configuration, discover model
-capabilities, catch up session sources, or run assessments. Removing a saved
-connection does not erase local results or usage.
-Removing the selected connection turns checks off and clears selection rather
-than choosing another provider. Shared credentials can remain after a connection
-is removed; forgetting a saved credential is a separate explicit action. Past
-requests cannot be withdrawn from their recipient.
+capabilities, catch up session sources, or run assessments.
 
-Editing or saving an inactive connection does not select it. The first saved
-connection becomes selected without enabling checks; later selection requires
-**Use**. Saving changes to the selected connection updates the configuration
-that checks use. Testing neither saves nor selects a connection. An optional connection
-test sends synthetic input and can incur charges. Developer replay is an
+Removing a saved connection does not erase local results or usage.
+Removing the selected connection turns checks off and leaves no connection
+selected. Shared credentials can remain after you remove a connection. You
+must forget a saved credential separately. You cannot withdraw past requests
+from their recipient.
+
+Antiburn selects the first connection you save without enabling checks.
+Choose **Use** to switch connections. Editing or saving an inactive connection
+does not select it. Saving changes to the selected connection updates the
+settings that checks use. The optional **Test connection** sends synthetic input and can
+incur charges. It does not save or select a connection. Developer replay is an
 explicit, isolated diagnostic; the app does not automatically assess historical
 YAML activity.
 
-Antiburn recovers unfinished connection changes only during startup recovery or
+### Recovery and retries
+
+Antiburn recovers unfinished connection changes only at startup or
 when you explicitly retry them. Opening or refreshing Settings does not complete
 a pending connection change. Recovery keeps **Run checks** off if that is the
 saved setting. It does not permit a resend when request delivery is unknown.
 Its local journal stores connection metadata and credential references, not
 credential values. Operation tokens and Save request tags do not enter analytics.
 
-Antiburn keeps local assessment progress, frozen selected input, answers, and
-status provenance for recovery. Compatible accepted answers can be reused without
-another provider call. Changed definitions or selected evidence can require new
-paid work. A timeout or cancellation after sending can have an unknown delivery
-and billing outcome; unknown delivery does not permit automatic resend. An
-earlier attempt may have incurred a charge. Request bounds limit local admission,
-not the total cost of a long session or repeated revisions.
+For recovery, Antiburn saves assessment progress, a snapshot of the selected
+input, answers, and the source of each status on your computer. It can reuse
+compatible accepted answers without another provider call. Changes to a
+definition or selected evidence can require another paid request.
+
+If a request times out or you cancel it after sending, Antiburn may not know
+whether the provider received it or charged you. Antiburn does not automatically
+resend a request when delivery is unknown. Local request limits do not cap
+the total cost of a long session or repeated revisions.
 Settings shows estimated usage, not a spending cap or provider invoice.
 
 Local status checks use no model decisions. They send no model request and create
@@ -126,14 +143,16 @@ Selected inventories describe files observed when the candidate is created, not
 when the earlier agent work occurred. Antiburn saves the selected snapshot with
 the assessment and does not reread files for a provider retry.
 
+### Usage and cost estimates
+
 Antiburn keeps bounded local totals for available reported provider token usage,
 calls, cache reuse, and unknown request outcomes. The totals include the actual
 provider, model, and price version used to estimate cost. Unpriced usage remains
 unpriced; a model name alone does not establish a provider price. They do not
 include session identifiers, request text, response text, credentials, or paths.
-The estimated cost is not a provider
-invoice. Deleting one session does not change these totals because the usage has
-already occurred. **Clear index…** in Settings → Privacy removes the totals and
+The estimated cost is not a provider invoice. Deleting one session does not
+change these totals because the usage has already occurred.
+**Clear index…** in **Settings > Privacy** removes the totals and
 rolling usage records.
 
 ## Local changes and cleanup
@@ -156,10 +175,10 @@ connection diagnostics are not analytics data.
 
 Antiburn does not use a third-party analytics, telemetry, crash-reporting,
 or session-replay SDK. Analytics and workspace sync have separate controls.
-Official release builds send limited first-party events about how the application works,
-which features are used, and coarse hourly ranges for the application's own
-resource use. This includes application launch and progress through the
-first-run setup screens.
+Official releases send us events about app behavior and feature use, including
+launch and progress through setup. We also receive hourly ranges for the app's
+resource use. Analytics exclude transcripts, prompts, titles, file paths,
+repository and branch names, token counts, costs, and credentials.
 
 The event schema contains thirty-three fields:
 
@@ -210,8 +229,9 @@ I/O transfer bytes, not physical disk traffic. An unavailable measurement is not
 reported as zero, and the highest memory band is a sampled maximum rather than a
 true peak.
 
-Model-based check events report saved master enablement and provider setup/test
-outcomes. Provider labels are only `jev`, `ollama`, `cloudflare`, or `custom`.
+Model-based check events report whether **Run checks** is on and whether
+provider setup or testing succeeded. Provider labels are only `jev`, `ollama`,
+`cloudflare`, or `custom`.
 Generic fix-prompt events report preparation or clipboard outcomes without a
 check label. Authored YAML identities, native retired-check findings, assessment
 outcomes, and historical runs are not classified by these events. They contain
@@ -226,16 +246,17 @@ enabling analytics again creates a fresh one. Removing local analytics state als
 removes the identifier. If local cleanup fails, analytics stays blocked and startup
 retries cleanup. Re-enabling analytics requires successful deletion of the old
 identifier and queued events. Upgrading preserves the current identifier and queued
-events. The live
-analytics-session identifier is generated in memory and changes when the app
+events.
+
+Antiburn creates the analytics-session identifier in memory. It changes when the app
 restarts, when a new installation identifier is created, or after 30 minutes without
 a user-oriented analytics event. Each queued event contains the identifier, so that
 serialized value remains in the local analytics queue on disk until the event
 is sent or removed. Background events do not extend the inactivity timeout.
 A session containing only background events has no inactivity timeout. Its ID
-changes with the first user-oriented event or another reset. One
-app run can contain more than one analytics session; it does not measure a user visit or time
-spent. Neither identifier comes from your hardware, account, name, or email
+changes with the first user-oriented event or another reset. One app run can
+contain several analytics sessions. An analytics session does not measure a
+visit or time spent. Neither identifier comes from your hardware, account, name, or email
 address.
 
 The complete field list, event catalog, and verification steps are in
@@ -260,10 +281,10 @@ Antiburn. You can object at any time by turning analytics off.
 
 ## When analytics starts
 
-Analytics starts automatically in official release builds. Launch and
-first-run-step events can be recorded before the first run finishes. The
-Overview's own first-run welcome text explains the channel. Settings → Privacy
-provides the permanent opt-out.
+Official releases start analytics automatically. Antiburn can record launch
+and setup events before you finish setup. The welcome text in Overview
+explains analytics. Turn analytics off in **Settings > Privacy** to keep it
+off across restarts.
 
 Default source and development builds exclude the analytics client. A builder
 must select the `analytics` Cargo feature and provide an endpoint and operator
@@ -276,9 +297,9 @@ deletion schedule. We retain them until we delete them.
 
 Turning analytics off deletes the installation identifier and unsent events on
 your computer. It does not delete events that have already reached us. Contact
-us to request deletion of received data. Because the installation identifier
-is random, we might not be able to identify which
-events belong to you.
+[support@teamcadence.ai](mailto:support@teamcadence.ai) to request deletion
+of data we received. Because the installation identifier is random, we may
+not be able to identify which events belong to you.
 
 ## Who receives the data
 
@@ -292,9 +313,10 @@ providers and processing locations used for this endpoint.
 
 ## Your choices and rights
 
-Turn analytics off in **Settings → Privacy**. This takes effect immediately and
+Turn analytics off in **Settings > Privacy**. This takes effect immediately and
 clears the local analytics queue and installation identifier. You can also set
-`ANTIBURN_ANALYTICS_ENABLED=false` in the application's launch environment.
+`ANTIBURN_ANALYTICS_ENABLED=false` in the app's launch environment to disable
+analytics for that process.
 
 Depending on your location, you can ask us to access, correct, delete, or
 restrict personal information, or object to its processing. You can also
