@@ -468,7 +468,17 @@ pub struct SessionAnalysis {
     /// drilldown's rows-replay path reads this back (persisted as
     /// `source_summaries_json`) to rebuild per-source metrics without a
     /// transcript.
-    pub source_summaries: Option<BTreeMap<String, SessionSummary>>,
+    source_summaries: Option<BTreeMap<String, PublishedSource>>,
+}
+
+/// Keep the original summary fields readable by older Desktop builds.
+/// Turn rows omit the text weights and request context used to allocate prices.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PublishedSource {
+    #[serde(flatten)]
+    summary: SessionSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pricing: Option<HashMap<String, ModelTokens>>,
 }
 
 impl SessionAnalysis {
@@ -526,7 +536,7 @@ impl SessionAnalysis {
             let mut hints: Vec<ProviderHint> = Vec::new();
             for hint in summaries
                 .values()
-                .flat_map(|summary| &summary.provider_hints)
+                .flat_map(|source| &source.summary.provider_hints)
             {
                 if hints.len() == MAX_PROVIDER_HINTS {
                     break;
@@ -2905,6 +2915,8 @@ fn assemble_session_analysis(input: AssembledMetrics) -> SessionAnalysis {
     let inclusive_tokens = Some(sum_billable_tokens(&inclusive_model_breakdown));
     let subagents_tokens = has_subagents.then(|| sum_billable_tokens(&subagents_model_breakdown));
     let summary = aggregate_metrics(vec![metrics.clone()]);
+    let source_summaries = source_summaries
+        .map(|summaries| published_sources(summaries, parent_metrics, by_id.into_values()));
 
     SessionAnalysis {
         efficiency: Some(metrics.efficiency),
@@ -2931,6 +2943,58 @@ fn assemble_session_analysis(input: AssembledMetrics) -> SessionAnalysis {
     }
 }
 
+/// Only a multi-source publication needs separate allocations. The inclusive
+/// breakdown already covers a single source.
+fn published_sources(
+    summaries: BTreeMap<String, SessionSummary>,
+    parent: SessionMetrics,
+    children: impl ExactSizeIterator<Item = (SessionMetrics, Option<i64>)>,
+) -> BTreeMap<String, PublishedSource> {
+    let mut prices = HashMap::new();
+    if children.len() > 0 {
+        for metrics in std::iter::once(parent).chain(children.map(|(child, _)| child)) {
+            prices.insert(metrics.session_id, metrics.pricing_breakdown);
+        }
+    }
+    summaries
+        .into_iter()
+        .map(|(id, summary)| {
+            let pricing = prices.remove(&id);
+            (id, PublishedSource { summary, pricing })
+        })
+        .collect()
+}
+
+/// Restore allocations before computing the parent, roster and child costs.
+/// Older multi-source publications have only the inclusive allocation.
+fn replay_sources(
+    record: &AnalysisRecord,
+    agent: &str,
+    session_id: &str,
+    rows: &[TurnRow],
+) -> Option<(
+    BTreeMap<String, SessionSummary>,
+    BTreeMap<String, SessionMetrics>,
+)> {
+    let sources: BTreeMap<String, PublishedSource> =
+        serde_json::from_str(record.source_summaries_json.as_deref()?).ok()?;
+    let mut summaries = BTreeMap::new();
+    let mut prices = Vec::new();
+    for (id, source) in sources {
+        if let Some(pricing) = source.pricing {
+            prices.push((id.clone(), pricing));
+        }
+        summaries.insert(id, source.summary);
+    }
+    let mut metrics = metrics_by_source_with_summaries(agent, session_id, rows, &summaries);
+    for (id, pricing) in prices {
+        let source = metrics.get_mut(&id)?;
+        source.cost = price_breakdown(&pricing);
+        source.pricing_breakdown = pricing;
+    }
+    Some((summaries, metrics))
+}
+
 /// Rebuilds one session's `SessionAnalysis` from its last-published turn
 /// rows and the per-source summaries a worker pass persisted alongside
 /// them — seam R3c. Touches no transcript: every input comes from `store`.
@@ -2952,17 +3016,14 @@ pub fn analysis_from_rows(
     let published = store.published_replay(key).ok().flatten()?;
     let rows = published.rows;
     let record = published.record;
-    let source_summaries_json = record.source_summaries_json.as_deref()?;
-    let source_summaries: BTreeMap<String, SessionSummary> =
-        serde_json::from_str(source_summaries_json).ok()?;
+    let (source_summaries, mut by_source) =
+        replay_sources(&record, metrics_agent, session_id, &rows)?;
     let initial_context: Option<InitialContextBreakdown> = record
         .initial_context_json
         .as_deref()
         .and_then(|json| serde_json::from_str(json).ok());
 
     source_summaries.get(session_id)?;
-    let mut by_source =
-        metrics_by_source_with_summaries(metrics_agent, session_id, &rows, &source_summaries);
     let mut parent_metrics = by_source.remove(session_id)?;
     // Replay derives each source's tool-call history from
     // its rows' last-tool-only summary (`replay.rs`'s module doc comment),
@@ -2975,9 +3036,15 @@ pub fn analysis_from_rows(
     if let Some(initial_context) = initial_context {
         parent_metrics.initial_context = Some(initial_context);
     }
-    let merged =
+    let mut merged =
         metrics_from_rows_with_summaries(metrics_agent, session_id, &rows, &source_summaries)
             .ok()?;
+    merged.pricing_breakdown = serde_json::from_str(&record.pricing_breakdown_json).ok()?;
+    if by_source.is_empty() {
+        parent_metrics
+            .pricing_breakdown
+            .clone_from(&merged.pricing_breakdown);
+    }
 
     let mut by_id: HashMap<String, (SessionMetrics, Option<i64>)> = by_source
         .into_iter()
@@ -3112,6 +3179,8 @@ fn evidence_pass_with_hook(
             parent_fingerprint,
         } => {
             let StreamedSession {
+                parent,
+                subagents,
                 merged,
                 evidence,
                 started_at_epoch,
@@ -3123,9 +3192,12 @@ fn evidence_pass_with_hook(
             } = *session;
             EvidencePass {
                 analysis: SessionAnalysis {
+                    inclusive_pricing_breakdown: merged.pricing_breakdown.clone(),
                     metrics: Some(merged),
                     started_at_epoch,
-                    source_summaries,
+                    source_summaries: source_summaries.map(|summaries| {
+                        published_sources(summaries, parent, subagents.into_iter())
+                    }),
                     ..SessionAnalysis::unavailable()
                 },
                 source_fingerprint: parent_fingerprint,
@@ -3251,16 +3323,8 @@ pub fn subagent_analysis_from_rows(
     let subagent_id = parent_key.provider_id_for(subagent_id);
     let rows = published.rows;
     let record = published.record;
-    let source_summaries_json = record.source_summaries_json.as_deref()?;
-    let source_summaries: BTreeMap<String, SessionSummary> =
-        serde_json::from_str(source_summaries_json).ok()?;
-
-    let mut by_source = metrics_by_source_with_summaries(
-        metrics_agent,
-        parent_session_id,
-        &rows,
-        &source_summaries,
-    );
+    let (source_summaries, mut by_source) =
+        replay_sources(&record, metrics_agent, parent_session_id, &rows)?;
     let metrics = by_source.remove(subagent_id)?;
     let started_at_epoch = source_started_at_epoch(&source_summaries, &rows, subagent_id);
 

@@ -461,6 +461,79 @@ async fn opencode_v2_source_groups_publish_separate_costs_and_replay_child_drill
 }
 
 #[tokio::test]
+async fn replay_preserves_text_weighted_prices_for_the_session_and_child() {
+    for with_child in [false, true] {
+        let (directory, path) = database();
+        let db = Connection::open(&path).unwrap();
+        if !with_child {
+            db.execute("DELETE FROM session_v2 WHERE parent_id IS NOT NULL", [])
+                .unwrap();
+        }
+        // The second response has more text but the same step counters.
+        // Rows alone would split the smaller session output equally.
+        db.execute_batch(
+            "INSERT INTO session_message (id, session_id, type, seq, data)
+             SELECT id || '_second', session_id, type, 1,
+                    json_set(data, '$.model.id', 'claude-haiku-4-5',
+                             '$.content', json_array(json_object('type','text','text',hex(zeroblob(100)))))
+             FROM session_message WHERE session_id IN ('ses_parent','ses_child')",
+        ).unwrap();
+        drop(db);
+        let (store, key, live) = publish_fixture(directory.path(), path).await;
+        let replay =
+            analysis_from_rows(&store, &key, &key.session_id, AgentKind::OpenCode).unwrap();
+        assert_ne!(
+            live.inclusive_pricing_breakdown,
+            live.inclusive_model_breakdown
+        );
+        assert_eq!(
+            replay.inclusive_pricing_breakdown,
+            live.inclusive_pricing_breakdown
+        );
+        assert_eq!(replay.cost, live.cost);
+        assert_eq!(replay.top_level_cost, live.top_level_cost);
+        assert_eq!(replay.subagents_cost, live.subagents_cost);
+        if with_child {
+            let child = subagent_analysis_from_rows(
+                &store,
+                &key,
+                &key.session_id,
+                "ses_child",
+                AgentKind::OpenCode,
+            )
+            .unwrap();
+            let member_cost = |analysis: &SessionAnalysis| {
+                analysis
+                    .orchestration
+                    .as_ref()
+                    .unwrap()
+                    .members
+                    .iter()
+                    .find(|member| member.subagent_id == "ses_child")
+                    .unwrap()
+                    .cost
+            };
+            assert_eq!(child.cost, member_cost(&live));
+            assert_eq!(child.cost, member_cost(&replay));
+            assert_eq!(child.metrics.unwrap().cost, child.cost);
+            // Earlier publications saved only the inclusive allocation.
+            store
+                .lock()
+                .execute_batch(
+                    "UPDATE session_analysis SET source_summaries_json = json_remove(
+                    source_summaries_json, '$.ses_parent.pricing', '$.ses_child.pricing',
+                    '$.ses_grandchild.pricing')",
+                )
+                .unwrap();
+            let older =
+                analysis_from_rows(&store, &key, &key.session_id, AgentKind::OpenCode).unwrap();
+            assert_eq!(older.cost, live.cost);
+            assert_ne!(member_cost(&older), child.cost);
+        }
+    }
+}
+
+#[tokio::test]
 async fn opencode_v2_empty_or_rejected_parent_replays_zero_one_and_multiple_children() {
     for rejected in [false, true] {
         for child_count in 0..=2 {
@@ -520,6 +593,7 @@ async fn opencode_v2_empty_or_rejected_parent_replays_zero_one_and_multiple_chil
             assert_eq!(replay.top_level_cost, live.top_level_cost);
             assert_eq!(replay.model_runs, live.model_runs);
             let parent = live.source_summaries.as_ref().unwrap()["ses_parent"]
+                .summary
                 .accounting
                 .unwrap();
             assert_eq!(parent.retained_tokens, Some(Default::default()));
@@ -617,7 +691,7 @@ async fn opencode_v2_summary_only_children_publish_replay_and_open_without_sourc
                 )
                 .unwrap();
                 let metrics = child.metrics.as_ref().unwrap();
-                let expected_accounting = summaries[id].accounting.unwrap();
+                let expected_accounting = summaries[id].summary.accounting.unwrap();
                 assert_eq!(metrics.accounting, Some(expected_accounting));
                 assert_eq!(
                     metrics.token_reconciliation,
@@ -831,7 +905,12 @@ async fn opencode_v2_failed_compaction_keeps_usage_without_borrowing_the_parent_
         live.inclusive_model_breakdown["claude-opus-4-6"].input_tokens,
         10
     );
-    assert!(live.cost.is_none());
+    assert!(live.cost.unwrap().total_usd > 0.0);
+    assert_eq!(live.inclusive_pricing_breakdown[""].input_tokens, 20);
+    assert_eq!(
+        replay.inclusive_pricing_breakdown,
+        live.inclusive_pricing_breakdown
+    );
     assert_eq!(replay.inclusive_tokens, live.inclusive_tokens);
     assert_eq!(replay.cost, live.cost);
     assert_eq!(
