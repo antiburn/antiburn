@@ -91,8 +91,8 @@ pub(in crate::cloud::folder_sync) async fn assert_receipts_publish_during_discov
 #[tokio::test]
 async fn counts_each_active_session_once_and_keeps_scheduled_work_in_the_total() {
     let directory = tempfile::tempdir().unwrap();
-    let database = crate::cloud::tests::desktop_profile(&directory).join("queue.sqlite3");
-    tokio::fs::File::create(&database).await.unwrap();
+    let profile = crate::cloud::tests::desktop_profile(&directory);
+    let database = crate::store::database_path(&profile);
     let queue = Queue::open_desktop(database).await.unwrap();
     let owner = PolicyOwner {
         issuer: "issuer".into(),

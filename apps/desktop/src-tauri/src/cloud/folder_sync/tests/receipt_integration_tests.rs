@@ -330,7 +330,7 @@ async fn reviewed_desktop_folder_reaches_provider_receipts() {
 
 async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     let temp = tempfile::tempdir().unwrap();
-    let root = crate::cloud::tests::desktop_profile(&temp);
+    let root = crate::cloud::tests::desktop_profile_with(&temp, seed_legacy_data);
     let project = root.join("empty-project");
     fs::create_dir(&project).unwrap();
     let git = project.join(".git");
@@ -360,7 +360,6 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     fs::create_dir(&old_spool).unwrap();
     let old_chunk = old_spool.join("old-chunk.gz");
     fs::write(&old_chunk, b"synthetic prerelease spool").unwrap();
-    seed_legacy_data(&database);
     let store = crate::store::Store::open(&root).unwrap();
     store.initialize_cloud_setup().unwrap();
     store
