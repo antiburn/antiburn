@@ -247,9 +247,9 @@
         "cost": {
           "cacheReadUsd": 0.0,
           "cacheWriteUsd": 0.0,
-          "inputUsd": 0.9,
-          "outputUsd": 0.0005,
-          "totalUsd": 0.9005
+          "inputUsd": 1.8,
+          "outputUsd": 0.00075,
+          "totalUsd": 1.80075
         },
         "hasThinking": false,
         "isCacheRehydration": false,
@@ -4214,9 +4214,9 @@
     "cost": {
       "cacheReadUsd": 0.0,
       "cacheWriteUsd": 0.0,
-      "inputUsd": 0.9,
-      "outputUsd": 0.0005,
-      "totalUsd": 0.9005
+      "inputUsd": 1.8,
+      "outputUsd": 0.00075,
+      "totalUsd": 1.80075
     },
     "durationSecs": 0,
     "efficiency": {
@@ -4251,7 +4251,7 @@
     ],
     "peakContextTokens": 450000,
     "pricingBreakdown": {
-      "gpt-test": {
+      "gpt-test@272000": {
         "cache_creation_1h_tokens": 0,
         "cache_creation_tokens": 0,
         "cache_read_tokens": 0,

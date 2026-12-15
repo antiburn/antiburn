@@ -268,7 +268,7 @@ impl CodexSessionReader {
     /// `agent_message` addressed to the child might still arrive). A
     /// snapshot taken at that point would not reproduce a full pass, so
     /// this method reports `resume: None` whenever ownership is still
-    /// `Pending` or a cumulative-only sample still awaits its response
+    /// `Pending` or a legacy usage sample still awaits its response
     /// right before `finish` — even though `outcome` is
     /// [`VisitOutcome::AcceptedFull`] and the sink still finishes normally.
     /// The next change to this source costs one full pass instead of a
@@ -329,11 +329,11 @@ impl CodexSessionReader {
             // stays `Pending` for as long as any row is buffered, so the
             // two conditions coincide today, but a resume snapshot must
             // never depend on that coincidence holding.
-            // A following response can replace the last cumulative sample.
+            // A following response can replace the last legacy sample.
             // Re-read this prefix on append instead of freezing the fallback.
             let pending = state.ownership == ForkOwnership::Pending
                 || !state.pending_rows.is_empty()
-                || state.pending_cumulative.is_some();
+                || state.pending_usage.is_some();
             let settled_resume = if pending {
                 None
             } else {
@@ -479,7 +479,7 @@ struct CodexStreamState {
     #[serde(skip)]
     cumulative_usage: Usage,
     #[serde(skip)]
-    pending_cumulative: Option<Box<NormalizedEvent>>,
+    pending_usage: Option<Box<NormalizedEvent>>,
     started_at_ms: Option<i64>,
     owned_usage_seen: bool,
     effort_seen: bool,
@@ -733,7 +733,8 @@ impl CodexStreamState {
         record_index: Option<u64>,
         sink: &mut dyn RecordSink,
     ) {
-        if let Some(event) = self.settle_cumulative(&value, usage_is_owned) {
+        let (pending, duplicate) = self.settle_usage(&value, usage_is_owned);
+        if let Some(event) = pending {
             sink.record(NormalizedRecord::MetricsEvent(event));
         }
         if usage_is_owned && let Some(index) = record_index {
@@ -818,15 +819,7 @@ impl CodexStreamState {
             if !usage_is_owned {
                 self.observe_usage_total(&value);
             }
-            if usage_record_is_duplicate(
-                &mut self.previous_usage_key,
-                &mut self.recent_cross_format_usage,
-                &value,
-                usage_is_owned,
-            ) {
-                return;
-            }
-            if !usage_is_owned {
+            if duplicate || !usage_is_owned {
                 return;
             }
         }
@@ -848,8 +841,8 @@ impl CodexStreamState {
                     return;
                 }
                 self.owned_usage_seen = true;
-                if event.cumulative_delta {
-                    self.pending_cumulative = Some(Box::new(event));
+                if is_token_count {
+                    self.pending_usage = Some(Box::new(event));
                     return;
                 }
             }
@@ -1276,30 +1269,56 @@ impl CodexStreamState {
         Some(facts)
     }
 
-    /// Keep one fallback until the next usage or request boundary. Matching
-    /// totals identify the same response, but only its own record establishes
-    /// the served model, tier, timestamp and request context.
-    fn settle_cumulative(&mut self, value: &Value, owned: bool) -> Option<Box<NormalizedEvent>> {
-        self.pending_cumulative.as_ref()?;
-        if !owned
-            || matches!(
-                value["type"].as_str(),
-                Some("turn_context" | "session_meta")
-            )
-            || value["payload"]["type"] == "thread_settings_applied"
+    /// Return the legacy event to publish and whether to skip the current row.
+    /// A matching response supplies the served model, tier and timestamp.
+    fn settle_usage(&mut self, value: &Value, owned: bool) -> (Option<Box<NormalizedEvent>>, bool) {
+        let Some(format) = usage_record_format(value) else {
+            let boundary = match value["type"].as_str() {
+                Some("turn_context" | "session_meta" | "compacted") => true,
+                Some("event_msg") => matches!(
+                    value["payload"]["type"].as_str(),
+                    Some("thread_settings_applied" | "context_compacted" | "thread_rolled_back")
+                ),
+                Some("response_item") => value["payload"]["role"] == "user",
+                _ => false,
+            };
+            if boundary {
+                self.previous_usage_key = None;
+                self.recent_cross_format_usage = None;
+            }
+            // Publish usage before the next response item so its content
+            // cannot contribute to the previous response's estimates.
+            if !owned || boundary || value["type"] == "response_item" {
+                return (self.pending_usage.take(), false);
+            }
+            return (None, false);
+        };
+        let missing_thread_total = self.previous_usage_key.as_ref().is_some_and(|prior| {
+            prior.format == UsageRecordFormat::TokenUsageRecord
+                && prior.key.1.as_object().is_some_and(Map::is_empty)
+        });
+        let duplicate = usage_record_is_duplicate(
+            &mut self.previous_usage_key,
+            &mut self.recent_cross_format_usage,
+            value,
+            owned,
+        );
+        if !duplicate {
+            return (self.pending_usage.take(), false);
+        }
+        if missing_thread_total && format == UsageRecordFormat::LegacyTokenCount {
+            self.observe_usage_total(value);
+        }
+        if let Some(pending) = &self.pending_usage
+            && (format == UsageRecordFormat::TokenUsageRecord
+                || (pending.cumulative_delta
+                    && value["payload"]["info"]["last_token_usage"].is_object()))
+            && record_to_event(value).is_some()
         {
-            return self.pending_cumulative.take();
+            // Keep the sample until price_response consumes its baseline.
+            return (None, false);
         }
-        let (response, _) = usage_record_key(value)?;
-        if cumulative_usage(value) != Some(self.cumulative_usage) {
-            return self.pending_cumulative.take();
-        }
-        if response.is_object() && record_to_event(value).is_some() {
-            self.pending_cumulative = None;
-            self.previous_usage_key = None;
-            self.recent_cross_format_usage = None;
-        }
-        None
+        (None, true)
     }
 
     fn observe_usage_total(&mut self, value: &Value) {
@@ -1311,6 +1330,7 @@ impl CodexStreamState {
     /// A legacy total includes previous requests. Only its increase belongs
     /// to this record. Prefer per-response usage even when it is smaller.
     fn price_response(&mut self, value: &Value, event: &mut NormalizedEvent) {
+        let replaces_legacy = self.pending_usage.take().is_some();
         let payload = &value["payload"];
         let provider = self.current_provider.as_deref().or(Some("openai"));
         event.speed = crate::analysis::pricing::message_speed(payload, provider)
@@ -1340,7 +1360,8 @@ impl CodexStreamState {
                 };
             }
             self.cumulative_usage = total;
-        } else {
+        } else if !replaces_legacy {
+            // The legacy sample already advanced the baseline for this response.
             self.cumulative_usage = self.cumulative_usage.saturating_add(event.usage);
         }
     }
@@ -1350,11 +1371,6 @@ impl CodexStreamState {
         let payload_type = value.pointer("/payload/type").and_then(Value::as_str);
         let settings =
             record_type == Some("event_msg") && payload_type == Some("thread_settings_applied");
-        if settings || matches!(record_type, Some("session_meta" | "turn_context")) {
-            // A new request context separates equal usage totals from different requests.
-            self.previous_usage_key = None;
-            self.recent_cross_format_usage = None;
-        }
         let provider = if record_type == Some("session_meta") {
             value.pointer("/payload/model_provider")
         } else if settings {
@@ -1466,7 +1482,7 @@ impl CodexStreamState {
                 self.process_value(value, !inherited_only, None, sink);
             }
         }
-        if let Some(event) = self.pending_cumulative.take() {
+        if let Some(event) = self.pending_usage.take() {
             sink.record(NormalizedRecord::MetricsEvent(event));
         }
         self.completed.finish(sink);
@@ -2353,7 +2369,8 @@ fn parse_codex(content: &str) -> (Vec<NormalizedEvent>, Option<u64>, Option<Stri
         if let Ok(value) = serde_json::from_str::<Value>(line) {
             let usage_is_owned =
                 !unresolved_fork && owned_usage_start.is_none_or(|start| line_offset >= start);
-            if let Some(event) = controls.settle_cumulative(&value, usage_is_owned) {
+            let (pending, duplicate) = controls.settle_usage(&value, usage_is_owned);
+            if let Some(event) = pending {
                 events.push(*event);
             }
             controls.observe_model_and_effort(&value, usage_is_owned);
@@ -2372,12 +2389,7 @@ fn parse_codex(content: &str) -> (Vec<NormalizedEvent>, Option<u64>, Option<Stri
             if inherited_usage {
                 controls.observe_usage_total(&value);
             }
-            if usage_record_is_duplicate(
-                &mut controls.previous_usage_key,
-                &mut controls.recent_cross_format_usage,
-                &value,
-                usage_is_owned,
-            ) {
+            if duplicate {
                 continue;
             }
             let completed = controls
@@ -2406,8 +2418,8 @@ fn parse_codex(content: &str) -> (Vec<NormalizedEvent>, Option<u64>, Option<Stri
                         if ev.usage == Usage::default() {
                             continue;
                         }
-                        if ev.cumulative_delta {
-                            controls.pending_cumulative = Some(Box::new(ev));
+                        if record_type == Some("event_msg") {
+                            controls.pending_usage = Some(Box::new(ev));
                             continue;
                         }
                     }
@@ -2430,7 +2442,7 @@ fn parse_codex(content: &str) -> (Vec<NormalizedEvent>, Option<u64>, Option<Stri
             }
         }
     }
-    if let Some(event) = controls.pending_cumulative {
+    if let Some(event) = controls.pending_usage {
         events.push(*event);
     }
     (
@@ -3441,7 +3453,12 @@ fn usage_record_is_duplicate(
     if exact_cross_format_repeat || mismatched_cross_format_repeat {
         *recent = None;
     }
-    *previous = Some(current.clone());
+    // A legacy echo has no response ID. Keep the ID for the next comparison.
+    if !(exact_cross_format_repeat && format == UsageRecordFormat::LegacyTokenCount
+        || same_total && current.key.0.is_null())
+    {
+        *previous = Some(current.clone());
+    }
     if !duplicate {
         *recent = Some(current);
     }
@@ -3890,7 +3907,9 @@ mod tests {
         // usage keys. Only owned response items can supply fallback text.
         // Developer tool declarations can contain evidence keys in schemas.
         // The guard rejects calls and usage outside those schemas.
-        const EXPECTED_FINGERPRINT: u64 = 1_335_049_579_124_109_389;
+        // Both readers defer legacy usage until they can compare response
+        // evidence. This changes no eventless or inertness rules.
+        const EXPECTED_FINGERPRINT: u64 = 3_659_750_632_735_711_775;
         let source = include_str!("codex.rs").replace("\r\n", "\n");
         let start = source.find("fn observe_model_and_effort").unwrap();
         let end = source.find("\n#[cfg(test)]\nmod tests").unwrap();
@@ -4187,21 +4206,51 @@ mod tests {
         let context = r#"{"timestamp":"2026-12-10T10:00:00Z","type":"turn_context","payload":{"model":"gpt-6.2-astra","service_tier":"default"}}"#;
         let total = r#"{"timestamp":"2026-12-10T10:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300000,"output_tokens":100}}}}"#;
         let response = r#"{"timestamp":"2026-12-10T10:00:01Z","type":"token_usage_record","payload":{"response_model":"gpt-6.2-sol","service_tier":"priority","usage":{"input_tokens":300000,"output_tokens":100},"turn_token_usage":{},"thread_token_usage":{"input_tokens":300000,"output_tokens":100}}}"#;
-        for rows in [[context, total, response], [context, response, total]] {
+        let legacy = r#"{"timestamp":"2026-12-10T10:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":300000,"output_tokens":100},"total_token_usage":{"input_tokens":300000,"output_tokens":100}}}}"#;
+        let mismatched = r#"{"timestamp":"2026-12-10T10:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":300000,"output_tokens":100},"total_token_usage":{"input_tokens":400000,"output_tokens":150}}}}"#;
+        for sample in [total, legacy, mismatched] {
+            for rows in [[context, sample, response], [context, response, sample]] {
+                let text = rows.join("\n");
+                let (_, session) = collect_synthetic_codex(&text);
+                assert_eq!(parse_codex(&text).0, session.events);
+                assert_eq!(session.events.len(), 1);
+                let event = &session.events[0];
+                assert!(!event.cumulative_delta);
+                assert_eq!(
+                    event.ts_ms,
+                    parse_ts(&serde_json::json!("2026-12-10T10:00:01Z"))
+                );
+                assert_eq!(event.model.as_deref(), Some("gpt-6.2-sol"));
+                assert_eq!(event.speed.as_deref(), Some("fast"));
+                let metrics = crate::analysis::analyze_session(&session);
+                assert_eq!(
+                    metrics.pricing_breakdown["gpt-6.2-sol-fast@272000"].input_tokens,
+                    300000
+                );
+                assert!((metrics.cost.unwrap().total_usd - 2.403).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_legacy_usage_without_a_thread_total_advances_the_baseline_once() {
+        let legacy = r#"{"timestamp":"2026-12-10T10:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100}}}}"#;
+        let response = r#"{"timestamp":"2026-12-10T10:00:02Z","type":"token_usage_record","payload":{"usage":{"input_tokens":100},"turn_token_usage":{},"thread_token_usage":{}}}"#;
+        let total = r#"{"timestamp":"2026-12-10T10:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":110}}}}"#;
+        let legacy_with_total = r#"{"timestamp":"2026-12-10T10:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100},"total_token_usage":{"input_tokens":500}}}}"#;
+        let next = r#"{"timestamp":"2026-12-10T10:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":510}}}}"#;
+        for rows in [
+            [legacy, response, total],
+            [response, legacy, total],
+            [legacy_with_total, response, next],
+            [response, legacy_with_total, next],
+        ] {
             let text = rows.join("\n");
             let (_, session) = collect_synthetic_codex(&text);
             assert_eq!(parse_codex(&text).0, session.events);
-            assert_eq!(session.events.len(), 1);
-            let event = &session.events[0];
-            assert!(!event.cumulative_delta);
-            assert_eq!(event.model.as_deref(), Some("gpt-6.2-sol"));
-            assert_eq!(event.speed.as_deref(), Some("fast"));
-            let metrics = crate::analysis::analyze_session(&session);
-            assert_eq!(
-                metrics.pricing_breakdown["gpt-6.2-sol-fast@272000"].input_tokens,
-                300000
-            );
-            assert!((metrics.cost.unwrap().total_usd - 2.403).abs() < 1e-12);
+            assert_eq!(session.events.len(), 2);
+            assert_eq!(session.events[0].usage.input_tokens, 100);
+            assert_eq!(session.events[1].usage.input_tokens, 10);
         }
     }
 
@@ -4322,12 +4371,15 @@ mod tests {
             "\n",
         );
 
-        let (_, streamed) = collect_synthetic_codex(jsonl);
-        let (legacy_events, _, _, _) = parse_codex(jsonl);
-
-        assert_eq!(streamed.events, legacy_events);
-        assert_eq!(streamed.events.len(), 2);
-        assert_eq!(streamed.events[0].usage, streamed.events[1].usage);
+        let echo = r#"{"timestamp":"2026-09-01T00:10:01Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":5},"total_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":5}}}}"#;
+        let mut rows = jsonl.lines().collect::<Vec<_>>();
+        rows.insert(2, echo);
+        for text in [jsonl, &rows.join("\n")] {
+            let (_, streamed) = collect_synthetic_codex(text);
+            assert_eq!(streamed.events, parse_codex(text).0);
+            assert_eq!(streamed.events.len(), 2);
+            assert_eq!(streamed.events[0].usage, streamed.events[1].usage);
+        }
     }
 
     #[test]
@@ -4491,7 +4543,7 @@ mod tests {
         assert_eq!(streamed.events.len(), 1);
         assert_eq!(
             streamed.events[0].ts_ms,
-            parse_ts(&serde_json::json!("2026-09-01T02:00:01Z"))
+            parse_ts(&serde_json::json!("2026-09-01T02:00:02Z"))
         );
     }
 
@@ -5133,8 +5185,27 @@ mod tests {
         fn append_charges_only_the_increase_since_the_saved_response() {
             let directory = TempDir::new().unwrap();
             let first = r#"{"timestamp":"2026-01-01T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":50},"total_token_usage":{"input_tokens":150}}}}"#;
+            let boundary = r#"{"timestamp":"2026-01-01T00:00:01Z","type":"turn_context","payload":{"model":"gpt-test"}}"#;
             let path = write_source(&directory, format!("{first}\n").as_bytes());
             let input = file_input(&path);
+            let pending = CodexSessionReader
+                .visit_claimed_resumed(
+                    &input,
+                    &claim_for_path(&path),
+                    &fresh_snapshot(),
+                    &|| false,
+                    &mut SessionCollector::new("codex", "claimed-session"),
+                )
+                .unwrap();
+            assert!(
+                pending.resume.is_none(),
+                "the response can still replace the sample"
+            );
+            writeln!(
+                OpenOptions::new().append(true).open(&path).unwrap(),
+                "{boundary}"
+            )
+            .unwrap();
             let visit = CodexSessionReader
                 .visit_claimed_resumed(
                     &input,
