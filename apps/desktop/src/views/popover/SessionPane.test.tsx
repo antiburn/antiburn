@@ -83,6 +83,7 @@ function analysisPayload(sourcePath: string | null): SessionAnalysisPayload {
     startedAtEpoch: null,
     analysisPending: false,
     analysisStale: false,
+    analysisRefreshFailed: false,
     calledTools: null,
   }
 }
@@ -111,6 +112,40 @@ function pane(sourcePath: string | null) {
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.writeClipboardText.mockResolvedValue(undefined)
+})
+
+it("shows the last published analysis during a refresh and drops it when unavailable", () => {
+  const props = paneProps(null)
+  const payload: SessionAnalysisPayload = {
+    ...analysisPayload(null),
+    analysisStale: true,
+    summary: {
+      sessionCount: 1,
+      avgDurationSecs: 3600,
+      avgActiveSecs: 1800,
+      tokensInTotal: 120000,
+      tokensOutTotal: 8000,
+      peakContextTokens: 90000,
+      contextAvailable: true,
+      contextWindow: 200000,
+      buckets: [],
+      sessions: [],
+    },
+  }
+  const { rerender } = render(<SessionPane {...props} payload={payload} />)
+  expect(screen.getByText("Refreshing session analysis")).toBeInTheDocument()
+  expect(screen.getByRole("tab", { name: /^Cost/ })).toBeVisible()
+  rerender(
+    <SessionPane {...props} refreshing payload={{ ...payload, analysisRefreshFailed: true }} />,
+  )
+  expect(screen.queryByText("Refreshing session analysis")).toBeNull()
+  expect(screen.getByText("Refresh failed. Showing the last saved analysis.")).toBeVisible()
+  expect(screen.getByRole("tab", { name: /^Cost/ })).toBeVisible()
+  rerender(<SessionPane {...props} />)
+  expect(screen.queryByText(/Refresh failed/)).toBeNull()
+  expect(screen.queryByText("Refreshing session analysis")).toBeNull()
+  expect(screen.queryByRole("tab", { name: /^Cost/ })).toBeNull()
+  expect(screen.getByText("No session analysis available")).toBeVisible()
 })
 
 describe("SessionPane — copy path", () => {

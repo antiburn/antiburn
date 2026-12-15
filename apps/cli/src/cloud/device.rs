@@ -1,9 +1,12 @@
-//! Read the current device connection from the app's private local socket.
+//! Read the current device connection from Desktop's same-user broker.
 
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::config::Config;
+
+#[cfg(windows)]
+mod windows;
 
 pub(super) enum ReadScope {
     Sessions,
@@ -11,7 +14,7 @@ pub(super) enum ReadScope {
     Members,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum DeviceReply {
@@ -19,7 +22,7 @@ enum DeviceReply {
     Unavailable { status: BrokerStatus },
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum BrokerStatus {
@@ -38,31 +41,24 @@ pub(super) struct Connection {
     pub personal_workspace_id: Uuid,
 }
 
+#[cfg(any(unix, windows))]
+const UNAVAILABLE: &str = "could not read the local device connection";
+
 #[cfg(unix)]
-pub(super) async fn current(
-    config: &Config,
-    scope: ReadScope,
-) -> Result<Option<Connection>, String> {
+async fn connect(data: &std::path::Path) -> Result<Option<tokio::net::UnixStream>, String> {
     use std::io::ErrorKind;
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
-    let unavailable = "could not read the local device connection";
-    let Some(data) = config.data_root.clone().or_else(dirs::data_dir) else {
-        return Ok(None);
-    };
-    let data = data.join(&config.app_identifier);
     let path = data.join("cloud-device.sock");
     let socket = match tokio::fs::symlink_metadata(&path).await {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(unavailable.into()),
+        Err(_) => return Err(UNAVAILABLE.into()),
     };
-    let directory = tokio::fs::symlink_metadata(&data)
+    let directory = tokio::fs::symlink_metadata(data)
         .await
-        .map_err(|_| unavailable)?;
+        .map_err(|_| UNAVAILABLE)?;
     // SAFETY: geteuid takes no arguments and reads the current process identity.
     let user = unsafe { libc::geteuid() };
     if !directory.is_dir()
@@ -71,24 +67,44 @@ pub(super) async fn current(
         || !socket.file_type().is_socket()
         || socket.uid() != user
         || socket.mode() & 0o077 != 0
-        || tokio::fs::canonicalize(&data)
+        || tokio::fs::canonicalize(data)
             .await
-            .map_err(|_| unavailable)?
+            .map_err(|_| UNAVAILABLE)?
             != data
     {
-        return Err(unavailable.into());
+        return Err(UNAVAILABLE.into());
     }
 
+    let stream = match UnixStream::connect(path).await {
+        Ok(stream) => stream,
+        Err(error) if error.kind() == ErrorKind::ConnectionRefused => return Ok(None),
+        Err(_) => return Err(UNAVAILABLE.into()),
+    };
+    if stream.peer_cred().map_err(|_| UNAVAILABLE)?.uid() != user {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(Some(stream))
+}
+
+#[cfg(any(unix, windows))]
+pub(super) async fn current(
+    config: &Config,
+    scope: ReadScope,
+) -> Result<Option<Connection>, String> {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    #[cfg(windows)]
+    use windows::connect;
+
+    let Some(data) = config.data_root.clone().or_else(dirs::data_dir) else {
+        return Ok(None);
+    };
+    let data = data.join(&config.app_identifier);
     // Desktop may need to refresh and verify a saved connection before replying.
     tokio::time::timeout(Duration::from_secs(55), async {
-        let mut stream = match UnixStream::connect(path).await {
-            Ok(stream) => stream,
-            Err(error) if error.kind() == ErrorKind::ConnectionRefused => return Ok(None),
-            Err(_) => return Err(unavailable.into()),
+        let Some(mut stream) = connect(&data).await? else {
+            return Ok(None);
         };
-        if stream.peer_cred().map_err(|_| unavailable)?.uid() != user {
-            return Err(unavailable.into());
-        }
         stream
             .write_all(match scope {
                 ReadScope::Sessions => b"device-read-session-v1\n",
@@ -96,17 +112,17 @@ pub(super) async fn current(
                 ReadScope::Members => b"device-read-members-v1\n",
             })
             .await
-            .map_err(|_| unavailable)?;
+            .map_err(|_| UNAVAILABLE)?;
         let mut reply = Vec::new();
         stream
             .take(32 * 1024 + 1)
             .read_to_end(&mut reply)
             .await
-            .map_err(|_| unavailable)?;
+            .map_err(|_| UNAVAILABLE)?;
         if reply.len() > 32 * 1024 {
-            return Err(unavailable.into());
+            return Err(UNAVAILABLE.into());
         }
-        match serde_json::from_slice(&reply).map_err(|_| unavailable)? {
+        match serde_json::from_slice(&reply).map_err(|_| UNAVAILABLE)? {
             DeviceReply::Connected(connection) => Ok(Some(connection)),
             DeviceReply::Unavailable {
                 status: BrokerStatus::UpdateRequired,
@@ -128,10 +144,10 @@ pub(super) async fn current(
         }
     })
     .await
-    .map_err(|_| unavailable)?
+    .map_err(|_| UNAVAILABLE)?
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(super) async fn current(
     _config: &Config,
     _scope: ReadScope,

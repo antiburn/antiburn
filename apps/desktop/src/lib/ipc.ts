@@ -377,7 +377,7 @@ export async function openClaudeDesktopLimitsDocs(): Promise<void> {
   await invoke("open_claude_desktop_limits_docs")
 }
 
-/** Open the Antiburn Cloud waitlist in the system browser. */
+/** Open the public workspace page in the system browser. */
 export async function openCloudWaitlist(): Promise<void> {
   await invoke("open_cloud_waitlist")
 }

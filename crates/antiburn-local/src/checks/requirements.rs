@@ -1,5 +1,7 @@
 use super::observed;
-use crate::analysis::{CacheEvidence, EvidenceCoverage, EvidenceValue, SessionEvidence};
+use crate::analysis::{
+    CacheEvidence, EvidenceCoverage, EvidenceValue, SessionEvidence, SourceFormat,
+};
 use crate::checks::DetectorId;
 
 /// One fact a detector's finding or clean claim depends on. Each fact's
@@ -234,8 +236,7 @@ pub fn eligible(detector: DetectorId, evidence: &SessionEvidence) -> bool {
             .all(|fact| fact.state(evidence) != FactState::Unsupported)
 }
 
-fn source_supports_finding(detector: DetectorId, format: crate::analysis::SourceFormat) -> bool {
-    use crate::analysis::SourceFormat;
+fn source_supports_finding(detector: DetectorId, format: SourceFormat) -> bool {
     matches!(
         (format, detector),
         (
@@ -261,6 +262,7 @@ fn source_supports_finding(detector: DetectorId, format: crate::analysis::Source
             DetectorId::SessionsOverDepth
                 | DetectorId::OverpoweredSubagents
                 | DetectorId::OldModelUsage
+                | DetectorId::OveruseOfFastMode
                 | DetectorId::CacheChurn,
         ) | (
             SourceFormat::PiV3Jsonl,
@@ -316,14 +318,28 @@ pub fn clean_facts_complete(detector: DetectorId, evidence: &SessionEvidence) ->
         DetectorId::UnusedSkills | DetectorId::UnusedMcpServers | DetectorId::UnusedBuiltInTools
     ) && evidence.coverage == EvidenceCoverage::Complete
         && source_supports_clean(detector, evidence.capabilities.source_format)
+        && (evidence.capabilities.source_format != SourceFormat::OpenCodeSqliteV2
+            || v2_requests_complete(detector, evidence))
         && requirements(detector)
             .clean
             .iter()
             .all(|fact| fact.state(evidence) == FactState::Complete)
 }
 
-fn source_supports_clean(detector: DetectorId, format: crate::analysis::SourceFormat) -> bool {
-    use crate::analysis::SourceFormat;
+/// V2 can save an assistant message before it saves token usage. A missing
+/// request size cannot prove that depth or cache use stayed below the limit.
+fn v2_requests_complete(detector: DetectorId, evidence: &SessionEvidence) -> bool {
+    let EvidenceValue::Complete(turns) = &evidence.eligibility else {
+        return false;
+    };
+    turns.assistant_turns > 0
+        && (!matches!(
+            detector,
+            DetectorId::SessionsOverDepth | DetectorId::CacheChurn
+        ) || turns.depth_eligible_turns == turns.assistant_turns)
+}
+
+fn source_supports_clean(detector: DetectorId, format: SourceFormat) -> bool {
     matches!(
         (format, detector),
         (
@@ -334,16 +350,25 @@ fn source_supports_clean(detector: DetectorId, format: crate::analysis::SourceFo
                 | SourceFormat::PiV3Jsonl,
             _,
         ) | (
+            SourceFormat::OpenCodeSqliteV2,
+            DetectorId::SessionsOverDepth
+                | DetectorId::OverpoweredSubagents
+                | DetectorId::OldModelUsage
+                | DetectorId::OveruseOfFastMode
+                | DetectorId::CacheChurn,
+        ) | (
             SourceFormat::CopilotCliJsonl,
             DetectorId::OverpoweredSubagents | DetectorId::OldModelUsage,
         )
     )
 }
 
-/// A clean claim is out of reach when a clean fact is `Unsupported`.
+/// A source that only supports findings cannot prove a clean result, even
+/// when all observed facts are complete.
 pub fn clean_fact_unsupported(detector: DetectorId, evidence: &SessionEvidence) -> bool {
-    requirements(detector)
-        .clean
-        .iter()
-        .any(|fact| fact.state(evidence) == FactState::Unsupported)
+    !source_supports_clean(detector, evidence.capabilities.source_format)
+        || requirements(detector)
+            .clean
+            .iter()
+            .any(|fact| fact.state(evidence) == FactState::Unsupported)
 }

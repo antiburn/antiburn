@@ -417,6 +417,10 @@ fn claude_jsonl_folder_selected_through_spool() {
         .unwrap();
     assert_eq!(transcript.role, "native_transcript");
     assert_eq!(transcript.schema, "claude-jsonl");
+    assert_eq!(
+        outcome.native_streams,
+        fs::read(claude_root.join("synthetic-main-session.jsonl")).unwrap()
+    );
     // Native `summary` title record retained in exact native bytes.
     assert!(native_contains(
         &outcome.native_streams,
@@ -539,6 +543,7 @@ fn codex_jsonl_folder_selected_through_spool() {
         .unwrap();
     assert_eq!(transcript.role, "native_transcript");
     assert_eq!(transcript.schema, "codex-jsonl");
+    assert_eq!(outcome.native_streams, fs::read(rollout).unwrap());
     assert_eq!(
         outcome.manifest.streams.len(),
         2,
@@ -578,6 +583,7 @@ fn pi_jsonl_folder_selected_through_spool() {
         .unwrap();
     assert_eq!(transcript.role, "native_transcript");
     assert_eq!(transcript.schema, "pi-jsonl");
+    assert_eq!(outcome.native_streams, fs::read(session).unwrap());
     assert_eq!(
         outcome.manifest.streams.len(),
         2,
@@ -689,12 +695,25 @@ fn opencode_sqlite_v2_folder_selected_through_spool() {
         [
             "session_v2",
             "session_message",
+            "session_part",
+            "event_sequence",
+            "event",
             "session_inbox",
             "blob_ref",
             "blob"
         ]
     );
-    let [session, messages, inbox, blob_ref, blob] = tables.as_slice() else {
+    let [
+        session,
+        messages,
+        parts,
+        sequences,
+        events,
+        inbox,
+        blob_ref,
+        blob,
+    ] = tables.as_slice()
+    else {
         panic!("capture did not contain the selected tables");
     };
     assert_eq!(session.rows.len(), 1);
@@ -704,6 +723,38 @@ fn opencode_sqlite_v2_folder_selected_through_spool() {
         "Unapproved parent content."
     ));
     let connection = rusqlite::Connection::open(&database).unwrap();
+    for (column, count) in [("tokens_input", 19), ("tokens_cache_write", 0)] {
+        let index = session
+            .columns
+            .iter()
+            .position(|c| c.name == column)
+            .unwrap();
+        assert_eq!(session.rows[0][index], NativeCell::Integer(count));
+    }
+    assert_eq!(parts.rows.len(), 1);
+    assert_eq!(sequences.rows.len(), 1);
+    assert_eq!(events.rows.len(), 2);
+    for (row, query) in [
+        (
+            &messages.rows[1],
+            "SELECT data FROM session_message WHERE id='synthetic-msg-2'",
+        ),
+        (
+            &parts.rows[0],
+            "SELECT data FROM session_part WHERE message_id='synthetic-msg-2'",
+        ),
+        (
+            &events.rows[0],
+            "SELECT data FROM event WHERE id='synthetic-step'",
+        ),
+        (
+            &events.rows[1],
+            "SELECT data FROM event WHERE id='synthetic-generation'",
+        ),
+    ] {
+        let data: String = connection.query_row(query, [], |row| row.get(0)).unwrap();
+        assert_eq!(row.last(), Some(&NativeCell::Text(data.into_bytes())));
+    }
     assert_eq!(
         session.columns,
         observable_columns(&connection, "session_v2")
@@ -778,6 +829,9 @@ fn cursor_ide_composer_folder_selected_through_spool() {
     assert_eq!(outcome.metadata["version_scan_complete"], false);
     assert_eq!(outcome.metadata["owned_version_complete"], false);
     // Native composer `name` retained in native rows; not metadata; no lineage.
+    for model in ["synthetic-selection", "synthetic-reply-model"] {
+        assert!(native_sqlite_cell_contains(&outcome.native_streams, model));
+    }
     assert!(native_sqlite_cell_contains(
         &outcome.native_streams,
         "Synthetic native title"

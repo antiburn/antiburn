@@ -110,15 +110,21 @@ impl Store {
         pending: &PendingSourceFingerprint,
         fingerprint: &str,
         now: i64,
-        stopped: impl FnOnce() -> bool,
+        stopped: impl Fn() -> bool,
     ) -> Result<bool> {
         let mut connection = self.lock();
-        if stopped() || self.destructive_write_epoch.load(Ordering::Acquire) != pending.global_fence
-        {
+        let stale = || {
+            stopped()
+                || self.destructive_write_epoch.load(Ordering::Acquire) != pending.global_fence
+        };
+        if stale() {
             return Ok(false);
         }
         let next_attempt = now + reconciliation_delay(pending.updated_at_epoch, now);
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if stale() {
+            return Ok(false);
+        }
         let changed = transaction.execute(
             "UPDATE session SET source_fingerprint = ?8, strict_fingerprint_pending = 0,
                     source_generation = source_generation + CASE
@@ -192,15 +198,15 @@ impl Store {
         excluded: &HashSet<SessionKey>,
         limit: usize,
         pass_started_at: i64,
-        stopped: impl FnOnce() -> bool,
+        stopped: impl Fn() -> bool,
     ) -> Result<Vec<PendingSourceFingerprint>> {
         let mut connection = self.lock();
-        if stopped() {
+        if stopped() || limit == 0 {
             return Ok(Vec::new());
         }
-        let transaction = connection.transaction()?;
+        // An idle scan needs no writer. Recheck eligibility when claiming each candidate.
         let keys = {
-            let mut statement = transaction.prepare(
+            let mut statement = connection.prepare(
                 "SELECT environment_key, agent, session_id FROM session
                   WHERE fingerprint_source_path IS NOT NULL AND fingerprint_in_flight = 0
                     AND environment_key = 'native' AND agent = 'opencode' AND source_kind = 'providerDb'
@@ -223,12 +229,20 @@ impl Store {
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let mut work = Vec::new();
-        for key in keys
+        let mut keys = keys
             .into_iter()
             .filter(|key| !excluded.contains(key))
             .take(limit)
-        {
+            .peekable();
+        if keys.peek().is_none() {
+            return Ok(Vec::new());
+        }
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if stopped() {
+            return Ok(Vec::new());
+        }
+        let mut work = Vec::new();
+        for key in keys {
             if let Some(pending) = self.source_fingerprint_snapshot_in(&transaction, &key)?
                 && pending.source_path.is_some()
             {
@@ -238,10 +252,13 @@ impl Store {
                        AND source_fingerprint IS ?7 AND fingerprint_in_flight = 0
                        AND source_kind = 'providerDb' AND fingerprint_source_path IS ?9
                        AND source_label = ?10
-                       AND COALESCE(fingerprint_next_attempt_at_epoch, 0) <= ?8",
+                       AND COALESCE(fingerprint_next_attempt_at_epoch, 0) <= ?8
+                       AND source_format IN ('\"open_code_sqlite_v2\"', '\"open_code_v2_sqlite\"')
+                       AND (strict_fingerprint_pending = 1 OR fingerprint_checked_at_epoch IS NULL
+                            OR fingerprint_checked_at_epoch < ?11)",
                     params![key.environment_key, key.agent, key.session_id, pending.incarnation,
                         pending.generation, pending.admission_revision, pending.fingerprint, now,
-                        pending.source_path, pending.source_label],
+                        pending.source_path, pending.source_label, pass_started_at],
                 )? == 1;
                 if claimed {
                     work.push(pending);

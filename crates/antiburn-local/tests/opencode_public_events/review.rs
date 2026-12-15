@@ -66,8 +66,9 @@ fn parser_65_saved_live_cursor_keeps_progress_public_baseline_and_frozen_context
 }
 
 #[test]
-fn parser_66_saved_live_cursor_keeps_progress_public_baseline_and_frozen_context() {
+fn parser_66_and_67_saved_live_cursors_keep_progress_public_baseline_and_frozen_context() {
     compatible_live_cursor_keeps_progress_public_baseline_and_frozen_context(66);
+    compatible_live_cursor_keeps_progress_public_baseline_and_frozen_context(67);
 }
 
 fn compatible_live_cursor_keeps_progress_public_baseline_and_frozen_context(parser_revision: i64) {
@@ -194,7 +195,7 @@ fn compatible_parser_revisions_require_the_current_journal_layout() {
     let (_directory, path, connection) = journal();
     v1_messages(&connection);
     let initial = read(&path, "root", None, None, &|| false).unwrap();
-    for parser_revision in [63, 64, 65, 66, PARSER_REVISION] {
+    for parser_revision in 63..=PARSER_REVISION {
         for live_revision in [2, 4, 6] {
             let mut incompatible = serde_json::to_value(&initial.cursor).unwrap();
             incompatible["parser_revision"] = json!(parser_revision);
@@ -218,14 +219,19 @@ fn compatible_parser_revisions_require_the_current_journal_layout() {
 }
 
 #[test]
-fn parser_66_cold_retry_keeps_its_original_digest_and_frontier() {
+fn parser_66_and_67_cold_retries_keep_their_original_digest_and_frontier() {
+    check_cold_retry(66);
+    check_cold_retry(67);
+}
+
+fn check_cold_retry(parser_revision: i64) {
     use sha2::{Digest, Sha256};
 
     let (_directory, path, connection) = journal();
     v1_messages(&connection);
     let initial = read(&path, "root", None, None, &|| false).unwrap();
     let mut old = serde_json::to_value(&initial.cursor).unwrap();
-    old["parser_revision"] = json!(66);
+    old["parser_revision"] = json!(parser_revision);
     let cursor: OpenCodeJournalCursor = serde_json::from_value(old).unwrap();
     let mut receipt: serde_json::Value =
         serde_json::from_str(&initial.cold_retry_json().unwrap().unwrap()).unwrap();
@@ -239,7 +245,7 @@ fn parser_66_cold_retry_keeps_its_original_digest_and_frontier() {
         .unwrap(),
     )
     .into();
-    receipt["parser_revision"] = json!(66);
+    receipt["parser_revision"] = json!(parser_revision);
     receipt["cold_replay"]["output_sha256"] = json!(digest);
     let cursor: OpenCodeJournalCursor = serde_json::from_value(receipt.clone()).unwrap();
     let retry = read(&path, "root", Some(&cursor), None, &|| false).unwrap();
@@ -268,8 +274,9 @@ fn parser_65_strict_cursor_continues_after_its_existing_frontier() {
 }
 
 #[test]
-fn parser_66_strict_cursor_continues_after_its_existing_frontier() {
+fn parser_66_and_67_strict_cursors_continue_after_their_existing_frontier() {
     compatible_strict_cursor_continues_after_its_existing_frontier(66);
+    compatible_strict_cursor_continues_after_its_existing_frontier(67);
 }
 
 fn compatible_strict_cursor_continues_after_its_existing_frontier(parser_revision: i64) {

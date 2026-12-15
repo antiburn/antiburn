@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "session": {"input":110,"output":41,"cacheRead":20,"cacheWrite":0},
+  "turns": [
+    {"model":"gpt-6.2-sol","input":100,"output":20,"cacheRead":10,"characters":16,"outputCharacters":8},
+    {"model":"gpt-6.2-sol","speed":"fast","output":1,"characters":4,"outputCharacters":12},
+    {"model":"gpt-6.2-astra","characters":12,"outputCharacters":4}
+  ],
+  "expected": [
+    {"input":100,"output":20,"cacheRead":10,"usd":0.000401},
+    {"input":3,"output":1,"cacheRead":3,"usd":0.0000326},
+    {"input":7,"output":20,"cacheRead":7,"usd":0.0008588}
+  ],
+  "usd":0.0012924
+}

@@ -97,9 +97,7 @@ fn badge_status(
             {
                 BadgeStatus::Clean
             } else if clean_fact_unsupported(detector, evidence) {
-                // An `Unsupported` clean fact blocks a clean claim for
-                // every session from this source. Report the capability
-                // gap, not the coverage.
+                // A complete read cannot supply a capability the source lacks.
                 BadgeStatus::NotAssessed(NotAssessedReason::CapabilityMissing)
             } else {
                 BadgeStatus::NotAssessed(NotAssessedReason::IncompleteEvidence)
@@ -336,6 +334,16 @@ mod tests {
 
         assert_eq!(
             badge(&evidence, BadgeId::ExcessCacheRehydration).status,
+            BadgeStatus::NotAssessed(NotAssessedReason::CapabilityMissing)
+        );
+    }
+
+    #[test]
+    fn a_finding_only_source_reports_its_limit_even_with_complete_facts() {
+        let mut evidence = claude_evidence("synthetic-finding-only");
+        evidence.capabilities.source_format = crate::analysis::SourceFormat::AmpThreadJson;
+        assert_eq!(
+            badge(&evidence, BadgeId::SessionOverdepth).status,
             BadgeStatus::NotAssessed(NotAssessedReason::CapabilityMissing)
         );
     }

@@ -28,11 +28,41 @@ use tokio::sync::{Notify, Semaphore, watch};
 
 const CLOUD_WAIT_MIN_MS: i64 = 5_000;
 
+/// Acquire the shared Desktop writer on a blocking thread. Retry only before
+/// reading a revision or applying a choice. Never replay a commit. Bound the
+/// wait so a persistent lock still lets the user leave setup.
+pub fn begin_desktop_write(connection: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    let started = std::time::Instant::now();
+    for delay in [50, 150, 350] {
+        // The exclusive borrow above rules out nested transactions. Borrow
+        // immutably here so a failed BEGIN can release its borrow and retry.
+        match Transaction::new_unchecked(connection, TransactionBehavior::Immediate) {
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                // The connection's busy handler can already have waited five
+                // seconds. Allow one more such wait, not four in succession.
+                if started.elapsed() >= Duration::from_secs(6) {
+                    return Err(error);
+                }
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
+}
+
 /// Bound each page a producer can submit to the delivery queue.
 pub const MAX_BATCH_DELIVERIES: usize = 64;
 /// Bound the serialized locators and routing evidence in one submitted page.
 pub const MAX_BATCH_BYTES: usize = 1024 * 1024;
 const MAX_DELIVERY_BYTES: usize = 64 * 1024;
+// Advance only when the reader can recover previously absent checkout data.
+const CHECKOUT_SCAN_VERSION: u32 = 2;
 const MALFORMED_WORK_RETRY: Duration = Duration::from_secs(300);
 
 #[cfg(test)]
@@ -134,6 +164,15 @@ fn valid_recorded_cwds(paths: &[PathBuf]) -> bool {
 }
 
 impl Delivery {
+    /// A checkout review reuses the original provider activity digest.
+    pub(crate) fn checkout_review(&self) -> Option<(&str, &str)> {
+        let (activity, review) = self.activity_key.rsplit_once(":checkout-v")?;
+        let (version, accepted) = review.split_once(':')?;
+        let version = version.parse::<u32>().ok()?;
+        ((1..=CHECKOUT_SCAN_VERSION).contains(&version) && valid_fingerprint(accepted))
+            .then_some((activity, accepted))
+    }
+
     /// Return the title digest the worker must verify before a new export.
     pub fn selected_title_fingerprint(&self) -> Option<&str> {
         self.activity_and_title().1
@@ -142,15 +181,18 @@ impl Delivery {
     /// Split the provider activity from an optional verified title digest.
     /// The sequence separates observed changes that return to an older title.
     pub(crate) fn activity_and_title(&self) -> (&str, Option<&str>) {
+        let key = self
+            .checkout_review()
+            .map_or(self.activity_key.as_str(), |(activity, _)| activity);
         if antiburn_cloud_capture::title::supports(self.locator.format)
-            && let Some((activity, title)) = self.activity_key.rsplit_once(":title-v1:")
+            && let Some((activity, title)) = key.rsplit_once(":title-v1:")
             && let Some((sequence, fingerprint)) = title.split_once(':')
             && sequence.parse::<i64>().is_ok_and(|sequence| sequence > 0)
-            && valid_title_fingerprint(fingerprint)
+            && valid_fingerprint(fingerprint)
         {
             return (activity, Some(fingerprint));
         }
-        (&self.activity_key, None)
+        (key, None)
     }
 
     fn encode(&self) -> Result<Vec<u8>> {
@@ -217,7 +259,7 @@ impl Delivery {
     }
 }
 
-fn valid_title_fingerprint(fingerprint: &str) -> bool {
+fn valid_fingerprint(fingerprint: &str) -> bool {
     fingerprint.len() == 64
         && fingerprint
             .bytes()
@@ -375,6 +417,7 @@ impl AcceptedSource {
 #[derive(Clone)]
 pub struct Queue {
     path: Arc<PathBuf>,
+    desktop: bool,
     blocking: Arc<Semaphore>,
     pub(crate) wake: Arc<Notify>,
     changes: watch::Sender<u64>,
@@ -564,8 +607,20 @@ impl Queue {
     /// tables. The host supplies a path in its private application data directory.
     /// On Windows, the existing parent must use a protected current-user ACL.
     pub async fn open(path: PathBuf) -> Result<Self> {
+        Self::initialize(path, false).await
+    }
+
+    /// Add the queue to the existing Desktop store after Desktop opens it.
+    /// On Windows, each connection checks the profile, database and sidecars
+    /// against the Desktop ACL policy. It never creates a missing store.
+    pub async fn open_desktop(path: PathBuf) -> Result<Self> {
+        Self::initialize(path, true).await
+    }
+
+    async fn initialize(path: PathBuf, desktop: bool) -> Result<Self> {
         let queue = Self {
             path: Arc::new(path),
+            desktop,
             blocking: Arc::new(Semaphore::new(1)),
             wake: Arc::new(Notify::new()),
             changes: watch::channel(0).0,
@@ -817,9 +872,12 @@ impl Queue {
     {
         let queue = self.clone();
         self.run::<_, E>(move |connection| {
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(QueueError::from)?;
+            let transaction = if queue.desktop {
+                begin_desktop_write(connection)
+            } else {
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)
+            }
+            .map_err(QueueError::from)?;
             let result = work(&transaction)?;
             transaction.commit().map_err(QueueError::from)?;
             queue.publish_change();
@@ -1105,7 +1163,7 @@ impl Queue {
         owner: &WorkerOwner,
         discard: impl FnOnce() -> T,
     ) -> Result<T> {
-        let mut connection = open(&self.path)?;
+        let mut connection = open(self)?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         owner.check()?;
         let unstarted: bool = tx.query_row(
@@ -1130,7 +1188,7 @@ impl Queue {
         reconcile: bool,
         owner: &WorkerOwner,
     ) -> Result<()> {
-        let mut connection = open(&self.path)?;
+        let mut connection = open(self)?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         owner.check()?;
         expect_one(tx.execute(
@@ -1338,7 +1396,7 @@ impl Queue {
         owner: &WorkerOwner,
     ) -> Result<bool> {
         owner.check()?;
-        open(&self.path)?
+        open(self)?
             .query_row(
                 "SELECT EXISTS (
                  SELECT 1 FROM sync_manifest_dispatch WHERE capture_id = ?1 AND started = 0
@@ -1546,8 +1604,8 @@ impl Queue {
         &self,
         work: impl FnOnce(&mut Connection) -> std::result::Result<T, E> + Send + 'static,
     ) -> std::result::Result<T, E> {
-        self.run_on_database(move |path| {
-            let mut connection = open(path).map_err(QueueError::from)?;
+        self.run_on_database(move |queue| {
+            let mut connection = open(queue).map_err(QueueError::from)?;
             work(&mut connection)
         })
         .await
@@ -1555,7 +1613,7 @@ impl Queue {
 
     async fn run_on_database<T: Send + 'static, E: From<QueueError> + Send + 'static>(
         &self,
-        work: impl FnOnce(&Path) -> std::result::Result<T, E> + Send + 'static,
+        work: impl FnOnce(&Queue) -> std::result::Result<T, E> + Send + 'static,
     ) -> std::result::Result<T, E> {
         let permit = self
             .blocking
@@ -1563,10 +1621,10 @@ impl Queue {
             .acquire_owned()
             .await
             .map_err(|_| QueueError::Unavailable)?;
-        let path = self.path.clone();
+        let queue = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            work(&path)
+            work(&queue)
         })
         .await
         .map_err(|_| QueueError::Unavailable)?
@@ -1598,13 +1656,25 @@ impl std::ops::DerefMut for QueueConnection {
     }
 }
 
-fn open(path: &Path) -> rusqlite::Result<QueueConnection> {
+fn open(queue: &Queue) -> rusqlite::Result<QueueConnection> {
+    let path = queue.path.as_path();
     #[cfg(test)]
     DATABASE_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]
-    let access = antiburn_cloud_capture::windows::QueueDatabaseAccess::pin(path)
-        .map_err(|_| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
-    let connection = Connection::open(path)?;
+    let access = {
+        use antiburn_cloud_capture::windows::QueueDatabaseAccess;
+        if queue.desktop {
+            QueueDatabaseAccess::pin_desktop(path)
+        } else {
+            QueueDatabaseAccess::pin(path)
+        }
+        .map_err(|_| rusqlite::Error::InvalidPath(path.to_path_buf()))?
+    };
+    let connection = if queue.desktop {
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?
+    } else {
+        Connection::open(path)?
+    };
     #[cfg(windows)]
     {
         use rusqlite::ffi;

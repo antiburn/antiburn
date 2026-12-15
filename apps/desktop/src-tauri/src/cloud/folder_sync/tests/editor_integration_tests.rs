@@ -17,26 +17,22 @@ fn editor_availability_preserves_access_reasons_without_capture() {
         serde_json::to_value(ready.with_capture_worker(false)).unwrap(),
         "capture-unavailable"
     );
-    let expected = if cfg!(unix) {
-        "ready"
-    } else {
-        "capture-unavailable"
-    };
     assert_eq!(
         serde_json::to_value(ready.with_capture_worker(true)).unwrap(),
-        expected
+        "ready"
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn codex_title_home_needs_a_scope_without_previous_approvals() {
     let directory = tokio::task::spawn_blocking(tempfile::tempdir)
         .await
         .unwrap()
         .unwrap();
-    let root = directory.path();
-    let queue = open_queue(root.join("sync.sqlite3")).await.unwrap();
+    let root = crate::cloud::tests::desktop_profile(&directory);
+    let database = root.join("sync.sqlite3");
+    tokio::fs::File::create(&database).await.unwrap();
+    let queue = open_queue(database).await.unwrap();
     let owner = PolicyOwner {
         issuer: "https://auth.example.test".into(),
         resource: "https://api.example.test".into(),
@@ -142,18 +138,26 @@ async fn codex_title_home_needs_a_scope_without_previous_approvals() {
     assert!(!scan_can_read_title().await.unwrap());
 }
 
-#[cfg(unix)]
 async fn create_codex_title_home(
     directory: PathBuf,
 ) -> antiburn_cloud_capture::title::CodexTitleHome {
     use antiburn_cloud_capture::title::CodexTitleHome;
-    use std::os::unix::fs::MetadataExt;
-
     tokio::task::spawn_blocking(move || {
-        let sessions = directory.canonicalize().unwrap().join("codex/sessions");
+        let sessions =
+            crate::cloud::file_sources::provider_test_path(&directory).join("codex/sessions");
         std::fs::create_dir_all(&sessions).unwrap();
-        let metadata = sessions.metadata().unwrap();
-        CodexTitleHome::admit(&sessions, (metadata.dev(), metadata.ino())).unwrap()
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = sessions.metadata().unwrap();
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(windows)]
+        let identity = {
+            use antiburn_cloud_capture::windows::{open_source, queue_file_identity};
+            queue_file_identity(&open_source(&sessions, true).unwrap()).unwrap()
+        };
+        CodexTitleHome::admit(&sessions, identity).unwrap()
     })
     .await
     .unwrap()
@@ -387,10 +391,11 @@ fn editor_notifies_account_when_a_check_loses_its_session() {
 #[tokio::test]
 async fn editor_revision_and_folder_approval_commit_together() {
     let directory = tempfile::tempdir().unwrap();
-    let folder = directory.path().join("empty");
+    let profile = crate::cloud::tests::desktop_profile(&directory);
+    let folder = profile.join("empty");
     tokio::fs::create_dir(&folder).await.unwrap();
-    let database = crate::store::database_path(directory.path());
-    let store = crate::store::Store::open(directory.path()).unwrap();
+    let database = crate::store::database_path(&profile);
+    let store = crate::store::Store::open(&profile).unwrap();
     store.initialize_cloud_setup().unwrap();
     store
         .update_cloud_draft("account", "personal", |_| {
@@ -412,15 +417,12 @@ async fn editor_revision_and_folder_approval_commit_together() {
         account_id: owner.account_id.clone(),
         destination_id: workspace.id.clone(),
         grant_id: "grant-1".into(),
-        grant_expires_at: 123,
+        grant_expires_at: 1_800_000_100,
     };
-    #[cfg(unix)]
     let title_homes = BTreeMap::from([(
         "codex-store".to_owned(),
-        create_codex_title_home(directory.path().to_owned()).await,
+        create_codex_title_home(profile).await,
     )]);
-    #[cfg(not(unix))]
-    let title_homes = BTreeMap::new();
     let review = |path| {
         let id = "folder".to_owned();
         let scope = "codex-store".to_owned();
@@ -467,6 +469,16 @@ async fn editor_revision_and_folder_approval_commit_together() {
         }
     };
     let approved_at = 1_800_000_000_000;
+    let expired = review(folder.clone());
+    let account = owner.clone();
+    assert!(
+        queue
+            .write(move |tx| expired.commit(tx, &account, 1_800_000_100_000))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(load(&queue, &owner).await.unwrap().0.approvals.is_empty());
     let mut invalid = review(folder.clone());
     invalid.folders.get_mut("folder").unwrap().directory_id = Some("x".repeat(512 * 1024));
     let account = owner.clone();
@@ -516,18 +528,31 @@ async fn editor_revision_and_folder_approval_commit_together() {
 
     let first = review(folder.clone());
     let account = owner.clone();
-    let receipt = queue
-        .write(move |tx| first.commit(tx, &account, approved_at))
-        .await
-        .unwrap()
+    // Start syncing while a scan owns the writer. A pending save must not
+    // publish completion or require another click when the writer releases.
+    let mut writer = rusqlite::Connection::open(&database).unwrap();
+    let transaction = writer
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
+    let mut save = std::pin::pin!(queue.write(move |tx| first.commit(tx, &account, approved_at)));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut save)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store.cloud_draft("account", "personal").unwrap().as_deref(),
+        Some(r#"{"screen":"folders"}"#)
+    );
+    transaction.commit().unwrap();
+    let receipt = save.await.unwrap().unwrap();
     assert_eq!(receipt.revision, 1);
     assert_eq!(receipt.selection.roots[0].folder_id, "folder");
     let complete = SavedDraft::decode(store.cloud_draft("account", "personal").unwrap()).unwrap();
     assert!(complete.screen_for(&binding.draft_grant()) == Screen::Complete);
     let replacement = DraftGrantBinding {
         grant_id: "grant-2".into(),
-        grant_expires_at: 123,
+        grant_expires_at: binding.grant_expires_at,
     };
     assert!(complete.screen_for(&replacement) == Screen::Identity);
 

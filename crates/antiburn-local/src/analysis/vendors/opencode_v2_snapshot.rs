@@ -1,7 +1,7 @@
 //! Reads the pinned OpenCode V2 SQLite message projection.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::Arc,
 };
@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::analysis::SourceFormat;
 use crate::analysis::opencode_v2_schema::OpenCodeV2SnapshotError;
+use crate::discovery::agents::opencode::v2_inputs;
 
 const MAX_SNAPSHOT_ROW_BYTES: i64 = 8 * 1024 * 1024;
 pub(super) const MAX_SNAPSHOT_ROWS: u64 = 100_000;
@@ -29,6 +30,8 @@ pub struct SnapshotMessage {
 /// Native session facts from the same transaction as its messages.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SnapshotSession {
+    /// Served tiers from this session's completed steps, by assistant ID.
+    pub(crate) served_tiers: BTreeMap<String, (String, String)>,
     pub transfer: bool,
     pub fork_session_id: Option<String>,
     pub fork_boundary: Option<Value>,
@@ -98,7 +101,15 @@ pub(super) fn visit_snapshot_connection(
     if !session_exists {
         return Err(OpenCodeV2SnapshotError::ScopeChanged.into());
     }
-    let session = Arc::new(read_session(connection, session_id)?);
+    let mut session = read_session(connection, session_id)?;
+    let has_parts = v2_inputs::has_parts(connection)?;
+    let steps = if v2_inputs::has_steps(connection)? {
+        v2_inputs::read_steps(connection, session_id, cancel, row_limit, byte_limit)?
+    } else {
+        v2_inputs::Steps::default()
+    };
+    session.served_tiers = steps.by_message;
+    let session = Arc::new(session);
 
     let mut statement = connection.prepare(
         "SELECT
@@ -121,13 +132,16 @@ pub(super) fn visit_snapshot_connection(
     )?;
     let mut rows = statement.query(params![session_id, MAX_SNAPSHOT_ROW_BYTES])?;
     let mut summary = SnapshotReadSummary {
-        rows_seen: 0,
-        oversized_rows: 0,
+        rows_seen: steps.rows,
+        oversized_rows: steps.oversized,
         malformed_rows: 0,
-        capacity_limit_reached: false,
-        bytes_visited: 0,
+        capacity_limit_reached: steps.exhausted,
+        bytes_visited: steps.bytes,
         session: Arc::clone(&session),
     };
+    if summary.capacity_limit_reached {
+        return Ok(summary);
+    }
     let mut previous_seq = None;
     while let Some(row) = rows.next()? {
         if summary.rows_seen >= row_limit {
@@ -173,6 +187,24 @@ pub(super) fn visit_snapshot_connection(
             summary.malformed_rows += 1;
             continue;
         };
+        if has_parts && message_type == "assistant" && v2_inputs::needs_parts(&value) {
+            let parts = v2_inputs::read_parts(
+                connection,
+                session_id,
+                &id,
+                cancel,
+                row_limit - summary.rows_seen,
+                byte_limit - summary.bytes_visited,
+            )?;
+            summary.rows_seen += parts.rows;
+            summary.bytes_visited += parts.bytes;
+            summary.oversized_rows += parts.oversized;
+            summary.malformed_rows += parts.malformed;
+            summary.capacity_limit_reached |= parts.exhausted;
+            if !parts.content.is_empty() {
+                value["content"] = Value::Array(parts.content);
+            }
+        }
         let Some(object) = value.as_object_mut() else {
             summary.malformed_rows += 1;
             continue;
@@ -185,6 +217,9 @@ pub(super) fn visit_snapshot_connection(
             value,
             session: Arc::clone(&session),
         })?;
+        if summary.capacity_limit_reached {
+            break;
+        }
     }
 
     Ok(summary)

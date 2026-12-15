@@ -145,6 +145,7 @@ pub use model::{
     EventSource, ModelRun, NormalizedEvent, NormalizedSession, Role, ToolCall, ToolCategory, Usage,
 };
 pub use modes::{ModeSample, WorkMode, mode_samples};
+pub(crate) use pricing::comparison_rates;
 pub use pricing::{
     install_runtime_pricing, lookup_pricing, lookup_turn_pricing, price_breakdown,
     pricing_generation, strip_window_tag, turn_pricing_key,
@@ -291,7 +292,8 @@ pub use vendors::{has_dedicated_reader, reader_for, reader_for_input};
 // Reparse corrected native compaction, generated text, and lifecycle records.
 // Reparse Claude and Pi sessions after native delivery lineage changes.
 // Reparse Codex cycles and request history after inert-record handling changes.
-pub const PARSER_REVISION: i64 = 67;
+// Refresh stored OpenCode V2 checks with native response tiers.
+pub const PARSER_REVISION: i64 = 68;
 
 // +1 for turn row chart signals: `has_thinking`, `last_tool`, and
 // `subagent_launches` are now ingest-derived row columns
@@ -358,7 +360,8 @@ pub const ANALYZER_REVISION: i64 = 25;
 // catalogued, or inferred. Stored analyses must rerun to populate it.
 // +1 for per-bucket estimated cost (Bucket::cost). Stored analyses must rerun to populate it.
 // Native accounting keeps producer-calculated cost separate from catalog pricing.
-pub const METRICS_SCHEMA_REVISION: i64 = 10;
+// Pricing keys retain the request's context band and dated premium.
+pub const METRICS_SCHEMA_REVISION: i64 = 11;
 // +1 for `RepeatedContext` (`evidence::CacheEvidence::repeated_context`).
 // +1 more for `RepeatedContext::paid_tokens` (part F).
 // +1 more for `SourceCapabilities::linear_record_order`.
@@ -418,7 +421,8 @@ pub const COVERAGE_SCHEMA_REVISION: i64 = 6;
 // Native accounting and tool outcomes change retained postcard state.
 // Requester and operation facts change retained adapter state.
 // Public evidence and Codex task intervals add JSON-backed retained state.
-pub const RESUME_SNAPSHOT_REVISION: i64 = 25;
+// Request rates, character weights and Codex counter baselines change the snapshot.
+pub const RESUME_SNAPSHOT_REVISION: i64 = 26;
 
 /// Normalize and analyze a batch of live sessions into one averaged summary.
 ///
@@ -443,11 +447,26 @@ pub fn analyze_sources_with(
     // Normalize each source in isolation. A panic in one vendor adapter (an
     // arithmetic overflow on a malformed transcript, an unexpected shape) must
     // drop only that session — not fail the whole command for every live session.
-    let sessions: Vec<NormalizedSession> = inputs
+    let sessions: Vec<SessionMetrics> = inputs
         .iter()
         .filter_map(|input| {
             match catch_unwind(AssertUnwindSafe(|| {
-                vendors::reader_for_input(input).normalize(input)
+                let reader = vendors::reader_for_input(input);
+                if input.agent == "codex" {
+                    // Codex emits response text and counters separately. The
+                    // normalized session discards the text needed for gaps.
+                    let mut sink = SessionMetricsAccumulator::new(&input.agent, &input.session_id);
+                    reader.visit(input, &mut sink)?;
+                    let mut metrics = sink.metrics();
+                    if !want_initial_context {
+                        metrics.initial_context = None;
+                    }
+                    Ok(metrics)
+                } else {
+                    reader
+                        .normalize(input)
+                        .map(|session| engine::analyze_session(&session))
+                }
             })) {
                 Ok(Ok(session)) => Some(session),
                 // An unreadable source affects one session only.
@@ -471,7 +490,7 @@ pub fn analyze_sources_with(
             }
         })
         .collect();
-    let mut summary = engine::aggregate(&sessions);
+    let mut summary = engine::aggregate(sessions);
 
     if !want_initial_context {
         return summary;

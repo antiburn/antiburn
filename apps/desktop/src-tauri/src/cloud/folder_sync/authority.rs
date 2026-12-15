@@ -1,5 +1,6 @@
 //! Provide current device authority to the standalone capture worker.
 
+use super::super::repository_checkout::CheckoutError;
 use super::super::{
     Controller,
     auth::canonical_origin,
@@ -9,10 +10,11 @@ use super::super::{
 };
 use super::source_scan::{matches_open_store, matching_store};
 use crate::store::{Store, read_repository_policy_generation};
-use antiburn_cloud_capture::{Candidate, CaptureSourceKind, MetadataSections, TransportError};
+use antiburn_cloud_capture::{Candidate, CaptureSourceKind, TransportError};
 use antiburn_cloud_sync::{
-    policy::{PolicyOwner, PolicyStore},
+    policy::{PolicyOwner, PolicyStore, route_path_is_under, route_paths_equal},
     queue::{Delivery, LiveOriginProof, Queue, Service},
+    runtime::CaptureObservations,
     transport::{Authority, Operation, RequestAuthorization, RequestFence},
 };
 use std::{path::Path, sync::atomic::Ordering};
@@ -148,56 +150,42 @@ impl Authority for DesktopAuthority {
         }
     }
 
-    fn capture_sections(&self, delivery: &Delivery, candidate: &Candidate) -> MetadataSections {
-        #[cfg(unix)]
-        {
-            let mut sections = MetadataSections::new();
-            if let Some(cwd) = candidate.admitted_project_path()
-                && let Some((root, source)) = approved_checkout(&self.0, delivery, cwd)
-                && let Some(section) = tauri::async_runtime::block_on(
-                    super::super::repository_checkout::capture_section(
-                        cwd,
-                        root,
-                        source.ignored_paths,
-                    ),
-                )
-                && approved_checkout(&self.0, delivery, cwd).is_some_and(
-                    |(current_root, current)| {
-                        current_root == root && current.local_generation == source.local_generation
-                    },
-                )
-            {
-                sections.insert("antiburn.git-checkout".into(), section);
+    fn observe_capture(&self, delivery: &Delivery, candidate: &Candidate) -> CaptureObservations {
+        let mut observed = CaptureObservations::default();
+        match checkout_section(candidate, |cwd| {
+            let (root, source) = approved_checkout(&self.0, delivery, cwd)?;
+            Ok((root, source.local_generation, source.ignored_paths))
+        }) {
+            Ok(section) => {
+                observed
+                    .sections
+                    .insert("antiburn.git-checkout".into(), section);
             }
-            if delivery.selected_title_fingerprint().is_some()
-                && self.check_source(delivery).is_ok()
+            Err(CheckoutError::Retry) => observed.retry_checkout = true,
+            Err(CheckoutError::Absent) => {}
+        }
+        if delivery.selected_title_fingerprint().is_some() && self.check_source(delivery).is_ok() {
+            let controller = self.0.state::<Controller>();
+            let generation = controller.account_generation.load(Ordering::Acquire);
+            let current = || controller.account_generation.load(Ordering::Acquire) == generation;
+            let owner = owner(delivery);
+            let codex_title_home = saved_title_home(&self.0, &owner, delivery);
+            if let Some(section) = super::source_scan::observe_title(
+                &self.0,
+                &owner,
+                &delivery.locator,
+                candidate,
+                || codex_title_home.as_ref(),
+                &antiburn_cloud_capture::Limits::default(),
+                &current,
+            ) && self.check_source(delivery).is_ok()
             {
-                let controller = self.0.state::<Controller>();
-                let generation = controller.account_generation.load(Ordering::Acquire);
-                let current =
-                    || controller.account_generation.load(Ordering::Acquire) == generation;
-                let owner = owner(delivery);
-                let codex_title_home = saved_title_home(&self.0, &owner, delivery);
-                if let Some(section) = super::source_scan::observe_title(
-                    &self.0,
-                    &owner,
-                    &delivery.locator,
-                    candidate,
-                    || codex_title_home.as_ref(),
-                    &antiburn_cloud_capture::Limits::default(),
-                    &current,
-                ) && self.check_source(delivery).is_ok()
-                {
-                    sections.insert(antiburn_cloud_capture::title::SECTION_KEY.into(), section);
-                }
+                observed
+                    .sections
+                    .insert(antiburn_cloud_capture::title::SECTION_KEY.into(), section);
             }
-            sections
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (delivery, candidate);
-            MetadataSections::new()
-        }
+        observed
     }
 
     async fn authorize(
@@ -287,7 +275,6 @@ impl Authority for DesktopAuthority {
     }
 }
 
-#[cfg(unix)]
 fn saved_title_home(
     app: &AppHandle,
     owner: &PolicyOwner,
@@ -338,38 +325,80 @@ fn owner(delivery: &Delivery) -> PolicyOwner {
     }
 }
 
+/// Only owned directories can nominate a checkout. The v1 section has room
+/// for one snapshot. Try distinct roots in recorded path order until one
+/// survives both the Git snapshot check and the live permission check.
+fn checkout_section<'a>(
+    candidate: &Candidate,
+    approve: impl Fn(&Path) -> Result<(&'a Path, u64, std::collections::HashSet<String>), CheckoutError>,
+) -> Result<antiburn_cloud_capture::MetadataSection, CheckoutError> {
+    let mut seen = std::collections::HashSet::new();
+    let mut failure = CheckoutError::Absent;
+    for cwd in candidate.admitted_project_paths() {
+        let (root, generation, ignored) = match approve(cwd) {
+            Ok(approval) => approval,
+            Err(CheckoutError::Absent) => continue,
+            Err(CheckoutError::Retry) => {
+                failure = CheckoutError::Retry;
+                continue;
+            }
+        };
+        if !seen.insert(root) {
+            continue;
+        }
+        let snapshot = tauri::async_runtime::block_on(
+            super::super::repository_checkout::capture_section(cwd, root, ignored),
+        );
+        if !approve(cwd)
+            .is_ok_and(|(current, revision, _)| current == root && revision == generation)
+        {
+            failure = CheckoutError::Retry;
+            continue;
+        }
+        match snapshot {
+            Ok(section) => return Ok(section),
+            Err(CheckoutError::Retry) => failure = CheckoutError::Retry,
+            Err(CheckoutError::Absent) => {}
+        }
+    }
+    Err(failure)
+}
+
 /// Use the saved physical checkout boundary only if this delivery has a live
 /// folder approval that covers it. Approval for a subfolder alone grants no
 /// checkout observation.
-#[cfg(unix)]
 fn approved_checkout<'a>(
     app: &AppHandle,
     delivery: &'a Delivery,
     cwd: &Path,
-) -> Option<(&'a Path, SourceProofs)> {
+) -> Result<(&'a Path, SourceProofs), CheckoutError> {
+    use CheckoutError::{Absent, Retry};
     use antiburn_cloud_sync::policy::ApprovalRule;
 
     let root = delivery
         .folder_proofs
         .iter()
-        .filter(|proof| proof.checkout_root && cwd.starts_with(&proof.path))
-        .max_by_key(|proof| proof.path.components().count())?;
-    if !upload_allowed(app, delivery).ok()? {
-        return None;
+        .filter(|proof| proof.checkout_root && route_path_is_under(cwd, &proof.path))
+        .max_by_key(|proof| proof.path.components().count())
+        .ok_or(Absent)?;
+    if !upload_allowed(app, delivery).map_err(|_| Retry)? {
+        return Err(Retry);
     }
-    let source = current_source(app, delivery).ok()??;
+    let source = current_source(app, delivery)
+        .map_err(|_| Retry)?
+        .ok_or(Retry)?;
     if !source.cwd {
-        return None;
+        return Err(Absent);
     }
     let store = app.state::<Store>();
     let owner = owner(delivery);
     let mut connection = store.lock();
-    let tx = connection.transaction().ok()?;
-    if read_repository_policy_generation(&tx).ok()? != source.local_generation {
-        return None;
+    let tx = connection.transaction().map_err(|_| Retry)?;
+    if read_repository_policy_generation(&tx).map_err(|_| Retry)? != source.local_generation {
+        return Err(Retry);
     }
-    let saved = super::read_saved(&tx, &owner).ok()?;
-    let policy = PolicyStore::load(&tx, &owner).ok()?;
+    let saved = super::read_saved(&tx, &owner).map_err(|_| Retry)?;
+    let policy = PolicyStore::load(&tx, &owner).map_err(|_| Retry)?;
     let approved = policy.approvals.iter().any(|approval| {
         let ApprovalRule::OwnedCwd(folder_id) = &approval.rule else {
             return false;
@@ -380,14 +409,16 @@ fn approved_checkout<'a>(
             && approval.workspace.membership_generation == delivery.membership_generation
             && approval.source_scope == delivery.locator.source_scope_id
             && saved.folders.get(folder_id).is_some_and(|folder| {
-                folder.path == root.path
+                route_paths_equal(&folder.path, &root.path)
                     && folder
                         .directory_id
                         .as_ref()
                         .is_some_and(|id| id.as_str() == root.directory_id)
             })
     });
-    approved.then_some((&root.path, source))
+    approved
+        .then_some((root.path.as_path(), source))
+        .ok_or(Absent)
 }
 
 fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, TransportError> {
@@ -414,7 +445,6 @@ fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, Transpor
 
 struct SourceProofs {
     local_generation: u64,
-    #[cfg(unix)]
     ignored_paths: std::collections::HashSet<String>,
     cwd: bool,
     live_origins: Vec<LiveOriginProof>,
@@ -512,7 +542,6 @@ fn current_source(
     };
     let proofs = SourceProofs {
         local_generation: local.generation,
-        #[cfg(unix)]
         ignored_paths: local.ignored_paths,
         cwd,
         live_origins,

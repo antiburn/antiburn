@@ -244,16 +244,17 @@ function main() {
     ),
   );
   const rustReports = [
-    "crates/antiburn-local",
-    "apps/desktop/src-tauri",
-    "apps/cli",
-  ].map((directory) =>
+    ["crates/antiburn-local"],
+    ["apps/desktop/src-tauri", "--features", "distribution analytics cloud"],
+    ["apps/cli", "--features", "cloud"],
+  ].map(([directory, ...features]) =>
     JSON.parse(
       run(
         "cargo",
         [
           "about",
           "generate",
+          ...features,
           "--config",
           resolve(ROOT, "apps/desktop/src-tauri/about.toml"),
           "--frozen",

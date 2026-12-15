@@ -185,6 +185,9 @@ fn visit_cursor_reader(
                 if is_cursor_tool_result_only(&value) {
                     event.role = Role::Tool;
                 }
+                if event.role == Role::Assistant {
+                    event.missing_usage = [true; 4];
+                }
                 attribution_incomplete |= event.ts_ms.is_none()
                     || (event.role == Role::Assistant && event.model.is_none());
                 if event.uuid.is_none() {

@@ -61,7 +61,10 @@ impl Directory {
         let metadata = self.file.metadata()?;
         Ok((metadata.dev(), metadata.ino()))
     }
+}
 
+#[cfg(any(unix, windows))]
+impl Directory {
     /// Prove an admitted directory still belongs to this exact provider root.
     /// Walk down from one open root without following links.
     pub(crate) fn source_root_identity(
@@ -85,7 +88,10 @@ impl Directory {
         }
         Ok(root_identity)
     }
+}
 
+#[cfg(unix)]
+impl Directory {
     /// Open a source child directory without following a symlink.
     pub fn source_dir(&self, name: &str) -> Result<Self> {
         Ok(Self {

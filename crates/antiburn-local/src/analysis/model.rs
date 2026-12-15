@@ -410,9 +410,23 @@ pub struct NormalizedEvent {
     /// Turn rows retain the count without changing serialized adapter snapshots.
     #[serde(skip)]
     pub proven_subagent_launches: Option<u32>,
+    /// Missing input, output, cache read and cache write counters. Only the
+    /// estimate uses these flags. A recorded zero never needs an estimate.
+    #[serde(skip)]
+    pub missing_usage: [bool; 4],
+    /// A counter increase can cover multiple requests. It cannot establish
+    /// the size of a single request's context.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cumulative_delta: bool,
 }
 
 impl NormalizedEvent {
+    pub(crate) fn pricing_speed(&self) -> Option<&str> {
+        self.speed
+            .as_deref()
+            .or_else(|| self.accounting.as_ref()?.pricing_speed.as_deref())
+    }
+
     pub fn subagent_launch_count(&self) -> u32 {
         self.proven_subagent_launches.unwrap_or_else(|| {
             self.tools
@@ -452,6 +466,8 @@ impl NormalizedEvent {
             logical_parent_uuid: None,
             thread_id: None,
             proven_subagent_launches: None,
+            missing_usage: [false; 4],
+            cumulative_delta: false,
         }
     }
 }

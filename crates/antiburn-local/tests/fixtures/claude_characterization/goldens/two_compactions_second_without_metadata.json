@@ -4091,7 +4091,7 @@
       "cost": {
         "cacheReadUsd": 0.045,
         "cacheWriteUsd": 0.0,
-        "inputUsd": 0.0055000000000000005,
+        "inputUsd": 0.0055,
         "outputUsd": 0.000375,
         "totalUsd": 0.050875
       },

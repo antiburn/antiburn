@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::analysis::{EvidenceValue, SessionEvidence, lookup_turn_pricing, strip_window_tag};
+use crate::analysis::{EvidenceValue, SessionEvidence, comparison_rates, turn_pricing_key};
 use crate::pricing::{ModelPricing, canonical_model_key};
 
 use super::DetectorId;
@@ -158,7 +158,7 @@ impl<'a> TokenBurnTurnAccumulator<'a> {
         {
             self.overpowered_subagents = checked_accumulate(
                 self.overpowered_subagents,
-                priced_saving(&turn, &canonical_model, replacement),
+                priced_saving(&turn, replacement),
             );
         }
         if let Some(replacement) = self
@@ -172,7 +172,7 @@ impl<'a> TokenBurnTurnAccumulator<'a> {
         {
             self.old_model = checked_accumulate(
                 self.old_model,
-                priced_saving(&turn, &canonical_model, &replacement.replacement),
+                priced_saving(&turn, &replacement.replacement),
             );
         }
         if turn.scope == "delegated"
@@ -181,8 +181,7 @@ impl<'a> TokenBurnTurnAccumulator<'a> {
                 .as_deref()
                 .is_some_and(|speed| speed.trim().eq_ignore_ascii_case("fast"))
         {
-            self.fast_mode =
-                checked_accumulate(self.fast_mode, fast_mode_saving(&turn, &canonical_model));
+            self.fast_mode = checked_accumulate(self.fast_mode, fast_mode_saving(&turn));
         }
     }
 
@@ -410,27 +409,15 @@ fn cost_saving_tokens(
     Some((equivalent.round() as u128).clamp(1, total_tokens))
 }
 
-fn report_turn_pricing(
-    model: &str,
-    canonical_model: &str,
-    speed: Option<&str>,
-) -> Option<ModelPricing> {
-    lookup_turn_pricing(model, speed).or_else(|| lookup_turn_pricing(canonical_model, speed))
-}
-
-fn priced_saving(
-    turn: &TokenBurnTurnEvidence,
-    canonical_model: &str,
-    replacement: &str,
-) -> Option<u128> {
-    let replacement_canonical = canonical_model_key(replacement);
-    report_turn_pricing(&turn.model, canonical_model, turn.speed.as_deref())
-        .zip(report_turn_pricing(
-            replacement,
-            &replacement_canonical,
-            turn.speed.as_deref(),
-        ))
-        .and_then(|(actual, replacement)| cost_saving_tokens(turn, &actual, &replacement))
+fn priced_saving(turn: &TokenBurnTurnEvidence, replacement: &str) -> Option<u128> {
+    let speed = turn.speed.as_deref();
+    let actual = turn_pricing_key(&turn.model, speed);
+    let mut replacement = turn_pricing_key(replacement, speed);
+    if let Some((provider, _)) = actual.split_once('/') {
+        replacement = format!("{provider}/{replacement}");
+    }
+    let (actual, replacement) = comparison_rates(&actual, &replacement)?;
+    cost_saving_tokens(turn, &actual, &replacement)
 }
 
 fn model_family_from_canonical(canonical: &str) -> detectors::ModelFamily {
@@ -466,22 +453,11 @@ fn premium_replacement(
     }
 }
 
-fn fast_mode_saving(turn: &TokenBurnTurnEvidence, canonical_model: &str) -> Option<u128> {
-    let observed_model = strip_window_tag(&turn.model).trim();
-    let observed_model = crate::pricing::normalize_model_key(observed_model);
-    let standard_model = observed_model
-        .strip_suffix("-fast")
-        .unwrap_or(observed_model);
-    let standard_canonical = canonical_model
-        .strip_suffix("-fast")
-        .unwrap_or(canonical_model);
-    report_turn_pricing(standard_model, standard_canonical, Some("fast"))
-        .zip(report_turn_pricing(
-            standard_model,
-            standard_canonical,
-            None,
-        ))
-        .and_then(|(fast, standard)| cost_saving_tokens(turn, &fast, &standard))
+fn fast_mode_saving(turn: &TokenBurnTurnEvidence) -> Option<u128> {
+    let fast = turn_pricing_key(&turn.model, Some("fast"));
+    let standard = turn_pricing_key(&turn.model, Some("standard"));
+    let (fast, standard) = comparison_rates(&fast, &standard)?;
+    cost_saving_tokens(turn, &fast, &standard)
 }
 
 #[derive(Default)]

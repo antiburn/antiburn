@@ -139,7 +139,7 @@
         "state": "unsupported"
       },
       "ordering": "monotonic",
-      "parserRevision": 67,
+      "parserRevision": 68,
       "sourceAcceptance": "unvalidated",
       "sourceKind": "jsonl"
     },
@@ -4121,6 +4121,13 @@
         "compactionPreTokens": null,
         "compactionTrigger": null,
         "contextTokens": 450000,
+        "cost": {
+          "cacheReadUsd": 0.0,
+          "cacheWriteUsd": 0.0,
+          "inputUsd": 1.8,
+          "outputUsd": 0.00075,
+          "totalUsd": 1.80075
+        },
         "hasThinking": false,
         "isCacheRehydration": false,
         "isCacheRoutingMiss": false,
@@ -4173,7 +4180,7 @@
     ],
     "peakContextTokens": 450000,
     "pricingBreakdown": {
-      "model-a": {
+      "model-a@272000": {
         "cache_creation_1h_tokens": 0,
         "cache_creation_tokens": 0,
         "cache_read_tokens": 0,

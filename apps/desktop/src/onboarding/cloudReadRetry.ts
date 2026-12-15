@@ -5,13 +5,13 @@ export function cloudReadScopeMessage(error: unknown) {
   const message = error instanceof Error ? error.message : error
   switch (message) {
     case "Cloud workspace sign-in required.":
-      return "Sign in again to check Cloud workspaces."
+      return "Sign in again to check your workspaces."
     case "Cloud workspace access denied.":
-      return "You do not have access to the selected Cloud workspace."
+      return "You do not have access to the selected workspace."
     case "The signed-in workspace is not available for selection.":
-      return "The selected Cloud workspace is no longer available."
+      return "The selected workspace is no longer available."
     case "Cloud account changed.":
-      return "Cloud access changed. Check your sign-in or workspace access."
+      return "Your access changed. Check your sign-in or workspace access."
   }
 }
 

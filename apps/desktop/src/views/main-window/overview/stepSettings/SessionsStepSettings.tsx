@@ -87,7 +87,7 @@ function IndexedSessionsSection({ info }: { info: AppInfo | null }) {
   )
 }
 
-/** Show the local retention policy and the Cloud early-access action. */
+/** Show the local retention policy and the workspace link. */
 function RetentionSection() {
   const [openFailed, setOpenFailed] = useState(false)
   const openingWaitlist = useRef(false)
@@ -112,7 +112,7 @@ function RetentionSection() {
         <div className="@container px-4 py-2">
           <div className="flex flex-col items-start gap-x-3 gap-y-1 @min-[480px]:flex-row @min-[480px]:items-center @min-[480px]:justify-between">
             <p className="min-w-0 type-footnote text-pretty text-label-secondary">
-              Unlimited session history is planned for Antiburn Cloud.
+              Learn how to upload sessions to a personal or team workspace.
             </p>
             <div className="flex min-h-10 shrink-0 items-center">
               <PushButton
@@ -120,7 +120,7 @@ function RetentionSection() {
                 trailingIcon={ArrowUpRight}
                 onClick={() => void handleOpenWaitlist()}
               >
-                Join the Cloud waitlist
+                About workspaces
               </PushButton>
             </div>
           </div>
@@ -196,7 +196,7 @@ function CloudSection({ sharedSession }: { sharedSession: CloudSession | undefin
     cloudSession.getSnapshot,
   )
   return (
-    <SectionGroup title="Antiburn Cloud">
+    <SectionGroup title="Session uploads">
       <Card divided={false}>
         <CloudAccount session={cloudSession} value={cloud} />
       </Card>

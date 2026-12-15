@@ -2156,7 +2156,7 @@ async fn file_source_identity_survives_real_publication_and_revision_reconciliat
             |row| row.get(0),
         )
         .unwrap();
-    assert!(aggregate.starts_with("v2:"));
+    assert!(aggregate.starts_with("v3:"));
     assert_ne!(aggregate, discovered_fingerprint);
 
     store

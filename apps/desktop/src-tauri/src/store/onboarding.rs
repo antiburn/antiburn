@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -37,19 +38,98 @@ pub enum OnboardingState {
     Completed,
 }
 
+/// The desktop process owns one progress record per profile. Store clones and
+/// read-only views share the same snapshot. It never grants upload permission.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Progress {
+    state: OnboardingState,
+    completed_at: Option<i64>,
+    #[serde(skip)]
+    path: Option<PathBuf>,
+}
+
+impl Progress {
+    fn save(&mut self, state: OnboardingState) -> Result<()> {
+        let next = Self {
+            state,
+            completed_at: (state == OnboardingState::Completed)
+                .then(|| time::OffsetDateTime::now_utc().unix_timestamp()),
+            path: self.path.clone(),
+        };
+        if let Some(path) = &next.path {
+            let directory = path
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("missing profile directory"))?;
+            let mut file = tempfile::NamedTempFile::new_in(directory)?;
+            serde_json::to_writer(&mut file, &next)?;
+            file.as_file().sync_all()?;
+            file.persist(path)?;
+        }
+        *self = next;
+        Ok(())
+    }
+}
+
 impl Store {
+    /// Read older installs once before scans start. A later save replaces the
+    /// screen and completion time together without waiting for a SQLite writer.
+    pub(super) fn load_onboarding_progress(&self) -> Result<()> {
+        let connection = self.lock();
+        let path = connection
+            .path()
+            .filter(|p| !p.is_empty())
+            .map(|_| super::database_path(self.state_dir()).with_extension("onboarding.json"));
+        let saved = match path.as_ref().map(std::fs::File::open).transpose() {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                tracing::warn!(event = "onboarding_progress_read_failed", io_kind = ?error.kind());
+                let mut progress = self.onboarding.lock().unwrap_or_else(|e| e.into_inner());
+                progress.path = path;
+                return Ok(());
+            }
+        };
+        let mut progress = if let Some(file) = saved {
+            use std::io::Read;
+            serde_json::from_reader::<_, Progress>(file.take(4096)).unwrap_or_else(|_| {
+                tracing::warn!(event = "onboarding_progress_invalid");
+                Progress::default()
+            })
+        } else {
+            let stored: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM setting WHERE key = ?1",
+                    [PROMOTION_COMPLETED_AT_KEY],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Progress {
+                state: read_onboarding_state(&connection)?,
+                completed_at: stored.map(|value| value.parse().unwrap_or(-1)),
+                path: None,
+            }
+        };
+        progress.path = path;
+        *self.onboarding.lock().unwrap_or_else(|e| e.into_inner()) = progress;
+        Ok(())
+    }
+
     pub fn onboarding_state(&self) -> Result<OnboardingState> {
-        read_onboarding_state(&self.lock())
+        Ok(self
+            .onboarding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state)
     }
 
     /// Clear only onboarding progress for a development replay.
     #[cfg(debug_assertions)]
     pub(crate) fn reset_onboarding(&self) -> Result<()> {
-        self.lock().execute(
-            "DELETE FROM setting WHERE key IN (?1, ?2)",
-            [ONBOARDING_STATE_KEY, PROMOTION_COMPLETED_AT_KEY],
-        )?;
-        Ok(())
+        anyhow::ensure!(self.onboarding_writable, "read-only onboarding state");
+        self.onboarding
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .save(OnboardingState::Welcome)
     }
 
     /// Read onboarding eligibility and committed promotion history together.
@@ -58,21 +138,13 @@ impl Store {
         later_session: bool,
         now: i64,
     ) -> Result<PromotionReadiness> {
+        let progress = self.onboarding.lock().unwrap_or_else(|e| e.into_inner());
+        let manual = progress.state == OnboardingState::Completed;
+        let delay_elapsed = progress.completed_at.is_none_or(|completed_at| {
+            completed_at >= 0 && now.saturating_sub(completed_at) >= PROMOTION_DELAY_SECONDS
+        });
+        drop(progress);
         let connection = self.lock();
-        let manual = read_onboarding_state(&connection)? == OnboardingState::Completed;
-        let stored: Option<String> = connection
-            .query_row(
-                "SELECT value FROM setting WHERE key = ?1",
-                [PROMOTION_COMPLETED_AT_KEY],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let delay_elapsed = match stored {
-            None => true,
-            Some(value) => value.parse::<i64>().ok().is_some_and(|completed_at| {
-                completed_at >= 0 && now.saturating_sub(completed_at) >= PROMOTION_DELAY_SECONDS
-            }),
-        };
         Ok(PromotionReadiness {
             manual,
             automatic: manual && later_session && delay_elapsed,
@@ -126,28 +198,13 @@ impl Store {
         &self,
         requested: OnboardingState,
     ) -> Result<(OnboardingState, OnboardingState)> {
-        let mut connection = self.lock();
-        let transaction = connection.transaction()?;
-        let previous = read_onboarding_state(&transaction)?;
+        anyhow::ensure!(self.onboarding_writable, "read-only onboarding state");
+        let mut progress = self.onboarding.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = progress.state;
         if previous == OnboardingState::Completed || previous == requested {
             return Ok((previous, previous));
         }
-        transaction.execute(
-            "INSERT INTO setting (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![ONBOARDING_STATE_KEY, serde_json::to_string(&requested)?],
-        )?;
-        if requested == OnboardingState::Completed {
-            transaction.execute(
-                "INSERT INTO setting (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![
-                    PROMOTION_COMPLETED_AT_KEY,
-                    time::OffsetDateTime::now_utc().unix_timestamp().to_string()
-                ],
-            )?;
-        }
-        transaction.commit()?;
+        progress.save(requested)?;
         Ok((previous, requested))
     }
 }
@@ -214,15 +271,7 @@ mod tests {
         store
             .set_onboarding_state(OnboardingState::Completed)
             .unwrap();
-        let completed_at: String = store
-            .lock()
-            .query_row(
-                "SELECT value FROM setting WHERE key = ?1",
-                [PROMOTION_COMPLETED_AT_KEY],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let completed_at = completed_at.parse::<i64>().unwrap();
+        let completed_at = store.onboarding.lock().unwrap().completed_at.unwrap();
         assert!(
             store
                 .promotion_readiness(false, completed_at)
@@ -264,9 +313,24 @@ mod tests {
                 .unwrap()
                 .automatic
         );
+    }
+
+    #[test]
+    fn earlier_install_preserves_completion_and_promotion_delay() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
         store
-            .set_internal_values_checked(&[(PROMOTION_COMPLETED_AT_KEY, "invalid")])
+            .set_internal_values_checked(&[
+                (ONBOARDING_STATE_KEY, "\"completed\""),
+                (PROMOTION_COMPLETED_AT_KEY, "invalid"),
+            ])
             .unwrap();
+        drop(store);
+        let store = Store::open(directory.path()).unwrap();
+        assert_eq!(
+            store.onboarding_state().unwrap(),
+            OnboardingState::Completed
+        );
         assert!(!store.promotion_readiness(true, i64::MAX).unwrap().automatic);
         store
             .lock()
@@ -275,12 +339,9 @@ mod tests {
                 [PROMOTION_COMPLETED_AT_KEY],
             )
             .unwrap();
-        assert!(
-            store
-                .promotion_readiness(true, completed_at)
-                .unwrap()
-                .automatic
-        );
+        drop(store);
+        let store = Store::open(directory.path()).unwrap();
+        assert!(store.promotion_readiness(true, 0).unwrap().automatic);
     }
 
     #[test]
@@ -393,13 +454,40 @@ mod tests {
     #[test]
     fn onboarding_unknown_draft_falls_back_to_welcome_without_legacy_flag() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Store::open_in_memory(directory.path()).unwrap();
+        let store = Store::open(directory.path()).unwrap();
         store
             .set_internal_values_checked(&[
                 ("onboardingCompleted", "true"),
                 (ONBOARDING_STATE_KEY, "\"unknown\""),
             ])
             .unwrap();
+        drop(store);
+        let store = Store::open(directory.path()).unwrap();
         assert_eq!(store.onboarding_state().unwrap(), OnboardingState::Welcome);
+    }
+
+    #[test]
+    fn damaged_progress_can_be_replaced_without_restoring_legacy_completion() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        store
+            .set_internal_values_checked(&[(ONBOARDING_STATE_KEY, "\"completed\"")])
+            .unwrap();
+        let path = store.onboarding.lock().unwrap().path.clone().unwrap();
+        drop(store);
+        for invalid in ["{", r#"{"state":"unknown"}"#] {
+            std::fs::write(&path, invalid).unwrap();
+            let store = Store::open(directory.path()).unwrap();
+            assert_eq!(store.onboarding_state().unwrap(), OnboardingState::Welcome);
+            store.set_onboarding_state(OnboardingState::Cloud).unwrap();
+            drop(store);
+            assert_eq!(
+                Store::open(directory.path())
+                    .unwrap()
+                    .onboarding_state()
+                    .unwrap(),
+                OnboardingState::Cloud
+            );
+        }
     }
 }

@@ -205,6 +205,8 @@ fn parse_export(
             logical_parent_uuid: None,
             thread_id: None,
             proven_subagent_launches: None,
+            missing_usage: [false; 4],
+            cumulative_delta: false,
         })));
     }
     Ok(summary)

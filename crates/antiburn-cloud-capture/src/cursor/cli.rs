@@ -274,7 +274,6 @@ impl CliRoot {
 
 impl CliSource {
     /// Return the transcript directory and paired chat store identities.
-    #[cfg(unix)]
     pub(super) fn store_identities(&self, root: &Path) -> Result<Vec<(u64, u64)>> {
         if self.root.path != root {
             return Err(Error::IdentityMismatch);
@@ -290,7 +289,6 @@ impl CliSource {
     }
 
     /// Look up the title in the same session directory as the verified sidecar.
-    #[cfg(unix)]
     pub(super) fn title(
         &self,
         limits: &Limits,
@@ -316,12 +314,7 @@ impl CliSource {
         if !crate::title::database_allowed(&path, allowed) {
             return Ok(None);
         }
-        let title = crate::title::cursor_store_title(
-            &path,
-            &self.id,
-            session.physical_identity()?,
-            deadline,
-        )?;
+        let title = crate::title::cursor_store_title(&path, &self.id, &session, deadline)?;
         session.verify_path(&directory)?;
         self.chat_proof(limits, deadline)?;
         Ok(title.filter(|_| crate::title::database_allowed(&path, allowed)))

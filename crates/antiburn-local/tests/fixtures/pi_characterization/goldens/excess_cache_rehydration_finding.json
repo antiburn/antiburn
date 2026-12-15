@@ -159,7 +159,7 @@
         "state": "unsupported"
       },
       "ordering": "monotonic",
-      "parserRevision": 67,
+      "parserRevision": 68,
       "sourceAcceptance": "unvalidated",
       "sourceKind": "jsonl"
     },
@@ -4151,8 +4151,8 @@
         "cost": {
           "cacheReadUsd": 0.0,
           "cacheWriteUsd": 0.08,
-          "inputUsd": 0.00015000000000000001,
-          "outputUsd": 0.00015000000000000001,
+          "inputUsd": 0.00015,
+          "outputUsd": 0.00015,
           "totalUsd": 0.0803
         },
         "hasThinking": false,

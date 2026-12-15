@@ -2,8 +2,8 @@
 
 use super::{
     Delivery, FolderProof, LiveOriginProof, MAX_BATCH_BYTES, MAX_BATCH_DELIVERIES,
-    MAX_DELIVERY_BYTES, Queue, Service, now_ms, valid_folder_proofs, valid_recorded_cwds,
-    valid_title_fingerprint,
+    MAX_DELIVERY_BYTES, Queue, Service, now_ms, valid_fingerprint, valid_folder_proofs,
+    valid_recorded_cwds,
 };
 use crate::policy::{
     Activity, ApprovalRule, Coverage, CoverageGap, ObservationFence, PolicyError, PolicyOwner,
@@ -357,9 +357,9 @@ impl Queue {
             }
             let fence = fence.clone();
             let result = self
-                .run_on_database::<_, super::QueueError>(move |path| {
+                .run_on_database::<_, super::QueueError>(move |queue| {
                     Ok((|| -> rusqlite::Result<bool> {
-                        let mut db = super::open(path)?;
+                        let mut db = super::open(queue)?;
                         let tx =
                             db.transaction_with_behavior(super::TransactionBehavior::Immediate)?;
                         let released = fence.release(&tx)?;
@@ -582,7 +582,7 @@ impl Queue {
     ) -> antiburn_cloud_capture::Result<()> {
         use antiburn_cloud_capture::{Error, TransportError};
         let offline = |_| Error::Transport(TransportError::Offline);
-        let mut db = super::open(&self.path).map_err(offline)?;
+        let mut db = super::open(self).map_err(offline)?;
         let key = observation_key(
             &super::policy::owner(delivery),
             &delivery.identity.source_id,
@@ -987,7 +987,7 @@ fn make_observation(
         || evidence.read_at_ms > now_ms()
         || source_version.len() > 512
         || title_fingerprint.as_ref().is_some_and(|fingerprint| {
-            !valid_title_fingerprint(fingerprint)
+            !valid_fingerprint(fingerprint)
                 || !antiburn_cloud_capture::title::supports(locator.format)
         })
         || capture_folders.len() > 100
@@ -1157,7 +1157,7 @@ fn route_observation(
                     invalid = true;
                     break;
                 }
-                match prepare_delivery(tx, read, workspace, ids, route) {
+                match prepare_delivery(tx, policy, read, workspace, ids, route) {
                     Ok(Some(selection)) if index < end => prepared.push(selection),
                     Ok(_) => {}
                     Err(PolicyError::InvalidRecord) => {
@@ -1172,7 +1172,7 @@ fn route_observation(
             } else {
                 let mut added = 0;
                 if !prepared.is_empty() {
-                    let evidence = super::encode_bounded(&read.evidence, MAX_DELIVERY_BYTES)?;
+                    let evidence = delivery_evidence(read)?;
                     for selection in prepared {
                         added += save_delivery(tx, selection, &evidence)?;
                     }
@@ -1256,8 +1256,27 @@ struct PreparedSelection {
     insert: bool,
 }
 
+/// Keep the capability in local policy evidence. The original selection
+/// bytes and all saved upload manifests retain their existing format.
+fn delivery_evidence(read: &SavedObservation) -> Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct CheckoutEvidence<'a> {
+        #[serde(flatten)]
+        source: &'a SourceEvidence,
+        checkout_scan_version: u32,
+    }
+    Ok(super::encode_bounded(
+        &CheckoutEvidence {
+            source: &read.evidence,
+            checkout_scan_version: super::CHECKOUT_SCAN_VERSION,
+        },
+        MAX_DELIVERY_BYTES,
+    )?)
+}
+
 fn prepare_delivery(
     tx: &Transaction<'_>,
+    policy: &PolicySnapshot,
     read: &SavedObservation,
     workspace: Workspace,
     approval_ids: BTreeSet<i64>,
@@ -1268,7 +1287,7 @@ fn prepare_delivery(
         .activity
         .as_ref()
         .ok_or(PolicyError::InvalidActivity)?;
-    let activity_key = match &read.title {
+    let mut activity_key = match &read.title {
         Some(title) if title.available => {
             format!(
                 "{}:title-v1:{}:{}",
@@ -1280,6 +1299,15 @@ fn prepare_delivery(
         }
         _ => activity.id.clone(),
     };
+    if matches!(route, DeliveryRoute::Cwd(_))
+        && let Some(accepted) =
+            checkout_review_fingerprint(tx, policy, &workspace, &approval_ids, read, &activity_key)?
+    {
+        activity_key = format!(
+            "{activity_key}:checkout-v{}:{accepted}",
+            super::CHECKOUT_SCAN_VERSION
+        );
+    }
     let saved: Option<(String, String, bool, bool)> = tx
         .query_row(
             "SELECT capture_id, state, export_started,
@@ -1379,6 +1407,83 @@ fn prepare_delivery(
         cancelled_id,
         insert,
     }))
+}
+
+/// Only revisit an accepted generation under its original permissions. The
+/// worker checks the receipt before it can start a new upload. A pending or
+/// accepted review already owns this activity, even after a client upgrade.
+fn checkout_review_fingerprint(
+    tx: &Transaction<'_>,
+    policy: &PolicySnapshot,
+    workspace: &Workspace,
+    approval_ids: &BTreeSet<i64>,
+    read: &SavedObservation,
+    activity: &str,
+) -> Result<Option<String>> {
+    // Desktop records one OwnedCwd route per live path, nearest folder first.
+    // An origin grant or a subfolder approval does not cover the checkout.
+    let mut routes = read.evidence.routes.iter().filter_map(|route| match route {
+        RouteEvidence::OwnedCwd(folder) => Some(folder),
+        _ => None,
+    });
+    let mut eligible = false;
+    for cwd in &read.capture_folders {
+        let Some(folder) = routes.next() else {
+            return Ok(None);
+        };
+        if read.folder_proofs.iter().any(|proof| {
+            proof.checkout_root && crate::policy::route_path_is_under(cwd, &proof.path)
+        })
+            && policy.approvals.iter().any(|approval| {
+                approval_ids.contains(&approval.id)
+                    && matches!(&approval.rule, ApprovalRule::OwnedCwd(id) if Some(id) == folder.folders.last())
+            }) {
+            eligible = true;
+        }
+    }
+    if !eligible || routes.next().is_some() {
+        return Ok(None);
+    }
+    let previous: Option<(Vec<u8>, Option<String>)> = tx
+        .query_row(
+            "SELECT d.selection, json_extract(CAST(d.receipt AS TEXT), '$.fingerprint.source_fingerprint')
+               FROM sync_deliveries d
+               JOIN sync_delivery_policy p USING (capture_id)
+              WHERE d.issuer = ?1 AND d.resource = ?2 AND d.account_id = ?3
+                AND d.destination_id = ?4 AND d.source_id = ?5 AND d.activity_key = ?6
+                AND d.state = 'accepted'
+                AND coalesce(json_extract(CAST(p.evidence AS TEXT), '$.checkout_scan_version'), 0) < ?7
+                AND NOT EXISTS (
+                    SELECT 1 FROM sync_deliveries r
+                     WHERE r.issuer = ?1 AND r.resource = ?2 AND r.account_id = ?3
+                       AND r.destination_id = ?4 AND r.source_id = ?5
+                       AND substr(r.activity_key, 1, length(?6 || ':checkout-v')) = ?6 || ':checkout-v'
+                       AND r.state IN ('selected', 'frozen', 'accepted', 'recovery_required')
+                )",
+            params![
+                workspace.owner.issuer,
+                workspace.owner.resource,
+                workspace.owner.account_id,
+                workspace.id,
+                read.source_id,
+                activity,
+                super::CHECKOUT_SCAN_VERSION
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((previous, Some(accepted))) = previous else {
+        return Ok(None);
+    };
+    let previous: Delivery = serde_json::from_slice(&previous)?;
+    Ok((valid_fingerprint(&accepted)
+        && previous.source_version == read.source_version
+        && previous.approval_ids == *approval_ids
+        && previous.membership_generation == workspace.membership_generation
+        && previous.approved_folders == read.capture_folders
+        && previous.folder_proofs == read.folder_proofs
+        && previous.recorded_cwds == read.recorded_cwds)
+        .then_some(accepted))
 }
 
 /// A temporary title read failure must not recapture the same activity just

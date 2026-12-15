@@ -2237,25 +2237,17 @@ impl IncrementalAdmission<'_> {
                 if io.cancelled() {
                     return Ok(None);
                 }
-                let outcome = if folder_evidence.is_some() || checkout.is_some() {
-                    store.upsert_scanned_session_if_current(
-                        &write_guard,
-                        &write_record,
-                        &evidence_agents,
+                let outcome = store.save_scanned_session(
+                    &write_guard,
+                    crate::store::ScannedSession {
+                        record: &write_record,
+                        evidence_agents: &evidence_agents,
                         source_confirmed,
-                        folder_evidence.as_ref(),
-                        checkout.as_ref(),
-                    )
-                } else if source_confirmed {
-                    store.upsert_discovered_session_if_current(
-                        &write_guard,
-                        &write_record,
-                        &evidence_agents,
-                        true,
-                    )
-                } else {
-                    store.upsert_session_if_current(&write_guard, &write_record, &evidence_agents)
-                }?;
+                        folder_evidence: folder_evidence.as_ref(),
+                        checkout: checkout.as_ref(),
+                    },
+                    || io.cancelled(),
+                )?;
                 Ok(Some((presence.is_empty(), outcome)))
             })
             .await;
@@ -2337,7 +2329,7 @@ impl IncrementalAdmission<'_> {
                     return Ok(None);
                 }
                 store
-                    .delete_session_if_current(&guard, group.as_ref())
+                    .delete_scanned_session(&guard, group.as_ref(), || io.cancelled())
                     .map(Some)
             })
             .await;

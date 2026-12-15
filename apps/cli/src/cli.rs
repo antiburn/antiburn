@@ -4,9 +4,9 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::config::MAX_SEARCH_LIMIT;
 
-/// Non-Unix builds still parse explicit Cloud requests so they can report broker unavailability.
+/// Show Cloud commands on platforms with a local device broker.
 #[cfg(feature = "cloud")]
-const HIDE_CLOUD_HELP: bool = !cfg!(unix);
+const HIDE_CLOUD_HELP: bool = !cfg!(any(unix, windows));
 
 #[derive(Debug, Parser)]
 #[command(
@@ -81,7 +81,7 @@ pub struct SearchArgs {
     #[arg(
         long,
         value_enum,
-        help = if cfg!(all(feature = "cloud", unix)) {
+        help = if cfg!(all(feature = "cloud", any(unix, windows))) {
             "Choose a source. The default includes Cloud when a device is connected."
         } else {
             "Choose a source. This build searches local sessions only."

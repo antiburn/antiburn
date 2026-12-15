@@ -61,8 +61,8 @@ pub(crate) mod selected_source;
 pub(crate) use selected_source::native_opencode_sqlite_format;
 mod session_persistence;
 mod session_write;
-pub(crate) use session_write::SessionTitleRefreshGuard;
 use session_write::SessionWriteState;
+pub(crate) use session_write::{ScannedSession, SessionTitleRefreshGuard};
 pub use session_write::{SessionCommitRejection, SessionWriteGuard};
 
 /// Result of a guarded session write at the Store boundary.
@@ -107,7 +107,10 @@ use antiburn_local::analysis::{
 use antiburn_local::discovery::ACTIVE_SESSION_WINDOW_SECS;
 use antiburn_local::repositories::DeferredProtectedPath;
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, named_params, params, params_from_iter};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, named_params, params,
+    params_from_iter,
+};
 
 use crate::dto::{BurnCheckSnoozePayload, DeferredPermissionDir};
 pub use onboarding::{OnboardingState, PromotionReadiness};
@@ -144,6 +147,8 @@ pub(crate) struct PublishedReplay {
     pub rows: Vec<TurnRow>,
     pub record: AnalysisRecord,
     pub relations: Vec<RelationRecord>,
+    pub stale: bool,
+    pub refresh_failed: bool,
 }
 
 /// Internal-scalar key holding the protected directories the last pass declined
@@ -352,6 +357,8 @@ pub fn open_read_only(data_dir: &Path, busy_timeout: Duration) -> Result<Connect
 #[derive(Clone)]
 pub struct Store {
     connection: Arc<Mutex<Connection>>,
+    onboarding: Arc<Mutex<onboarding::Progress>>,
+    onboarding_writable: bool,
     destructive_write_epoch: Arc<AtomicU64>,
     session_write_state: Arc<Mutex<SessionWriteState>>,
     settings_snapshot: Arc<RwLock<AppSettings>>,
@@ -620,6 +627,8 @@ impl Store {
         let connection = open_read_only(&self.state_dir, busy_timeout)?;
         Ok(Store {
             connection: Arc::new(Mutex::new(connection)),
+            onboarding: Arc::clone(&self.onboarding),
+            onboarding_writable: false,
             destructive_write_epoch: Arc::clone(&self.destructive_write_epoch),
             session_write_state: Arc::clone(&self.session_write_state),
             settings_snapshot: Arc::clone(&self.settings_snapshot),
@@ -645,6 +654,8 @@ impl Store {
         connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
         let store = Store {
+            onboarding: Arc::new(Mutex::new(onboarding::Progress::default())),
+            onboarding_writable: true,
             connection: Arc::new(Mutex::new(connection)),
             destructive_write_epoch: Arc::new(AtomicU64::new(0)),
             session_write_state: Arc::new(Mutex::new(SessionWriteState::default())),
@@ -656,6 +667,7 @@ impl Store {
             state_dir,
         };
         store.migrate()?;
+        store.load_onboarding_progress()?;
         store.lock().execute(
             "WITH legacy AS (
                 SELECT rowid, session_id, CASE WHEN json_valid(substr(admission_revision, ?1))
@@ -1513,13 +1525,21 @@ impl Store {
         &self,
         expected_generation: u64,
         changes: &HashMap<SessionKey, (Incarnation, Option<DeferredProtectedPath>)>,
-        is_current: impl FnOnce() -> bool,
+        is_current: impl Fn() -> bool,
     ) -> Result<Option<(RepositoryPolicyPublishOutcome, bool)>> {
         let mut connection = self.lock();
         if !is_current() {
             return Ok(None);
         }
-        let tx = connection.transaction()?;
+        let behavior = if changes.is_empty() {
+            TransactionBehavior::Deferred
+        } else {
+            TransactionBehavior::Immediate
+        };
+        let tx = connection.transaction_with_behavior(behavior)?;
+        if !is_current() {
+            return Ok(None);
+        }
         if read_repository_policy_generation(&tx)? != expected_generation {
             return Ok(Some((RepositoryPolicyPublishOutcome::Superseded, false)));
         }
@@ -1559,7 +1579,13 @@ impl Store {
         evidence_agents: &[&str],
     ) -> Result<SessionUpsertResult> {
         let mut connection = self.lock();
-        upsert_sessions_locked(&mut connection, records, evidence_agents, false, None, None)
+        if records.is_empty() {
+            return Ok((Vec::new(), revision_of(&connection)));
+        }
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows = upsert_sessions_in(&tx, records, evidence_agents, false, None, None)?;
+        tx.commit()?;
+        Ok((rows, revision_of(&connection)))
     }
 
     /// Sessions whose activity falls at or after `since_epoch`, newest first.
@@ -2508,8 +2534,8 @@ impl Store {
     /// Deliberately spared, because it represents preferences and source
     /// configuration rather than indexed session data:
     ///
-    /// - `setting` — the reader's preferences, including whether onboarding is
-    ///   done. The provider account HMAC key is attribution data, so it is cleared.
+    /// - `setting` — the reader's preferences. The provider account HMAC key
+    ///   is attribution data, so it is cleared. Onboarding uses a separate file.
     /// - `scan_root` — the folders the reader pointed the scanner at.
     /// - `repository` — the include/ignore choices the reader made. Their
     ///   session counts *are* derived, so those are zeroed here and refilled by
@@ -3155,11 +3181,52 @@ impl Store {
         let Some(record) = analysis_in(&connection, key)? else {
             return Ok(None);
         };
-        let relations = relations_in(&connection, key)?;
+        // A failed pass can advance evidence revisions without replacing the
+        // published analysis. Check the same revision set as reconciliation.
+        let current_analysis = revision_sql::current_analysis("a", "s");
+        let revisions = crate::analysis::projection_revisions();
+        let (stale, failed, cursor) = connection.query_row(
+            &format!(
+                "SELECT e.status IN ('pending', 'processing')
+                    OR s.strict_fingerprint_pending = 1 OR NOT ({current_analysis}),
+                    e.status = 'failed', s.activity_cursor
+               FROM session s JOIN session_evidence e USING (environment_key, agent, session_id)
+               JOIN session_analysis a USING (environment_key, agent, session_id)
+              WHERE s.environment_key = :environment AND s.agent = :agent AND s.session_id = :id"
+            ),
+            named_params![
+                ":environment": key.environment_key,
+                ":agent": key.agent,
+                ":id": key.session_id,
+                ":parser_revision": revisions.parser_revision,
+                ":analyzer_revision": revisions.analyzer_revision,
+                ":metrics_schema_revision": revisions.metrics_schema_revision,
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)),
+        )?;
+        let mut relations = relations_in(&connection, key)?;
+        if key.environment_key == "native" && key.agent == "opencode" {
+            let binding = selected_source::OpenCodeDatabaseBinding::from_activity_cursor(
+                &cursor,
+                key.provider_session_id(),
+            );
+            // A legacy parent may have a scoped child. Match the admitted
+            // database before using any scoped ID as a provider row key.
+            relations.retain(|relation| {
+                let id = key.provider_id_for(&relation.related_id);
+                relation.kind != RelationKind::Subagent
+                    || id == relation.related_id
+                    || binding.as_ref().is_some_and(|binding| {
+                        binding.session_key(id).session_id == relation.related_id
+                    })
+            });
+        }
         Ok(Some(PublishedReplay {
             rows,
             record,
             relations,
+            stale,
+            refresh_failed: stale && failed,
         }))
     }
 

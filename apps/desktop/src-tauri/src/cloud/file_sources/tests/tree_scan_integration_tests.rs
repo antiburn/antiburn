@@ -6,7 +6,8 @@ const SESSION: &str = "12345678-1234-1234-1234-123456789abc";
 
 fn journal(root: &Path, prefix: &str, id: &str) -> PathBuf {
     let file = root.join(format!("{prefix}_{id}.jsonl"));
-    let header = serde_json::json!({"type":"session", "version":3, "id":id, "cwd":root.to_str()});
+    let cwd = crate::cloud::file_sources::provider_test_path(root);
+    let header = serde_json::json!({"type":"session", "version":3, "id":id, "cwd":cwd.to_str()});
     fs::write(&file, format!("{header}\n")).unwrap();
     file
 }

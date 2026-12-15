@@ -336,11 +336,11 @@ export function cloudUploadMessage(
       left,
     )
   if (!status.workerReady)
-    return message("Cloud sync is unavailable", "Cloud sync is unavailable", uploaded, left)
+    return message("Session sync is unavailable", "Session sync is unavailable", uploaded, left)
 
   let activity
   if (uploading > 0) activity = `${numbers.format(uploading)} uploading`
-  else if (status.waitingForCloud) activity = "waiting for Cloud"
+  else if (status.waitingForCloud) activity = "waiting for Antiburn"
   else if (requested || check?.phase === "requested") activity = "starting sync…"
 
   const notice = coverageNotice(

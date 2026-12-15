@@ -53,8 +53,8 @@ const slides = {
     duration: 4000,
   },
   cloud: {
-    title: "Sync all your sessions",
-    body: "Connect in your browser and choose project folders. Confirm full-content sync to upload existing and new sessions.",
+    title: "Sync sessions to a workspace",
+    body: "Choose a personal or team workspace for each folder. Antiburn uploads full sessions only after you approve the folders.",
     support: "Syncing is optional. You can keep using Antiburn locally.",
     times: [700, 1100, 1600, 2200, 2900],
     duration: 4200,

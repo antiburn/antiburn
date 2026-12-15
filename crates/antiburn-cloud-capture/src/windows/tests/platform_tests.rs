@@ -295,6 +295,46 @@ fn auth_owner_and_parents_cannot_be_renamed_and_linked_state_is_rejected() {
 }
 
 #[test]
+fn desktop_queue_rejects_shared_profiles_databases_and_sidecars() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("private");
+    PrivateDirectory::open(&parent).unwrap();
+    for target in [
+        "",
+        "antiburn.sqlite3",
+        "antiburn.sqlite3-wal",
+        "antiburn.sqlite3-shm",
+        "antiburn.sqlite3-journal",
+    ] {
+        let profile = tempfile::tempdir_in(&parent).unwrap();
+        let database = profile.path().join("antiburn.sqlite3");
+        fs::write(&database, []).unwrap();
+        let shared = if target.is_empty() {
+            profile.path().to_owned()
+        } else {
+            let path = profile.path().join(target);
+            fs::write(&path, []).unwrap();
+            path
+        };
+        QueueDatabaseAccess::pin_desktop(&database).unwrap();
+        assert!(
+            Command::new("icacls")
+                .arg(&shared)
+                .args(["/grant", "*S-1-1-0:(R)"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let result = QueueDatabaseAccess::pin_desktop(&database);
+        assert!(
+            matches!(result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied),
+            "{target}"
+        );
+    }
+}
+
+#[test]
 fn queue_sidecar_open_retries_pending_deletion() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("queue");

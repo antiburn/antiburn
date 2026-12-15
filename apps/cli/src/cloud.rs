@@ -34,7 +34,7 @@ pub(crate) const SIGNED_OUT: &str =
 
 const SIGN_IN_GUIDANCE: &str = "sign in to Antiburn Desktop and try again";
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) const UPDATE_REQUIRED: &str =
     "approval_required: Open Antiburn Desktop Settings, choose Update device access, then retry.";
 

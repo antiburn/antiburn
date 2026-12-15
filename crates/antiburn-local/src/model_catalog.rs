@@ -362,7 +362,7 @@ fn resolve_effort(raw: Option<&str>, policy: &FamilyPolicy) -> Support<Option<St
 }
 
 fn resolve_service_tier(agent: &str, raw: Option<&str>) -> Support<Option<String>> {
-    if agent != "codex" && agent != "claude" {
+    if !matches!(agent, "codex" | "claude" | "opencode") {
         return Support::Unsupported {
             reason: CapabilityReason::NotApplicable,
         };
@@ -371,7 +371,7 @@ fn resolve_service_tier(agent: &str, raw: Option<&str>) -> Support<Option<String
         return Support::Supported(None);
     };
     match normalized_label(raw).as_str() {
-        "priority" | "fast" => Support::Supported(Some("fast".to_owned())),
+        "priority" | "fast" | "ultrafast" => Support::Supported(Some("fast".to_owned())),
         "default" | "standard" => Support::Supported(Some("standard".to_owned())),
         _ => unknown(CapabilityReason::UnrecognizedServiceTier),
     }

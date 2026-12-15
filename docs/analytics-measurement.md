@@ -30,10 +30,10 @@ reports at the app-version boundary where this event ships. Missing identity,
 environment-disabled, unconfigured, and crashed-before-delivery cases remain
 unobserved; the event carries no properties beyond the standard envelope.
 
-### Cloud waitlist from Sessions Settings
+### Workspace information from Sessions settings
 
-Count successful browser handoffs with `antiburn.cloud_waitlist_opened`, and
-segment at the first app version that emits it. To measure reach, compare
+The event name `antiburn.cloud_waitlist_opened` also covers earlier builds
+that linked to a waitlist. Group results by app version. Compare
 distinct reporting installations that emitted it with those that viewed the
 Sessions Settings pane in the same period. Browser handoff does not establish
 page load, sign-up, or upload consent. Failed opens emit nothing. The event has

@@ -1,5 +1,12 @@
 use std::path::Path;
 
+/// Accept ordinary and verbatim local drive paths using the same spelling
+/// rules as folder routing. The caller must still verify directory identity.
+#[cfg(windows)]
+pub fn valid_windows_route_path(path: &Path) -> bool {
+    windows_drive_path(path.as_os_str().as_encoded_bytes()).is_some()
+}
+
 /// Compare route path names without opening either directory. On Windows, an
 /// ordinary drive path can match its verbatim spelling. Only the drive letter
 /// ignores case. This does not replace directory identity and reparse checks.

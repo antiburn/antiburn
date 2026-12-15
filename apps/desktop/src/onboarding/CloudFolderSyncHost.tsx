@@ -472,9 +472,9 @@ export function CloudFolderSyncHost({
     <div className="flex flex-wrap items-center gap-2 type-footnote text-label-secondary">
       {failed &&
         (snapshot ? (
-          <span role="status">Could not check Cloud folders.</span>
+          <span role="status">Could not check folders to sync.</span>
         ) : (
-          <span role="alert">Could not load Cloud folders.</span>
+          <span role="alert">Could not load folders to sync.</span>
         ))}
       {reason && (
         <span role="status">

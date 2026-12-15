@@ -183,7 +183,13 @@ export const CROSS_WORKSPACE_INPUTS = {
   "fixtures/cloud/session-title/cleared.json": ["cloud-capture"],
   "fixtures/cloud/session-title/recorded.json": ["cloud-capture"],
   "fixtures/cloud/six-routes/": ["cloud-capture", "cloud-sync", "shell"],
-  "fixtures/cloud/six-routes/opencode/opencode.sql": ["cloud-capture", "shell"],
+  "fixtures/cloud/six-routes/opencode/opencode.sql": [
+    "cloud-capture",
+    "engine",
+    "shell",
+  ],
+  "fixtures/pricing/mixed-model.json": ["engine"],
+  "fixtures/pricing/rates.json": ["engine"],
   "plugins/antiburn-live/hooks/catalog.ts": ["engine"],
 };
 
@@ -265,6 +271,7 @@ const FULL_RUN_SCRIPTS = [
   "scripts/ci-rust.mjs",
   "scripts/ci-workspaces.mjs",
   "scripts/classify-ci-changes.mjs",
+  "scripts/test-windows-device-reads.sh",
 ];
 
 const LICENSE_SCRIPT_FILES = ["scripts/third-party-notices.mjs"];
@@ -403,6 +410,15 @@ export function routeChanges(files) {
         continue;
       }
       direct.add(workspace.id);
+      // The Windows Desktop broker test runs the CLI executable.
+      if (
+        workspace.id === "cli" &&
+        (file.startsWith("apps/cli/src/") ||
+          name === "Cargo.toml" ||
+          name === "Cargo.lock")
+      ) {
+        direct.add("shell");
+      }
       if (isWorkspaceLicenseInput(name) || isLegalFile(name)) {
         route.licenses = true;
       }

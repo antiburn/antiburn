@@ -1,10 +1,13 @@
 # Capture metadata
 
-Every [native capture](capture.md) has one separate `capture-metadata` stream.
-Its compact UTF-8 JSON uses the same `CaptureMetadata` structure for Claude JSONL,
-Codex JSONL, Pi JSONL, OpenCode SQLite, and Cursor sources. Native file
-bytes and typed SQLite cells stay in their own streams. Metadata does not rewrite
-the source.
+Every [capture](capture.md) has one `capture-metadata` stream. It identifies
+the provider and session and can record observations such as a [Git
+checkout](#desktop-git-checkout) or [session title](#desktop-session-title).
+For example, Desktop can record a Codex title without editing the rollout.
+
+Claude, Codex, Pi, OpenCode, and Cursor use the same `CaptureMetadata`
+structure in compact UTF-8 JSON. Native file bytes and typed SQLite cells
+stay in separate streams.
 
 The [JSON Schema](capture-metadata.schema.json) uses Draft 2020-12 and integer
 `version: 1`. It describes the full metadata object, not the capture manifest or
@@ -111,8 +114,11 @@ A digest proves a byte binding, not the truth of a claim.
 ## Desktop Git checkout
 
 Desktop can add the optional `antiburn.git-checkout` section just before a new
-capture. It uses the first admitted recorded working directory in path order
-and checks that it is still a local directory without aliases. The checkout
+capture. It checks admitted, source-owned working directories in path order.
+Directories in the same checkout share one lookup. A linked worktree has its
+own root. Version 1 carries the first verified snapshot. If a directory has
+no eligible checkout, Desktop tries the next root. Folder approval alone
+cannot associate a repository with a session. The checkout
 root must have a live folder approval for this delivery. A repository-origin
 approval can still qualify an inherited worktree for upload, but it does not
 qualify that worktree for this section.
@@ -309,7 +315,7 @@ timestamp and exact bytes. Freeze all metadata, observation boundaries, native
 bytes, and compressed bodies for a pending retry. New metadata must not replace
 that saved capture.
 
-Desktop reads Git only when it is ready to start a capture. A Git-only change
+Desktop reads the commit only when it is ready to start a capture. A Git-only change
 does not trigger an automatic recapture. Upload retries reuse the saved Git
 section and its original observation time. An earlier attempt that stopped
 before saving capture bytes has no Git section to reuse.

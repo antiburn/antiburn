@@ -8,7 +8,9 @@ use antiburn_cloud_capture::{
 use antiburn_cloud_sync::{
     policy::{PolicyError, PolicyOwner},
     queue::{AcceptedSource, Delivery, DeliveryState, DeliveryStatus, Queue, QueueError, Service},
-    runtime::{DeliveryActivity, Providers, Runtime, RuntimeError, SyncObserver},
+    runtime::{
+        CaptureObservations, DeliveryActivity, Providers, Runtime, RuntimeError, SyncObserver,
+    },
     transport::{Authority, HttpTransportFactory, Operation, RequestAuthorization, RequestFence},
 };
 use async_trait::async_trait;
@@ -242,12 +244,18 @@ impl Authority for TestAuthority {
         }
     }
 
+    fn observe_capture(&self, delivery: &Delivery, candidate: &Candidate) -> CaptureObservations {
+        CaptureObservations {
+            sections: self.capture_sections(delivery, candidate),
+            retry_checkout: delivery.identity.capture_id == "review",
+        }
+    }
+
     fn capture_sections(
         &self,
         delivery: &Delivery,
         candidate: &Candidate,
     ) -> antiburn_cloud_capture::MetadataSections {
-        #[cfg(unix)]
         if delivery.selected_title_fingerprint().is_some() {
             return observed_title(delivery, candidate)
                 .map(|section| {
@@ -255,15 +263,18 @@ impl Authority for TestAuthority {
                 })
                 .unwrap_or_default();
         }
-        if delivery.identity.capture_id != "finalize" {
+        if delivery.identity.capture_id != "finalize"
+            && !delivery.activity_key.contains(":checkout-v")
+        {
             return Default::default();
         }
         use serde_json::json;
         use sha2::{Digest, Sha256};
 
         let Some(commit) = candidate
-            .admitted_project_path()
-            .and_then(|cwd| fs::read_to_string(cwd.join("synthetic-head")).ok())
+            .admitted_project_paths()
+            .iter()
+            .find_map(|cwd| fs::read_to_string(cwd.join("synthetic-head")).ok())
         else {
             return Default::default();
         };
@@ -326,7 +337,6 @@ impl Authority for TestAuthority {
     }
 }
 
-#[cfg(unix)]
 fn observed_title(
     delivery: &Delivery,
     candidate: &Candidate,
@@ -481,6 +491,104 @@ async fn released(queue: &Queue, id: &str) -> bool {
     live_delivery_status(queue, id)
         .await
         .is_some_and(|status| status.spool_released)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn checkout_review_retries_after_restart_and_skips_an_already_observed_checkout() {
+    let server = Loopback::start().await;
+    let tree = Tree::new();
+    let format = CaptureSourceKind::ClaudeJsonl;
+    let project = tree.materialize("checkout", format);
+    let second = tree.root.join("second");
+    fs::create_dir(&second).unwrap();
+    let path = project.join("synthetic-main-session.jsonl");
+    let data = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        data.replacen(tree.project.to_str().unwrap(), second.to_str().unwrap(), 1),
+    )
+    .unwrap();
+    let mut delivery = tree.delivery(
+        &server.service,
+        "original",
+        1,
+        locator(format, project, "synthetic-main-session", "checkout"),
+    );
+    delivery.approved_folders.push(second.clone());
+    delivery.recorded_cwds = Some(delivery.approved_folders.clone());
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || released(&queue, "original").await).await;
+    let original = queue
+        .status("original")
+        .await
+        .unwrap()
+        .unwrap()
+        .receipt
+        .unwrap();
+    delivery.identity.capture_id = "absent".into();
+    delivery.activity_key = format!(
+        "activity-original:checkout-v1:{}",
+        original.fingerprint.source_fingerprint
+    );
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    until_checked(&server, async || {
+        live_delivery_status(&queue, "absent").await.unwrap().state == DeliveryState::Stale
+    })
+    .await;
+    assert_eq!(test_failures(&queue, "absent").await.unwrap(), 0);
+    delivery.identity.capture_id = "review".into();
+    delivery.activity_key = format!(
+        "activity-original:checkout-v2:{}",
+        original.fingerprint.source_fingerprint
+    );
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    until_checked(&server, async || {
+        queue.read(|tx| Ok::<bool, QueueError>(tx.query_row(
+            "SELECT state='selected' AND failures > 0 AND export_started=0 FROM sync_deliveries WHERE capture_id='review'",
+            [], |row| row.get(0))?)).await.unwrap()
+    }).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    drop(queue);
+
+    fs::write(second.join("synthetic-head"), "a".repeat(40)).unwrap();
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || released(&queue, "review").await).await;
+    let reviewed = queue
+        .status("review")
+        .await
+        .unwrap()
+        .unwrap()
+        .receipt
+        .unwrap();
+    assert_ne!(original.fingerprint, reviewed.fingerprint);
+    delivery.identity.capture_id = "unchanged".into();
+    delivery.activity_key = format!(
+        "activity-original:checkout-v1:{}",
+        reviewed.fingerprint.source_fingerprint
+    );
+    queue.enqueue(vec![delivery]).await.unwrap();
+    until_checked(&server, async || {
+        live_delivery_status(&queue, "unchanged")
+            .await
+            .unwrap()
+            .state
+            == DeliveryState::Stale
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(server.state.lock().unwrap().finalizations.len(), 2);
 }
 
 async fn revoke_test_delivery(queue: &Queue, id: &'static str) {
@@ -2186,6 +2294,42 @@ impl CaptureProvider for CountProvider {
     }
 }
 
+#[cfg(windows)]
+fn check_store_identities(locator: &SourceLocator, candidate: &Candidate) {
+    use CaptureSourceKind::*;
+    use antiburn_cloud_capture::windows::{open_source, queue_file_identity};
+
+    let identity = |path: &Path, directory| {
+        queue_file_identity(&open_source(path, directory).unwrap()).unwrap()
+    };
+    let root = match locator.format {
+        CodexJsonl => locator
+            .location
+            .ancestors()
+            .find(|p| p.ends_with("sessions"))
+            .unwrap(),
+        PiJsonl => locator.location.parent().unwrap(),
+        _ => &locator.location,
+    };
+    let mut expected = vec![identity(root, locator.format != OpenCodeSqliteV2)];
+    match locator.format {
+        CursorIdeComposer => {
+            let user = root.ancestors().nth(2).unwrap();
+            expected.push(identity(&root.join("state.vscdb"), false));
+            expected.push(identity(
+                &user.join("globalStorage").join("state.vscdb"),
+                false,
+            ));
+        }
+        CursorCliAgentJsonl => {
+            let cursor = root.ancestors().nth(3).unwrap();
+            expected.push(identity(&cursor.join("chats"), true));
+        }
+        _ => {}
+    }
+    assert_eq!(candidate.store_identities(root).unwrap(), expected);
+}
+
 #[tokio::test]
 async fn all_source_setups_reach_exact_workspace_receipts() {
     use CaptureSourceKind::*;
@@ -2300,13 +2444,16 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
     ];
     let limits = Limits::default();
     let pi = tree.pi(&server.service, "pi", 1);
+    let approved = tree.project.canonicalize().unwrap();
     let mut scopes = std::collections::BTreeMap::<String, Vec<_>>::new();
     for locator in cases.into_iter().chain([pi.locator]) {
-        let mut candidate = ProjectSelection::new(vec![tree.project.clone()])
+        let mut candidate = ProjectSelection::new(vec![approved.clone()])
             .unwrap()
             .admit(&provider(locator.format).reopen(&locator, &limits).unwrap())
             .unwrap()
             .unwrap();
+        #[cfg(windows)]
+        check_store_identities(&locator, &candidate);
         let source_id = candidate.source_id().to_owned();
         let ActivityEvidence::Verified {
             latest_unix_millis,
@@ -2354,7 +2501,7 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
                         .project_paths()
                         .to_vec(),
                 ),
-                capture_folders: vec![tree.project.clone()],
+                capture_folders: candidate.admitted_project_paths().to_vec(),
                 folder_proofs: Default::default(),
                 pi_origin_cwd: None,
             });
@@ -2408,6 +2555,8 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     assert_eq!(synthetic_calls.load(Ordering::Relaxed), 1);
+    drop(queue);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
     let reservations = server.state.lock().unwrap().reserves.clone();
     assert_eq!(reservations.len(), 8);
     for (request, _) in reservations {
@@ -2425,6 +2574,47 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
         assert!(receipt.status.integrity_accepted);
     }
     assert!(expected.is_empty());
+}
+
+#[tokio::test]
+async fn desktop_queue_shares_the_open_store_and_never_recreates_it() {
+    let tree = Tree::new();
+    #[cfg(windows)]
+    let parent = tree.root.join("queue");
+    #[cfg(unix)]
+    let parent = tree.root.clone();
+    let profile = parent.join("ai.antiburn.desktop");
+    fs::create_dir(&profile).unwrap();
+    let database = profile.join("antiburn.sqlite3");
+    assert!(Queue::open_desktop(database.clone()).await.is_err());
+    assert!(!database.exists());
+
+    let desktop = rusqlite::Connection::open(&database).unwrap();
+    desktop
+        .execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE session (id TEXT);")
+        .unwrap();
+    let queue = Queue::open_desktop(database.clone()).await.unwrap();
+    queue
+        .write::<_, QueueError>(|tx| {
+            tx.execute("INSERT INTO session VALUES ('synthetic')", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let count: i64 = desktop
+        .query_row(
+            "SELECT count(*) FROM session LEFT JOIN sync_deliveries ON source_id = session.id",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    #[cfg(windows)]
+    assert!(Queue::open(database.clone()).await.is_err());
+    drop(desktop);
+    fs::remove_file(&database).unwrap();
+    assert!(queue.status("missing").await.is_err());
+    assert!(!database.exists());
 }
 
 #[cfg(windows)]

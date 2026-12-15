@@ -85,15 +85,14 @@ export function sessionDiscussionPrompt({
     sessionHygieneChecks(hygiene),
     snoozedDetectors,
   )) {
-    const badge = hygiene.badges.find((item) => item.id === check.id)
-    if (!badge) {
-      otherChecks.push(`- Not assessed — ${check.name} (no result available).`)
-    } else if (badge.status === "notAssessed") {
-      const reason = badge.notAssessedReason
-        ? notAssessedReasonLabel(badge.notAssessedReason)
-        : "reason unavailable"
+    if (check.status === "notAssessed") {
+      const reason = check.notAssessedReason
+        ? notAssessedReasonLabel(check.notAssessedReason)
+        : hygiene.evidenceState === "stale"
+          ? "refreshing"
+          : "reason unavailable"
       otherChecks.push(`- Not assessed — ${check.name} (${reason}).`)
-    } else if (badge.status === "clean") {
+    } else if (check.status === "clean") {
       otherChecks.push(`- Passed — ${check.name}.`)
     } else {
       const details = sessionHygieneDocumentation(check).findingDetails
@@ -104,9 +103,9 @@ export function sessionDiscussionPrompt({
         ...(details.length > 0
           ? details.map((detail) => `- Evidence: ${text(detail)}`)
           : ["- Evidence: Unavailable in the loaded payload."]),
-        ...(badge.accounting
+        ...(check.accounting
           ? [
-              `- Repeated paid context accounting: ${badge.accounting === "cacheWrite" ? "cache writes" : "uncached input"}.`,
+              `- Repeated paid context accounting: ${check.accounting === "cacheWrite" ? "cache writes" : "uncached input"}.`,
             ]
           : []),
       )

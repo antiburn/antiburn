@@ -21,7 +21,7 @@ pub(crate) struct HeaderFileSource {
 
 impl HeaderFileSource {
     /// Match the admitted transcript directory to a verified provider root.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn source_root_identity(&self, root: &Path) -> Result<(u64, u64)> {
         self.directory
             .source_root_identity(root, self.path.parent().ok_or(Error::InvalidSource)?)

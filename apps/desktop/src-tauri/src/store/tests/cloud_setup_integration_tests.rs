@@ -1,6 +1,48 @@
 use super::Store;
 
 #[test]
+fn onboarding_draft_retries_before_reading_a_competing_completion() {
+    use std::{cell::Cell, sync::mpsc, time::Duration};
+    thread_local! {
+        static BUSY: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    let mut writer =
+        rusqlite::Connection::open(crate::store::database_path(directory.path())).unwrap();
+    let transaction = writer.transaction().unwrap();
+    let complete = r#"{"screen":"complete"}"#;
+    Store::write_cloud_draft_in(&transaction, "account", "personal", complete).unwrap();
+    let (notify, waiting) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let save = scope.spawn(|| {
+            BUSY.set(Some(notify));
+            store
+                .lock()
+                .busy_handler(Some(|_| {
+                    if let Some(sender) = BUSY.take() {
+                        let _ = sender.send(());
+                    }
+                    false
+                }))
+                .unwrap();
+            store.update_cloud_draft("account", "personal", |previous| {
+                assert_eq!(previous.as_deref(), Some(complete));
+                Ok(None)
+            })
+        });
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+        transaction.commit().unwrap();
+        save.join().unwrap().unwrap();
+    });
+    assert_eq!(
+        store.cloud_draft("account", "personal").unwrap().as_deref(),
+        Some(complete)
+    );
+}
+
+#[test]
 fn clear_local_session_data_allows_verified_cloud_version_to_bind_again() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path()).unwrap();

@@ -8,6 +8,22 @@ use std::sync::{Arc, atomic::AtomicBool};
 #[path = "tests/refresh_tests.rs"]
 mod refresh_tests;
 
+/// Windows runner temp folders can grant access outside the current account.
+/// Create a profile that inherits from a private parent, like Desktop app data.
+pub(super) fn desktop_profile(temp: &tempfile::TempDir) -> std::path::PathBuf {
+    let root = super::file_sources::provider_test_path(temp.path());
+    #[cfg(windows)]
+    {
+        let parent = root.join("private");
+        antiburn_cloud_capture::windows::PrivateDirectory::open(&parent).unwrap();
+        let profile = parent.join("desktop");
+        std::fs::create_dir(&profile).unwrap();
+        profile
+    }
+    #[cfg(not(windows))]
+    root
+}
+
 #[test]
 fn cloud_reports_browser_return_before_exchanging_the_code() {
     let mut fixture = Fixture::new();
@@ -2614,7 +2630,7 @@ fn release_access_update_requests_current_and_required_actions_without_changing_
             true,
         ),
         ("members:read future:read", true),
-        ("sessions:list sessions:read members:read", cfg!(unix)),
+        ("sessions:list sessions:read members:read", true),
         (
             "sessions:read members:read sessions:list capture:write future:read",
             false,

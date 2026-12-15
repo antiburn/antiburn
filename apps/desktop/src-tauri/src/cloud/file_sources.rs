@@ -7,7 +7,7 @@ pub(super) mod tree_scan;
 #[path = "file_sources/tests/root_access_tests.rs"]
 mod root_access_tests;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "file_sources/tests/codex_admission_integration_tests.rs"]
 mod codex_admission_tests;
 
@@ -15,9 +15,8 @@ pub(super) use tree_scan::TreeScan;
 
 use crate::store::cloud_capture::{SourceKind, SourceSelection};
 use antiburn_cloud_capture::{Candidate, Error, Limits, reopen_codex_with_policy, reopen_pi};
-#[cfg(unix)]
 use antiburn_cloud_capture::{discover_cursor_cli_page, discover_cursor_ide_page};
-#[cfg(unix)]
+use antiburn_cloud_sync::policy::{route_path_is_under, route_paths_equal};
 use antiburn_local::discovery::agents::cursor::DISK_CURSOR;
 use antiburn_local::discovery::{
     AgentExplorer,
@@ -37,6 +36,16 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+
+/// Use the spelling that providers record, even when Windows canonicalization
+/// returns a verbatim drive path.
+#[cfg(test)]
+pub(super) fn provider_test_path(path: &Path) -> PathBuf {
+    let canonical = path.canonicalize().unwrap();
+    #[cfg(windows)]
+    let canonical = PathBuf::from(canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+    canonical
+}
 
 /// List the local Codex and Pi roots. Report blocked roots separately from roots
 /// that do not exist. An OMP root cannot also be selected as Pi.
@@ -68,14 +77,14 @@ pub(super) fn standard_roots(home: &Path) -> (Vec<SourceSelection>, bool) {
                 return None;
             }
         }
-        if path.canonicalize().ok().as_deref() != Some(&path) {
+        if !is_canonical_source(&path) {
             partial = true;
             return None;
         }
         if source_kind == SourceKind::PiJsonl
             && omp
                 .iter()
-                .any(|omp| path.starts_with(omp) || omp.starts_with(&path))
+                .any(|omp| route_path_is_under(&path, omp) || route_path_is_under(omp, &path))
         {
             return None;
         }
@@ -92,28 +101,27 @@ pub(super) fn standard_roots(home: &Path) -> (Vec<SourceSelection>, bool) {
     (roots, partial)
 }
 
+/// Windows canonicalization adds a verbatim drive prefix to ordinary paths.
+/// Keep the provider's spelling for exclusions and source locators.
+pub(super) fn is_canonical_source(path: &Path) -> bool {
+    path.canonicalize()
+        .is_ok_and(|canonical| route_paths_equal(path, &canonical))
+}
+
 fn cursor_parents(home: &Path) -> Vec<(SourceKind, PathBuf)> {
-    #[cfg(unix)]
-    {
-        let paths = DISK_CURSOR.surface_paths(home);
-        paths
-            .ide_desktop
-            .into_iter()
-            .map(|p| (SourceKind::CursorIdeComposer, p))
-            .chain(
-                paths
-                    .cli
-                    .into_iter()
-                    .filter(|p| p.ends_with("projects"))
-                    .map(|p| (SourceKind::CursorCliAgentJsonl, p)),
-            )
-            .collect()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = home;
-        Vec::new()
-    }
+    let paths = DISK_CURSOR.surface_paths(home);
+    paths
+        .ide_desktop
+        .into_iter()
+        .map(|p| (SourceKind::CursorIdeComposer, p))
+        .chain(
+            paths
+                .cli
+                .into_iter()
+                .filter(|p| p.ends_with("projects"))
+                .map(|p| (SourceKind::CursorCliAgentJsonl, p)),
+        )
+        .collect()
 }
 
 fn source_metadata(path: &Path) -> io::Result<std::fs::Metadata> {
@@ -134,7 +142,7 @@ fn cursor_root(kind: SourceKind, directory: &Path) -> io::Result<Option<SourceSe
         }
         directory.to_owned()
     };
-    if !source_metadata(&path)?.is_dir() || path.canonicalize()? != path {
+    if !source_metadata(&path)?.is_dir() || !route_paths_equal(&path.canonicalize()?, &path) {
         return Ok(None);
     }
     Ok(path.to_str().map(|path| SourceSelection {
@@ -216,7 +224,7 @@ fn paths(
     root: &Path,
     limits: &Limits,
 ) -> Result<BTreeMap<String, Option<PathBuf>>, Error> {
-    if !root.is_absolute() || root.canonicalize().ok().as_deref() != Some(root) {
+    if !root.is_absolute() || !is_canonical_source(root) {
         return Err(Error::InvalidSource);
     }
     let (explorer, max_depth): (&dyn AgentExplorer, usize) = match kind {
@@ -337,7 +345,6 @@ pub(super) fn discover_page(
     after: Option<&str>,
     limits: &Limits,
 ) -> Result<Page, Error> {
-    #[cfg(unix)]
     match kind {
         SourceKind::CursorIdeComposer => {
             let page = discover_cursor_ide_page(root, after, limits)?;

@@ -1,6 +1,6 @@
 import { pluralize } from "./text"
 import type { ChecksReportPayload, SessionHygieneEvidenceState } from "../insightsIpc"
-import type { SessionHygieneCheck } from "./sessionHygiene"
+import { notAssessedReasonLabel, type SessionHygieneCheck } from "./sessionHygiene"
 import { checkRows, isInstalledCheck } from "./checkRows"
 
 type BurnCheckLifecycle =
@@ -155,7 +155,7 @@ function presentation(facts: PresentationFacts): BurnCheckPresentation {
   } else if (terminal) {
     state = "mixed"
     headline = "Some Burn Checks failed"
-  } else if (hasResults && facts.counts.failed === 0) {
+  } else if (hasResults && facts.counts.failed === 0 && facts.scope === "reportCategories") {
     state = "assessedPassed"
     headline = "All assessed Burn Checks passed"
   } else if (hasResults) {
@@ -209,9 +209,19 @@ function sentenceCaseTitle(title: string): string {
   return isLowerCaseLetter ? title[0]!.toLowerCase() + title.slice(1) : title
 }
 
+type SessionCheck = Pick<SessionHygieneCheck, "status" | "title"> &
+  Partial<Pick<SessionHygieneCheck, "notAssessedReason">>
+
+function unassessedDescription(check: SessionCheck): string {
+  return check.notAssessedReason
+    ? `${check.title}: ${notAssessedReasonLabel(check.notAssessedReason)}.`
+    : `${check.title}.`
+}
+
 function sessionAccessibleDescription(
-  checks: readonly Pick<SessionHygieneCheck, "status" | "title">[],
+  checks: readonly SessionCheck[],
   counts: BurnCheckCounts,
+  evidenceComplete: boolean,
 ): string {
   const assessed = counts.failed + counts.passed
   const intro = `${assessed} session burn ${pluralize(assessed, "check", "checks")}.`
@@ -221,10 +231,10 @@ function sessionAccessibleDescription(
     .join(", ")
   const otherTitles = checks
     .filter((check) => check.status !== "finding" && check.status !== "clean")
-    .map((check) => `${check.title}.`)
+    .map(unassessedDescription)
   const outcomes = [
     ...(counts.failed > 0 ? [`${counts.failed} failed: ${failedTitles}.`] : []),
-    ...(counts.passed > 0 && counts.failed === 0 && counts.unassessed === 0
+    ...(counts.passed > 0 && counts.failed === 0 && evidenceComplete
       ? ["All passed."]
       : counts.passed > 0
         ? [`${counts.passed} passed.`]
@@ -234,14 +244,15 @@ function sessionAccessibleDescription(
   return `${intro} ${outcomes.join(" ")}`.trim()
 }
 
+/** Describe visible session checks. Only settled, complete evidence can show a pass mark. */
 export function sessionBurnCheckPresentation(
-  checks: readonly Pick<SessionHygieneCheck, "status" | "title">[],
+  checks: readonly SessionCheck[],
   evidenceState: SessionHygieneEvidenceState,
 ): BurnCheckPresentation {
   const counts = checks.reduce<BurnCheckCounts>(
     (result, check) => {
       if (check.status === "finding") result.failed += 1
-      else if (check.status === "clean") result.passed += 1
+      else if (check.status === "clean" && evidenceState !== "stale") result.passed += 1
       else result.unassessed += 1
       return result
     },
@@ -254,12 +265,44 @@ export function sessionBurnCheckPresentation(
     lifecycle: sessionLifecycle(evidenceState),
     refreshFailed: evidenceState === "failed" && counts.failed + counts.passed > 0,
   })
-  if (counts.failed + counts.passed === 0) return base
+  if (counts.failed + counts.passed === 0) {
+    if (evidenceState !== "ready") return base
+    const unsupported =
+      checks.length > 0 &&
+      checks.every((check) => check.notAssessedReason === "capabilityMissing")
+    const headline =
+      checks.length === 0
+        ? "No active session checks"
+        : unsupported
+          ? "Burn Checks not supported"
+          : "Limited session data"
+    return {
+      ...base,
+      state: unsupported ? "unsupported" : "notAssessed",
+      headline,
+      compactPhrase: { outcome: "status", text: headline },
+      accessibleDescription: checks.length
+        ? `${headline}. ${checks.length} not assessed. ${checks.map(unassessedDescription).join(" ")}`
+        : headline,
+    }
+  }
   const context = base.contextPhrases
+  const coverage =
+    evidenceState === "stale"
+      ? "Refreshing"
+      : counts.unassessed > 0
+        ? `${counts.unassessed} not assessed`
+        : null
   return {
     ...base,
+    compactPhrase:
+      counts.failed === 0 && !base.evidenceComplete
+        ? { outcome: "status", text: `${counts.passed} passed · ${coverage ?? context[0]}` }
+        : counts.passed === 0 && coverage
+          ? { outcome: "failed", text: `${counts.failed} failed · ${coverage}` }
+          : base.compactPhrase,
     accessibleDescription: [
-      sessionAccessibleDescription(checks, counts),
+      sessionAccessibleDescription(checks, counts, base.evidenceComplete),
       ...context.map((phrase) => `${phrase}.`),
     ].join(" "),
   }

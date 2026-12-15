@@ -302,8 +302,8 @@ it("routes connection management aliases to Agents settings", () => {
 })
 
 it("excludes Cloud search controls unless the native feature is enabled", () => {
-  expect(searchApp("Antiburn Cloud")).toEqual([])
-  expect(searchApp("Antiburn Cloud", "macos", true, [], true)).toContainEqual(
+  expect(searchApp("workspace uploads")).toEqual([])
+  expect(searchApp("workspace uploads", "macos", true, [], true)).toContainEqual(
     expect.objectContaining({ id: "settings:sessions:cloudUpload" }),
   )
   expect(searchApp("Cloud sources")).toEqual([])

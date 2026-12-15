@@ -134,7 +134,7 @@ struct Journal {
 pub(super) fn read(source: &HeaderFileSource, limits: &Limits) -> Result<Option<RoutingEvidence>> {
     let mut journal = None;
     let deadline = Instant::now() + Duration::from_secs(30);
-    let metadata = scan_file(
+    let generation = scan_file(
         || source.pin(limits).map(|(file, _)| file),
         limits,
         deadline,
@@ -156,7 +156,7 @@ pub(super) fn read(source: &HeaderFileSource, limits: &Limits) -> Result<Option<
         .map(|journal| {
             Ok(RoutingEvidence {
                 recorded_cwd: journal.cwd,
-                file_generation: FileGeneration::key(&[metadata])?,
+                file_generation: FileGeneration::key(&[generation])?,
                 git_origin: journal.origin.filter(|_| !journal.origin_unproved),
                 successful_writes: journal.successful_writes,
                 repository_actions: journal.repository_actions,
@@ -191,7 +191,9 @@ fn present_parent<'de, D: serde::Deserializer<'de>>(
 }
 
 fn recorded_path(path: &str) -> Option<PathBuf> {
-    if path.chars().any(|char| char.is_whitespace() && char != ' ') || path.contains('\\') {
+    if path.chars().any(|char| char.is_whitespace() && char != ' ')
+        || (cfg!(unix) && path.contains('\\'))
+    {
         return None;
     }
     ProjectEvidence::recorded(path)
@@ -203,18 +205,28 @@ fn write_path(cwd: Option<&Path>, path: &str) -> Option<PathBuf> {
     if path.is_empty()
         || path.len() > MAX_PATH_BYTES
         || path.starts_with(['@', '~'])
-        || path.contains(':')
+        || (cfg!(unix) && path.contains(':'))
     {
         return None;
     }
-    let path = match path.strip_prefix("./") {
-        Some(relative) if Path::new(relative).has_root() => return None,
-        Some(relative) => relative,
-        None => path,
-    };
+    #[cfg(windows)]
+    if path.ends_with(['/', '\\']) {
+        return None;
+    }
     let full = if Path::new(path).is_absolute() {
         PathBuf::from(path)
     } else {
+        #[cfg(windows)]
+        let path = path
+            .strip_prefix(".\\")
+            .or_else(|| path.strip_prefix("./"))
+            .unwrap_or(path);
+        #[cfg(unix)]
+        let path = path.strip_prefix("./").unwrap_or(path);
+        // A rooted or drive-relative target can replace the recorded CWD on join.
+        if path.is_empty() || path.contains(':') || Path::new(path).has_root() {
+            return None;
+        }
         cwd?.join(path)
     };
     recorded_path(full.to_str()?).filter(|path| path.file_name().is_some())
@@ -248,7 +260,7 @@ impl Journal {
             && entry
                 .cwd
                 .as_ref()
-                .is_none_or(|cwd| self.cwd.as_os_str() == cwd.as_str())
+                .is_none_or(|cwd| recorded_path(cwd).as_ref() == Some(&self.cwd))
             && entry.parent_id.as_ref() == Some(&self.previous)
             && entry.id.as_deref().is_some_and(valid_id)
     }

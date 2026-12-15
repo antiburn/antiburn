@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { getSessionHygiene, type SessionHygienePayload } from "./insightsIpc"
 import type * as Ipc from "./ipc"
-import type * as InsightsIpc from "./insightsIpc"
+import * as InsightsIpc from "./insightsIpc"
 import type { LocalSessionIdentity } from "./types/session"
 import {
   sessionHygieneFor,
@@ -145,6 +145,38 @@ afterEach(() => {
 })
 
 describe("useSessionHygiene", () => {
+  it.each(["failed", "short", "canceled"] as const)(
+    "handles a %s navigation read without keeping unverified passes",
+    async (outcome) => {
+      const sessions = [FIRST, SECOND]
+      ipcMocks.invoke.mockResolvedValueOnce([payload("clean"), payload("clean")])
+      const { result } = renderHook(() => useSessionHygieneResource(sessions))
+      await waitFor(() => expect(result.current.snapshot.size).toBe(2))
+      const read = vi.spyOn(InsightsIpc, "getSessionHygiene")
+      if (outcome === "short") read.mockResolvedValueOnce([payload("finding")])
+      else read.mockRejectedValueOnce(new Error("Unavailable"))
+      const controller = new AbortController()
+      const removed = { ...FIRST, sessionId: "synthetic-removed" }
+      await act(async () => {
+        const pending = result.current.resolve(
+          [...sessions, removed],
+          controller.signal,
+          () => sessions,
+        )
+        if (outcome === "canceled") controller.abort()
+        expect(await pending).toBe(false)
+      })
+      const snapshot = result.current.snapshot
+      expect(snapshot.size).toBe(2)
+      expect(sessionHygieneFor(snapshot, SECOND).evidenceState).toBe(
+        outcome === "canceled" ? "ready" : "failed",
+      )
+      const first = sessionHygieneFor(snapshot, FIRST)
+      if (outcome === "failed") expect(first.evidenceState).toBe("failed")
+      else expect(first.badges[0]?.status).toBe(outcome === "short" ? "finding" : "clean")
+    },
+  )
+
   it("shares a targeted recovery with subscribers and ignores an older background reply", async () => {
     let finishBackground!: (value: SessionHygienePayload[]) => void
     ipcMocks.invoke
@@ -312,6 +344,25 @@ describe("useSessionHygiene", () => {
     await waitFor(() => expect(ipcMocks.onChecksReportChanged).toHaveBeenCalledTimes(1))
     await act(async () => ipcMocks.onChecksReportChanged.mock.calls[0]?.[0](null))
     await waitFor(() => expect(sessionHygieneFor(result.current, FIRST).badges).toHaveLength(7))
+  })
+
+  it("clears a cached pass when the new check selection cannot be read", async () => {
+    ipcMocks.invoke
+      .mockResolvedValueOnce([payload("clean")])
+      .mockRejectedValueOnce(new Error("offline"))
+    const { result } = renderHook(() => useSessionHygiene([FIRST]))
+    await waitFor(() =>
+      expect(sessionHygieneFor(result.current, FIRST).evidenceState).toBe("ready"),
+    )
+    await act(async () =>
+      ipcMocks.onCheckAvailabilityChanged.mock.calls[0]?.[0]({ status: "updated" }),
+    )
+    await waitFor(() =>
+      expect(sessionHygieneFor(result.current, FIRST).evidenceState).toBe("failed"),
+    )
+    expect(
+      sessionHygieneFor(result.current, FIRST).badges.some((badge) => badge.status === "clean"),
+    ).toBe(false)
   })
 
   it("removes disabled check badges when availability changes", async () => {

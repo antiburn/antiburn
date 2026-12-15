@@ -24,7 +24,7 @@ export interface SessionCloudSyncStatus {
   syncedWorkspaces?: SessionCloudWorkspace[]
 }
 
-/** Read Antiburn Cloud evidence in request order, or null when there is no account. */
+/** Read session upload status in request order, or null when there is no account. */
 export function readSessionCloudSync(
   sessions: (LocalSessionIdentity & { sourceRevision?: string })[],
 ) {
@@ -45,7 +45,7 @@ export async function watchSessionCloudSync(invalidate: (workspaceChanged?: bool
   }
   if (subscriptions.some((sub) => sub.status === "rejected")) {
     cleanup()
-    throw new Error("Could not watch Cloud sync status.")
+    throw new Error("Could not watch session sync status.")
   }
   return cleanup
 }

@@ -46,7 +46,7 @@ const SessionPane = lazy(() =>
   import("../popover/SessionPane").then((module) => ({ default: module.SessionPane })),
 )
 const appendErrorMessage = "Could not load more sessions. Press Right Arrow to retry."
-const pendingCloudMessage = "Checking Cloud sync status."
+const pendingCloudMessage = "Checking session sync status."
 const linkedSessionSearchLimit = 3
 
 interface SessionItem extends CollectionItem {
@@ -394,12 +394,12 @@ export function MainActivityView({
           if (checkedCloud) {
             setAdjacentStatus({
               ...scope,
-              message: `Could not verify Cloud sync. Press ${retryArrow} to retry.`,
+              message: `Could not verify session sync. Press ${retryArrow} to retry.`,
             })
             return
           }
           checkedCloud = true
-          setAdjacentStatus({ ...scope, message: "Checking Cloud sync status…" })
+          setAdjacentStatus({ ...scope, message: "Checking session sync status…" })
           if (!session.waitForCloudSync()) session.refreshCloudSync()
           await session.waitForCloudSync()
           continue
@@ -636,7 +636,7 @@ export function MainActivityView({
           )}
           {cloudFilterError && (
             <div role="status" className="px-4 py-2 type-callout text-label-secondary">
-              Could not load Cloud sync status.{" "}
+              Could not load session sync status.{" "}
               <button className="text-label underline" onClick={session.refreshCloudSync}>
                 Retry
               </button>

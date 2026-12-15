@@ -46,7 +46,7 @@ use tokio::time::Instant;
 
 // Desktop capture needs source discovery and folder identity checks that the
 // headless worker does not provide.
-pub(super) const CAPTURE_SUPPORTED: bool = cfg!(unix);
+pub(super) const CAPTURE_SUPPORTED: bool = cfg!(any(unix, windows));
 const EVENT_CHANGED: &str = "cloud:folder-sync-changed";
 const INITIAL_EDITOR_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_EDITOR_RETRY_DELAY: Duration = Duration::from_secs(30);
@@ -263,7 +263,7 @@ async fn crawl_folders(app: AppHandle) {
 
 /// Set up only the new editor and source tables beside the standalone queue.
 async fn open_queue(path: PathBuf) -> anyhow::Result<Queue> {
-    let queue = Queue::open(path).await?;
+    let queue = Queue::open_desktop(path).await?;
     queue
         .write(|transaction| {
             transaction.execute_batch(
@@ -793,7 +793,8 @@ impl FolderReview {
             return Ok(None);
         }
         if let Some(binding) = &self.onboarding
-            && binding.draft_screen(transaction)? != Screen::Folders
+            && (binding.grant_expires_at <= approved_at_ms / 1000
+                || binding.draft_screen(transaction)? != Screen::Folders)
         {
             return Ok(None);
         }
@@ -1426,17 +1427,7 @@ async fn save_confirmed(
         codex_title_homes,
         onboarding: onboarding.then(|| account.grant.clone()),
     };
-    let admission = lock_reviewed_account(app, account).await?;
-    let owner = account.owner.clone();
-    let (saved, admission) = queue
-        .write(move |transaction| {
-            let saved = review.commit(transaction, &owner, observe::unix_millis())?;
-            Ok::<_, anyhow::Error>((saved, admission))
-        })
-        .await
-        .map_err(|_| "Could not save the folder choices.".to_owned())?;
-    drop(admission);
-    let Some(saved) = saved else {
+    let Some(saved) = commit_review(app, queue, account, review).await? else {
         return Ok(SaveResult::Conflict);
     };
     state.saved_revision = Some(saved.revision);
@@ -1446,6 +1437,58 @@ async fn save_confirmed(
         revision: account.review_revision(saved.revision)?,
         saved: saved.selection,
     })
+}
+
+/// A scan may hold the writer while the user signs out. Check the account
+/// after acquiring SQLite and hold admission through commit. If an account
+/// read is busy, release SQLite before waiting and retry only unused reviews.
+async fn commit_review(
+    app: &AppHandle,
+    queue: &Queue,
+    account: &Access,
+    mut review: FolderReview,
+) -> Result<Option<SavedEditor>, String> {
+    enum ReviewAttempt {
+        Busy(Box<FolderReview>),
+        Finished(Option<SavedEditor>, tokio::sync::OwnedMutexGuard<()>),
+    }
+    let mut delays = [50, 150, 350, 750].into_iter();
+    loop {
+        let app = app.clone();
+        let grant = account.grant.clone();
+        let generation = account.generation;
+        let owner = account.owner.clone();
+        let attempt = queue
+            .write(move |transaction| {
+                let controller = app.state::<Controller>();
+                let Ok(engine) = controller.engine.try_lock() else {
+                    return Ok(ReviewAttempt::Busy(Box::new(review)));
+                };
+                let Ok(admission) = controller.account_admission.clone().try_lock_owned() else {
+                    return Ok(ReviewAttempt::Busy(Box::new(review)));
+                };
+                let approved_at = observe::unix_millis();
+                if controller.account_generation.load(Ordering::Acquire) != generation
+                    || grant.grant_expires_at <= approved_at / 1000
+                    || !engine
+                        .session()
+                        .is_some_and(|session| grant.matches(session))
+                {
+                    return Ok(ReviewAttempt::Finished(None, admission));
+                }
+                drop(engine);
+                let saved = review.commit(transaction, &owner, approved_at)?;
+                Ok::<_, anyhow::Error>(ReviewAttempt::Finished(saved, admission))
+            })
+            .await
+            .map_err(|_| "Could not save the folder choices.".to_owned())?;
+        match attempt {
+            ReviewAttempt::Finished(saved, _admission) => return Ok(saved),
+            ReviewAttempt::Busy(pending) => review = *pending,
+        }
+        let delay = delays.next().ok_or("Account busy. Try saving again.")?;
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
 }
 
 /// Keep an unavailable workspace visible while its saved folder choice exists.
@@ -1543,6 +1586,6 @@ async fn lock_reviewed_account(
 #[path = "folder_sync/tests/editor_integration_tests.rs"]
 mod tests;
 
-#[cfg(all(test, unix, debug_assertions))]
+#[cfg(all(test, debug_assertions))]
 #[path = "folder_sync/tests/receipt_integration_tests.rs"]
 mod receipts;

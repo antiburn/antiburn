@@ -1,11 +1,10 @@
 use super::*;
 use antiburn_cloud_capture::{CaptureIdentity, CaptureSourceKind, SourceLocator};
 use antiburn_cloud_sync::queue::Service;
-#[cfg(unix)]
 use antiburn_cloud_sync::{policy::RepositoryId, queue::LiveOriginProof};
-use std::fs;
 #[cfg(unix)]
-use std::{os::unix::fs::symlink, process::Command};
+use std::os::unix::fs::symlink;
+use std::{fs, process::Command};
 
 fn delivery(path: &Path) -> Delivery {
     Delivery {
@@ -40,7 +39,6 @@ fn delivery(path: &Path) -> Delivery {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn saved_delivery_checks_identity_and_checkout_boundaries() {
     let temp = tempfile::tempdir().unwrap();
@@ -91,7 +89,6 @@ async fn historical_cwd_must_be_missing_instead_of_a_link_or_a_replacement() {
     assert!(verify_delivery_folders(&delivery, &grants));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn live_origin_verifier_rejects_a_changed_fetch_url() {
     let temp = tempfile::tempdir().unwrap();
@@ -158,7 +155,10 @@ async fn ordinary_cwd_routes_with_canonical_proofs_and_rechecks_the_directory() 
     fs::create_dir_all(&metadata).unwrap();
     let canonical_checkout = checkout.canonicalize().unwrap();
 
-    let proofs = inspect_route_folders(cwd.clone(), None).await.unwrap();
+    assert!(inspect_route_folders(cwd.clone(), None).await.is_none());
+    let proofs = inspect_route_folders(cwd.clone(), Some(checkout.clone()))
+        .await
+        .unwrap();
     assert_eq!(proofs.len(), 2);
     assert_eq!(proofs[0].path, cwd.canonicalize().unwrap());
     assert_eq!(proofs[1].path, canonical_checkout);

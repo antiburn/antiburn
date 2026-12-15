@@ -2,26 +2,40 @@
 //! credentials and does not own account state.
 
 use super::ReadScope;
+#[cfg(windows)]
+use super::windows::Listener;
 use serde::Serialize;
+#[cfg(unix)]
 use std::{
     fs::{self, File, OpenOptions, Permissions},
-    future::Future,
-    io::{self, ErrorKind},
     os::unix::{
         fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::{SocketAddr, UnixListener as StdUnixListener},
     },
     path::Path,
+};
+use std::{
+    future::Future,
+    io::{self, ErrorKind},
     time::Duration,
 };
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+type Listener = UnixListener;
+#[cfg(unix)]
+type Stream = UnixStream;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeServer as Stream;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
     task::JoinSet,
     time::timeout,
 };
 
+#[cfg(unix)]
 const SOCKET_NAME: &str = "cloud-device.sock";
+#[cfg(unix)]
 const OWNER_FILE: &str = ".cloud-device.lock";
 const REQUEST: &[u8] = b"device-read-session-v1\n";
 const AUTHOR_REQUEST: &[u8; REQUEST.len()] = b"device-read-authors-v1\n";
@@ -51,6 +65,7 @@ pub(super) struct DeviceSession {
     pub(super) personal_workspace_id: String,
 }
 
+#[cfg(unix)]
 fn effective_uid() -> u32 {
     // SAFETY: geteuid has no arguments and does not modify memory.
     unsafe { libc::geteuid() }
@@ -59,6 +74,7 @@ fn effective_uid() -> u32 {
 /// Bind in the app's own directory on a blocking worker. Keep the returned
 /// owner file open for the listener's lifetime so a second process cannot
 /// remove a live socket. An owned stale socket is removed on the next start.
+#[cfg(unix)]
 pub(super) fn bind(directory: &Path) -> io::Result<(StdUnixListener, File)> {
     let path = directory.join(SOCKET_NAME);
     let address = SocketAddr::from_pathname(&path)?;
@@ -119,7 +135,7 @@ pub(super) fn bind(directory: &Path) -> io::Result<(StdUnixListener, File)> {
 /// Admit only peers whose OS credential matches Desktop's effective user.
 /// Limit the number of socket tasks independently of Cloud work admission.
 pub(super) async fn serve<Load, Session, Current>(
-    listener: UnixListener,
+    listener: Listener,
     load_session: Load,
     current: Current,
 ) where
@@ -127,18 +143,25 @@ pub(super) async fn serve<Load, Session, Current>(
     Session: Future<Output = Option<(u64, BrokerReply)>> + Send + 'static,
     Current: Fn(u64) -> bool + Clone + Send + 'static,
 {
-    let uid = effective_uid();
+    #[cfg(windows)]
+    let mut listener = listener;
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             _ = connections.join_next(), if !connections.is_empty() => {}
             connection = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
-                let Ok((stream, _)) = connection else {
+                let Ok(connection) = connection else {
                     return;
                 };
-                if stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) {
-                    connections.spawn(reply(stream, load_session.clone(), current.clone()));
+                #[cfg(unix)]
+                let (stream, _) = connection;
+                #[cfg(unix)]
+                if !stream.peer_cred().is_ok_and(|peer| peer.uid() == effective_uid()) {
+                    continue;
                 }
+                #[cfg(windows)]
+                let Some(stream) = connection else { continue };
+                connections.spawn(reply(stream, load_session.clone(), current.clone()));
             }
         }
     }
@@ -147,7 +170,7 @@ pub(super) async fn serve<Load, Session, Current>(
 /// Read only the fixed request. Do not use a client-provided origin or workspace
 /// ID and never start Cloud work for an invalid or partial request.
 async fn reply<Session>(
-    mut stream: UnixStream,
+    mut stream: Stream,
     load_session: impl FnOnce(ReadScope) -> Session,
     current: impl Fn(u64) -> bool,
 ) where

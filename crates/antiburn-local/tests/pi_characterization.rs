@@ -621,7 +621,7 @@ fn usage_buckets_are_disjoint_and_context_uses_all_input_classes() {
     assert_eq!(analyze_session(&usage).peak_context_tokens, 16);
 
     let (_, _, subset) = collect(&input("usage_subset_keys"));
-    assert_eq!(subset.events[0].speed, None);
+    assert_eq!(subset.events[0].speed.as_deref(), Some("fast"));
     let usage = subset.events[0].usage;
     assert_eq!(usage.input_tokens, 2);
     assert_eq!(usage.output_tokens, 8);
@@ -638,7 +638,9 @@ fn usage_buckets_are_disjoint_and_context_uses_all_input_classes() {
     let EvidenceValue::Complete(models) = evidence.models else {
         panic!("Pi model evidence must be complete");
     };
-    assert!(models.fast_modes.is_empty());
+    assert_eq!(models.fast_modes.len(), 1);
+    assert_eq!(models.fast_modes["fast"].main_loop, 1);
+    assert_eq!(models.fast_modes["fast"].delegated, 0);
 }
 
 #[test]

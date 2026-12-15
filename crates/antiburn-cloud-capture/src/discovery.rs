@@ -89,7 +89,8 @@ impl Candidate {
     /// Return physical identities from the provider's admitted handles. The
     /// host compares them with the exact store it authorized. For transcripts,
     /// verify the path from the provider root to the admitted directory first.
-    #[cfg(unix)]
+    /// On Windows, compare each pair with `windows::queue_file_identity`.
+    #[cfg(any(unix, windows))]
     pub fn store_identities(&self, root: &Path) -> Result<Vec<(u64, u64)>> {
         match &self.source {
             CandidateSource::Claude(source) => {
@@ -349,7 +350,7 @@ impl Candidate {
 ///
 /// Bounds apply across root and child entries. Exceeding either bound returns
 /// [`Error::Limit`] rather than a partial result. Filesystem failures can also
-/// fail discovery. Non-Unix systems return [`Error::UnsupportedPlatform`].
+/// fail discovery. Windows requires a fixed local drive.
 pub fn discover_claude(project: &Path, limits: &Limits) -> Result<Vec<Candidate>> {
     limits.validate()?;
     discover_directory(

@@ -326,6 +326,10 @@ struct Priced {
 fn price(models: &BTreeMap<String, ModelTokens>) -> Priced {
     let mut priced = Priced::default();
     for (model, tokens) in models {
+        if antiburn_local::analysis::lookup_pricing(model).is_none() {
+            priced.any_unpriced = true;
+            continue;
+        }
         let single = HashMap::from([(model.clone(), tokens.clone())]);
         match price_breakdown(&single) {
             Some(cost) => {
@@ -633,29 +637,35 @@ pub fn summarize(
             attribute(&record.agent, breakdown, &hints)
         };
         let mut remaining_pricing = pricing_breakdown;
+        let model_keys = |model: &str| {
+            let tiers = [None, Some("standard"), Some("fast"), Some("ultrafast")]
+                .map(|speed| turn_pricing_key(model, speed));
+            remaining_pricing
+                .keys()
+                .filter(|key| {
+                    let id = key.split('@').next().unwrap_or_default();
+                    tiers.iter().any(|tier| tier.split('@').next() == Some(id))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         let mut pricing_owners: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
         for (provider, attributed) in &attributed {
             for model in attributed.models.keys() {
-                pricing_owners
-                    .entry(turn_pricing_key(model, None))
-                    .or_default()
-                    .insert(provider);
-                pricing_owners
-                    .entry(turn_pricing_key(model, Some("fast")))
-                    .or_default()
-                    .insert(provider);
+                for key in model_keys(model) {
+                    pricing_owners.entry(key).or_default().insert(provider);
+                }
             }
         }
 
         for (provider, attributed) in attributed {
             let mut pricing_models = BTreeMap::new();
             let mut pricing_incomplete = false;
-            let mut keys = BTreeSet::new();
-            for model in attributed.models.keys() {
-                keys.insert(turn_pricing_key(model, None));
-                keys.insert(turn_pricing_key(model, Some("fast")));
-            }
-            for key in keys {
+            for key in pricing_owners
+                .iter()
+                .filter(|(_, owners)| owners.contains(provider))
+                .map(|(key, _)| key.clone())
+            {
                 if pricing_owners
                     .get(&key)
                     .is_some_and(|owners| owners.len() > 1)

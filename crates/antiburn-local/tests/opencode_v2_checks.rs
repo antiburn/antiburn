@@ -1,7 +1,7 @@
 use antiburn_local::analysis::*;
 use antiburn_local::insights::{
-    CoverageCounts, DetectorId, EfficiencyReportAccumulator, ReportCatalogs, ReportContext,
-    ReportWindow,
+    BadgeId, BadgeStatus, CoverageCounts, DetectorId, EfficiencyReportAccumulator,
+    NotAssessedReason, ReportCatalogs, ReportContext, ReportWindow, session_badges,
 };
 use antiburn_local::remediation::{FindingAssessment, assess_detector, remediation_prompt};
 use rusqlite::{Connection, params};
@@ -43,6 +43,9 @@ impl Fixture {
             .unwrap();
     }
     fn evidence(&self) -> SessionEvidence {
+        self.analyze().evidence().unwrap()
+    }
+    fn analyze(&self) -> CompositeSink {
         let reader = reader_for_input(&self.input);
         let metrics = SessionMetricsAccumulator::new("opencode", "root");
         let evidence = SessionEvidenceAccumulator::new(EvidenceSource {
@@ -57,7 +60,7 @@ impl Fixture {
         let outcome = reader.visit(&self.input, &mut sink).unwrap();
         sink.observe_source_outcome(outcome);
         assert!(!sink.turn_row_write_failed());
-        sink.evidence().unwrap()
+        sink
     }
 }
 
@@ -76,7 +79,7 @@ fn assert_report_estimate(detector: DetectorId, evidence: &SessionEvidence) {
     let FindingAssessment::Findings(findings) =
         assess_detector(detector, evidence, &ReportCatalogs::default())
     else {
-        panic!("native evidence must reach the production finding gate");
+        panic!("native evidence must reach the production finding gate for {detector:?}");
     };
     for finding in findings {
         assert_eq!(finding.source_format, SourceFormat::OpenCodeSqliteV2);
@@ -109,6 +112,157 @@ fn assert_report_estimate(detector: DetectorId, evidence: &SessionEvidence) {
 }
 
 #[test]
+fn complete_native_request_supports_clean_results() {
+    let fixture = Fixture::new();
+    let mut request = assistant("gpt-5.6-sol", 2_000_000_000_000, 100, 0);
+    request["native"] = json!({"serviceTier":"default"});
+    request["model"]["variant"] = json!("fast");
+    fixture.message("root", "a", "assistant", 0, request);
+    let sink = fixture.analyze();
+    assert_eq!(
+        sink.metrics().unwrap().pricing_breakdown["gpt-5.6-sol"].input_tokens,
+        100
+    );
+    let evidence = sink.evidence().unwrap();
+    let badges = session_badges(&evidence, &ReportCatalogs::default());
+    assert_eq!(evidence.coverage, EvidenceCoverage::Complete);
+    for badge in badges {
+        let expected = if badge.id == BadgeId::ModelOverthinking {
+            BadgeStatus::NotAssessed(NotAssessedReason::CapabilityMissing)
+        } else {
+            BadgeStatus::Clean
+        };
+        assert_eq!(badge.status, expected, "{:?}", badge.id);
+    }
+}
+
+#[test]
+fn pricing_hints_cannot_prove_a_served_tier() {
+    for hint in [
+        json!({"variant":"fast"}),
+        json!({"variant":"default"}),
+        json!({"speed":"fast"}),
+        json!({"serviceTier":"default"}),
+        json!({"service_tier":"priority"}),
+        json!({"response":{"serviceTier":"priority"}}),
+        json!({"usage":{"speed":"fast"}}),
+        json!({"providerMetadata":{"openai":{"serviceTier":"priority"}}}),
+    ] {
+        let fixture = Fixture::new();
+        let mut request = assistant("gpt-6-astra", 2_000_000_000_000, 100, 0);
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(hint.as_object().unwrap().clone());
+        fixture.message("root", "a", "assistant", 0, request);
+        let evidence = fixture.evidence();
+        let badge = session_badges(&evidence, &ReportCatalogs::default())
+            .into_iter()
+            .find(|badge| badge.id == BadgeId::FastModeOveruse)
+            .unwrap();
+        assert!(
+            matches!(badge.status, BadgeStatus::NotAssessed(_)),
+            "{hint}"
+        );
+    }
+
+    let mut request = assistant("gpt-6-astra", 2_000_000_000_005, 100, 0);
+    request["model"]["variant"] = json!("fast");
+    request["native"] = json!({"serviceTier":"unknown"});
+    let child = child_evidence(true, request.clone());
+    assert!(!has_finding(DetectorId::OveruseOfFastMode, &child));
+    let fixture = Fixture::new();
+    fixture.message("root", "a", "assistant", 0, request);
+    let sink = fixture.analyze();
+    assert_eq!(
+        sink.metrics().unwrap().pricing_breakdown["gpt-6-astra-fast"].input_tokens,
+        100
+    );
+}
+
+#[test]
+fn step_speed_requires_a_matching_session_assistant_and_provider() {
+    for (aggregate, session, id, provider, tier, expected) in [
+        ("root", "root", "a", "openai", "default", Some("standard")),
+        ("root", "root", "a", "openai", "priority", Some("fast")),
+        ("root", "root", "a", "openai", "unknown", None),
+        ("other", "root", "a", "openai", "priority", None),
+        ("root", "other", "a", "openai", "priority", None),
+        ("root", "root", "b", "openai", "priority", None),
+        ("root", "root", "a", "other", "fast", None),
+    ] {
+        let fixture = Fixture::new();
+        let mut request = assistant("gpt-6-astra", 2_000_000_000_000, 100, 0);
+        request["model"]["variant"] = json!("fast");
+        fixture.message("root", "a", "assistant", 0, request);
+        fixture
+            .connection
+            .execute_batch(
+                "CREATE TABLE event (aggregate_id TEXT, seq INTEGER, type TEXT, data TEXT);
+                 CREATE UNIQUE INDEX event_aggregate_seq_idx ON event(aggregate_id, seq);",
+            )
+            .unwrap();
+        let step = json!({"sessionID":session,"assistantMessageID":id,"native":{(provider):{"serviceTier":tier}}});
+        fixture
+            .connection
+            .execute(
+                "INSERT INTO event VALUES (?1, 1, 'session.step.ended.1', ?2)",
+                params![aggregate, step.to_string()],
+            )
+            .unwrap();
+        let EvidenceValue::Complete(models) = fixture.evidence().models else {
+            panic!("expected complete models")
+        };
+        assert_eq!(
+            models.speed_signal.present_turns,
+            u64::from(expected.is_some())
+        );
+        assert_eq!(
+            models.fast_modes.keys().next().map(String::as_str),
+            expected
+        );
+    }
+}
+
+#[test]
+fn a_user_message_alone_cannot_prove_a_clean_request() {
+    let fixture = Fixture::new();
+    fixture.message(
+        "root",
+        "u",
+        "user",
+        0,
+        json!({"time":{"created":2_000_000_000_000_i64},"text":"Continue."}),
+    );
+    let evidence = fixture.evidence();
+    assert!(
+        session_badges(&evidence, &ReportCatalogs::default())
+            .iter()
+            .all(|badge| matches!(badge.status, BadgeStatus::NotAssessed(_)))
+    );
+}
+
+#[test]
+fn missing_usage_cannot_prove_depth_or_cache_clean() {
+    let fixture = Fixture::new();
+    let mut request = assistant("gpt-5.6-sol", 2_000_000_000_000, 100, 0);
+    request.as_object_mut().unwrap().remove("tokens");
+    fixture.message("root", "a", "assistant", 0, request);
+    let evidence = fixture.evidence();
+    for badge in session_badges(&evidence, &ReportCatalogs::default()) {
+        if matches!(
+            badge.id,
+            BadgeId::SessionOverdepth | BadgeId::ExcessCacheRehydration | BadgeId::FastModeOveruse
+        ) {
+            assert!(
+                matches!(badge.status, BadgeStatus::NotAssessed(_)),
+                "{badge:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn native_depth_and_old_model_findings_require_observed_request_facts() {
     let fixture = Fixture::new();
     let now = 2_000_000_000_000_i64;
@@ -125,11 +279,6 @@ fn native_depth_and_old_model_findings_require_observed_request_facts() {
         ),
     );
     let evidence = fixture.evidence();
-    for detector in DetectorId::ALL {
-        assert!(!antiburn_local::insights::clean_facts_complete(
-            detector, &evidence
-        ));
-    }
     assert!(
         has_finding(DetectorId::SessionsOverDepth, &evidence),
         "{evidence:#?}"
@@ -144,6 +293,11 @@ fn native_depth_and_old_model_findings_require_observed_request_facts() {
     missing.as_object_mut().unwrap().remove("model");
     unsafe_fixture.message("root", "missing", "assistant", 0, missing);
     let missing = unsafe_fixture.evidence();
+    assert!(
+        session_badges(&missing, &ReportCatalogs::default())
+            .iter()
+            .all(|badge| badge.status != BadgeStatus::Clean)
+    );
     assert!(!has_finding(DetectorId::SessionsOverDepth, &missing));
     assert!(!has_finding(DetectorId::OldModelUsage, &missing));
     for detector in [DetectorId::ModelOverthinking, DetectorId::OveruseOfFastMode] {
@@ -154,28 +308,34 @@ fn native_depth_and_old_model_findings_require_observed_request_facts() {
     }
 }
 
+fn child_evidence(bound: bool, child: Value) -> SessionEvidence {
+    let fixture = Fixture::new();
+    fixture
+        .connection
+        .execute(
+            "INSERT INTO session_v2 VALUES ('child', 'root', '/synthetic', '', 0, 0)",
+            [],
+        )
+        .unwrap();
+    let mut parent = assistant("gpt-5.6-sol", 2_000_000_000_000, 100, 0);
+    parent["content"] = json!([{"type":"tool","id":"delegate","name":"subagent","time":{"created":2_000_000_000_000_i64,"ran":2_000_000_000_001_i64,"completed":2_000_000_000_010_i64},"state":{"status":"completed","input":{"agent":"review","description":"Review changes","prompt":"Review the test change."},"metadata":{"sessionID":if bound { "child" } else { "other" },"status":"completed"},"content":[{"type":"text","text":"Reviewed."}]}}]);
+    fixture.message("root", "parent", "assistant", 0, parent);
+    fixture.message("child", "worker", "assistant", 0, child);
+    fixture.evidence()
+}
+
+#[test]
+fn native_priority_tier_on_a_delegated_request_produces_a_fast_mode_estimate() {
+    let mut child = assistant("gpt-5.5", 2_000_000_000_005, 100, 0);
+    child["native"] = json!({"serviceTier":"priority"});
+    let evidence = child_evidence(true, child);
+    assert_report_estimate(DetectorId::OveruseOfFastMode, &evidence);
+}
+
 #[test]
 fn native_subagent_finding_needs_exact_child_model_and_foreground_binding() {
     for bound in [true, false] {
-        let fixture = Fixture::new();
-        fixture
-            .connection
-            .execute(
-                "INSERT INTO session_v2 VALUES ('child', 'root', '/synthetic', '', 0, 0)",
-                [],
-            )
-            .unwrap();
-        let mut parent = assistant("gpt-5.6-sol", 2_000_000_000_000, 100, 0);
-        parent["content"] = json!([{"type":"tool","id":"delegate","name":"subagent","time":{"created":2_000_000_000_000_i64,"ran":2_000_000_000_001_i64,"completed":2_000_000_000_010_i64},"state":{"status":"completed","input":{"agent":"review","description":"Review changes","prompt":"Review the test change."},"metadata":{"sessionID":if bound { "child" } else { "other" },"status":"completed"},"content":[{"type":"text","text":"Reviewed."}]}}]);
-        fixture.message("root", "parent", "assistant", 0, parent);
-        fixture.message(
-            "child",
-            "worker",
-            "assistant",
-            0,
-            assistant("gpt-5.6-sol", 2_000_000_000_005, 100, 0),
-        );
-        let evidence = fixture.evidence();
+        let evidence = child_evidence(bound, assistant("gpt-5.6-sol", 2_000_000_000_005, 100, 0));
         assert_eq!(
             has_finding(DetectorId::OverpoweredSubagents, &evidence),
             bound,

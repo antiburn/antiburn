@@ -30,7 +30,7 @@ it("keeps sign-in available when opening the browser fails", async () => {
   const signIn = await screen.findByRole("button", { name: "Sign in with GitHub" })
   fireEvent.click(signIn)
   expect(await screen.findByRole("alert")).toHaveTextContent(
-    "Cloud could not complete that action. Try again.",
+    "Antiburn could not complete that action. Try again.",
   )
   expect(screen.queryByRole("button", { name: "Check again" })).not.toBeInTheDocument()
   fireEvent.click(signIn)
@@ -58,9 +58,9 @@ it("checks again after losing cached Cloud access without asking the user to sig
     }),
   )
 
-  expect(screen.getByText("Reconnecting to Cloud")).toBeVisible()
+  expect(screen.getByText("Reconnecting to Antiburn")).toBeVisible()
   expect(screen.getByText("Antiburn will try to restore your saved connection.")).toBeVisible()
-  expect(screen.getByText("Cloud folders are unavailable.")).toBeVisible()
+  expect(screen.getByText("Folder sync is unavailable.")).toBeVisible()
   expect(screen.queryByText("Not signed in")).not.toBeInTheDocument()
   expect(screen.queryByRole("button", { name: "Sign in with GitHub" })).not.toBeInTheDocument()
   expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled()
@@ -78,14 +78,14 @@ it("checks again after losing cached Cloud access without asking the user to sig
   const recovered = await screen.findByText("Signed in as Example")
   expect(recovered).toBeVisible()
   expect(recovered).toHaveFocus()
-  expect(screen.queryByText("Reconnecting to Cloud")).not.toBeInTheDocument()
+  expect(screen.queryByText("Reconnecting to Antiburn")).not.toBeInTheDocument()
   expect(port.begin).not.toHaveBeenCalled()
   expect(port.save).not.toHaveBeenCalled()
 })
 
 it.each([
-  ["read failure", "Could not check Cloud sign-in."],
-  ["missing workspace", "Could not verify your Cloud workspaces."],
+  ["read failure", "Could not check sign-in."],
+  ["missing workspace", "Could not verify your workspaces."],
 ] as const)("checks again in Settings after %s", async (failure, message) => {
   const { port } = cloudAccountFixture()
   const healthy = await port.read()
@@ -108,7 +108,7 @@ it.each([
     "aria-disabled",
     "true",
   )
-  expect(screen.queryByText("Antiburn Cloud is coming soon")).not.toBeInTheDocument()
+  expect(screen.queryByText("Sign-in is unavailable")).not.toBeInTheDocument()
   expect(await screen.findByText("Signed in as Example")).toBeVisible()
   expect(screen.queryByText(message)).not.toBeInTheDocument()
   expect(port.save).not.toHaveBeenCalled()

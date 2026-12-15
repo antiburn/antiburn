@@ -58,15 +58,14 @@ function CloudHandoff({
       <div className="cloud-connection">
         <img className="cloud-app-icon" src={appIcon} alt="" />
         <h1 className="type-onboarding-title" tabIndex={-1} ref={headingRef}>
-          {offlineTitle ??
-            (authEnabled ? "Sign in to Antiburn" : "Session sync is coming soon")}
+          {offlineTitle ?? (authEnabled ? "Sign in to Antiburn" : "Sign-in is unavailable")}
         </h1>
         <p className="type-onboarding-body text-onboarding-muted">
           {offlineTitle
             ? "Go back to use Antiburn locally."
             : authEnabled
-              ? "Sign in with GitHub, then approve this device in your browser. Choose which folders to sync in Desktop."
-              : "Learn about bringing your session insights together across devices."}
+              ? "Sign in with GitHub and approve this device in your browser. Signing in does not start session uploads."
+              : "You can use Antiburn locally without uploading sessions."}
         </p>
         {children}
       </div>
@@ -163,7 +162,7 @@ export function CloudOnboarding({
   }, [])
   const showFolders = screen === "folders"
   const complete = screen === "complete"
-  const waitlisted =
+  const signInUnavailable =
     screen === "handoff" && value.loaded && !value.accountReadFailed && !cloud.authEnabled
   const binding = cloudFolderSyncBinding(cloud)
   const folderSync = session.folderSyncPort
@@ -237,7 +236,7 @@ export function CloudOnboarding({
               ) : !offline &&
                 !accessUpdateWaiting &&
                 !checkingSignIn &&
-                (cloud.authEnabled || waitlisted) ? (
+                (cloud.authEnabled || signInUnavailable) ? (
                 <button
                   className={cloud.authEnabled ? "onboarding-primary" : "onboarding-secondary"}
                   disabled={disabled || !value.loaded}
@@ -273,7 +272,7 @@ export function CloudOnboarding({
                   </span>
                 </CloudAccountAvatar>
                 <h1 className="type-onboarding-title" tabIndex={-1} ref={attachAccountHeading}>
-                  You’re signed in to antiburn
+                  You’re signed in to Antiburn
                 </h1>
                 {canContinue ? (
                   <p className="type-callout text-onboarding-muted">{folderSyncUploadScope}</p>
@@ -284,7 +283,7 @@ export function CloudOnboarding({
                 )}
                 {cloud.setupError && (
                   <p className="type-callout text-system-red-text" role="status">
-                    Could not read your saved Cloud setup. Try continuing to folders again.
+                    Could not read your saved sync settings. Try continuing to folders again.
                   </p>
                 )}
               </div>
@@ -292,7 +291,7 @@ export function CloudOnboarding({
           ) : showFolders ? (
             <section className="cloud-setup">
               <h1 className="type-onboarding-title" tabIndex={-1} ref={attachAccountHeading}>
-                Cloud folder setup is unavailable
+                Folder sync setup is unavailable
               </h1>
               <p className="type-onboarding-body text-onboarding-muted">
                 Select Check again, or use Back to return to the sync introduction.
@@ -346,7 +345,7 @@ export function CloudOnboarding({
                     focusAfter={accountHeading}
                   />
                 )}
-                {(complete || waitlisted) && (
+                {(complete || signInUnavailable) && (
                   <button
                     className="onboarding-primary"
                     disabled={complete ? busy : disabled}

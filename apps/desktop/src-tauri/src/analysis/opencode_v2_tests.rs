@@ -99,6 +99,18 @@ fn database() -> (tempfile::TempDir, std::path::PathBuf) {
     (directory, path)
 }
 
+fn parent_cursor(path: &std::path::Path, revision: &str) -> String {
+    let file = std::fs::File::open(path).unwrap();
+    let identity = SourceStat::from_open_std_file(&file)
+        .unwrap()
+        .identity
+        .unwrap();
+    format!(
+        "{OPENCODE_DATABASE_CURSOR_PREFIX}{}",
+        serde_json::json!([path, "ses_parent", identity, revision])
+    )
+}
+
 #[tokio::test]
 async fn opencode_database_lookup_uses_the_admitted_store_for_a_duplicate_id() {
     let (_first, first_path) = database();
@@ -106,19 +118,8 @@ async fn opencode_database_lookup_uses_the_admitted_store_for_a_duplicate_id() {
     let first_path = first_path.canonicalize().unwrap();
     let second_path = second_path.canonicalize().unwrap();
     let session_id = "ses_parent";
-    let cursor_for = |path: &std::path::Path| {
-        let file = std::fs::File::open(path).unwrap();
-        let identity = SourceStat::from_open_std_file(&file)
-            .unwrap()
-            .identity
-            .unwrap();
-        format!(
-            "{OPENCODE_DATABASE_CURSOR_PREFIX}{}",
-            serde_json::json!([path, session_id, identity, "revision"])
-        )
-    };
-    let first_cursor = cursor_for(&first_path);
-    let second_cursor = cursor_for(&second_path);
+    let first_cursor = parent_cursor(&first_path, "revision");
+    let second_cursor = parent_cursor(&second_path, "revision");
     for (path, cursor) in [(&first_path, &first_cursor), (&second_path, &second_cursor)] {
         assert!(matches!(
             locate_opencode_database(session_id, SourceFormat::OpenCodeSqliteV2, cursor).await,
@@ -163,6 +164,16 @@ async fn publish_fixture_with_prompts(
     status: PublishedEvidence,
     prompt_ids: &[&str],
 ) -> (Store, SessionKey, SessionAnalysis) {
+    publish_database(directory, path, status, prompt_ids, false).await
+}
+
+async fn publish_database(
+    directory: &std::path::Path,
+    path: std::path::PathBuf,
+    status: PublishedEvidence,
+    prompt_ids: &[&str],
+    scoped: bool,
+) -> (Store, SessionKey, SessionAnalysis) {
     let (latest, rows) = Explorers::DISK
         .provider_db_fingerprint(&AgentKind::OpenCode, &path, "ses_parent")
         .await
@@ -177,11 +188,20 @@ async fn publish_fixture_with_prompts(
                  '{\"version\":1}','{\"version\":1}',1,1)", [id],
         ).unwrap();
     }
-    let key = SessionKey::new("native", "opencode", "ses_parent");
+    let (key, activity_cursor) = if scoped {
+        let cursor = parent_cursor(&path, "revision");
+        let binding = OpenCodeDatabaseBinding::from_activity_cursor(&cursor, "ses_parent").unwrap();
+        (binding.session_key("ses_parent"), cursor)
+    } else {
+        (
+            SessionKey::new("native", "opencode", "ses_parent"),
+            String::new(),
+        )
+    };
     let source = SessionSource::ProviderDb {
         agent: AgentKind::OpenCode,
         db_path: path,
-        session_id: key.session_id.clone(),
+        session_id: key.provider_session_id().to_owned(),
         source_format: Some(SourceFormat::OpenCodeSqliteV2),
     };
     store
@@ -189,7 +209,7 @@ async fn publish_fixture_with_prompts(
             &[SessionRecord {
                 key: key.clone(),
                 source_kind: "providerDb".to_owned(),
-                source_label: "opencode:ses_parent:open_code_v2_sqlite".to_owned(),
+                source_label: format!("opencode:{}:open_code_v2_sqlite", key.session_id),
                 wsl_distro: None,
                 title: None,
                 title_source: None,
@@ -198,15 +218,23 @@ async fn publish_fixture_with_prompts(
                 project_root: None,
                 surface: "cli".to_owned(),
                 updated_at_epoch: Some(4),
-                activity_cursor: String::new(),
+                activity_cursor,
                 activity_source: "native".to_owned(),
                 subagent_count: 0,
                 fork_parent_session_id: None,
-                source_fingerprint: Some(fingerprint.clone()),
+                source_fingerprint: (!scoped).then(|| fingerprint.clone()),
             }],
             &crate::agents::evidence_cohort(),
         )
         .unwrap();
+    if scoped {
+        let pending = store.pending_source_fingerprint(&key).unwrap().unwrap();
+        assert!(
+            store
+                .complete_source_fingerprint(&pending, &fingerprint, 10, || false)
+                .unwrap()
+        );
+    }
     let claim = store
         .claim_next_evidence(&["opencode"], 10, 60)
         .unwrap()
@@ -218,7 +246,7 @@ async fn publish_fixture_with_prompts(
     ));
     let pass = analyze_located_for_evidence(
         AgentKind::OpenCode,
-        &key.session_id,
+        key.provider_session_id(),
         ClaimedSource {
             path: None,
             fingerprint: Some(fingerprint),
@@ -265,6 +293,77 @@ async fn publish_fixture_with_prompts(
             .unwrap()
     );
     (store, key, pass.analysis)
+}
+
+#[tokio::test]
+async fn opencode_v2_replays_provider_rows_for_database_scoped_drilldowns() {
+    let (directory, path) = database();
+    let (store, key, live) = publish_database(
+        directory.path(),
+        path.clone(),
+        PublishedEvidence::Ready,
+        &[],
+        true,
+    )
+    .await;
+    let replay = analysis_from_rows(&store, &key, &key.session_id, AgentKind::OpenCode).unwrap();
+    assert!(!replay.replay_stale);
+    let mut changed = store.session(&key).unwrap().unwrap();
+    changed.activity_cursor = parent_cursor(&path, "new revision");
+    changed.source_fingerprint = None;
+    store.upsert_sessions(&[changed], &["opencode"]).unwrap();
+    assert!(store.pending_source_fingerprint(&key).unwrap().is_some());
+    let replay = analysis_from_rows(&store, &key, &key.session_id, AgentKind::OpenCode).unwrap();
+    assert!(replay.replay_stale);
+    assert!(!replay.refresh_failed);
+    assert_eq!(replay.inclusive_tokens, live.inclusive_tokens);
+    let roster = replay.orchestration.unwrap();
+    assert_eq!(roster.orchestrator_session_id, key.session_id);
+    let child = &roster.members[0];
+    assert!(child.subagent_id.ends_with(":ses_child"));
+    assert_eq!(child.tokens.as_ref().unwrap().input_tokens, 30);
+    let detail = subagent_analysis_from_rows(
+        &store,
+        &key,
+        &key.session_id,
+        &child.subagent_id,
+        AgentKind::OpenCode,
+    )
+    .unwrap();
+    assert!(detail.replay_stale);
+    assert_eq!(detail.inclusive_tokens, child.tokens);
+
+    let (_other, other_path) = database();
+    let other = OpenCodeDatabaseBinding::from_activity_cursor(
+        &parent_cursor(&other_path, "revision"),
+        "ses_parent",
+    )
+    .unwrap();
+    let other_child = other.session_key("ses_child").session_id;
+    let other_parent = other.session_key("ses_parent").session_id;
+    let replay_child = |parent: &str, child: &str| {
+        subagent_analysis_from_rows(&store, &key, parent, child, AgentKind::OpenCode)
+    };
+    store
+        .lock()
+        .execute("UPDATE session_evidence SET status = 'failed'", [])
+        .unwrap();
+    let failed = analysis_from_rows(&store, &key, &key.session_id, AgentKind::OpenCode).unwrap();
+    assert!(failed.replay_stale && failed.refresh_failed);
+    let failed_child = replay_child(&key.session_id, &child.subagent_id).unwrap();
+    assert!(failed_child.replay_stale && failed_child.refresh_failed);
+    assert!(replay_child(&other_parent, &child.subagent_id).is_none());
+    assert!(replay_child(&key.session_id, &other_child).is_none());
+    assert!(replay_child(&key.session_id, "ses_child").is_none());
+    store
+        .lock()
+        .execute(
+            "UPDATE session_relation SET related_id = ?1 WHERE related_id = ?2",
+            params![other_child, child.subagent_id],
+        )
+        .unwrap();
+    assert!(replay_child(&key.session_id, &child.subagent_id).is_none());
+    assert!(replay_child(&key.session_id, &other_child).is_none());
 }
 
 #[tokio::test]
@@ -362,6 +461,79 @@ async fn opencode_v2_source_groups_publish_separate_costs_and_replay_child_drill
 }
 
 #[tokio::test]
+async fn replay_preserves_text_weighted_prices_for_the_session_and_child() {
+    for with_child in [false, true] {
+        let (directory, path) = database();
+        let db = Connection::open(&path).unwrap();
+        if !with_child {
+            db.execute("DELETE FROM session_v2 WHERE parent_id IS NOT NULL", [])
+                .unwrap();
+        }
+        // The second response has more text but the same step counters.
+        // Rows alone would split the smaller session output equally.
+        db.execute_batch(
+            "INSERT INTO session_message (id, session_id, type, seq, data)
+             SELECT id || '_second', session_id, type, 1,
+                    json_set(data, '$.model.id', 'claude-haiku-4-5',
+                             '$.content', json_array(json_object('type','text','text',hex(zeroblob(100)))))
+             FROM session_message WHERE session_id IN ('ses_parent','ses_child')",
+        ).unwrap();
+        drop(db);
+        let (store, key, live) = publish_fixture(directory.path(), path).await;
+        let replay =
+            analysis_from_rows(&store, &key, &key.session_id, AgentKind::OpenCode).unwrap();
+        assert_ne!(
+            live.inclusive_pricing_breakdown,
+            live.inclusive_model_breakdown
+        );
+        assert_eq!(
+            replay.inclusive_pricing_breakdown,
+            live.inclusive_pricing_breakdown
+        );
+        assert_eq!(replay.cost, live.cost);
+        assert_eq!(replay.top_level_cost, live.top_level_cost);
+        assert_eq!(replay.subagents_cost, live.subagents_cost);
+        if with_child {
+            let child = subagent_analysis_from_rows(
+                &store,
+                &key,
+                &key.session_id,
+                "ses_child",
+                AgentKind::OpenCode,
+            )
+            .unwrap();
+            let member_cost = |analysis: &SessionAnalysis| {
+                analysis
+                    .orchestration
+                    .as_ref()
+                    .unwrap()
+                    .members
+                    .iter()
+                    .find(|member| member.subagent_id == "ses_child")
+                    .unwrap()
+                    .cost
+            };
+            assert_eq!(child.cost, member_cost(&live));
+            assert_eq!(child.cost, member_cost(&replay));
+            assert_eq!(child.metrics.unwrap().cost, child.cost);
+            // Earlier publications saved only the inclusive allocation.
+            store
+                .lock()
+                .execute_batch(
+                    "UPDATE session_analysis SET source_summaries_json = json_remove(
+                    source_summaries_json, '$.ses_parent.pricing', '$.ses_child.pricing',
+                    '$.ses_grandchild.pricing')",
+                )
+                .unwrap();
+            let older =
+                analysis_from_rows(&store, &key, &key.session_id, AgentKind::OpenCode).unwrap();
+            assert_eq!(older.cost, live.cost);
+            assert_ne!(member_cost(&older), child.cost);
+        }
+    }
+}
+
+#[tokio::test]
 async fn opencode_v2_empty_or_rejected_parent_replays_zero_one_and_multiple_children() {
     for rejected in [false, true] {
         for child_count in 0..=2 {
@@ -421,6 +593,7 @@ async fn opencode_v2_empty_or_rejected_parent_replays_zero_one_and_multiple_chil
             assert_eq!(replay.top_level_cost, live.top_level_cost);
             assert_eq!(replay.model_runs, live.model_runs);
             let parent = live.source_summaries.as_ref().unwrap()["ses_parent"]
+                .summary
                 .accounting
                 .unwrap();
             assert_eq!(parent.retained_tokens, Some(Default::default()));
@@ -518,7 +691,7 @@ async fn opencode_v2_summary_only_children_publish_replay_and_open_without_sourc
                 )
                 .unwrap();
                 let metrics = child.metrics.as_ref().unwrap();
-                let expected_accounting = summaries[id].accounting.unwrap();
+                let expected_accounting = summaries[id].summary.accounting.unwrap();
                 assert_eq!(metrics.accounting, Some(expected_accounting));
                 assert_eq!(
                     metrics.token_reconciliation,
@@ -732,7 +905,12 @@ async fn opencode_v2_failed_compaction_keeps_usage_without_borrowing_the_parent_
         live.inclusive_model_breakdown["claude-opus-4-6"].input_tokens,
         10
     );
-    assert!(live.cost.is_none());
+    assert!(live.cost.unwrap().total_usd > 0.0);
+    assert_eq!(live.inclusive_pricing_breakdown[""].input_tokens, 20);
+    assert_eq!(
+        replay.inclusive_pricing_breakdown,
+        live.inclusive_pricing_breakdown
+    );
     assert_eq!(replay.inclusive_tokens, live.inclusive_tokens);
     assert_eq!(replay.cost, live.cost);
     assert_eq!(

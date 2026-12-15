@@ -589,12 +589,13 @@ fn openai_cached_tokens_no_longer_double_count_downstream() {
     assert_eq!(model_tokens.input_tokens, 600_000);
     assert_eq!(model_tokens.cache_read_tokens, 400_000);
 
+    assert_eq!(&m.pricing_breakdown["gpt-5.4@272000"], model_tokens);
     let cost = m.cost.expect("gpt-5.4 is priceable");
-    assert!((cost.input_usd - 1.50).abs() < 1e-9);
-    assert!((cost.output_usd - 1.50).abs() < 1e-9);
-    assert!((cost.cache_read_usd - 0.10).abs() < 1e-9);
+    assert!((cost.input_usd - 3.00).abs() < 1e-9);
+    assert!((cost.output_usd - 2.25).abs() < 1e-9);
+    assert!((cost.cache_read_usd - 0.20).abs() < 1e-9);
     assert_eq!(cost.cache_write_usd, 0.0);
-    assert!((cost.total_usd - 3.10).abs() < 1e-9);
+    assert!((cost.total_usd - 5.45).abs() < 1e-9);
 
     let summary = analyze_sources(vec![jsonl_input("amp", raw)]);
     assert_eq!(summary.tokens_in_total, 600_000);

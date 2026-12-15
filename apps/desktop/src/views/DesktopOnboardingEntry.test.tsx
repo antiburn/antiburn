@@ -29,7 +29,7 @@ const info: AppInfo = {
 function commands(
   cloudEnabled: boolean,
   initial: OnboardingState = "checks",
-  cloudState: "offline" | "waiting" | "waitlist" = "offline",
+  cloudState: "offline" | "waiting" | "unavailable" = "offline",
 ) {
   let state = initial
   invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
@@ -51,8 +51,8 @@ function commands(
       case "cloud_status":
         return {
           ...emptyCloudSnapshot,
-          authEnabled: cloudState !== "waitlist",
-          status: cloudState === "waitlist" ? "idle" : cloudState,
+          authEnabled: cloudState !== "unavailable",
+          status: cloudState === "unavailable" ? "idle" : cloudState,
         }
       case "get_agent_integrations":
         return []
@@ -95,7 +95,7 @@ it.each(["checks", "cloud", "cloudUnavailable"] as const)(
   },
 )
 
-it.each(["offline", "waiting", "waitlist"] as const)(
+it.each(["offline", "waiting", "unavailable"] as const)(
   "finishes locally when Cloud setup is %s",
   async (cloudState) => {
     commands(true, "checks", cloudState)
@@ -105,12 +105,12 @@ it.each(["offline", "waiting", "waitlist"] as const)(
     fireEvent.click(next)
     fireEvent.click(await screen.findByRole("button", { name: "Set up Sync" }))
     expect(await screen.findByRole("main", { name: "Antiburn sync setup" })).toBeVisible()
-    if (cloudState !== "waitlist") {
+    if (cloudState !== "unavailable") {
       if (cloudState === "waiting") {
         expect(await screen.findByRole("button", { name: "Cancel sign-in" })).toBeVisible()
       } else {
         expect(
-          await screen.findByRole("heading", { name: "Cloud is temporarily unavailable" }),
+          await screen.findByRole("heading", { name: "Cannot connect to Antiburn" }),
         ).toBeVisible()
         expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled()
       }
@@ -124,7 +124,7 @@ it.each(["offline", "waiting", "waitlist"] as const)(
       })
     } else {
       expect(
-        await screen.findByRole("heading", { name: "Session sync is coming soon" }),
+        await screen.findByRole("heading", { name: "Sign-in is unavailable" }),
       ).toBeVisible()
       await waitFor(() =>
         expect(screen.getByRole("button", { name: "Learn more" })).toBeEnabled(),

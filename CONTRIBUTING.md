@@ -15,7 +15,11 @@ Thank you for contributing.
 
 ## Privacy and safety
 
-antiburn keeps its session index locally and needs no project-operated account.
+Keep local analysis usable without an account. The desktop app and CLI in
+this repository include the client for Antiburn's optional hosted workspaces.
+Use [synthetic sessions](fixtures/cloud/six-routes) when testing uploads.
+Sign-in does not authorize uploads. Follow the [folder approval rules](docs/cloud/onboarding.md#choose-folders).
+
 **Run checks** under Settings → Checks → Model-based checks controls YAML check
 activation. Turning it off does not stop local definition discovery. The app can
 read and parse bounded YAML files and watch their directories, including at cold

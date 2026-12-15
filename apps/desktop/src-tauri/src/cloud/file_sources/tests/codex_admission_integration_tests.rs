@@ -12,7 +12,7 @@ const OTHER: &str = "019e0000-0000-7000-8000-000000000004";
 #[test]
 fn codex_scan_and_saved_path_require_the_same_native_child_proof() {
     let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().canonicalize().unwrap();
+    let home = provider_test_path(temp.path());
     let root = home.join("sessions");
     fs::create_dir(&root).unwrap();
     let path = |id| root.join(format!("rollout-2026-01-01T00-00-00-{id}.jsonl"));

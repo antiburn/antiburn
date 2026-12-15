@@ -1,10 +1,35 @@
 # Desktop CLI runtime
 
-Distribution and supported debug builds prepare a per-user `antiburn-cli` in a
-background worker. This is a separate native executable. Existing Desktop and
-AppImage launchers remain untouched. Installation uses
-only the packaged payload: no downloads, compilation, Node installation, or
-administrator prompt.
+Open Antiburn once to install the bundled open-source CLI for your user
+account. The desktop app installs `antiburn-cli` in the background from
+the package. It needs no separate download, compiler, Node installation,
+or administrator access.
+
+On macOS or Linux, open a new terminal and run:
+
+```sh
+command -v antiburn
+antiburn capabilities --json
+antiburn search "example migration" --source local --limit 10
+```
+
+If the command is missing, open **Settings > CLI** and select **Repair**.
+Check the [terminal link and PATH](#paths-and-ownership) if another command
+has the same name.
+
+On Windows, find the executable in **Settings > CLI > Technical details**.
+Antiburn does not add a terminal link on Windows. Open PowerShell in the
+directory that contains `antiburn-cli.exe` and run:
+
+```powershell
+.\antiburn-cli.exe capabilities --json
+.\antiburn-cli.exe search "example migration" --source local --limit 10
+```
+
+Local queries work offline without an account. For optional personal or
+team cloud workspace reads, sign in with GitHub in **Settings > Sessions**,
+approve the device in your browser, and keep Antiburn open. Uploads require
+separate [folder approval](cloud/onboarding.md) on macOS, Windows, and Linux.
 
 `antiburn capabilities --json` returns the CLI package version and
 `delivery_protocols: ["delivery-v1"]`. It reads no config or database, starts no
@@ -287,11 +312,11 @@ does not bypass any vendor trust or policy gate.
 
 ## Packaging
 
-Build before invoking the desktop bundler, passing the actual target:
+To match the official features, build the CLI first with the same target as Desktop:
 
 ```sh
-node scripts/build-cli-sidecar.mjs --target aarch64-apple-darwin
-pnpm --filter @antiburn/desktop exec tauri build --features distribution \
+node scripts/build-cli-sidecar.mjs --cloud --target aarch64-apple-darwin
+pnpm --filter @antiburn/desktop exec tauri build --features distribution,analytics,cloud \
   --target aarch64-apple-darwin --config src-tauri/tauri.sidecar.conf.json
 ```
 
@@ -312,15 +337,21 @@ Desktop builds the CLI with `cloud` for this bundle. If you prepare the CLI
 manually, pass `--cloud` to `build-cli-sidecar.mjs` and `--features cloud` to the
 Desktop build. Desktop checks the target, Cargo build mode, Cloud setting, and
 binary digest of the mapped payload. Startup and Repair use that same digest,
-so an older running development build cannot stage a newer build's CLI. Public
-release CI packages both programs without Cloud.
+so an older running development build cannot stage a newer build's CLI.
+For a local-only build, omit `--cloud` and remove `cloud` from Desktop's features.
 
 On Windows and Linux, `tauri build --with-cli` requires `--no-bundle`. Use `dev`
 to run Desktop locally. Use the release workflow for installers and AppImages.
 Manual installers can change the CLI bytes after Desktop seals the digest.
 The release workflow signs the CLI on macOS and Windows and adjusts its runtime
 library path before Linux AppImage packaging. It then runs
-`--finalize --target <triple>` to seal the prepared CLI before it bundles Desktop.
+`--finalize --cloud --target <triple>` to check the audit, run `workspaces --help`
+on the prepared CLI and seal its digest before it bundles Desktop.
+The workflow saves this manifest outside the build directory. It checks the
+installed Windows CLI and the copies in the macOS disk image and updater,
+Linux AppImage and Debian package. Each manifest must match the saved copy.
+Each CLI must match the sealed digest and accept `workspaces --help`.
+This checks command availability, not account access.
 Installers and updater artifacts include the payload and manifest. Release
 signatures, checksums, and attestations cover both. CLI dependencies participate in cargo-deny,
 third-party notices, and a separate CycloneDX inventory. Generated payloads are

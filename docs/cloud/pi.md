@@ -1,9 +1,13 @@
 # Pi session capture
 
-The [capture library](capture.md) can package one explicitly authorized Pi
-session file on Unix. The library does not discover Pi sessions or enable Pi
-upload in the desktop app. The caller owns source access, full-content consent,
-and scheduling. Run library calls on a bounded blocking worker.
+The [capture library](capture.md) preserves one Pi session file, including
+every recorded branch. It checks the session ID in both the filename and
+the first record. The host finds the file, verifies access and full-session
+consent, and schedules library calls on a bounded blocking worker.
+
+For a folder match, use the working directory in the session header. For
+a repository match, the worker can also check [recorded tool calls and
+results](#recorded-routing-evidence). A path in a prompt cannot prove either.
 
 ## Source identity and folder permission
 

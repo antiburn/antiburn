@@ -1,24 +1,43 @@
 # Changelog
 
-Changes to the **antiburn desktop application**, the thing an `antiburn-v*` tag
-releases. The engine crate keeps its own changelog in
-[`crates/antiburn-local/CHANGELOG.md`](crates/antiburn-local/CHANGELOG.md),
-released separately under `antiburn-local-v*`.
+These notes cover Antiburn Desktop and its bundled CLI. The
+[local engine](crates/antiburn-local/CHANGELOG.md) has its own releases.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-**This file is load-bearing.** `.github/workflows/release-app.yml` reads the
-section matching the tagged version and refuses the release if there is none:
-the section becomes the release notes, the body of the update prompt inside the
-app, and the `notes` field of `latest.json`. Write it for the reader who is
-about to be asked to install something, not for the commit log.
-
-Entries describe what changed for a person using antiburn. Internal refactors,
-CI changes, and documentation that no user acts on stay out — see
-`docs/runbooks/release.md`.
+The [release workflow](docs/runbooks/release.md) uses each version's notes
+in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
 
 ## [Unreleased]
+
+### Added
+
+- Search sessions across your computers in a personal cloud workspace. Share
+  project sessions in a team workspace so teammates can see which fixes you tried.
+- On Windows, macOS, and Linux, sign in with GitHub in **Settings > Sessions**
+  and choose a workspace for each folder. Desktop uploads full sessions only
+  after you approve a folder. You can still work locally without an account.
+- Search conversation text with the bundled CLI. Keep Desktop running and
+  signed in, then try `antiburn search "invoice retry" --source cloud`.
+  On Windows, find the CLI in **Settings > CLI > Technical details**. Open
+  PowerShell in that folder and use `.\antiburn-cli.exe` instead of `antiburn`.
+
+### Changed
+
+- Session cost estimates now use the rates for your model's speed tier and
+  request length. Desktop and the CLI include offline prices. Desktop updates
+  prices automatically.
+- Burn Checks now explain which session details are missing when a check
+  cannot run.
+
+### Fixed
+
+- Select **Done** to open Sessions without waiting for a scan to finish.
+  If a scan blocks folder approval during setup, Desktop retries automatically.
+- Desktop keeps the last OpenCode V2 analysis visible during a refresh.
+- Reopening an OpenCode V2 session now shows saved session and subagent
+  costs, including fractional amounts.
 
 ## [0.13.0] - 2026-12-02
 

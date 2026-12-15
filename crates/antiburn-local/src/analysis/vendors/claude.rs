@@ -1120,6 +1120,17 @@ impl ClaudeSessionReader {
                     event.thread_id = state.threads.resolve(event.uuid.as_deref(), link);
                     state.observe_model(event.model.as_deref());
                     state.dedup_usage(&mut event);
+                    if event.role == crate::analysis::model::Role::Assistant
+                        && value["type"] == "assistant"
+                    {
+                        event.missing_usage = [
+                            "input_tokens",
+                            "output_tokens",
+                            "cache_read_input_tokens",
+                            "cache_creation_input_tokens",
+                        ]
+                        .map(|key| value["message"]["usage"][key].as_u64().is_none());
+                    }
                     if has_command_name {
                         let commands = command_names_in_text(text.as_deref().unwrap_or_default());
                         event.may_resolve_late_tool = commands.iter().any(|command| {

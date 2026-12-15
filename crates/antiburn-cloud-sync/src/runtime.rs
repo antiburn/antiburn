@@ -52,6 +52,16 @@ pub trait DeliveryActivity: Send + Sync {
     fn accepted(&self, source: AcceptedSource);
 }
 
+/// Local observations for one capture. Only the sections go on the wire.
+#[derive(Default)]
+pub struct CaptureObservations {
+    /// Verified metadata for the admitted candidate.
+    pub sections: MetadataSections,
+    /// A temporary failure prevented a checkout observation. Only a review
+    /// needs to wait for it. New activity can upload without Git metadata.
+    pub retry_checkout: bool,
+}
+
 /// Supply current host access and one short-lived protocol adapter per claim.
 /// Methods run on a bounded blocking worker. Implementors must recheck live
 /// consent and route membership before each request, including signed PUTs.
@@ -73,6 +83,14 @@ pub trait TransportFactory: Send + Sync + 'static {
     /// call this method.
     fn capture_sections(&self, _: &Delivery, _: &Candidate) -> MetadataSections {
         MetadataSections::new()
+    }
+
+    /// Override this instead of `capture_sections` to report temporary Git failures.
+    fn observe_capture(&self, delivery: &Delivery, candidate: &Candidate) -> CaptureObservations {
+        CaptureObservations {
+            sections: self.capture_sections(delivery, candidate),
+            retry_checkout: false,
+        }
     }
 
     /// Build an adapter from the saved delivery. Do not substitute a current
@@ -605,9 +623,14 @@ impl<T: TransportFactory> Worker<T> {
         let result = (|| {
             let (candidate, sections) = match self
                 .prepare(delivery, &mut claim, &mut transport, check_activity, &guard)
-                .and_then(|candidate| {
-                    let sections =
-                        self.observe_sections(delivery, &candidate, &guard, export_started)?;
+                .and_then(|(candidate, limits)| {
+                    let sections = self.observe_sections(
+                        delivery,
+                        &candidate,
+                        &limits,
+                        &guard,
+                        export_started,
+                    )?;
                     Ok((candidate, sections))
                 }) {
                 Ok(prepared) => prepared,
@@ -666,34 +689,59 @@ impl<T: TransportFactory> Worker<T> {
         result
     }
 
-    /// Bind any selected title before reserve. A new scan can replace unstarted
+    /// Verify selected metadata before reserve. A new scan can replace unstarted
     /// work. A preparation with a possible reservation must reconcile first.
     fn observe_sections(
         &self,
         delivery: &Delivery,
         candidate: &Candidate,
+        limits: &Limits,
         guard: &DispatchGuard,
         export_started: bool,
     ) -> Result<MetadataSections, CaptureError> {
         use antiburn_cloud_capture::title;
 
         guard.check(delivery)?;
-        let mut sections = self.transport.capture_sections(delivery, candidate);
+        let CaptureObservations {
+            mut sections,
+            retry_checkout,
+        } = self.transport.observe_capture(delivery, candidate);
         guard.check(delivery)?;
-        let Some(expected) = delivery.selected_title_fingerprint() else {
+        if let Some(expected) = delivery.selected_title_fingerprint() {
+            let observed = sections
+                .get(title::SECTION_KEY)
+                .and_then(|section| title::fingerprint(section, candidate.native_session_id()));
+            match observed {
+                Some(observed) if observed == expected => {}
+                Some(_) if export_started => return Err(CaptureError::SourceChanged),
+                _ => return Err(CaptureError::Busy),
+            }
+        } else {
             sections.remove(title::SECTION_KEY);
-            return Ok(sections);
-        };
-        let observed = sections
-            .get(title::SECTION_KEY)
-            .and_then(|section| title::fingerprint(section, candidate.native_session_id()));
-        match observed {
-            Some(observed) if observed == expected => Ok(sections),
-            Some(_) if export_started => Err(CaptureError::SourceChanged),
-            // An unavailable observation is not a new source generation. Keep
-            // the selected title and any reservation so a later read can resume.
-            _ => Err(CaptureError::Busy),
         }
+        if let Some((_, accepted)) = delivery.checkout_review() {
+            // Only an exact match without Git proves the old capture lacked
+            // a checkout. Today's HEAD cannot invalidate an earlier snapshot.
+            let checkout = sections.remove("antiburn.git-checkout");
+            if candidate.source_fingerprint(limits, &delivery.source_version, sections.clone())?
+                != accepted
+            {
+                return Err(CaptureError::SourceChanged);
+            }
+            guard.check(delivery)?;
+            // Retire only this review key. New activity, title selection or
+            // reader version can select work again. A prior reservation needs
+            // the same recovery as any other changed source.
+            let Some(checkout) = checkout else {
+                return Err(if retry_checkout {
+                    CaptureError::Busy
+                } else {
+                    CaptureError::SourceChanged
+                });
+            };
+            sections.insert("antiburn.git-checkout".into(), checkout);
+        }
+        Ok(sections)
     }
 
     fn prepare(
@@ -703,7 +751,7 @@ impl<T: TransportFactory> Worker<T> {
         transport: &mut T::Adapter,
         check_activity: bool,
         guard: &DispatchGuard,
-    ) -> Result<Candidate, CaptureError> {
+    ) -> Result<(Candidate, Limits), CaptureError> {
         self.transport.check_source(delivery)?;
         let provider = self
             .providers
@@ -756,7 +804,7 @@ impl<T: TransportFactory> Worker<T> {
         if candidate.capture_version(&limits)? != delivery.source_version {
             return Err(CaptureError::SourceChanged);
         }
-        Ok(candidate)
+        Ok((candidate, limits))
     }
 
     fn transfer(

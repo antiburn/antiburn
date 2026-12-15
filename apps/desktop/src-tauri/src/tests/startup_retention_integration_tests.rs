@@ -5,6 +5,30 @@ use crate::store::{
 };
 use std::path::Path;
 
+#[tokio::test]
+async fn startup_resumes_onboarding_when_the_previous_writer_exits() {
+    use crate::store::{OnboardingState, database_path};
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    store.set_onboarding_state(OnboardingState::Cloud).unwrap();
+    drop(store);
+    let writer = rusqlite::Connection::open(database_path(directory.path())).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut launch = std::pin::pin!(open_store(directory.path().to_owned()));
+    // Hold past the connection's five-second busy timeout to force a fresh open.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(6), &mut launch)
+            .await
+            .is_err()
+    );
+    writer.execute_batch("COMMIT").unwrap();
+    let reopened = tokio::time::timeout(Duration::from_secs(10), launch)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reopened.onboarding_state().unwrap(), OnboardingState::Cloud);
+}
+
 fn session(transcript: &Path, id: &str, last_activity: i64) -> SessionRecord {
     SessionRecord {
         key: SessionKey::new("native", "claude-code", id),

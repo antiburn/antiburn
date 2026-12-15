@@ -52,6 +52,21 @@ and the in-store blob proved by `blob_ref`. The `blob_v2` rows include labels
 for the child, the parent, and no session. They supply no content or permission.
 The catalog-only hash does not select a row from `blob`.
 
+## Usage examples
+
+The OpenCode child has 19 session input tokens. Its assistant step has 12
+and its separate generation has 7. The step repeats the assistant counters.
+The step's `native.synthetic` fields illustrate opaque provider data, not a
+required provider schema. The parent event must not appear in the child export.
+Compare the [earlier OpenCode source](../opencode/current.sql) with no
+assistant usage. A missing message counter differs from a stored integer zero.
+
+The Codex rollout records one response in both the per-response and legacy
+formats. The Claude assistant has a message ID, cache counts and speed. The
+Pi assistant has an API route and response ID on one branch. The Cursor IDE
+composer and bubble model names differ. The CLI transcript has a reply model
+but no token count.
+
 ## Run the checks
 
 Run these commands from the repository root on macOS, Linux, or Windows:

@@ -111,7 +111,7 @@ describe("SessionFiltersHeader", () => {
     expect(announcement).toHaveTextContent("12 total sessions, 0 matching")
   })
 
-  it("selects one Cloud sync choice and keeps the filter menu open", async () => {
+  it("selects one Session sync choice and keeps the filter menu open", async () => {
     render(
       <StatefulHeader
         cloud

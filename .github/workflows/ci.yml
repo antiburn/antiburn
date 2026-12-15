@@ -457,26 +457,42 @@ jobs:
             "test(=cloud::folder_catalog::route::tests::ordinary_cwd_routes_with_canonical_proofs_and_rechecks_the_directory)",
             "test(=cloud::folder_sync::catalog::tests::windows_folder_rows_display_verbatim_drives_without_changing_the_stored_path)",
             "test(=cloud::folder_sync::catalog::tests::windows_display_paths_leave_unc_and_device_paths_unchanged)",
-            "test(=cloud::folder_sync::tests::editor_availability_preserves_access_reasons_without_capture)"
+            "test(=cloud::tests::release_access_update_requests_current_and_required_actions_without_changing_the_active_grant)",
+            "test(/^cloud::repository_checkout::tests::/)",
+            "test(/^cloud::folder_sync::authority::tests::/)",
+            "test(/^cloud::folder_sync::sources::provider_discovery_tests::/)",
+            "test(/^cloud::folder_sync::source_scan::tests::/)"
           )
           foreach ($check in $checks) {
             cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --features cloud --lib --no-tests=fail -E $check
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Check Desktop Cloud folder approval
-        if: matrix.part.name == 'shell' && runner.os != 'Windows'
+      - name: Check Windows CLI reads through Desktop
+        if: runner.os == 'Windows' && matrix.part.name == 'shell'
+        shell: bash
+        run: bash scripts/test-windows-device-reads.sh
+
+      - name: Check OpenCode replay with workspace capture enabled
+        if: matrix.part.name == 'shell'
         working-directory: apps/desktop/src-tauri
         run: >-
           cargo nextest run --locked --features cloud --lib --no-tests=fail
-          -E 'test(/^cloud::folder_sync::tests::/)'
+          -E 'test(/^analysis::opencode_v2_tests::/)'
+
+      - name: Check workspace onboarding and folder approval
+        if: matrix.part.name == 'shell'
+        working-directory: apps/desktop/src-tauri
+        run: >-
+          cargo nextest run --locked --features cloud --lib --no-tests=fail
+          -E 'test(/^cloud::folder_sync::tests::/) | test(/^store::cloud_setup::tests::/) | test(onboarding_finishes_while_the_session_database_is_locked)'
 
       - name: Check Desktop Cloud receipts from reviewed folders
-        if: matrix.part.name == 'shell' && runner.os != 'Windows'
+        if: matrix.part.name == 'shell'
         working-directory: apps/desktop/src-tauri
         run: >-
           cargo nextest run --locked --features cloud --lib --no-tests=fail
-          -E 'test(/^cloud::folder_sync::receipts::/)'
+          -E 'test(=cloud::folder_sync::receipts::reviewed_desktop_folder_reaches_provider_receipts)'
 
   desktop-frontend:
     name: desktop app (frontend, ${{ matrix.name }})
@@ -693,7 +709,7 @@ jobs:
       - name: Compile the release target without bundling or signing
         # This matrix includes PowerShell on Windows and POSIX shells elsewhere.
         # Let Actions substitute the value before either shell sees the command.
-        run: pnpm --filter @antiburn/desktop exec tauri build --features distribution,analytics --target "${{ matrix.target }}" --no-bundle
+        run: pnpm --filter @antiburn/desktop exec tauri build --features distribution,analytics,cloud --target "${{ matrix.target }}" --no-bundle
 
   # Known accepted risk: in the draft stage this gate passes on the reduced
   # set of checks. GitHub does not merge a draft, and ready_for_review starts

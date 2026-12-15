@@ -8,7 +8,7 @@ use crate::store::{
     selected_source::{OpenCodeDatabaseBinding, opencode_v2_source_label},
 };
 use antiburn_cloud_capture::{Candidate, SourceLocator};
-use antiburn_cloud_sync::policy::PolicyOwner;
+use antiburn_cloud_sync::policy::{PolicyOwner, route_path_is_under, route_paths_equal};
 use antiburn_local::discovery::{SourceStat, source_path_access};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -521,12 +521,14 @@ pub(super) fn indexed_binding(
     };
     let label = Path::new(&local.label);
     let matches = match kind {
-        ClaudeJsonl | CodexJsonl | PiJsonl => local.kind == "file" && label == path,
+        ClaudeJsonl | CodexJsonl | PiJsonl => {
+            local.kind == "file" && route_paths_equal(label, path)
+        }
         CursorCliAgentJsonl => {
             matches!(local.kind.as_str(), "file" | "inline")
                 && label.is_absolute()
-                && label == path
-                && label.starts_with(root)
+                && route_paths_equal(label, path)
+                && route_path_is_under(label, root)
         }
         CursorIdeComposer => {
             local.kind == "inline"
