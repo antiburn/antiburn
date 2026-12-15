@@ -6,7 +6,7 @@ use crate::cloud::work::BlockingWork;
 use crate::store::cloud_capture::{RootScope, SourceKind};
 use antiburn_cloud_capture::{CaptureSourceKind, Limits, TransportError};
 use antiburn_cloud_sync::{
-    policy::{Coverage, FolderRoutes},
+    policy::{Coverage, FolderRoutes, route_paths_equal},
     queue::{AcceptedSource, Delivery, SourcePage},
     runtime::{DeliveryActivity, Runtime, SyncObserver},
     transport::{Authority, HttpTransportFactory, Operation, RequestAuthorization, RequestFence},
@@ -281,11 +281,12 @@ async fn scan_sources(
                 )
                 .await
                 .unwrap();
-                if observation
-                    .capture_folders
-                    .iter()
-                    .any(|path| saved.folders.values().any(|folder| *path == folder.path))
-                {
+                if observation.capture_folders.iter().any(|path| {
+                    saved
+                        .folders
+                        .values()
+                        .any(|folder| route_paths_equal(path, &folder.path))
+                }) {
                     found.insert(
                         observation.source_id.clone(),
                         (
@@ -329,7 +330,7 @@ async fn reviewed_desktop_folder_reaches_provider_receipts() {
 
 async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let root = crate::cloud::file_sources::provider_test_path(temp.path());
     let project = root.join("empty-project");
     fs::create_dir(&project).unwrap();
     let git = project.join(".git");
@@ -413,7 +414,7 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
         folders: [(
             id.clone(),
             SavedFolder {
-                path: project,
+                path: row.path,
                 directory_id: Some(id.clone()),
             },
         )]

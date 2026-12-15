@@ -18,9 +18,8 @@ use std::{
 };
 use tokio::time::{Instant, timeout_at};
 
-/// Open each directory in nearest-first order. Where Git lookup is available,
-/// stop at its verified checkout root. On Windows, a Git marker only limits
-/// the folder route. An unreadable boundary invalidates the read.
+/// Open each directory in nearest-first order. Stop at the verified checkout
+/// root. An unreadable or changed boundary invalidates the read.
 pub(in crate::cloud) async fn inspect_route_folders(
     cwd: PathBuf,
     checkout: Option<PathBuf>,
@@ -39,11 +38,10 @@ pub(in crate::cloud) async fn inspect_route_folders(
                 return None;
             }
             let proof = inspect_proof(&access, path)?;
-            if (!cfg!(windows) || checkout.is_some())
-                && proof.checkout_root
-                    != checkout
-                        .as_deref()
-                        .is_some_and(|checkout| route_paths_equal(checkout, path))
+            if proof.checkout_root
+                != checkout
+                    .as_deref()
+                    .is_some_and(|checkout| route_paths_equal(checkout, path))
             {
                 return None;
             }

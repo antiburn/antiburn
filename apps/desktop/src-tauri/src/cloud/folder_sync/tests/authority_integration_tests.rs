@@ -1,12 +1,11 @@
 use super::*;
 
-#[cfg(unix)]
 #[test]
 fn only_owned_cwds_can_supply_checkout_metadata() {
     use antiburn_cloud_capture::{Limits, ProjectSelection, discover_claude};
     use std::{cell::Cell, fs};
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let root = crate::cloud::file_sources::provider_test_path(temp.path());
     let unborn = root.join("a-unborn");
     let fork = root.join("b-fork");
     let unrelated = root.join("c-unrelated");
@@ -52,11 +51,11 @@ fn only_owned_cwds_can_supply_checkout_metadata() {
         .unwrap()
         .unwrap();
     let approve = |cwd: &Path| {
-        assert!(!cwd.starts_with(&unrelated));
-        if cwd == unborn {
+        assert!(!route_path_is_under(cwd, &unrelated));
+        if route_paths_equal(cwd, &unborn) {
             return Ok((unborn.as_path(), 1, Default::default()));
         }
-        cwd.starts_with(&fork)
+        route_path_is_under(cwd, &fork)
             .then_some((fork.as_path(), 1, Default::default()))
             .ok_or(CheckoutError::Absent)
     };

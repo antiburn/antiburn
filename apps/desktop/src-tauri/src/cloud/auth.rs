@@ -60,7 +60,6 @@ pub(super) enum DeviceAction {
 
 /// Actions this release needs for Desktop and its bundled CLI. The server checks workspace permissions separately.
 pub(super) const REQUIRED_ACTIONS: &[DeviceAction] = &[
-    #[cfg(unix)]
     DeviceAction::CaptureWrite,
     DeviceAction::SessionList,
     DeviceAction::SessionRead,
@@ -118,7 +117,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// Default both origins to localhost in debug and to Antiburn Cloud in release.
+    /// Default both origins to localhost in debug and to Antiburn in release.
     /// Partial or invalid overrides disable authentication.
     pub fn from_build() -> Option<Self> {
         let mut config = Self::from_origins(

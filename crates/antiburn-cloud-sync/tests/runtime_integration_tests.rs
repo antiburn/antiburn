@@ -256,7 +256,6 @@ impl Authority for TestAuthority {
         delivery: &Delivery,
         candidate: &Candidate,
     ) -> antiburn_cloud_capture::MetadataSections {
-        #[cfg(unix)]
         if delivery.selected_title_fingerprint().is_some() {
             return observed_title(delivery, candidate)
                 .map(|section| {
@@ -338,7 +337,6 @@ impl Authority for TestAuthority {
     }
 }
 
-#[cfg(unix)]
 fn observed_title(
     delivery: &Delivery,
     candidate: &Candidate,
@@ -2296,6 +2294,42 @@ impl CaptureProvider for CountProvider {
     }
 }
 
+#[cfg(windows)]
+fn check_store_identities(locator: &SourceLocator, candidate: &Candidate) {
+    use CaptureSourceKind::*;
+    use antiburn_cloud_capture::windows::{open_source, queue_file_identity};
+
+    let identity = |path: &Path, directory| {
+        queue_file_identity(&open_source(path, directory).unwrap()).unwrap()
+    };
+    let root = match locator.format {
+        CodexJsonl => locator
+            .location
+            .ancestors()
+            .find(|p| p.ends_with("sessions"))
+            .unwrap(),
+        PiJsonl => locator.location.parent().unwrap(),
+        _ => &locator.location,
+    };
+    let mut expected = vec![identity(root, locator.format != OpenCodeSqliteV2)];
+    match locator.format {
+        CursorIdeComposer => {
+            let user = root.ancestors().nth(2).unwrap();
+            expected.push(identity(&root.join("state.vscdb"), false));
+            expected.push(identity(
+                &user.join("globalStorage").join("state.vscdb"),
+                false,
+            ));
+        }
+        CursorCliAgentJsonl => {
+            let cursor = root.ancestors().nth(3).unwrap();
+            expected.push(identity(&cursor.join("chats"), true));
+        }
+        _ => {}
+    }
+    assert_eq!(candidate.store_identities(root).unwrap(), expected);
+}
+
 #[tokio::test]
 async fn all_source_setups_reach_exact_workspace_receipts() {
     use CaptureSourceKind::*;
@@ -2410,13 +2444,16 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
     ];
     let limits = Limits::default();
     let pi = tree.pi(&server.service, "pi", 1);
+    let approved = tree.project.canonicalize().unwrap();
     let mut scopes = std::collections::BTreeMap::<String, Vec<_>>::new();
     for locator in cases.into_iter().chain([pi.locator]) {
-        let mut candidate = ProjectSelection::new(vec![tree.project.clone()])
+        let mut candidate = ProjectSelection::new(vec![approved.clone()])
             .unwrap()
             .admit(&provider(locator.format).reopen(&locator, &limits).unwrap())
             .unwrap()
             .unwrap();
+        #[cfg(windows)]
+        check_store_identities(&locator, &candidate);
         let source_id = candidate.source_id().to_owned();
         let ActivityEvidence::Verified {
             latest_unix_millis,
@@ -2464,7 +2501,7 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
                         .project_paths()
                         .to_vec(),
                 ),
-                capture_folders: vec![tree.project.clone()],
+                capture_folders: candidate.admitted_project_paths().to_vec(),
                 folder_proofs: Default::default(),
                 pi_origin_cwd: None,
             });
@@ -2518,6 +2555,8 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     assert_eq!(synthetic_calls.load(Ordering::Relaxed), 1);
+    drop(queue);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
     let reservations = server.state.lock().unwrap().reserves.clone();
     assert_eq!(reservations.len(), 8);
     for (request, _) in reservations {
@@ -2535,6 +2574,47 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
         assert!(receipt.status.integrity_accepted);
     }
     assert!(expected.is_empty());
+}
+
+#[tokio::test]
+async fn desktop_queue_shares_the_open_store_and_never_recreates_it() {
+    let tree = Tree::new();
+    #[cfg(windows)]
+    let parent = tree.root.join("queue");
+    #[cfg(unix)]
+    let parent = tree.root.clone();
+    let profile = parent.join("ai.antiburn.desktop");
+    fs::create_dir(&profile).unwrap();
+    let database = profile.join("antiburn.sqlite3");
+    assert!(Queue::open_desktop(database.clone()).await.is_err());
+    assert!(!database.exists());
+
+    let desktop = rusqlite::Connection::open(&database).unwrap();
+    desktop
+        .execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE session (id TEXT);")
+        .unwrap();
+    let queue = Queue::open_desktop(database.clone()).await.unwrap();
+    queue
+        .write::<_, QueueError>(|tx| {
+            tx.execute("INSERT INTO session VALUES ('synthetic')", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let count: i64 = desktop
+        .query_row(
+            "SELECT count(*) FROM session LEFT JOIN sync_deliveries ON source_id = session.id",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    #[cfg(windows)]
+    assert!(Queue::open(database.clone()).await.is_err());
+    drop(desktop);
+    fs::remove_file(&database).unwrap();
+    assert!(queue.status("missing").await.is_err());
+    assert!(!database.exists());
 }
 
 #[cfg(windows)]

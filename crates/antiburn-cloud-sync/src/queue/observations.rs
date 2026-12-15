@@ -357,9 +357,9 @@ impl Queue {
             }
             let fence = fence.clone();
             let result = self
-                .run_on_database::<_, super::QueueError>(move |path| {
+                .run_on_database::<_, super::QueueError>(move |queue| {
                     Ok((|| -> rusqlite::Result<bool> {
-                        let mut db = super::open(path)?;
+                        let mut db = super::open(queue)?;
                         let tx =
                             db.transaction_with_behavior(super::TransactionBehavior::Immediate)?;
                         let released = fence.release(&tx)?;
@@ -582,7 +582,7 @@ impl Queue {
     ) -> antiburn_cloud_capture::Result<()> {
         use antiburn_cloud_capture::{Error, TransportError};
         let offline = |_| Error::Transport(TransportError::Offline);
-        let mut db = super::open(&self.path).map_err(offline)?;
+        let mut db = super::open(self).map_err(offline)?;
         let key = observation_key(
             &super::policy::owner(delivery),
             &delivery.identity.source_id,
@@ -1431,7 +1431,9 @@ fn checkout_review_fingerprint(
         let Some(folder) = routes.next() else {
             return Ok(None);
         };
-        if read.folder_proofs.iter().any(|proof| proof.checkout_root && cwd.starts_with(&proof.path))
+        if read.folder_proofs.iter().any(|proof| {
+            proof.checkout_root && crate::policy::route_path_is_under(cwd, &proof.path)
+        })
             && policy.approvals.iter().any(|approval| {
                 approval_ids.contains(&approval.id)
                     && matches!(&approval.rule, ApprovalRule::OwnedCwd(id) if Some(id) == folder.folders.last())

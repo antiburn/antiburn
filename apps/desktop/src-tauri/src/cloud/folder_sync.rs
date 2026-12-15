@@ -46,7 +46,7 @@ use tokio::time::Instant;
 
 // Desktop capture needs source discovery and folder identity checks that the
 // headless worker does not provide.
-pub(super) const CAPTURE_SUPPORTED: bool = cfg!(unix);
+pub(super) const CAPTURE_SUPPORTED: bool = cfg!(any(unix, windows));
 const EVENT_CHANGED: &str = "cloud:folder-sync-changed";
 const INITIAL_EDITOR_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_EDITOR_RETRY_DELAY: Duration = Duration::from_secs(30);
@@ -263,7 +263,7 @@ async fn crawl_folders(app: AppHandle) {
 
 /// Set up only the new editor and source tables beside the standalone queue.
 async fn open_queue(path: PathBuf) -> anyhow::Result<Queue> {
-    let queue = Queue::open(path).await?;
+    let queue = Queue::open_desktop(path).await?;
     queue
         .write(|transaction| {
             transaction.execute_batch(
@@ -1543,6 +1543,6 @@ async fn lock_reviewed_account(
 #[path = "folder_sync/tests/editor_integration_tests.rs"]
 mod tests;
 
-#[cfg(all(test, unix, debug_assertions))]
+#[cfg(all(test, debug_assertions))]
 #[path = "folder_sync/tests/receipt_integration_tests.rs"]
 mod receipts;

@@ -6,6 +6,8 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+#[cfg(windows)]
+use antiburn_cloud_capture::windows::open_source;
 use antiburn_local::paths::protected::{ProjectAccessDecision, project_access_decision_in};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::ffi::OsStr;
@@ -199,9 +201,8 @@ impl AccessPolicy {
         };
         #[cfg(windows)]
         let (canonical, opened) = {
+            let opened = open_source(path, true).map_err(access_error)?;
             let canonical = fs::canonicalize(path).map_err(access_error)?;
-            self.check(&canonical)?;
-            let opened = open_windows_directory_handle(&canonical)?;
             (canonical, opened)
         };
         self.check(&canonical)?;
@@ -330,24 +331,8 @@ impl AccessPolicy {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let file = unix_paths::open_file(path).map_err(access_error)?;
         #[cfg(windows)]
-        let file = {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-            fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(path)
-                .map_err(access_error)?
-        };
+        let file = open_source(path, false).map_err(access_error)?;
         let metadata = file.metadata().map_err(access_error)?;
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(FolderAccess::Unsupported);
-            }
-        }
         if !metadata.is_file() || metadata.len() > limit as u64 {
             return Err(FolderAccess::Unavailable);
         }
@@ -431,24 +416,6 @@ fn check_windows_components(path: &Path) -> Result<(), FolderAccess> {
         }
     }
     Ok(())
-}
-
-#[cfg(windows)]
-fn open_windows_directory_handle(path: &Path) -> Result<File, FolderAccess> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    };
-    let directory = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .map_err(access_error)?;
-    let metadata = directory.metadata().map_err(access_error)?;
-    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(FolderAccess::Unavailable);
-    }
-    Ok(directory)
 }
 
 /// Bind a saved folder ID to its creation time and, on Windows, its full

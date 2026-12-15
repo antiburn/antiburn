@@ -2,23 +2,20 @@
 //! evidence, not proof of remote ownership or permission to upload.
 
 use crate::cloud::repository_origin::RepositoryOrigin;
-use std::path::{Component, Path, PathBuf};
-#[cfg(unix)]
 use std::{
     collections::{BTreeMap, HashSet},
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
-#[cfg(unix)]
+#[cfg(windows)]
+mod windows;
+
 type ConfigDigest = [u8; 32];
-#[cfg(unix)]
 type ParsedOrigins = BTreeMap<ConfigDigest, OriginConfig>;
-#[cfg(unix)]
 type ParsedOrigin = (ConfigDigest, OriginConfig);
-#[cfg(unix)]
 const MAX_CACHED_ORIGINS: usize = 64;
 
-#[cfg(unix)]
 #[derive(Clone, PartialEq, Eq)]
 struct OriginConfig {
     origin: Option<RepositoryOrigin>,
@@ -28,9 +25,7 @@ struct OriginConfig {
 /// Keep a plain directory separate from a directory whose Git proof failed.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CheckoutOrigin {
-    #[cfg(unix)]
     Plain,
-    #[cfg(unix)]
     Verified {
         checkout: PathBuf,
         origin: Option<RepositoryOrigin>,
@@ -43,7 +38,6 @@ impl CheckoutOrigin {
     /// path has no verified Git checkout.
     pub(super) fn verified_checkout(self) -> Option<(PathBuf, Option<RepositoryOrigin>)> {
         match self {
-            #[cfg(unix)]
             Self::Verified { checkout, origin } => Some((checkout, origin)),
             _ => None,
         }
@@ -51,12 +45,9 @@ impl CheckoutOrigin {
 
     /// Route a plain directory or a verified checkout. An unknown Git layout
     /// cannot establish the folder boundary.
-    #[cfg(not(windows))]
     pub(super) fn route(self) -> Result<(Option<PathBuf>, Option<RepositoryOrigin>), ()> {
         match self {
-            #[cfg(unix)]
             Self::Plain => Ok((None, None)),
-            #[cfg(unix)]
             Self::Verified { checkout, origin } => Ok((Some(checkout), origin)),
             Self::UnverifiedGit => Err(()),
         }
@@ -67,9 +58,8 @@ impl CheckoutOrigin {
 /// checkout and reads current bounded config bytes, including on a cache hit.
 #[derive(Default)]
 pub(super) struct CheckoutOriginCache {
-    #[cfg(unix)]
     origins: Arc<ParsedOrigins>,
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     origin_parses: usize,
 }
 
@@ -77,31 +67,23 @@ impl CheckoutOriginCache {
     /// Return fresh local checkout evidence without retaining paths, raw config,
     /// or permission to upload in the cache.
     pub(super) async fn lookup(&mut self, cwd: &Path) -> CheckoutOrigin {
-        #[cfg(unix)]
-        {
-            let Some((result, parsed)) = unix::lookup(cwd, Arc::clone(&self.origins)).await else {
-                return CheckoutOrigin::UnverifiedGit;
-            };
-            if let Some((digest, config)) = parsed {
-                let origins = Arc::make_mut(&mut self.origins);
-                if !origins.contains_key(&digest) {
-                    if origins.len() == MAX_CACHED_ORIGINS {
-                        origins.pop_first();
-                    }
-                    #[cfg(test)]
-                    {
-                        self.origin_parses += 1;
-                    }
+        let Some((result, parsed)) = verify::lookup(cwd, Arc::clone(&self.origins)).await else {
+            return CheckoutOrigin::UnverifiedGit;
+        };
+        if let Some((digest, config)) = parsed {
+            let origins = Arc::make_mut(&mut self.origins);
+            if !origins.contains_key(&digest) {
+                if origins.len() == MAX_CACHED_ORIGINS {
+                    origins.pop_first();
                 }
-                origins.insert(digest, config);
+                #[cfg(test)]
+                {
+                    self.origin_parses += 1;
+                }
             }
-            result
+            origins.insert(digest, config);
         }
-        #[cfg(not(unix))]
-        {
-            let _ = cwd;
-            CheckoutOrigin::UnverifiedGit
-        }
+        result
     }
 }
 
@@ -112,7 +94,6 @@ pub(super) async fn lookup_checkout_origin(cwd: &Path) -> CheckoutOrigin {
 }
 
 /// Only a failed read or a changing snapshot needs a retry.
-#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CheckoutError {
     Absent,
@@ -123,13 +104,12 @@ pub(super) enum CheckoutError {
 /// Call on new capture with the current exclusions, after verifying the saved
 /// folder proof. The caller must check that approval and exclusions still apply
 /// before saving the section.
-#[cfg(unix)]
 pub(super) async fn capture_section(
     cwd: &Path,
     approved_root: &Path,
     ignored: HashSet<String>,
 ) -> Result<antiburn_cloud_capture::MetadataSection, CheckoutError> {
-    unix::capture_section(cwd, approved_root, Arc::new(ignored)).await
+    verify::capture_section(cwd, approved_root, Arc::new(ignored)).await
 }
 
 /// Keep checkout metadata out of working-folder routes. On Windows a
@@ -141,28 +121,32 @@ pub(super) fn is_git_metadata_path(path: &Path) -> bool {
     })
 }
 
-#[cfg(unix)]
-mod unix {
+mod verify {
+    #[cfg(windows)]
+    use super::windows::{directory_identity, open_file};
     use super::*;
+    #[cfg(unix)]
+    use crate::cloud::folder_catalog::unix_paths;
     use crate::cloud::folder_catalog::{
         FolderAccess,
         access::{AccessPolicy, EntryKind},
-        unix_paths,
     };
     use crate::cloud::is_ignored;
     use antiburn_cloud_capture::{
         MetadataEvidence, MetadataObservation, MetadataProducer, MetadataSection,
     };
+    use antiburn_cloud_sync::policy::{route_path_is_under, route_paths_equal};
     use antiburn_local::platform::process::{
         BoundedOutputOptions, BoundedOutputPolicy, bounded_headless_output_with_stdin_and_policy,
     };
     use serde_json::json;
     use sha2::{Digest, Sha256};
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
     use std::{
         ffi::OsStr,
-        fs::Metadata,
+        fs::File,
         io::{self, Read},
-        os::unix::fs::MetadataExt,
         time::Duration,
     };
     use tokio::time::{Instant, timeout_at};
@@ -224,6 +208,12 @@ mod unix {
         }
 
         fn check_exclusion(&self, path: &Path) -> io::Result<()> {
+            // Reject invalid drive syntax before the folder policy probes a
+            // name that Windows could interpret as a device or stream.
+            #[cfg(windows)]
+            if !route_paths_equal(path, path) {
+                return Err(invalid_checkout());
+            }
             if is_ignored(path, self.ignored) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -423,29 +413,14 @@ mod unix {
 
     #[derive(PartialEq, Eq)]
     struct LocalFile {
-        generation: FileGeneration,
+        generation: String,
         bytes: Vec<u8>,
     }
 
-    #[derive(PartialEq, Eq)]
-    struct FileGeneration {
-        device: u64,
-        inode: u64,
-        size: u64,
-        modified: (i64, i64),
-        changed: (i64, i64),
-    }
-
-    impl From<Metadata> for FileGeneration {
-        fn from(metadata: Metadata) -> Self {
-            Self {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-                size: metadata.len(),
-                modified: (metadata.mtime(), metadata.mtime_nsec()),
-                changed: (metadata.ctime(), metadata.ctime_nsec()),
-            }
-        }
+    /// Capture checks the file identity, change times and single hard link.
+    fn file_generation(file: &File) -> io::Result<String> {
+        antiburn_cloud_capture::file_generation_key_from_handles(&[file])
+            .map_err(|_| invalid_checkout())
     }
 
     pub(super) async fn lookup(
@@ -559,17 +534,16 @@ mod unix {
         if is_git_metadata_path(cwd) {
             return Err(invalid_checkout());
         }
-        if approved_root.is_some_and(|root| !cwd.starts_with(root)) {
+        if approved_root.is_some_and(|root| !route_path_is_under(cwd, root)) {
             return Ok(None);
         }
         canonical_directory(cwd, access, deadline)?;
-        for root in cwd
-            .ancestors()
-            .take_while(|path| approved_root.is_none_or(|approved| path.starts_with(approved)))
-        {
+        for root in cwd.ancestors().take_while(|path| {
+            approved_root.is_none_or(|approved| route_path_is_under(path, approved))
+        }) {
             check_deadline(deadline)?;
             if let Some(marker) = access.kind(&root.join(".git"))? {
-                if approved_root.is_some_and(|approved| root != approved) {
+                if approved_root.is_some_and(|approved| !route_paths_equal(root, approved)) {
                     return Ok(None);
                 }
                 return verify_checkout(root, marker, access, deadline).map(Some);
@@ -608,8 +582,10 @@ mod unix {
                 access,
                 deadline,
             )?;
-            if pointer_path(&git_path, &common_pointer.bytes, b"")? != common_path
-                || pointer_path(&git_path, &backlink.bytes, b"")? != marker
+            if !route_paths_equal(
+                &pointer_path(&git_path, &common_pointer.bytes, b"")?,
+                common_path,
+            ) || !route_paths_equal(&pointer_path(&git_path, &backlink.bytes, b"")?, &marker)
             {
                 return Err(invalid_checkout());
             }
@@ -679,6 +655,12 @@ mod unix {
         let value = Path::new(path_record(
             bytes.strip_prefix(prefix).ok_or_else(invalid_checkout)?,
         )?);
+        #[cfg(windows)]
+        if value.is_absolute() {
+            // The caller checks drive syntax before opening the target or
+            // comparing it with the expected registration path.
+            return Ok(value.to_owned());
+        }
         let mut path = if value.is_absolute() {
             PathBuf::new()
         } else {
@@ -687,9 +669,14 @@ mod unix {
         let mut descended = value.is_absolute();
         for component in value.components() {
             match component {
+                #[cfg(unix)]
                 Component::RootDir => path.push("/"),
                 Component::CurDir if !descended => {}
                 Component::Normal(name) => {
+                    #[cfg(windows)]
+                    if name.as_encoded_bytes().contains(&b':') {
+                        return Err(invalid_checkout());
+                    }
                     descended = true;
                     path.push(name);
                 }
@@ -719,11 +706,13 @@ mod unix {
         deadline: Instant,
     ) -> io::Result<(u64, u64)> {
         let text = path.to_str().ok_or_else(invalid_checkout)?;
-        let components: PathBuf = path.components().collect();
+        #[cfg(unix)]
+        if path.components().collect::<PathBuf>().as_os_str() != path.as_os_str() {
+            return Err(invalid_checkout());
+        }
         if !path.is_absolute()
             || text.len() > MAX_PATH_BYTES
             || text.chars().any(char::is_control)
-            || components.as_os_str() != path.as_os_str()
             || path.components().count() > MAX_DIRECTORY_DEPTH + 1
         {
             return Err(invalid_checkout());
@@ -734,13 +723,28 @@ mod unix {
             .access
             .lexical_check(path)
             .map_err(|_| invalid_checkout())?;
-        let directory = unix_paths::open_directory(path)?;
+        let identity = directory_identity(path)?;
         check_deadline(deadline)?;
+        Ok(identity)
+    }
+
+    #[cfg(unix)]
+    fn directory_identity(path: &Path) -> io::Result<(u64, u64)> {
+        let directory = unix_paths::open_directory(path)?;
         if unix_paths::opened_path(&directory)?.as_os_str() != path.as_os_str() {
             return Err(invalid_checkout());
         }
         let metadata = directory.metadata()?;
         Ok((metadata.dev(), metadata.ino()))
+    }
+
+    #[cfg(unix)]
+    fn open_file(path: &Path) -> io::Result<File> {
+        let file = unix_paths::open_file(path)?;
+        if unix_paths::opened_path(&file)?.as_os_str() != path.as_os_str() {
+            return Err(invalid_checkout());
+        }
+        Ok(file)
     }
 
     /// Check the opened file before reading because the path can change after
@@ -757,29 +761,24 @@ mod unix {
             None => return Err(io::ErrorKind::NotFound.into()),
             Some(_) => return Err(invalid_checkout()),
         }
-        let mut file = unix_paths::open_file(path)?;
-        if unix_paths::opened_path(&file)?.as_os_str() != path.as_os_str() {
-            return Err(invalid_checkout());
-        }
+        let mut file = open_file(path)?;
         check_deadline(deadline)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > max_bytes as u64 {
+        let generation = file_generation(&file)?;
+        let size = file.metadata()?.len();
+        if size > max_bytes as u64 {
             return Err(invalid_checkout());
         }
-        let generation = FileGeneration::from(metadata);
         check_deadline(deadline)?;
         let mut bytes = Vec::new();
         (&mut file)
             .take(max_bytes as u64 + 1)
             .read_to_end(&mut bytes)?;
         check_deadline(deadline)?;
-        if bytes.len() as u64 != generation.size
-            || FileGeneration::from(file.metadata()?) != generation
-        {
+        if bytes.len() as u64 != size || file_generation(&file)? != generation {
             return Err(invalid_checkout());
         }
         check_deadline(deadline)?;
-        if FileGeneration::from(unix_paths::open_file(path)?.metadata()?) != generation {
+        if file_generation(&open_file(path)?)? != generation {
             return Err(invalid_checkout());
         }
         Ok(LocalFile { generation, bytes })
@@ -792,7 +791,7 @@ mod unix {
         Ok(())
     }
 
-    fn invalid_checkout() -> io::Error {
+    pub(super) fn invalid_checkout() -> io::Error {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "Git checkout could not be verified",
@@ -862,6 +861,12 @@ mod unix {
     ) -> Option<Vec<u8>> {
         let mut args = vec!["config", "--file", "-", "--no-includes", "--null"];
         args.extend_from_slice(query);
+        #[cfg(windows)]
+        let system_root = std::env::var("SystemRoot").ok()?;
+        #[cfg(windows)]
+        let current_dir = Path::new(&system_root);
+        #[cfg(unix)]
+        let current_dir = Path::new("/");
         let result = bounded_headless_output_with_stdin_and_policy(
             "git",
             &args,
@@ -873,13 +878,18 @@ mod unix {
                 env: &[
                     ("LC_ALL", "C"),
                     ("GIT_CONFIG_NOSYSTEM", "1"),
-                    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                    #[cfg(windows)]
+                    ("SystemRoot", &system_root),
+                    (
+                        "GIT_CONFIG_GLOBAL",
+                        if cfg!(windows) { "NUL" } else { "/dev/null" },
+                    ),
                     ("GIT_ALLOW_PROTOCOL", ""),
                     ("GIT_NO_LAZY_FETCH", "1"),
                     ("GIT_NO_REPLACE_OBJECTS", "1"),
                 ],
                 env_remove: &[],
-                current_dir: Some(Path::new("/")),
+                current_dir: Some(current_dir),
             },
             BoundedOutputPolicy {
                 clear_env: true,
@@ -945,13 +955,12 @@ mod unix {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        fs,
-        os::unix::fs::{PermissionsExt, symlink},
-    };
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use tokio::{fs as async_fs, process::Command};
 
     const ORIGIN: &str = "https://git.example.test/Org/Repo.git";
@@ -1060,6 +1069,18 @@ mod tests {
         assert_eq!(section.data["branch"], "synthetic-branch");
         assert_eq!(section.data["repository"]["owner"], "example-owner");
         assert_eq!(section.data["repository"]["name"], "example-repo");
+        let config = project.join(".git/config");
+        let contents = fs::read_to_string(&config).unwrap();
+        fs::write(
+            config,
+            contents.replace("git@github.com:", "https://synthetic:example@github.com/"),
+        )
+        .unwrap();
+        assert_origin(
+            lookup_checkout_origin(&project).await,
+            &project,
+            "github.com/example-owner/example-repo",
+        );
         git(&project, &["pack-refs", "--all"]).await;
         assert!(!project.join(".git/refs/heads/synthetic-branch").exists());
         let packed = capture_section(&nested, &project, HashSet::new())
@@ -1069,13 +1090,7 @@ mod tests {
         let linked = root.join("linked");
         git(
             &project,
-            &[
-                "worktree",
-                "add",
-                "--quiet",
-                "--detach",
-                linked.to_str().unwrap(),
-            ],
+            &["worktree", "add", "--quiet", "--detach", "../linked"],
         )
         .await;
         let worktree = capture_section(&linked, &linked, HashSet::new())
@@ -1273,13 +1288,7 @@ mod tests {
         .await;
         git(
             &project,
-            &[
-                "worktree",
-                "add",
-                "--quiet",
-                "--detach",
-                linked.to_str().unwrap(),
-            ],
+            &["worktree", "add", "--quiet", "--detach", "../linked"],
         )
         .await;
         git(
@@ -1370,7 +1379,9 @@ mod tests {
         let updated = bytes.replace(ORIGIN, "https://git.example.test/Org/Next.git");
         assert_eq!(updated.len(), bytes.len());
         fs::write(&config, updated).unwrap();
-        fs::File::open(&config)
+        fs::File::options()
+            .write(true)
+            .open(&config)
             .unwrap()
             .set_times(fs::FileTimes::new().set_modified(modified))
             .unwrap();
@@ -1387,6 +1398,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn lookup_reuses_origin_with_4096_registered_worktrees() {
         let temporary = tempfile::tempdir().unwrap();
@@ -1505,7 +1517,19 @@ mod tests {
         let project = root.join("project");
         repo(&project).await;
         let alias = root.join("alias");
+        #[cfg(unix)]
         symlink(&project, &alias).unwrap();
+        #[cfg(windows)]
+        assert!(
+            Command::new("cmd.exe")
+                .current_dir(temporary.path())
+                .args(["/D", "/C", "mklink", "/J", "alias", "project"])
+                .output()
+                .await
+                .unwrap()
+                .status
+                .success()
+        );
         assert_eq!(
             lookup_checkout_origin(&alias).await,
             CheckoutOrigin::UnverifiedGit
@@ -1524,6 +1548,47 @@ mod tests {
         assert_eq!(
             lookup_checkout_origin(&project).await,
             CheckoutOrigin::UnverifiedGit
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn drive_spelling_preserves_approval_and_exclusions_for_linked_checkouts() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let project = root.join("project");
+        repo(&project).await;
+        let linked = root.join("linked");
+        let common = project.join(".git");
+        register_linked_checkout(&common, &linked).await.unwrap();
+        let ordinary = |path: &Path| {
+            path.to_str()
+                .unwrap()
+                .strip_prefix(r"\\?\")
+                .unwrap()
+                .replace('\\', "/")
+        };
+        let registration = common.join("worktrees/linked");
+        fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", ordinary(&registration)),
+        )
+        .unwrap();
+        fs::write(
+            registration.join("HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        let cwd = PathBuf::from(ordinary(&linked));
+        assert_origin(lookup_checkout_origin(&cwd).await, &cwd, ORIGIN_LABEL);
+        let section = capture_section(&cwd, &linked, HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(section.data["kind"], "worktree");
+        let ignored = [common.join("CONFIG").to_str().unwrap().to_owned()].into();
+        assert_eq!(
+            capture_section(&cwd, &linked, ignored).await.unwrap_err(),
+            CheckoutError::Absent
         );
     }
 }

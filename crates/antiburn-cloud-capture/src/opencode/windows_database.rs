@@ -51,6 +51,11 @@ impl Deref for Snapshot {
 }
 
 impl AdmittedDatabase {
+    /// Return the admitted file ID even if the path now names a replacement.
+    pub(crate) fn physical_identity(&self) -> (u64, u64) {
+        crate::windows::store_file_identity(self.identity)
+    }
+
     /// Admit a local fixed-drive filename and reject links in its path or sidecars.
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let normalized = normalized_drive_path(path)?;

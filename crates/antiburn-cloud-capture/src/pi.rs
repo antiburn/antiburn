@@ -18,7 +18,7 @@ use std::path::Path;
 /// bounded `type: "session"` object with the same `id`. This does not search
 /// for sessions, distinguish compatible producers, or grant project permission.
 /// Scope and admit the result before capture. Run on a bounded blocking worker.
-/// Non-Unix systems return [`Error::UnsupportedPlatform`].
+/// Windows requires a fixed local drive.
 pub fn reopen_pi(path: &Path, native_session_id: &str, limits: &Limits) -> Result<Candidate> {
     limits.validate()?;
     let source = HeaderFileSource::new(path, native_session_id, |filename| {

@@ -107,7 +107,7 @@ impl DispatchGuard {
     /// Stop normal work if the account is paused on this device.
     pub fn check(&self, delivery: &Delivery) -> std::result::Result<(), TransportError> {
         self.check_owner()?;
-        let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
+        let mut connection = open(&self.queue).map_err(|_| TransportError::Offline)?;
         let tx = connection
             .transaction()
             .map_err(|_| TransportError::Offline)?;
@@ -140,7 +140,7 @@ impl DispatchGuard {
         E: From<TransportError>,
     {
         self.check_owner()?;
-        let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
+        let mut connection = open(&self.queue).map_err(|_| TransportError::Offline)?;
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| TransportError::Offline)?;
@@ -169,7 +169,7 @@ impl DispatchGuard {
             return Err(TransportError::Unauthorized);
         }
         self.check_owner()?;
-        let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
+        let mut connection = open(&self.queue).map_err(|_| TransportError::Offline)?;
         let tx = connection
             .transaction()
             .map_err(|_| TransportError::Offline)?;
@@ -252,7 +252,7 @@ impl DispatchGuard {
         &self,
         delivery: &Delivery,
     ) -> std::result::Result<bool, TransportError> {
-        let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
+        let mut connection = open(&self.queue).map_err(|_| TransportError::Offline)?;
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| TransportError::Offline)?;
@@ -270,7 +270,7 @@ impl DispatchGuard {
         &self,
         delivery: &Delivery,
     ) -> std::result::Result<(), TransportError> {
-        let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
+        let mut connection = open(&self.queue).map_err(|_| TransportError::Offline)?;
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| TransportError::Offline)?;
@@ -287,7 +287,7 @@ impl DispatchGuard {
         attempt: Option<&str>,
         operation: &str,
     ) -> std::result::Result<RecoveryCharge, TransportError> {
-        let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
+        let mut connection = open(&self.queue).map_err(|_| TransportError::Offline)?;
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| TransportError::Offline)?;
@@ -332,7 +332,7 @@ impl DispatchGuard {
         operation: &str,
         charge: RecoveryCharge,
     ) -> std::result::Result<(), TransportError> {
-        let mut connection = open(&self.queue.path).map_err(|_| TransportError::Offline)?;
+        let mut connection = open(&self.queue).map_err(|_| TransportError::Offline)?;
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| TransportError::Offline)?;

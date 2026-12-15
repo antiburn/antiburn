@@ -3,10 +3,28 @@ use antiburn_cloud_capture::CaptureSourceKind;
 use rusqlite::Connection;
 use std::fs;
 
+#[cfg(windows)]
+#[test]
+fn linked_databases_cannot_gain_approval() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = crate::cloud::file_sources::provider_test_path(temp.path());
+    let path = home.join("opencode.db");
+    fs::write(&path, b"synthetic store").unwrap();
+    let owner = PolicyOwner {
+        account_id: "account".into(),
+        issuer: "https://example.test".into(),
+        resource: "https://example.test".into(),
+    };
+    let kind = SourceKind::OpenCodeSqliteV2;
+    assert!(scope_at(&owner, kind, &path).is_ok());
+    fs::hard_link(&path, home.join("alias.db")).unwrap();
+    assert!(scope_at(&owner, kind, &path).is_err());
+}
+
 #[test]
 fn codex_title_home_replacement_keeps_the_transcript_scope_but_loses_title_proof() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let root = crate::cloud::file_sources::provider_test_path(temp.path());
     let home = root.join("codex");
     let sessions = home.join("sessions");
     fs::create_dir_all(&sessions).unwrap();
@@ -59,7 +77,7 @@ fn codex_title_home_replacement_keeps_the_transcript_scope_but_loses_title_proof
 #[test]
 fn database_scope_survives_wal_updates_but_blocks_a_replacement_store() {
     let temporary = tempfile::tempdir().unwrap();
-    let root = temporary.path().canonicalize().unwrap();
+    let root = crate::cloud::file_sources::provider_test_path(temporary.path());
     let path = root.join("opencode.db");
     let store = Connection::open(&path).unwrap();
     let schema = include_str!(concat!(

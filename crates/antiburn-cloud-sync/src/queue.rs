@@ -389,6 +389,7 @@ impl AcceptedSource {
 #[derive(Clone)]
 pub struct Queue {
     path: Arc<PathBuf>,
+    desktop: bool,
     blocking: Arc<Semaphore>,
     pub(crate) wake: Arc<Notify>,
     changes: watch::Sender<u64>,
@@ -578,8 +579,20 @@ impl Queue {
     /// tables. The host supplies a path in its private application data directory.
     /// On Windows, the existing parent must use a protected current-user ACL.
     pub async fn open(path: PathBuf) -> Result<Self> {
+        Self::initialize(path, false).await
+    }
+
+    /// Add the queue to the existing Desktop store after Desktop opens it.
+    /// On Windows, each connection checks the profile, database and sidecars
+    /// against the Desktop ACL policy. It never creates a missing store.
+    pub async fn open_desktop(path: PathBuf) -> Result<Self> {
+        Self::initialize(path, true).await
+    }
+
+    async fn initialize(path: PathBuf, desktop: bool) -> Result<Self> {
         let queue = Self {
             path: Arc::new(path),
+            desktop,
             blocking: Arc::new(Semaphore::new(1)),
             wake: Arc::new(Notify::new()),
             changes: watch::channel(0).0,
@@ -1119,7 +1132,7 @@ impl Queue {
         owner: &WorkerOwner,
         discard: impl FnOnce() -> T,
     ) -> Result<T> {
-        let mut connection = open(&self.path)?;
+        let mut connection = open(self)?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         owner.check()?;
         let unstarted: bool = tx.query_row(
@@ -1144,7 +1157,7 @@ impl Queue {
         reconcile: bool,
         owner: &WorkerOwner,
     ) -> Result<()> {
-        let mut connection = open(&self.path)?;
+        let mut connection = open(self)?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         owner.check()?;
         expect_one(tx.execute(
@@ -1352,7 +1365,7 @@ impl Queue {
         owner: &WorkerOwner,
     ) -> Result<bool> {
         owner.check()?;
-        open(&self.path)?
+        open(self)?
             .query_row(
                 "SELECT EXISTS (
                  SELECT 1 FROM sync_manifest_dispatch WHERE capture_id = ?1 AND started = 0
@@ -1560,8 +1573,8 @@ impl Queue {
         &self,
         work: impl FnOnce(&mut Connection) -> std::result::Result<T, E> + Send + 'static,
     ) -> std::result::Result<T, E> {
-        self.run_on_database(move |path| {
-            let mut connection = open(path).map_err(QueueError::from)?;
+        self.run_on_database(move |queue| {
+            let mut connection = open(queue).map_err(QueueError::from)?;
             work(&mut connection)
         })
         .await
@@ -1569,7 +1582,7 @@ impl Queue {
 
     async fn run_on_database<T: Send + 'static, E: From<QueueError> + Send + 'static>(
         &self,
-        work: impl FnOnce(&Path) -> std::result::Result<T, E> + Send + 'static,
+        work: impl FnOnce(&Queue) -> std::result::Result<T, E> + Send + 'static,
     ) -> std::result::Result<T, E> {
         let permit = self
             .blocking
@@ -1577,10 +1590,10 @@ impl Queue {
             .acquire_owned()
             .await
             .map_err(|_| QueueError::Unavailable)?;
-        let path = self.path.clone();
+        let queue = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            work(&path)
+            work(&queue)
         })
         .await
         .map_err(|_| QueueError::Unavailable)?
@@ -1612,13 +1625,25 @@ impl std::ops::DerefMut for QueueConnection {
     }
 }
 
-fn open(path: &Path) -> rusqlite::Result<QueueConnection> {
+fn open(queue: &Queue) -> rusqlite::Result<QueueConnection> {
+    let path = queue.path.as_path();
     #[cfg(test)]
     DATABASE_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]
-    let access = antiburn_cloud_capture::windows::QueueDatabaseAccess::pin(path)
-        .map_err(|_| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
-    let connection = Connection::open(path)?;
+    let access = {
+        use antiburn_cloud_capture::windows::QueueDatabaseAccess;
+        if queue.desktop {
+            QueueDatabaseAccess::pin_desktop(path)
+        } else {
+            QueueDatabaseAccess::pin(path)
+        }
+        .map_err(|_| rusqlite::Error::InvalidPath(path.to_path_buf()))?
+    };
+    let connection = if queue.desktop {
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?
+    } else {
+        Connection::open(path)?
+    };
     #[cfg(windows)]
     {
         use rusqlite::ffi;

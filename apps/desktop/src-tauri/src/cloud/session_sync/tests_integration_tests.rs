@@ -8,7 +8,7 @@ async fn fixture() -> (tempfile::TempDir, Store, auth::Session) {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path()).unwrap();
     store.initialize_cloud_setup().unwrap();
-    Queue::open(crate::store::database_path(directory.path()))
+    Queue::open_desktop(crate::store::database_path(directory.path()))
         .await
         .unwrap();
     (directory, store, session())
@@ -297,13 +297,15 @@ async fn session_sync_workspace_notifications_resume_when_identical_evidence_exp
 }
 
 #[tokio::test]
-#[cfg(unix)]
 async fn cursor_cli_requires_the_exact_inline_transcript() {
     use antiburn_cloud_capture::{CaptureSourceKind, Limits};
     let (directory, store, _) = fixture().await;
-    let root = directory.path().canonicalize().unwrap();
+    let root = crate::cloud::file_sources::provider_test_path(directory.path());
     let cursor = root.join(".cursor");
     let cwd = root.join("work");
+    #[cfg(windows)]
+    let project_key = cwd.to_str().unwrap().replace([':', '\\'], "-");
+    #[cfg(unix)]
     let project_key = cwd
         .to_str()
         .unwrap()
@@ -341,7 +343,12 @@ async fn cursor_cli_requires_the_exact_inline_transcript() {
         native_agent_id: None,
         source_scope_id: "cursor".into(),
     };
-    row(&store, "cursor", transcript.to_str().unwrap(), "inline");
+    row(
+        &store,
+        "cursor",
+        transcript.canonicalize().unwrap().to_str().unwrap(),
+        "inline",
+    );
     assert!(
         indexed_binding(&store, &locator, &candidate, &locator.location)
             .unwrap()
@@ -412,11 +419,10 @@ fn session_sync_workspace_evidence_expires_and_stays_with_its_grant() {
 }
 
 #[tokio::test]
-#[cfg(unix)]
 async fn codex_binding_resolves_the_desktop_key_for_the_exact_store() {
     use antiburn_cloud_capture::{CaptureSourceKind, Limits};
     let (directory, store, _) = fixture().await;
-    let root = directory.path().canonicalize().unwrap();
+    let root = crate::cloud::file_sources::provider_test_path(directory.path());
     let profile = root.join("profile");
     std::fs::create_dir(&profile).unwrap();
     let file = profile.join(format!("rollout-{ID}.jsonl"));

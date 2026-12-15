@@ -194,6 +194,7 @@ test("fails closed for workflow and unknown paths", () => {
     "apps/desktop/src-tauri/vendor/foo/Cargo.toml",
     "scripts/ci-rust.mjs",
     "scripts/classify-ci-changes.mjs",
+    "scripts/test-windows-device-reads.sh",
   ]) {
     const outputs = plan("ready", [file]);
     assert.equal(outputs.engine_workspaces, ALL_WORKSPACES.engine, file);
@@ -1093,9 +1094,11 @@ test("routes the session check reader and CLI to their dependent workspaces", ()
   const reader = plan("ready", ["crates/antiburn-checks-store/src/lib.rs"]);
   assert.equal(reader.engine_workspaces, "checks-store,cli");
   assert.equal(desktopWorkspaces(reader), "shell");
-  const cli = plan("ready", ["apps/cli/src/delivery.rs"]);
-  assert.equal(cli.engine_workspaces, "cli");
-  assert.equal(desktopWorkspaces(cli), "");
+  for (const file of ["src/cloud/device.rs", "Cargo.toml", "Cargo.lock"]) {
+    const cli = plan("ready", [`apps/cli/${file}`]);
+    assert.equal(cli.engine_workspaces, "cli");
+    assert.equal(desktopWorkspaces(cli), "shell");
+  }
 });
 
 test("runtime policy changes check the library and desktop", () => {

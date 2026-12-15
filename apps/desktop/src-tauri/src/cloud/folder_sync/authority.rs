@@ -1,6 +1,5 @@
 //! Provide current device authority to the standalone capture worker.
 
-#[cfg(unix)]
 use super::super::repository_checkout::CheckoutError;
 use super::super::{
     Controller,
@@ -13,7 +12,7 @@ use super::source_scan::{matches_open_store, matching_store};
 use crate::store::{Store, read_repository_policy_generation};
 use antiburn_cloud_capture::{Candidate, CaptureSourceKind, TransportError};
 use antiburn_cloud_sync::{
-    policy::{PolicyOwner, PolicyStore},
+    policy::{PolicyOwner, PolicyStore, route_path_is_under, route_paths_equal},
     queue::{Delivery, LiveOriginProof, Queue, Service},
     runtime::CaptureObservations,
     transport::{Authority, Operation, RequestAuthorization, RequestFence},
@@ -152,52 +151,41 @@ impl Authority for DesktopAuthority {
     }
 
     fn observe_capture(&self, delivery: &Delivery, candidate: &Candidate) -> CaptureObservations {
-        #[cfg(unix)]
-        {
-            let mut observed = CaptureObservations::default();
-            match checkout_section(candidate, |cwd| {
-                let (root, source) = approved_checkout(&self.0, delivery, cwd)?;
-                Ok((root, source.local_generation, source.ignored_paths))
-            }) {
-                Ok(section) => {
-                    observed
-                        .sections
-                        .insert("antiburn.git-checkout".into(), section);
-                }
-                Err(CheckoutError::Retry) => observed.retry_checkout = true,
-                Err(CheckoutError::Absent) => {}
+        let mut observed = CaptureObservations::default();
+        match checkout_section(candidate, |cwd| {
+            let (root, source) = approved_checkout(&self.0, delivery, cwd)?;
+            Ok((root, source.local_generation, source.ignored_paths))
+        }) {
+            Ok(section) => {
+                observed
+                    .sections
+                    .insert("antiburn.git-checkout".into(), section);
             }
-            if delivery.selected_title_fingerprint().is_some()
-                && self.check_source(delivery).is_ok()
+            Err(CheckoutError::Retry) => observed.retry_checkout = true,
+            Err(CheckoutError::Absent) => {}
+        }
+        if delivery.selected_title_fingerprint().is_some() && self.check_source(delivery).is_ok() {
+            let controller = self.0.state::<Controller>();
+            let generation = controller.account_generation.load(Ordering::Acquire);
+            let current = || controller.account_generation.load(Ordering::Acquire) == generation;
+            let owner = owner(delivery);
+            let codex_title_home = saved_title_home(&self.0, &owner, delivery);
+            if let Some(section) = super::source_scan::observe_title(
+                &self.0,
+                &owner,
+                &delivery.locator,
+                candidate,
+                || codex_title_home.as_ref(),
+                &antiburn_cloud_capture::Limits::default(),
+                &current,
+            ) && self.check_source(delivery).is_ok()
             {
-                let controller = self.0.state::<Controller>();
-                let generation = controller.account_generation.load(Ordering::Acquire);
-                let current =
-                    || controller.account_generation.load(Ordering::Acquire) == generation;
-                let owner = owner(delivery);
-                let codex_title_home = saved_title_home(&self.0, &owner, delivery);
-                if let Some(section) = super::source_scan::observe_title(
-                    &self.0,
-                    &owner,
-                    &delivery.locator,
-                    candidate,
-                    || codex_title_home.as_ref(),
-                    &antiburn_cloud_capture::Limits::default(),
-                    &current,
-                ) && self.check_source(delivery).is_ok()
-                {
-                    observed
-                        .sections
-                        .insert(antiburn_cloud_capture::title::SECTION_KEY.into(), section);
-                }
+                observed
+                    .sections
+                    .insert(antiburn_cloud_capture::title::SECTION_KEY.into(), section);
             }
-            observed
         }
-        #[cfg(not(unix))]
-        {
-            let _ = (delivery, candidate);
-            CaptureObservations::default()
-        }
+        observed
     }
 
     async fn authorize(
@@ -287,7 +275,6 @@ impl Authority for DesktopAuthority {
     }
 }
 
-#[cfg(unix)]
 fn saved_title_home(
     app: &AppHandle,
     owner: &PolicyOwner,
@@ -341,7 +328,6 @@ fn owner(delivery: &Delivery) -> PolicyOwner {
 /// Only owned directories can nominate a checkout. The v1 section has room
 /// for one snapshot. Try distinct roots in recorded path order until one
 /// survives both the Git snapshot check and the live permission check.
-#[cfg(unix)]
 fn checkout_section<'a>(
     candidate: &Candidate,
     approve: impl Fn(&Path) -> Result<(&'a Path, u64, std::collections::HashSet<String>), CheckoutError>,
@@ -381,7 +367,6 @@ fn checkout_section<'a>(
 /// Use the saved physical checkout boundary only if this delivery has a live
 /// folder approval that covers it. Approval for a subfolder alone grants no
 /// checkout observation.
-#[cfg(unix)]
 fn approved_checkout<'a>(
     app: &AppHandle,
     delivery: &'a Delivery,
@@ -393,7 +378,7 @@ fn approved_checkout<'a>(
     let root = delivery
         .folder_proofs
         .iter()
-        .filter(|proof| proof.checkout_root && cwd.starts_with(&proof.path))
+        .filter(|proof| proof.checkout_root && route_path_is_under(cwd, &proof.path))
         .max_by_key(|proof| proof.path.components().count())
         .ok_or(Absent)?;
     if !upload_allowed(app, delivery).map_err(|_| Retry)? {
@@ -424,7 +409,7 @@ fn approved_checkout<'a>(
             && approval.workspace.membership_generation == delivery.membership_generation
             && approval.source_scope == delivery.locator.source_scope_id
             && saved.folders.get(folder_id).is_some_and(|folder| {
-                folder.path == root.path
+                route_paths_equal(&folder.path, &root.path)
                     && folder
                         .directory_id
                         .as_ref()
@@ -460,7 +445,6 @@ fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, Transpor
 
 struct SourceProofs {
     local_generation: u64,
-    #[cfg(unix)]
     ignored_paths: std::collections::HashSet<String>,
     cwd: bool,
     live_origins: Vec<LiveOriginProof>,
@@ -558,7 +542,6 @@ fn current_source(
     };
     let proofs = SourceProofs {
         local_generation: local.generation,
-        #[cfg(unix)]
         ignored_paths: local.ignored_paths,
         cwd,
         live_origins,

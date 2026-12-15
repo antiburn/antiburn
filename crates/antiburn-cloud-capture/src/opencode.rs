@@ -64,7 +64,6 @@ pub(crate) struct OpenCodeSource {
 
 impl OpenCodeSource {
     /// Return the database identity admitted by the bounded discovery reader.
-    #[cfg(unix)]
     pub(crate) fn store_identity(&self, path: &Path) -> Result<(u64, u64)> {
         if self.source_path() != path {
             return Err(Error::IdentityMismatch);

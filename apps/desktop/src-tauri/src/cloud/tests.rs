@@ -2614,7 +2614,7 @@ fn release_access_update_requests_current_and_required_actions_without_changing_
             true,
         ),
         ("members:read future:read", true),
-        ("sessions:list sessions:read members:read", cfg!(unix)),
+        ("sessions:list sessions:read members:read", true),
         (
             "sessions:read members:read sessions:list capture:write future:read",
             false,

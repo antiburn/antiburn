@@ -58,6 +58,71 @@ test("both release branches and the CI build include Cloud", () => {
   }
 });
 
+test("Windows release signing requires the Desktop and CLI checks from CI", () => {
+  const ci = readWorkflow("ci.yml").jobs;
+  const gate = workflow.jobs["windows-cloud"];
+  assert.ok(workflow.jobs.build.needs.includes("windows-cloud"));
+  assert.equal(gate.needs, "verify");
+  assert.equal(gate.environment, undefined);
+  assert.deepEqual(gate.permissions ?? workflow.permissions, {
+    contents: "read",
+  });
+  assert.deepEqual(gate.strategy.matrix.os, [
+    "windows-latest",
+    "windows-11-arm",
+  ]);
+  assert.equal(gate["runs-on"], "${{ matrix.os }}");
+
+  for (const [command, condition] of [
+    [
+      "reviewed_desktop_folder_reaches_provider_receipts",
+      "matrix.part.name == 'shell'",
+    ],
+    [
+      "bash scripts/test-windows-device-reads.sh",
+      "runner.os == 'Windows' && matrix.part.name == 'shell'",
+    ],
+  ]) {
+    const check = gate.steps.find((step) => step.run?.includes(command));
+    assert.equal(check.if, undefined);
+    if (check["working-directory"]) {
+      assert.equal(check["working-directory"], "apps/desktop/src-tauri");
+      assert.match(check.run, /^cargo nextest run --locked --features cloud /);
+      assert.ok(check.run.includes("--no-tests=fail"));
+    }
+    const regular = ci["desktop-backend"].steps.find(
+      (step) => step.run === check.run,
+    );
+    assert.deepEqual(regular, { ...check, if: condition });
+  }
+});
+
+test("the device read test uses the Cloud CLI built in this job", () => {
+  const result = spawnSync(
+    "bash",
+    [
+      "-c",
+      `cargo() { echo "\${ANTIBURN_TEST_CLI:-} $*"; }
+       source scripts/test-windows-device-reads.sh`,
+    ],
+    {
+      cwd: new URL("../", import.meta.url),
+      encoding: "utf8",
+      env: { ...process.env, CARGO_TARGET_DIR: "D:/test build" },
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const [build, run] = result.stdout.trim().split("\n");
+  assert.match(build, /^build .*apps\/cli\/Cargo.toml .*--features cloud/);
+  assert.ok(run.startsWith("D:/test build/debug/antiburn.exe nextest run "));
+  assert.match(run, /apps\/desktop\/src-tauri\/Cargo.toml .*--features cloud/);
+  assert.match(run, /--no-tests=fail --run-ignored only/);
+  assert.match(
+    run,
+    /test\(=cloud::.*::cli_search_uses_only_the_requested_child_and_fails_closed_on_bad_echo\)/,
+  );
+});
+
 test("every installer and updater checks the CLI against the pre-bundle seal", () => {
   const steps = workflow.jobs.build.steps;
   const seal = steps.findIndex(({ run }) =>
@@ -137,6 +202,7 @@ test("manual builds use the complete desktop matrix", () => {
   for (const job of [
     workflow.jobs.verify,
     workflow.jobs.sbom,
+    workflow.jobs["windows-cloud"],
     workflow.jobs.build,
   ]) {
     const preparation = job.steps.find(

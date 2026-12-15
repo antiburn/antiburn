@@ -23,7 +23,7 @@ pub type CodexHeaderPolicy = fn(&Path, &str, &str) -> Result<()>;
 /// The path must name an absolute `rollout-*.jsonl` file without symlink
 /// components. This does not scan a tree, use other files, or grant project
 /// permission. Scope and admit the result before capture. Run on a bounded
-/// blocking worker. Non-Unix systems return [`Error::UnsupportedPlatform`].
+/// blocking worker. Windows requires a fixed local drive.
 pub fn reopen_codex(rollout: &Path, native_session_id: &str, limits: &Limits) -> Result<Candidate> {
     reopen(rollout, native_session_id, limits, None)
 }
