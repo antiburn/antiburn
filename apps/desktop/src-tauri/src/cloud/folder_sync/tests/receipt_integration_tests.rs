@@ -330,7 +330,7 @@ async fn reviewed_desktop_folder_reaches_provider_receipts() {
 
 async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     let temp = tempfile::tempdir().unwrap();
-    let root = crate::cloud::file_sources::provider_test_path(temp.path());
+    let root = crate::cloud::tests::desktop_profile(&temp);
     let project = root.join("empty-project");
     fs::create_dir(&project).unwrap();
     let git = project.join(".git");

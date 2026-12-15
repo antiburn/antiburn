@@ -6,9 +6,10 @@ const ID: &str = "12345678-1234-4234-8234-123456789abc";
 
 async fn fixture() -> (tempfile::TempDir, Store, auth::Session) {
     let directory = tempfile::tempdir().unwrap();
-    let store = Store::open(directory.path()).unwrap();
+    let profile = crate::cloud::tests::desktop_profile(&directory);
+    let store = Store::open(&profile).unwrap();
     store.initialize_cloud_setup().unwrap();
-    Queue::open_desktop(crate::store::database_path(directory.path()))
+    Queue::open_desktop(crate::store::database_path(&profile))
         .await
         .unwrap();
     (directory, store, session())
@@ -226,7 +227,7 @@ async fn retained_receipt_needs_the_same_indexed_source_snapshot_and_service() {
 
 #[tokio::test]
 async fn team_timeout_preserves_last_verified_proof_but_denial_survives_a_failed_write() {
-    let (directory, store, account) = fixture().await;
+    let (_directory, store, account) = fixture().await;
     let row = row(&store, "claude-code", "/tmp/claude/session.jsonl", "file");
     let teams = TeamWorkspaces::from([("team".into(), Some("Design Studio".into()))]);
     let cache = Mutex::new(None);
@@ -242,7 +243,7 @@ async fn team_timeout_preserves_last_verified_proof_but_denial_survives_a_failed
     delivery(&store, &account, "team-capture", "team", "one");
     bind(&store, &account, &row, "one");
     accept(&store, "team-capture");
-    let reopen = Store::open(directory.path()).unwrap();
+    let reopen = Store::open(store.state_dir()).unwrap();
     let saved =
         classify_workspace_result(&reopen, &account, || None, Err(auth::Failure::Offline)).unwrap();
     let classify_row = |store: &Store, teams: &TeamAccess| {

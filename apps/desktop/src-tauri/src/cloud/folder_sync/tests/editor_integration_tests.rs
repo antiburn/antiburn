@@ -29,7 +29,7 @@ async fn codex_title_home_needs_a_scope_without_previous_approvals() {
         .await
         .unwrap()
         .unwrap();
-    let root = directory.path();
+    let root = crate::cloud::tests::desktop_profile(&directory);
     let database = root.join("sync.sqlite3");
     tokio::fs::File::create(&database).await.unwrap();
     let queue = open_queue(database).await.unwrap();
@@ -391,10 +391,11 @@ fn editor_notifies_account_when_a_check_loses_its_session() {
 #[tokio::test]
 async fn editor_revision_and_folder_approval_commit_together() {
     let directory = tempfile::tempdir().unwrap();
-    let folder = directory.path().join("empty");
+    let profile = crate::cloud::tests::desktop_profile(&directory);
+    let folder = profile.join("empty");
     tokio::fs::create_dir(&folder).await.unwrap();
-    let database = crate::store::database_path(directory.path());
-    let store = crate::store::Store::open(directory.path()).unwrap();
+    let database = crate::store::database_path(&profile);
+    let store = crate::store::Store::open(&profile).unwrap();
     store.initialize_cloud_setup().unwrap();
     store
         .update_cloud_draft("account", "personal", |_| {
@@ -420,7 +421,7 @@ async fn editor_revision_and_folder_approval_commit_together() {
     };
     let title_homes = BTreeMap::from([(
         "codex-store".to_owned(),
-        create_codex_title_home(directory.path().to_owned()).await,
+        create_codex_title_home(profile).await,
     )]);
     let review = |path| {
         let id = "folder".to_owned();

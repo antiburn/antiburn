@@ -609,17 +609,20 @@ fn windows_recorded_paths_share_one_drive_spelling() {
 #[test]
 fn windows_project_selection_matches_case_variants_and_checks_descendants() {
     let root = tempfile::tempdir().unwrap();
-    let approved = root.path().join("Repo");
+    // Expand Windows short directory names so only the project name's case varies.
+    let canonical = root.path().canonicalize().unwrap();
+    let recorded = crate::windows::normalized_drive_path(&canonical).unwrap();
+    let approved = canonical.join("Repo");
     std::fs::create_dir_all(approved.join("Child")).unwrap();
-    std::fs::create_dir(root.path().join("Repo-other")).unwrap();
-    let selection = ProjectSelection::new(vec![approved.canonicalize().unwrap()]).unwrap();
+    std::fs::create_dir(canonical.join("Repo-other")).unwrap();
+    let selection = ProjectSelection::new(vec![approved]).unwrap();
     for (path, matches) in [
         (r"repo", true),
         (r"repo\child", true),
         (r"repo\missing", false),
         (r"repo-other", false),
     ] {
-        let path = root.path().join(path);
+        let path = recorded.join(path);
         let evidence = ProjectEvidence::recorded(path.to_str().unwrap());
         assert_eq!(selection.matches(&evidence).unwrap(), matches, "{path:?}");
     }
