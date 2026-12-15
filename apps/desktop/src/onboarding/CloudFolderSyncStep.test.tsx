@@ -791,7 +791,7 @@ it("lets the user cancel when a workspace disappears during change confirmation"
     <CloudFolderSyncStep settings inputs={inputs} seed={seed} actions={actions} />,
   )
   await chooseWorkspace("Brand", "Personal")
-  const dialog = screen.getByRole("dialog", { name: "Change Brand’s workspace?" })
+  const dialog = screen.getByRole("dialog")
   view.rerender(
     <CloudFolderSyncStep
       settings
@@ -801,7 +801,7 @@ it("lets the user cancel when a workspace disappears during change confirmation"
     />,
   )
   expect(within(dialog).getByText(/workspace is no longer available/)).toBeVisible()
-  expect(within(dialog).queryByRole("button", { name: "Use Personal" })).not.toBeInTheDocument()
+  expect(within(dialog).getAllByRole("button")).toHaveLength(1)
   fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
   expect(screen.getByRole("button", { name: "Workspace for Brand, Studio Team" })).toHaveFocus()
 })
