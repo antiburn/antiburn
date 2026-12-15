@@ -41,10 +41,16 @@ const fields = [
   ["-fast", "_priority"],
   ["-ultrafast", "_ultrafast"],
 ];
-for (const id of Object.keys(models).sort()) {
-  if (!supported.test(id)) continue;
-  const entry = models[id];
-  const provider = id.startsWith("gpt") ? "openai" : "anthropic";
+for (const name of Object.keys(models).sort()) {
+  const entry = models[name];
+  const openaiTier =
+    entry.litellm_provider === "openai" &&
+    !name.includes("/") &&
+    entry.input_cost_per_token_priority != null;
+  const gemini = name === "gemini/gemini-2.5-pro";
+  if (!supported.test(name) && !openaiTier && !gemini) continue;
+  const id = gemini ? "gemini-2.5-pro" : name;
+  const provider = gemini ? "google" : entry.litellm_provider;
   for (const [mode, suffix] of fields) {
     if (provider !== "openai" && suffix) continue;
     for (const threshold of [0, 200, 272]) {
@@ -77,6 +83,8 @@ const data = {
     "claude-opus-4.6": "claude-opus-4-6",
     "claude-sonnet-4.6": "claude-sonnet-4-6",
     "claude-opus-5.5": "claude-opus-5-5",
+    "claude-sonnet-5.5": "claude-sonnet-5-5",
+    "claude-haiku-4.5": "claude-haiku-4-5",
   },
   modes: {
     standard: "standard",
