@@ -436,6 +436,14 @@ impl CaptureManifest {
     /// not compression details or the physical metadata stream descriptor.
     /// Computing this hash does not verify the descriptors against saved bytes.
     pub fn calculate_source_fingerprint(&self) -> Result<String> {
+        Self::fingerprint(self.version, &self.metadata_fingerprint, &self.streams)
+    }
+
+    pub(crate) fn fingerprint(
+        version: u32,
+        metadata_fingerprint: &str,
+        streams: &[CapturedStream],
+    ) -> Result<String> {
         #[derive(Serialize)]
         struct Source<'a> {
             version: u32,
@@ -451,10 +459,9 @@ impl CaptureManifest {
             expanded_sha256: &'a str,
         }
         let source = Source {
-            version: self.version,
-            metadata_fingerprint: &self.metadata_fingerprint,
-            streams: self
-                .streams
+            version,
+            metadata_fingerprint,
+            streams: streams
                 .iter()
                 .filter(|stream| stream.role != "capture_metadata")
                 .map(|stream| Stream {

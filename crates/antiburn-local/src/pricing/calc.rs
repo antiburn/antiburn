@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::pricing::model::{Cost, ModelPricing, ModelTokens};
-use crate::pricing::table::lookup_pricing;
+use crate::pricing::rates::resolve;
 
 /// The calculated cost and model IDs that have no price.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -19,14 +19,29 @@ pub fn calculate_cache_write_cost(tokens: &ModelTokens, pricing: &ModelPricing) 
         .min(tokens.cache_creation_tokens);
     let default_tokens = tokens.cache_creation_tokens - one_hour_tokens;
 
-    default_tokens as f64 * pricing.cache_write_cost_per_token
-        + one_hour_tokens as f64 * pricing.input_cost_per_token * 2.0
+    charge(default_tokens, pricing.cache_write_cost_per_token)
+        + charge(one_hour_tokens, pricing.input_cost_per_token * 2.0)
+}
+
+fn charge(count: u64, usd_per_token: f64) -> f64 {
+    let pico = (usd_per_token * 1e12).round() as u64;
+    (u128::from(count) * u128::from(pico)) as f64 / 1e12
 }
 
 /// Calculate the total estimated cost from a per-model token breakdown.
 pub fn calculate_cost(
     breakdown: &HashMap<String, ModelTokens>,
     pricing_map: &HashMap<String, ModelPricing>,
+) -> CostResult {
+    price_models(breakdown, pricing_map, false)
+}
+
+/// Outlier checks need exact model matches. Only a session estimate can
+/// substitute a comparison rate for an unknown model.
+pub(crate) fn price_models(
+    breakdown: &HashMap<String, ModelTokens>,
+    pricing_map: &HashMap<String, ModelPricing>,
+    estimate: bool,
 ) -> CostResult {
     let mut cost = Cost::default();
     let mut unpriced_models = Vec::new();
@@ -35,15 +50,15 @@ pub fn calculate_cost(
 
     for model_id in model_ids {
         let tokens = &breakdown[model_id];
-        let Some(pricing) = lookup_pricing(model_id, pricing_map) else {
+        let Some(pricing) = resolve(model_id, pricing_map, estimate) else {
             unpriced_models.push(model_id.clone());
             continue;
         };
 
-        let input = tokens.input_tokens as f64 * pricing.input_cost_per_token;
-        let output = tokens.output_tokens as f64 * pricing.output_cost_per_token;
-        let cache_read = tokens.cache_read_tokens as f64 * pricing.cache_read_cost_per_token;
-        let cache_write = calculate_cache_write_cost(tokens, pricing);
+        let input = charge(tokens.input_tokens, pricing.input_cost_per_token);
+        let output = charge(tokens.output_tokens, pricing.output_cost_per_token);
+        let cache_read = charge(tokens.cache_read_tokens, pricing.cache_read_cost_per_token);
+        let cache_write = calculate_cache_write_cost(tokens, &pricing);
 
         cost.input_usd += input;
         cost.output_usd += output;

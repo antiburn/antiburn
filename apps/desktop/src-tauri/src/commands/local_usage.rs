@@ -156,8 +156,10 @@ pub(crate) fn provider_priced_models(
     }
     let mut by_provider: HashMap<&'static str, HashMap<String, ModelTokens>> = HashMap::new();
     for (key, tokens) in &pricing {
-        let provider = provider_for_model.get(key.as_str()).copied().or_else(|| {
-            key.strip_suffix("-fast")
+        let id = key.split('@').next().unwrap_or_default();
+        let provider = provider_for_model.get(id).copied().or_else(|| {
+            id.strip_suffix("-fast")
+                .or_else(|| id.strip_suffix("-ultrafast"))
                 .and_then(|base| provider_for_model.get(base).copied())
         });
         if let Some(provider) = provider {

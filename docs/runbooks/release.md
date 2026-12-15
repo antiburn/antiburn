@@ -76,7 +76,8 @@ replaced by a personal access token in the build and signing workflows. The
 separate Homebrew publication workflow uses a tap-only PAT for its
 cross-repository write; see [Homebrew publication](#homebrew-publication).
 
-The workflow compiles official desktop builds with `distribution,analytics`.
+The workflow compiles Desktop with `distribution,analytics,cloud` and the
+bundled CLI with `cloud` on every target. The local Cargo defaults omit Cloud.
 Keep both analytics secrets unset until the privacy policy is ready. A missing
 or invalid endpoint or operator leaves analytics unavailable.
 
@@ -424,8 +425,9 @@ tag only after the commit is on `main`.
 2. **trusted-main-ci** — waits for and verifies the successful main push run for
    this exact tag SHA. It never substitutes a PR run and never re-runs the
    matrix.
-3. **sbom** — CycloneDX inventories of the Rust tree (all targets) and of the
-   frontend's production dependencies. No credentials are in scope for this job.
+3. **sbom** produces separate CycloneDX inventories for Desktop and the CLI
+   with the release features on all targets, plus the frontend's production
+   dependencies. This job has no signing credentials.
 4. **build** — six jobs (macOS ARM64, macOS x64, Windows x64, Windows ARM64,
    Linux x64, Linux ARM64), each
    restoring the dependency cache prepared by main and then entering the
@@ -435,8 +437,9 @@ tag only after the commit is on `main`.
    cache after doing so.
 5. **dependency-checks** and **installer-tests** — run in parallel with the
    builds and have no signing credentials. `dependency-checks` runs
-   `cargo deny` bans, licenses, and advisories for the current engine and desktop
-   workspaces, then `pnpm notices:check`. Main CI checks
+   `cargo deny` bans, licenses, and advisories for the engine, Cloud libraries,
+   Desktop and CLI, then `pnpm notices:check`. Both checks include the release
+   features. Main CI checks
    advisories nightly and when a `Cargo.lock` changes. A new advisory needs
    no code change, so the release checks them again. `installer-tests` tests and
    lints `install.sh`, `install.ps1`, and the Windows signing scripts.
@@ -484,6 +487,17 @@ work, but it does not replace these signed-artifact checks.
       buys); on Windows, note whether SmartScreen warns.
       Check both Windows architectures, including an ARM64 install from
       Windows PowerShell 5.1 and an emulated x64 PowerShell 7 session.
+- [ ] **Cloud sync requires approval.** On all six targets, use disposable
+      profiles and synthetic sessions. Test a clean install and an upgrade
+      with local sessions. Confirm that Sessions works offline and the
+      installed CLI accepts `workspaces --help`. Reconnect, open
+      **Settings > Sessions**, select **Sign in with GitHub** and approve
+      the device in the browser. Check for session uploads before and after
+      sign-in. Expect none. On Windows, confirm that capture stays unavailable.
+      On macOS and Linux, choose a folder and
+      workspace, confirm sync and check that an unrelated folder stays local.
+      Upgrade a signed-in profile and verify that the folder destinations
+      and paused or active state persist. See [CLI acceptance](../cli-installation.md#repeatable-acceptance-runsheet).
 - [ ] **Windows publisher and timestamps verify.** Dot-source
       `scripts/windows-signing.ps1` and call `Assert-WindowsSignature -FilePath`
       for the downloaded installer, installed `antiburn.exe`, and installed

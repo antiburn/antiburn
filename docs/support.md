@@ -199,16 +199,16 @@ empty chart that looks like an idle session.
 
 ## Cost estimates
 
-Costs are computed on this device from the latest valid models.dev snapshot, against
-the tokens a transcript recorded. They are **API-equivalent estimates**, not a bill:
+Antiburn calculates **API-equivalent estimates** on this device. See the
+[rates and calculation examples](pricing.md). These estimates are not a bill:
 
 - prices refresh at startup and hourly while the app runs; the snapshot date is
   shown in Settings → About;
 - a model uses its creator's price; when the creator no longer lists it, as with a
   retired model, it uses the price its resellers agree on: all of them, or more
   than half and at least three, where prices within 5% count as the same;
-- a model with no price in the catalog produces no figure rather than a wrong zero,
-  and the provider's total is then labelled as a floor;
+- session estimates use bundled rates offline and a comparison rate for unknown
+  model names. Provider totals exclude unknown prices and show a floor;
 - work done on another machine is not counted, because antiburn cannot see it.
 
 Provider Usage shows what was _spent_ on this machine. It never shows a percentage,
@@ -271,8 +271,9 @@ them into its own local store, but it never modifies or deletes the source files
 antiburn removes its saved sessions and analysis more than 30 days past their
 last activity. This starts on the first launch after updating. If the original
 transcript is already gone, this can remove the only saved history of a session.
-Settings → Sessions explains the local limit and links to the
-[Antiburn Cloud waitlist](https://antiburn.com/cloud/) for planned unlimited session history.
+**Settings > Sessions** explains the local limit. Official releases include
+Cloud sign-in. On macOS and Linux, you can [approve folders for sync](cloud/onboarding.md#choose-folders).
+Windows does not support Desktop capture or CLI Cloud reads.
 
 **The local store gives unused space back.** Removed data leaves free space inside the
 database file. About 10 minutes after launch, and then once a day, antiburn compacts

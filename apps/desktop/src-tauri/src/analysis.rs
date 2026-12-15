@@ -595,7 +595,7 @@ fn sum_billable_tokens(breakdown: &HashMap<String, ModelTokens>) -> BillableToke
 pub const MISSING_FINGERPRINT: &str = "-";
 
 /// This version invalidates cached values when the analysis cache contract changes.
-const ANALYSIS_FINGERPRINT_VERSION: u8 = 2;
+const ANALYSIS_FINGERPRINT_VERSION: u8 = 3;
 
 /// `mtime:size` of a transcript file, or [`MISSING_FINGERPRINT`].
 pub fn fingerprint_of(source: &SessionSource) -> String {
@@ -2874,7 +2874,13 @@ fn assemble_session_analysis(input: AssembledMetrics) -> SessionAnalysis {
             model_runs,
         }) => (
             model_breakdown.into_iter().collect(),
-            pricing_breakdown.into_iter().collect(),
+            // Rows only carry measured counters and response timestamps. The
+            // accumulator also has request times and estimates for gaps.
+            if accumulator_pricing_breakdown.is_empty() {
+                pricing_breakdown.into_iter().collect()
+            } else {
+                accumulator_pricing_breakdown
+            },
             model_runs,
         ),
         None => (

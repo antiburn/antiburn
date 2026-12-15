@@ -111,8 +111,11 @@ A digest proves a byte binding, not the truth of a claim.
 ## Desktop Git checkout
 
 Desktop can add the optional `antiburn.git-checkout` section just before a new
-capture. It uses the first admitted recorded working directory in path order
-and checks that it is still a local directory without aliases. The checkout
+capture. It checks admitted, source-owned working directories in path order.
+Directories in the same checkout share one lookup. A linked worktree has its
+own root. Version 1 carries the first verified snapshot. If a directory has
+no eligible checkout, Desktop tries the next root. Folder approval alone
+cannot associate a repository with a session. The checkout
 root must have a live folder approval for this delivery. A repository-origin
 approval can still qualify an inherited worktree for upload, but it does not
 qualify that worktree for this section.
@@ -309,7 +312,7 @@ timestamp and exact bytes. Freeze all metadata, observation boundaries, native
 bytes, and compressed bodies for a pending retry. New metadata must not replace
 that saved capture.
 
-Desktop reads Git only when it is ready to start a capture. A Git-only change
+Desktop reads the commit only when it is ready to start a capture. A Git-only change
 does not trigger an automatic recapture. Upload retries reuse the saved Git
 section and its original observation time. An earlier attempt that stopped
 before saving capture bytes has no Git section to reuse.

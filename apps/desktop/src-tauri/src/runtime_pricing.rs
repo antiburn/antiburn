@@ -16,10 +16,10 @@ use tauri::{AppHandle, Manager};
 use tokio::sync::Notify;
 
 const CACHE_FILE: &str = "model-pricing.json";
-// Version 2 adds the reseller majority rule. A version 1 cache still loads,
-// but drops its ETag, so the next refresh downloads and rebuilds the table.
+// The file layout is shared with the CLI. Reject older derived rates before
+// installing a snapshot or reusing its ETag.
 const CACHE_SCHEMA: u32 = 2;
-const LEGACY_CACHE_SCHEMA: u32 = 1;
+const RATE_SCHEMA: u32 = 1;
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MODELS: usize = 50_000;
 const MAX_MODEL_ID_BYTES: usize = 512;
@@ -78,7 +78,7 @@ struct ModelsDevMode {
     cost: Option<ModelsDevCost>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 struct ModelsDevCost {
     input: Option<f64>,
     output: Option<f64>,
@@ -86,11 +86,30 @@ struct ModelsDevCost {
     cache_read: Option<f64>,
     #[serde(default)]
     cache_write: Option<f64>,
+    #[serde(default)]
+    tiers: Vec<ContextRate>,
+    context_over_200k: Option<Box<ModelsDevCost>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ContextRate {
+    tier: Tier,
+    #[serde(flatten)]
+    cost: ModelsDevCost,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Tier {
+    #[serde(rename = "type")]
+    kind: String,
+    size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PricingSnapshot {
     schema: u32,
+    #[serde(default)]
+    rate_schema: u32,
     source: String,
     version: String,
     fetched_at: String,
@@ -114,7 +133,7 @@ impl PricingState {
     pub fn load(data_dir: &Path) -> Self {
         let state = Self {
             cache_path: data_dir.join(CACHE_FILE),
-            version: RwLock::new("unavailable".to_string()),
+            version: RwLock::new("bundled-v1".to_string()),
             etag: Mutex::new(None),
             ready: AtomicBool::new(false),
             ready_notify: Notify::new(),
@@ -124,7 +143,7 @@ impl PricingState {
 
         match read_snapshot(&state.cache_path) {
             Ok(Some(snapshot)) => {
-                let etag = reusable_etag(&snapshot);
+                let etag = snapshot.etag;
                 antiburn_local::analysis::install_runtime_pricing(snapshot.models);
                 *state
                     .version
@@ -180,7 +199,8 @@ impl PricingState {
     }
 }
 
-/// Wait until a cache loads or the first network attempt completes.
+/// Wait for a valid cache or the first refresh attempt. If the attempt
+/// fails, analysis continues with the bundled rates.
 pub async fn wait_until_ready(app: &AppHandle) {
     let state = app.state::<PricingState>();
     loop {
@@ -352,25 +372,44 @@ fn snapshot_from_catalog(
             {
                 version = last_updated.to_string();
             }
-            if let Some(pricing) = model.cost.as_ref().and_then(convert_cost) {
-                add_candidate(
-                    &mut models,
-                    &mut bare_candidates,
-                    &provider_id,
-                    &model_id,
-                    pricing,
-                );
-            }
-            if let Some(experimental) = model.experimental {
-                for (mode, mode_data) in experimental.modes {
-                    if let Some(pricing) = mode_data.cost.as_ref().and_then(convert_cost) {
+            let mut add = |id: &str, cost: &ModelsDevCost| {
+                let Some(base) = convert_cost(cost) else {
+                    return;
+                };
+                add_candidate(&mut models, &mut bare_candidates, &provider_id, id, base);
+                let mut add_band = |size: u64, cost: &ModelsDevCost| {
+                    if size > 0
+                        && let Some(price) = convert_cost(cost)
+                    {
                         add_candidate(
                             &mut models,
                             &mut bare_candidates,
                             &provider_id,
-                            &format!("{model_id}-{mode}"),
-                            pricing,
+                            &format!("{id}@{size}"),
+                            price,
                         );
+                    }
+                };
+                if cost.tiers.is_empty()
+                    && let Some(legacy) = &cost.context_over_200k
+                {
+                    add_band(200_000, legacy);
+                }
+                for band in &cost.tiers {
+                    if band.tier.kind == "context"
+                        && let Some(size) = band.tier.size
+                    {
+                        add_band(size, &band.cost);
+                    }
+                }
+            };
+            if let Some(cost) = &model.cost {
+                add(&model_id, cost);
+            }
+            if let Some(experimental) = model.experimental {
+                for (mode, mode_data) in experimental.modes {
+                    if let Some(cost) = &mode_data.cost {
+                        add(&format!("{model_id}-{mode}"), cost);
                     }
                 }
             }
@@ -395,6 +434,7 @@ fn snapshot_from_catalog(
 
     Ok(PricingSnapshot {
         schema: CACHE_SCHEMA,
+        rate_schema: RATE_SCHEMA,
         source: "models.dev".to_string(),
         version,
         fetched_at: antiburn_local::paths::state_files::now_rfc3339(),
@@ -494,7 +534,7 @@ fn convert_cost(cost: &ModelsDevCost) -> Option<ModelPricing> {
         input,
         output,
         cost.cache_read.unwrap_or(input),
-        cost.cache_write.unwrap_or(0.0),
+        cost.cache_write.unwrap_or(input),
     ];
     if values
         .iter()
@@ -529,16 +569,9 @@ fn read_snapshot(path: &Path) -> Result<Option<PricingSnapshot>> {
     Ok(Some(snapshot))
 }
 
-/// The ETag the next refresh may send for a cached snapshot. A legacy
-/// snapshot has none, so the next refresh downloads and rebuilds the table.
-fn reusable_etag(snapshot: &PricingSnapshot) -> Option<String> {
-    (snapshot.schema == CACHE_SCHEMA)
-        .then(|| snapshot.etag.clone())
-        .flatten()
-}
-
 fn validate_snapshot(snapshot: &PricingSnapshot) -> Result<()> {
-    if !matches!(snapshot.schema, CACHE_SCHEMA | LEGACY_CACHE_SCHEMA)
+    if snapshot.schema != CACHE_SCHEMA
+        || snapshot.rate_schema != RATE_SCHEMA
         || snapshot.source != "models.dev"
     {
         bail!("unsupported pricing cache format");
@@ -594,6 +627,7 @@ mod tests {
             output: Some(output),
             cache_read: Some(input / 10.0),
             cache_write: None,
+            ..Default::default()
         }
     }
 
@@ -679,6 +713,7 @@ mod tests {
                             output: Some(50.0),
                             cache_read: Some(1.0),
                             cache_write: Some(12.5),
+                            ..Default::default()
                         }),
                         experimental: Some(ModelsDevExperimental {
                             modes: BTreeMap::from([(
@@ -689,6 +724,7 @@ mod tests {
                                         output: Some(100.0),
                                         cache_read: Some(2.0),
                                         cache_write: Some(25.0),
+                                        ..Default::default()
                                     }),
                                 },
                             )]),
@@ -768,6 +804,7 @@ mod tests {
                 output: Some(output),
                 cache_read: Some(cache_read),
                 cache_write: None,
+                ..Default::default()
             })
             .unwrap()
         };
@@ -856,9 +893,10 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_cache_still_validates_but_drops_its_etag() {
+    fn stale_rate_schemas_cannot_override_bundled_prices_offline() {
         let mut snapshot = PricingSnapshot {
-            schema: LEGACY_CACHE_SCHEMA,
+            schema: 1,
+            rate_schema: 0,
             source: "models.dev".to_string(),
             version: "2026-10-06".to_string(),
             fetched_at: "2026-10-06T00:00:00Z".to_string(),
@@ -868,14 +906,11 @@ mod tests {
                 convert_cost(&cost(1.0, 2.0)).unwrap(),
             )]),
         };
-        assert!(
-            validate_snapshot(&snapshot).is_ok(),
-            "the legacy prices still load"
-        );
-        assert_eq!(reusable_etag(&snapshot), None);
-
+        assert!(validate_snapshot(&snapshot).is_err());
         snapshot.schema = CACHE_SCHEMA;
-        assert_eq!(reusable_etag(&snapshot), Some("old".to_string()));
+        assert!(validate_snapshot(&snapshot).is_err());
+        snapshot.rate_schema = RATE_SCHEMA;
+        assert!(validate_snapshot(&snapshot).is_ok());
         snapshot.schema = CACHE_SCHEMA + 1;
         assert!(validate_snapshot(&snapshot).is_err());
     }
@@ -889,8 +924,25 @@ mod tests {
                 output: None,
                 cache_read: None,
                 cache_write: None,
+                ..Default::default()
             })
             .is_none()
         );
+    }
+
+    #[test]
+    fn explicit_context_threshold_supersedes_legacy_band() {
+        let catalog = serde_json::from_str(
+            r#"{"openai":{"models":{"sample":{
+            "last_updated":"2026-11-17","cost":{"input":2,"output":10,
+            "context_over_200k":{"input":4,"output":15},
+            "tiers":[{"tier":{"type":"context","size":272000},"input":4,"output":15}]}
+        }}}}"#,
+        )
+        .unwrap();
+        let snapshot = snapshot_from_catalog(catalog, None).unwrap();
+        assert_eq!(snapshot.models["sample@272000"].input_cost_per_token, 4e-6);
+        assert!(!snapshot.models.contains_key("sample@200000"));
+        assert_eq!(snapshot.models["sample"].cache_write_cost_per_token, 2e-6);
     }
 }

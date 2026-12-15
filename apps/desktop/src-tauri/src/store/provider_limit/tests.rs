@@ -1827,7 +1827,7 @@ fn quota_turn_limit_rejects_a_truncated_result_even_inside_one_bucket() {
 }
 
 #[test]
-fn timed_quota_costs_keep_one_hour_cache_prices_and_do_not_invent_unknown_fast_prices() {
+fn timed_quota_costs_keep_one_hour_cache_prices_and_default_fast_premiums() {
     let store = memory_store();
     let key = insert_session(&store, "timed-pricing");
     observe_account(&store, &account('a'));
@@ -1852,8 +1852,11 @@ fn timed_quota_costs_keep_one_hour_cache_prices_and_do_not_invent_unknown_fast_p
                     .input_cost_per_token
                 * 2.0
         } else {
-            assert!(lookup_turn_pricing(MODEL, Some("fast")).is_none());
-            0.0
+            100_000.0
+                * lookup_turn_pricing(MODEL, None)
+                    .unwrap()
+                    .input_cost_per_token
+                * 2.0
         };
         assert!((usd - expected).abs() < 1e-9);
     }

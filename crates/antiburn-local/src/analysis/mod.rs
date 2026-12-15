@@ -358,7 +358,8 @@ pub const ANALYZER_REVISION: i64 = 25;
 // catalogued, or inferred. Stored analyses must rerun to populate it.
 // +1 for per-bucket estimated cost (Bucket::cost). Stored analyses must rerun to populate it.
 // Native accounting keeps producer-calculated cost separate from catalog pricing.
-pub const METRICS_SCHEMA_REVISION: i64 = 10;
+// Pricing keys retain the request's context band and dated premium.
+pub const METRICS_SCHEMA_REVISION: i64 = 11;
 // +1 for `RepeatedContext` (`evidence::CacheEvidence::repeated_context`).
 // +1 more for `RepeatedContext::paid_tokens` (part F).
 // +1 more for `SourceCapabilities::linear_record_order`.
@@ -418,7 +419,8 @@ pub const COVERAGE_SCHEMA_REVISION: i64 = 6;
 // Native accounting and tool outcomes change retained postcard state.
 // Requester and operation facts change retained adapter state.
 // Public evidence and Codex task intervals add JSON-backed retained state.
-pub const RESUME_SNAPSHOT_REVISION: i64 = 25;
+// Request rates, character weights and Codex counter baselines change the snapshot.
+pub const RESUME_SNAPSHOT_REVISION: i64 = 26;
 
 /// Normalize and analyze a batch of live sessions into one averaged summary.
 ///

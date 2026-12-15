@@ -1,5 +1,88 @@
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn only_owned_cwds_can_supply_checkout_metadata() {
+    use antiburn_cloud_capture::{Limits, ProjectSelection, discover_claude};
+    use std::{cell::Cell, fs};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let unborn = root.join("a-unborn");
+    let fork = root.join("b-fork");
+    let unrelated = root.join("c-unrelated");
+    let provider = root.join("provider");
+    fs::create_dir(&provider).unwrap();
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    for (path, owner) in [
+        (&unborn, "first-owner"),
+        (&fork, "fork-owner"),
+        (&unrelated, "other-owner"),
+    ] {
+        let git = path.join(".git");
+        fs::create_dir_all(git.join("refs")).unwrap();
+        fs::create_dir(git.join("objects")).unwrap();
+        fs::write(git.join("HEAD"), format!("{commit}\n")).unwrap();
+        fs::write(git.join("config"), format!(
+            "[remote \"origin\"]\nurl = https://user:secret@github.com/{owner}/sample.git\n[remote \"upstream\"]\nurl = https://github.com/example/sample?token=private\n"
+        )).unwrap();
+    }
+    fs::write(unborn.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let nested = fork.join("src");
+    fs::create_dir(&nested).unwrap();
+    let mut transcript = String::new();
+    for (session, cwd) in [
+        ("selected", &unborn),
+        ("selected", &nested),
+        ("other", &unrelated),
+    ] {
+        let record = serde_json::json!({
+            "type":"user", "sessionId":session, "cwd":cwd,
+            "message":{"role":"user","content":"raw command output"}
+        });
+        transcript.push_str(&format!("{record}\n"));
+    }
+    fs::write(provider.join("selected.jsonl"), transcript).unwrap();
+    let limits = Limits::default();
+    let candidates = discover_claude(&provider, &limits).unwrap();
+    let selection =
+        ProjectSelection::new(vec![unborn.clone(), fork.clone(), unrelated.clone()]).unwrap();
+    let (candidate, _) = selection
+        .admit_for_routing(&candidates[0], &limits)
+        .unwrap()
+        .unwrap();
+    let approve = |cwd: &Path| {
+        assert!(!cwd.starts_with(&unrelated));
+        if cwd == unborn {
+            return Some((unborn.as_path(), 1, Default::default()));
+        }
+        cwd.starts_with(&fork)
+            .then_some((fork.as_path(), 1, Default::default()))
+    };
+    let section = checkout_section(&candidate, approve).unwrap();
+    assert_eq!(section.data["repository"]["owner"], "fork-owner");
+    assert_eq!(section.data["commit"], commit);
+    assert!(section.data.get("branch").is_none());
+    let encoded = serde_json::to_string(&section).unwrap();
+    for excluded in [
+        "first-owner",
+        "other-owner",
+        "secret",
+        "private",
+        "raw command output",
+        root.to_str().unwrap(),
+    ] {
+        assert!(!encoded.contains(excluded));
+    }
+    let revoked = Cell::new(false);
+    assert!(
+        checkout_section(&candidate, |cwd| {
+            let approval = approve(cwd)?;
+            (!revoked.replace(true)).then_some(approval)
+        })
+        .is_none()
+    );
+}
+
 #[test]
 fn local_grant_change_invalidates_request_admission_without_a_cloud_edit() {
     let temporary = tempfile::tempdir().unwrap();

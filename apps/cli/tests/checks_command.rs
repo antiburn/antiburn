@@ -458,6 +458,7 @@ fn checks_command_reports_a_new_priced_session_outlier_once() {
         database_dir.join("model-pricing.json"),
         json!({
             "schema": 2,
+            "rate_schema": 1,
             "source": "models.dev",
             "version": "2026-10-16",
             "fetched_at": "2026-10-16T00:00:00Z",

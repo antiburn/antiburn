@@ -1,5 +1,6 @@
 mod active;
 mod cache_miss;
+mod estimates;
 mod slots;
 mod tally;
 
@@ -42,6 +43,7 @@ use crate::analysis::model::{
     EventSource, ModelRun, NormalizedEvent, Role, Usage, is_subagent_launch_tool,
 };
 use crate::pricing::ModelTokens;
+use crate::pricing::rates::RequestRate;
 
 const CONTEXT_WINDOW_TIERS: [u64; 2] = [200_000, 1_000_000];
 /// Tests enforce this ceiling for reducer-owned derived state.
@@ -149,8 +151,9 @@ pub struct SessionMetricsAccumulator {
     model_breakdown: Vec<(NameId, ModelTokens)>,
     unattributed_model_tokens: ModelTokens,
     unpriced_native_tokens: ModelTokens,
-    pricing_breakdown: Vec<((NameId, bool), ModelTokens)>,
-    unattributed_pricing_tokens: [ModelTokens; 2],
+    pricing_breakdown: Vec<((Option<NameId>, RequestRate), ModelTokens)>,
+    first_estimate_ms: i64,
+    gaps: estimates::Gaps,
     model_runs: Vec<ModelRunMark>,
     last_effective_ts: i64,
     folded_last_ts: Option<i64>,
@@ -200,7 +203,8 @@ impl SessionMetricsAccumulator {
             unattributed_model_tokens: ModelTokens::default(),
             unpriced_native_tokens: ModelTokens::default(),
             pricing_breakdown: Vec::new(),
-            unattributed_pricing_tokens: std::array::from_fn(|_| ModelTokens::default()),
+            first_estimate_ms: super::pricing::now_ms(),
+            gaps: estimates::Gaps::new(&agent),
             model_runs: Vec::new(),
             last_effective_ts: i64::MIN,
             folded_last_ts: None,
@@ -329,7 +333,7 @@ impl SessionMetricsAccumulator {
             .saturating_add(
                 self.pricing_breakdown
                     .capacity()
-                    .saturating_mul(size_of::<((NameId, bool), ModelTokens)>()),
+                    .saturating_mul(size_of::<((Option<NameId>, RequestRate), ModelTokens)>()),
             )
             .saturating_add(
                 self.model_runs
@@ -337,6 +341,7 @@ impl SessionMetricsAccumulator {
                     .saturating_mul(size_of::<ModelRunMark>()),
             )
             .saturating_add(self.summary_retained_bytes())
+            .saturating_add(self.gaps.retained_bytes())
             .saturating_add(
                 self.model_runs
                     .iter()
@@ -422,11 +427,12 @@ impl SessionMetricsAccumulator {
         }
         self.observe_tools(&event, ordinal, effective_ts);
         let priced_model = self.observe_model_usage(&event, usage_effective_ts, ordinal);
-        if let Some((model, fast)) = priced_model {
+        self.gaps.observe(&event, &mut self.model_interner);
+        if let Some((model, rate)) = priced_model {
             slot.priced.reserve_exact(1);
             slot.priced.push(PricedTokens {
                 model,
-                fast,
+                rate,
                 input_tokens: event.usage.input_tokens,
                 output_tokens: event.usage.output_tokens,
                 cache_read_tokens: event.usage.cache_read_tokens,
@@ -730,7 +736,7 @@ impl SessionMetricsAccumulator {
         event: &NormalizedEvent,
         effective_ts: i64,
         ordinal: u64,
-    ) -> Option<(PricedModel, bool)> {
+    ) -> Option<(PricedModel, RequestRate)> {
         let usage = event.usage;
         let has_tokens = usage.input_tokens != 0
             || usage.output_tokens != 0
@@ -746,17 +752,23 @@ impl SessionMetricsAccumulator {
                 .is_none_or(|model| model.trim().is_empty())
         {
             add_usage(&mut self.unpriced_native_tokens, usage);
-            return Some((PricedModel::Excluded, false));
+            return Some((PricedModel::Excluded, RequestRate::default()));
         }
-        let fast = event
-            .speed
-            .as_deref()
-            .is_some_and(|speed| speed.trim().eq_ignore_ascii_case("fast"));
+        let rate = super::pricing::request_rate(
+            event.model.as_deref().unwrap_or_default(),
+            event.speed.as_deref(),
+            if event.cumulative_delta {
+                0
+            } else {
+                usage.context_tokens()
+            },
+            event.usage_ts_ms.or(event.ts_ms),
+        );
         let model = match event.model.as_deref() {
             Some(value) => {
                 let value = crate::analysis::pricing::strip_window_tag(value).trim();
                 if value.is_empty() {
-                    return Some((PricedModel::Excluded, fast));
+                    return Some((PricedModel::Excluded, rate));
                 }
                 let model = self.model_interner.intern(value);
                 if model.is_none() {
@@ -797,13 +809,20 @@ impl SessionMetricsAccumulator {
                 tracing::debug!(event = "metrics_model_runs_capped");
             }
         }
+        if let Some((_, tokens)) = self
+            .pricing_breakdown
+            .iter_mut()
+            .find(|(current, _)| *current == (model, rate))
+        {
+            add_usage(tokens, usage);
+        } else {
+            let mut tokens = ModelTokens::default();
+            add_usage(&mut tokens, usage);
+            self.pricing_breakdown.push(((model, rate), tokens));
+        }
         let Some(model) = model else {
             add_usage(&mut self.unattributed_model_tokens, usage);
-            add_usage(
-                &mut self.unattributed_pricing_tokens[usize::from(fast)],
-                usage,
-            );
-            return Some((PricedModel::Fallback, fast));
+            return Some((PricedModel::Fallback, rate));
         };
         if let Some((_, tokens)) = self
             .model_breakdown
@@ -817,26 +836,11 @@ impl SessionMetricsAccumulator {
             self.model_breakdown.push((model, tokens));
         } else {
             add_usage(&mut self.unattributed_model_tokens, usage);
-            add_usage(
-                &mut self.unattributed_pricing_tokens[usize::from(fast)],
-                usage,
-            );
             self.models_truncated = self.models_truncated.saturating_add(1);
             tracing::debug!(event = "metrics_model_breakdown_capped");
-            return Some((PricedModel::Fallback, fast));
+            return Some((PricedModel::Fallback, rate));
         }
-        if let Some((_, tokens)) = self
-            .pricing_breakdown
-            .iter_mut()
-            .find(|(current, _)| *current == (model, fast))
-        {
-            add_usage(tokens, usage);
-        } else {
-            let mut tokens = ModelTokens::default();
-            add_usage(&mut tokens, usage);
-            self.pricing_breakdown.push(((model, fast), tokens));
-        }
-        Some((PricedModel::Named(model), fast))
+        Some((PricedModel::Named(model), rate))
     }
 
     fn count_tool(&mut self, name: &str) {
@@ -875,6 +879,7 @@ impl SessionMetricsAccumulator {
     }
 
     fn finish_summary(&mut self, mut summary: SessionSummary) {
+        self.gaps.finish_pending();
         self.active.rebuild_prefix();
         self.efficiency.flush();
         let fallback = summary.model.as_deref().map(IdentityKey::new);
@@ -1053,7 +1058,11 @@ impl SessionMetricsAccumulator {
             &self.thinking_interner,
             &self.speed_interner,
             &self.last_tool_interner,
-            (&self.model_interner, summary.model.as_deref()),
+            (
+                &self.model_interner,
+                summary.model.as_deref(),
+                self.pricing_time(),
+            ),
         );
         for mark in self.efficiency.clone().rewrite_marks() {
             let index = bucket_index(mark.key.0, mark.key.1, active_ms, axis, self.observed_turns);
@@ -1194,21 +1203,33 @@ impl SessionMetricsAccumulator {
         result
     }
 
+    fn pricing_time(&self) -> i64 {
+        self.summary
+            .as_ref()
+            .and_then(|s| s.started_at_ms)
+            .unwrap_or(self.first_estimate_ms)
+    }
+
     fn pricing_breakdown_map(&self, fallback: Option<&str>) -> HashMap<String, ModelTokens> {
+        let mut result = self.measured_breakdown(fallback);
+        self.gaps.fill(
+            &mut result,
+            &self.model_interner,
+            fallback,
+            self.pricing_time(),
+            self.summary.as_ref().and_then(|s| s.accounting),
+        );
+        result
+    }
+
+    fn measured_breakdown(&self, fallback: Option<&str>) -> HashMap<String, ModelTokens> {
         let mut result = HashMap::new();
         if has_model_tokens(&self.unpriced_native_tokens) {
             result.insert(String::new(), self.unpriced_native_tokens.clone());
         }
-        for ((model, fast), tokens) in &self.pricing_breakdown {
-            let model = self.model_interner.get(*model);
-            if let Some(key) = pricing_key_for(Some(model), *fast, fallback) {
-                add_model_tokens(result.entry(key).or_default(), tokens);
-            }
-        }
-        for (fast, tokens) in self.unattributed_pricing_tokens.iter().enumerate() {
-            if has_model_tokens(tokens)
-                && let Some(key) = pricing_key_for(None, fast == 1, fallback)
-            {
+        for ((model, rate), tokens) in &self.pricing_breakdown {
+            let model = model.map(|id| self.model_interner.get(id));
+            if let Some(key) = pricing_key_for(model, *rate, fallback, self.pricing_time()) {
                 add_model_tokens(result.entry(key).or_default(), tokens);
             }
         }
@@ -1236,8 +1257,16 @@ impl SessionMetricsAccumulator {
 
 impl RecordSink for SessionMetricsAccumulator {
     fn record(&mut self, record: NormalizedRecord) {
-        if let NormalizedRecord::MetricsEvent(event) = record {
-            self.observe_event(*event);
+        match record {
+            NormalizedRecord::MetricsEvent(event) => self.observe_event(*event),
+            NormalizedRecord::TurnContent(content) => self.gaps.content(
+                content
+                    .parts
+                    .iter()
+                    .map(|part| part.text.chars().count() as u64)
+                    .sum(),
+            ),
+            _ => {}
         }
     }
 
@@ -1258,7 +1287,7 @@ struct BucketState {
     rehydration: Option<slots::CacheRehydrationMark>,
     /// Priced token counts landing in this bucket, by pricing key. A short
     /// linear-scan list: a bucket sees only a few distinct keys.
-    pricing: Vec<((PricedModel, bool), ModelTokens)>,
+    pricing: Vec<((PricedModel, RequestRate), ModelTokens)>,
 }
 
 fn fold_slot(
@@ -1304,14 +1333,14 @@ fn fold_slot(
 /// Add one slot's priced tokens into a bucket's per-pricing-key totals.
 /// Excluded tokens (an empty-model event) never price, so they add nothing.
 fn fold_slot_pricing(
-    pricing: &mut Vec<((PricedModel, bool), ModelTokens)>,
+    pricing: &mut Vec<((PricedModel, RequestRate), ModelTokens)>,
     slot_priced: &[PricedTokens],
 ) {
     for priced in slot_priced {
         if priced.model == PricedModel::Excluded || !priced.has_tokens() {
             continue;
         }
-        let key = (priced.model, priced.fast);
+        let key = (priced.model, priced.rate);
         if let Some((_, tokens)) = pricing.iter_mut().find(|(current, _)| *current == key) {
             add_priced_tokens(tokens, priced);
         } else {
@@ -1341,7 +1370,12 @@ fn add_priced_tokens(target: &mut ModelTokens, priced: &PricedTokens) {
 /// per-bucket key, so the accumulator and its bucket sums cannot drift apart.
 /// `None` for a `Fallback` model whose fallback strips to nothing: the tokens
 /// then have no key to price under.
-fn pricing_key_for(model: Option<&str>, fast: bool, fallback: Option<&str>) -> Option<String> {
+fn pricing_key_for(
+    model: Option<&str>,
+    rate: RequestRate,
+    fallback: Option<&str>,
+    time: i64,
+) -> Option<String> {
     let model = match model {
         Some(model) => model,
         None => fallback
@@ -1349,10 +1383,7 @@ fn pricing_key_for(model: Option<&str>, fast: bool, fallback: Option<&str>) -> O
             .map(str::trim)
             .filter(|model| !model.is_empty())?,
     };
-    Some(crate::analysis::pricing::turn_pricing_key(
-        model,
-        fast.then_some("fast"),
-    ))
+    Some(rate.key(model, time))
 }
 
 fn fold_slot_compactions(
@@ -1406,9 +1437,9 @@ fn finish_bucket_state(
     thinking_modes: &Interner,
     speeds: &Interner,
     last_tools: &Interner,
-    pricing: (&Interner, Option<&str>),
+    pricing: (&Interner, Option<&str>, i64),
 ) {
-    let (pricing_models, pricing_fallback) = pricing;
+    let (pricing_models, pricing_fallback, time) = pricing;
     for (bucket, state) in buckets.iter_mut().zip(states) {
         bucket.model = state.model.map(|value| models.get(value.name).to_string());
         bucket.thinking_mode = state
@@ -1432,24 +1463,25 @@ fn finish_bucket_state(
             .map(|(_, gap)| gap)
             .unwrap_or_else(|| state.first_gap.map(|(_, gap)| gap));
         bucket.cache_rehydration = state.rehydration.map(public_cache_rehydration);
-        bucket.cost = bucket_cost(&state.pricing, pricing_models, pricing_fallback);
+        bucket.cost = bucket_cost(&state.pricing, pricing_models, pricing_fallback, time);
     }
 }
 
 /// Price one bucket's pricing-key totals into `Bucket::cost`. `None` when the
 /// bucket has no priced tokens.
 fn bucket_cost(
-    pricing: &[((PricedModel, bool), ModelTokens)],
+    pricing: &[((PricedModel, RequestRate), ModelTokens)],
     pricing_models: &Interner,
     pricing_fallback: Option<&str>,
+    time: i64,
 ) -> Option<SessionCost> {
     let mut map: HashMap<String, ModelTokens> = HashMap::new();
-    for ((model, fast), tokens) in pricing {
+    for ((model, rate), tokens) in pricing {
         let model_name = match model {
             PricedModel::Named(id) => Some(pricing_models.get(*id)),
             PricedModel::Fallback | PricedModel::Excluded => None,
         };
-        if let Some(key) = pricing_key_for(model_name, *fast, pricing_fallback) {
+        if let Some(key) = pricing_key_for(model_name, *rate, pricing_fallback, time) {
             add_model_tokens(map.entry(key).or_default(), tokens);
         }
     }
@@ -1846,7 +1878,7 @@ pub fn merge_metrics(
         0,
     );
     for subagent in subagents {
-        let mut bucket_pricing: Vec<Vec<((PricedModel, bool), ModelTokens)>> =
+        let mut bucket_pricing: Vec<Vec<((PricedModel, RequestRate), ModelTokens)>> =
             vec![Vec::new(); BUCKETS];
         for slot in subagent.slots.iter().chain(subagent.reorder.iter()) {
             let index = bucket_index(
@@ -1865,7 +1897,12 @@ pub fn merge_metrics(
             fold_slot_pricing(&mut bucket_pricing[index], &slot.priced);
         }
         for (index, pricing) in bucket_pricing.iter().enumerate() {
-            if let Some(cost) = bucket_cost(pricing, &subagent.model_interner, parent_fallback) {
+            if let Some(cost) = bucket_cost(
+                pricing,
+                &subagent.model_interner,
+                parent_fallback,
+                subagent.pricing_time(),
+            ) {
                 merged.buckets[index].cost = merge_bucket_cost(merged.buckets[index].cost, cost);
             }
         }
@@ -1999,6 +2036,21 @@ pub fn merge_metrics(
     merged.token_reconciliation = merged
         .accounting
         .map(super::SourceAccounting::token_reconciliation);
+    // A replay of an inconsistent cluster cannot prove which source owns
+    // a remainder. Use only measured requests in both paths.
+    if pricing_complete
+        && matches!(
+            merged.token_reconciliation,
+            Some(super::UsageReconciliation::Inconsistent)
+        )
+    {
+        merged.pricing_breakdown = parent.measured_breakdown(parent_fallback);
+        for child in subagents {
+            for (model, tokens) in child.measured_breakdown(parent_fallback) {
+                add_model_tokens(merged.pricing_breakdown.entry(model).or_default(), &tokens);
+            }
+        }
+    }
     merged.cost_reconciliation = merged
         .accounting
         .map(super::SourceAccounting::cost_reconciliation);

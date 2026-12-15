@@ -6,12 +6,50 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::analysis::engine::SessionCost;
 use crate::pricing::{ModelPricing, ModelTokens};
 
-static PRICING_GENERATION: AtomicU64 = AtomicU64::new(0);
+use crate::pricing::rates::{RequestRate, resolve};
 
-fn pricing_table() -> &'static std::sync::RwLock<HashMap<String, ModelPricing>> {
-    static TABLE: std::sync::OnceLock<std::sync::RwLock<HashMap<String, ModelPricing>>> =
-        std::sync::OnceLock::new();
-    TABLE.get_or_init(|| std::sync::RwLock::new(initial_pricing()))
+/// Use a recognized response mode before a request setting or model variant.
+pub(crate) fn message_speed(value: &serde_json::Value, provider: Option<&str>) -> Option<String> {
+    [
+        "/usage/speed",
+        "/response/service_tier",
+        "/response/serviceTier",
+        "/providerMetadata/openai/serviceTier",
+        "/service_tier",
+        "/serviceTier",
+        "/speed",
+        "/model/variant",
+        "/variant",
+    ]
+    .iter()
+    .find_map(|path| crate::pricing::rates::mode(provider, value.pointer(path)?.as_str()?))
+    .map(str::to_owned)
+}
+
+static PRICING_GENERATION: AtomicU64 = AtomicU64::new(1 << 32);
+
+struct Snapshot {
+    models: HashMap<String, ModelPricing>,
+    bands: HashMap<String, Vec<u64>>,
+}
+
+impl Snapshot {
+    fn new(models: HashMap<String, ModelPricing>) -> Self {
+        let mut bands = HashMap::<String, Vec<u64>>::new();
+        for key in models.keys() {
+            if let Some((model, limit)) = key.rsplit_once('@')
+                && let Ok(limit) = limit.parse::<u64>()
+            {
+                bands.entry(model.to_string()).or_default().push(limit);
+            }
+        }
+        Self { models, bands }
+    }
+}
+
+fn pricing_table() -> &'static std::sync::RwLock<Snapshot> {
+    static TABLE: std::sync::OnceLock<std::sync::RwLock<Snapshot>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::RwLock::new(Snapshot::new(initial_pricing())))
 }
 
 #[cfg(not(any(test, feature = "test-instrumentation")))]
@@ -115,10 +153,10 @@ pub fn install_runtime_pricing(runtime: HashMap<String, ModelPricing>) -> bool {
     let mut table = pricing_table()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if *table == runtime {
+    if table.models == runtime {
         return false;
     }
-    *table = runtime;
+    *table = Snapshot::new(runtime);
     let generation = PRICING_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
     ::tracing::info!(event = "runtime_pricing_installed", generation, models);
     true
@@ -142,18 +180,35 @@ pub fn lookup_pricing(model: &str) -> Option<ModelPricing> {
     let table = pricing_table()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    crate::pricing::lookup_pricing(strip_window_tag(model), &table).cloned()
+    resolve(strip_window_tag(model), &table.models, false)
+}
+
+pub(crate) fn now_ms() -> i64 {
+    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+pub(crate) fn request_rate(
+    model: &str,
+    speed: Option<&str>,
+    context: u64,
+    timestamp: Option<i64>,
+) -> RequestRate {
+    let table = pricing_table()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    RequestRate::new(
+        strip_window_tag(model),
+        speed,
+        context,
+        timestamp,
+        &table.bands,
+    )
 }
 
 /// Return the catalog key for one model turn and its observed speed.
 pub fn turn_pricing_key(model: &str, speed: Option<&str>) -> String {
     let model = crate::pricing::normalize_model_key(strip_window_tag(model).trim());
-    if !speed.is_some_and(|speed| speed.trim().eq_ignore_ascii_case("fast"))
-        || crate::pricing::canonical_model_key(model).ends_with("-fast")
-    {
-        return model.to_string();
-    }
-    format!("{model}-fast")
+    request_rate(model, speed, 0, None).key(model, now_ms())
 }
 
 /// Look up the exact catalog tier observed for one model turn.
@@ -169,7 +224,7 @@ pub fn price_breakdown(breakdown: &HashMap<String, ModelTokens>) -> Option<Sessi
     let table = pricing_table()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let result = crate::pricing::calculate_cost(breakdown, &table);
+    let result = crate::pricing::calc::price_models(breakdown, &table.models, true);
     if !result.unpriced_models.is_empty() {
         for model in &result.unpriced_models {
             ::tracing::trace!(event = "model_unpriced", model);
@@ -198,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_or_partial_breakdowns_have_no_estimate() {
+    fn unknown_models_use_the_comparison_rate() {
         let unknown = HashMap::from([(
             "unknown-model".to_string(),
             ModelTokens {
@@ -206,7 +261,7 @@ mod tests {
                 ..Default::default()
             },
         )]);
-        assert!(price_breakdown(&unknown).is_none());
+        assert_eq!(price_breakdown(&unknown).unwrap().total_usd, 10e-6);
         assert!(price_breakdown(&HashMap::new()).is_none());
     }
 
@@ -242,9 +297,9 @@ mod tests {
     }
 
     #[test]
-    fn fast_pricing_does_not_fall_back_to_standard() {
+    fn fast_pricing_uses_specific_or_default_premiums() {
         assert!(lookup_turn_pricing("gpt-6-astra", Some("fast")).is_some());
-        assert!(lookup_turn_pricing("gpt-5.6", Some("fast")).is_none());
+        assert!(lookup_turn_pricing("gpt-5.6", Some("fast")).is_some());
         assert!(lookup_turn_pricing("gpt-5.6-sol-fast", Some("fast")).is_some());
     }
 }

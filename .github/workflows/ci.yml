@@ -693,7 +693,7 @@ jobs:
       - name: Compile the release target without bundling or signing
         # This matrix includes PowerShell on Windows and POSIX shells elsewhere.
         # Let Actions substitute the value before either shell sees the command.
-        run: pnpm --filter @antiburn/desktop exec tauri build --features distribution,analytics --target "${{ matrix.target }}" --no-bundle
+        run: pnpm --filter @antiburn/desktop exec tauri build --features distribution,analytics,cloud --target "${{ matrix.target }}" --no-bundle
 
   # Known accepted risk: in the draft stage this gate passes on the reduced
   # set of checks. GitHub does not merge a draft, and ready_for_review starts

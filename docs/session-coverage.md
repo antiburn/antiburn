@@ -16,6 +16,21 @@ establish recorded CWD provenance. Existing retained records gain provenance
 when the session is read again. Cloud upload support is tracked separately in
 [the desktop contract](cloud/desktop-contract.md#project-suggestions-and-worktrees).
 
+## Local cost estimates
+
+See [pricing](pricing.md) for the rate tables and synthetic examples. Codex
+reads the response model separately from the selected model. It uses recorded
+response usage before a change in cumulative counters. The `priority` tier
+means Fast on OpenAI routes. Pi and OpenCode can report a speed or variant.
+OpenCode V2 SQLite also checks up to 1,024 recent `session.step.ended.1` rows
+of at most 64 KiB each. It accepts a served tier only for the same aggregate,
+session, assistant message and provider. A transfer without these rows uses
+the message fields. Session counters can cover extra generation work.
+
+Claude Code, Pi and OpenCode distinguish missing counters from recorded zeros
+for estimates. Text estimates use only the content the reader retained. These
+estimates do not add measured tokens to turn rows or prove a paid tier for a check.
+
 ## Optional Cloud native capture
 
 The explicit non-default `cloud` feature in
@@ -511,7 +526,7 @@ their source-specific meaning; none proves a served tier or measured savings.
 ### Saved-state revisions and conversion
 
 Parser revision is 67, analyzer revision is 25, evidence schema revision is 22,
-and resume snapshot revision is 25. Native file cursor and OpenCode V1 live
+and resume snapshot revision is 26. Native file cursor and OpenCode V1 live
 journal revisions are both 5. Compatible parser-63, parser-64, parser-65, and parser-66
 cursor/state-5 receipts retain committed progress. The named parser-62 predecessor
 uses claim-fenced conversion. Batch resume snapshots require the current parser.
@@ -854,7 +869,7 @@ Request-history records include message metadata and user text parts.
 | Limit                        |   Value | Scope                                                           |
 | ---------------------------- | ------: | --------------------------------------------------------------- |
 | Parser revision              |      67 | Accepted source parser revision                                 |
-| Resume snapshot revision     |      25 | File-reader resume state                                        |
+| Resume snapshot revision     |      26 | File-reader resume state                                        |
 | Result observations          |    4096 | Retained results per strict journal page or legacy sink window  |
 | Result payload bytes         | 4194304 | Serialized result payload per strict page or legacy sink window |
 | Request history records      |    4096 | Combined message metadata and retained user text parts          |
@@ -1385,7 +1400,7 @@ and Pi can bind matched call and result strings to different known records.
 Codex retains both encoded argument and output string ranges; absent native IDs
 remain absent. Headers, context, comments, skipped lifecycle, and acceptance order
 survive explicit selected storage and contribute to its digest. Parser revision
-67 and resume snapshot revision 25 fence incompatible parser and scope snapshots.
+67 and resume snapshot revision 26 fence incompatible parser and scope snapshots.
 
 ### Current instruction discovery
 

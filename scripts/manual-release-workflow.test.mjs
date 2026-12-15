@@ -15,6 +15,111 @@ function readWorkflow(name) {
 
 const workflow = readWorkflow("release-app.yml");
 
+test("both release branches and the CI build include Cloud", () => {
+  const steps = workflow.jobs.build.steps;
+  const ci = readWorkflow("ci.yml").jobs["warm-release-cache"].steps;
+  for (const [commands, count] of [
+    [steps, 2],
+    [ci, 1],
+  ]) {
+    const builds = commands.flatMap(
+      ({ run }) =>
+        run
+          ?.replaceAll("\\\n", " ")
+          .split("\n")
+          .filter((line) => line.includes("tauri build")) ?? [],
+    );
+    assert.equal(builds.length, count);
+    for (const build of builds) {
+      assert.match(build, /--features distribution,analytics,cloud --target /);
+    }
+  }
+
+  const build = steps.findIndex(
+    ({ run }) =>
+      run === 'node scripts/build-cli-sidecar.mjs --cloud --target "$TARGET"',
+  );
+  const seal = steps.findIndex(({ run }) =>
+    run?.startsWith(
+      'node scripts/build-cli-sidecar.mjs --finalize --cloud --target "$TARGET"\n',
+    ),
+  );
+  assert.ok(
+    build >= 0 &&
+      seal < steps.findIndex(({ run }) => run?.includes("tauri build")),
+  );
+  for (const name of [
+    "Sign CLI before app signing and notarization",
+    "Sign native Windows CLI",
+    "Prepare Linux CLI for AppImage bundling",
+  ]) {
+    const prepare = steps.findIndex((step) => step.name === name);
+    assert.ok(build < prepare && prepare < seal, name);
+  }
+});
+
+test("every installer and updater checks the CLI against the pre-bundle seal", () => {
+  const steps = workflow.jobs.build.steps;
+  const seal = steps.findIndex(({ run }) =>
+    run?.includes(
+      'cp apps/desktop/src-tauri/cli-payload/manifest.json "$RUNNER_TEMP/sealed-cli.json"',
+    ),
+  );
+  const bundle = steps.findIndex(({ run }) => run?.includes("tauri build"));
+  const collect = steps.findIndex(({ id }) => id === "collect");
+  assert.ok(seal >= 0 && seal < bundle && bundle < collect);
+  const checks = steps.slice(bundle + 1, collect);
+  for (const [os, patterns] of [
+    [
+      "Linux",
+      [/verify-linux-appimage\.mjs .*sealed-cli\.json/, /dpkg-deb --extract/],
+    ],
+    [
+      "macOS",
+      [
+        /hdiutil attach/,
+        /tar -xzf .*\.app\.tar\.gz/,
+        /for root in .*updater.*dmg/,
+      ],
+    ],
+    [
+      "Windows",
+      [
+        /Assert-WindowsSignature .*antiburn-cli\.exe/,
+        /if \(\$LASTEXITCODE -ne 0\)/,
+      ],
+    ],
+  ]) {
+    const step = checks.find(
+      ({ run, if: condition }) =>
+        condition?.includes(`runner.os == '${os}'`) &&
+        run?.includes("verify-packaged-cli.mjs"),
+    );
+    assert.ok(step, os);
+    assert.match(step.run, /verify-packaged-cli\.mjs .*sealed-cli\.json/);
+    for (const pattern of patterns) assert.match(step.run, pattern);
+  }
+});
+
+test("Rust inventories and dependency checks use the packaged features", () => {
+  const checks = readWorkflow("dependency-checks.yml").jobs[
+    "dependency-checks"
+  ];
+  for (const [path, features] of [
+    ["apps/desktop/src-tauri", "distribution,analytics,cloud"],
+    ["apps/cli", "cloud"],
+  ]) {
+    const inventory = workflow.jobs.sbom.steps.find(({ run }) =>
+      run?.includes(`--manifest-path ${path}/Cargo.toml`),
+    );
+    assert.ok(inventory.run.includes(`--features ${features} `));
+    const deny = checks.steps
+      .flatMap(({ run }) => run?.split("\n") ?? [])
+      .find((line) => line.includes(`deny ${path} `));
+    assert.ok(deny.endsWith(`--features ${features}`));
+  }
+});
+
 test("manual builds use the complete desktop matrix", () => {
   assert.equal(workflow.on.workflow_dispatch.inputs.version.required, true);
   assert.equal(workflow.jobs.build.strategy.matrix.include.length, 6);
@@ -100,7 +205,9 @@ test("engine releases skip only the desktop dependency checks", () => {
   assert.equal(fetch.if, "${{ !inputs.desktop }}");
   for (const path of ["apps/desktop/src-tauri", "apps/cli"]) {
     assert.ok(
-      fetch.run.includes(`cargo fetch --locked --manifest-path ${path}/Cargo.toml`),
+      fetch.run.includes(
+        `cargo fetch --locked --manifest-path ${path}/Cargo.toml`,
+      ),
     );
   }
   assert.ok(steps.indexOf(fetch) < steps.indexOf(notices));
@@ -132,10 +239,7 @@ test("CI validates Burn Check definitions when their docs change", () => {
 
   const job = ci.jobs["burn-check-validator"];
   assert.equal(job.needs, "classify");
-  assert.equal(
-    job.if,
-    "needs.classify.outputs.run_validator == 'true'",
-  );
+  assert.equal(job.if, "needs.classify.outputs.run_validator == 'true'");
   assert.ok(
     job.steps.some((step) => step.run === "npm ci --prefix docs/burn-check"),
   );
@@ -144,8 +248,7 @@ test("CI validates Burn Check definitions when their docs change", () => {
   );
   assert.ok(
     job.steps.some(
-      (step) =>
-        step.run === "npm run validate --prefix docs/burn-check",
+      (step) => step.run === "npm run validate --prefix docs/burn-check",
     ),
   );
 

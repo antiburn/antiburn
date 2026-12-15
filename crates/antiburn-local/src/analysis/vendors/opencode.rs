@@ -1499,6 +1499,13 @@ fn message_event(value: &Value, fallback_ts: Option<i64>) -> Option<NormalizedEv
     event.ts_ms?;
     event.model = string_field(object, &["modelID", "modelId", "model"]);
     event.provider = string_field(object, &["providerID"]);
+    event.speed = crate::analysis::pricing::message_speed(value, event.provider.as_deref());
+    event.missing_usage = ["input", "output", "cache/read", "cache/write"].map(|key| {
+        value
+            .pointer(&format!("/tokens/{key}"))
+            .and_then(Value::as_u64)
+            .is_none()
+    });
     // A variant label does not prove a reasoning policy.
     event.thinking_mode = None;
     event.usage = object

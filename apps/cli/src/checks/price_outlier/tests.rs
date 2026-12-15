@@ -144,15 +144,24 @@ fn missing_time_or_price_data_is_not_assessed() {
 }
 
 #[test]
-fn missing_pricing_snapshot_does_not_block_other_check_lookup() {
+fn missing_or_stale_snapshot_uses_bundled_rates_for_the_whole_cohort() {
     with_fixture(|connection, database_path, identity, config| {
-        std::fs::remove_file(database_path.with_file_name("model-pricing.json")).unwrap();
-        let unavailable = assessment(connection, database_path, identity, config).unwrap();
-        assert_eq!(unavailable.status, "not_assessed");
-        assert_eq!(
-            unavailable.result.as_ref().unwrap()["reason"],
-            "pricing_unavailable"
-        );
+        let path = database_path.with_file_name("model-pricing.json");
+        std::fs::remove_file(&path).unwrap();
+        let check = || {
+            let finding = assessment(connection, database_path, identity, config).unwrap();
+            assert_eq!(finding.status, "finding");
+            let result = finding.result.unwrap();
+            assert_eq!(result["estimated_cost_usd"], 8.0);
+            assert_eq!(result["threshold_usd"], 6.0);
+            assert_eq!(result["priced_session_count"], 8);
+        };
+        check();
+        assert!(!path.exists());
+        let stale = super::price_snapshot().replace("\"rate_schema\":1", "\"rate_schema\":0");
+        std::fs::write(&path, &stale).unwrap();
+        check();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), stale);
     });
 }
 

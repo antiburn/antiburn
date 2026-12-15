@@ -1,10 +1,11 @@
 //! Local, dependency-light pricing primitives.
 //!
 //! This module owns model-key normalization and cost calculation. The engine
-//! performs no network access and bundles no pricing catalog.
+//! reads bundled comparison rates without network access.
 
 pub mod calc;
 pub mod model;
+pub(crate) mod rates;
 pub mod table;
 
 pub use calc::{CostResult, calculate_cost};

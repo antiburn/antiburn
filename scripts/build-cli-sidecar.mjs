@@ -30,10 +30,7 @@ export function artifactPaths(
       debug ? "debug" : "release",
       windows ? "antiburn.exe" : "antiburn",
     ),
-    destination: join(
-      output,
-      windows ? "antiburn-cli.exe" : "antiburn-cli",
-    ),
+    destination: join(output, windows ? "antiburn-cli.exe" : "antiburn-cli"),
   };
 }
 
@@ -63,7 +60,10 @@ export function validateArchitecture(bytes, target) {
 }
 
 /** Build and seal the payload for the requested Cargo profile and feature. */
-export function build(target, { debug = false, cloud = false, output = defaultOutput } = {}) {
+export function build(
+  target,
+  { debug = false, cloud = false, output = defaultOutput } = {},
+) {
   if (!targets.includes(target))
     throw new Error("Pass one supported --target triple");
   const buildDirectory = join(sidecarTargetDir, cloud ? "cloud" : "local");
@@ -99,7 +99,7 @@ export function build(target, { debug = false, cloud = false, output = defaultOu
   mkdirSync(output, { recursive: true });
   copyFileSync(paths.source, paths.destination);
   auditDependencies(paths.destination, target, output, { cloud, debug });
-  finalize(target, output);
+  finalize(target, output, { cloud });
 }
 
 export function validateNativeDependencies(output, target) {
@@ -183,17 +183,36 @@ function auditDependencies(binary, target, destination, { cloud, debug }) {
   );
 }
 
-export function finalize(target, directory = defaultOutput) {
+/** Only release runners can execute the prepared payload. Local builds can cross-compile. */
+export function finalize(
+  target,
+  directory = defaultOutput,
+  { cloud = false, probe = false } = {},
+) {
   if (!targets.includes(target))
     throw new Error("Pass one supported --target triple");
-  const { destination: executablePath } = artifactPaths(target, sidecarTargetDir, { output: directory });
+  const { destination: executablePath } = artifactPaths(
+    target,
+    sidecarTargetDir,
+    { output: directory },
+  );
   const bytes = readFileSync(executablePath);
   validateArchitecture(bytes, target);
   const sha256 = createHash("sha256").update(bytes).digest("hex");
   const auditPath = join(directory, "native-dependencies.json");
   const audit = JSON.parse(readFileSync(auditPath, "utf8"));
-  if (audit.target !== target) throw new Error("CLI audit target does not match the payload");
-  writeFileSync(auditPath, JSON.stringify({ ...audit, sha256 }, null, 2) + "\n");
+  if (audit.target !== target)
+    throw new Error("CLI audit target does not match the payload");
+  if (audit.cloud !== cloud)
+    throw new Error("CLI audit does not match the requested Cloud feature");
+  if (probe && cloud) {
+    // Windows hides these commands from top-level help. Ask for one directly.
+    execFileSync(executablePath, ["workspaces", "--help"], { timeout: 15000 });
+  }
+  writeFileSync(
+    auditPath,
+    JSON.stringify({ ...audit, sha256 }, null, 2) + "\n",
+  );
   const version = /^version = "([^"]+)"/m.exec(
     readFileSync(join(root, "apps/cli/Cargo.toml"), "utf8"),
   )[1];
@@ -220,12 +239,15 @@ if (
 ) {
   const target = process.argv[process.argv.indexOf("--target") + 1];
   const outputIndex = process.argv.indexOf("--output");
-  const output = outputIndex === -1 ? undefined : resolve(process.argv[outputIndex + 1]);
-  if (process.argv.includes("--finalize")) finalize(target, output);
+  const output =
+    outputIndex === -1 ? undefined : resolve(process.argv[outputIndex + 1]);
+  const cloud = process.argv.includes("--cloud");
+  if (process.argv.includes("--finalize"))
+    finalize(target, output, { cloud, probe: true });
   else
     build(target, {
       debug: process.argv.includes("--debug"),
-      cloud: process.argv.includes("--cloud"),
+      cloud,
       output,
     });
 }

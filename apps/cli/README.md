@@ -53,7 +53,7 @@ Every returned item in `checks` names its source. Persisted findings come from `
 
 The CLI also returns the `session_price_outlier` source. It reprices cached `session_analysis.pricing_breakdown_json` with the adjacent `model-pricing.json` snapshot; it does not read a stored high-cost flag. The cohort contains the target and up to 15 neighboring sessions within 72 hours of the target's last-activity timestamp. The CLI orders neighbors by time distance, then activity recency. It selects at most 16 sessions before checking whether their prices are usable, so it does not reach farther back to replace an unpriced neighbor. At least 8 sessions must have fully priced breakdowns. The target is flagged only when its estimated cost is strictly greater than `max($2, 3 × median(cohort costs))`. The defaults match the desktop's numerical threshold, but the bounded target-centered cohort can differ from the desktop's visible activity-list cohort.
 
-This derived result is an estimate, not a bill or a currentness claim. The CLI reads the last cached pricing snapshot and does not refresh it. If the target, pricing snapshot, or minimum cohort is unavailable, the CLI does not report a cost-outlier finding or present the session as clean.
+The CLI reads the cached pricing snapshot without refreshing it. If the file is missing, the CLI uses bundled rates. It rejects incompatible snapshot formats. If it cannot price the target or enough neighbors, it skips the check.
 
 By default, the CLI looks for `antiburn.sqlite3` under `ai.antiburn.desktop` in the platform data directory. It assumes release-build values and does not fall back to debug paths. The database is opened with SQLite read-only flags and `query_only` enabled. `antiburn-local` does not expose a reader for Antiburn's product database; its read-only source-database readers are for agent session formats. The desktop's product `Store` lives in the Tauri app, so the standalone CLI keeps a small read-only query layer for the product tables. The session ID comes only from the command argument; the CLI does not read `PI_SESSION_ID` or another harness variable. It fails closed if the ID matches multiple agent/environment identities.
 
@@ -184,9 +184,16 @@ human authorship.
 
 ## List, search, and read Cloud sessions
 
-Standard builds use only local sessions. A Cloud-enabled CLI on macOS or Linux
-can reuse the Cloud connection in a running Antiburn Desktop app. Sign in
-there. If a command reports missing device access, open Antiburn Desktop Settings,
+Official Desktop installs and upgrades include the CLI with Cloud. The default
+Cargo build uses only local sessions. On macOS and Linux, the bundled CLI can
+reuse the Cloud connection in a running Desktop app. On Windows, search uses
+the local index. Explicit Cloud reads can report `not_connected` even if
+Desktop is signed in. Signing in again cannot enable Cloud reads on Windows.
+
+On macOS and Linux, sign in with GitHub in **Settings > Sessions**. To upload
+sessions, choose folders and a workspace there and confirm your choices.
+Installing or upgrading does not enable sync for local-only users.
+If a command reports missing device access, open Antiburn Desktop Settings,
 choose **Update device access**, then retry. Settings shows one update for all
 actions missing from this release. Canceling leaves your current connection in place. The CLI
 does not ask for a separate key or store a credential. Use a matching Desktop build that

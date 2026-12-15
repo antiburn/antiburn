@@ -33,6 +33,8 @@ pub const MAX_BATCH_DELIVERIES: usize = 64;
 /// Bound the serialized locators and routing evidence in one submitted page.
 pub const MAX_BATCH_BYTES: usize = 1024 * 1024;
 const MAX_DELIVERY_BYTES: usize = 64 * 1024;
+// Advance only when the reader can recover previously absent checkout data.
+const CHECKOUT_SCAN_VERSION: u32 = 2;
 const MALFORMED_WORK_RETRY: Duration = Duration::from_secs(300);
 
 #[cfg(test)]
@@ -134,6 +136,15 @@ fn valid_recorded_cwds(paths: &[PathBuf]) -> bool {
 }
 
 impl Delivery {
+    /// A checkout review reuses the original provider activity digest.
+    pub(crate) fn checkout_review(&self) -> Option<(&str, &str)> {
+        let (activity, review) = self.activity_key.rsplit_once(":checkout-v")?;
+        let (version, accepted) = review.split_once(':')?;
+        let version = version.parse::<u32>().ok()?;
+        ((1..=CHECKOUT_SCAN_VERSION).contains(&version) && valid_fingerprint(accepted))
+            .then_some((activity, accepted))
+    }
+
     /// Return the title digest the worker must verify before a new export.
     pub fn selected_title_fingerprint(&self) -> Option<&str> {
         self.activity_and_title().1
@@ -142,15 +153,18 @@ impl Delivery {
     /// Split the provider activity from an optional verified title digest.
     /// The sequence separates observed changes that return to an older title.
     pub(crate) fn activity_and_title(&self) -> (&str, Option<&str>) {
+        let key = self
+            .checkout_review()
+            .map_or(self.activity_key.as_str(), |(activity, _)| activity);
         if antiburn_cloud_capture::title::supports(self.locator.format)
-            && let Some((activity, title)) = self.activity_key.rsplit_once(":title-v1:")
+            && let Some((activity, title)) = key.rsplit_once(":title-v1:")
             && let Some((sequence, fingerprint)) = title.split_once(':')
             && sequence.parse::<i64>().is_ok_and(|sequence| sequence > 0)
-            && valid_title_fingerprint(fingerprint)
+            && valid_fingerprint(fingerprint)
         {
             return (activity, Some(fingerprint));
         }
-        (&self.activity_key, None)
+        (key, None)
     }
 
     fn encode(&self) -> Result<Vec<u8>> {
@@ -217,7 +231,7 @@ impl Delivery {
     }
 }
 
-fn valid_title_fingerprint(fingerprint: &str) -> bool {
+fn valid_fingerprint(fingerprint: &str) -> bool {
     fingerprint.len() == 64
         && fingerprint
             .bytes()

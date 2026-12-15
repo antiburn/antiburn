@@ -55,7 +55,7 @@ struct CurrentChunk {
 
 /// Save independent gzip members under one reserved compressed-byte budget.
 pub(crate) struct ChunkStream<'a> {
-    directory: &'a Directory,
+    directory: Option<&'a Directory>,
     stream_id: String,
     current: Option<CurrentChunk>,
     chunks: Vec<Chunk>,
@@ -69,6 +69,16 @@ pub(crate) struct ChunkStream<'a> {
 impl<'a> ChunkStream<'a> {
     /// Set up a stream; create a chunk only when nonempty input arrives.
     pub fn new(directory: &'a Directory, stream_id: &str, maximum_expanded: u64) -> Self {
+        Self::for_export(Some(directory), stream_id, maximum_expanded)
+    }
+
+    /// A receipt comparison has no reserved directory. Hash the same expanded
+    /// bytes and enforce the same limit without creating compressed chunks.
+    pub fn for_export(
+        directory: Option<&'a Directory>,
+        stream_id: &str,
+        maximum_expanded: u64,
+    ) -> Self {
         Self {
             directory,
             stream_id: stream_id.into(),
@@ -87,9 +97,14 @@ impl<'a> ChunkStream<'a> {
         if bytes.len() as u64 > self.maximum_expanded.saturating_sub(self.bytes) {
             return Err(Error::Limit);
         }
+        let Some(directory) = self.directory else {
+            self.digest.update(bytes);
+            self.bytes += bytes.len() as u64;
+            return Ok(());
+        };
         while !bytes.is_empty() {
             if self.current.is_none() {
-                let file = self.directory.file(
+                let file = directory.file(
                     &chunk_name(&ChunkKey {
                         stream_id: self.stream_id.clone(),
                         index: self.chunks.len() as u32,
@@ -149,10 +164,13 @@ impl<'a> ChunkStream<'a> {
     /// Keep the staged files if the spool no longer owns its lock.
     #[cfg(any(unix, windows))]
     pub fn discard(mut self, check_spool: impl FnOnce() -> Result<()>) -> Result<()> {
+        let Some(directory) = self.directory else {
+            return Ok(());
+        };
         check_spool()?;
         let count = self.chunks.len() + usize::from(self.current.take().is_some());
         for index in 0..count {
-            self.directory.remove(
+            directory.remove(
                 &chunk_name(&ChunkKey {
                     stream_id: self.stream_id.clone(),
                     index: index as u32,
@@ -160,13 +178,15 @@ impl<'a> ChunkStream<'a> {
                 false,
             )?;
         }
-        self.directory.sync()
+        directory.sync()
     }
 
     /// Sync all members and publish descriptors, including an empty-file digest.
     pub fn finish(mut self, role: &str, schema: &str) -> Result<CapturedStream> {
         self.finish_chunk()?;
-        self.directory.sync()?;
+        if let Some(directory) = self.directory {
+            directory.sync()?;
+        }
         Ok(CapturedStream {
             stream_id: self.stream_id,
             role: role.into(),

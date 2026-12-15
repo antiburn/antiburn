@@ -473,6 +473,37 @@ fn native_reconciliation_keeps_unknown_inconsistent_zero_and_overflow_distinct()
 }
 
 #[test]
+fn partial_step_counts_allocate_only_missing_categories_to_each_model() {
+    let (_directory, path, input) = fixture();
+    let mut first = assistant();
+    first["tokens"] = json!({"input":10,"reasoning":2,"cache":{"write":0}});
+    insert(&path, "msg_first", "assistant", 0, first);
+    let mut second = assistant();
+    second["model"]["id"] = json!("other-model");
+    second["tokens"] = json!({"output":3,"cache":{"read":7}});
+    insert(&path, "msg_second", "assistant", 1, second);
+
+    let session = normalize_source(&input).unwrap();
+    assert_eq!(session.events[0].missing_usage, [false, true, true, false]);
+    assert_eq!(session.events[1].missing_usage, [true, false, false, true]);
+    let metrics = analyze_session(&session);
+    let measured = &metrics.model_breakdown["claude-sonnet-4-6"];
+    assert_eq!((measured.input_tokens, measured.output_tokens), (10, 2));
+    let first = &metrics.pricing_breakdown["claude-sonnet-4-6"];
+    assert_eq!((first.input_tokens, first.output_tokens), (10, 13));
+    assert_eq!(
+        (first.cache_read_tokens, first.cache_creation_tokens),
+        (6, 0)
+    );
+    let second = &metrics.pricing_breakdown["other-model"];
+    assert_eq!((second.input_tokens, second.output_tokens), (30, 3));
+    assert_eq!(
+        (second.cache_read_tokens, second.cache_creation_tokens),
+        (7, 11)
+    );
+}
+
+#[test]
 fn malformed_accounting_keeps_valid_steps_and_does_not_create_remainder_events() {
     let (_directory, path, input) = fixture();
     let mut malformed = assistant();

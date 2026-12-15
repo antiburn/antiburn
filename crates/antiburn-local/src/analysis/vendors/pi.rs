@@ -1005,6 +1005,15 @@ impl PiStreamState {
                 .pointer("/message/api")
                 .and_then(Value::as_str)
                 .and_then(bounded_provider_hint_value);
+            event.speed = crate::analysis::pricing::message_speed(
+                &value["message"],
+                event
+                    .provider
+                    .as_deref()
+                    .or(self.current_provider.as_deref()),
+            );
+            event.missing_usage = ["input", "output", "cacheRead", "cacheWrite"]
+                .map(|key| value["message"]["usage"][key].as_u64().is_none());
             if let Some(provider) = value
                 .pointer("/message/provider")
                 .and_then(Value::as_str)

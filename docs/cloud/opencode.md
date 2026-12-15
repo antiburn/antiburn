@@ -1,7 +1,7 @@
 # OpenCode desktop capture
 
-Antiburn Cloud is not live. [Sign up for the waiting list](https://antiburn.com/cloud/).
-This contract describes development-only capture; public builds keep Cloud disabled.
+Official Desktop releases on macOS and Linux support OpenCode capture for
+[approved folders](onboarding.md#choose-folders).
 
 OpenCode capture preserves session-owned SQLite values for later document
 projection. It does not use normalized metrics, start OpenCode, read external

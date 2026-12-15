@@ -83,12 +83,12 @@ and integration startup remain independent of this introduction. Supported HUDs
 appear after completion unless an existing preference disables them.
 
 The introduction uses isolated example data to demonstrate Sessions, provider
-limits, the HUD, notifications, and Checks. After Checks, standard builds show
-the Cloud information screen. Select **Learn more** to open the public Cloud page
-or **Done** to open Sessions.
-Antiburn Cloud is waitlisted. [Sign up for the waiting list](https://antiburn.com/cloud/?utm_source=github&utm_medium=readme&utm_campaign=github_readme&utm_content=desktop_waitlist).
-Standard public builds keep Cloud disabled. Development requires the explicit,
-non-default Rust feature `cloud`.
+limits, the HUD, notifications, and Checks. After Checks, official releases
+offer Cloud setup. Select **Use locally for now** to finish without signing in.
+Builds without Cloud show an information screen. Select **Learn more** to
+open the public Cloud page or **Done** to open Sessions.
+
+Official Desktop and CLI builds select the non-default Rust feature `cloud`.
 The desktop `dev` and `dev:bundle` launchers select it for debug development.
 Environment values cannot enable the feature. Builds without `cloud` omit Cloud
 account commands, account permissions, account controls, the callback scheme, and
@@ -118,7 +118,8 @@ asset response. Explicit bundled asset URLs support opaque-origin frames on
 WKWebView without enabling same-origin access or network connections.
 
 Cloud-enabled builds keep account controls in **Settings > Sessions**. Complete
-sign-in in your browser, then select **Continue to folders** in onboarding.
+sign-in in your browser. Windows supports sign-in but not Desktop capture or
+CLI Cloud reads. On macOS and Linux, select **Continue to folders** in onboarding.
 Use **Add folder** or add a suggestion, choose a workspace, and review its
 subfolders. **Start syncing** approves the reviewed choices. Settings uses the
 same editor and saves each confirmed change. Earlier prerelease folder
@@ -277,7 +278,7 @@ pnpm --filter @antiburn/desktop dev
 Use the API origin, not the dashboard URL. Stop and restart the launcher to
 change it.
 
-Cargo defaults and release commands do not enable Cloud. `tauri build`,
+Cargo defaults omit Cloud. Local `tauri build`,
 `tauri dev --release`, and custom Cargo profiles do not receive the launcher's
 debug feature selection. If you enable `cloud` in a build without debug
 assertions, both origins default to `https://api.antiburn.com`. Set both
@@ -750,4 +751,4 @@ Builds with the explicit `cloud` feature and debug assertions include **Cloud De
 
 **Choose Folders** opens a picker with an example Personal workspace. The other entries open auth recovery, folder and agent-readiness states directly. Dedicated sync progress and recovery screens are not part of onboarding. Completion entries show local completion with each agent-readiness state. Reopening any menu entry resets that preview.
 
-The window is titled **Cloud Dev — Simulated**. It never opens GitHub, reads credentials, scans folders, uploads sessions, saves onboarding progress or emits Cloud analytics. Learn more is also simulated in this window. Use regular onboarding in a Cloud-enabled development build to test the waiting-list link. Standard release builds do not include the submenu.
+The window is titled **Cloud Dev — Simulated**. It never opens GitHub, reads credentials, scans folders, uploads sessions, saves onboarding progress or emits Cloud analytics. Learn more is also simulated in this window. Use the information screen in a local-only build to test the Cloud page link. Official releases do not include the submenu.

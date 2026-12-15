@@ -20,6 +20,14 @@ CI changes, and documentation that no user acts on stay out — see
 
 ## [Unreleased]
 
+### Added
+
+- Antiburn Cloud is available when you install or upgrade Desktop. Open
+  **Settings > Sessions** to sign in with GitHub. On macOS and Linux, choose
+  folders and a workspace to sync. Windows supports sign-in but not session
+  uploads or CLI Cloud reads. You can keep working offline. If you use
+  Antiburn locally, installing or upgrading does not start session uploads.
+
 ## [0.13.0] - 2026-12-02
 
 ### Added

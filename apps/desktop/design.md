@@ -2095,8 +2095,9 @@ The previews and footers keep their existing live announcements.
 
 ## Cloud onboarding
 
-These layouts are for development builds. Antiburn Cloud is not live, and public
-builds keep it disabled. The public Cloud page is a [waiting-list signup](https://antiburn.com/cloud/).
+Official releases and Cloud-enabled development builds offer optional setup.
+Keep sign-in separate from folder approval. Windows supports sign-in but
+does not support session uploads.
 
 Cloud setup uses the onboarding palette, controls, and motion tokens.
 **Use locally for now** appears on the sync introduction. **Back** returns

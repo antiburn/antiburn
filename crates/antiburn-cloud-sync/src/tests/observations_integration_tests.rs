@@ -171,6 +171,98 @@ fn folder(id: impl Into<String>) -> FolderEvidence {
 }
 
 #[tokio::test]
+async fn only_an_older_accepted_capture_needs_one_checkout_review_after_restart() {
+    let mut fixture = Fixture::new().await;
+    let policy = fixture
+        .save(
+            0,
+            [
+                ("folder".into(), "dest".into(), None),
+                ("first".into(), "dest".into(), None),
+            ],
+        )
+        .await;
+    let time = now_ms() - 100;
+    for expected in [3, 1, 0] {
+        let mut observations = Vec::new();
+        for source in ["legacy", "current", "other-workspace"] {
+            let routes = if source == "other-workspace" {
+                ["folder", "unapproved"]
+            } else {
+                ["first", "folder"]
+            };
+            let mut read = fixture
+                .observation(
+                    source,
+                    routes.map(|id| RouteEvidence::OwnedCwd(folder(id))).into(),
+                    true,
+                )
+                .await;
+            read.locator.format = CaptureSourceKind::ClaudeJsonl;
+            read.evidence.activity.as_mut().unwrap().unix_millis = time;
+            let root = fixture.temp.path();
+            read.capture_folders = vec![root.join("a"), root.join("b")];
+            read.recorded_cwds = Some(read.capture_folders.clone());
+            read.folder_proofs = vec![
+                FolderProof {
+                    path: root.join("a"),
+                    directory_id: routes[0].into(),
+                    checkout_root: source != "other-workspace",
+                },
+                FolderProof {
+                    path: root.join("b"),
+                    directory_id: "folder".into(),
+                    checkout_root: true,
+                },
+            ];
+            observations.push(read);
+        }
+        let page = fixture.submit(policy.revision, observations).await;
+        assert_eq!(page.new_deliveries, expected);
+        if expected == 3 {
+            fixture.queue.write(|tx| {
+                tx.execute("UPDATE sync_deliveries SET state = 'accepted', receipt = CAST(json_object('fingerprint', json_object('source_fingerprint', ?1)) AS BLOB)", ["a".repeat(64)])?;
+                tx.execute("UPDATE sync_delivery_policy SET evidence = CAST(json_remove(CAST(evidence AS TEXT), '$.checkout_scan_version') AS BLOB)
+                    WHERE capture_id IN (SELECT capture_id FROM sync_deliveries WHERE source_id != 'current')", [])?;
+                Ok::<_, PolicyError>(())
+            }).await.unwrap();
+        } else if expected == 1 {
+            // Restart with an older review already waiting for a retry.
+            fixture.queue.write(|tx| {
+                assert_eq!(tx.execute(
+                    "UPDATE sync_deliveries SET
+                         activity_key = replace(activity_key, ':checkout-v2:', ':checkout-v1:'),
+                         selection = CAST(replace(CAST(selection AS TEXT), ':checkout-v2:', ':checkout-v1:') AS BLOB),
+                         failures = 1
+                     WHERE state = 'selected' AND activity_key LIKE '%:checkout-v2:%'",
+                    [],
+                )?, 1);
+                Ok::<_, PolicyError>(())
+            }).await.unwrap();
+        }
+        fixture.queue = Queue::open(fixture.temp.path().join("cloud.sqlite"))
+            .await
+            .unwrap();
+    }
+    let selected = fixture
+        .queue
+        .read(|tx| {
+            let bytes: Vec<u8> = tx.query_row(
+                "SELECT selection FROM sync_deliveries WHERE state='selected' AND failures=1",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok::<Delivery, PolicyError>(serde_json::from_slice(&bytes)?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(selected.identity.source_id, "legacy");
+    assert!(selected.activity_key.contains(":checkout-v1:"));
+    assert_eq!(selected.checkout_review().unwrap().1, "a".repeat(64));
+    assert_eq!(selected.activity_and_title(), ("activity", None));
+}
+
+#[tokio::test]
 async fn an_oversized_observation_keeps_its_activity_without_blocking_the_page() {
     let fixture = Fixture::new().await;
     let policy = fixture.save(0, [("a".into(), "dest".into(), None)]).await;

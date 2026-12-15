@@ -117,6 +117,14 @@ The installers verify release checksums. macOS also verifies the application
 signature with Gatekeeper. Manual packages are available from the
 [latest release](https://github.com/antiburn/antiburn/releases/latest).
 
+## Optional Cloud sync
+
+Official Desktop releases include Antiburn Cloud. You can keep working offline.
+Installing, upgrading, or signing in does not start uploads for local-only users.
+To sign in with GitHub, open **Settings > Sessions**. On macOS and Linux,
+[choose folders and a workspace](docs/cloud/onboarding.md#choose-folders) to
+sync. Windows supports sign-in but not session uploads or CLI Cloud reads.
+
 ## Development
 
 `antiburn-local` owns local session discovery, parsing, and analysis. The separate
@@ -126,8 +134,8 @@ network client. The Tauri desktop app in `apps/desktop` owns the UI and host
 integration. See [capture and local analysis](docs/cloud/capture.md#capture-and-local-analysis)
 for the data boundary.
 
-Antiburn Cloud is not live. [Sign up for the Cloud waiting list on antiburn.com](https://antiburn.com/cloud/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=cloud_waitlist).
-Public builds keep Cloud disabled until launch.
+Cargo defaults omit `cloud`. The [Desktop development launcher](apps/desktop/README.md)
+selects it explicitly and uses a separate debug profile.
 
 Rust uses the toolchain in `rust-toolchain.toml`. Desktop development also needs
 Node 22+, pnpm, and the

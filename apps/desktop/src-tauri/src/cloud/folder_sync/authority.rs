@@ -152,21 +152,10 @@ impl Authority for DesktopAuthority {
         #[cfg(unix)]
         {
             let mut sections = MetadataSections::new();
-            if let Some(cwd) = candidate.admitted_project_path()
-                && let Some((root, source)) = approved_checkout(&self.0, delivery, cwd)
-                && let Some(section) = tauri::async_runtime::block_on(
-                    super::super::repository_checkout::capture_section(
-                        cwd,
-                        root,
-                        source.ignored_paths,
-                    ),
-                )
-                && approved_checkout(&self.0, delivery, cwd).is_some_and(
-                    |(current_root, current)| {
-                        current_root == root && current.local_generation == source.local_generation
-                    },
-                )
-            {
+            if let Some(section) = checkout_section(candidate, |cwd| {
+                let (root, source) = approved_checkout(&self.0, delivery, cwd)?;
+                Some((root, source.local_generation, source.ignored_paths))
+            }) {
                 sections.insert("antiburn.git-checkout".into(), section);
             }
             if delivery.selected_title_fingerprint().is_some()
@@ -336,6 +325,32 @@ fn owner(delivery: &Delivery) -> PolicyOwner {
         issuer: delivery.service.issuer.clone(),
         account_id: delivery.identity.account_id.clone(),
     }
+}
+
+/// Only owned directories can nominate a checkout. The v1 section has room
+/// for one snapshot. Try distinct roots in recorded path order until one
+/// survives both the Git snapshot check and the live permission check.
+#[cfg(unix)]
+fn checkout_section<'a>(
+    candidate: &Candidate,
+    approve: impl Fn(&Path) -> Option<(&'a Path, u64, std::collections::HashSet<String>)>,
+) -> Option<antiburn_cloud_capture::MetadataSection> {
+    let mut seen = std::collections::HashSet::new();
+    for cwd in candidate.admitted_project_paths() {
+        let Some((root, generation, ignored)) = approve(cwd) else {
+            continue;
+        };
+        if seen.insert(root)
+            && let Some(section) = tauri::async_runtime::block_on(
+                super::super::repository_checkout::capture_section(cwd, root, ignored),
+            )
+            && approve(cwd)
+                .is_some_and(|(current, revision, _)| current == root && revision == generation)
+        {
+            return Some(section);
+        }
+    }
+    None
 }
 
 /// Use the saved physical checkout boundary only if this delivery has a live

@@ -503,6 +503,12 @@ impl ReaderState {
         event.thread_id = Some(message.session_id.clone());
 
         self.observe_usage(value, &mut event, sink);
+        if let Some((provider, tier)) = message.session.served_tiers.get(message_id)
+            && provider == provider_id
+            && let Some(mode) = crate::pricing::rates::mode(Some(provider), tier)
+        {
+            event.speed = Some(mode.to_owned());
+        }
         let hint = ProviderHint {
             provider: provider_id.to_owned(),
             model: Some(model_id.to_owned()),
@@ -581,6 +587,8 @@ impl ReaderState {
         sink: &mut dyn RecordSink,
     ) {
         let mut accounting = StepAccounting::default();
+        event.speed = crate::analysis::pricing::message_speed(value, event.provider.as_deref());
+        event.missing_usage = [true; 4];
         if let Some(variant) = value.pointer("/model/variant") {
             match variant
                 .as_str()
@@ -591,17 +599,14 @@ impl ReaderState {
             }
         }
         match value.get("tokens") {
-            Some(tokens) => match TokenClasses::parse(tokens)
-                .and_then(|tokens| tokens.normalized_usage().map(|usage| (tokens, usage)))
-            {
-                Some((tokens, usage)) => {
-                    accounting.token_classes = Some(tokens);
-                    event.usage = usage;
+            Some(tokens) => match step_tokens(tokens, event) {
+                Some(classes) => {
+                    accounting.token_classes = Some(classes);
+                    if event.missing_usage.contains(&true) || tokens.get("reasoning").is_none() {
+                        self.partial(PartialReason::MalformedRecord, sink);
+                    }
                 }
-                None => {
-                    self.cache_write_complete = false;
-                    self.partial(PartialReason::MalformedRecord, sink);
-                }
+                None => self.partial(PartialReason::MalformedRecord, sink),
             },
             None => self.cache_write_complete = false,
         }
@@ -785,6 +790,29 @@ impl ReaderState {
             ..SessionSummary::default()
         }
     }
+}
+
+/// Count only reported tokens against the session total. The flags distinguish
+/// absent counters from measured zeros when the metrics sink prices the gaps.
+fn step_tokens(tokens: &Value, event: &mut NormalizedEvent) -> Option<TokenClasses> {
+    tokens.as_object()?;
+    let count = |path: &str| match tokens.pointer(path) {
+        None => Some(0),
+        Some(value) => u64::try_from(value.as_i64()?).ok(),
+    };
+    let classes = TokenClasses {
+        input_tokens: count("/input")?,
+        visible_output_tokens: count("/output")?,
+        reasoning_tokens: count("/reasoning")?,
+        cache_read_tokens: count("/cache/read")?,
+        cache_write_tokens: count("/cache/write")?,
+    };
+    let usage = classes.normalized_usage()?;
+    i64::try_from(usage.output_tokens).ok()?;
+    event.usage = usage;
+    event.missing_usage = ["/input", "/output", "/cache/read", "/cache/write"]
+        .map(|path| tokens.pointer(path).is_none());
+    Some(classes)
 }
 
 fn base_event(value: &Value, role: Role) -> Option<NormalizedEvent> {

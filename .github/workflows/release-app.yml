@@ -242,6 +242,7 @@ jobs:
           mkdir -p sbom
           cargo cyclonedx \
             --manifest-path apps/desktop/src-tauri/Cargo.toml \
+            --features distribution,analytics,cloud \
             --format json \
             --all \
             --target all \
@@ -261,8 +262,8 @@ jobs:
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          cargo cyclonedx --manifest-path apps/cli/Cargo.toml --format json --all --target all --spec-version 1.5 --override-filename "antiburn-${VERSION}-cli"
-          mv apps/cli/antiburn-${VERSION}-cli*.json sbom/antiburn-${VERSION}-cli.cdx.json
+          cargo cyclonedx --manifest-path apps/cli/Cargo.toml --features cloud --format json --all --target all --spec-version 1.5 --override-filename "antiburn-${VERSION}-cli"
+          mv "apps/cli/antiburn-${VERSION}-cli"*.json "sbom/antiburn-${VERSION}-cli.cdx.json"
 
       # Production dependencies only: the linter, the test runner, and the
       # bundler are not in the shipped webview bundle.
@@ -687,7 +688,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: node scripts/build-cli-sidecar.mjs --target "$TARGET"
+        run: node scripts/build-cli-sidecar.mjs --cloud --target "$TARGET"
 
       - name: Sign CLI before app signing and notarization
         if: runner.os == 'macOS'
@@ -706,13 +707,15 @@ jobs:
       - name: Prepare Linux CLI for AppImage bundling
         if: runner.os == 'Linux'
         shell: bash
-        run: patchelf --set-rpath '$ORIGIN' apps/desktop/src-tauri/cli-payload/antiburn-cli
+        run: patchelf --set-rpath "\$ORIGIN" apps/desktop/src-tauri/cli-payload/antiburn-cli
 
       - name: Seal CLI manifest
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: node scripts/build-cli-sidecar.mjs --finalize --target "$TARGET"
+        run: |
+          node scripts/build-cli-sidecar.mjs --finalize --cloud --target "$TARGET"
+          cp apps/desktop/src-tauri/cli-payload/manifest.json "$RUNNER_TEMP/sealed-cli.json"
 
       - name: Build and sign
         shell: bash
@@ -763,26 +766,49 @@ jobs:
           fi
           if [[ -n "${TAURI_SIGNING_CONFIG:-}" ]]; then
             pnpm --filter @antiburn/desktop exec tauri build \
-              --features distribution,analytics --target "$TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.sidecar.conf.json --config "$TAURI_SIGNING_CONFIG"
+              --features distribution,analytics,cloud --target "$TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.sidecar.conf.json --config "$TAURI_SIGNING_CONFIG"
           else
             pnpm --filter @antiburn/desktop exec tauri build \
-              --features distribution,analytics --target "$TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.sidecar.conf.json
+              --features distribution,analytics,cloud --target "$TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.sidecar.conf.json
           fi
 
-      - name: Verify the Linux AppImage
+      - name: Verify the Linux AppImage and Debian package
         if: runner.os == 'Linux'
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          bundle="apps/desktop/src-tauri/target/${TARGET}/release/bundle/appimage"
-          mapfile -t images < <(find "$bundle" -maxdepth 1 -type f -name '*.AppImage' | sort)
-          if [[ "${#images[@]}" -ne 1 ]]; then
-            echo "::error::Expected one AppImage to verify, found ${#images[@]}."
-            exit 1
-          fi
-          node scripts/verify-linux-appimage.mjs "${images[0]}" "$TARGET"
+          bundle="apps/desktop/src-tauri/target/${TARGET}/release/bundle"
+          shopt -s failglob
+          images=("$bundle"/appimage/*.AppImage)
+          packages=("$bundle"/deb/*.deb)
+          test "${#images[@]}" -eq 1
+          test "${#packages[@]}" -eq 1
+          node scripts/verify-linux-appimage.mjs "${images[0]}" "$TARGET" "$RUNNER_TEMP/sealed-cli.json"
+          dpkg-deb --extract "${packages[0]}" "$RUNNER_TEMP/deb"
+          node scripts/verify-packaged-cli.mjs "$RUNNER_TEMP/deb/usr/lib/antiburn/cli-payload" "$TARGET" "$RUNNER_TEMP/sealed-cli.json"
+
+      - name: Verify the CLI in the macOS disk image and updater
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bundle="apps/desktop/src-tauri/target/${TARGET}/release/bundle"
+          shopt -s failglob
+          images=("$bundle"/dmg/*.dmg)
+          test "${#images[@]}" -eq 1
+          mkdir "$RUNNER_TEMP/updater" "$RUNNER_TEMP/dmg"
+          tar -xzf "$bundle/macos/antiburn.app.tar.gz" -C "$RUNNER_TEMP/updater"
+          hdiutil attach -readonly -nobrowse -mountpoint "$RUNNER_TEMP/dmg" "${images[0]}"
+          trap 'hdiutil detach "$RUNNER_TEMP/dmg"' EXIT
+          for root in "$RUNNER_TEMP/updater" "$RUNNER_TEMP/dmg"; do
+            payload="$root/antiburn.app/Contents/Resources/cli-payload"
+            codesign --verify --strict "$payload/antiburn-cli"
+            node scripts/verify-packaged-cli.mjs "$payload" "$TARGET" "$RUNNER_TEMP/sealed-cli.json"
+          done
 
       # Signing that is not verified is a claim, not a fact.
       - name: Verify the macOS signature and notarization ticket
@@ -837,6 +863,12 @@ jobs:
           $uninstaller = Join-Path $directory 'uninstall.exe'
           Assert-WindowsSignature -FilePath $application
           Assert-WindowsSignature -FilePath $uninstaller
+          $payload = Join-Path $directory 'cli-payload'
+          Assert-WindowsSignature -FilePath (Join-Path $payload 'antiburn-cli.exe')
+          node scripts/verify-packaged-cli.mjs $payload $env:TARGET "$env:RUNNER_TEMP/sealed-cli.json"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Installed CLI verification failed."
+          }
           $process = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru
           if ($process.ExitCode -ne 0 -or (Test-Path -LiteralPath $application)) {
             throw "Silent uninstall failed with exit code $($process.ExitCode)."

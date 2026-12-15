@@ -255,15 +255,18 @@ impl Authority for TestAuthority {
                 })
                 .unwrap_or_default();
         }
-        if delivery.identity.capture_id != "finalize" {
+        if delivery.identity.capture_id != "finalize"
+            && !delivery.activity_key.contains(":checkout-v1:")
+        {
             return Default::default();
         }
         use serde_json::json;
         use sha2::{Digest, Sha256};
 
         let Some(commit) = candidate
-            .admitted_project_path()
-            .and_then(|cwd| fs::read_to_string(cwd.join("synthetic-head")).ok())
+            .admitted_project_paths()
+            .iter()
+            .find_map(|cwd| fs::read_to_string(cwd.join("synthetic-head")).ok())
         else {
             return Default::default();
         };
@@ -481,6 +484,93 @@ async fn released(queue: &Queue, id: &str) -> bool {
     live_delivery_status(queue, id)
         .await
         .is_some_and(|status| status.spool_released)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn checkout_review_retries_after_restart_and_skips_an_already_observed_checkout() {
+    let server = Loopback::start().await;
+    let tree = Tree::new();
+    let format = CaptureSourceKind::ClaudeJsonl;
+    let project = tree.materialize("checkout", format);
+    let second = tree.root.join("second");
+    fs::create_dir(&second).unwrap();
+    let path = project.join("synthetic-main-session.jsonl");
+    let data = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        data.replacen(tree.project.to_str().unwrap(), second.to_str().unwrap(), 1),
+    )
+    .unwrap();
+    let mut delivery = tree.delivery(
+        &server.service,
+        "original",
+        1,
+        locator(format, project, "synthetic-main-session", "checkout"),
+    );
+    delivery.approved_folders.push(second.clone());
+    delivery.recorded_cwds = Some(delivery.approved_folders.clone());
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || released(&queue, "original").await).await;
+    let original = queue
+        .status("original")
+        .await
+        .unwrap()
+        .unwrap()
+        .receipt
+        .unwrap();
+    delivery.identity.capture_id = "review".into();
+    delivery.activity_key = format!(
+        "activity-original:checkout-v1:{}",
+        original.fingerprint.source_fingerprint
+    );
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    until_checked(&server, async || {
+        queue.read(|tx| Ok::<bool, QueueError>(tx.query_row(
+            "SELECT state='selected' AND failures > 0 AND export_started=0 FROM sync_deliveries WHERE capture_id='review'",
+            [], |row| row.get(0))?)).await.unwrap()
+    }).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    drop(queue);
+
+    fs::write(second.join("synthetic-head"), "a".repeat(40)).unwrap();
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || released(&queue, "review").await).await;
+    let reviewed = queue
+        .status("review")
+        .await
+        .unwrap()
+        .unwrap()
+        .receipt
+        .unwrap();
+    assert_ne!(original.fingerprint, reviewed.fingerprint);
+    delivery.identity.capture_id = "unchanged".into();
+    delivery.activity_key = format!(
+        "activity-original:checkout-v1:{}",
+        reviewed.fingerprint.source_fingerprint
+    );
+    queue.enqueue(vec![delivery]).await.unwrap();
+    until_checked(&server, async || {
+        live_delivery_status(&queue, "unchanged")
+            .await
+            .unwrap()
+            .state
+            == DeliveryState::Stale
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(server.state.lock().unwrap().finalizations.len(), 2);
 }
 
 async fn revoke_test_delivery(queue: &Queue, id: &'static str) {

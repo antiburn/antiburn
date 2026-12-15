@@ -43,10 +43,10 @@ pub(super) fn assessment(
         return Some(not_assessed("missing_target_timestamp"));
     };
     let pricing = match cost::load_pricing(database_path, config.pricing_snapshot_path.as_deref()) {
-        Ok(Some(pricing)) => pricing,
-        Ok(None) | Err(_) => {
+        Ok(pricing) => pricing,
+        Err(_) => {
             tracing::warn!(event = "session_price_outlier_pricing_unavailable");
-            return Some(not_assessed("pricing_unavailable"));
+            std::collections::HashMap::new()
         }
     };
     let Some(target_cost) = cost::session_cost(
@@ -145,7 +145,7 @@ fn not_assessed_with_sample(reason: &str, sample_size: usize) -> CheckAssessment
 #[cfg(test)]
 fn row_model_json(tokens: u64) -> (String, String) {
     let breakdown = serde_json::json!({
-        "test-model": {
+        "gpt-6.2-sol": {
             "input_tokens": tokens,
             "output_tokens": 0,
             "cache_read_tokens": 0,
@@ -238,12 +238,13 @@ fn test_config() -> Config {
 fn price_snapshot() -> String {
     serde_json::json!({
         "schema": 2,
+        "rate_schema": 1,
         "source": "models.dev",
         "version": "2026-10-16",
         "fetched_at": "2026-10-16T00:00:00Z",
         "etag": null,
         "models": {
-            "test-model": {
+            "gpt-6.2-sol": {
                 "input_cost_per_token": 0.000001,
                 "output_cost_per_token": 0.0,
                 "cache_read_cost_per_token": 0.0,

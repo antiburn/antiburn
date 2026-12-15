@@ -331,6 +331,8 @@ impl CopilotSessionReader {
                 logical_parent_uuid: None,
                 thread_id: agent_id,
                 proven_subagent_launches: None,
+                missing_usage: [false; 4],
+                cumulative_delta: false,
             })));
         }
         if state.shutdown
@@ -634,6 +636,8 @@ impl CopilotState {
                 logical_parent_uuid: None,
                 thread_id: None,
                 proven_subagent_launches: None,
+                missing_usage: [false; 4],
+                cumulative_delta: false,
             })));
         }
         self.shutdown = true;

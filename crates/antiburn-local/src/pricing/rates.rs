@@ -1,0 +1,255 @@
+//! Resolve request rates before combining token counts. Saved keys retain
+//! the context threshold and promotion period, never the current wall clock.
+use super::{ModelPricing, canonical_model_key, normalize_model_key};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, sync::LazyLock};
+
+#[derive(Deserialize)]
+struct Catalog {
+    version: u32,
+    rates: HashMap<String, [u64; 4]>,
+    aliases: HashMap<String, String>,
+    modes: HashMap<String, String>,
+    benchmark: String,
+    promotion: Promotion,
+}
+
+#[derive(Deserialize)]
+struct Promotion {
+    models: Vec<String>,
+    start: i64,
+    end: i64,
+}
+
+static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
+    let data: Catalog = serde_json::from_str(include_str!("rates.json")).expect("bundled rates");
+    assert_eq!(data.version, 1);
+    data
+});
+
+pub(crate) fn mode(provider: Option<&str>, value: &str) -> Option<&'static str> {
+    let value = value.trim().to_ascii_lowercase();
+    CATALOG
+        .modes
+        .get(&value)
+        .or_else(|| CATALOG.modes.get(&format!("{}/{}", provider?, value)))
+        .map(String::as_str)
+}
+
+fn qualified(model: &str) -> String {
+    let base = canonical_model_key(model);
+    let id = CATALOG.aliases.get(&base).unwrap_or(&base);
+    let provider = if id.starts_with("claude-") {
+        "anthropic"
+    } else {
+        "openai"
+    };
+    format!("{provider}/{id}")
+}
+
+fn variant(model: &str) -> (&str, Option<&'static str>) {
+    for speed in ["ultrafast", "fast"] {
+        if let Some(base) = model
+            .strip_suffix(speed)
+            .and_then(|s| s.strip_suffix(['-', '_', ' ']))
+            && CATALOG.rates.contains_key(&qualified(base))
+        {
+            return (base, Some(speed));
+        }
+    }
+    (model, None)
+}
+
+pub(crate) fn in_promotion(ms: i64) -> bool {
+    let promo = &CATALOG.promotion;
+    (promo.start..promo.end).contains(&ms)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RequestRate {
+    speed: Speed,
+    threshold: u64,
+    promotion: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+enum Speed {
+    #[default]
+    Model,
+    Standard,
+    Fast,
+    Ultrafast,
+}
+
+impl RequestRate {
+    pub(crate) fn new(
+        model: &str,
+        speed: Option<&str>,
+        context: u64,
+        timestamp: Option<i64>,
+        bands: &HashMap<String, Vec<u64>>,
+    ) -> Self {
+        let (base, suffix) = variant(model);
+        let provider = base
+            .split_once('/')
+            .map(|(p, _)| p)
+            .or_else(|| base.starts_with("gpt-").then_some("openai"));
+        let speed = match speed.and_then(|s| mode(provider, s)).or(suffix) {
+            Some("standard") => Speed::Standard,
+            Some("fast") => Speed::Fast,
+            Some("ultrafast") => Speed::Ultrafast,
+            _ => Speed::Model,
+        };
+        let threshold = if context == 0 {
+            0
+        } else {
+            let canonical = qualified(base);
+            let mut band = 0;
+            for limit in [200_000, 272_000] {
+                if context > limit && CATALOG.rates.contains_key(&format!("{canonical}@{limit}")) {
+                    band = limit;
+                }
+            }
+            if let Some(limits) = bands.get(base) {
+                band = limits
+                    .iter()
+                    .copied()
+                    .filter(|limit| context > *limit)
+                    .max()
+                    .unwrap_or_default();
+            }
+            band
+        };
+        Self {
+            speed,
+            threshold,
+            promotion: (speed == Speed::Ultrafast)
+                .then(|| timestamp.map(in_promotion))
+                .flatten(),
+        }
+    }
+
+    pub(crate) fn key(self, model: &str, fallback_ms: i64) -> String {
+        let model = normalize_model_key(model.trim());
+        let (base, suffix) = variant(model);
+        let speed = match self.speed {
+            Speed::Model => suffix.unwrap_or("standard"),
+            Speed::Standard => "standard",
+            Speed::Fast => "fast",
+            Speed::Ultrafast => "ultrafast",
+        };
+        let mut key = base.to_owned();
+        // Keep explicit modes separate from model names outside the catalog.
+        let tagged = speed != "standard" && !CATALOG.rates.contains_key(&qualified(base));
+        if speed != "standard" && !tagged {
+            key.push('-');
+            key.push_str(speed);
+        }
+        if self.threshold > 0 {
+            key.push_str(&format!("@{}", self.threshold));
+        }
+        if tagged {
+            key.push('@');
+            key.push_str(speed);
+        }
+        if speed == "ultrafast"
+            && CATALOG
+                .promotion
+                .models
+                .contains(&canonical_model_key(base))
+            && self.promotion.unwrap_or_else(|| in_promotion(fallback_ms))
+        {
+            key.push_str("@promo");
+        }
+        key
+    }
+}
+
+fn from_fixed([input, output, read, write]: [u64; 4]) -> ModelPricing {
+    ModelPricing {
+        input_cost_per_token: input as f64 / 1e12,
+        output_cost_per_token: output as f64 / 1e12,
+        cache_read_cost_per_token: read as f64 / 1e12,
+        cache_write_cost_per_token: write as f64 / 1e12,
+    }
+}
+
+/// Prefer the provider's own prices before equivalent models. A dated rate
+/// always wins over a cached tier.
+pub(crate) fn resolve(
+    key: &str,
+    runtime: &HashMap<String, ModelPricing>,
+    estimate: bool,
+) -> Option<ModelPricing> {
+    let key = key.to_ascii_lowercase();
+    let (key, promo) = key
+        .strip_suffix("@promo")
+        .map_or((key.as_str(), false), |s| (s, true));
+    let (key, explicit) = match key.rsplit_once('@') {
+        Some((key, speed @ ("fast" | "ultrafast"))) => (key, Some(speed)),
+        _ => (key, None),
+    };
+    let (model, band) = key.split_at(key.find('@').unwrap_or(key.len()));
+    let (base, speed) = match explicit {
+        Some(speed) => (model, Some(speed)),
+        None => variant(model),
+    };
+    let canonical = qualified(base);
+    let dated = speed == Some("ultrafast")
+        && CATALOG
+            .promotion
+            .models
+            .contains(&canonical_model_key(base));
+    let get = |k: &str| super::lookup_pricing(k, runtime).cloned();
+    let tier = speed.map_or(String::new(), |s| format!("-{s}"));
+    if !dated && let Some(rate) = get(&format!("{base}{tier}{band}")) {
+        return Some(rate);
+    }
+    let multiplier = match speed {
+        Some("fast") => 2,
+        Some("ultrafast") if dated && promo => 3,
+        Some("ultrafast") => 6,
+        _ => 1,
+    };
+    let base_band = get(&format!("{base}{band}"));
+    if base.contains('/')
+        && base != canonical
+        && let Some(rate) = base_band.clone().or_else(|| get(base))
+    {
+        return Some(scale(rate, multiplier));
+    }
+    if dated
+        && promo
+        && let Some(rate) = CATALOG.rates.get(&format!("{canonical}{tier}{band}"))
+    {
+        return Some(from_fixed(*rate));
+    }
+    let equivalent = |suffix: &str| {
+        CATALOG.rates.get(&canonical)?;
+        let id = format!("{canonical}{suffix}");
+        get(&id).or_else(|| CATALOG.rates.get(&id).copied().map(from_fixed))
+    };
+    if !dated && let Some(rate) = equivalent(&format!("{tier}{band}")) {
+        return Some(rate);
+    }
+    let base_rate = base_band
+        .or_else(|| equivalent(band))
+        .or_else(|| get(base))
+        .or_else(|| equivalent(""))
+        .or_else(|| {
+            (estimate && !base.is_empty()).then(|| from_fixed(CATALOG.rates[&CATALOG.benchmark]))
+        })?;
+    Some(scale(base_rate, multiplier))
+}
+
+fn scale(base_rate: ModelPricing, multiplier: u64) -> ModelPricing {
+    from_fixed(
+        [
+            base_rate.input_cost_per_token,
+            base_rate.output_cost_per_token,
+            base_rate.cache_read_cost_per_token,
+            base_rate.cache_write_cost_per_token,
+        ]
+        .map(|v| ((v * 1e12).round() as u64).saturating_mul(multiplier)),
+    )
+}

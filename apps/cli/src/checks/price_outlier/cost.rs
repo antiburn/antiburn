@@ -10,26 +10,28 @@ const MAX_PRICING_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MODELS: usize = 50_000;
 const MAX_MODEL_ID_BYTES: usize = 512;
 const SNAPSHOT_SCHEMA: u32 = 2;
-const LEGACY_SNAPSHOT_SCHEMA: u32 = 1;
+const RATE_SCHEMA: u32 = 1;
 
 #[derive(Debug, Deserialize)]
 struct PricingSnapshot {
     schema: u32,
+    rate_schema: u32,
     source: String,
     version: String,
     models: HashMap<String, ModelPricing>,
 }
 
+/// An empty map lets `calculate_cost` use only bundled model rates.
 pub(super) fn load_pricing(
     database_path: &Path,
     override_path: Option<&Path>,
-) -> Result<Option<HashMap<String, ModelPricing>>, String> {
+) -> Result<HashMap<String, ModelPricing>, String> {
     let path = override_path
         .map(Path::to_path_buf)
         .unwrap_or_else(|| database_path.with_file_name(DEFAULT_PRICING_SNAPSHOT_FILENAME));
     let metadata = match std::fs::metadata(&path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
         Err(error) => return Err(format!("could not inspect model pricing snapshot: {error}")),
     };
     if metadata.len() > MAX_PRICING_SNAPSHOT_BYTES {
@@ -40,7 +42,7 @@ pub(super) fn load_pricing(
     let snapshot: PricingSnapshot = serde_json::from_slice(&contents)
         .map_err(|error| format!("invalid model pricing snapshot: {error}"))?;
     validate_snapshot(&snapshot)?;
-    Ok(Some(snapshot.models))
+    Ok(snapshot.models)
 }
 
 pub(super) fn session_cost(
@@ -82,7 +84,8 @@ fn median(costs: &[f64]) -> f64 {
 }
 
 fn validate_snapshot(snapshot: &PricingSnapshot) -> Result<(), String> {
-    if !matches!(snapshot.schema, SNAPSHOT_SCHEMA | LEGACY_SNAPSHOT_SCHEMA)
+    if snapshot.schema != SNAPSHOT_SCHEMA
+        || snapshot.rate_schema != RATE_SCHEMA
         || snapshot.source != "models.dev"
     {
         return Err("unsupported model pricing snapshot format".to_owned());
@@ -135,6 +138,7 @@ mod tests {
     fn snapshot(prices: serde_json::Value) -> String {
         json!({
             "schema": 2,
+            "rate_schema": 1,
             "source": "models.dev",
             "version": "2026-10-16",
             "fetched_at": "2026-10-16T00:00:00Z",
@@ -167,31 +171,37 @@ mod tests {
     }
 
     #[test]
-    fn loads_valid_current_and_legacy_snapshot_schemas() {
+    fn requires_current_snapshot_and_rate_schemas() {
         let temp = tempdir().unwrap();
         let database = temp.path().join("antiburn.sqlite3");
         let path = temp.path().join("model-pricing.json");
-        fs::write(
-            &path,
-            snapshot(json!({"test-model": rates(0.000001)}))
-                .replace("\"schema\":2", "\"schema\":1"),
-        )
-        .unwrap();
-        assert!(load_pricing(&database, None).unwrap().is_some());
-        fs::write(&path, snapshot(json!({"test-model": rates(0.000001)}))).unwrap();
-        assert!(load_pricing(&database, None).unwrap().is_some());
+        let current = snapshot(json!({"test-model": rates(0.000001)}));
+        fs::write(&path, &current).unwrap();
+        assert!(
+            load_pricing(&database, None)
+                .unwrap()
+                .contains_key("test-model")
+        );
+        for invalid in [
+            current.replace("\"schema\":2", "\"schema\":1"),
+            current.replace("\"rate_schema\":1,", ""),
+            current.replace("\"rate_schema\":1", "\"rate_schema\":0"),
+            current.replace("\"rate_schema\":1", "\"rate_schema\":2"),
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(load_pricing(&database, None).is_err());
+        }
     }
 
     #[test]
-    fn rejects_unsafe_or_unusable_snapshots_and_treats_missing_as_unavailable() {
+    fn rejects_unsafe_or_unusable_snapshots() {
         let temp = tempdir().unwrap();
         let database = temp.path().join("antiburn.sqlite3");
         let path = temp.path().join("model-pricing.json");
-        assert!(load_pricing(&database, None).unwrap().is_none());
         for content in [
             snapshot(json!({})),
             snapshot(json!({"test-model": rates(-1.0)})),
-            r#"{"schema":2,"source":"models.dev","version":"2026-10-16","models":{"test-model":{"input_cost_per_token":1e999,"output_cost_per_token":0,"cache_read_cost_per_token":0,"cache_write_cost_per_token":0}}}"#.to_owned(),
+            r#"{"schema":2,"rate_schema":1,"source":"models.dev","version":"2026-10-16","models":{"test-model":{"input_cost_per_token":1e999,"output_cost_per_token":0,"cache_read_cost_per_token":0,"cache_write_cost_per_token":0}}}"#.to_owned(),
             snapshot(json!({"test-model": {"input_cost_per_token": "bad"}})),
             snapshot(json!({"test-model": rates(0.000001)})).replace("2026-10-16", "bad-date"),
         ] {

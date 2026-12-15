@@ -1,13 +1,14 @@
 # Cloud desktop contract
 
-Antiburn Cloud is waitlisted. [Sign up for the waiting list](https://antiburn.com/cloud/).
-Standard public builds keep Cloud disabled. This contract covers opt-in
-Cloud-enabled development builds, not production availability.
+Official Desktop releases include Cloud on all platforms. Installing,
+upgrading, or signing in does not start uploads for local-only users.
+On macOS and Linux, [approve folders](onboarding.md#choose-folders) to sync.
+Windows supports sign-in but not Desktop capture or CLI Cloud reads.
 
-Development builds use a browser-approved device connection, not a general
+Desktop uses a browser-approved device connection, not a general
 OAuth or OpenID Connect service. Builds without the `cloud` feature omit Cloud
 account commands, account permissions, the callback scheme, and account controls.
-Their Cloud onboarding step links to the public waitlist. Local sessions and
+Their Cloud onboarding step links to the public Cloud page. Local sessions and
 Checks do not need Cloud.
 
 ## Local analysis and Cloud capture
@@ -38,8 +39,8 @@ for the separate controls and input limits.
 ## Desktop build gate
 
 Cloud requires the explicit, non-default Cargo feature `cloud`. Neither an
-environment variable nor the `distribution` feature enables it. The standard
-desktop debug launcher selects it explicitly. Production build commands do not.
+environment variable nor the `distribution` feature enables it. The desktop
+debug launcher and official release commands select it explicitly.
 
 The standard debug launchers use a separate app identifier and data directory.
 Settings, folder consent, auth state, and retry files remain separate from the
@@ -68,8 +69,8 @@ must match the service's exact issuer and resource strings. Debug assertions
 also permit canonical loopback HTTP service origins. A custom release build
 that explicitly enables debug assertions uses the same debug behavior.
 
-Standard release builds keep Cloud disabled. Manually enabling `cloud` without
-debug assertions defaults both origins to `https://api.antiburn.com` when
+Cloud builds without debug assertions, including official releases, default
+both origins to `https://api.antiburn.com` when
 neither variable is set. Set both variables to override that default with
 canonical HTTPS origins. The resource origin owns the device API routes.
 
@@ -264,6 +265,11 @@ the workspace list, not the browser return, to determine eligible destinations.
 ## Credential and logout safety
 
 ### Read sessions from the CLI
+
+Windows Desktop does not provide the local socket. The bundled CLI accepts
+explicit Cloud commands but hides them from the command list. An explicit
+Cloud read can report `not_connected` even when Desktop is signed in.
+Signing in again does not enable CLI Cloud reads on Windows.
 
 On macOS and Linux, a Cloud-enabled CLI can reuse an active, read-capable
 device connection from a running Antiburn Desktop app. The app owns sign-in
@@ -527,9 +533,10 @@ Missing, invalid, or future-dated activity cannot qualify. An unchanged reread
 does not make a future-dated event valid. The 30-day backfill cutoff is
 separate from the editor's rolling local count and the Sessions date filter.
 
-Each independently qualifying workspace gets one delivery for the same
-owned activity. Several matching routes in one workspace do not add
-deliveries. A blocked workspace does not redirect or stop a delivery whose
+Several matching routes in one workspace do not add deliveries. An eligible
+[title change or checkout review](capture.md#standalone-sync-worker) can
+update the same session without changing its activity date.
+A blocked workspace does not redirect or stop a delivery whose
 own approval and access still hold.
 
 ### Capture limits

@@ -759,7 +759,7 @@ pub fn query_model_breakdown(
 }
 
 const PRICING_BREAKDOWN_SQL: &str = "SELECT COALESCE(model, ''), speed, input_tokens, output_tokens,
-        cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, accounting_json IS NOT NULL
+        cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, accounting_json IS NOT NULL, ts_ms
    FROM turn
   WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3 AND claim_fence IN (?4, ?5) AND (claim_fence = ?4 OR (claim_fence = ?5 AND source_key IN (SELECT value FROM json_each(?6))))
     AND (role = 'assistant' OR accounting_json IS NOT NULL) AND (model IS NOT NULL OR accounting_json IS NOT NULL)
@@ -790,7 +790,12 @@ pub fn query_pricing_breakdown(
         if model.is_empty() && !row.get::<_, bool>(7)? {
             continue;
         }
-        let key = crate::analysis::pricing::turn_pricing_key(model, speed.as_deref());
+        let context = as_u64(row.get(2)?)
+            .saturating_add(as_u64(row.get(4)?))
+            .saturating_add(as_u64(row.get(5)?));
+        let rate =
+            crate::analysis::pricing::request_rate(model, speed.as_deref(), context, row.get(8)?);
+        let key = rate.key(model, crate::analysis::pricing::now_ms());
         let entry = breakdown.entry(key).or_default();
         entry.input_tokens = entry.input_tokens.saturating_add(as_u64(row.get(2)?));
         entry.output_tokens = entry.output_tokens.saturating_add(as_u64(row.get(3)?));

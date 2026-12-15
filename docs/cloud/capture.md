@@ -1,7 +1,8 @@
 # Desktop capture
 
-Antiburn Cloud is waitlisted. [Sign up for the waiting list](https://antiburn.com/cloud/).
-This contract describes development-only capture; public builds keep Cloud disabled.
+Official Desktop releases include Cloud. On macOS and Linux, Desktop captures
+sessions only for [approved folders](onboarding.md#choose-folders). Windows
+supports sign-in but not Desktop capture.
 
 Desktop capture preserves provider-native source without using the local normalized session model.
 Claude, Codex, Pi, and Cursor CLI transcript streams retain exact file bytes.
@@ -10,11 +11,11 @@ cells, not database copies.
 Here native refers only to the provider's original session formats, bytes,
 schemas, and recorded identities, not the desktop capture operation.
 
-This public contract is unreleased. The standalone
+The standalone
 [`antiburn-cloud-capture`](../../crates/antiburn-cloud-capture) crate has no network
 client. Its default feature set is empty. All capture code requires the explicit
 non-default Rust feature `cloud`. The library does not enable desktop sync,
-select a service URL, grant consent, or enable production.
+select a service URL, or grant consent.
 
 `CaptureManifest.version` and `CaptureMetadata.version` are the integer `1`.
 Strings, missing versions, and unsupported numbers are invalid. The synthetic
@@ -60,8 +61,8 @@ policy revision still matches, even if the store is not currently readable.
 The worker still needs current source access before sending content.
 Each new approval can select verified activity at or after 30 days before
 its approval time, including that boundary. It can select saved observations
-without another store walk. The queue keeps one delivery per owned activity
-and destination.
+without another store walk. The queue tracks deliveries by owned activity,
+destination and any selected metadata change.
 Before a source read, the queue saves when the read can start. Desktop
 saves the activity proof before it measures an export or checks the folder
 route. It keeps the proof when a later check rejects that source read. If
@@ -92,6 +93,24 @@ title again before export. If the metadata is unavailable, new activity can
 still upload without the section. If an upload already reserved a selected
 title, a temporary read failure keeps that reservation available for retry.
 Pending retries keep their saved bytes.
+
+Normal discovery checks the local checkout reader version for accepted
+captures in all six formats. A missing or older version can qualify for a
+review when an owned working directory has a directly approved checkout.
+Desktop checks the same source generation, membership, approvals, directory
+identities and recorded paths. The worker rebuilds the source fingerprint
+without Git metadata. It retains any verified title and reads the bounded
+source without saving chunks. Only a match with the accepted fingerprint
+proves that the checkout was absent. An approval alone cannot prove that
+an earlier Git read succeeded.
+
+The local review key combines the original activity and title selection,
+the reader version and the accepted fingerprint. The reader version is
+independent of the v1 wire format. A review does not change the session ID
+or activity date. A temporary Git read failure leaves the review available for retry,
+including after restart. The worker needs a verified checkout section before
+reservation. It uses the usual upload plan and receipt, so the destination
+can reuse confirmed parts. A new observation time alone does not select work.
 
 Windows folder route checks accept ordinary and verbatim spellings of the
 same drive path. Drive letters ignore case. Folder names keep their case for
@@ -425,6 +444,33 @@ reservation. Both paths also check the compressed disk budget and room for two
 queue records.
 
 ## Independent stream layout
+
+### Native usage and historical Git records
+
+The [synthetic sources](../../fixtures/cloud/six-routes/README.md) show how
+to keep native measurements apart. Counts are tokens in the provider's own
+categories. Missing fields do not mean zero. Do not add session totals to
+request usage or treat a selected model as proof of the served model.
+
+- OpenCode retains the selected `session_v2` counters, `session_message`
+  model and variant, split `session_part` rows and owned `event` records.
+  A `session.step.ended.1` record can contain provider-specific response
+  data. A `session.usage.recorded.1` record has its own source and counters.
+- Codex retains settings, turn context, response IDs, `token_usage_record`
+  and legacy `token_count` events. A cumulative counter can cover the same
+  response as a request record.
+- Claude and Pi keep the original message, model, API, speed, cache and
+  response fields when recorded. Pi keeps branch links. Cursor keeps the
+  selected composer and referenced bubbles or the original CLI transcript.
+
+Historical branch names, commit IDs and repository references stay with
+their original records. For Pi, use the [paired call and result](pi.md#recorded-routing-evidence)
+to identify the operation and target. Keep the entry IDs and timestamps.
+These records do not describe the [current checkout](capture-metadata.md#desktop-git-checkout).
+Desktop does not copy command output into metadata or calculate token estimates
+for upload.
+
+### Stream order
 
 Claude captures contain transcript, optional companion, and metadata streams in
 that order. Codex, Pi, and Cursor CLI captures contain transcript and metadata
@@ -995,7 +1041,7 @@ CI selects this workspace for capture source and synthetic package changes. It
 checks the default library separately and enables `cloud` for Clippy and Nextest.
 The non-UTF-8 filesystem cases run on Linux, which permits those filenames.
 Windows library and standalone worker tests do not establish Desktop capture
-support. None of these checks enables Cloud in standard Desktop builds.
+support.
 
 The explicit reference writer reads only these two synthetic packages:
 

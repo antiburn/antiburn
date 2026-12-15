@@ -605,9 +605,14 @@ impl<T: TransportFactory> Worker<T> {
         let result = (|| {
             let (candidate, sections) = match self
                 .prepare(delivery, &mut claim, &mut transport, check_activity, &guard)
-                .and_then(|candidate| {
-                    let sections =
-                        self.observe_sections(delivery, &candidate, &guard, export_started)?;
+                .and_then(|(candidate, limits)| {
+                    let sections = self.observe_sections(
+                        delivery,
+                        &candidate,
+                        &limits,
+                        &guard,
+                        export_started,
+                    )?;
                     Ok((candidate, sections))
                 }) {
                 Ok(prepared) => prepared,
@@ -666,12 +671,13 @@ impl<T: TransportFactory> Worker<T> {
         result
     }
 
-    /// Bind any selected title before reserve. A new scan can replace unstarted
+    /// Verify selected metadata before reserve. A new scan can replace unstarted
     /// work. A preparation with a possible reservation must reconcile first.
     fn observe_sections(
         &self,
         delivery: &Delivery,
         candidate: &Candidate,
+        limits: &Limits,
         guard: &DispatchGuard,
         export_started: bool,
     ) -> Result<MetadataSections, CaptureError> {
@@ -680,20 +686,34 @@ impl<T: TransportFactory> Worker<T> {
         guard.check(delivery)?;
         let mut sections = self.transport.capture_sections(delivery, candidate);
         guard.check(delivery)?;
-        let Some(expected) = delivery.selected_title_fingerprint() else {
+        if let Some(expected) = delivery.selected_title_fingerprint() {
+            let observed = sections
+                .get(title::SECTION_KEY)
+                .and_then(|section| title::fingerprint(section, candidate.native_session_id()));
+            match observed {
+                Some(observed) if observed == expected => {}
+                Some(_) if export_started => return Err(CaptureError::SourceChanged),
+                _ => return Err(CaptureError::Busy),
+            }
+        } else {
             sections.remove(title::SECTION_KEY);
-            return Ok(sections);
-        };
-        let observed = sections
-            .get(title::SECTION_KEY)
-            .and_then(|section| title::fingerprint(section, candidate.native_session_id()));
-        match observed {
-            Some(observed) if observed == expected => Ok(sections),
-            Some(_) if export_started => Err(CaptureError::SourceChanged),
-            // An unavailable observation is not a new source generation. Keep
-            // the selected title and any reservation so a later read can resume.
-            _ => Err(CaptureError::Busy),
         }
+        if let Some((_, accepted)) = delivery.checkout_review() {
+            // Only an exact match without Git proves the old capture lacked
+            // a checkout. Today's HEAD cannot invalidate an earlier snapshot.
+            let checkout = sections.remove("antiburn.git-checkout");
+            if candidate.source_fingerprint(limits, &delivery.source_version, sections.clone())?
+                != accepted
+            {
+                return Err(CaptureError::SourceChanged);
+            }
+            guard.check(delivery)?;
+            sections.insert(
+                "antiburn.git-checkout".into(),
+                checkout.ok_or(CaptureError::Busy)?,
+            );
+        }
+        Ok(sections)
     }
 
     fn prepare(
@@ -703,7 +723,7 @@ impl<T: TransportFactory> Worker<T> {
         transport: &mut T::Adapter,
         check_activity: bool,
         guard: &DispatchGuard,
-    ) -> Result<Candidate, CaptureError> {
+    ) -> Result<(Candidate, Limits), CaptureError> {
         self.transport.check_source(delivery)?;
         let provider = self
             .providers
@@ -756,7 +776,7 @@ impl<T: TransportFactory> Worker<T> {
         if candidate.capture_version(&limits)? != delivery.source_version {
             return Err(CaptureError::SourceChanged);
         }
-        Ok(candidate)
+        Ok((candidate, limits))
     }
 
     fn transfer(

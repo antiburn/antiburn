@@ -29,6 +29,8 @@ pub struct SnapshotMessage {
 /// Native session facts from the same transaction as its messages.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SnapshotSession {
+    /// Served tiers from this session's completed steps, by assistant ID.
+    pub(crate) served_tiers: HashMap<String, (String, String)>,
     pub transfer: bool,
     pub fork_session_id: Option<String>,
     pub fork_boundary: Option<Value>,
@@ -98,7 +100,9 @@ pub(super) fn visit_snapshot_connection(
     if !session_exists {
         return Err(OpenCodeV2SnapshotError::ScopeChanged.into());
     }
-    let session = Arc::new(read_session(connection, session_id)?);
+    let mut session = read_session(connection, session_id)?;
+    session.served_tiers = served_tiers(connection, session_id, cancel)?;
+    let session = Arc::new(session);
 
     let mut statement = connection.prepare(
         "SELECT
@@ -188,6 +192,62 @@ pub(super) fn visit_snapshot_connection(
     }
 
     Ok(summary)
+}
+
+/// Only join a service tier when the aggregate, session, assistant and
+/// provider all agree. A generation event is not another assistant request.
+fn served_tiers(
+    connection: &Connection,
+    session_id: &str,
+    cancel: &dyn Fn() -> bool,
+) -> anyhow::Result<HashMap<String, (String, String)>> {
+    let mut result = HashMap::new();
+    let columns = crate::analysis::opencode_v2_schema::table_columns(connection, "event")?;
+    if !["aggregate_id", "seq", "type", "data"]
+        .iter()
+        .all(|name| columns.contains(*name))
+    {
+        return Ok(result);
+    }
+    let mut query = connection.prepare("SELECT CASE WHEN length(CAST(data AS BLOB)) <= 65536 THEN data END FROM event WHERE aggregate_id=?1 AND type='session.step.ended.1' ORDER BY seq DESC LIMIT 1024")?;
+    let mut rows = query.query([session_id])?;
+    while let Some(row) = rows.next()? {
+        if cancel() {
+            return Err(OpenCodeV2SnapshotError::Cancelled.into());
+        }
+        let Some(data) = row.get::<_, Option<String>>(0)? else {
+            continue;
+        };
+        let Ok(step) = serde_json::from_str::<Value>(&data) else {
+            continue;
+        };
+        if step["sessionID"].as_str() != Some(session_id) {
+            continue;
+        }
+        let Some(id) = step["assistantMessageID"]
+            .as_str()
+            .filter(|s| s.len() <= 512)
+        else {
+            continue;
+        };
+        if let Some(native) = step["native"].as_object()
+            && native.len() == 1
+            && let Some((provider, metadata)) = native.iter().next()
+            && provider.len() <= 256
+            // Keep the recorded value here. The reader knows which provider
+            // served the response and can interpret provider-specific tiers.
+            && let Some(tier) = [
+                "/usage/speed", "/response/service_tier", "/response/serviceTier",
+                "/providerMetadata/openai/serviceTier", "/service_tier", "/serviceTier", "/speed",
+            ].iter().find_map(|key| metadata.pointer(key)?.as_str()
+                .filter(|value| !value.is_empty() && value.len() <= 32))
+        {
+            result
+                .entry(id.to_owned())
+                .or_insert_with(|| (provider.clone(), tier.to_owned()));
+        }
+    }
+    Ok(result)
 }
 
 /// Read the bounded parent/descendant cluster without following fork links.

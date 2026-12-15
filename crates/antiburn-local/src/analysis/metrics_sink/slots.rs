@@ -63,7 +63,7 @@ pub(crate) enum PricedModel {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PricedTokens {
     pub(crate) model: PricedModel,
-    pub(crate) fast: bool,
+    pub(crate) rate: crate::pricing::rates::RequestRate,
     pub(crate) input_tokens: u64,
     pub(crate) output_tokens: u64,
     pub(crate) cache_read_tokens: u64,
@@ -103,7 +103,7 @@ pub(crate) fn fold_priced_tokens(target: &mut Vec<PricedTokens>, incoming: &Pric
     }
     match target
         .iter_mut()
-        .find(|entry| entry.model == incoming.model && entry.fast == incoming.fast)
+        .find(|entry| entry.model == incoming.model && entry.rate == incoming.rate)
     {
         Some(entry) => entry.add(incoming),
         None => {

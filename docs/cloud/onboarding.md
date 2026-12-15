@@ -1,11 +1,14 @@
 # Cloud onboarding in Desktop
 
-Cloud is optional and [waitlisted](https://antiburn.com/cloud/). Standard
-builds show the information screen. Select **Learn more** for the waitlist
-or **Done** to open Sessions. In a Cloud-enabled development build, you can
-finish locally without signing in, joining a workspace, or enabling sync.
+Official Desktop releases include Cloud. Installing, upgrading, or signing
+in does not start uploads for local-only users. You can finish locally
+without signing in, joining a workspace, or enabling sync.
 Select **Use locally for now** on **Sync all your sessions**. If you already
 selected **Set up Sync**, use **Back** to return to that screen.
+
+Windows supports sign-in. Folder sync and CLI Cloud reads require macOS or
+Linux. Local builds without Cloud show an information screen instead.
+Select **Learn more** for the Cloud page or **Done** to open Sessions.
 
 ## Sign in
 
@@ -17,7 +20,7 @@ selected **Set up Sync**, use **Back** to return to that screen.
    If you denied access or the browser link expired, start sign-in again in
    Desktop. If you closed the browser and Desktop is still waiting, select
    **Cancel sign-in** and try again.
-3. Select **Continue to folders**. Desktop checks which workspaces can accept
+3. On macOS or Linux, select **Continue to folders**. Desktop checks which workspaces can accept
    uploads before it shows folder choices. If Desktop asks you to sign in
    again, select **Sign in with GitHub**. If the check fails and you are still
    signed in, select **Continue to folders** again. Select **Back** to return

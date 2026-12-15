@@ -268,7 +268,8 @@ impl CodexSessionReader {
     /// `agent_message` addressed to the child might still arrive). A
     /// snapshot taken at that point would not reproduce a full pass, so
     /// this method reports `resume: None` whenever ownership is still
-    /// `Pending` right before `finish` — even though `outcome` is
+    /// `Pending` or a cumulative-only sample still awaits its response
+    /// right before `finish` — even though `outcome` is
     /// [`VisitOutcome::AcceptedFull`] and the sink still finishes normally.
     /// The next change to this source costs one full pass instead of a
     /// resume.
@@ -327,8 +328,11 @@ impl CodexSessionReader {
             // stays `Pending` for as long as any row is buffered, so the
             // two conditions coincide today, but a resume snapshot must
             // never depend on that coincidence holding.
-            let pending =
-                state.ownership == ForkOwnership::Pending || !state.pending_rows.is_empty();
+            // A following response can replace the last cumulative sample.
+            // Re-read this prefix on append instead of freezing the fallback.
+            let pending = state.ownership == ForkOwnership::Pending
+                || !state.pending_rows.is_empty()
+                || state.pending_cumulative.is_some();
             let settled_resume = if pending {
                 None
             } else {
@@ -469,6 +473,9 @@ struct CodexStreamState {
     current_provider: Option<String>,
     current_thinking_mode: Option<String>,
     current_speed: Option<String>,
+    cumulative_usage: Usage,
+    #[serde(skip)]
+    pending_cumulative: Option<Box<NormalizedEvent>>,
     started_at_ms: Option<i64>,
     owned_usage_seen: bool,
     effort_seen: bool,
@@ -722,6 +729,9 @@ impl CodexStreamState {
         record_index: Option<u64>,
         sink: &mut dyn RecordSink,
     ) {
+        if let Some(event) = self.settle_cumulative(&value, usage_is_owned) {
+            sink.record(NormalizedRecord::MetricsEvent(event));
+        }
         if usage_is_owned && let Some(index) = record_index {
             self.report_ordinal_regression(&value, index, sink);
         }
@@ -801,6 +811,9 @@ impl CodexStreamState {
         }
 
         if is_usage_record {
+            if !usage_is_owned {
+                self.observe_usage_total(&value);
+            }
             if usage_record_is_duplicate(
                 &mut self.previous_usage_key,
                 &mut self.recent_cross_format_usage,
@@ -823,9 +836,18 @@ impl CodexStreamState {
                 event.model = event.model.or_else(|| self.current_model.clone());
                 event.thinking_mode = self.current_thinking_mode.clone();
                 apply_thread_speed(&mut event, &self.current_speed);
+                mark_missing_usage(&value, &mut event);
             }
             if is_usage_record {
+                self.price_response(&value, &mut event);
+                if event.usage == Usage::default() {
+                    return;
+                }
                 self.owned_usage_seen = true;
+                if event.cumulative_delta {
+                    self.pending_cumulative = Some(Box::new(event));
+                    return;
+                }
             }
             if self.is_duplicate_boundary(&event) {
                 return;
@@ -1250,6 +1272,75 @@ impl CodexStreamState {
         Some(facts)
     }
 
+    /// Keep one fallback until the next usage or request boundary. Matching
+    /// totals identify the same response, but only its own record establishes
+    /// the served model, tier, timestamp and request context.
+    fn settle_cumulative(&mut self, value: &Value, owned: bool) -> Option<Box<NormalizedEvent>> {
+        self.pending_cumulative.as_ref()?;
+        if !owned
+            || matches!(
+                value["type"].as_str(),
+                Some("turn_context" | "session_meta")
+            )
+            || value["payload"]["type"] == "thread_settings_applied"
+        {
+            return self.pending_cumulative.take();
+        }
+        let (response, _) = usage_record_key(value)?;
+        if cumulative_usage(value) != Some(self.cumulative_usage) {
+            return self.pending_cumulative.take();
+        }
+        if response.is_object() && record_to_event(value).is_some() {
+            self.pending_cumulative = None;
+            self.previous_usage_key = None;
+            self.recent_cross_format_usage = None;
+        }
+        None
+    }
+
+    fn observe_usage_total(&mut self, value: &Value) {
+        if let Some(total) = cumulative_usage(value) {
+            self.cumulative_usage = total;
+        }
+    }
+
+    /// A legacy total includes previous requests. Only its increase belongs
+    /// to this record. Prefer per-response usage even when it is smaller.
+    fn price_response(&mut self, value: &Value, event: &mut NormalizedEvent) {
+        let payload = &value["payload"];
+        let provider = self.current_provider.as_deref().or(Some("openai"));
+        event.speed = crate::analysis::pricing::message_speed(payload, provider)
+            .or_else(|| crate::analysis::pricing::message_speed(&payload["info"], provider))
+            .or_else(|| event.speed.take());
+        if let Some(model) = payload
+            .get("response_model")
+            .or_else(|| payload.pointer("/response/model"))
+            .and_then(codex_control_value)
+        {
+            event.model = Some(model);
+        }
+        if let Some(total) = cumulative_usage(value) {
+            if payload["type"] == "token_count" && payload["info"]["last_token_usage"].is_null() {
+                let previous = self.cumulative_usage;
+                event.cumulative_delta = true;
+                event.usage = Usage {
+                    input_tokens: total.input_tokens.saturating_sub(previous.input_tokens),
+                    output_tokens: total.output_tokens.saturating_sub(previous.output_tokens),
+                    cache_read_tokens: total
+                        .cache_read_tokens
+                        .saturating_sub(previous.cache_read_tokens),
+                    cache_creation_tokens: total
+                        .cache_creation_tokens
+                        .saturating_sub(previous.cache_creation_tokens),
+                    cache_creation_1h_tokens: 0,
+                };
+            }
+            self.cumulative_usage = total;
+        } else {
+            self.cumulative_usage = self.cumulative_usage.saturating_add(event.usage);
+        }
+    }
+
     fn observe_model_and_effort(&mut self, value: &Value, usage_is_owned: bool) {
         let record_type = value.get("type").and_then(Value::as_str);
         let payload_type = value.pointer("/payload/type").and_then(Value::as_str);
@@ -1278,6 +1369,28 @@ impl CodexStreamState {
                 .is_some()
         {
             self.current_speed = service_tier_speed(value);
+            if self.current_speed.as_deref() == Some("fast")
+                && value
+                    .pointer("/payload/thread_settings/service_tier")
+                    .and_then(Value::as_str)
+                    == Some("priority")
+                && self
+                    .current_provider
+                    .as_deref()
+                    .is_some_and(|p| !matches!(p, "openai" | "openai-codex"))
+            {
+                self.current_speed = None;
+            }
+        } else if record_type == Some("turn_context")
+            && let Some(tier) = value
+                .pointer("/payload/service_tier")
+                .and_then(Value::as_str)
+        {
+            self.current_speed = crate::pricing::rates::mode(
+                self.current_provider.as_deref().or(Some("openai")),
+                tier,
+            )
+            .map(str::to_owned);
         }
         if !matches!(
             record_type,
@@ -1287,14 +1400,16 @@ impl CodexStreamState {
         {
             return;
         }
-        if let Some(next_model) = [
-            "/payload/model",
-            "/payload/info/model",
-            "/payload/turn_context/model",
-            "/payload/thread_settings/model",
-        ]
-        .iter()
-        .find_map(|pointer| value.pointer(pointer))
+        if !matches!(record_type, Some("token_usage_record"))
+            && payload_type != Some("token_count")
+            && let Some(next_model) = [
+                "/payload/model",
+                "/payload/info/model",
+                "/payload/turn_context/model",
+                "/payload/thread_settings/model",
+            ]
+            .iter()
+            .find_map(|pointer| value.pointer(pointer))
         {
             self.current_model = codex_control_value(next_model);
             if usage_is_owned && self.model.is_none() {
@@ -1346,6 +1461,9 @@ impl CodexStreamState {
             for value in std::mem::take(&mut self.pending_rows) {
                 self.process_value(value, !inherited_only, None, sink);
             }
+        }
+        if let Some(event) = self.pending_cumulative.take() {
+            sink.record(NormalizedRecord::MetricsEvent(event));
         }
         self.completed.finish(sink);
         let coverage_gaps =
@@ -2157,6 +2275,9 @@ fn parse_codex(content: &str) -> (Vec<NormalizedEvent>, Option<u64>, Option<Stri
         if let Ok(value) = serde_json::from_str::<Value>(line) {
             let usage_is_owned =
                 !unresolved_fork && owned_usage_start.is_none_or(|start| line_offset >= start);
+            if let Some(event) = controls.settle_cumulative(&value, usage_is_owned) {
+                events.push(*event);
+            }
             controls.observe_model_and_effort(&value, usage_is_owned);
             if usage_is_owned && context_window.is_none() {
                 context_window = context_window_from_record(&value);
@@ -2170,6 +2291,9 @@ fn parse_codex(content: &str) -> (Vec<NormalizedEvent>, Option<u64>, Option<Stri
             let is_usage_record = is_token_count_record(record_type, payload_type)
                 || record_type == Some("token_usage_record");
             let inherited_usage = !usage_is_owned && is_usage_record;
+            if inherited_usage {
+                controls.observe_usage_total(&value);
+            }
             if usage_record_is_duplicate(
                 &mut controls.previous_usage_key,
                 &mut controls.recent_cross_format_usage,
@@ -2198,6 +2322,17 @@ fn parse_codex(content: &str) -> (Vec<NormalizedEvent>, Option<u64>, Option<Stri
                     ev.model = ev.model.or_else(|| controls.current_model.clone());
                     ev.thinking_mode = controls.current_thinking_mode.clone();
                     apply_thread_speed(&mut ev, &controls.current_speed);
+                    mark_missing_usage(&value, &mut ev);
+                    if is_usage_record {
+                        controls.price_response(&value, &mut ev);
+                        if ev.usage == Usage::default() {
+                            continue;
+                        }
+                        if ev.cumulative_delta {
+                            controls.pending_cumulative = Some(Box::new(ev));
+                            continue;
+                        }
+                    }
                 }
                 let duplicate_boundary = ev.is_compaction_boundary
                     && previous_event_was_boundary
@@ -2216,6 +2351,9 @@ fn parse_codex(content: &str) -> (Vec<NormalizedEvent>, Option<u64>, Option<Stri
                 }
             }
         }
+    }
+    if let Some(event) = controls.pending_cumulative {
+        events.push(*event);
     }
     (
         events,
@@ -2872,6 +3010,38 @@ fn tool_output_event(_payload: &Map<String, Value>, ts: Option<i64>) -> Normaliz
     ev
 }
 
+fn mark_missing_usage(value: &Value, event: &mut NormalizedEvent) {
+    if event.role != Role::Assistant {
+        return;
+    }
+    if let Some(usage) = usage_record_usage_object(value) {
+        let present = |key: &str| usage.get(key).is_some_and(Value::is_u64);
+        event.missing_usage = [
+            !present("input_tokens"),
+            !present("output_tokens"),
+            ![
+                "cached_input_tokens",
+                "cache_read_input_tokens",
+                "cache_read_tokens",
+            ]
+            .into_iter()
+            .any(present),
+            !CACHE_WRITE_ALIAS_KEYS.iter().any(|key| present(key)),
+        ];
+    } else if value["type"] == "response_item" && !event.is_compaction_boundary {
+        event.missing_usage = [true; 4];
+    }
+}
+
+fn cumulative_usage(value: &Value) -> Option<Usage> {
+    value
+        .pointer("/payload/info/total_token_usage")
+        .or_else(|| value.pointer("/payload/thread_token_usage"))
+        .and_then(Value::as_object)
+        .filter(|obj| !obj.is_empty())
+        .map(codex_usage)
+}
+
 fn token_count_event(payload: &Map<String, Value>, ts: Option<i64>) -> Option<NormalizedEvent> {
     let info = payload.get("info").and_then(|i| i.as_object())?;
     // `last_token_usage` is the latest turn's usage; its `input_tokens` is the
@@ -2881,8 +3051,9 @@ fn token_count_event(payload: &Map<String, Value>, ts: Option<i64>) -> Option<No
     // the context window and would peg the chart at 100%.
     let usage_obj = info
         .get("last_token_usage")
+        .filter(|usage| !usage.is_null())
         .or_else(|| info.get("total_token_usage"))
-        .and_then(|u| u.as_object())?;
+        .and_then(Value::as_object)?;
     let usage = codex_usage(usage_obj);
     if usage == Usage::default() {
         return None;
@@ -2890,6 +3061,10 @@ fn token_count_event(payload: &Map<String, Value>, ts: Option<i64>) -> Option<No
     let mut ev = NormalizedEvent::new(Role::Assistant);
     ev.ts_ms = ts;
     ev.usage = usage;
+    ev.model = info
+        .get("model")
+        .or_else(|| payload.get("model"))
+        .and_then(codex_control_value);
     Some(ev)
 }
 
@@ -2905,6 +3080,7 @@ fn token_usage_record_event(
     let mut event = NormalizedEvent::new(Role::Assistant);
     event.ts_ms = ts;
     event.usage = usage;
+    event.model = payload.get("model").and_then(codex_control_value);
     Some(event)
 }
 
@@ -2959,6 +3135,7 @@ fn usage_record_usage_object(value: &Value) -> Option<&Map<String, Value>> {
     }
     let info = value.pointer("/payload/info")?.as_object()?;
     info.get("last_token_usage")
+        .filter(|usage| !usage.is_null())
         .or_else(|| info.get("total_token_usage"))
         .and_then(Value::as_object)
 }
@@ -3126,6 +3303,21 @@ fn usage_record_is_duplicate(
         ts_ms: value.get("timestamp").and_then(parse_ts),
     };
 
+    // Either format can follow a cumulative-only sample. Equal lifetime
+    // counters cover the response even when one record omits the delta.
+    let same_total = previous.as_ref().is_some_and(|prior| {
+        prior.owned == current.owned
+            && (prior.key.0.is_null() || current.key.0.is_null())
+            && prior
+                .key
+                .1
+                .as_object()
+                .zip(current.key.1.as_object())
+                .is_some_and(|(a, b)| {
+                    let total = codex_usage(a);
+                    total != Usage::default() && total == codex_usage(b)
+                })
+    });
     let same_format_repeat = previous.as_ref().is_some_and(|prior| {
         prior.owned == current.owned
             && prior.format == current.format
@@ -3164,8 +3356,10 @@ fn usage_record_is_duplicate(
                     })
         });
 
-    let duplicate =
-        same_format_repeat || exact_cross_format_repeat || mismatched_cross_format_repeat;
+    let duplicate = same_total
+        || same_format_repeat
+        || exact_cross_format_repeat
+        || mismatched_cross_format_repeat;
     if exact_cross_format_repeat || mismatched_cross_format_repeat {
         *recent = None;
     }
@@ -3613,7 +3807,10 @@ mod tests {
         // MCP names reuse namespace/name and preserve the pinned trailing delimiter.
         // Read categories use typed extents. Neither change adds source keys.
         // Full and live readers share the event timestamp check. It reads no new keys.
-        const EXPECTED_FINGERPRINT: u64 = 4_904_148_983_723_535_706;
+        // Tier and model overrides apply only to known request and usage
+        // records. Cumulative counters and missing flags reuse existing
+        // usage keys. Only owned response items can supply fallback text.
+        const EXPECTED_FINGERPRINT: u64 = 10_087_379_337_591_727_805;
         let source = include_str!("codex.rs").replace("\r\n", "\n");
         let start = source.find("fn observe_model_and_effort").unwrap();
         let end = source.find("\n#[cfg(test)]\nmod tests").unwrap();
@@ -3837,6 +4034,74 @@ mod tests {
         let coverage = sink.coverage();
         let session = sink.into_session().expect("the session finishes");
         (coverage, session)
+    }
+
+    #[test]
+    fn content_only_response_uses_owned_characters_until_usage_arrives() {
+        let context = r#"{"timestamp":"2026-12-10T10:00:00Z","type":"turn_context","payload":{"model":"gpt-6.2-sol"}}"#;
+        let user = r#"{"timestamp":"2026-12-10T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#;
+        let answer = r#"{"timestamp":"2026-12-10T10:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"123456789"}]}}"#;
+        let partial = r#"{"timestamp":"2026-12-10T10:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10}}}}"#;
+        let measured = r#"{"timestamp":"2026-12-10T10:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"output_tokens":0}}}}"#;
+        for (usage, expected) in [("", (2, 3)), (partial, (10, 3)), (measured, (10, 0))] {
+            let text = [context, user, answer, usage].join("\n");
+            let (_, session) = collect_synthetic_codex(&text);
+            assert_eq!(parse_codex(&text).0, session.events);
+            assert_eq!(session.events[1].missing_usage, [true; 4]);
+            let input = SessionInput {
+                agent: "codex".into(),
+                session_id: "content-only".into(),
+                source: RawSource::Jsonl(text),
+                fork_parent_session_id: None,
+                source_format: Default::default(),
+            };
+            let mut sink = crate::analysis::SessionMetricsAccumulator::new("codex", "content-only");
+            CodexSessionReader.visit(&input, &mut sink).unwrap();
+            let metrics = sink.metrics();
+            let priced = &metrics.pricing_breakdown["gpt-6.2-sol"];
+            assert_eq!((priced.input_tokens, priced.output_tokens), expected);
+            assert_eq!(metrics.tokens_out, 0);
+        }
+    }
+
+    #[test]
+    fn response_metadata_and_long_context_win_in_either_order() {
+        let context = r#"{"timestamp":"2026-12-10T10:00:00Z","type":"turn_context","payload":{"model":"gpt-6.2-astra","service_tier":"default"}}"#;
+        let total = r#"{"timestamp":"2026-12-10T10:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300000,"output_tokens":100}}}}"#;
+        let response = r#"{"timestamp":"2026-12-10T10:00:01Z","type":"token_usage_record","payload":{"response_model":"gpt-6.2-sol","service_tier":"priority","usage":{"input_tokens":300000,"output_tokens":100},"turn_token_usage":{},"thread_token_usage":{"input_tokens":300000,"output_tokens":100}}}"#;
+        for rows in [[context, total, response], [context, response, total]] {
+            let text = rows.join("\n");
+            let (_, session) = collect_synthetic_codex(&text);
+            assert_eq!(parse_codex(&text).0, session.events);
+            assert_eq!(session.events.len(), 1);
+            let event = &session.events[0];
+            assert!(!event.cumulative_delta);
+            assert_eq!(event.model.as_deref(), Some("gpt-6.2-sol"));
+            assert_eq!(event.speed.as_deref(), Some("fast"));
+            let metrics = crate::analysis::analyze_session(&session);
+            assert_eq!(
+                metrics.pricing_breakdown["gpt-6.2-sol-fast@272000"].input_tokens,
+                300000
+            );
+            assert!((metrics.cost.unwrap().total_usd - 2.403).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn cumulative_and_per_response_usage_count_once_in_either_order() {
+        let first = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":20}}}}"#;
+        let cumulative = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":110,"output_tokens":22}}}}"#;
+        let response = r#"{"type":"token_usage_record","payload":{"usage":{"input_tokens":10,"output_tokens":2},"turn_token_usage":{},"thread_token_usage":{"input_tokens":110,"output_tokens":22,"total_tokens":132}}}"#;
+        for rows in [[first, cumulative, response], [first, response, cumulative]] {
+            let text = rows
+                .map(|row| row.replacen('{', r#"{"timestamp":"2026-09-01T00:00:01Z","#, 1))
+                .join("\n");
+            let (_, session) = collect_synthetic_codex(&text);
+            assert_eq!(parse_codex(&text).0, session.events);
+            assert_eq!(session.events.len(), 2);
+            assert_eq!(session.events[1].usage.input_tokens, 10);
+            assert_eq!(session.events[1].usage.output_tokens, 2);
+        }
     }
 
     #[test]
@@ -4791,7 +5056,7 @@ mod tests {
             assert_eq!(event.provider.as_deref(), Some("custom"));
             assert!(event.api.is_none());
             assert_eq!(event.thinking_mode.as_deref(), Some("high"));
-            assert_eq!(event.speed.as_deref(), Some("fast"));
+            assert_eq!(event.speed, None);
             let mut full = SessionCollector::new("codex", "claimed-session");
             CodexSessionReader.visit(&input, &mut full).unwrap();
             assert_eq!(session, full.into_session().unwrap());
