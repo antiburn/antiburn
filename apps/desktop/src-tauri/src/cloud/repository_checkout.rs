@@ -1073,7 +1073,7 @@ mod tests {
         let contents = fs::read_to_string(&config).unwrap();
         fs::write(
             config,
-            contents.replace("git@github.com:", "https://synthetic:example@github.com/"),
+            contents.replace("git@github.com:", "https://synthetic@github.com/"),
         )
         .unwrap();
         assert_origin(
