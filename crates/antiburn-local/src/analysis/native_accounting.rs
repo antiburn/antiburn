@@ -192,6 +192,38 @@ impl<T> UsageReconciliation<T> {
 }
 
 impl SourceAccounting {
+    /// Return the counts to allocate and the categories to replace for one
+    /// OpenCode source. The order is input, output, cache read, cache write.
+    /// OpenCode can resize step counts to fit the context. Only a positive
+    /// session counter can override them. Keep native reconciliation separate
+    /// so estimates cannot resolve a conflict for a check.
+    pub fn pricing_allocation(self) -> Option<([u64; 4], [bool; 4])> {
+        if self.source_token_reconciliation.is_some() {
+            // A merged total can hide opposite differences between sources.
+            return None;
+        }
+        let counts = |tokens: TokenClasses| {
+            let usage = tokens.normalized_usage()?;
+            Some([
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_tokens,
+                usage.cache_creation_tokens,
+            ])
+        };
+        let total = counts(self.aggregate_tokens?)?;
+        let retained = counts(self.retained_tokens?)?;
+        let replace = std::array::from_fn(|i| total[i] > 0 && retained[i] > total[i]);
+        let remaining = std::array::from_fn(|i| {
+            if replace[i] {
+                total[i]
+            } else {
+                total[i].saturating_sub(retained[i])
+            }
+        });
+        Some((remaining, replace))
+    }
+
     pub fn token_reconciliation(self) -> UsageReconciliation<TokenClasses> {
         if let Some(reconciliation) = self.source_token_reconciliation {
             return reconciliation;

@@ -473,6 +473,29 @@ fn native_reconciliation_keeps_unknown_inconsistent_zero_and_overflow_distinct()
 }
 
 #[test]
+fn resized_context_preserves_native_conflicts_and_replaces_only_oversized_categories() {
+    let (_directory, path, input) = fixture();
+    let mut first = assistant();
+    first["tokens"]["input"] = json!(800_000);
+    first["tokens"]["output"] = json!(20);
+    insert(&path, "msg_first", "assistant", 0, first);
+    insert(&path, "msg_second", "assistant", 1, assistant());
+
+    let session = normalize_source(&input).unwrap();
+    let metrics = analyze_session(&session);
+    let native = metrics.accounting.unwrap();
+    assert_eq!(native.retained_tokens.unwrap().input_tokens, 800_010);
+    assert_eq!(
+        native.token_reconciliation(),
+        UsageReconciliation::Inconsistent
+    );
+    assert_eq!(
+        native.pricing_allocation(),
+        Some(([40, 16, 13, 1], [true, true, true, false]))
+    );
+}
+
+#[test]
 fn partial_step_counts_allocate_only_missing_categories_to_each_model() {
     let (_directory, path, input) = fixture();
     let mut first = assistant();

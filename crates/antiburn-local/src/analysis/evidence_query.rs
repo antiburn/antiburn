@@ -788,12 +788,18 @@ pub fn query_pricing_breakdown(
         let model: String = row.get(0)?;
         let speed: Option<String> = row.get(1)?;
         let model = strip_window_tag(&model).trim();
-        if model.is_empty() && !row.get::<_, bool>(7)? {
+        let opencode_step = row.get::<_, bool>(7)?;
+        if model.is_empty() && !opencode_step {
             continue;
         }
-        let context = as_u64(row.get(2)?)
-            .saturating_add(as_u64(row.get(4)?))
-            .saturating_add(as_u64(row.get(5)?));
+        // OpenCode V2 can resize step counters to fit the context window.
+        let context = if opencode_step {
+            0
+        } else {
+            as_u64(row.get(2)?)
+                .saturating_add(as_u64(row.get(4)?))
+                .saturating_add(as_u64(row.get(5)?))
+        };
         let rate =
             crate::analysis::pricing::request_rate(model, speed.as_deref(), context, row.get(8)?);
         let key = rate.key(model, crate::analysis::pricing::now_ms());

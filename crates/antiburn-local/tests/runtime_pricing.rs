@@ -77,4 +77,30 @@ fn runtime_snapshot_overrides_the_offline_benchmark() {
         price_breakdown(&saved("synthetic-fast")).unwrap().total_usd,
         0.0
     );
+
+    let base = "kilo/qwen/qwen3.5-plus";
+    let edition = "kilo/qwen/qwen3.5-plus-20260420";
+    let input_price = |input_cost_per_token| ModelPricing {
+        input_cost_per_token,
+        output_cost_per_token: 0.0,
+        cache_read_cost_per_token: 0.0,
+        cache_write_cost_per_token: 0.0,
+    };
+    let mut rates = HashMap::from([
+        (base.to_owned(), input_price(0.40e-6)),
+        (edition.to_owned(), input_price(0.30e-6)),
+        (format!("{base}-20260101"), input_price(0.20e-6)),
+    ]);
+    install_runtime_pricing(rates.clone());
+    let estimate = |model: &str| {
+        let key = turn_pricing_key(model, None);
+        price_breakdown(&saved(&key)).unwrap().input_usd
+    };
+    assert_eq!(estimate(base), 0.40);
+    assert_eq!(estimate(edition), 0.30);
+    assert_eq!(estimate(&format!("{base}-20260501")), 0.40);
+    rates.remove(base);
+    install_runtime_pricing(rates);
+    assert_eq!(estimate(base), 0.30);
+    assert_eq!(estimate(&format!("{base}-20260101")), 0.20);
 }

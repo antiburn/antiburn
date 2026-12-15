@@ -1,6 +1,6 @@
 //! Runtime model-pricing refresh and last-known-good persistence.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,6 +22,9 @@ const CACHE_SCHEMA: u32 = 2;
 const RATE_SCHEMA: u32 = 1;
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MODELS: usize = 50_000;
+// The feed lists about 9,700 priced routes and 1,075 context bands.
+const MIN_ROUTES: usize = 8_000;
+const MIN_BANDS: usize = 800;
 const MAX_MODEL_ID_BYTES: usize = 512;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -122,6 +125,7 @@ pub struct PricingState {
     cache_path: PathBuf,
     version: RwLock<String>,
     etag: Mutex<Option<String>>,
+    coverage: Mutex<Coverage>,
     ready: AtomicBool,
     ready_notify: Notify,
     refresh_notify: Notify,
@@ -135,6 +139,7 @@ impl PricingState {
             cache_path: data_dir.join(CACHE_FILE),
             version: RwLock::new("bundled-v1".to_string()),
             etag: Mutex::new(None),
+            coverage: Mutex::default(),
             ready: AtomicBool::new(false),
             ready_notify: Notify::new(),
             refresh_notify: Notify::new(),
@@ -142,7 +147,8 @@ impl PricingState {
         };
 
         match read_snapshot(&state.cache_path) {
-            Ok(Some(snapshot)) => {
+            Ok(Some((snapshot, coverage))) => {
+                *state.coverage.lock().unwrap_or_else(|e| e.into_inner()) = coverage;
                 let etag = snapshot.etag;
                 antiburn_local::analysis::install_runtime_pricing(snapshot.models);
                 *state
@@ -288,19 +294,28 @@ async fn refresh(app: &AppHandle) -> Result<bool> {
         return Ok(false);
     };
 
-    validate_snapshot(&snapshot)?;
-    let version_changed = app.state::<PricingState>().version() != snapshot.version;
+    install_snapshot(&state, snapshot).await
+}
+
+/// The scheduler runs one refresh at a time. Reject incomplete prices before
+/// changing the active table, cache file or conditional request headers.
+async fn install_snapshot(state: &PricingState, snapshot: PricingSnapshot) -> Result<bool> {
+    let coverage = validate_snapshot(&snapshot)?;
+    {
+        let mut previous = state.coverage.lock().unwrap_or_else(|e| e.into_inner());
+        if !coverage.retains(&previous) {
+            bail!("pricing refresh lost more than 10% of saved routes or context bands");
+        }
+        *previous = coverage;
+    }
+    let version_changed = state.version() != snapshot.version;
     let changed = antiburn_local::analysis::install_runtime_pricing(snapshot.models.clone());
-    if let Err(error) = antiburn_local::paths::state_files::write_json_atomic(
-        &app.state::<PricingState>().cache_path,
-        &snapshot,
-    )
-    .await
+    if let Err(error) =
+        antiburn_local::paths::state_files::write_json_atomic(&state.cache_path, &snapshot).await
     {
         ::tracing::warn!(event = "pricing_cache_write_failed", error = %error);
     }
 
-    let state = app.state::<PricingState>();
     *state
         .version
         .write()
@@ -550,7 +565,7 @@ fn convert_cost(cost: &ModelsDevCost) -> Option<ModelPricing> {
     })
 }
 
-fn read_snapshot(path: &Path) -> Result<Option<PricingSnapshot>> {
+fn read_snapshot(path: &Path) -> Result<Option<(PricingSnapshot, Coverage)>> {
     match std::fs::metadata(path) {
         Ok(metadata) if metadata.len() > MAX_RESPONSE_BYTES => {
             bail!("pricing cache exceeded the size limit");
@@ -565,11 +580,51 @@ fn read_snapshot(path: &Path) -> Result<Option<PricingSnapshot>> {
     };
     let snapshot: PricingSnapshot =
         serde_json::from_slice(&payload).context("failed to parse the pricing cache")?;
-    validate_snapshot(&snapshot)?;
-    Ok(Some(snapshot))
+    let coverage = validate_snapshot(&snapshot)?;
+    Ok(Some((snapshot, coverage)))
 }
 
-fn validate_snapshot(snapshot: &PricingSnapshot) -> Result<()> {
+#[derive(Default)]
+struct Coverage {
+    routes: HashSet<String>,
+    bands: HashSet<String>,
+}
+
+impl Coverage {
+    /// Count each provider route once. Bare aliases can also contain a slash,
+    /// but only provider routes have the paired dotted key from add_candidate.
+    fn from_models(models: &HashMap<String, ModelPricing>) -> Self {
+        let mut coverage = Self::default();
+        for key in models.keys() {
+            let Some((provider, model)) = key.split_once('/') else {
+                continue;
+            };
+            if !models.contains_key(&format!("{provider}.{model}")) {
+                continue;
+            }
+            if model
+                .rsplit_once('@')
+                .is_some_and(|(_, size)| size.parse::<u64>().is_ok())
+            {
+                coverage.bands.insert(key.clone());
+            } else {
+                coverage.routes.insert(key.clone());
+            }
+        }
+        coverage
+    }
+
+    fn retains(&self, previous: &Self) -> bool {
+        [
+            (&self.routes, &previous.routes),
+            (&self.bands, &previous.bands),
+        ]
+        .into_iter()
+        .all(|(new, old)| new.intersection(old).count() * 10 >= old.len() * 9)
+    }
+}
+
+fn validate_snapshot(snapshot: &PricingSnapshot) -> Result<Coverage> {
     if snapshot.schema != CACHE_SCHEMA
         || snapshot.rate_schema != RATE_SCHEMA
         || snapshot.source != "models.dev"
@@ -596,7 +651,11 @@ fn validate_snapshot(snapshot: &PricingSnapshot) -> Result<()> {
     if !valid {
         bail!("pricing cache contains an invalid price");
     }
-    Ok(())
+    let coverage = Coverage::from_models(&snapshot.models);
+    if coverage.routes.len() < MIN_ROUTES || coverage.bands.len() < MIN_BANDS {
+        bail!("pricing catalog has too few routes or context bands");
+    }
+    Ok(coverage)
 }
 
 fn valid_catalog_version(version: &str) -> bool {
@@ -616,6 +675,10 @@ fn epoch_seconds() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+
+#[cfg(test)]
+#[path = "tests/runtime_pricing_tests.rs"]
+mod coverage_tests;
 
 #[cfg(test)]
 mod tests {
@@ -890,29 +953,6 @@ mod tests {
             snapshot.models["google/sample-image"].output_cost_per_token,
             60e-6
         );
-    }
-
-    #[test]
-    fn stale_rate_schemas_cannot_override_bundled_prices_offline() {
-        let mut snapshot = PricingSnapshot {
-            schema: 1,
-            rate_schema: 0,
-            source: "models.dev".to_string(),
-            version: "2026-10-06".to_string(),
-            fetched_at: "2026-10-06T00:00:00Z".to_string(),
-            etag: Some("old".to_string()),
-            models: HashMap::from([(
-                "sample-model".to_string(),
-                convert_cost(&cost(1.0, 2.0)).unwrap(),
-            )]),
-        };
-        assert!(validate_snapshot(&snapshot).is_err());
-        snapshot.schema = CACHE_SCHEMA;
-        assert!(validate_snapshot(&snapshot).is_err());
-        snapshot.rate_schema = RATE_SCHEMA;
-        assert!(validate_snapshot(&snapshot).is_ok());
-        snapshot.schema = CACHE_SCHEMA + 1;
-        assert!(validate_snapshot(&snapshot).is_err());
     }
 
     #[test]

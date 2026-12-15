@@ -1,6 +1,6 @@
 //! Resolve request rates before combining token counts. Saved keys retain
 //! the context threshold and promotion period, never the current wall clock.
-use super::{ModelPricing, canonical_model_key, normalize_model_key};
+use super::{ModelPricing, canonical_model_key};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::LazyLock};
 
@@ -41,10 +41,33 @@ fn qualified(model: &str) -> String {
     let id = CATALOG.aliases.get(&base).unwrap_or(&base);
     let provider = if id.starts_with("claude-") {
         "anthropic"
+    } else if id.starts_with("gemini-") {
+        "google"
     } else {
         "openai"
     };
     format!("{provider}/{id}")
+}
+
+/// Select a comparison model only for estimates. Keep the observed model ID
+/// for measured usage and for any later lookup in a refreshed snapshot.
+fn comparison_model(model: &str) -> &'static str {
+    let id = canonical_model_key(model);
+    if id.starts_with("claude-opus") {
+        "anthropic/claude-opus-5"
+    } else if id.starts_with("claude-haiku") {
+        "anthropic/claude-haiku-4-5"
+    } else if id.starts_with("claude-") {
+        "anthropic/claude-sonnet-4-6"
+    } else if id.starts_with("gpt-5") {
+        "openai/gpt-5.4"
+    } else if id.starts_with("gpt-4") {
+        "openai/gpt-4.1"
+    } else if id.starts_with("gemini-") {
+        "google/gemini-2.5-pro"
+    } else {
+        &CATALOG.benchmark
+    }
 }
 
 fn variant(model: &str) -> (&str, Option<&'static str>) {
@@ -88,12 +111,14 @@ impl RequestRate {
         context: u64,
         timestamp: Option<i64>,
         bands: &HashMap<String, Vec<u64>>,
+        runtime: &HashMap<String, ModelPricing>,
     ) -> Self {
         let (base, suffix) = variant(model);
-        let provider = base
-            .split_once('/')
-            .map(|(p, _)| p)
-            .or_else(|| base.starts_with("gpt-").then_some("openai"));
+        let provider = base.split_once('/').map(|(p, _)| p).or_else(|| {
+            (base.starts_with("openai.")
+                || matches!(base.split('-').next(), Some("gpt" | "o3" | "o4")))
+            .then_some("openai")
+        });
         let speed = match speed.and_then(|s| mode(provider, s)).or(suffix) {
             Some("standard") => Speed::Standard,
             Some("fast") => Speed::Fast,
@@ -104,9 +129,14 @@ impl RequestRate {
             0
         } else {
             let canonical = qualified(base);
+            let model = if CATALOG.rates.contains_key(&canonical) || runtime.contains_key(base) {
+                &canonical
+            } else {
+                comparison_model(base)
+            };
             let mut band = 0;
             for limit in [200_000, 272_000] {
-                if context > limit && CATALOG.rates.contains_key(&format!("{canonical}@{limit}")) {
+                if context > limit && CATALOG.rates.contains_key(&format!("{model}@{limit}")) {
                     band = limit;
                 }
             }
@@ -129,8 +159,7 @@ impl RequestRate {
         }
     }
 
-    pub(crate) fn key(self, model: &str, fallback_ms: i64) -> String {
-        let model = normalize_model_key(model.trim());
+    pub(crate) fn tier_key(self, model: &str, fallback_ms: i64) -> String {
         let (base, suffix) = variant(model);
         let speed = match self.speed {
             Speed::Model => suffix.unwrap_or("standard"),
@@ -272,14 +301,27 @@ pub(crate) fn resolve(
     if !dated && let Some(rate) = equivalent(&format!("{tier}{band}")) {
         return Some(rate);
     }
-    let base_rate = base_band
+    if let Some(rate) = base_band
         .or_else(|| equivalent(band))
         .or_else(|| get(base))
         .or_else(|| equivalent(""))
-        .or_else(|| {
-            (estimate && !base.is_empty()).then(|| from_fixed(CATALOG.rates[&CATALOG.benchmark]))
-        })?;
-    Some(scale(base_rate, multiplier))
+    {
+        return Some(scale(rate, multiplier));
+    }
+    if !estimate {
+        return None;
+    }
+    let comparison = comparison_model(base);
+    if speed == Some("fast")
+        && let Some(rate) = CATALOG.rates.get(&format!("{comparison}{tier}{band}"))
+    {
+        return Some(from_fixed(*rate));
+    }
+    let rate = CATALOG
+        .rates
+        .get(&format!("{comparison}{band}"))
+        .unwrap_or(&CATALOG.rates[comparison]);
+    Some(scale(from_fixed(*rate), multiplier))
 }
 
 fn scale(base_rate: ModelPricing, multiplier: u64) -> ModelPricing {

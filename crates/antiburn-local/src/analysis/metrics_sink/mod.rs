@@ -754,16 +754,7 @@ impl SessionMetricsAccumulator {
             add_usage(&mut self.unpriced_native_tokens, usage);
             return Some((PricedModel::Excluded, RequestRate::default()));
         }
-        let rate = super::pricing::request_rate(
-            event.model.as_deref().unwrap_or_default(),
-            event.pricing_speed(),
-            if event.cumulative_delta {
-                0
-            } else {
-                usage.context_tokens()
-            },
-            event.usage_ts_ms.or(event.ts_ms),
-        );
+        let rate = event_rate(event);
         let model = match event.model.as_deref() {
             Some(value) => {
                 let value = crate::analysis::pricing::strip_window_tag(value).trim();
@@ -1110,8 +1101,8 @@ impl SessionMetricsAccumulator {
         let mut model_breakdown = self.model_breakdown_map(summary.model.as_deref());
         let mut pricing_breakdown = self.pricing_breakdown_map(summary.model.as_deref());
         let cost = crate::analysis::pricing::price_breakdown(&pricing_breakdown);
-        if cost.is_none() {
-            // A partially priced series would mislead: clear every bucket cost too.
+        if cost.is_none() || self.has_resized_counts() {
+            // The time buckets still contain original step counts.
             for bucket in &mut buckets {
                 bucket.cost = None;
             }
@@ -1210,6 +1201,16 @@ impl SessionMetricsAccumulator {
             .unwrap_or(self.first_estimate_ms)
     }
 
+    fn has_resized_counts(&self) -> bool {
+        self.summary
+            .as_ref()
+            .and_then(|summary| summary.accounting)
+            .and_then(super::SourceAccounting::pricing_allocation)
+            .is_some_and(|(_, replace)| replace.contains(&true))
+    }
+
+    /// Allocate each category after all turns arrive. Only the pricing map
+    /// includes estimates. Keep the reported model totals measured.
     fn pricing_breakdown_map(&self, fallback: Option<&str>) -> HashMap<String, ModelTokens> {
         let mut result = self.measured_breakdown(fallback);
         self.gaps.fill(
@@ -1804,6 +1805,26 @@ fn mcp_server_name(name: &str) -> Option<&str> {
     Some(rest.split("__").next().unwrap_or(rest))
 }
 
+/// Only measured request input can select a long-context price. OpenCode V2
+/// can resize its step counts, and cumulative deltas can span requests.
+fn event_rate(event: &NormalizedEvent) -> RequestRate {
+    let context = if event.cumulative_delta || event.accounting.is_some() {
+        0
+    } else {
+        event.usage.context_tokens()
+    };
+    super::pricing::request_rate(
+        event
+            .model
+            .as_deref()
+            .map(super::pricing::strip_window_tag)
+            .unwrap_or_default(),
+        event.pricing_speed(),
+        context,
+        event.usage_ts_ms.or(event.ts_ms),
+    )
+}
+
 fn has_model_tokens(tokens: &ModelTokens) -> bool {
     tokens.input_tokens != 0
         || tokens.output_tokens != 0
@@ -2036,9 +2057,14 @@ pub fn merge_metrics(
     merged.token_reconciliation = merged
         .accounting
         .map(super::SourceAccounting::token_reconciliation);
-    // A replay of an inconsistent cluster cannot prove which source owns
-    // a remainder. Use only measured requests in both paths.
+    let resized = parent.has_resized_counts()
+        || subagents
+            .iter()
+            .any(SessionMetricsAccumulator::has_resized_counts);
+    // Without a positive replacement counter, an inconsistent cluster
+    // cannot prove which source owns the remainder on replay.
     if pricing_complete
+        && !resized
         && matches!(
             merged.token_reconciliation,
             Some(super::UsageReconciliation::Inconsistent)
@@ -2060,7 +2086,7 @@ pub fn merge_metrics(
     merged.cost = pricing_complete
         .then(|| crate::analysis::pricing::price_breakdown(&merged.pricing_breakdown))
         .flatten();
-    if merged.cost.is_none() {
+    if merged.cost.is_none() || resized {
         // A partially priced series would mislead: clear every bucket cost too.
         for bucket in &mut merged.buckets {
             bucket.cost = None;

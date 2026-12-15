@@ -1,7 +1,7 @@
 //! Allocate native totals only to missing counters. Keep these estimates
 //! separate from measured usage, context occupancy and turn rows.
 use super::{Interner, ModelTokens, NameId, NormalizedEvent, RequestRate, Role, add_model_tokens};
-use crate::analysis::{SourceAccounting, UsageReconciliation, pricing};
+use crate::analysis::{SourceAccounting, pricing};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -15,16 +15,17 @@ struct Gap {
     estimated: [u64; 2],
 }
 
-// Native session counters come from OpenCode V2, which admits at most
-// 100,000 messages. File readers can run longer but only need character
-// estimates, which accumulate by price without retaining individual text.
+// OpenCode V2 admits at most 100,000 messages. For longer files, keep
+// character totals per price group instead of individual turn weights.
 const MAX_WEIGHTED_TURNS: usize = 100_000;
+const DIRECTIONAL_WEIGHTS: u8 = 1;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Gaps {
     codex: bool,
     groups: Vec<Gap>,
-    // Postcard varints keep the group index and character count compact.
+    // Old snapshots start with group index zero and store one combined weight.
+    // A version byte identifies snapshots with separate input and output.
     order: Vec<u8>,
     count: usize,
     input: u64,
@@ -38,6 +39,10 @@ impl Gaps {
             codex: agent == "codex",
             ..Self::default()
         }
+    }
+
+    fn legacy_weights(&self) -> bool {
+        !self.groups.is_empty() && self.order.first() != Some(&DIRECTIONAL_WEIGHTS)
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
@@ -61,7 +66,7 @@ impl Gaps {
             // A tool result can precede the usage line for its call.
             return;
         }
-        if event.role != Role::Assistant {
+        if event.role != Role::Assistant && event.accounting.is_none() {
             self.finish_pending();
             return;
         }
@@ -83,13 +88,19 @@ impl Gaps {
             None
         };
         self.finish_pending();
-        let mut input = std::mem::take(&mut self.input);
+        // A compaction step can have usage, but it does not own the next prompt.
+        let mut input = if event.role == Role::Assistant {
+            std::mem::take(&mut self.input)
+        } else {
+            0
+        };
         let mut output = 0;
         if let Some(turn) = previous {
             input = input.saturating_add(turn.input);
             output = turn.output;
         }
-        if !event.missing_usage.contains(&true)
+        // Keep complete OpenCode steps until we can check for resized counts.
+        if (event.accounting.is_none() && !event.missing_usage.contains(&true))
             || (self.codex && !event.missing_usage[..2].contains(&true))
         {
             self.role = None;
@@ -97,16 +108,7 @@ impl Gaps {
         }
         self.pending = Some(Gap {
             model: model.and_then(|s| models.intern(s)),
-            rate: pricing::request_rate(
-                model.unwrap_or_default(),
-                event.pricing_speed(),
-                if event.cumulative_delta {
-                    0
-                } else {
-                    event.usage.context_tokens()
-                },
-                event.usage_ts_ms.or(event.ts_ms),
-            ),
+            rate: super::event_rate(event),
             missing: event.missing_usage,
             input,
             output,
@@ -133,43 +135,122 @@ impl Gaps {
         let Some(turn) = self.pending.take() else {
             return;
         };
-        let weight = turn.input.saturating_add(turn.output);
+        let legacy = self.legacy_weights();
+        let chars = [turn.input, turn.output];
         let index = self
             .groups
             .iter()
             .position(|g| g.model == turn.model && g.rate == turn.rate && g.missing == turn.missing)
             .unwrap_or(self.groups.len());
         if let Some(group) = self.groups.get_mut(index) {
+            group.input = group.input.saturating_add(turn.input);
+            group.output = group.output.saturating_add(turn.output);
             for (sum, amount) in group.estimated.iter_mut().zip(turn.estimated) {
                 *sum = sum.saturating_add(amount);
             }
         } else {
             self.groups.push(turn);
         }
-        if self.codex {
+        if legacy && self.codex {
             return;
         }
         if self.count < MAX_WEIGHTED_TURNS {
-            let mut buffer = [0; 20];
-            let encoded = postcard::to_slice(&(index, weight), &mut buffer)
-                .expect("two unsigned 64-bit varints fit in 20 bytes");
+            if !legacy && self.order.is_empty() {
+                self.order.push(DIRECTIONAL_WEIGHTS);
+            }
+            let mut buffer = [0; 30];
+            let encoded = if legacy {
+                postcard::to_slice(&(index, chars[0].saturating_add(chars[1])), &mut buffer)
+            } else {
+                postcard::to_slice(&(index, chars), &mut buffer)
+            }
+            .expect("three unsigned 64-bit varints fit in 30 bytes");
             if self.order.len() + encoded.len() > self.order.capacity() {
                 self.order.reserve_exact(4096);
             }
             self.order.extend_from_slice(encoded);
         } else if self.count == MAX_WEIGHTED_TURNS {
-            self.order = Vec::new();
+            self.order = if legacy {
+                Vec::new()
+            } else {
+                vec![DIRECTIONAL_WEIGHTS]
+            };
         }
         self.count = self.count.saturating_add(1);
     }
 
-    fn weights(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
-        let mut bytes = self.order.as_slice();
+    fn weights(&self, category: usize) -> impl Iterator<Item = (usize, u64)> + '_ {
+        let legacy = self.legacy_weights();
+        let mut bytes = self
+            .order
+            .strip_prefix(&[DIRECTIONAL_WEIGHTS])
+            .unwrap_or(&self.order);
+        let mut groups = self.groups.iter().enumerate();
         std::iter::from_fn(move || {
-            let ((index, weight), rest) = postcard::take_from_bytes::<(usize, u64)>(bytes).ok()?;
-            bytes = rest;
-            (index < self.groups.len()).then_some((index, weight))
+            if legacy {
+                let ((index, weight), rest) =
+                    postcard::take_from_bytes::<(usize, u64)>(bytes).ok()?;
+                bytes = rest;
+                return (index < self.groups.len()).then_some((index, weight));
+            }
+            let (index, chars) = if self.count > MAX_WEIGHTED_TURNS {
+                let (index, group) = groups.next()?;
+                (index, [group.input, group.output])
+            } else {
+                let (turn, rest) = postcard::take_from_bytes::<(usize, [u64; 2])>(bytes).ok()?;
+                bytes = rest;
+                turn
+            };
+            (index < self.groups.len()).then_some((index, chars[usize::from(category == 1)]))
         })
+    }
+
+    /// Round the uncovered text once per direction. Use the same shares
+    /// for text and native counters, with spare tokens in source order.
+    fn allocate(
+        &self,
+        category: usize,
+        native: Option<u64>,
+        replace: bool,
+        allocations: &mut [[u64; 4]],
+    ) -> u64 {
+        if native == Some(0) {
+            return 0;
+        }
+        if native.is_none() && self.legacy_weights() {
+            for (group, amounts) in self.groups.iter().zip(allocations) {
+                if group.missing[category] {
+                    amounts[category] = group.estimated[category];
+                }
+            }
+            return 0;
+        }
+        let eligible = || {
+            self.weights(category)
+                .filter(|(index, _)| replace || self.groups[*index].missing[category])
+        };
+        let (count, total) = eligible().fold((0u128, 0u128), |(n, sum), (_, weight)| {
+            (n + 1, sum + u128::from(weight))
+        });
+        if count == 0 {
+            return native.unwrap_or_default();
+        }
+        let tokens = native.unwrap_or_else(|| u64::try_from(total.div_ceil(4)).unwrap_or(u64::MAX));
+        let divisor = if total == 0 { count } else { total };
+        let mut left = tokens;
+        for (index, weight) in eligible() {
+            let share = if total == 0 { 1 } else { weight };
+            let amount = (u128::from(tokens) * u128::from(share) / divisor) as u64;
+            allocations[index][category] += amount;
+            left -= amount;
+        }
+        for (index, _) in eligible()
+            .filter(|(_, weight)| total == 0 || *weight > 0)
+            .take(left as usize)
+        {
+            allocations[index][category] += 1;
+        }
+        0
     }
 
     pub(super) fn fill(
@@ -180,71 +261,49 @@ impl Gaps {
         time: i64,
         accounting: Option<SourceAccounting>,
     ) {
-        let remaining = accounting
-            .and_then(|a| match a.token_reconciliation() {
-                UsageReconciliation::Matched => Some(Default::default()),
-                UsageReconciliation::Unallocated(tokens) => tokens.normalized_usage(),
-                _ => None,
-            })
-            .map(|u| {
-                [
-                    u.input_tokens,
-                    u.output_tokens,
-                    u.cache_read_tokens,
-                    u.cache_creation_tokens,
-                ]
+        let allocation = accounting.and_then(SourceAccounting::pricing_allocation);
+        let replace = allocation.map_or([false; 4], |(_, replace)| replace);
+        if replace.contains(&true) {
+            result.retain(|_, tokens| {
+                if replace[0] {
+                    tokens.input_tokens = 0;
+                }
+                if replace[1] {
+                    tokens.output_tokens = 0;
+                }
+                if replace[2] {
+                    tokens.cache_read_tokens = 0;
+                }
+                if replace[3] {
+                    tokens.cache_creation_tokens = 0;
+                    tokens.cache_creation_1h_tokens = 0;
+                }
+                super::has_model_tokens(tokens)
             });
+        }
         let turns = &self.groups;
         let mut allocations = vec![[0u64; 4]; turns.len()];
-        for category in 0..4 {
-            if let Some(counts) = remaining {
-                if counts[category] == 0 {
-                    continue;
-                }
-                let eligible = || {
-                    self.weights()
-                        .filter(|(index, _)| turns[*index].missing[category])
+        for (category, replace) in replace.into_iter().enumerate() {
+            if allocation.is_none() && category >= 2 {
+                break;
+            }
+            let unlinked = self.allocate(
+                category,
+                allocation.map(|(remaining, _)| remaining[category]),
+                replace,
+                &mut allocations,
+            );
+            if unlinked > 0 {
+                // Session counters cannot establish the request context.
+                let key = RequestRate::default().key(fallback.unwrap_or("unknown"), time);
+                let entry = result.entry(key).or_default();
+                let target = match category {
+                    0 => &mut entry.input_tokens,
+                    1 => &mut entry.output_tokens,
+                    2 => &mut entry.cache_read_tokens,
+                    _ => &mut entry.cache_creation_tokens,
                 };
-                let (count, total) = eligible().fold((0u128, 0u128), |(n, sum), (_, weight)| {
-                    (n + 1, sum + u128::from(weight))
-                });
-                let divisor = if total == 0 { count } else { total };
-                if divisor == 0 {
-                    // Session counters can also cover unlinked generation
-                    // work. Never infer a request context from this total.
-                    let key = RequestRate::default().key(fallback.unwrap_or("unknown"), time);
-                    let entry = result.entry(key).or_default();
-                    let target = match category {
-                        0 => &mut entry.input_tokens,
-                        1 => &mut entry.output_tokens,
-                        2 => &mut entry.cache_read_tokens,
-                        _ => &mut entry.cache_creation_tokens,
-                    };
-                    *target = target.saturating_add(counts[category]);
-                    continue;
-                }
-                let mut left = counts[category];
-                for (index, weight) in eligible() {
-                    let share = if total == 0 { 1 } else { weight };
-                    let amount =
-                        (u128::from(counts[category]) * u128::from(share) / divisor) as u64;
-                    allocations[index][category] += amount;
-                    left -= amount;
-                }
-                for (index, _) in eligible()
-                    .filter(|(_, weight)| total == 0 || *weight > 0)
-                    .take(left as usize)
-                {
-                    allocations[index][category] += 1;
-                }
-            } else if category < 2 {
-                for (index, turn) in turns
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| t.missing[category])
-                {
-                    allocations[index][category] = turn.estimated[category];
-                }
+                *target = target.saturating_add(unlinked);
             }
         }
         for (
@@ -281,50 +340,5 @@ impl Gaps {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::analysis::TokenClasses;
-
-    #[test]
-    fn alternating_models_keep_individual_weights_and_remainder_order_after_512_gaps() {
-        let mut gaps = Gaps::default();
-        let mut models = Interner::with_limit(32);
-        let mut request = NormalizedEvent::new(Role::Assistant);
-        request.missing_usage = [true; 4];
-        for _ in 0..512 {
-            gaps.observe(&request, &mut models);
-        }
-        for (model, chars) in [("a", 1), ("b", 2), ("a", 5), ("b", 2)] {
-            request.model = Some(model.into());
-            gaps.observe(&request, &mut models);
-            gaps.content(chars);
-        }
-        gaps.finish_pending();
-        let restored: Gaps = postcard::from_bytes(&postcard::to_allocvec(&gaps).unwrap()).unwrap();
-        let mut priced = HashMap::new();
-        restored.fill(
-            &mut priced,
-            &models,
-            None,
-            0,
-            Some(SourceAccounting {
-                aggregate_tokens: Some(TokenClasses {
-                    input_tokens: 2,
-                    visible_output_tokens: 4,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-        );
-        // Input floors: 0,0,1,0. Output floors: 0,0,2,0.
-        // The first nonzero turn gets the first spare, the second gets the next.
-        assert_eq!(
-            (priced["a"].input_tokens, priced["a"].output_tokens),
-            (2, 3)
-        );
-        assert_eq!(
-            (priced["b"].input_tokens, priced["b"].output_tokens),
-            (0, 1)
-        );
-    }
-}
+#[path = "tests/estimates_tests.rs"]
+mod tests;
