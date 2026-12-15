@@ -1,7 +1,7 @@
 //! Reads the pinned OpenCode V2 SQLite message projection.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::Arc,
 };
@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::analysis::SourceFormat;
 use crate::analysis::opencode_v2_schema::OpenCodeV2SnapshotError;
+use crate::discovery::agents::opencode::v2_inputs;
 
 const MAX_SNAPSHOT_ROW_BYTES: i64 = 8 * 1024 * 1024;
 pub(super) const MAX_SNAPSHOT_ROWS: u64 = 100_000;
@@ -30,7 +31,7 @@ pub struct SnapshotMessage {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SnapshotSession {
     /// Served tiers from this session's completed steps, by assistant ID.
-    pub(crate) served_tiers: HashMap<String, (String, String)>,
+    pub(crate) served_tiers: BTreeMap<String, (String, String)>,
     pub transfer: bool,
     pub fork_session_id: Option<String>,
     pub fork_boundary: Option<Value>,
@@ -101,7 +102,13 @@ pub(super) fn visit_snapshot_connection(
         return Err(OpenCodeV2SnapshotError::ScopeChanged.into());
     }
     let mut session = read_session(connection, session_id)?;
-    session.served_tiers = served_tiers(connection, session_id, cancel)?;
+    let has_parts = v2_inputs::has_parts(connection)?;
+    let steps = if v2_inputs::has_steps(connection)? {
+        v2_inputs::read_steps(connection, session_id, cancel, row_limit, byte_limit)?
+    } else {
+        v2_inputs::Steps::default()
+    };
+    session.served_tiers = steps.by_message;
     let session = Arc::new(session);
 
     let mut statement = connection.prepare(
@@ -125,13 +132,16 @@ pub(super) fn visit_snapshot_connection(
     )?;
     let mut rows = statement.query(params![session_id, MAX_SNAPSHOT_ROW_BYTES])?;
     let mut summary = SnapshotReadSummary {
-        rows_seen: 0,
-        oversized_rows: 0,
+        rows_seen: steps.rows,
+        oversized_rows: steps.oversized,
         malformed_rows: 0,
-        capacity_limit_reached: false,
-        bytes_visited: 0,
+        capacity_limit_reached: steps.exhausted,
+        bytes_visited: steps.bytes,
         session: Arc::clone(&session),
     };
+    if summary.capacity_limit_reached {
+        return Ok(summary);
+    }
     let mut previous_seq = None;
     while let Some(row) = rows.next()? {
         if summary.rows_seen >= row_limit {
@@ -177,6 +187,24 @@ pub(super) fn visit_snapshot_connection(
             summary.malformed_rows += 1;
             continue;
         };
+        if has_parts && message_type == "assistant" && v2_inputs::needs_parts(&value) {
+            let parts = v2_inputs::read_parts(
+                connection,
+                session_id,
+                &id,
+                cancel,
+                row_limit - summary.rows_seen,
+                byte_limit - summary.bytes_visited,
+            )?;
+            summary.rows_seen += parts.rows;
+            summary.bytes_visited += parts.bytes;
+            summary.oversized_rows += parts.oversized;
+            summary.malformed_rows += parts.malformed;
+            summary.capacity_limit_reached |= parts.exhausted;
+            if !parts.content.is_empty() {
+                value["content"] = Value::Array(parts.content);
+            }
+        }
         let Some(object) = value.as_object_mut() else {
             summary.malformed_rows += 1;
             continue;
@@ -189,65 +217,12 @@ pub(super) fn visit_snapshot_connection(
             value,
             session: Arc::clone(&session),
         })?;
+        if summary.capacity_limit_reached {
+            break;
+        }
     }
 
     Ok(summary)
-}
-
-/// Only join a service tier when the aggregate, session, assistant and
-/// provider all agree. A generation event is not another assistant request.
-fn served_tiers(
-    connection: &Connection,
-    session_id: &str,
-    cancel: &dyn Fn() -> bool,
-) -> anyhow::Result<HashMap<String, (String, String)>> {
-    let mut result = HashMap::new();
-    let columns = crate::analysis::opencode_v2_schema::table_columns(connection, "event")?;
-    if !["aggregate_id", "seq", "type", "data"]
-        .iter()
-        .all(|name| columns.contains(*name))
-    {
-        return Ok(result);
-    }
-    let mut query = connection.prepare("SELECT CASE WHEN length(CAST(data AS BLOB)) <= 65536 THEN data END FROM event WHERE aggregate_id=?1 AND type='session.step.ended.1' ORDER BY seq DESC LIMIT 1024")?;
-    let mut rows = query.query([session_id])?;
-    while let Some(row) = rows.next()? {
-        if cancel() {
-            return Err(OpenCodeV2SnapshotError::Cancelled.into());
-        }
-        let Some(data) = row.get::<_, Option<String>>(0)? else {
-            continue;
-        };
-        let Ok(step) = serde_json::from_str::<Value>(&data) else {
-            continue;
-        };
-        if step["sessionID"].as_str() != Some(session_id) {
-            continue;
-        }
-        let Some(id) = step["assistantMessageID"]
-            .as_str()
-            .filter(|s| s.len() <= 512)
-        else {
-            continue;
-        };
-        if let Some(native) = step["native"].as_object()
-            && native.len() == 1
-            && let Some((provider, metadata)) = native.iter().next()
-            && provider.len() <= 256
-            // Keep the recorded value here. The reader knows which provider
-            // served the response and can interpret provider-specific tiers.
-            && let Some(tier) = [
-                "/usage/speed", "/response/service_tier", "/response/serviceTier",
-                "/providerMetadata/openai/serviceTier", "/service_tier", "/serviceTier", "/speed",
-            ].iter().find_map(|key| metadata.pointer(key)?.as_str()
-                .filter(|value| !value.is_empty() && value.len() <= 32))
-        {
-            result
-                .entry(id.to_owned())
-                .or_insert_with(|| (provider.clone(), tier.to_owned()));
-        }
-    }
-    Ok(result)
 }
 
 /// Read the bounded parent/descendant cluster without following fork links.

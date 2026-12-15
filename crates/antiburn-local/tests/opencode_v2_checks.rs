@@ -198,7 +198,8 @@ fn step_speed_requires_a_matching_session_assistant_and_provider() {
         fixture
             .connection
             .execute_batch(
-                "CREATE TABLE event (aggregate_id TEXT, seq INTEGER, type TEXT, data TEXT)",
+                "CREATE TABLE event (aggregate_id TEXT, seq INTEGER, type TEXT, data TEXT);
+                 CREATE UNIQUE INDEX event_aggregate_seq_idx ON event(aggregate_id, seq);",
             )
             .unwrap();
         let step = json!({"sessionID":session,"assistantMessageID":id,"native":{(provider):{"serviceTier":tier}}});

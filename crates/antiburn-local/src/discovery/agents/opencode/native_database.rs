@@ -21,6 +21,7 @@ mod review_tests;
 mod source_selection;
 mod sqlite_budget;
 mod titles;
+pub(crate) mod v2_inputs;
 use sqlite_budget::QueryBudget;
 
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -1440,6 +1441,16 @@ fn db_session_v2_admission_revision(
         .then(|| conn.prepare("SELECT seq FROM event_sequence WHERE aggregate_id = ?1"))
         .transpose()
         .ok()?;
+    let mut event_head = v2_inputs::has_steps(conn)
+        .ok()?
+        .then(|| {
+            conn.prepare(
+                "SELECT seq FROM event INDEXED BY event_aggregate_seq_idx
+             WHERE aggregate_id = ?1 COLLATE BINARY ORDER BY seq COLLATE BINARY DESC LIMIT 1",
+            )
+        })
+        .transpose()
+        .ok()?;
     for id in ids {
         hash.write_bytes(id.as_bytes());
         for (table, column_count, statement) in &mut queries {
@@ -1466,6 +1477,13 @@ fn db_session_v2_admission_revision(
                 .ok()?;
             hash.write_value(seq.map(ValueRef::Integer).unwrap_or(ValueRef::Null));
         }
+        if let Some(head) = event_head.as_mut() {
+            let seq = head
+                .query_row([&id], |row| row.get::<_, i64>(0))
+                .optional()
+                .ok()?;
+            hash.write_value(seq.map(ValueRef::Integer).unwrap_or(ValueRef::Null));
+        }
     }
     Some(format!("scope-v2:{:016x}", hash.finish()))
 }
@@ -1482,6 +1500,7 @@ fn db_session_v2_fingerprint_cancellable_with_identity(
     hash.write_bytes(root_session_id.as_bytes());
     let mut rows_seen = 0_u64;
     let mut bytes_seen = 0_u64;
+    let has_parts = v2_inputs::has_parts(conn).ok()?;
     for (table, columns, join, order) in [
         (
             "session_v2",
@@ -1571,6 +1590,67 @@ fn db_session_v2_fingerprint_cancellable_with_identity(
                 if rows_seen > MAX_V2_FINGERPRINT_ROWS || bytes_seen > MAX_V2_FINGERPRINT_BYTES {
                     return None;
                 }
+            } else if has_parts
+                && row.get_ref(2).ok()?.as_str().ok() == Some("assistant")
+                && let Ok(data) = row.get_ref(6).ok()?.as_str()
+                && let Ok(message) = serde_json::from_str::<Value>(data)
+                && v2_inputs::needs_parts(&message)
+            {
+                let parts = v2_inputs::read_parts(
+                    conn,
+                    row.get_ref(1).ok()?.as_str().ok()?,
+                    row.get_ref(0).ok()?.as_str().ok()?,
+                    cancelled,
+                    MAX_V2_FINGERPRINT_ROWS - rows_seen,
+                    MAX_V2_FINGERPRINT_BYTES - bytes_seen,
+                )
+                .ok()?;
+                if parts.exhausted {
+                    return None;
+                }
+                rows_seen += parts.rows;
+                bytes_seen += parts.bytes;
+                hash.write_bytes(b"split-text");
+                hash.write_bytes(&parts.rows.to_le_bytes());
+                hash.write_bytes(&parts.bytes.to_le_bytes());
+                hash.write_bytes(&parts.oversized.to_le_bytes());
+                hash.write_bytes(&parts.malformed.to_le_bytes());
+                for part in parts.content {
+                    hash.write_bytes_cancellable(part["text"].as_str()?.as_bytes(), cancelled)?;
+                }
+            }
+        }
+    }
+    // The reader spends the shared budget on the parent before its children.
+    // Include the size of each selection because it affects later coverage.
+    if v2_inputs::has_steps(conn).ok()? {
+        hash.write_bytes(b"served-tiers");
+        for id in std::iter::once(root_session_id).chain(
+            ids.iter()
+                .map(String::as_str)
+                .filter(|id| *id != root_session_id),
+        ) {
+            let steps = v2_inputs::read_steps(
+                conn,
+                id,
+                cancelled,
+                MAX_V2_FINGERPRINT_ROWS - rows_seen,
+                MAX_V2_FINGERPRINT_BYTES - bytes_seen,
+            )
+            .ok()?;
+            rows_seen += steps.rows;
+            bytes_seen += steps.bytes;
+            hash.write_bytes(id.as_bytes());
+            hash.write_bytes(&steps.rows.to_le_bytes());
+            hash.write_bytes(&steps.bytes.to_le_bytes());
+            hash.write_bytes(&steps.oversized.to_le_bytes());
+            for (message, (provider, tier)) in steps.by_message {
+                hash.write_bytes(message.as_bytes());
+                hash.write_bytes(provider.as_bytes());
+                hash.write_bytes(tier.as_bytes());
+            }
+            if steps.exhausted {
+                return None;
             }
         }
     }

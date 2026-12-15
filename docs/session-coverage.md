@@ -28,6 +28,13 @@ of at most 64 KiB each. It accepts a served tier only for the same aggregate,
 session, assistant message and provider. A transfer without these rows uses
 the message fields. Session counters can cover extra generation work.
 
+The SQLite reader uses `event_aggregate_seq_idx` to find steps. When an
+assistant message has no inline content, it uses `session_part_session_message_idx`
+to read text parts for that session and message in ordinal order. Without
+the matching index, it skips that optional lookup. Steps and parts share
+the snapshot limits with messages. Changes to this evidence trigger a new
+analysis even if the message row stays the same.
+
 Claude Code, Pi and OpenCode distinguish missing counters from recorded zeros
 for estimates. Text estimates use only the content the reader retained. These
 estimates do not add measured tokens to turn rows or prove a paid tier for a check.

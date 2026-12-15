@@ -53,7 +53,7 @@ use native_database::{
 };
 pub(crate) use native_database::{
     database_identity_at_path, db_session_fingerprint_cancellable_with_identity,
-    db_session_has_parent_id, valid_opencode_v2_session_id, verify_database_identity,
+    db_session_has_parent_id, v2_inputs, valid_opencode_v2_session_id, verify_database_identity,
 };
 pub use native_database::{
     db_fork_parent, db_session_admission_revision_connection_with_identity,

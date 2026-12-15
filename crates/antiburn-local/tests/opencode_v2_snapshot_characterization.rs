@@ -1,7 +1,19 @@
+#[path = "opencode_v2_snapshot_characterization/inputs.rs"]
+mod inputs;
 #[path = "../src/analysis/opencode_v2_schema.rs"]
 mod opencode_v2_schema;
 #[path = "../src/analysis/vendors/opencode_v2_snapshot.rs"]
 mod opencode_v2_snapshot;
+#[path = "../src/discovery/agents/opencode/native_database/v2_inputs.rs"]
+mod v2_inputs;
+
+mod discovery {
+    pub mod agents {
+        pub mod opencode {
+            pub(crate) use crate::v2_inputs;
+        }
+    }
+}
 
 mod analysis {
     pub(crate) use crate::opencode_v2_schema;
