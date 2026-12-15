@@ -1301,7 +1301,17 @@ async fn timestamp_correction_can_replace_a_selection_before_reservation() {
         let original = tree.pi(&service, "original", 1);
         let path = &original.locator.location;
         let source = fs::read_to_string(path).unwrap();
-        fs::write(path, source.replace("00:00:04.000Z", "00:00:05.000Z")).unwrap();
+        let corrected = source.replace("00:00:04.000Z", "00:00:05.000Z");
+        assert_ne!(source, corrected);
+        let modified = fs::metadata(path).unwrap().modified().unwrap();
+        fs::write(path, corrected).unwrap();
+        // Windows can give both same-size writes the same timestamp.
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified + Duration::from_secs(2))
+            .unwrap();
         let mut refreshed = tree.delivery(&service, "refreshed", 1, original.locator.clone());
         refreshed.activity_key.clone_from(&original.activity_key);
         assert_ne!(original.source_version, refreshed.source_version);
