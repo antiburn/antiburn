@@ -60,7 +60,6 @@ pub(super) enum DeviceAction {
 
 /// Actions this release needs for Desktop and its bundled CLI. The server checks workspace permissions separately.
 pub(super) const REQUIRED_ACTIONS: &[DeviceAction] = &[
-    #[cfg(unix)]
     DeviceAction::CaptureWrite,
     DeviceAction::SessionList,
     DeviceAction::SessionRead,
@@ -118,7 +117,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// Default both origins to localhost in debug and to Antiburn Cloud in release.
+    /// Default both origins to localhost in debug and to Antiburn in release.
     /// Partial or invalid overrides disable authentication.
     pub fn from_build() -> Option<Self> {
         let mut config = Self::from_origins(
@@ -428,6 +427,11 @@ fn legacy_claim<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::E
 }
 
 impl Tokens {
+    /// Return the fixed grant deadline from the token reply.
+    pub(super) fn grant_deadline(&self) -> Result<i64, Failure> {
+        deadline(&self.grant_expires_at)
+    }
+
     /// Validate secret bounds and access lifetime before sending any access bearer.
     fn validate_secrets(&self) -> Result<(), Failure> {
         if self.token_type != "Bearer"
@@ -444,7 +448,7 @@ impl Tokens {
     /// Reject authority outside the pinned first-party resource, issuer, scope, or deadline.
     pub fn validate(&self, config: &Config, now: i64) -> Result<(), Failure> {
         self.validate_secrets()?;
-        let expires_at = deadline(&self.grant_expires_at)?;
+        let expires_at = self.grant_deadline()?;
         if !bounded(&self.grant_id, 256)
             || !bounded(&self.user_id, 256)
             || self.legacy_workspace_id
@@ -462,13 +466,45 @@ impl Tokens {
 
     /// Require the independently verified session to confirm every token grant binding.
     pub fn matches_session(&self, session: &AccountSession) -> bool {
-        self.grant_id == session.grant_id
-            && self.user_id == session.user_id
-            && deadline(&self.grant_expires_at)
-                .is_ok_and(|expires_at| deadline(&session.grant_expires_at) == Ok(expires_at))
-            && same_actions(&self.scope, &session.scope)
-            && self.resource == session.resource
-            && self.iss == session.iss
+        deadline(&session.grant_expires_at).is_ok_and(|expires_at| {
+            self.matches_grant_fields(
+                &session.grant_id,
+                &session.user_id,
+                expires_at,
+                &session.scope,
+                &session.resource,
+                &session.iss,
+            )
+        })
+    }
+
+    /// Check a rotation reply against the last verified grant before saving its proof.
+    pub(super) fn matches_grant(&self, session: &Session) -> bool {
+        self.matches_grant_fields(
+            &session.grant_id,
+            &session.user.id,
+            session.expires_at,
+            &session.scope,
+            &session.resource,
+            &session.iss,
+        )
+    }
+
+    fn matches_grant_fields(
+        &self,
+        grant_id: &str,
+        user_id: &str,
+        expires_at: i64,
+        scope: &str,
+        resource: &str,
+        issuer: &str,
+    ) -> bool {
+        self.grant_id == grant_id
+            && self.user_id == user_id
+            && self.grant_deadline() == Ok(expires_at)
+            && same_actions(&self.scope, scope)
+            && self.resource == resource
+            && self.iss == issuer
     }
 }
 
@@ -505,6 +541,16 @@ fn reject_workspace_claim<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), 
 }
 
 impl AccountSession {
+    /// An access token cannot outlive its grant. Reject a deadline already
+    /// expired when the token exchange started.
+    pub(super) fn bearer_deadline(&self, started_at: i64) -> Result<i64, Failure> {
+        let expires_at = deadline(&self.access_expires_at)?;
+        if expires_at <= started_at || expires_at > deadline(&self.grant_expires_at)? {
+            return Err(Failure::InvalidResponse);
+        }
+        Ok(expires_at)
+    }
+
     /// Attach the verified Personal adapter destination. The caller validates the result.
     pub(super) fn with_personal(self, workspace: Workspace) -> Result<Session, Failure> {
         Ok(Session {
@@ -855,13 +901,22 @@ fn exchange_failure(error: reqwest::Error) -> Failure {
 
 impl Transport for HttpTransport {
     fn exchange(&self, config: &Config, request: &TokenRequest<'_>) -> Result<Tokens, Failure> {
-        let tokens: Tokens = decode(
-            client(&config.token)?
-                .post(config.token.clone())
-                .json(request)
-                .send()
-                .map_err(exchange_failure)?,
-        )?;
+        let response = client(&config.token)
+            .map_err(|failure| match failure {
+                Failure::Offline => Failure::OfflineBeforeSend,
+                other => other,
+            })?
+            .post(config.token.clone())
+            .json(request)
+            .send()
+            .map_err(exchange_failure)?;
+        if response.status() != reqwest::StatusCode::OK {
+            tracing::debug!(
+                status = response.status().as_u16(),
+                "Cloud token exchange failed"
+            );
+        }
+        let tokens: Tokens = decode(response)?;
         // Keep usable logout proof until the engine decides whether to accept it.
         if !bounded(&tokens.refresh_token, 16_384) {
             return Err(Failure::InvalidResponse);
@@ -874,6 +929,9 @@ impl Transport for HttpTransport {
             .bearer_auth(access)
             .send()
             .map_err(|_| Failure::Offline)?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(Failure::ReauthRequired);
+        }
         let session: AccountSession = decode(response)?;
         deadline(&session.grant_expires_at)?;
         deadline(&session.access_expires_at)?;

@@ -98,7 +98,7 @@ export interface SessionListEntry {
   hasForkParent?: boolean | undefined
   /** How many sessions were forked from this one. */
   forkChildCount?: number | undefined
-  /** Antiburn Cloud evidence scoped to the current account. */
+  /** Session upload status scoped to the current account. */
   cloudSync?: SessionCloudSyncStatus | undefined
   /** Opaque revision of the local source checked for this row. */
   sourceRevision?: string | undefined
@@ -243,14 +243,14 @@ function SessionRowTitle({
 function cloudSyncLabel(status: SessionCloudSyncStatus | undefined): string | undefined {
   if (status?.uploading) {
     const workspace = status.uploadWorkspace
-    if (!workspace) return "Syncing to Antiburn Cloud"
+    if (!workspace) return "Syncing to a workspace"
     if (workspace.kind === "personal") return "Syncing to your Personal workspace"
     return workspace.name
       ? `Syncing to Team workspace:\n${workspace.name}`
       : "Syncing to a Team workspace"
   }
   if (status?.copy === "synced") {
-    if (!status.syncedWorkspaces?.length) return "A copy was synced to Antiburn Cloud"
+    if (!status.syncedWorkspaces?.length) return "A copy was synced to a workspace"
     return status.syncedWorkspaces
       .map((workspace) => {
         if (workspace.kind === "personal") return "Synced to your Personal workspace"

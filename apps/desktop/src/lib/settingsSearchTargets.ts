@@ -27,13 +27,13 @@ export const SETTINGS_SEARCH_TARGETS = {
   startAtLogin: { pane: "general", label: "Start at login", aliases: ["startup", "launch"] },
   cloudUpload: {
     pane: "sessions",
-    label: "Upload sessions to Antiburn Cloud",
-    aliases: ["Upload sessions", "Antiburn Cloud", "cloud upload"],
+    label: "Upload sessions",
+    aliases: ["Session uploads", "workspace uploads", "cloud upload"],
     feature: "cloud",
   },
   cloudFolders: {
     pane: "sessions",
-    label: "Cloud folders",
+    label: "Folders to sync",
     aliases: [
       "Cloud sources",
       "session folders",

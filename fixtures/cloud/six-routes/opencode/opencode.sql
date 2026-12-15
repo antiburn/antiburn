@@ -51,6 +51,20 @@ CREATE TABLE session_message (
     data TEXT NOT NULL
 );
 CREATE UNIQUE INDEX session_message_session_seq_idx ON session_message(session_id, seq);
+CREATE TABLE session_part (
+    message_id TEXT NOT NULL REFERENCES session_message(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT,
+    time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL,
+    PRIMARY KEY(message_id, ordinal)
+);
+CREATE INDEX session_part_session_message_idx ON session_part(session_id, message_id, ordinal);
+CREATE TABLE event_sequence (aggregate_id TEXT NOT NULL PRIMARY KEY, seq INTEGER NOT NULL, owner_id TEXT);
+CREATE TABLE event (
+    id TEXT PRIMARY KEY, aggregate_id TEXT NOT NULL REFERENCES event_sequence(aggregate_id),
+    seq INTEGER NOT NULL, created INTEGER NOT NULL DEFAULT 0, type TEXT NOT NULL, data TEXT NOT NULL
+);
+CREATE UNIQUE INDEX event_aggregate_seq_idx ON event(aggregate_id, seq);
 CREATE TABLE session_inbox (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE,
@@ -86,7 +100,7 @@ VALUES ('synthetic-opencode-parent', 'global', NULL, 'synthetic-parent', '__SYNT
        ('synthetic-opencode-session', 'global', 'synthetic-opencode-parent', 'synthetic', '__SYNTHETIC_PROJECT__', 'Synthetic native title', '2.4.5', 'synthetic-persona', ' { "id": "synthetic-model", "providerID": "synthetic" } ', 1767225601000, 1767225602000, 43);
 INSERT INTO session_message VALUES
     ('synthetic-msg-1', 'synthetic-opencode-session', 'user', 1, 1767225601000, 1767225601000, '{"time":{"created":1767225601000},"text":"Synthetic request."}'),
-    ('synthetic-msg-2', 'synthetic-opencode-session', 'assistant', 2, 1767225602000, 1767225602000, '{"agent":"synthetic","model":{"id":"synthetic-model","providerID":"synthetic"},"time":{"created":1767225602000},"content":[{"type":"text","text":"Synthetic response."}]}'),
+    ('synthetic-msg-2', 'synthetic-opencode-session', 'assistant', 2, 1767225602000, 1767225602000, '{"agent":"synthetic","model":{"id":"synthetic-model","providerID":"synthetic","variant":"fast"},"time":{"created":1767225602000},"tokens":{"input":12,"output":3,"reasoning":0,"cache":{"read":4,"write":0}},"content":[]}'),
     ('synthetic-parent-msg', 'synthetic-opencode-parent', 'user', 1, 1, 1, '{"time":{"created":1},"text":"Unapproved parent content."}');
 INSERT INTO session_inbox (id, session_id, type, payload, delivery, enqueued_seq, time_created)
 VALUES ('synthetic-inbox-default', 'synthetic-opencode-session', 'user', '{"text":"Default wake flag."}', 'queued', 3, 3);
@@ -102,3 +116,13 @@ INSERT INTO blob_v2 (id, session_id, hash, mime, bytes, name, time_created, time
     ('synthetic-catalog-1', 'synthetic-opencode-session', '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824', 'text/plain', 5, 'Excluded session-labeled file', 1, 1),
     ('synthetic-catalog-2', 'synthetic-opencode-parent', '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824', 'text/plain', 5, 'Excluded parent-labeled file', 1, 1),
     ('synthetic-catalog-3', NULL, 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', 'text/plain', 3, 'Excluded unlabeled file', 1, 1);
+
+UPDATE session_v2 SET tokens_input = 19, tokens_output = 4, tokens_cache_read = 4
+WHERE id = 'synthetic-opencode-session';
+INSERT INTO session_part VALUES
+    ('synthetic-msg-2', 'synthetic-opencode-session', 0, 'text', NULL, 1767225602000, 1767225602000, '{"type":"text","text":"Synthetic response."}');
+INSERT INTO event_sequence VALUES ('synthetic-opencode-session', 2, NULL), ('synthetic-opencode-parent', 1, NULL);
+INSERT INTO event VALUES
+    ('synthetic-step', 'synthetic-opencode-session', 1, 1767225602000, 'session.step.ended.1', '{"sessionID":"synthetic-opencode-session","assistantMessageID":"synthetic-msg-2","finish":"stop","native":{"synthetic":{"responseId":"resp_synthetic","serviceTier":"default"}},"cost":0,"tokens":{"input":12,"output":3,"reasoning":0,"cache":{"read":4,"write":0}}}'),
+    ('synthetic-generation', 'synthetic-opencode-session', 2, 1767225602000, 'session.usage.recorded.1', '{"sessionID":"synthetic-opencode-session","source":"generate","cost":0,"tokens":{"input":7,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}'),
+    ('synthetic-parent-event', 'synthetic-opencode-parent', 1, 1, 'session.usage.recorded.1', '{"sessionID":"synthetic-opencode-parent","source":"generate","cost":0,"tokens":{"input":999,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}');

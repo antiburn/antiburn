@@ -836,6 +836,7 @@ fn findings_without_supported_prices_use_fallbacks() {
     let mut token_evidence = turn_evidence(
         [
             token_turn("main", "claude-sonnet-5", Some("max"), None, 1_000),
+            token_turn("delegated", "claude-opus-unpriced", None, None, 1_000),
             token_turn("delegated", "claude-opus-4-6", None, None, 1_000),
             token_turn("main", "claude-opus-4-6", None, None, 1_000),
             token_turn("delegated", "gpt-5.6-sol", None, Some("fast"), 1_000),
@@ -1032,15 +1033,38 @@ fn equal_distance_comparisons_are_conservative_and_ignore_input_order() {
 #[test]
 fn model_mechanisms_do_not_guess_savings_without_prices() {
     let catalogs = ReportCatalogs::default();
-    let premium = token_turn("delegated", "gpt-5.5", None, None, 1_000);
+    let premium = token_turn("delegated", "claude-opus-unpriced", None, None, 1_000);
     let fast = token_turn("delegated", "unpriced-model", None, Some("fast"), 1_000);
-    let old = token_turn("main", "gpt-5.4-mini", None, None, 1_000);
+    let old = token_turn("main", "claude-opus-4-8-thinking-high", None, None, 1_000);
 
     assert_eq!(
         turn_evidence([premium], &catalogs).overpowered_subagents,
         None
     );
     assert_eq!(turn_evidence([fast], &catalogs).fast_mode, None);
+    assert_eq!(turn_evidence([old], &catalogs).old_model, None);
+}
+
+#[test]
+fn fast_savings_require_a_listed_fast_rate() {
+    for model in ["claude-sonnet-5", "reseller/gpt-6-astra"] {
+        let turn = token_turn("delegated", model, None, Some("fast"), 1_000);
+        assert_eq!(
+            turn_evidence([turn], &ReportCatalogs::default()).fast_mode,
+            None
+        );
+    }
+}
+
+#[test]
+fn listed_prices_show_savings_only_for_a_cheaper_replacement() {
+    let catalogs = ReportCatalogs::default();
+    let premium = token_turn("delegated", "gpt-5.5", None, None, 1_000);
+    let old = token_turn("main", "gpt-5.4-mini", None, None, 1_000);
+    assert_eq!(
+        turn_evidence([premium], &catalogs).overpowered_subagents,
+        Some(800)
+    );
     assert_eq!(turn_evidence([old], &catalogs).old_model, None);
 }
 

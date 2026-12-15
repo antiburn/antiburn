@@ -536,7 +536,7 @@ export class MainActivitySession {
             this.applyCloudAccount(null)
             break
           }
-          if (result.length !== page.length) throw new Error("Incomplete Cloud sync status.")
+          if (result.length !== page.length) throw new Error("Incomplete session sync status.")
           page.forEach((entry, index) => statuses.set(cloudStatusKey(entry), result[index]!))
         } catch {
           failed = true

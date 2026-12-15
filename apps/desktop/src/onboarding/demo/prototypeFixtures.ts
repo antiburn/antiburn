@@ -359,6 +359,7 @@ export function analysis(sessionId: string): SessionAnalysisPayload {
     startedAtEpoch: Math.floor(Date.parse(entry.timestamp) / 1000) - durationSecs,
     analysisPending: false,
     analysisStale: false,
+    analysisRefreshFailed: false,
     calledTools: [
       { name: "Read", kind: "tool", calls: 16 },
       { name: "Edit", kind: "tool", calls: 12 },

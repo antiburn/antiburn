@@ -18,7 +18,7 @@ struct DirectoryFrame {
     entries: SourceDirectoryEntries,
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "tests/tree_scan_integration_tests.rs"]
 mod tests;
 
@@ -308,9 +308,10 @@ fn decode_path(bytes: Vec<u8>) -> Result<PathBuf, Error> {
         use std::{ffi::OsString, os::unix::ffi::OsStringExt};
         Ok(OsString::from_vec(bytes).into())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = bytes;
-        Err(Error::UnsupportedPlatform)
+        String::from_utf8(bytes)
+            .map(PathBuf::from)
+            .map_err(|_| Error::InvalidSource)
     }
 }

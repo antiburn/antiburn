@@ -6,7 +6,7 @@ use crate::cloud::work::BlockingWork;
 use crate::store::cloud_capture::{RootScope, SourceKind};
 use antiburn_cloud_capture::{CaptureSourceKind, Limits, TransportError};
 use antiburn_cloud_sync::{
-    policy::{Coverage, FolderRoutes},
+    policy::{Coverage, FolderRoutes, route_paths_equal},
     queue::{AcceptedSource, Delivery, SourcePage},
     runtime::{DeliveryActivity, Runtime, SyncObserver},
     transport::{Authority, HttpTransportFactory, Operation, RequestAuthorization, RequestFence},
@@ -64,7 +64,9 @@ fn seed_legacy_data(database: &Path) {
         .unwrap();
 }
 
-struct TestAuthority;
+struct TestAuthority {
+    observe_checkout: bool,
+}
 struct TestFence;
 
 #[derive(Clone, Default)]
@@ -96,6 +98,23 @@ impl RequestFence for TestFence {
 
 #[async_trait::async_trait]
 impl Authority for TestAuthority {
+    fn capture_sections(
+        &self,
+        delivery: &Delivery,
+        candidate: &antiburn_cloud_capture::Candidate,
+    ) -> antiburn_cloud_capture::MetadataSections {
+        if !self.observe_checkout {
+            return Default::default();
+        }
+        self.check_source(delivery).unwrap();
+        let root = candidate.admitted_project_path().unwrap();
+        let section = tauri::async_runtime::block_on(
+            crate::cloud::repository_checkout::capture_section(root, root, HashSet::new()),
+        )
+        .unwrap();
+        [("antiburn.git-checkout".into(), section)].into()
+    }
+
     fn check_source(&self, delivery: &Delivery) -> Result<(), TransportError> {
         if !verify_delivery_folders(delivery, &HashSet::new()) {
             return Err(TransportError::Unauthorized);
@@ -262,11 +281,12 @@ async fn scan_sources(
                 )
                 .await
                 .unwrap();
-                if observation
-                    .capture_folders
-                    .iter()
-                    .any(|path| saved.folders.values().any(|folder| *path == folder.path))
-                {
+                if observation.capture_folders.iter().any(|path| {
+                    saved
+                        .folders
+                        .values()
+                        .any(|folder| route_paths_equal(path, &folder.path))
+                }) {
                     found.insert(
                         observation.source_id.clone(),
                         (
@@ -310,9 +330,15 @@ async fn reviewed_desktop_folder_reaches_provider_receipts() {
 
 async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let root = crate::cloud::tests::desktop_profile_with(&temp, seed_legacy_data);
     let project = root.join("empty-project");
     fs::create_dir(&project).unwrap();
+    let git = project.join(".git");
+    if matches!(mode, selection::Mode::Settings) {
+        fs::create_dir_all(git.join("objects")).unwrap();
+        fs::create_dir(git.join("refs")).unwrap();
+        fs::write(git.join("HEAD"), format!("{}\n", "a".repeat(40))).unwrap();
+    }
     let server = loopback::Loopback::start().await;
     {
         let mut state = server.state.lock().unwrap();
@@ -334,7 +360,6 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     fs::create_dir(&old_spool).unwrap();
     let old_chunk = old_spool.join("old-chunk.gz");
     fs::write(&old_chunk, b"synthetic prerelease spool").unwrap();
-    seed_legacy_data(&database);
     let store = crate::store::Store::open(&root).unwrap();
     store.initialize_cloud_setup().unwrap();
     store
@@ -388,7 +413,7 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
         folders: [(
             id.clone(),
             SavedFolder {
-                path: project,
+                path: row.path,
                 directory_id: Some(id.clone()),
             },
         )]
@@ -479,7 +504,13 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
         root.join("current-spool"),
         Limits::default(),
         worker::providers(),
-        HttpTransportFactory::new(server.service.clone(), Arc::new(TestAuthority)).unwrap(),
+        HttpTransportFactory::new(
+            server.service.clone(),
+            Arc::new(TestAuthority {
+                observe_checkout: false,
+            }),
+        )
+        .unwrap(),
     )
     .await
     .unwrap()
@@ -579,8 +610,59 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     }
     assert!(expected.is_empty());
     let queue = open_queue(database).await.unwrap();
-    scan_sources(&queue, &owner, sources).await;
+    scan_sources(&queue, &owner, sources.clone()).await;
     assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
+    if !onboarding {
+        // Simulate receipts from a host that could not observe this checkout.
+        queue
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE sync_delivery_policy SET evidence = CAST(
+                    json_set(CAST(evidence AS TEXT), '$.checkout_scan_version', 1) AS BLOB)",
+                    [],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            scan_sources(&queue, &owner, sources.clone()).await;
+            assert_eq!(
+                queue.policy_progress(&owner).await.unwrap().uploads_left,
+                count
+            );
+        }
+        let worker = Runtime::open(
+            queue.clone(),
+            root.join("current-spool"),
+            Limits::default(),
+            worker::providers(),
+            HttpTransportFactory::new(
+                server.service.clone(),
+                Arc::new(TestAuthority {
+                    observe_checkout: true,
+                }),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let (stop, stopping) = watch::channel(false);
+        let task = tokio::spawn(worker.run(stopping));
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while queue.policy_progress(&owner).await.unwrap().uploads_left > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all checkout updates should finish");
+        stop.send(true).unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(server.state.lock().unwrap().reserves.len(), count * 2);
+        fs::write(git.join("HEAD"), format!("{}\n", "b".repeat(40))).unwrap();
+        scan_sources(&queue, &owner, sources).await;
+        assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
+    }
     assert_eq!(fs::read(old_chunk).unwrap(), b"synthetic prerelease spool");
     let legacy = queue
         .read(|tx| {

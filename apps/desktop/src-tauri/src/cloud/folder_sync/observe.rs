@@ -5,17 +5,14 @@ use super::{
     source_scan::matches_open_store,
     sources::{ListedSource, SourceRead, read_source},
 };
-#[cfg(not(windows))]
-use crate::cloud::repository_checkout::lookup_checkout_origin;
 use crate::cloud::{
     Controller,
     folder_catalog::{FolderAccess, inspect_folder, inspect_route_folders, missing_route_folder},
-    repository_checkout::is_git_metadata_path,
+    repository_checkout::{is_git_metadata_path, lookup_checkout_origin},
     repository_origin::RepositoryOrigin,
     work::BlockingWork,
 };
 use antiburn_cloud_capture::{Limits, ProjectSelection, activity::ActivityEvidence};
-#[cfg(unix)]
 use antiburn_cloud_sync::policy::{PolicyOwner, PolicyStore};
 use antiburn_cloud_sync::{
     policy::{
@@ -56,9 +53,7 @@ pub(super) async fn observe(
     let app = app.clone();
     let generation = account.generation;
     let owner = account.owner.clone();
-    #[cfg(unix)]
     let policy_revision = policy.revision;
-    #[cfg(unix)]
     let codex_title_home = saved
         .codex_title_homes
         .get(&source.locator.source_scope_id)
@@ -96,7 +91,6 @@ pub(super) async fn observe(
                     if !matches_open_store(&owner, &locator, &read.candidate) {
                         return Err(Some(read.activity));
                     }
-                    #[cfg(unix)]
                     let read = {
                         let mut read = read;
                         read.title_fingerprint = super::source_scan::observe_title(
@@ -198,7 +192,6 @@ pub(super) async fn observe(
 
 /// The editor saves the home proof and its approvals in one transaction.
 /// A stale or paused scan must skip title admission.
-#[cfg(unix)]
 pub(super) fn codex_title_policy_is_current(
     tx: &rusqlite::Transaction<'_>,
     owner: &PolicyOwner,
@@ -391,12 +384,7 @@ async fn cwd_route(
         FolderAccess::Ready if route_paths_equal(&folder.path, path) => {}
         _ => return Err(()),
     }
-    #[cfg(not(windows))]
     let (checkout, origin) = lookup_checkout_origin(path).await.route()?;
-    // Windows has no verified Git-origin lookup. Its folder proof still stops
-    // at a Git marker, so a parent approval cannot cross into a checkout.
-    #[cfg(windows)]
-    let (checkout, origin): (_, Option<RepositoryOrigin>) = (None, None);
     let proofs = inspect_route_folders(path.to_owned(), checkout)
         .await
         .ok_or(())?;
@@ -485,6 +473,6 @@ pub(super) fn unix_millis() -> i64 {
     i64::try_from(now).unwrap_or(i64::MAX)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "tests/observe_integration_tests.rs"]
 mod tests;

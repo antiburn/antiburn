@@ -19,6 +19,8 @@ name: Release app
 #           proves that this exact tag SHA passed the protected main-branch CI
 #           run; a release never spends another full matrix proving the same SHA
 #   sbom    dependency inventories, generated with no credentials in scope
+#   windows-cloud
+#           tests Desktop uploads and CLI reads before signing on both Windows hosts
 #   build   the only jobs that see signing credentials, one per release target
 #   dependency-checks, installer-tests
 #           dependency bans, licenses, advisories and notices, and the
@@ -242,6 +244,7 @@ jobs:
           mkdir -p sbom
           cargo cyclonedx \
             --manifest-path apps/desktop/src-tauri/Cargo.toml \
+            --features distribution,analytics,cloud \
             --format json \
             --all \
             --target all \
@@ -261,8 +264,8 @@ jobs:
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          cargo cyclonedx --manifest-path apps/cli/Cargo.toml --format json --all --target all --spec-version 1.5 --override-filename "antiburn-${VERSION}-cli"
-          mv apps/cli/antiburn-${VERSION}-cli*.json sbom/antiburn-${VERSION}-cli.cdx.json
+          cargo cyclonedx --manifest-path apps/cli/Cargo.toml --features cloud --format json --all --target all --spec-version 1.5 --override-filename "antiburn-${VERSION}-cli"
+          mv "apps/cli/antiburn-${VERSION}-cli"*.json "sbom/antiburn-${VERSION}-cli.cdx.json"
 
       # Production dependencies only: the linter, the test runner, and the
       # bundler are not in the shipped webview bundle.
@@ -287,9 +290,64 @@ jobs:
           path: sbom
           if-no-files-found: error
 
+  windows-cloud:
+    name: Test Windows workspace sync (${{ matrix.os }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ci
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Apply the manual build version
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: node scripts/prepare-app-version.mjs "$VERSION"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable branch
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Install nextest
+        uses: taiki-e/install-action@b20dedce73af6905cdc30d6611090c9b67557c8d # v2
+        with:
+          tool: cargo-nextest
+
+      - name: Check workspace onboarding and folder approval
+        working-directory: apps/desktop/src-tauri
+        run: >-
+          cargo nextest run --locked --features cloud --lib --no-tests=fail
+          -E 'test(/^cloud::folder_sync::tests::/) | test(/^store::cloud_setup::tests::/) | test(onboarding_finishes_while_the_session_database_is_locked)'
+
+      - name: Check Desktop Cloud receipts from reviewed folders
+        working-directory: apps/desktop/src-tauri
+        run: >-
+          cargo nextest run --locked --features cloud --lib --no-tests=fail
+          -E 'test(=cloud::folder_sync::receipts::reviewed_desktop_folder_reaches_provider_receipts)'
+
+      - name: Check Windows CLI reads through Desktop
+        shell: bash
+        run: bash scripts/test-windows-device-reads.sh
+
   build:
     name: Build ${{ matrix.name }}
-    needs: [verify, trusted-main-ci]
+    needs: [verify, trusted-main-ci, windows-cloud]
     # The environment permits release tags and protected main dispatches.
     environment: release
     permissions:
@@ -687,7 +745,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: node scripts/build-cli-sidecar.mjs --target "$TARGET"
+        run: node scripts/build-cli-sidecar.mjs --cloud --target "$TARGET"
 
       - name: Sign CLI before app signing and notarization
         if: runner.os == 'macOS'
@@ -706,13 +764,15 @@ jobs:
       - name: Prepare Linux CLI for AppImage bundling
         if: runner.os == 'Linux'
         shell: bash
-        run: patchelf --set-rpath '$ORIGIN' apps/desktop/src-tauri/cli-payload/antiburn-cli
+        run: patchelf --set-rpath "\$ORIGIN" apps/desktop/src-tauri/cli-payload/antiburn-cli
 
       - name: Seal CLI manifest
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: node scripts/build-cli-sidecar.mjs --finalize --target "$TARGET"
+        run: |
+          node scripts/build-cli-sidecar.mjs --finalize --cloud --target "$TARGET"
+          cp apps/desktop/src-tauri/cli-payload/manifest.json "$RUNNER_TEMP/sealed-cli.json"
 
       - name: Build and sign
         shell: bash
@@ -763,26 +823,49 @@ jobs:
           fi
           if [[ -n "${TAURI_SIGNING_CONFIG:-}" ]]; then
             pnpm --filter @antiburn/desktop exec tauri build \
-              --features distribution,analytics --target "$TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.sidecar.conf.json --config "$TAURI_SIGNING_CONFIG"
+              --features distribution,analytics,cloud --target "$TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.sidecar.conf.json --config "$TAURI_SIGNING_CONFIG"
           else
             pnpm --filter @antiburn/desktop exec tauri build \
-              --features distribution,analytics --target "$TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.sidecar.conf.json
+              --features distribution,analytics,cloud --target "$TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.sidecar.conf.json
           fi
 
-      - name: Verify the Linux AppImage
+      - name: Verify the Linux AppImage and Debian package
         if: runner.os == 'Linux'
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          bundle="apps/desktop/src-tauri/target/${TARGET}/release/bundle/appimage"
-          mapfile -t images < <(find "$bundle" -maxdepth 1 -type f -name '*.AppImage' | sort)
-          if [[ "${#images[@]}" -ne 1 ]]; then
-            echo "::error::Expected one AppImage to verify, found ${#images[@]}."
-            exit 1
-          fi
-          node scripts/verify-linux-appimage.mjs "${images[0]}" "$TARGET"
+          bundle="apps/desktop/src-tauri/target/${TARGET}/release/bundle"
+          shopt -s failglob
+          images=("$bundle"/appimage/*.AppImage)
+          packages=("$bundle"/deb/*.deb)
+          test "${#images[@]}" -eq 1
+          test "${#packages[@]}" -eq 1
+          node scripts/verify-linux-appimage.mjs "${images[0]}" "$TARGET" "$RUNNER_TEMP/sealed-cli.json"
+          dpkg-deb --extract "${packages[0]}" "$RUNNER_TEMP/deb"
+          node scripts/verify-packaged-cli.mjs "$RUNNER_TEMP/deb/usr/lib/antiburn/cli-payload" "$TARGET" "$RUNNER_TEMP/sealed-cli.json"
+
+      - name: Verify the CLI in the macOS disk image and updater
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bundle="apps/desktop/src-tauri/target/${TARGET}/release/bundle"
+          shopt -s failglob
+          images=("$bundle"/dmg/*.dmg)
+          test "${#images[@]}" -eq 1
+          mkdir "$RUNNER_TEMP/updater" "$RUNNER_TEMP/dmg"
+          tar -xzf "$bundle/macos/antiburn.app.tar.gz" -C "$RUNNER_TEMP/updater"
+          hdiutil attach -readonly -nobrowse -mountpoint "$RUNNER_TEMP/dmg" "${images[0]}"
+          trap 'hdiutil detach "$RUNNER_TEMP/dmg"' EXIT
+          for root in "$RUNNER_TEMP/updater" "$RUNNER_TEMP/dmg"; do
+            payload="$root/antiburn.app/Contents/Resources/cli-payload"
+            codesign --verify --strict "$payload/antiburn-cli"
+            node scripts/verify-packaged-cli.mjs "$payload" "$TARGET" "$RUNNER_TEMP/sealed-cli.json"
+          done
 
       # Signing that is not verified is a claim, not a fact.
       - name: Verify the macOS signature and notarization ticket
@@ -837,6 +920,12 @@ jobs:
           $uninstaller = Join-Path $directory 'uninstall.exe'
           Assert-WindowsSignature -FilePath $application
           Assert-WindowsSignature -FilePath $uninstaller
+          $payload = Join-Path $directory 'cli-payload'
+          Assert-WindowsSignature -FilePath (Join-Path $payload 'antiburn-cli.exe')
+          node scripts/verify-packaged-cli.mjs $payload $env:TARGET "$env:RUNNER_TEMP/sealed-cli.json"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Installed CLI verification failed."
+          }
           $process = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru
           if ($process.ExitCode -ne 0 -or (Test-Path -LiteralPath $application)) {
             throw "Silent uninstall failed with exit code $($process.ExitCode)."

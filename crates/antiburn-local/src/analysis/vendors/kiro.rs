@@ -295,6 +295,8 @@ fn observe_turn_usage(metadata: &Value, default_model: Option<&str>, sink: &mut 
                 logical_parent_uuid: None,
                 thread_id: None,
                 proven_subagent_launches: None,
+                missing_usage: [false; 4],
+                cumulative_delta: false,
             },
         )));
     }
@@ -415,6 +417,8 @@ fn observe_envelope(value: &Value, model: Option<&str>, sink: &mut dyn RecordSin
                 logical_parent_uuid: None,
                 thread_id: None,
                 proven_subagent_launches: None,
+                missing_usage: [false; 4],
+                cumulative_delta: false,
             },
         )));
     }

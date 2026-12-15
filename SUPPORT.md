@@ -1,16 +1,24 @@
 # Support
 
-Use the GitHub issue forms for reproducible bugs and focused feature requests:
+[Report security problems privately](SECURITY.md#reporting-a-vulnerability)
+for Cloud, Desktop, or the CLI.
+Do not open a public issue or run scanners against Antiburn services.
 
-- [Report a bug](https://github.com/antiburn/antiburn/issues/new?template=bug.yml)
-- [Request a feature](https://github.com/antiburn/antiburn/issues/new?template=feature.yml)
+## Product support
 
-Search existing issues first. Include synthetic examples only. Do not include
-credentials, transcripts, repository names, or private file paths.
+Check the [support matrix](docs/support.md) for supported agents and platforms,
+data locations, network activity, and known limits. For details on what
+Antiburn stores and sends, see the [privacy policy](docs/privacy-policy.md).
 
-The project does not provide a guaranteed response time or private product
-support. For security vulnerabilities, do not open an issue. Follow the
-[security policy](SECURITY.md) instead.
+[Search existing issues](https://github.com/antiburn/antiburn/issues) before
+you open a new one. GitHub issues are public. Use made-up examples only.
+Leave out credentials, private session content, real transcripts, repository
+names, and private file paths.
 
-The [support matrix](docs/support.md) documents supported agents, platforms,
-data locations, network behavior, and known limits.
+- [Report a bug](https://github.com/antiburn/antiburn/issues/new?template=bug_report.yml).
+  Give the steps to reproduce it, what you expected, and what happened.
+- [Request a feature](https://github.com/antiburn/antiburn/issues/new?template=feature_request.yml).
+  Describe one problem you want Antiburn to solve.
+
+We do not offer private product support or guarantee a response time for
+public issues.

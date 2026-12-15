@@ -101,11 +101,12 @@ dependencies = [
  "tracing-subscriber",
  "unicode-general-category",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "antiburn-local"
-version = "0.15.4"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "async-trait",

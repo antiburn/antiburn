@@ -3,6 +3,7 @@ import {
   emptyCloudSnapshot,
   type CloudAccessUpdate,
   type CloudPort,
+  type CloudReadOptions,
   type CloudScreen,
   type CloudSnapshot,
 } from "../lib/cloud"
@@ -14,6 +15,10 @@ import { cloudReadScopeMessage, retryCloudRead } from "./cloudReadRetry"
 /** Use the same browser sign-in label in onboarding and Settings. */
 export const cloudGithubSignInLabel = "Sign in with GitHub"
 
+/** Use the same connection status in onboarding and Settings. */
+export const cloudOfflineTitle = (reconnecting?: boolean) =>
+  reconnecting ? "Reconnecting to Antiburn" : "Cannot connect to Antiburn"
+
 const statusMessages: Record<CloudSnapshot["status"], string> = {
   idle: "",
   opening: "Opening your browser…",
@@ -23,23 +28,28 @@ const statusMessages: Record<CloudSnapshot["status"], string> = {
   signed_out: "You’re signed out on this device.",
   cancelled: "Sign-in cancelled.",
   expired: "This browser link expired. Try again to open a new link.",
-  browser_failed: "Your browser could not open. Try again or continue locally.",
-  offline: "Cloud could not connect. Check your connection and try again.",
-  rejected: "Cloud could not verify this connection. Sign in again to continue.",
-  invalid_response: "Cloud returned an unexpected response. Try again later.",
+  browser_failed: "Your browser could not open. Try again.",
+  offline: "Try again in a moment.",
+  rejected: "Antiburn could not verify this connection. Sign in again to continue.",
+  invalid_response: "Antiburn returned an unexpected response. Try again later.",
   credential_failed:
     "Antiburn could not read or save sign-in on this device. Unlock your device's password storage and try again.",
-  unavailable: "Cloud is not available in this build. You can continue locally.",
-  reauth_required: "Sign in again to use Antiburn Cloud.",
+  unavailable: "Sign-in is unavailable in this build.",
+  reauth_required: "Sign in again to access your workspaces.",
 }
 
 /** Map closed desktop states to safe copy without exposing service errors. */
-export const cloudStatusMessage = (status: CloudSnapshot["status"]) => statusMessages[status]
+export const cloudStatusMessage = (status: CloudSnapshot["status"], reconnecting?: boolean) =>
+  status === "offline" && reconnecting
+    ? "Antiburn will try to restore your saved connection."
+    : statusMessages[status]
 
 /** Cloud account and onboarding state. The folder editor owns its own draft and status. */
 export interface CloudViewSnapshot {
   cloud: CloudSnapshot
   screen: CloudScreen
+  /** Keep the editor mounted during reconnect. Only the current Cloud snapshot grants access. */
+  folderEditorBinding: CloudFolderSyncBinding | null
   localTools: LocalToolsStatus | null
   accountLoading: boolean
   accountReadFailed: boolean
@@ -92,6 +102,7 @@ export class CloudSession {
   private snapshot: CloudViewSnapshot = {
     cloud: emptyCloudSnapshot,
     screen: "handoff",
+    folderEditorBinding: null,
     localTools: null,
     accountLoading: false,
     accountReadFailed: false,
@@ -250,6 +261,11 @@ export class CloudSession {
     this.publish({
       cloud: value,
       screen,
+      folderEditorBinding:
+        cloudFolderSyncBinding(value) ??
+        (value.status === "offline" && value.reconnecting
+          ? this.snapshot.folderEditorBinding
+          : null),
       loaded: true,
       accountReadFailed: false,
       ...(this.snapshot.accountReadFailed ? { error: null } : {}),
@@ -353,8 +369,8 @@ export class CloudSession {
       void this.loadLocalTools()
   }
 
-  /** Attach account events before reading. Keep already verified data during a refresh. */
-  load = async () => {
+  /** Attach account events before reading. Only the first read can skip the reconnect delay. */
+  load = async (options?: CloudReadOptions) => {
     if (!this.active) return
     const generation = this.generation
     this.accountRead?.abort()
@@ -392,8 +408,13 @@ export class CloudSession {
       }
       revision = this.revision
       startedDuringAction = this.snapshot.accountBusy
+      let retryNow = options?.retryNow === true
       const value = await retryCloudRead(
-        () => waitForRead(this.port.read(), signal),
+        () => {
+          const request = retryNow ? this.port.read({ retryNow }) : this.port.read()
+          retryNow = false
+          return waitForRead(request, signal)
+        },
         signal,
         (value) => value.status === "signed_in" && !value.destination,
       )
@@ -403,7 +424,7 @@ export class CloudSession {
         this.publish({
           loaded: true,
           accountReadFailed: true,
-          error: "Could not load Cloud. Try again or continue locally.",
+          error: "Could not check your sign-in.",
         })
     } finally {
       clearTimeout(timeout)
@@ -419,7 +440,7 @@ export class CloudSession {
     action: Parameters<typeof noteCloudAction>[1] | null,
     task: () => Promise<CloudSnapshot>,
     failureMessage: (error: unknown) => string | null = () =>
-      "Cloud could not complete that action. Try again.",
+      "Antiburn could not complete that action. Try again.",
   ) {
     if (!this.active || this.snapshot.accountBusy) return false
     if (this.analytics && action) noteCloudAction(this.snapshot.screen, action)
@@ -427,8 +448,11 @@ export class CloudSession {
     const current = () => this.active && generation === this.generation
     this.publish({ accountBusy: true, error: null, accountReadFailed: false })
     if (action === "sign_out") {
-      const { identity, grantId, authEnabled } = this.snapshot.cloud
-      this.closingGrant = identity ? { accountId: identity.id, grantId } : undefined
+      const { cloud, folderEditorBinding } = this.snapshot
+      this.closingGrant = cloud.identity
+        ? { accountId: cloud.identity.id, grantId: cloud.grantId }
+        : (folderEditorBinding ?? undefined)
+      const { authEnabled } = cloud
       this.receive({ ...emptyCloudSnapshot, authEnabled })
     }
     const revision = ++this.revision
@@ -476,13 +500,11 @@ export class CloudSession {
 
   /** Cancel browser approval without changing any saved folders. */
   cancel = () => this.run("cancel", this.port.cancel)
-  cancelSilently = () => this.run(null, this.port.cancel)
   signOut = () => this.run("sign_out", this.port.signOut)
 
   /** Open the configured dashboard without sending device proof. */
   openDashboard = () =>
-    this.port.openDashboard?.() ??
-    Promise.reject(new Error("The Cloud dashboard is unavailable."))
+    this.port.openDashboard?.() ?? Promise.reject(new Error("The dashboard is unavailable."))
 
   /** Report whether onboarding can verify the signed-in workspace. */
   canContinueToFolders = (value: CloudViewSnapshot) =>
@@ -522,7 +544,7 @@ export class CloudSession {
       (error) =>
         this.snapshot.cloud.status === "reauth_required"
           ? null
-          : (cloudReadScopeMessage(error) ?? "Could not continue to Cloud folders. Try again."),
+          : (cloudReadScopeMessage(error) ?? "Could not open folder setup. Try again."),
     )
   }
 

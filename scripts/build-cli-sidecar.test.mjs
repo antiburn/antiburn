@@ -1,12 +1,42 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   artifactPaths,
+  finalize,
   targets,
   validateArchitecture,
   validateNativeDependencies,
 } from "./build-cli-sidecar.mjs";
+
+test("sealing rejects a mismatched Cloud feature before updating either digest", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "cli-payload-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const target = "x86_64-unknown-linux-gnu";
+  const binary = Buffer.alloc(32);
+  binary.write("7f454c460201", "hex");
+  binary.writeUInt16LE(62, 18);
+  writeFileSync(join(directory, "antiburn-cli"), binary);
+  const audit = join(directory, "native-dependencies.json");
+  const manifest = join(directory, "manifest.json");
+  for (const cloud of [false, true]) {
+    writeFileSync(audit, JSON.stringify({ target, cloud }));
+    finalize(target, directory, { cloud });
+    const before = readFileSync(manifest, "utf8");
+    const sealed = JSON.parse(readFileSync(audit, "utf8"));
+    assert.equal(sealed.sha256, JSON.parse(before).sha256);
+    binary[31]++;
+    writeFileSync(join(directory, "antiburn-cli"), binary);
+    assert.throws(
+      () => finalize(target, directory, { cloud: !cloud }),
+      /Cloud feature/,
+    );
+    assert.deepEqual(JSON.parse(readFileSync(audit, "utf8")), sealed);
+    assert.equal(readFileSync(manifest, "utf8"), before);
+  }
+});
 
 test("build uses the public CLI artifact and stages the private payload name", () => {
   assert.match(

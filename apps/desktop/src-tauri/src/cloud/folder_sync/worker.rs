@@ -141,8 +141,12 @@ async fn connected_account(app: &AppHandle) -> Result<Option<Access>, String> {
             if engine.generation != generation {
                 return Ok(None);
             }
-            if engine.session().is_none() && engine.refresh(super::super::now(), current).is_err() {
-                return Ok(None);
+            if engine.needs_refresh() {
+                let previous = engine.status;
+                let _ = engine.refresh(super::super::now(), current);
+                if previous != engine.status || engine.session().is_some() {
+                    super::super::emit_snapshot(&app, super::super::snapshot(&app, &engine));
+                }
             }
             Ok(engine
                 .session()
@@ -156,6 +160,7 @@ async fn connected_account(app: &AppHandle) -> Result<Option<Access>, String> {
                         account_id: session.user.id.clone(),
                     },
                     generation,
+                    access_revision: engine.access_revision(),
                     grant: Binding {
                         account_id: session.user.id.clone(),
                         destination_id: session.workspace.id.clone(),

@@ -4,11 +4,16 @@ pub(in crate::cloud) fn serve_test_engine(
     directory: &std::path::Path,
     engine: crate::cloud::engine::Engine,
 ) -> tokio::task::JoinHandle<()> {
+    #[cfg(unix)]
     let (listener, lock) = socket::bind(directory).unwrap();
+    #[cfg(unix)]
     let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+    #[cfg(windows)]
+    let listener = super::windows::Listener::bind(directory).unwrap();
     let generation = engine.generation;
     let engine = std::sync::Arc::new(std::sync::Mutex::new(engine));
     tokio::spawn(async move {
+        #[cfg(unix)]
         let _lock = lock;
         socket::serve(
             listener,

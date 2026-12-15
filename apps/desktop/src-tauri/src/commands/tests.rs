@@ -535,39 +535,6 @@ fn epochs_render_as_the_iso_stamps_the_activity_list_parses() {
     assert_eq!(iso_from_epoch(None), "1970-01-01T00:00:00Z");
 }
 
-#[test]
-fn a_ready_or_unsupported_fence_is_not_stale() {
-    assert!(!analysis_is_stale(Some(
-        crate::store::EvidenceStatus::Ready
-    )));
-    assert!(!analysis_is_stale(Some(
-        crate::store::EvidenceStatus::Unsupported
-    )));
-}
-
-#[test]
-fn a_fence_left_by_a_requeue_or_a_running_pass_is_stale() {
-    // The served rows are the last winning publish's, but the evidence
-    // row itself is not terminal: a fresher pass is queued or running
-    // behind them.
-    assert!(analysis_is_stale(Some(
-        crate::store::EvidenceStatus::Pending
-    )));
-    assert!(analysis_is_stale(Some(
-        crate::store::EvidenceStatus::Processing
-    )));
-}
-
-#[test]
-fn a_failed_pass_behind_an_earlier_publish_is_not_stale_on_its_own() {
-    // Nothing fresher is queued or running: the worker gave up. The
-    // served rows stay marked fresh until something requeues this row,
-    // at which point it reads `pending` again.
-    assert!(!analysis_is_stale(Some(
-        crate::store::EvidenceStatus::Failed
-    )));
-}
-
 fn session_record(source_kind: &str, source_label: &str) -> SessionRecord {
     SessionRecord {
         key: SessionKey::for_session("claude-code", "session-1", None),

@@ -1,3 +1,3 @@
 {"role":"user","message":{"content":[{"type":"text","text":"Synthetic prompt"}]}}
-{"role":"assistant","message":{"content":[{"type":"text","text":"Synthetic reply"}]}}
+{"role":"assistant","message":{"content":[{"type":"text","text":"Synthetic reply"}],"model":"synthetic-cli-model"}}
 {"type":"status","status":"idle"}

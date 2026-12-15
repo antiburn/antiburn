@@ -293,9 +293,9 @@
           "cost": {
             "cacheReadUsd": 0.0,
             "cacheWriteUsd": 0.0,
-            "inputUsd": 0.00015000000000000001,
-            "outputUsd": 0.00015000000000000001,
-            "totalUsd": 0.00030000000000000003
+            "inputUsd": 0.00015,
+            "outputUsd": 0.00015,
+            "totalUsd": 0.0003
           },
           "hasThinking": false,
           "isCacheRehydration": false,
@@ -572,7 +572,7 @@
           "cost": {
             "cacheReadUsd": 0.0,
             "cacheWriteUsd": 0.0,
-            "inputUsd": 0.00006000000000000001,
+            "inputUsd": 0.00006,
             "outputUsd": 0.000125,
             "totalUsd": 0.000185
           },
@@ -647,7 +647,7 @@
             "cacheReadUsd": 0.0,
             "cacheWriteUsd": 0.0,
             "inputUsd": 0.00004,
-            "outputUsd": 0.00007500000000000001,
+            "outputUsd": 0.000075,
             "totalUsd": 0.000115
           },
           "hasThinking": false,
@@ -4196,7 +4196,7 @@
           "cost": {
             "cacheReadUsd": 0.0,
             "cacheWriteUsd": 0.0,
-            "inputUsd": 0.00007000000000000001,
+            "inputUsd": 0.00007,
             "outputUsd": 0.000175,
             "totalUsd": 0.000245
           },
@@ -4226,7 +4226,7 @@
       "cost": {
         "cacheReadUsd": 0.0,
         "cacheWriteUsd": 0.0,
-        "inputUsd": 0.00037000000000000005,
+        "inputUsd": 0.00037,
         "outputUsd": 0.000625,
         "totalUsd": 0.000995
       },

@@ -70,6 +70,26 @@ it("restores the current account when sign-out fails", async () => {
   stop()
 })
 
+it("does not restore a reconnecting editor during sign-out", async () => {
+  const { port, emit } = fixture(signedIn)
+  const session = new CloudSession(port)
+  const stop = session.subscribe(vi.fn())
+  await settle()
+  expect(session.getSnapshot().folderEditorBinding?.grantId).toBe(signedIn.grantId)
+  emit({ ...emptyCloudSnapshot, authEnabled: true, status: "offline", reconnecting: true })
+  expect(session.getSnapshot().folderEditorBinding?.grantId).toBe(signedIn.grantId)
+
+  let finish!: (account: CloudSnapshot) => void
+  vi.mocked(port.signOut).mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+  const signedOut = session.signOut()
+  emit(signedIn)
+  expect(session.getSnapshot().folderEditorBinding).toBeNull()
+  expect(session.getSnapshot().cloud.identity).toBeNull()
+  finish({ ...emptyCloudSnapshot, authEnabled: true, status: "signed_out" })
+  expect(await signedOut).toBe(true)
+  stop()
+})
+
 it("releases account actions when the failed sign-out recovery read stalls", async () => {
   const { port } = fixture(signedIn)
   port.signOut = vi.fn().mockRejectedValue(new Error("Synthetic sign-out failure"))
@@ -170,6 +190,24 @@ it("continues to receive verified account events after the first read times out"
   stop()
 })
 
+it("skips the reconnect delay once when an explicit account check needs follow-up reads", async () => {
+  vi.useFakeTimers()
+  const { port } = fixture(signedIn)
+  const session = new CloudSession(port, { analytics: false })
+  const stop = session.subscribe(vi.fn())
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    const read = vi.mocked(port.read)
+    read.mockResolvedValueOnce({ ...signedIn, destination: null })
+    const check = session.load({ retryNow: true })
+    await vi.advanceTimersByTimeAsync(150)
+    await check
+    expect(read.mock.calls).toEqual([[], [{ retryNow: true }], []])
+  } finally {
+    stop()
+  }
+})
+
 it("does not replace a newer verified event with a late browser launch response", async () => {
   const { port, emit } = fixture()
   let resolve!: (value: CloudSnapshot) => void
@@ -264,17 +302,6 @@ it.each([
   },
 )
 
-it("keeps side-effect cancellation out of action analytics and upload consent", async () => {
-  const { port } = fixture({ ...emptyCloudSnapshot, status: "waiting" })
-  const session = new CloudSession(port)
-  const stop = session.subscribe(vi.fn())
-  await settle()
-  await session.cancelSilently()
-  expect(port.cancel).toHaveBeenCalledOnce()
-  expect(analytics.action).not.toHaveBeenCalled()
-  stop()
-})
-
 it.each(["browser_failed", "reauth_required"] as const)(
   "retries %s without cancelling browser approval",
   async (status) => {
@@ -356,7 +383,7 @@ it("keeps authority and folder choices when a draft save fails", async () => {
   port.save = vi.fn(async () => {
     throw new Error("Synthetic private provider detail")
   })
-  const message = "Cloud could not complete that action. Try again."
+  const message = "Antiburn could not complete that action. Try again."
   const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   await settle()

@@ -85,7 +85,6 @@ export type FolderSyncActions = {
   openAccessSettings?(): void | Promise<void>
   startSync?(ready: readonly ReadyFolder[]): void | Promise<void>
   onBack(): void
-  onContinueLocally(): void
 }
 /** The draft stores intent independently of derived membership and rows. */
 export type FolderSyncDraft = {

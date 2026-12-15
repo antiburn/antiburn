@@ -1,4 +1,5 @@
 use super::*;
+mod pricing_tests;
 use crate::analysis::model::{CompactionTrigger, ToolCall, ToolCategory};
 
 fn event(timestamp: Option<i64>, role: Role, input: u64, output: u64) -> NormalizedEvent {
@@ -1811,14 +1812,21 @@ fn merged_slots_keep_each_turn_under_its_own_pricing_key() {
 }
 
 #[test]
-fn an_unpriced_model_clears_every_bucket_cost() {
+fn an_unknown_model_uses_the_same_benchmark_in_buckets_and_session() {
     let mut priced = event(Some(0), Role::Assistant, 100, 20);
     priced.model = Some("claude-opus-4-6".to_string());
     let mut unpriced = event(Some(60_000), Role::Assistant, 50, 10);
     unpriced.model = Some("unpriced-synthetic-model".to_string());
     let metrics = finished(vec![priced, unpriced], SessionSummary::default()).metrics();
-    assert!(metrics.cost.is_none());
-    assert!(metrics.buckets.iter().all(|bucket| bucket.cost.is_none()));
+    let total = metrics.cost.unwrap().total_usd;
+    assert!((total - 0.0012).abs() < 1e-12);
+    let sum = metrics
+        .buckets
+        .iter()
+        .filter_map(|bucket| bucket.cost)
+        .map(|c| c.total_usd)
+        .sum::<f64>();
+    assert!((total - sum).abs() < 1e-12);
 }
 
 #[test]

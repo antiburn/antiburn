@@ -6,9 +6,10 @@ const ID: &str = "12345678-1234-4234-8234-123456789abc";
 
 async fn fixture() -> (tempfile::TempDir, Store, auth::Session) {
     let directory = tempfile::tempdir().unwrap();
-    let store = Store::open(directory.path()).unwrap();
+    let profile = crate::cloud::tests::desktop_profile(&directory);
+    let store = Store::open(&profile).unwrap();
     store.initialize_cloud_setup().unwrap();
-    Queue::open(crate::store::database_path(directory.path()))
+    Queue::open_desktop(crate::store::database_path(&profile))
         .await
         .unwrap();
     (directory, store, session())
@@ -226,7 +227,7 @@ async fn retained_receipt_needs_the_same_indexed_source_snapshot_and_service() {
 
 #[tokio::test]
 async fn team_timeout_preserves_last_verified_proof_but_denial_survives_a_failed_write() {
-    let (directory, store, account) = fixture().await;
+    let (_directory, store, account) = fixture().await;
     let row = row(&store, "claude-code", "/tmp/claude/session.jsonl", "file");
     let teams = TeamWorkspaces::from([("team".into(), Some("Design Studio".into()))]);
     let cache = Mutex::new(None);
@@ -242,7 +243,7 @@ async fn team_timeout_preserves_last_verified_proof_but_denial_survives_a_failed
     delivery(&store, &account, "team-capture", "team", "one");
     bind(&store, &account, &row, "one");
     accept(&store, "team-capture");
-    let reopen = Store::open(directory.path()).unwrap();
+    let reopen = Store::open(store.state_dir()).unwrap();
     let saved =
         classify_workspace_result(&reopen, &account, || None, Err(auth::Failure::Offline)).unwrap();
     let classify_row = |store: &Store, teams: &TeamAccess| {
@@ -297,13 +298,15 @@ async fn session_sync_workspace_notifications_resume_when_identical_evidence_exp
 }
 
 #[tokio::test]
-#[cfg(unix)]
 async fn cursor_cli_requires_the_exact_inline_transcript() {
     use antiburn_cloud_capture::{CaptureSourceKind, Limits};
     let (directory, store, _) = fixture().await;
-    let root = directory.path().canonicalize().unwrap();
+    let root = crate::cloud::file_sources::provider_test_path(directory.path());
     let cursor = root.join(".cursor");
     let cwd = root.join("work");
+    #[cfg(windows)]
+    let project_key = cwd.to_str().unwrap().replace([':', '\\'], "-");
+    #[cfg(unix)]
     let project_key = cwd
         .to_str()
         .unwrap()
@@ -341,7 +344,12 @@ async fn cursor_cli_requires_the_exact_inline_transcript() {
         native_agent_id: None,
         source_scope_id: "cursor".into(),
     };
-    row(&store, "cursor", transcript.to_str().unwrap(), "inline");
+    row(
+        &store,
+        "cursor",
+        transcript.canonicalize().unwrap().to_str().unwrap(),
+        "inline",
+    );
     assert!(
         indexed_binding(&store, &locator, &candidate, &locator.location)
             .unwrap()
@@ -412,11 +420,10 @@ fn session_sync_workspace_evidence_expires_and_stays_with_its_grant() {
 }
 
 #[tokio::test]
-#[cfg(unix)]
 async fn codex_binding_resolves_the_desktop_key_for_the_exact_store() {
     use antiburn_cloud_capture::{CaptureSourceKind, Limits};
     let (directory, store, _) = fixture().await;
-    let root = directory.path().canonicalize().unwrap();
+    let root = crate::cloud::file_sources::provider_test_path(directory.path());
     let profile = root.join("profile");
     std::fs::create_dir(&profile).unwrap();
     let file = profile.join(format!("rollout-{ID}.jsonl"));

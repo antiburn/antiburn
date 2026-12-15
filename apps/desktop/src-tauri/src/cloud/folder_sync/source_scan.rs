@@ -18,9 +18,7 @@ use antiburn_cloud_sync::{
     policy::{Coverage, CoverageGap, PolicyOwner, PolicySnapshot},
     queue::{Queue, SourceCursor, SourcePage},
 };
-#[cfg(unix)]
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-#[cfg(unix)]
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
@@ -100,10 +98,7 @@ pub(super) async fn inventory(
             let current =
                 || current_account(&app, generation) && tokio::time::Instant::now() < deadline;
             let mut roots = BTreeMap::new();
-            #[cfg(unix)]
             let mut codex_title_homes = BTreeMap::new();
-            #[cfg(not(unix))]
-            let codex_title_homes = BTreeMap::new();
             let mut coverage = Coverage {
                 discovering: false,
                 gaps: BTreeSet::new(),
@@ -135,7 +130,6 @@ pub(super) async fn inventory(
                             ignored: Arc::new(policy.ignored_paths),
                         });
                     }
-                    #[cfg(unix)]
                     if root.source_kind == SourceKind::CodexJsonl
                         && let Ok((scope, identities)) =
                             scope_with_identities(&owner, root.source_kind, Path::new(&root.path))
@@ -419,30 +413,21 @@ pub(super) fn matches_open_store(
     locator: &SourceLocator,
     candidate: &Candidate,
 ) -> bool {
-    #[cfg(unix)]
-    {
-        let Some(root) = matching_store(owner, locator) else {
-            return false;
-        };
-        let kind = SourceKind::from(locator.format);
-        scope_with_identities(owner, kind, &root).is_ok_and(|(scope, opened)| {
-            scope == locator.source_scope_id
-                && candidate
-                    .store_identities(&root)
-                    .is_ok_and(|ids| ids == opened)
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (owner, locator, candidate);
-        false
-    }
+    let Some(root) = matching_store(owner, locator) else {
+        return false;
+    };
+    let kind = SourceKind::from(locator.format);
+    scope_with_identities(owner, kind, &root).is_ok_and(|(scope, opened)| {
+        scope == locator.source_scope_id
+            && candidate
+                .store_identities(&root)
+                .is_ok_and(|ids| ids == opened)
+    })
 }
 
 /// Read only a title companion allowed by the current account and local policy.
 /// Run after the candidate's exact store has been checked. Resolve the Codex
 /// home proof just before admission so discovery can recheck the scan policy.
-#[cfg(unix)]
 pub(super) fn observe_title<'a>(
     app: &AppHandle,
     owner: &PolicyOwner,
@@ -480,7 +465,6 @@ pub(super) fn observe_title<'a>(
     .then_some(section)
 }
 
-#[cfg(unix)]
 pub(super) fn scope_at(
     owner: &PolicyOwner,
     kind: SourceKind,
@@ -489,18 +473,16 @@ pub(super) fn scope_at(
     scope_with_identities(owner, kind, path).map(|(scope, _)| scope)
 }
 
-#[cfg(unix)]
 type StoreFileIds = Vec<(u64, u64)>;
 
-#[cfg(unix)]
 fn scope_with_identities(
     owner: &PolicyOwner,
     kind: SourceKind,
     path: &Path,
 ) -> Result<(String, StoreFileIds), Error> {
-    use std::os::unix::fs::MetadataExt;
-
+    #[cfg(unix)]
     fn identity(path: &Path, directory: bool) -> Result<(u64, u64, std::time::SystemTime), Error> {
+        use std::os::unix::fs::MetadataExt;
         if !antiburn_local::discovery::source_path_access(path).is_allowed()
             || path.ancestors().skip(1).any(|parent| {
                 !parent
@@ -518,6 +500,18 @@ fn scope_with_identities(
         }
         // Birth time rejects inode reuse without changing on normal store writes.
         Ok((metadata.dev(), metadata.ino(), metadata.created()?))
+    }
+
+    #[cfg(windows)]
+    fn identity(path: &Path, directory: bool) -> Result<(u64, u64, std::time::SystemTime), Error> {
+        use antiburn_cloud_capture::windows::{open_source, queue_file_identity};
+
+        if !antiburn_local::discovery::source_path_access(path).is_allowed() {
+            return Err(Error::InvalidSource);
+        }
+        let file = open_source(path, directory)?;
+        let (first, second) = queue_file_identity(&file)?;
+        Ok((first, second, file.metadata()?.created()?))
     }
 
     let mut identities = vec![identity(path, kind != SourceKind::OpenCodeSqliteV2)?];
@@ -551,15 +545,6 @@ fn scope_with_identities(
     ))
 }
 
-#[cfg(not(unix))]
-pub(super) fn scope_at(
-    _owner: &PolicyOwner,
-    _kind: SourceKind,
-    _path: &Path,
-) -> Result<String, Error> {
-    Err(Error::UnsupportedPlatform)
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "tests/source_scan_integration_tests.rs"]
 mod tests;

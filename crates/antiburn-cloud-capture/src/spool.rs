@@ -379,27 +379,7 @@ impl Spool {
             .or_else(|| transport.expected_file_generation());
         let (prepared, native_bytes, native_streams) = match &candidate.source {
             CandidateSource::Claude(source) => {
-                let mut files = vec![source.directory.source_file(&source.filename)?];
-                if let Some(companion) = &source.companion {
-                    files.push(source.directory.source_file(companion)?);
-                }
-                let mut native_bytes = 0u64;
-                let mut pinned = Vec::new();
-                for (index, file) in files.iter().enumerate() {
-                    let metadata = FileGeneration::read(file)?;
-                    let maximum = if index > 0 {
-                        METADATA_BYTES
-                    } else {
-                        limits.source_bytes
-                    };
-                    if metadata.len() > maximum {
-                        return Err(Error::Limit);
-                    }
-                    native_bytes = native_bytes
-                        .checked_add(metadata.len())
-                        .ok_or(Error::Limit)?;
-                    pinned.push(metadata);
-                }
+                let (files, pinned, native_bytes) = pin_claude(source, limits)?;
                 verify_file_generation(expected_generation, &pinned)?;
                 let count = files.len();
                 (
@@ -544,9 +524,9 @@ impl Spool {
                 source,
                 files,
                 pinned,
-            } => capture_claude(&directory, candidate, source, files, pinned, sections)?,
+            } => capture_claude(Some(&directory), candidate, source, files, pinned, sections)?,
             PreparedSource::HeaderFile { file, pinned } => capture_header_file(
-                &directory,
+                Some(&directory),
                 candidate,
                 file,
                 pinned,
@@ -554,17 +534,22 @@ impl Spool {
                 maximum_expanded,
             )?,
             #[cfg(any(unix, windows))]
-            PreparedSource::OpenCode(source) => {
-                capture_opencode(self, &directory, candidate, source, native_bytes, sections)?
-            }
+            PreparedSource::OpenCode(source) => capture_opencode(
+                Some((self, &directory)),
+                limits,
+                candidate,
+                source,
+                native_bytes,
+                sections,
+            )?,
             #[cfg(any(unix, windows))]
             PreparedSource::Cursor {
                 source,
                 selection,
                 pin,
             } => capture_cursor(
-                self,
-                &directory,
+                Some((self, &directory)),
+                limits,
                 source,
                 selection,
                 pin,
@@ -1481,9 +1466,101 @@ fn active_deadline(entry: &QueueEntry) -> Option<SystemTime> {
         .map(|attempt| attempt.expires_at)
 }
 
-/// Stream one pinned file generation after its reservation is durable.
+fn pin_claude(
+    source: &ClaudeSource,
+    limits: &Limits,
+) -> Result<(Vec<File>, Vec<FileGeneration>, u64)> {
+    let mut files = vec![source.directory.source_file(&source.filename)?];
+    if let Some(companion) = &source.companion {
+        files.push(source.directory.source_file(companion)?);
+    }
+    let mut native_bytes = 0u64;
+    let mut pinned = Vec::new();
+    for (index, file) in files.iter().enumerate() {
+        let metadata = FileGeneration::read(file)?;
+        let maximum = if index > 0 {
+            METADATA_BYTES
+        } else {
+            limits.source_bytes
+        };
+        if metadata.len() > maximum {
+            return Err(Error::Limit);
+        }
+        native_bytes = native_bytes
+            .checked_add(metadata.len())
+            .ok_or(Error::Limit)?;
+        pinned.push(metadata);
+    }
+    Ok((files, pinned, native_bytes))
+}
+
+impl Candidate {
+    /// Rebuild an admitted source fingerprint for a receipt comparison. The
+    /// caller must verify full content access and supply the original source
+    /// version and any retained sections. No chunks or metadata are saved.
+    pub fn source_fingerprint(
+        &self,
+        limits: &Limits,
+        version: &str,
+        sections: MetadataSections,
+    ) -> Result<String> {
+        limits.validate()?;
+        let selection = self
+            .project_selection
+            .as_ref()
+            .ok_or(Error::InvalidSource)?;
+        selection.verify_directories()?;
+        let (streams, metadata) = match &self.source {
+            CandidateSource::Claude(source) => {
+                let (files, pinned, bytes) = pin_claude(source, limits)?;
+                if bytes >= limits.capture_bytes {
+                    return Err(Error::Limit);
+                }
+                verify_file_generation(Some(version), &pinned)?;
+                capture_claude(None, self, source, files, pinned, sections)?
+            }
+            CandidateSource::Codex(source, _) | CandidateSource::Pi(source) => {
+                let (file, pinned) = source.pin(limits)?;
+                verify_file_generation(Some(version), std::slice::from_ref(&pinned))?;
+                capture_header_file(None, self, file, pinned, sections, limits.capture_bytes)?
+            }
+            #[cfg(any(unix, windows))]
+            CandidateSource::OpenCode(source) => {
+                capture_opencode(None, limits, self, source, limits.source_bytes, sections)?
+            }
+            #[cfg(any(unix, windows))]
+            CandidateSource::Cursor(source) => {
+                let pin = source.pin(limits)?;
+                if let Some(pin) = &pin {
+                    verify_file_generation(Some(version), std::slice::from_ref(pin.generation()))?;
+                }
+                capture_cursor(
+                    None,
+                    limits,
+                    source,
+                    selection,
+                    pin,
+                    limits.source_bytes,
+                    sections,
+                )?
+            }
+        };
+        if matches!(
+            self.source_kind(),
+            CaptureSourceKind::OpenCodeSqliteV2 | CaptureSourceKind::CursorIdeComposer
+        ) && streams[0].expanded_sha256 != version
+        {
+            return Err(Error::SourceChanged);
+        }
+        validate_section_bindings(&metadata.sections, &streams)?;
+        CaptureManifest::fingerprint(CAPTURE_VERSION, &metadata.stable_fingerprint()?, &streams)
+    }
+}
+
+/// Only a reserved capture supplies a spool directory. Receipt comparisons
+/// need the same metadata and stream digests but no compressed chunks.
 fn capture_claude(
-    directory: &Directory,
+    directory: Option<&Directory>,
     candidate: &Candidate,
     source: &ClaudeSource,
     mut files: Vec<File>,
@@ -1513,7 +1590,7 @@ fn capture_claude(
         }
         let (id, role, schema) = stream_spec(CaptureSourceKind::ClaudeJsonl, index, stream_count);
         let size = pinned[index].len();
-        let mut stream = ChunkStream::new(directory, id, size);
+        let mut stream = ChunkStream::for_export(directory, id, size);
         let mut remaining = size;
         while remaining > 0 {
             let count = remaining.min(buffer.len() as u64) as usize;
@@ -1557,9 +1634,9 @@ fn capture_claude(
     ))
 }
 
-/// Recheck the first owned header after reservation, then save the pinned file.
+/// Recheck the first owned header before measuring or saving the pinned file.
 fn capture_header_file(
-    directory: &Directory,
+    directory: Option<&Directory>,
     candidate: &Candidate,
     mut file: File,
     pinned: FileGeneration,
@@ -1604,7 +1681,7 @@ fn capture_header_file(
     }
     file.rewind()?;
     let (id, role, schema) = stream_spec(candidate.source_kind(), 0, 2);
-    let mut stream = ChunkStream::new(directory, id, size);
+    let mut stream = ChunkStream::for_export(directory, id, size);
     let mut remaining = size;
     let mut buffer = [0u8; 64 * 1024];
     while remaining > 0 {
@@ -1628,24 +1705,24 @@ fn capture_header_file(
 #[cfg(any(unix, windows))]
 /// Freeze one SQLite snapshot within the source and compressed-spool budgets.
 fn capture_opencode(
-    spool: &Spool,
-    directory: &Directory,
+    target: Option<(&Spool, &Directory)>,
+    limits: &Limits,
     candidate: &Candidate,
     source: &crate::opencode::OpenCodeSource,
     maximum_bytes: u64,
     sections: MetadataSections,
 ) -> Result<(Vec<CapturedStream>, CaptureMetadata)> {
     let (id, role, schema) = stream_spec(CaptureSourceKind::OpenCodeSqliteV2, 0, 2);
-    let mut stream = ChunkStream::new(directory, id, maximum_bytes);
+    let mut stream = ChunkStream::for_export(target.map(|(_, dir)| dir), id, maximum_bytes);
     let emit = |bytes: &[u8]| stream.write(bytes);
     let exported = match &candidate.project_selection {
-        Some(selection) => {
-            crate::opencode::export_in_project(source, &spool.limits, selection, emit)
-        }
-        None => crate::opencode::export(source, &spool.limits, emit),
+        Some(selection) => crate::opencode::export_in_project(source, limits, selection, emit),
+        None => crate::opencode::export(source, limits, emit),
     };
     if matches!(exported, Err(Error::Limit)) {
-        stream.discard(|| spool.check_lock())?;
+        if let Some((spool, _)) = target {
+            stream.discard(|| spool.check_lock())?;
+        }
         return Err(Error::Limit);
     }
     let exported = exported?;
@@ -1692,10 +1769,10 @@ fn capture_opencode(
 }
 
 #[cfg(any(unix, windows))]
-/// Save only the selected Cursor native stream after reservation.
+/// Measure the selected Cursor stream or save it after reservation.
 fn capture_cursor(
-    spool: &Spool,
-    directory: &Directory,
+    target: Option<(&Spool, &Directory)>,
+    limits: &Limits,
     source: &crate::cursor::CursorSource,
     selection: &ProjectSelection,
     pin: Option<crate::cursor::CursorPin>,
@@ -1703,11 +1780,13 @@ fn capture_cursor(
     sections: MetadataSections,
 ) -> Result<(Vec<CapturedStream>, CaptureMetadata)> {
     let (id, role, schema) = stream_spec(source.kind(), 0, 2);
-    let mut stream = ChunkStream::new(directory, id, maximum_bytes);
+    let mut stream = ChunkStream::for_export(target.map(|(_, dir)| dir), id, maximum_bytes);
     let sqlite = pin.is_none();
-    let exported = source.export(&spool.limits, selection, pin, |bytes| stream.write(bytes));
+    let exported = source.export(limits, selection, pin, |bytes| stream.write(bytes));
     if sqlite && matches!(exported, Err(Error::Limit)) {
-        stream.discard(|| spool.check_lock())?;
+        if let Some((spool, _)) = target {
+            stream.discard(|| spool.check_lock())?;
+        }
         return Err(Error::Limit);
     }
     exported?;

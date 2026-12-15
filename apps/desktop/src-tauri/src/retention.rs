@@ -17,6 +17,31 @@ const STORAGE_UPKEEP_DELAY: Duration = Duration::from_secs(10 * 60);
 /// Reconcile exclusions before readers and scans can start. The retention
 /// scheduler retries failed expiry work against the last committed index.
 pub(crate) async fn open_store(data_dir: PathBuf) -> Result<Store> {
+    // A previous process can still be closing the database. Drop the failed
+    // connection before waiting. Never skip cleanup to expose sessions sooner.
+    let mut delay = Duration::from_millis(100);
+    let started = std::time::Instant::now();
+    loop {
+        match prepare_store(data_dir.clone()).await {
+            Err(error) => {
+                let Some(sqlite_code) = crate::storage_health::sqlite_contention(&error) else {
+                    return Err(error);
+                };
+                if started.elapsed() >= Duration::from_secs(15) {
+                    return Err(error);
+                }
+                if delay == Duration::from_millis(100) {
+                    tracing::info!(event = "startup_waiting_for_store", sqlite_code);
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(1));
+            }
+            Ok(store) => return Ok(store),
+        }
+    }
+}
+
+async fn prepare_store(data_dir: PathBuf) -> Result<Store> {
     let store = crate::ssh_cleanup::open_store(data_dir).await?;
     let cleanup_store = store.clone();
     tauri::async_runtime::spawn_blocking(move || -> Result<()> {

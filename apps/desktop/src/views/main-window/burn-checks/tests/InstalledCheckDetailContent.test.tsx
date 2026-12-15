@@ -136,6 +136,11 @@ describe("installed check detail status", () => {
     },
   )
 
+  it("explains why past sessions do not produce results for a newly enabled check", () => {
+    render(content({ finding: 0, clean: 0, targets: [] }))
+    expect(screen.getByText(/It skips earlier activity/)).toBeVisible()
+  })
+
   it("explains completed no-write work without claiming a pass", () => {
     const { container } = render(content({ reviewedWithoutStatus: 1 }))
     expect(screen.getByText("The check finished without a new result.")).toBeVisible()

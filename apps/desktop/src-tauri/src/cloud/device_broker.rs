@@ -2,6 +2,10 @@
 //! Full device proof and refresh stay in Desktop.
 
 mod socket;
+#[cfg(windows)]
+mod windows;
+#[cfg(all(windows, test))]
+pub(super) use windows::test_client;
 
 use super::{
     Controller, emit_snapshot,
@@ -20,19 +24,26 @@ pub(super) enum ReadScope {
 use std::{path::PathBuf, sync::atomic::Ordering};
 use tauri::Manager;
 
-/// Start the broker without delaying Desktop startup. If the socket is not safe
+/// Start the broker without delaying Desktop startup. If the endpoint is not safe
 /// or cannot bind, the CLI stays local and Desktop Cloud still works.
 pub(super) fn start(app: tauri::AppHandle, directory: PathBuf) {
     tauri::async_runtime::spawn(async move {
-        let Ok(Ok((listener, owner))) =
+        #[cfg(unix)]
+        let Ok(Ok((listener, _owner))) =
             tokio::task::spawn_blocking(move || socket::bind(&directory)).await
         else {
             return;
         };
+        #[cfg(unix)]
         let Ok(listener) = tokio::net::UnixListener::from_std(listener) else {
             return;
         };
-        let _owner = owner;
+        #[cfg(windows)]
+        let Ok(Ok(listener)) =
+            tokio::task::spawn_blocking(move || windows::Listener::bind(&directory)).await
+        else {
+            return;
+        };
         socket::serve(
             listener,
             {

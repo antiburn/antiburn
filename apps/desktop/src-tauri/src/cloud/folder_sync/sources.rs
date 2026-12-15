@@ -10,7 +10,7 @@ use crate::{
 use antiburn_cloud_capture::{
     Candidate, CaptureSourceKind, EntryKind, Error, Limits, ProjectEvidence,
     SourceDirectoryEntries, SourceDirectoryGeneration, SourceLocator, activity::ActivityEvidence,
-    discover_claude_page, discover_opencode_page, file_generation_key, routing::RoutingEvidence,
+    discover_claude_page, discover_opencode_page, routing::RoutingEvidence,
 };
 use antiburn_local::discovery::{
     AgentExplorer,
@@ -90,9 +90,6 @@ impl RootDiscovery {
         scope_for: &mut dyn FnMut(&SourceSelection) -> Result<Option<String>, Error>,
     ) -> Result<RootPage, Error> {
         require_current(current)?;
-        if !cfg!(unix) {
-            return Err(Error::UnsupportedPlatform);
-        }
         if let Some(home) = self.home.take() {
             let (roots, partial) = file_sources::standard_roots(&home);
             self.ready.extend(roots);
@@ -155,7 +152,7 @@ impl RootDiscovery {
 
 fn database_root(path: &Path) -> Option<SourceSelection> {
     let root = path.to_str().filter(|path| valid_project_path(path))?;
-    if path.canonicalize().ok().as_deref() != Some(path) {
+    if !file_sources::is_canonical_source(path) {
         return None;
     }
     let metadata = path.symlink_metadata().ok()?;
@@ -301,9 +298,6 @@ impl ProviderScan {
     /// Bind a host-supplied root and its original scope ID. This checks the
     /// locator form without opening files or creating a source grant.
     pub(super) fn new(root: RootScope) -> Result<Self, Error> {
-        if !cfg!(unix) {
-            return Err(Error::UnsupportedPlatform);
-        }
         if !valid_project_path(&root.path) || !valid_scope_id(&root.source_scope_id) {
             return Err(Error::InvalidIdentity);
         }
@@ -553,21 +547,30 @@ fn transcript_generation(candidate: &Candidate) -> Result<Option<String>, Error>
     ) {
         return Ok(None);
     }
-    let mut files = vec![candidate.source_path().symlink_metadata()?];
+    #[cfg(unix)]
+    let inspect = Path::symlink_metadata;
+    #[cfg(windows)]
+    let inspect = |path: &Path| antiburn_cloud_capture::windows::open_source(path, false);
+    let mut files = vec![inspect(candidate.source_path())?];
     if candidate.source_kind() == ClaudeJsonl && candidate.native_agent_id().is_some() {
-        match candidate
-            .source_path()
-            .with_extension("meta.json")
-            .symlink_metadata()
-        {
-            Ok(metadata) => files.push(metadata),
+        match inspect(&candidate.source_path().with_extension("meta.json")) {
+            Ok(file) => files.push(file),
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
-    file_generation_key(&files).map(Some)
+    #[cfg(unix)]
+    let key = antiburn_cloud_capture::file_generation_key(&files);
+    #[cfg(windows)]
+    let key =
+        antiburn_cloud_capture::file_generation_key_from_handles(&files.iter().collect::<Vec<_>>());
+    key.map(Some)
 }
 
 #[cfg(all(test, unix))]
 #[path = "tests/sources_integration_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/provider_discovery_integration_tests.rs"]
+mod provider_discovery_tests;

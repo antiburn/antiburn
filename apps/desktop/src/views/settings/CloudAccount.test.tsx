@@ -151,11 +151,9 @@ it("opens the configured dashboard without changing the desktop account", async 
   const session = new CloudSession(port, { analytics: false })
   render(<Account session={session} />)
 
-  const open = await screen.findByRole("button", { name: "Open Cloud dashboard" })
+  const open = await screen.findByRole("button", { name: "Open dashboard" })
   fireEvent.click(open)
-  expect(await screen.findByRole("alert")).toHaveTextContent(
-    "Could not open the Cloud dashboard.",
-  )
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not open the dashboard.")
   await waitFor(() => expect(open).not.toHaveAttribute("aria-disabled"))
   fireEvent.click(open)
   await waitFor(() => expect(screen.queryByRole("alert")).toBeNull())
@@ -170,7 +168,7 @@ it("keeps account controls available without a configured dashboard", async () =
   render(<Account session={new CloudSession(port, { analytics: false })} />)
   expect(await screen.findByRole("button", { name: "Sign out" })).toBeVisible()
   expect(screen.getByRole("button", { name: "Sign out" })).toBeVisible()
-  expect(screen.queryByRole("button", { name: "Open Cloud dashboard" })).toBeNull()
+  expect(screen.queryByRole("button", { name: "Open dashboard" })).toBeNull()
   expect(screen.queryByRole("button", { name: /setup in browser/i })).toBeNull()
 })
 
@@ -179,14 +177,12 @@ it("clears the dashboard error when the shortcut disappears", async () => {
   emit({ dashboardAvailable: true })
   port.openDashboard = vi.fn().mockRejectedValue(new Error("Synthetic browser failure"))
   render(<Account session={new CloudSession(port, { analytics: false })} />)
-  fireEvent.click(await screen.findByRole("button", { name: "Open Cloud dashboard" }))
-  expect(await screen.findByRole("alert")).toHaveTextContent(
-    "Could not open the Cloud dashboard.",
-  )
+  fireEvent.click(await screen.findByRole("button", { name: "Open dashboard" }))
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not open the dashboard.")
   act(() => emit({ dashboardAvailable: false }))
-  expect(screen.queryByRole("button", { name: "Open Cloud dashboard" })).not.toBeInTheDocument()
+  expect(screen.queryByRole("button", { name: "Open dashboard" })).not.toBeInTheDocument()
   act(() => emit({ dashboardAvailable: true }))
-  expect(screen.getByRole("button", { name: "Open Cloud dashboard" })).toBeEnabled()
+  expect(screen.getByRole("button", { name: "Open dashboard" })).toBeEnabled()
   expect(screen.queryByRole("alert")).not.toBeInTheDocument()
   expect(port.openDashboard).toHaveBeenCalledOnce()
 })

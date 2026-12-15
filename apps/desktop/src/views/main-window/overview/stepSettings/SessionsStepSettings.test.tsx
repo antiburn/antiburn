@@ -268,17 +268,17 @@ describe("SessionsStepSettings scanning and indexing", () => {
 })
 
 describe("SessionsStepSettings retention", () => {
-  it("shows the fixed policy and opens the waitlist in a standard build", async () => {
+  it("shows the fixed policy and opens the workspace page in a standard build", async () => {
     render(<SessionsStepSettings />)
 
     expect(screen.getByText("Session retention")).toBeInTheDocument()
     expect(screen.getByText(/30 days after their last activity/)).toBeInTheDocument()
-    expect(screen.getByText(/Unlimited session history is planned/)).toBeInTheDocument()
+    expect(screen.getByText(/Learn how to upload sessions/)).toBeInTheDocument()
     expect(
       screen.queryByRole("radiogroup", { name: "Session data retention" }),
     ).not.toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole("button", { name: "Join the Cloud waitlist" }))
+    fireEvent.click(screen.getByRole("button", { name: "About workspaces" }))
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("open_cloud_waitlist"))
     expect(invoke).not.toHaveBeenCalledWith("set_settings", expect.anything())
   })
@@ -292,7 +292,7 @@ describe("SessionsStepSettings retention", () => {
     mockCommands({ open_cloud_waitlist: open })
     render(<SessionsStepSettings />)
 
-    const button = screen.getByRole("button", { name: "Join the Cloud waitlist" })
+    const button = screen.getByRole("button", { name: "About workspaces" })
     button.focus()
     fireEvent.click(button)
     fireEvent.click(button)
@@ -421,7 +421,7 @@ describe("SessionsStepSettings Cloud preference", () => {
     mockCommands({ app_info: { ...INFO, cloudEnabled: false } })
     render(<SessionsStepSettings />)
     await screen.findByText("42 sessions · 3.5 MB")
-    expect(screen.queryByText("Antiburn Cloud")).not.toBeInTheDocument()
+    expect(screen.queryByText("Session uploads")).not.toBeInTheDocument()
     expect(screen.queryByRole("group", { name: "Session folders" })).not.toBeInTheDocument()
     expect(invoke.mock.calls.some(([command]) => String(command).startsWith("cloud_"))).toBe(
       false,
@@ -438,16 +438,12 @@ describe("SessionsStepSettings Cloud preference", () => {
     const learnMore = await screen.findByRole("button", { name: "Learn more" })
     await waitFor(() => expect(learnMore).toBeEnabled())
     expect(await screen.findByText("Uploads are unavailable on this device.")).toBeVisible()
-    expect(
-      screen.queryByRole("switch", { name: "Upload sessions to Antiburn Cloud" }),
-    ).not.toBeInTheDocument()
+    expect(screen.queryByRole("switch", { name: "Upload sessions" })).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Choose folders" })).not.toBeInTheDocument()
     expect(
       screen.queryByText("Your sessions stay on this device. No sessions are uploaded."),
     ).not.toBeInTheDocument()
-    expect(
-      screen.queryByText("Available when Antiburn Cloud launches."),
-    ).not.toBeInTheDocument()
+    expect(screen.getByText("Sign-in is unavailable")).toBeVisible()
     expect(screen.queryByText(/Saved preference only/)).not.toBeInTheDocument()
     fireEvent.click(learnMore)
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cloud_begin"))
@@ -549,7 +545,7 @@ describe("SessionsStepSettings Cloud preference", () => {
     })
     render(<SessionsStepSettings />)
 
-    expect(await screen.findByText("Could not verify your Cloud workspaces.")).toBeVisible()
+    expect(await screen.findByText("Could not verify your workspaces.")).toBeVisible()
     expect(screen.getByRole("button", { name: "Sign out" })).toBeVisible()
     expect(
       screen.queryByRole("button", { name: "Sign in with GitHub" }),

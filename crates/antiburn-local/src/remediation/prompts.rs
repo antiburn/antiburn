@@ -453,6 +453,7 @@ fn recommendation_support(
         && !matches!(
             detector,
             DetectorId::SessionsOverDepth
+                | DetectorId::OveruseOfFastMode
                 | DetectorId::OverpoweredSubagents
                 | DetectorId::UnusedMcpServers
                 | DetectorId::UnusedBuiltInTools
@@ -466,16 +467,19 @@ fn recommendation_support(
     let supported = match agent {
         AgentKind::Claude => true,
         AgentKind::Codex => true,
-        AgentKind::OpenCode => matches!(
-            detector,
-            DetectorId::SessionsOverDepth
-                | DetectorId::OverpoweredSubagents
-                | DetectorId::UnusedMcpServers
-                | DetectorId::UnusedBuiltInTools
-                | DetectorId::UnusedSkills
-                | DetectorId::OldModelUsage
-                | DetectorId::CacheChurn
-        ),
+        AgentKind::OpenCode => {
+            (source == SourceFormat::OpenCodeSqliteV2 && detector == DetectorId::OveruseOfFastMode)
+                || matches!(
+                    detector,
+                    DetectorId::SessionsOverDepth
+                        | DetectorId::OverpoweredSubagents
+                        | DetectorId::UnusedMcpServers
+                        | DetectorId::UnusedBuiltInTools
+                        | DetectorId::UnusedSkills
+                        | DetectorId::OldModelUsage
+                        | DetectorId::CacheChurn
+                )
+        }
         AgentKind::Pi => matches!(
             detector,
             DetectorId::SessionsOverDepth
@@ -591,6 +595,9 @@ fn coverage_limitation(
     let detector = cause.detector();
     if source == SourceFormat::OpenCodeSqliteV2 {
         return match detector {
+            DetectorId::OveruseOfFastMode => {
+                "Native V2 records the tier used by a worker. Check the worker's model settings before choosing standard speed for future tasks."
+            }
             DetectorId::SessionsOverDepth => {
                 "Native V2 records request depth, not the active compaction policy. Enable only an existing disabled automatic compaction control after verified current-consumer proof. Do not change numeric limits or claim that past depth was removed."
             }

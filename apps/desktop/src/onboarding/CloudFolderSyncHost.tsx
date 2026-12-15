@@ -229,7 +229,6 @@ export function CloudFolderSyncHost({
   binding,
   active = true,
   onBack,
-  onContinueLocally,
   onStart,
   onStarted,
   settingsControls: SettingsControls,
@@ -241,7 +240,6 @@ export function CloudFolderSyncHost({
   binding: CloudFolderSyncBinding
   active?: boolean
   onBack?: () => void
-  onContinueLocally?: () => void
   onStart?: () => void
   onStarted?: () => void
   settingsControls?: ComponentType<FolderSyncSettingsControls>
@@ -474,14 +472,14 @@ export function CloudFolderSyncHost({
     <div className="flex flex-wrap items-center gap-2 type-footnote text-label-secondary">
       {failed &&
         (snapshot ? (
-          <span role="status">Could not check Cloud folders.</span>
+          <span role="status">Could not check folders to sync.</span>
         ) : (
-          <span role="alert">Could not load Cloud folders.</span>
+          <span role="alert">Could not load folders to sync.</span>
         ))}
       {reason && (
         <span role="status">
           {!settings && availability === "device-access"
-            ? "Continue locally, then update device access in Settings > Sessions."
+            ? "If Back returns you to account setup, select Back again. On the sync introduction, select Use locally for now, then update device access in Settings > Sessions."
             : reason}
         </span>
       )}
@@ -605,7 +603,6 @@ export function CloudFolderSyncHost({
         },
         ...(isMacOS() ? { openAccessSettings: openFolderAccessSettings } : {}),
         onBack: onBack ?? (() => {}),
-        onContinueLocally: onContinueLocally ?? (() => {}),
       }}
     />
   )

@@ -2225,6 +2225,36 @@ fn primary_native_root_stays_first_with_empty_or_custom_xdg() {
 }
 
 #[test]
+fn v2_late_child_step_invalidates_the_parent_without_changing_messages() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = pinned_mixed_db(&directory.path().join("opencode.db"));
+    db.execute_batch(
+        r#"CREATE TABLE event (aggregate_id TEXT, seq INTEGER, type TEXT, data TEXT);
+           CREATE UNIQUE INDEX event_aggregate_seq_idx ON event(aggregate_id, seq);
+           UPDATE session_message SET data = '{"model":{"providerID":"openai"}}' WHERE id = 'msg_child';"#,
+    ).unwrap();
+    let fingerprint = || db_session_fingerprint_connection(&db, "ses_root").unwrap();
+    let revision = || db_session_admission_revision_connection(&db, "ses_root").unwrap();
+    let before = (revision(), fingerprint());
+    db.execute_batch(
+        r#"INSERT INTO event VALUES ('ses_fork', 1, 'session.step.ended.1',
+            '{"sessionID":"ses_child","assistantMessageID":"msg_child","native":{"openai":{"serviceTier":"priority"}}}');"#,
+    ).unwrap();
+    assert_eq!((revision(), fingerprint()), before);
+    db.execute_batch(
+        "INSERT INTO event SELECT 'ses_child', seq, type, data FROM event WHERE aggregate_id = 'ses_fork';",
+    ).unwrap();
+    let fast = fingerprint();
+    assert_ne!(before.0, revision());
+    assert_ne!(before.1.0, fast.0);
+    db.execute_batch("UPDATE event SET data = replace(data, 'priority', 'standard') WHERE aggregate_id = 'ses_child';").unwrap();
+    assert_ne!(fast.0, fingerprint().0);
+    db.execute_batch("DELETE FROM event WHERE aggregate_id = 'ses_child';")
+        .unwrap();
+    assert_eq!((revision(), fingerprint()), before);
+}
+
+#[test]
 fn v2_wal_fingerprint_covers_older_edits_reverts_deletions_and_archive_state() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("opencode.db");

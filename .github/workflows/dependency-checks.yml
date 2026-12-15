@@ -84,8 +84,8 @@ jobs:
           deny crates/antiburn-cloud-capture --config ../antiburn-local/deny.toml --features cloud
           deny crates/antiburn-cloud-sync --config ../../apps/desktop/src-tauri/deny.toml --features cloud
           if [[ "$DESKTOP" == "true" ]]; then
-            deny apps/desktop/src-tauri
-            deny apps/cli --config ../desktop/src-tauri/deny.toml
+            deny apps/desktop/src-tauri --features distribution,analytics,cloud
+            deny apps/cli --config ../desktop/src-tauri/deny.toml --features cloud
           fi
 
       # The frozen notices report reads desktop and CLI dependencies on every run.

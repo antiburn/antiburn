@@ -115,6 +115,9 @@ impl CalculatedCost {
 #[serde(rename_all = "camelCase")]
 pub struct StepAccounting {
     pub native_variant: Option<String>,
+    /// A request setting can select a price but cannot prove the served tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_speed: Option<String>,
     pub token_classes: Option<TokenClasses>,
     pub calculated_cost: Option<CalculatedCost>,
 }
@@ -124,8 +127,12 @@ impl StepAccounting {
         self.native_variant.as_ref().is_none_or(|variant| {
             variant.len() <= super::EVIDENCE_STRING_CAP && !variant.contains('\0')
         }) && self
-            .token_classes
-            .is_none_or(|tokens| tokens.normalized_usage().is_some())
+            .pricing_speed
+            .as_deref()
+            .is_none_or(|speed| matches!(speed, "standard" | "fast" | "ultrafast"))
+            && self
+                .token_classes
+                .is_none_or(|tokens| tokens.normalized_usage().is_some())
             && self
                 .calculated_cost
                 .is_none_or(|cost| cost.usd.is_finite() && cost.usd >= 0.0)
@@ -185,6 +192,38 @@ impl<T> UsageReconciliation<T> {
 }
 
 impl SourceAccounting {
+    /// Return the counts to allocate and the categories to replace for one
+    /// OpenCode source. The order is input, output, cache read, cache write.
+    /// OpenCode can resize step counts to fit the context. Only a positive
+    /// session counter can override them. Keep native reconciliation separate
+    /// so estimates cannot resolve a conflict for a check.
+    pub fn pricing_allocation(self) -> Option<([u64; 4], [bool; 4])> {
+        if self.source_token_reconciliation.is_some() {
+            // A merged total can hide opposite differences between sources.
+            return None;
+        }
+        let counts = |tokens: TokenClasses| {
+            let usage = tokens.normalized_usage()?;
+            Some([
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_tokens,
+                usage.cache_creation_tokens,
+            ])
+        };
+        let total = counts(self.aggregate_tokens?)?;
+        let retained = counts(self.retained_tokens?)?;
+        let replace = std::array::from_fn(|i| total[i] > 0 && retained[i] > total[i]);
+        let remaining = std::array::from_fn(|i| {
+            if replace[i] {
+                total[i]
+            } else {
+                total[i].saturating_sub(retained[i])
+            }
+        });
+        Some((remaining, replace))
+    }
+
     pub fn token_reconciliation(self) -> UsageReconciliation<TokenClasses> {
         if let Some(reconciliation) = self.source_token_reconciliation {
             return reconciliation;
@@ -217,10 +256,12 @@ impl SourceAccounting {
         {
             return UsageReconciliation::Inconsistent;
         }
-        let difference = aggregate.usd - retained.usd;
-        if difference.abs() <= 0.000_000_001 {
+        // Round the inclusive limit at the same precision as the larger total.
+        // Subtracting the totals can put a one-nanodollar gap above the limit.
+        if aggregate.usd.max(retained.usd) <= aggregate.usd.min(retained.usd) + 0.000_000_001 {
             UsageReconciliation::Matched
-        } else if let Some(cost) = CalculatedCost::producer_calculated(difference) {
+        } else if let Some(cost) = CalculatedCost::producer_calculated(aggregate.usd - retained.usd)
+        {
             UsageReconciliation::Unallocated(cost)
         } else {
             UsageReconciliation::Inconsistent

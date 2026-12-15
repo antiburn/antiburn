@@ -144,7 +144,7 @@
         "state": "unsupported"
       },
       "ordering": "monotonic",
-      "parserRevision": 67,
+      "parserRevision": 68,
       "sourceAcceptance": "unvalidated",
       "sourceKind": "jsonl"
     },
@@ -188,6 +188,13 @@
         "compactionPreTokens": null,
         "compactionTrigger": null,
         "contextTokens": 14,
+        "cost": {
+          "cacheReadUsd": 5e-7,
+          "cacheWriteUsd": 0.0000175,
+          "inputUsd": 4e-6,
+          "outputUsd": 0.00003,
+          "totalUsd": 0.000052
+        },
         "hasThinking": false,
         "isCacheRehydration": false,
         "isCacheRoutingMiss": false,
@@ -4126,6 +4133,13 @@
         "compactionPreTokens": null,
         "compactionTrigger": null,
         "contextTokens": 16,
+        "cost": {
+          "cacheReadUsd": 1.1e-6,
+          "cacheWriteUsd": 5e-6,
+          "inputUsd": 6e-6,
+          "outputUsd": 0.00004,
+          "totalUsd": 0.000052100000000000006
+        },
         "hasThinking": false,
         "isCacheRehydration": false,
         "isCacheRoutingMiss": false,

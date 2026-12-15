@@ -201,7 +201,7 @@ impl CodexSessionReader {
     /// [rp]: crate::analysis::source_validity::ResumePoint
     pub fn empty_adapter_snapshot() -> crate::analysis::resume::AdapterSnapshot {
         crate::analysis::resume::AdapterSnapshot(
-            postcard::to_allocvec(&public::ReadState::default())
+            postcard::to_allocvec(&(public::ReadState::default(), Usage::default()))
                 .expect("a default CodexStreamState always encodes"),
         )
     }
@@ -268,7 +268,8 @@ impl CodexSessionReader {
     /// `agent_message` addressed to the child might still arrive). A
     /// snapshot taken at that point would not reproduce a full pass, so
     /// this method reports `resume: None` whenever ownership is still
-    /// `Pending` right before `finish` — even though `outcome` is
+    /// `Pending` or a legacy usage sample still awaits its response
+    /// right before `finish` — even though `outcome` is
     /// [`VisitOutcome::AcceptedFull`] and the sink still finishes normally.
     /// The next change to this source costs one full pass instead of a
     /// resume.
@@ -299,9 +300,10 @@ impl CodexSessionReader {
                     });
                 }
             };
-            let initial_state: public::ReadState = postcard::from_bytes(&resume.adapter.0)
-                .context("decoding Codex adapter snapshot")?;
-            let mut initial_state = initial_state;
+            let (mut initial_state, baseline): (public::ReadState, Usage) =
+                postcard::from_bytes(&resume.adapter.0)
+                    .context("decoding Codex adapter snapshot")?;
+            initial_state.cumulative_usage = baseline;
             initial_state.session_id = input.session_id.clone();
             initial_state.source_format =
                 input.source_format_or(crate::analysis::SourceFormat::CodexRolloutJsonl);
@@ -327,13 +329,16 @@ impl CodexSessionReader {
             // stays `Pending` for as long as any row is buffered, so the
             // two conditions coincide today, but a resume snapshot must
             // never depend on that coincidence holding.
-            let pending =
-                state.ownership == ForkOwnership::Pending || !state.pending_rows.is_empty();
+            // A following response can replace the last legacy sample.
+            // Re-read this prefix on append instead of freezing the fallback.
+            let pending = state.ownership == ForkOwnership::Pending
+                || !state.pending_rows.is_empty()
+                || state.pending_usage.is_some();
             let settled_resume = if pending {
                 None
             } else {
-                let adapter =
-                    postcard::to_allocvec(&state).context("encoding Codex adapter snapshot")?;
+                let adapter = postcard::to_allocvec(&(&state, state.cumulative_usage))
+                    .context("encoding Codex adapter snapshot")?;
                 let point = pinned.resume_point()?;
                 Some(AdapterResume {
                     point,
@@ -469,6 +474,12 @@ struct CodexStreamState {
     current_provider: Option<String>,
     current_thinking_mode: Option<String>,
     current_speed: Option<String>,
+    // The live cursor embeds this parser but never processes usage. Keep
+    // its postcard layout stable and save the baseline only in batch resumes.
+    #[serde(skip)]
+    cumulative_usage: Usage,
+    #[serde(skip)]
+    pending_usage: Option<Box<NormalizedEvent>>,
     started_at_ms: Option<i64>,
     owned_usage_seen: bool,
     effort_seen: bool,
@@ -722,6 +733,10 @@ impl CodexStreamState {
         record_index: Option<u64>,
         sink: &mut dyn RecordSink,
     ) {
+        let (pending, duplicate) = self.settle_usage(&value, usage_is_owned);
+        if let Some(event) = pending {
+            sink.record(NormalizedRecord::MetricsEvent(event));
+        }
         if usage_is_owned && let Some(index) = record_index {
             self.report_ordinal_regression(&value, index, sink);
         }
@@ -801,15 +816,10 @@ impl CodexStreamState {
         }
 
         if is_usage_record {
-            if usage_record_is_duplicate(
-                &mut self.previous_usage_key,
-                &mut self.recent_cross_format_usage,
-                &value,
-                usage_is_owned,
-            ) {
-                return;
-            }
             if !usage_is_owned {
+                self.observe_usage_total(&value);
+            }
+            if duplicate || !usage_is_owned {
                 return;
             }
         }
@@ -823,9 +833,18 @@ impl CodexStreamState {
                 event.model = event.model.or_else(|| self.current_model.clone());
                 event.thinking_mode = self.current_thinking_mode.clone();
                 apply_thread_speed(&mut event, &self.current_speed);
+                mark_missing_usage(&value, &mut event);
             }
             if is_usage_record {
+                self.price_response(&value, &mut event);
+                if event.usage == Usage::default() {
+                    return;
+                }
                 self.owned_usage_seen = true;
+                if is_token_count {
+                    self.pending_usage = Some(Box::new(event));
+                    return;
+                }
             }
             if self.is_duplicate_boundary(&event) {
                 return;
@@ -872,7 +891,7 @@ impl CodexStreamState {
                 sink.record(NormalizedRecord::Unusable(PartialReason::MalformedRecord));
                 return;
             }
-            let allowlisted = is_recognized_eventless(record_type, payload_type)
+            let allowlisted = is_recognized_eventless(&value)
                 || (is_usage_record && is_usage_free_record(&value));
             let inert = if !allowlisted {
                 is_inert_codex_record(&value, true)
@@ -1250,16 +1269,108 @@ impl CodexStreamState {
         Some(facts)
     }
 
+    /// Return the legacy event to publish and whether to skip the current row.
+    /// A matching response supplies the served model, tier and timestamp.
+    fn settle_usage(&mut self, value: &Value, owned: bool) -> (Option<Box<NormalizedEvent>>, bool) {
+        let Some(format) = usage_record_format(value) else {
+            let boundary = match value["type"].as_str() {
+                Some("turn_context" | "session_meta" | "compacted") => true,
+                Some("event_msg") => matches!(
+                    value["payload"]["type"].as_str(),
+                    Some("thread_settings_applied" | "context_compacted" | "thread_rolled_back")
+                ),
+                Some("response_item") => value["payload"]["role"] == "user",
+                _ => false,
+            };
+            if boundary {
+                self.previous_usage_key = None;
+                self.recent_cross_format_usage = None;
+            }
+            // Publish usage before the next response item so its content
+            // cannot contribute to the previous response's estimates.
+            if !owned || boundary || value["type"] == "response_item" {
+                return (self.pending_usage.take(), false);
+            }
+            return (None, false);
+        };
+        let missing_thread_total = self.previous_usage_key.as_ref().is_some_and(|prior| {
+            prior.format == UsageRecordFormat::TokenUsageRecord
+                && prior.key.1.as_object().is_some_and(Map::is_empty)
+        });
+        let duplicate = usage_record_is_duplicate(
+            &mut self.previous_usage_key,
+            &mut self.recent_cross_format_usage,
+            value,
+            owned,
+        );
+        if !duplicate {
+            return (self.pending_usage.take(), false);
+        }
+        if missing_thread_total && format == UsageRecordFormat::LegacyTokenCount {
+            self.observe_usage_total(value);
+        }
+        if let Some(pending) = &self.pending_usage
+            && (format == UsageRecordFormat::TokenUsageRecord
+                || (pending.cumulative_delta
+                    && value["payload"]["info"]["last_token_usage"].is_object()))
+            && record_to_event(value).is_some()
+        {
+            // Keep the sample until price_response consumes its baseline.
+            return (None, false);
+        }
+        (None, true)
+    }
+
+    fn observe_usage_total(&mut self, value: &Value) {
+        if let Some(total) = cumulative_usage(value) {
+            self.cumulative_usage = total;
+        }
+    }
+
+    /// A legacy total includes previous requests. Only its increase belongs
+    /// to this record. Prefer per-response usage even when it is smaller.
+    fn price_response(&mut self, value: &Value, event: &mut NormalizedEvent) {
+        let replaces_legacy = self.pending_usage.take().is_some();
+        let payload = &value["payload"];
+        let provider = self.current_provider.as_deref().or(Some("openai"));
+        event.speed = crate::analysis::pricing::message_speed(payload, provider)
+            .or_else(|| crate::analysis::pricing::message_speed(&payload["info"], provider))
+            .or_else(|| event.speed.take());
+        if let Some(model) = payload
+            .get("response_model")
+            .or_else(|| payload.pointer("/response/model"))
+            .and_then(codex_control_value)
+        {
+            event.model = Some(model);
+        }
+        if let Some(total) = cumulative_usage(value) {
+            if payload["type"] == "token_count" && payload["info"]["last_token_usage"].is_null() {
+                let previous = self.cumulative_usage;
+                event.cumulative_delta = true;
+                event.usage = Usage {
+                    input_tokens: total.input_tokens.saturating_sub(previous.input_tokens),
+                    output_tokens: total.output_tokens.saturating_sub(previous.output_tokens),
+                    cache_read_tokens: total
+                        .cache_read_tokens
+                        .saturating_sub(previous.cache_read_tokens),
+                    cache_creation_tokens: total
+                        .cache_creation_tokens
+                        .saturating_sub(previous.cache_creation_tokens),
+                    cache_creation_1h_tokens: 0,
+                };
+            }
+            self.cumulative_usage = total;
+        } else if !replaces_legacy {
+            // The legacy sample already advanced the baseline for this response.
+            self.cumulative_usage = self.cumulative_usage.saturating_add(event.usage);
+        }
+    }
+
     fn observe_model_and_effort(&mut self, value: &Value, usage_is_owned: bool) {
         let record_type = value.get("type").and_then(Value::as_str);
         let payload_type = value.pointer("/payload/type").and_then(Value::as_str);
         let settings =
             record_type == Some("event_msg") && payload_type == Some("thread_settings_applied");
-        if settings || matches!(record_type, Some("session_meta" | "turn_context")) {
-            // A new request context separates equal usage totals from different requests.
-            self.previous_usage_key = None;
-            self.recent_cross_format_usage = None;
-        }
         let provider = if record_type == Some("session_meta") {
             value.pointer("/payload/model_provider")
         } else if settings {
@@ -1278,6 +1389,28 @@ impl CodexStreamState {
                 .is_some()
         {
             self.current_speed = service_tier_speed(value);
+            if self.current_speed.as_deref() == Some("fast")
+                && value
+                    .pointer("/payload/thread_settings/service_tier")
+                    .and_then(Value::as_str)
+                    == Some("priority")
+                && self
+                    .current_provider
+                    .as_deref()
+                    .is_some_and(|p| !matches!(p, "openai" | "openai-codex"))
+            {
+                self.current_speed = None;
+            }
+        } else if record_type == Some("turn_context")
+            && let Some(tier) = value
+                .pointer("/payload/service_tier")
+                .and_then(Value::as_str)
+        {
+            self.current_speed = crate::pricing::rates::mode(
+                self.current_provider.as_deref().or(Some("openai")),
+                tier,
+            )
+            .map(str::to_owned);
         }
         if !matches!(
             record_type,
@@ -1287,14 +1420,16 @@ impl CodexStreamState {
         {
             return;
         }
-        if let Some(next_model) = [
-            "/payload/model",
-            "/payload/info/model",
-            "/payload/turn_context/model",
-            "/payload/thread_settings/model",
-        ]
-        .iter()
-        .find_map(|pointer| value.pointer(pointer))
+        if !matches!(record_type, Some("token_usage_record"))
+            && payload_type != Some("token_count")
+            && let Some(next_model) = [
+                "/payload/model",
+                "/payload/info/model",
+                "/payload/turn_context/model",
+                "/payload/thread_settings/model",
+            ]
+            .iter()
+            .find_map(|pointer| value.pointer(pointer))
         {
             self.current_model = codex_control_value(next_model);
             if usage_is_owned && self.model.is_none() {
@@ -1346,6 +1481,9 @@ impl CodexStreamState {
             for value in std::mem::take(&mut self.pending_rows) {
                 self.process_value(value, !inherited_only, None, sink);
             }
+        }
+        if let Some(event) = self.pending_usage.take() {
+            sink.record(NormalizedRecord::MetricsEvent(event));
         }
         self.completed.finish(sink);
         let coverage_gaps =
@@ -1757,7 +1895,81 @@ fn is_spawn_agent_call(
 /// these fields name the spawned agent's configuration, not billing
 /// evidence, so this allowlist entry is a deliberate, verified override of
 /// the scalar-key scan for those two names only.
-fn is_recognized_eventless(record_type: Option<&str>, payload_type: Option<&str>) -> bool {
+fn is_recognized_eventless(record: &Value) -> bool {
+    is_protocol_record(record["type"].as_str(), record["payload"]["type"].as_str())
+        || is_tool_declaration(record)
+}
+
+/// Developer tool schemas describe available tools. They are not calls.
+/// Only accept the namespace form and keep usage or model records visible.
+fn is_tool_declaration(record: &Value) -> bool {
+    let payload = &record["payload"];
+    record["type"] == "response_item"
+        && payload["type"] == "additional_tools"
+        && payload["role"] == "developer"
+        && declaration_fields(
+            record,
+            &["type", "timestamp", "id", "payload", "ordinal", "metadata"],
+        )
+        && record.get("metadata").is_none_or(|metadata| {
+            declaration_fields(
+                metadata,
+                &[
+                    "client_authored",
+                    "history_sequence",
+                    "sampled_through_sequence",
+                ],
+            )
+        })
+        && declaration_fields(payload, &["type", "role", "id", "tools"])
+        && payload["tools"].as_array().is_some_and(|groups| {
+            groups.iter().all(|group| {
+                group["type"] == "namespace"
+                    && declaration_fields(group, &["type", "name", "description", "tools"])
+                    && group["tools"]
+                        .as_array()
+                        .is_some_and(|tools| tools.iter().all(is_declared_tool))
+            })
+        })
+}
+
+fn declaration_fields(value: &Value, allowed: &[&str]) -> bool {
+    value.as_object().is_some_and(|fields| {
+        fields.iter().all(|(key, value)| {
+            allowed.contains(&key.as_str())
+                && (matches!(
+                    key.as_str(),
+                    "payload" | "tools" | "parameters" | "format" | "metadata"
+                ) || !matches!(value, Value::Object(_) | Value::Array(_)))
+        })
+    })
+}
+
+fn is_declared_tool(tool: &Value) -> bool {
+    if tool["name"].as_str().is_none_or(str::is_empty) {
+        return false;
+    }
+    match tool["type"].as_str() {
+        Some("function") => declaration_fields(
+            tool,
+            &[
+                "type",
+                "name",
+                "description",
+                "parameters",
+                "strict",
+                "defer_loading",
+            ],
+        ),
+        Some("custom") => declaration_fields(
+            tool,
+            &["type", "name", "description", "format", "defer_loading"],
+        ),
+        _ => false,
+    }
+}
+
+fn is_protocol_record(record_type: Option<&str>, payload_type: Option<&str>) -> bool {
     matches!(
         record_type,
         Some(
@@ -2157,6 +2369,10 @@ fn parse_codex(content: &str) -> (Vec<NormalizedEvent>, Option<u64>, Option<Stri
         if let Ok(value) = serde_json::from_str::<Value>(line) {
             let usage_is_owned =
                 !unresolved_fork && owned_usage_start.is_none_or(|start| line_offset >= start);
+            let (pending, duplicate) = controls.settle_usage(&value, usage_is_owned);
+            if let Some(event) = pending {
+                events.push(*event);
+            }
             controls.observe_model_and_effort(&value, usage_is_owned);
             if usage_is_owned && context_window.is_none() {
                 context_window = context_window_from_record(&value);
@@ -2170,12 +2386,10 @@ fn parse_codex(content: &str) -> (Vec<NormalizedEvent>, Option<u64>, Option<Stri
             let is_usage_record = is_token_count_record(record_type, payload_type)
                 || record_type == Some("token_usage_record");
             let inherited_usage = !usage_is_owned && is_usage_record;
-            if usage_record_is_duplicate(
-                &mut controls.previous_usage_key,
-                &mut controls.recent_cross_format_usage,
-                &value,
-                usage_is_owned,
-            ) {
+            if inherited_usage {
+                controls.observe_usage_total(&value);
+            }
+            if duplicate {
                 continue;
             }
             let completed = controls
@@ -2198,6 +2412,17 @@ fn parse_codex(content: &str) -> (Vec<NormalizedEvent>, Option<u64>, Option<Stri
                     ev.model = ev.model.or_else(|| controls.current_model.clone());
                     ev.thinking_mode = controls.current_thinking_mode.clone();
                     apply_thread_speed(&mut ev, &controls.current_speed);
+                    mark_missing_usage(&value, &mut ev);
+                    if is_usage_record {
+                        controls.price_response(&value, &mut ev);
+                        if ev.usage == Usage::default() {
+                            continue;
+                        }
+                        if record_type == Some("event_msg") {
+                            controls.pending_usage = Some(Box::new(ev));
+                            continue;
+                        }
+                    }
                 }
                 let duplicate_boundary = ev.is_compaction_boundary
                     && previous_event_was_boundary
@@ -2216,6 +2441,9 @@ fn parse_codex(content: &str) -> (Vec<NormalizedEvent>, Option<u64>, Option<Stri
                 }
             }
         }
+    }
+    if let Some(event) = controls.pending_usage {
+        events.push(*event);
     }
     (
         events,
@@ -2872,6 +3100,38 @@ fn tool_output_event(_payload: &Map<String, Value>, ts: Option<i64>) -> Normaliz
     ev
 }
 
+fn mark_missing_usage(value: &Value, event: &mut NormalizedEvent) {
+    if event.role != Role::Assistant {
+        return;
+    }
+    if let Some(usage) = usage_record_usage_object(value) {
+        let present = |key: &str| usage.get(key).is_some_and(Value::is_u64);
+        event.missing_usage = [
+            !present("input_tokens"),
+            !present("output_tokens"),
+            ![
+                "cached_input_tokens",
+                "cache_read_input_tokens",
+                "cache_read_tokens",
+            ]
+            .into_iter()
+            .any(present),
+            !CACHE_WRITE_ALIAS_KEYS.iter().any(|key| present(key)),
+        ];
+    } else if value["type"] == "response_item" && !event.is_compaction_boundary {
+        event.missing_usage = [true; 4];
+    }
+}
+
+fn cumulative_usage(value: &Value) -> Option<Usage> {
+    value
+        .pointer("/payload/info/total_token_usage")
+        .or_else(|| value.pointer("/payload/thread_token_usage"))
+        .and_then(Value::as_object)
+        .filter(|obj| !obj.is_empty())
+        .map(codex_usage)
+}
+
 fn token_count_event(payload: &Map<String, Value>, ts: Option<i64>) -> Option<NormalizedEvent> {
     let info = payload.get("info").and_then(|i| i.as_object())?;
     // `last_token_usage` is the latest turn's usage; its `input_tokens` is the
@@ -2881,8 +3141,9 @@ fn token_count_event(payload: &Map<String, Value>, ts: Option<i64>) -> Option<No
     // the context window and would peg the chart at 100%.
     let usage_obj = info
         .get("last_token_usage")
+        .filter(|usage| !usage.is_null())
         .or_else(|| info.get("total_token_usage"))
-        .and_then(|u| u.as_object())?;
+        .and_then(Value::as_object)?;
     let usage = codex_usage(usage_obj);
     if usage == Usage::default() {
         return None;
@@ -2890,6 +3151,10 @@ fn token_count_event(payload: &Map<String, Value>, ts: Option<i64>) -> Option<No
     let mut ev = NormalizedEvent::new(Role::Assistant);
     ev.ts_ms = ts;
     ev.usage = usage;
+    ev.model = info
+        .get("model")
+        .or_else(|| payload.get("model"))
+        .and_then(codex_control_value);
     Some(ev)
 }
 
@@ -2905,6 +3170,7 @@ fn token_usage_record_event(
     let mut event = NormalizedEvent::new(Role::Assistant);
     event.ts_ms = ts;
     event.usage = usage;
+    event.model = payload.get("model").and_then(codex_control_value);
     Some(event)
 }
 
@@ -2959,6 +3225,7 @@ fn usage_record_usage_object(value: &Value) -> Option<&Map<String, Value>> {
     }
     let info = value.pointer("/payload/info")?.as_object()?;
     info.get("last_token_usage")
+        .filter(|usage| !usage.is_null())
         .or_else(|| info.get("total_token_usage"))
         .and_then(Value::as_object)
 }
@@ -3126,6 +3393,21 @@ fn usage_record_is_duplicate(
         ts_ms: value.get("timestamp").and_then(parse_ts),
     };
 
+    // Either format can follow a cumulative-only sample. Equal lifetime
+    // counters cover the response even when one record omits the delta.
+    let same_total = previous.as_ref().is_some_and(|prior| {
+        prior.owned == current.owned
+            && (prior.key.0.is_null() || current.key.0.is_null())
+            && prior
+                .key
+                .1
+                .as_object()
+                .zip(current.key.1.as_object())
+                .is_some_and(|(a, b)| {
+                    let total = codex_usage(a);
+                    total != Usage::default() && total == codex_usage(b)
+                })
+    });
     let same_format_repeat = previous.as_ref().is_some_and(|prior| {
         prior.owned == current.owned
             && prior.format == current.format
@@ -3164,12 +3446,19 @@ fn usage_record_is_duplicate(
                     })
         });
 
-    let duplicate =
-        same_format_repeat || exact_cross_format_repeat || mismatched_cross_format_repeat;
+    let duplicate = same_total
+        || same_format_repeat
+        || exact_cross_format_repeat
+        || mismatched_cross_format_repeat;
     if exact_cross_format_repeat || mismatched_cross_format_repeat {
         *recent = None;
     }
-    *previous = Some(current.clone());
+    // A legacy echo has no response ID. Keep the ID for the next comparison.
+    if !(exact_cross_format_repeat && format == UsageRecordFormat::LegacyTokenCount
+        || same_total && current.key.0.is_null())
+    {
+        *previous = Some(current.clone());
+    }
     if !duplicate {
         *recent = Some(current);
     }
@@ -3613,7 +3902,14 @@ mod tests {
         // MCP names reuse namespace/name and preserve the pinned trailing delimiter.
         // Read categories use typed extents. Neither change adds source keys.
         // Full and live readers share the event timestamp check. It reads no new keys.
-        const EXPECTED_FINGERPRINT: u64 = 4_904_148_983_723_535_706;
+        // Tier and model overrides apply only to known request and usage
+        // records. Cumulative counters and missing flags reuse existing
+        // usage keys. Only owned response items can supply fallback text.
+        // Developer tool declarations can contain evidence keys in schemas.
+        // The guard rejects calls and usage outside those schemas.
+        // Both readers defer legacy usage until they can compare response
+        // evidence. This changes no eventless or inertness rules.
+        const EXPECTED_FINGERPRINT: u64 = 3_659_750_632_735_711_775;
         let source = include_str!("codex.rs").replace("\r\n", "\n");
         let start = source.find("fn observe_model_and_effort").unwrap();
         let end = source.find("\n#[cfg(test)]\nmod tests").unwrap();
@@ -3624,6 +3920,44 @@ mod tests {
             });
 
         assert_eq!(fingerprint, EXPECTED_FINGERPRINT);
+    }
+
+    #[test]
+    fn developer_tool_schemas_are_not_calls_or_usage() {
+        let mut record = serde_json::json!({
+            "type":"response_item",
+            "ordinal":2,
+            "metadata":{"client_authored":true,"history_sequence":2,"sampled_through_sequence":1},
+            "payload":{"type":"additional_tools","role":"developer","tools":[
+                {"type":"namespace","name":"files","tools":[
+                    {"type":"function","name":"read","parameters":{"properties":{"model":{}}}}
+                ]}
+            ]}
+        });
+        assert!(super::is_tool_declaration(&record));
+        for key in [
+            "arguments",
+            "input",
+            "call_id",
+            "usage",
+            "model",
+            "service_tier",
+        ] {
+            for path in [
+                "",
+                "/metadata",
+                "/payload",
+                "/payload/tools/0",
+                "/payload/tools/0/tools/0",
+            ] {
+                let mut mixed = record.clone();
+                mixed.pointer_mut(path).unwrap()[key] = serde_json::json!("unexpected");
+                assert!(!super::is_recognized_eventless(&mixed), "{path}/{key}");
+            }
+        }
+        record["payload"]["tools"] = serde_json::json!([]);
+        record["payload"]["usage"] = serde_json::json!({"input_tokens":5});
+        assert!(!super::is_tool_declaration(&record));
     }
 
     /// An allowlisted `item_completed` whose own payload also carries a
@@ -3840,6 +4174,104 @@ mod tests {
     }
 
     #[test]
+    fn content_only_response_uses_owned_characters_until_usage_arrives() {
+        let context = r#"{"timestamp":"2026-12-10T10:00:00Z","type":"turn_context","payload":{"model":"gpt-6.2-sol"}}"#;
+        let user = r#"{"timestamp":"2026-12-10T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#;
+        let answer = r#"{"timestamp":"2026-12-10T10:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"123456789"}]}}"#;
+        let partial = r#"{"timestamp":"2026-12-10T10:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10}}}}"#;
+        let measured = r#"{"timestamp":"2026-12-10T10:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10,"output_tokens":0}}}}"#;
+        for (usage, expected) in [("", (2, 3)), (partial, (10, 3)), (measured, (10, 0))] {
+            let text = [context, user, answer, usage].join("\n");
+            let (_, session) = collect_synthetic_codex(&text);
+            assert_eq!(parse_codex(&text).0, session.events);
+            assert_eq!(session.events[1].missing_usage, [true; 4]);
+            let input = SessionInput {
+                agent: "codex".into(),
+                session_id: "content-only".into(),
+                source: RawSource::Jsonl(text),
+                fork_parent_session_id: None,
+                source_format: Default::default(),
+            };
+            let mut sink = crate::analysis::SessionMetricsAccumulator::new("codex", "content-only");
+            CodexSessionReader.visit(&input, &mut sink).unwrap();
+            let metrics = sink.metrics();
+            let priced = &metrics.pricing_breakdown["gpt-6.2-sol"];
+            assert_eq!((priced.input_tokens, priced.output_tokens), expected);
+            assert_eq!(metrics.tokens_out, 0);
+        }
+    }
+
+    #[test]
+    fn response_metadata_and_long_context_win_in_either_order() {
+        let context = r#"{"timestamp":"2026-12-10T10:00:00Z","type":"turn_context","payload":{"model":"gpt-6.2-astra","service_tier":"default"}}"#;
+        let total = r#"{"timestamp":"2026-12-10T10:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300000,"output_tokens":100}}}}"#;
+        let response = r#"{"timestamp":"2026-12-10T10:00:01Z","type":"token_usage_record","payload":{"response_model":"gpt-6.2-sol","service_tier":"priority","usage":{"input_tokens":300000,"output_tokens":100},"turn_token_usage":{},"thread_token_usage":{"input_tokens":300000,"output_tokens":100}}}"#;
+        let legacy = r#"{"timestamp":"2026-12-10T10:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":300000,"output_tokens":100},"total_token_usage":{"input_tokens":300000,"output_tokens":100}}}}"#;
+        let mismatched = r#"{"timestamp":"2026-12-10T10:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":300000,"output_tokens":100},"total_token_usage":{"input_tokens":400000,"output_tokens":150}}}}"#;
+        for sample in [total, legacy, mismatched] {
+            for rows in [[context, sample, response], [context, response, sample]] {
+                let text = rows.join("\n");
+                let (_, session) = collect_synthetic_codex(&text);
+                assert_eq!(parse_codex(&text).0, session.events);
+                assert_eq!(session.events.len(), 1);
+                let event = &session.events[0];
+                assert!(!event.cumulative_delta);
+                assert_eq!(
+                    event.ts_ms,
+                    parse_ts(&serde_json::json!("2026-12-10T10:00:01Z"))
+                );
+                assert_eq!(event.model.as_deref(), Some("gpt-6.2-sol"));
+                assert_eq!(event.speed.as_deref(), Some("fast"));
+                let metrics = crate::analysis::analyze_session(&session);
+                assert_eq!(
+                    metrics.pricing_breakdown["gpt-6.2-sol-fast@272000"].input_tokens,
+                    300000
+                );
+                assert!((metrics.cost.unwrap().total_usd - 2.403).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_legacy_usage_without_a_thread_total_advances_the_baseline_once() {
+        let legacy = r#"{"timestamp":"2026-12-10T10:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100}}}}"#;
+        let response = r#"{"timestamp":"2026-12-10T10:00:02Z","type":"token_usage_record","payload":{"usage":{"input_tokens":100},"turn_token_usage":{},"thread_token_usage":{}}}"#;
+        let total = r#"{"timestamp":"2026-12-10T10:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":110}}}}"#;
+        let legacy_with_total = r#"{"timestamp":"2026-12-10T10:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100},"total_token_usage":{"input_tokens":500}}}}"#;
+        let next = r#"{"timestamp":"2026-12-10T10:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":510}}}}"#;
+        for rows in [
+            [legacy, response, total],
+            [response, legacy, total],
+            [legacy_with_total, response, next],
+            [response, legacy_with_total, next],
+        ] {
+            let text = rows.join("\n");
+            let (_, session) = collect_synthetic_codex(&text);
+            assert_eq!(parse_codex(&text).0, session.events);
+            assert_eq!(session.events.len(), 2);
+            assert_eq!(session.events[0].usage.input_tokens, 100);
+            assert_eq!(session.events[1].usage.input_tokens, 10);
+        }
+    }
+
+    #[test]
+    fn cumulative_and_per_response_usage_count_once_in_either_order() {
+        let first = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":20}}}}"#;
+        let cumulative = r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":110,"output_tokens":22}}}}"#;
+        let response = r#"{"type":"token_usage_record","payload":{"usage":{"input_tokens":10,"output_tokens":2},"turn_token_usage":{},"thread_token_usage":{"input_tokens":110,"output_tokens":22,"total_tokens":132}}}"#;
+        for rows in [[first, cumulative, response], [first, response, cumulative]] {
+            let text = rows
+                .map(|row| row.replacen('{', r#"{"timestamp":"2026-09-01T00:00:01Z","#, 1))
+                .join("\n");
+            let (_, session) = collect_synthetic_codex(&text);
+            assert_eq!(parse_codex(&text).0, session.events);
+            assert_eq!(session.events.len(), 2);
+            assert_eq!(session.events[1].usage.input_tokens, 10);
+            assert_eq!(session.events[1].usage.output_tokens, 2);
+        }
+    }
+
+    #[test]
     fn matching_new_and_legacy_usage_records_count_once_in_both_paths() {
         let jsonl = concat!(
             r#"{"timestamp":"2026-09-01T00:00:00Z","type":"session_meta","payload":{"model":"gpt-test","effort":"high"}}"#,
@@ -3939,12 +4371,15 @@ mod tests {
             "\n",
         );
 
-        let (_, streamed) = collect_synthetic_codex(jsonl);
-        let (legacy_events, _, _, _) = parse_codex(jsonl);
-
-        assert_eq!(streamed.events, legacy_events);
-        assert_eq!(streamed.events.len(), 2);
-        assert_eq!(streamed.events[0].usage, streamed.events[1].usage);
+        let echo = r#"{"timestamp":"2026-09-01T00:10:01Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":5},"total_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":5}}}}"#;
+        let mut rows = jsonl.lines().collect::<Vec<_>>();
+        rows.insert(2, echo);
+        for text in [jsonl, &rows.join("\n")] {
+            let (_, streamed) = collect_synthetic_codex(text);
+            assert_eq!(streamed.events, parse_codex(text).0);
+            assert_eq!(streamed.events.len(), 2);
+            assert_eq!(streamed.events[0].usage, streamed.events[1].usage);
+        }
     }
 
     #[test]
@@ -4108,7 +4543,7 @@ mod tests {
         assert_eq!(streamed.events.len(), 1);
         assert_eq!(
             streamed.events[0].ts_ms,
-            parse_ts(&serde_json::json!("2026-09-01T02:00:01Z"))
+            parse_ts(&serde_json::json!("2026-09-01T02:00:02Z"))
         );
     }
 
@@ -4191,7 +4626,7 @@ mod tests {
             (Some("world_state"), None),
             (Some("event_msg"), Some("thread_settings_applied")),
         ] {
-            assert!(is_recognized_eventless(record_type, payload_type));
+            assert!(is_protocol_record(record_type, payload_type));
             assert!(!is_proven_echo(record_type, payload_type));
         }
 
@@ -4747,6 +5182,66 @@ mod tests {
         }
 
         #[test]
+        fn append_charges_only_the_increase_since_the_saved_response() {
+            let directory = TempDir::new().unwrap();
+            let first = r#"{"timestamp":"2026-01-01T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":50},"total_token_usage":{"input_tokens":150}}}}"#;
+            let boundary = r#"{"timestamp":"2026-01-01T00:00:01Z","type":"turn_context","payload":{"model":"gpt-test"}}"#;
+            let path = write_source(&directory, format!("{first}\n").as_bytes());
+            let input = file_input(&path);
+            let pending = CodexSessionReader
+                .visit_claimed_resumed(
+                    &input,
+                    &claim_for_path(&path),
+                    &fresh_snapshot(),
+                    &|| false,
+                    &mut SessionCollector::new("codex", "claimed-session"),
+                )
+                .unwrap();
+            assert!(
+                pending.resume.is_none(),
+                "the response can still replace the sample"
+            );
+            writeln!(
+                OpenOptions::new().append(true).open(&path).unwrap(),
+                "{boundary}"
+            )
+            .unwrap();
+            let visit = CodexSessionReader
+                .visit_claimed_resumed(
+                    &input,
+                    &claim_for_path(&path),
+                    &fresh_snapshot(),
+                    &|| false,
+                    &mut SessionCollector::new("codex", "claimed-session"),
+                )
+                .unwrap();
+            let snapshot = snapshot_from(visit.resume.unwrap());
+            let next = r#"{"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":160}}}}"#;
+            writeln!(
+                OpenOptions::new().append(true).open(&path).unwrap(),
+                "{next}"
+            )
+            .unwrap();
+            let mut collector = SessionCollector::new("codex", "claimed-session");
+            let visit = CodexSessionReader
+                .visit_claimed_resumed(
+                    &input,
+                    &claim_for_path(&path),
+                    &snapshot,
+                    &|| false,
+                    &mut collector,
+                )
+                .unwrap();
+            assert!(
+                visit.resume.is_none(),
+                "a later response can replace the delta"
+            );
+            let session = collector.into_session().unwrap();
+            assert_eq!(session.events.len(), 1);
+            assert_eq!(session.events[0].usage.input_tokens, 10);
+        }
+
+        #[test]
         fn resumed_requests_keep_the_explicit_custom_provider() {
             let directory = TempDir::new().unwrap();
             let prefix = concat!(
@@ -4791,7 +5286,7 @@ mod tests {
             assert_eq!(event.provider.as_deref(), Some("custom"));
             assert!(event.api.is_none());
             assert_eq!(event.thinking_mode.as_deref(), Some("high"));
-            assert_eq!(event.speed.as_deref(), Some("fast"));
+            assert_eq!(event.speed, None);
             let mut full = SessionCollector::new("codex", "claimed-session");
             CodexSessionReader.visit(&input, &mut full).unwrap();
             assert_eq!(session, full.into_session().unwrap());

@@ -78,13 +78,17 @@ impl SessionKey {
     /// Return the raw ID for provider queries. The desktop key still identifies
     /// the row and its dependent records.
     pub(crate) fn provider_session_id(&self) -> &str {
+        self.provider_id_for(&self.session_id)
+    }
+
+    /// Decode a desktop ID for this agent and environment, including a related session.
+    pub(crate) fn provider_id_for<'a>(&self, session_id: &'a str) -> &'a str {
         let prefix = match (self.environment_key.as_str(), self.agent.as_str()) {
             ("native", "opencode") => OPENCODE_DATABASE_KEY_PREFIX,
             ("native", "pi" | "codex") => FILE_STORE_KEY_PREFIX,
-            _ => return &self.session_id,
+            _ => return session_id,
         };
-        if let Some((scope, id)) = self
-            .session_id
+        if let Some((scope, id)) = session_id
             .strip_prefix(prefix)
             .and_then(|key| key.split_once(':'))
             && scope.len() == 64
@@ -93,7 +97,7 @@ impl SessionKey {
         {
             return id;
         }
-        &self.session_id
+        session_id
     }
 }
 

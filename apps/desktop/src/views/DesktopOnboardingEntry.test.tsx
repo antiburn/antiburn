@@ -29,7 +29,7 @@ const info: AppInfo = {
 function commands(
   cloudEnabled: boolean,
   initial: OnboardingState = "checks",
-  authEnabled = true,
+  cloudState: "offline" | "waiting" | "unavailable" = "offline",
 ) {
   let state = initial
   invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
@@ -49,7 +49,11 @@ function commands(
       case "hud_island_available":
         return false
       case "cloud_status":
-        return { ...emptyCloudSnapshot, authEnabled, status: authEnabled ? "offline" : "idle" }
+        return {
+          ...emptyCloudSnapshot,
+          authEnabled: cloudState !== "unavailable",
+          status: cloudState === "unavailable" ? "idle" : cloudState,
+        }
       case "get_agent_integrations":
         return []
       case "note_interaction":
@@ -91,40 +95,49 @@ it.each(["checks", "cloud", "cloudUnavailable"] as const)(
   },
 )
 
-it.each([true, false])(
-  "keeps the feature-enabled Cloud flow reachable with service configuration: %s",
-  async (configured) => {
-    commands(true, "checks", configured)
+it.each(["offline", "waiting", "unavailable"] as const)(
+  "finishes locally when Cloud setup is %s",
+  async (cloudState) => {
+    commands(true, "checks", cloudState)
     render(<DesktopOnboardingEntry />)
     const next = await screen.findByRole("button", { name: "Continue" })
     await waitFor(() => expect(next).toBeEnabled())
     fireEvent.click(next)
     fireEvent.click(await screen.findByRole("button", { name: "Set up Sync" }))
     expect(await screen.findByRole("main", { name: "Antiburn sync setup" })).toBeVisible()
-    if (configured) {
-      expect(
-        await screen.findByText(
-          "Cloud could not connect. Check your connection and try again.",
-        ),
-      ).toBeVisible()
-      expect(screen.getByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
+    if (cloudState !== "unavailable") {
+      if (cloudState === "waiting") {
+        expect(await screen.findByRole("button", { name: "Cancel sign-in" })).toBeVisible()
+      } else {
+        expect(
+          await screen.findByRole("heading", { name: "Cannot connect to Antiburn" }),
+        ).toBeVisible()
+        expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled()
+      }
+      expect(screen.queryByRole("button", { name: "Continue locally" })).not.toBeInTheDocument()
+      expect(screen.queryByRole("button", { name: "Done" })).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole("button", { name: "Back" }))
+      fireEvent.click(await screen.findByRole("button", { name: "Use locally for now" }))
+      expect(invoke.mock.calls.some(([command]) => command === "cloud_cancel")).toBe(false)
+      expect(invoke).toHaveBeenCalledWith("note_interaction", {
+        interaction: { kind: "onboardingActionTaken", screen: "cloud", action: "use_locally" },
+      })
     } else {
       expect(
-        await screen.findByRole("heading", { name: "Session sync is coming soon" }),
+        await screen.findByRole("heading", { name: "Sign-in is unavailable" }),
       ).toBeVisible()
       await waitFor(() =>
         expect(screen.getByRole("button", { name: "Learn more" })).toBeEnabled(),
       )
+      fireEvent.click(screen.getByRole("button", { name: "Done" }))
     }
-    fireEvent.click(
-      screen.getByRole("button", { name: configured ? "Continue locally" : "Done" }),
-    )
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith("set_onboarding_state", {
         state: "completed",
         generation: rendererGeneration,
       }),
     )
+    expect(await screen.findByRole("status")).toHaveTextContent("Opening Sessions")
   },
 )
 

@@ -3,6 +3,7 @@ import { useRef, useState } from "react"
 import { CloudAccountAvatar } from "../../components/CloudAccountAvatar"
 import { PushButton } from "../../components/ui/PushButton"
 import { cloudFolderSyncBinding } from "../../lib/cloudFolderSync"
+import { CloudAccountCheckButton } from "../../onboarding/CloudAccountCheckButton"
 import {
   CloudFolderSyncHost,
   type FolderSyncSettingsAccount,
@@ -10,6 +11,7 @@ import {
 } from "../../onboarding/CloudFolderSyncHost"
 import {
   cloudGithubSignInLabel,
+  cloudOfflineTitle,
   cloudStatusMessage,
   type CloudSession,
   type CloudViewSnapshot,
@@ -35,11 +37,11 @@ function CloudDashboardShortcut({ open }: { open: () => Promise<void> }) {
             .finally(() => setOpening(false))
         }}
       >
-        Open Cloud dashboard <ArrowUpRight size={13} aria-hidden />
+        Open dashboard <ArrowUpRight size={13} aria-hidden />
       </button>
       {failed && (
         <p className="basis-full text-system-red-text" role="alert">
-          Could not open the Cloud dashboard. Try again.
+          Could not open the dashboard. Try again.
         </p>
       )}
     </>
@@ -139,30 +141,34 @@ export function CloudAccount({
   session: CloudSession
   value: CloudViewSnapshot
 }) {
-  const { cloud, accountBusy, accountLoading, accountReadFailed } = value
+  const { cloud, folderEditorBinding, accountBusy, accountLoading, accountReadFailed } = value
   const binding = cloudFolderSyncBinding(cloud)
   const folderSync = session.folderSyncPort
   const accessUpdateWaiting = cloud.accessUpdate === "waiting"
   const waitingForBrowser = ["opening", "waiting"].includes(cloud.status)
   const checkingSignIn = cloud.status === "returned"
-  const checkingAccount = accountLoading && !cloud.identity && !waitingForBrowser
   const readFailed = accountReadFailed && !waitingForBrowser
   const signedIn = cloud.status === "signed_in"
+  const offline = cloud.status === "offline"
+  const checkingAccount = accountLoading && !cloud.identity && !waitingForBrowser && !offline
+  const accountHeadline = useRef<HTMLParagraphElement>(null)
   const needsSignOut =
-    !!cloud.identity || ["reauth_required", "credential_failed"].includes(cloud.status)
+    !!cloud.identity ||
+    !!cloud.reconnecting ||
+    ["reauth_required", "credential_failed"].includes(cloud.status)
   const accountMessage = readFailed
-    ? "Could not check Cloud sign-in."
+    ? "Could not check sign-in."
     : (value.error ??
       (waitingForBrowser
         ? cloudStatusMessage("waiting")
         : !["idle", "signed_in", "signed_out"].includes(cloud.status)
-          ? cloudStatusMessage(cloud.status)
+          ? cloudStatusMessage(cloud.status, cloud.reconnecting)
           : null))
 
   if (!value.loaded)
     return (
       <div role="status" aria-busy="true" className="flex items-center gap-3 px-4 py-3">
-        <span className="sr-only">Loading Cloud settings</span>
+        <span className="sr-only">Loading sync settings</span>
         <span className="h-10 w-10 rounded-full bg-surface-secondary" aria-hidden />
         <span className="h-4 w-32 rounded-control bg-surface-secondary" aria-hidden />
       </div>
@@ -178,16 +184,20 @@ export function CloudAccount({
           <p
             className="type-headline text-label wrap-anywhere"
             role={checkingAccount ? "status" : undefined}
+            ref={accountHeadline}
+            tabIndex={-1}
           >
             {checkingAccount
-              ? "Checking Cloud sign-in…"
-              : cloud.identity
-                ? `Signed in as ${cloud.identity.login}`
-                : readFailed
-                  ? "Cloud account"
-                  : cloud.authEnabled
-                    ? "Not signed in"
-                    : "Antiburn Cloud is coming soon"}
+              ? "Checking sign-in…"
+              : offline
+                ? cloudOfflineTitle(cloud.reconnecting)
+                : cloud.identity
+                  ? `Signed in as ${cloud.identity.login}`
+                  : readFailed
+                    ? "Antiburn account"
+                    : cloud.authEnabled
+                      ? "Not signed in"
+                      : "Sign-in is unavailable"}
           </p>
           {workspaces?.workspaceCount != null && (
             <p className="type-footnote text-label-secondary" aria-live="polite">
@@ -209,16 +219,15 @@ export function CloudAccount({
             </p>
           )}
         </div>
-        {(readFailed || checkingAccount) && (
-          <PushButton
-            className="shrink-0"
-            disabled={accountLoading}
-            onClick={() => void session.load()}
-          >
-            Check again
-          </PushButton>
+        {(readFailed || checkingAccount || offline) && (
+          <CloudAccountCheckButton
+            session={session}
+            className="ui-push-button shrink-0 whitespace-nowrap"
+            disabled={accountLoading || accountBusy}
+            focusAfter={accountHeadline}
+          />
         )}
-        {!checkingAccount && !readFailed && !cloud.authEnabled && !needsSignOut && (
+        {!checkingAccount && !readFailed && !offline && !cloud.authEnabled && !needsSignOut && (
           <button
             className="inline-flex min-h-10 shrink-0 items-center gap-1 rounded-control type-callout text-label-secondary hover:text-label disabled:opacity-50"
             disabled={accountBusy}
@@ -230,6 +239,7 @@ export function CloudAccount({
         {!checkingAccount &&
           cloud.authEnabled &&
           !readFailed &&
+          !offline &&
           !cloud.identity &&
           !accessUpdateWaiting &&
           !checkingSignIn && (
@@ -265,37 +275,7 @@ export function CloudAccount({
   )
   return (
     <>
-      {binding && folderSync ? (
-        <CloudFolderSyncHost
-          key={JSON.stringify(binding)}
-          port={folderSync}
-          binding={binding}
-          renderAccount={renderAccount}
-          deviceRecovery={
-            (accessUpdateWaiting || cloud.accessUpdateAvailable) && (
-              <PushButton
-                disabled={accountBusy}
-                onClick={() =>
-                  void (accessUpdateWaiting ? session.cancel() : session.begin("required"))
-                }
-              >
-                {accessUpdateWaiting ? "Cancel access update" : "Update device access"}
-              </PushButton>
-            )
-          }
-          wrapEditor={(editor, loading) => (
-            <SettingsRow
-              searchId="cloudFolders"
-              label={loading === undefined ? <span aria-hidden /> : undefined}
-              aria-busy={loading}
-              className="border-t border-separator"
-            >
-              {editor}
-            </SettingsRow>
-          )}
-          settingsControls={CloudFolderPauseControl}
-        />
-      ) : (
+      {(!binding || !folderSync) && (
         <>
           {signedIn ? (
             renderAccount()
@@ -310,22 +290,61 @@ export function CloudAccount({
             description={
               signedIn
                 ? accountLoading
-                  ? "Checking Cloud workspace access…"
+                  ? "Checking workspace access…"
                   : binding
-                    ? "Cloud folder setup is unavailable."
-                    : "Could not verify your Cloud workspaces."
-                : cloud.authEnabled
-                  ? "Sign in to manage Cloud folders."
-                  : "Uploads are unavailable on this device."
+                    ? "Folder sync setup is unavailable."
+                    : "Could not verify your workspaces."
+                : offline
+                  ? "Folder sync is unavailable."
+                  : cloud.authEnabled
+                    ? "Sign in to choose folders to sync."
+                    : "Uploads are unavailable on this device."
             }
           >
             {signedIn && !readFailed && (
-              <PushButton disabled={accountLoading} onClick={() => void session.load()}>
-                Check again
-              </PushButton>
+              <CloudAccountCheckButton
+                session={session}
+                className="ui-push-button whitespace-nowrap"
+                disabled={accountLoading || accountBusy}
+                focusAfter={accountHeadline}
+              />
             )}
           </SettingsRow>
         </>
+      )}
+      {folderEditorBinding && folderSync && (
+        <div hidden={!binding} className={binding ? "contents" : undefined}>
+          <CloudFolderSyncHost
+            key={JSON.stringify(folderEditorBinding)}
+            port={folderSync}
+            binding={folderEditorBinding}
+            active={binding !== null}
+            renderAccount={(workspaces) => (binding ? renderAccount(workspaces) : null)}
+            deviceRecovery={
+              (accessUpdateWaiting || cloud.accessUpdateAvailable) && (
+                <PushButton
+                  disabled={accountBusy}
+                  onClick={() =>
+                    void (accessUpdateWaiting ? session.cancel() : session.begin("required"))
+                  }
+                >
+                  {accessUpdateWaiting ? "Cancel access update" : "Update device access"}
+                </PushButton>
+              )
+            }
+            wrapEditor={(editor, loading) => (
+              <SettingsRow
+                searchId="cloudFolders"
+                label={loading === undefined ? <span aria-hidden /> : undefined}
+                aria-busy={loading}
+                className="border-t border-separator"
+              >
+                {editor}
+              </SettingsRow>
+            )}
+            settingsControls={CloudFolderPauseControl}
+          />
+        </div>
       )}
     </>
   )

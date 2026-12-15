@@ -1,31 +1,64 @@
-# antiburn v1 support
+# Antiburn support
 
-What this version of antiburn actually supports, and what it stores. Anything not
-listed here is not claimed — a cell that is absent means "not supported", not
-"probably works".
+The open-source Antiburn desktop app and [CLI](cli-installation.md) let you
+search and analyze coding-agent sessions on your computer without an account.
+Antiburn also operates optional personal and team cloud workspaces as a
+commercial service.
+
+Check [platform support](#platforms), [agent support](#agents), and
+[known check limits](#why-a-burn-check-has-no-result). See
+[local storage](#what-antiburn-stores) and [network activity](#network)
+for what Antiburn keeps and sends. To report a problem, see
+[Support](../SUPPORT.md).
+
+## Workspace sync
+
+On macOS, Windows, or Linux, open **Settings > Sessions** and sign in with GitHub.
+Approve the device in your browser. To upload sessions, choose **Personal**
+or a team workspace for each folder, review its subfolders, and confirm
+your choices. Installing, upgrading, signing in, and joining a team do not
+approve folders.
+
+**Approval uploads full matching sessions.** This includes sessions active
+in the 30 days before approval and sessions with new activity after approval.
+An upload can include older messages, private thinking, secrets, and file
+text from outside the folder. Linked worktrees and other checkouts with
+the same verified Git fetch origin can match. Two workspaces can receive
+the same session. See [folder selection and sync scope](cloud/onboarding.md#choose-folders).
+
+Pause uploads or change approvals in **Settings > Sessions**. Changing a
+destination does not move or delete earlier uploads.
+
+Keep the desktop app open to [search a workspace with the CLI](../apps/cli/README.md#list-search-and-read-cloud-sessions).
+You can read sessions you have access to without uploading your own.
 
 ## Platforms
 
-| Platform                                                                 | v1 support                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| macOS 13 or later (Apple silicon and Intel)                              | Supported                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| macOS 12 or earlier                                                      | Not supported; the bundle declares macOS 13 as its minimum                                                                                                                                                                                                                                                                                                                                                                                 |
-| Windows 11 (x86-64 and ARM64)                                            | Supported                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| Windows 10                                                               | Not tested; no support claimed                                                                                                                                                                                                                                                                                                                                                                                                             |
-| Linux, mainstream x86-64 and ARM64 (aarch64) desktops with a system tray | Supported; it runs on the X11 backend there — through XWayland on a Wayland session — because it places its own popover and notification windows; a session-wide `GDK_BACKEND` that only restates the Wayland default (plain `wayland`, or a wayland-first list naming `x11`) is overridden for antiburn alone, `ANTIBURN_GDK_BACKEND` forces a backend explicitly, and a session with no X server leaves that placement to the compositor |
-| Linux without a system tray (or an AppIndicator host)                    | Not supported — antiburn is a tray application                                                                                                                                                                                                                                                                                                                                                                                             |
-| Mobile                                                                   | Out of scope                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Desktop platform | Local analysis | Sign-in | Folder sync and CLI workspace reads |
+| --- | --- | --- | --- |
+| macOS 13 or later, Apple silicon and Intel | Yes | Yes | Yes |
+| Windows 11, x86-64 and ARM64 | Yes | Yes | Yes |
+| Linux, x86-64 and ARM64 with a system tray or AppIndicator host | Yes | Yes | Yes |
+
+Antiburn does not support macOS 12 or earlier, Linux without a tray host,
+or mobile devices. We have not tested Windows 10.
+
+On Linux, Antiburn uses X11 or XWayland to position the popover and
+notifications. It overrides `GDK_BACKEND` for Antiburn alone when the
+value is `wayland` or a Wayland-first list that includes `x11`. Use
+`ANTIBURN_GDK_BACKEND` to select a backend. Without an X server, the
+compositor positions the windows.
 
 ## Installation and updates
 
 On macOS 13 or later, install the native Apple silicon or Intel package with
-the owned Homebrew tap:
+the Antiburn Homebrew tap:
 
 ```sh
 brew install --cask antiburn/tap/antiburn
 ```
 
-If a manual or curl installation already exists, quit antiburn and move only
+If a manual or curl installation already exists, quit Antiburn and move only
 `/Applications/antiburn.app` to the Trash first. Keep the local data folder.
 Homebrew then installs the same app identity and uses the existing settings
 and history. Use Homebrew or the in-app updater for that installation; do not
@@ -35,7 +68,7 @@ The macOS/Linux shell installer and Windows PowerShell installer remain
 available in the [README](../README.md#install). Manual packages are available
 from the [desktop releases](https://github.com/antiburn/antiburn/releases).
 
-antiburn can update itself. The cask declares `auto_updates true`. Homebrew's
+Antiburn can update itself. The cask declares `auto_updates true`. Homebrew's
 upgrade behavior can depend on its version and settings. Request a Homebrew
 update explicitly:
 
@@ -74,9 +107,9 @@ retain its own permission and historical login-item records after removal.
 
 ## Agents
 
-antiburn reads existing session data from supported local stores and registered
+Antiburn reads existing session data from supported local stores and registered
 OpenCode services.
-Plan limits are separate: antiburn can ask a provider for those figures as
+Antiburn can ask a provider for plan limits separately as
 described in [Network](#network).
 
 | Agent          | Discovery                | Detailed session analysis             | Burn Check               | WSL           | Notes                                                                                                                                                                                                                                                       |
@@ -193,51 +226,47 @@ See the
 privacy, and exact unavailable cases.
 
 **Session analysis** — the timeline, activity segments, context, token, and cost views — need a
-transcript format antiburn understands in detail. Where it has only a generic parse,
+transcript format Antiburn understands in detail. Where it has only a generic parse,
 the session is still listed and the analysis view says so rather than showing an
 empty chart that looks like an idle session.
 
 ## Cost estimates
 
-Costs are computed on this device from the latest valid models.dev snapshot, against
-the tokens a transcript recorded. They are **API-equivalent estimates**, not a bill:
+Antiburn calculates **API-equivalent estimates** on this device. See the
+[rates and calculation examples](pricing.md). These estimates are not a bill:
 
 - prices refresh at startup and hourly while the app runs; the snapshot date is
   shown in Settings → About;
 - a model uses its creator's price; when the creator no longer lists it, as with a
   retired model, it uses the price its resellers agree on: all of them, or more
   than half and at least three, where prices within 5% count as the same;
-- a model with no price in the catalog produces no figure rather than a wrong zero,
-  and the provider's total is then labelled as a floor;
-- work done on another machine is not counted, because antiburn cannot see it.
+- session estimates use bundled rates offline and a comparison rate for unknown
+  model names. Provider totals exclude unknown prices and show a floor;
+- local estimates cover sessions indexed on this computer. Use the
+  [CLI cost report](../apps/cli/README.md#report-cloud-costs) for a workspace.
 
-Provider Usage shows what was _spent_ on this machine. It never shows a percentage,
-an allowance, a remaining balance, or a reset time: a transcript records spend, and a
-denominator would have to be invented.
+Provider Usage estimates spend on this computer. A transcript alone cannot
+show how much of your plan remains. Antiburn asks the provider for the
+percentage of your five-hour or weekly allowance used and its reset time.
 
-**Plan limits are a separate thing, from a separate place.** antiburn asks each
-provider directly and shows the figures that provider stated — a percentage of a
-five-hour or weekly allowance, and when it resets. Those are the provider's numbers,
-not ours:
-
-- when the popover opens, antiburn shows its last successful reading immediately
+- When the popover opens, Antiburn shows its last successful reading immediately
   and asks for a current reading in the background;
-- the current response replaces the saved reading. If antiburn has no saved reading,
+- the current response replaces the saved reading. If Antiburn has no saved reading,
   the limits section stays absent until the first response arrives;
-- every reading shows when antiburn received it. A reading older than an hour is
+- every reading shows when Antiburn received it. A reading older than an hour is
   marked as stale rather than ageing quietly on screen;
 - a figure the provider did not state is shown as unknown, never as zero;
 - the limits appear above the spend estimates and never replace them. See
   [Network](#network) for the connections and the switch that controls them.
 
 Session cards can also show an estimated cumulative share of a provider allowance
-across recorded five-hour or weekly periods. antiburn distributes each provider
+across recorded five-hour or weekly periods. Antiburn distributes each provider
 percentage over matching local session work, so this is an estimate and can exceed
 100%. A partial coverage label means the estimate can omit usage or use incomplete
 account or provider-history evidence. This session estimate remains after a provider
 reset. The provider meter still shows only the current allowance period.
 
-For Codex, antiburn can also read the rate-limit metadata already recorded in the
+For Codex, Antiburn can also read the rate-limit metadata already recorded in the
 rollout files of indexed sessions. A directly or singly attributed account can
 therefore have meter history from before this app was installed. This
 bounded, resumable local read looks only at each rollout file's `token_count` rate-
@@ -246,191 +275,182 @@ reading older than the provider usage retention period is never imported. An acc
 that resolves to more than one Codex login on this machine is skipped, the same as
 for a live reading.
 
-## What antiburn stores
+## What Antiburn stores
 
-antiburn keeps its own local data under the application's data directory. Settings →
-About shows the exact path. It may retain the session content and derived data it
-needs to provide visibility and analysis, including messages, tool activity, file
-content recorded in a transcript, session identity and locations, counts, durations,
-token totals, activity distributions, cost estimates, skill details, derived session
-evidence — bounded facts about which models, tools, skills, and MCP servers a
-session used, and any limits it recorded hitting, never the transcript's
-text — session relations, the last successful plan-limit reading, and timestamped
-provider usage readings for an opaque account key. Provider usage readings follow
-their own retention policy. New installs keep provider usage readings indefinitely.
-Upgraded installs preserve the provider usage period derived from their previous
+Open **Settings > About** to find the local data folder. Antiburn can store:
+
+- Session identifiers, locations, links between sessions, messages, tool
+  activity, and file content recorded in transcripts.
+- Counts, durations, token totals, activity distributions, cost estimates,
+  and skill details.
+- A limited set of facts about models, tools, skills, MCP servers, and limits
+  a session reached. These facts exclude transcript text.
+- The last successful plan-limit reading and timestamped provider usage
+  readings under an opaque account key.
+
+**Provider usage has a separate retention period.** New installations keep
+readings indefinitely. Upgrades preserve the period based on your previous
 session retention setting. Clearing local data removes the readings.
-antiburn retains compact per-session allowance estimates while their sessions
-remain, even after the raw provider readings expire. This data stays on the
-device and is never uploaded.
+Antiburn keeps compact allowance estimates with each session even after
+the raw readings expire. It never uploads these per-session estimates.
 
-The coding agents' source transcripts remain their files. antiburn may copy data from
+The coding agents' source transcripts remain their files. Antiburn may copy data from
 them into its own local store, but it never modifies or deletes the source files.
 
 **Desktop keeps 30 days of sessions.** On launch and once a day while it runs,
-antiburn removes its saved sessions and analysis more than 30 days past their
+Antiburn removes its saved sessions and analysis more than 30 days past their
 last activity. This starts on the first launch after updating. If the original
 transcript is already gone, this can remove the only saved history of a session.
-Settings → Sessions explains the local limit and links to the
-[Antiburn Cloud waitlist](https://antiburn.com/cloud/) for planned unlimited session history.
+**Settings > Sessions** explains the local limit. Changing a folder's
+workspace does not move or delete sessions you already uploaded.
 
 **The local store gives unused space back.** Removed data leaves free space inside the
-database file. About 10 minutes after launch, and then once a day, antiburn compacts
+database file. About 10 minutes after launch, and then once a day, Antiburn compacts
 the file when at least 256 MB and a quarter of it is free. It also tries to empty the
 database's write log; if an open read blocks this, the next run tries again. A large
 write or a long read can make the write log grow for a time; after each reset, SQLite
 trims it back to 64 MB or less. Compaction pauses local writes for a few seconds on a
 large store.
 
-**Discovery and the checks report share one current window.** Every recurring pass —
-launch, the periodic tick, a watcher burst, a settings change, an explicit rescan —
-discovers sessions last active within 30 days, the same window the checks report
-covers, so the number of sessions a pass reads always equals the number the report
-checks. Settings → Sessions › Show the last changes a shorter display window on top
-of that; it does not change what is indexed.
+**Discovery and the checks report cover the same 30 days.** Each scan reads
+as many sessions as the report checks. This applies at launch, on a schedule,
+after file or settings changes, and when you rescan. **Settings > Sessions >
+Show the last** shortens the display period without changing the index.
 
-**Deletion.** antiburn removes only records it created itself. It cannot and will not
-delete a coding agent's own transcript — that is the agent's file, and removing a
-conversation belongs in the agent's own interface.
+**Deletion.** Clearing the local index leaves the coding agent's original
+transcripts intact. Use the agent's own interface to delete a conversation.
 
-**Folder permissions (macOS).** macOS guards Documents, Desktop, and Downloads behind
-your explicit consent. antiburn never reads one of them until you have allowed it: a
-repository recorded in a guarded folder is skipped, and antiburn tells you it was
-skipped rather than asking the system for access on its own. The permission dialog you
-see is one antiburn asked for because you pressed a button, and what it wants is
-narrow — the git repositories your coding agents worked in, read for their names and
-locations. If you decline, the folder is simply left alone; you can change your mind
-in the Sessions step settings, or revoke access in System Settings, and antiburn will notice
-the next time it looks.
+**Folder permissions on macOS.** Antiburn skips repositories in Documents,
+Desktop, or Downloads until you allow access. To let Antiburn read repository
+names and locations, open **Settings > Sessions** and resolve folder access.
+You can revoke access in System Settings. Allowing filesystem access does
+not approve uploads.
+
+## Why a Burn Check has no result
+
+Built-in checks use the evidence saved for each session. Open a session to
+see which checks ran. Incomplete records can support a finding without
+proving a pass. Check the reason shown for each unassessed check.
+
+Installed checks use new activity after activation. Loading a definition
+does not run it against older sessions. Check **Settings → Checks →
+Model-based checks** for the selected connection and **Run checks**.
+Open the installed check to see whether it needs more activity.
+`antiburn checks SESSION_ID` reads one session. It does not start a check
+or scan your history.
 
 ## Network
 
-**Model-based checks** can send an authored YAML check's selected tool results,
-arguments, and available user-slot text to the selected System One connection.
-In **Settings → Checks → Model-based checks**, turn **Run checks** off during
-setup. Choose **Add connection**, select Jev, Ollama, Cloudflare, or Custom, enter
-its fields, and select **Add connection** in the dialog. The first connection
-becomes selected without enabling checks. Choose **Use** for another saved
-connection, then enable **Run checks** when ready. **Edit** and **Save** update a
-connection without selecting another one. **Remove** can delete any connection;
-removing the selected connection turns checks off and clears selection. Saved
-results and usage remain. **Test connection** in the dialog is optional, sends synthetic input,
-and can incur provider charges. Ollama requires an endpoint that supports System
-One. Compatible models and output capabilities are required; an arbitrary chat
-endpoint is not supported. Custom supports direct System One and
+### Workspace uploads and searches
+
+[Workspace sync](#workspace-sync) requires folder approval. When the desktop
+app connects to a workspace, CLI searches can send your query to Antiburn
+even without upload approval. Use `antiburn search "example migration" --source local`
+to keep the query on this computer.
+
+### Model-based checks
+
+Each YAML check selects what it sends to your System One connection. Requests
+can include public messages, tool arguments and results, response-cycle or
+session facts, current instruction text, and skill descriptions. Selected
+text can include private data. Requests exclude private thinking. Provider
+charges can apply.
+
+1. In **Settings > Checks > Model-based checks**, turn **Run checks** off
+   during setup.
+2. Choose **Add connection**, then Jev, Ollama, Cloudflare, or Custom.
+   Fill in the fields and select **Add connection** in the dialog.
+3. Antiburn selects the first saved connection without enabling checks.
+   Choose **Use** to switch connections. Turn on **Run checks** when ready.
+
+**Edit** and **Save** update a connection without changing your selection.
+You can **Remove** any connection. Removing the selected connection turns
+checks off and clears the selection. Saved results and usage remain.
+**Test connection** is optional. It sends synthetic input and can incur charges.
+
+Ollama requires an endpoint that supports System One. A chat endpoint alone
+does not guarantee compatible models and output capabilities.
+Custom supports direct System One and
 Cloudflare-envelope responses, but unknown limits block execution.
 The app manages supported limits without manual overrides. See
 [decision connections](burn-check/authoring.md#decision-connections) for the
-provider-specific fields and limits. The selected Settings connection owns
-routing; decision-level YAML `model` is rejected as an unknown field.
+provider-specific fields and limits. Antiburn uses the connection you select
+in Settings. It rejects `model` as an unknown field in a YAML decision.
+
 Local status checks send no model request. They still require **Run checks** to
 be on and a configured connection to be selected. The connection's credential
 and authentication rules, and the source and runtime requirements, still apply.
+
 With **Run checks** off, the app still reads and parses bounded local YAML
 definitions and watches their directories, including at cold startup. This
 supplies names, diagnostics, paused cards, and file counts. It does not restore provider
 configuration, discover model capabilities, catch up session sources, or run
 assessments.
 Partial history and fields are identified; missing images are not analyzed.
-Provider usage charges can apply. See
-[Burn Checks](burn-check/README.md) and the [privacy policy](privacy-policy.md).
+See [Burn Checks](burn-check/README.md) and the [privacy policy](privacy-policy.md#model-based-checks).
 
-antiburn needs no account or backend for its main work. The connections it makes
-beyond analytics and updates are yours, not ours: reading
-a provider's own figures with your own credentials is traffic between this machine
-and a provider you already use. antiburn also downloads a public model-price catalog
+### Prices and updates
+
+Antiburn downloads a public model-price catalog
 from models.dev at startup and hourly while it runs. That request sends no session
-data or credentials, and the last valid copy stays on this machine. The application's
-own connection to a service of
-ours are analytics and the updater. The updater asks GitHub Releases whether a newer
-version exists. When automatic updates are enabled, it downloads and installs the
-signed bundle and restarts antiburn. The app never depends on either connection.
+data or credentials. The app uses bundled prices when no saved catalog is available.
+
+The updater asks GitHub Releases whether a newer version exists.
 
 - The check sends nothing about you, your machine, or your sessions.
 - It runs on a schedule only while "Install updates automatically" is on, and can
   always be run by hand from Settings → About.
-- An automatic update downloads, verifies, and installs the new version. antiburn
+- An automatic update downloads, verifies, and installs the new version. Antiburn
   restarts as soon as installation succeeds.
 - An install verifies the downloaded bundle against the public key in the app before
   it changes the installed application.
 - Development builds carry no updater at all.
 - Linux AppImage releases update in the app. Debian packages remain install-only
   and require the next package to be installed manually.
-- **Anonymised product analytics** are the one thing antiburn reports to us.
-  Official release builds start with it on, including during the first run. The switch
-  is in Settings → Privacy. The event schema has thirty-three fields and
-  no others: the constant `desktop`; a random per-message id used to discard
-  duplicate deliveries; a random installation identifier that persists across
-  restarts and upgrades without scheduled replacement;
-  a random analytics-session identifier; a random ID for events from one visible
-  session detail visit; coarse context about the selected session, including
-  the agent, environment, activity, kind, entry route, recency range, and combined
-  check badge category; the event name; the time it happened and the time it was delivered; the
-  processor architecture; a count rounded into a range where the event has one;
-  a short label naming a surface, Settings pane, provider, setting, agent
-  category, or failure category, never work content or an entered value; a
-  second fixed label where needed; whether a visible state followed a user or
-  automatic exposure, or whether a Burn Check watch started passively or from
-  an action; a coarse five-hour usage
-  band; the reset response shape; eligibility, experiment membership, experiment
-  arm, and availability states; an allowlisted ineligibility reason; a reset-count
-  bucket; whether a next-reset date was present; a learned session-limit
-  factor's plan mapped to a fixed list; that factor's dollars-per-percent value
-  reduced to a coarse band; how far that factor's estimate and the provider's
-  own meter disagree, also reduced to a coarse band; for one finished usage
-  window, whether a dollars-only estimate landed above or below the meter and
-  by how much, how much of the meter's rise no local session could explain,
-  and whether a reading covered the window's end, each reduced to a coarse
-  band; a nested hourly summary of
-  fixed bands and coverage for antiburn's own shell CPU, memory, process I/O,
-  database size, and database-log size; up to 16 sanitized unknown transcript
-  record type names, each checked against a fixed character set and length,
-  with a rejected name replaced by a fixed placeholder instead of being sent;
-  the app version; and the operating system. The payload has no
-  field able to carry anything else. The analytics-session identifier changes
-  after 30 minutes without a user-oriented analytics event, when the app restarts,
-  or when a new installation identifier is created.
-  Its generator is memory-only, but each queued event stores the value on disk
-  until that event is sent or removed. Background events do not extend its
-  inactivity timeout. A background-only session has no inactivity timeout; its ID
-  changes with the first user-oriented event or another reset.
-  It does not measure a user visit or time spent. Because each event is
-  timestamped and the installation identifier persists, the events
-  do show roughly when events were captured and can group an installation's
-  activity over months or years; they do not show
-  the content or identity of what the app was used on. Resource ranges can
-  reveal coarse app work intensity and local data volume.
-  [analytics.md](analytics.md) is the complete account: every field,
-  the full event catalog, and how to verify all of it yourself.
-  Never sent: session content, transcripts, prompts, titles, file paths, repository or
-  branch names, token counts, costs, or credentials. Switching it off deletes
-  the identifier and anything still queued. The endpoint also stores the request
-  IP address and user-agent. Raw events are retained until the operator deletes
-  them. Default source and development builds exclude the analytics client.
-- There is **no third-party analytics, telemetry, or crash-reporting SDK** in this
-  application. The channel above is first-party and is the only one.
 
-**One setting makes antiburn go online as you.** Settings → Usage has a switch,
-on by default once first-run setup is complete, that lets antiburn ask each
-provider directly for your current plan usage every five minutes in the
-background, and more often while a usage surface is visible. It uses the
-credential your coding tool already keeps on this machine (for example, the
-Claude CLI's own OAuth credential, or the Codex CLI's own). It runs by default
-because this is your own traffic: your usage, from a provider you already use,
-with a credential you already hold, over your own connection — no antiburn
-server sees the request or the response. Where your coding tool has already
-saved the same figures on this machine, antiburn reads that copy first and
-skips the request when the copy is recent enough: Claude Code keeps the last
-reading it fetched in its own config file, and the Codex CLI records the
-account's limits in each session log. When a provider's endpoint cannot be
-reached directly, antiburn falls back to asking your coding tool's own local
-process the same question, over its own protocol, or to the reading the tool
-saved most recently, rather than leaving the reading blank. Turn the switch off
-if you want none of this — no background traffic at all, whatever the reason —
-and antiburn stops asking, reads no credential or saved reading, and has no
-plan limits to show.
+### Product analytics
 
-**Notifications are local.** antiburn shows them in its own small notification
+Official releases start with analytics on, including during setup. Analytics
+and workspace sync have separate controls. Default source and development
+builds exclude the analytics client. Antiburn uses only first-party analytics
+and no third-party analytics, telemetry, or crash-reporting SDK.
+
+Turn analytics off in **Settings > Privacy** to delete the local installation
+identifier and unsent events. This does not delete events already received.
+The analytics endpoint stores the request IP address and user-agent with
+each raw event until the operator deletes it. See the [privacy policy](privacy-policy.md#retention)
+for deletion requests.
+
+The [event schema](analytics.md#exactly-what-the-event-schema-can-carry) has
+thirty-three fields. Events describe feature use, failures, session categories,
+provider limits, and resource use. They can include up to 16 sanitized names
+of unknown transcript record types. They exclude session content, transcripts,
+prompts, titles, file paths, repository and branch names, token counts, costs,
+and credentials.
+
+Timestamps and a persistent random installation identifier can link activity
+over months or years. Resource ranges can reveal roughly how much work the
+app does and how much local data it holds. See [analytics details](privacy-policy.md#analytics-we-collect)
+for identifier lifetimes and [the event catalog](analytics.md#the-event-catalog)
+for what each event records.
+
+### Provider usage
+
+After setup, Antiburn checks plan usage every five
+minutes by default and more often while you view usage. It uses a recent
+reading from Claude Code's config or a Codex session log when available.
+Otherwise, Antiburn contacts the provider directly with your coding tool's
+saved credential. The request and response do not pass through Antiburn's
+servers. If the provider is unreachable, Antiburn can ask the local coding
+tool or show its last saved reading.
+
+Turn off provider usage in **Settings > Usage** to stop these requests and
+hide plan limits. This stops credential and saved reading lookups for plan
+limits. It does not pause workspace sync or change analytics settings.
+
+### Notifications
+
+**Notifications are local.** Antiburn shows them in its own small notification
 window. It notifies you before an automatic update, when free disk space drops
 below your threshold on macOS, and when usage reaches a milestone. You can
 send a test notification from Settings.
@@ -441,27 +461,30 @@ offers every 5% step, plus select-all and clear-all controls. Every successful
 live reading checks for a crossing, and the hidden background monitor checks
 at most every five minutes.
 When usage jumps between readings, the notification names both the crossed
-milestone and the provider's current percentage. antiburn constructs each
+milestone and the provider's current percentage. Antiburn constructs each
 notification on this machine, and nothing about it leaves the machine. The test
 notification ignores the master switch because it follows a direct action.
 
 **Notifications respect Focus and Do Not Disturb.** Immediately before an
-automated notification appears, antiburn asks your operating system whether
+automated notification appears, Antiburn asks your operating system whether
 interruptions are welcome — Focus and Do Not Disturb on macOS, fullscreen and
 presentation states on Windows, Do Not Disturb on GNOME and KDE Plasma. A
 suppressed notification is dropped, not saved: turning Focus off never releases
 a backlog of stale alerts. The test button still works during Focus, because
-you pressed it. On macOS this needs your permission once — antiburn asks after
+you pressed it. On macOS this needs your permission once. Antiburn asks after
 setup, reads only whether Focus is on, and nothing about it leaves this Mac; if
-you decline, notifications simply stop yielding to Focus. If antiburn is in a
-Focus's Allowed Apps list, macOS lets its notifications through, and antiburn
-follows that answer. When the system cannot say either way, antiburn delivers
+you decline, notifications simply stop yielding to Focus. If Antiburn is in a
+Focus's Allowed Apps list, macOS lets its notifications through, and Antiburn
+follows that answer. When the system cannot say either way, Antiburn delivers
 rather than staying silent.
 
 ## Reporting a gap
 
-If an agent on this list is not discovered on a supported platform, that is a bug —
-please open an issue with the agent, its version, your platform, and where its
-session files live. Not sure it is a bug? Ask in the
-[antiburn Slack](https://antiburn.com/slack) first. Security issues go to the
-private channel in [`SECURITY.md`](../SECURITY.md) instead.
+If Antiburn cannot find a supported agent on a supported platform,
+[report a bug](../SUPPORT.md). Include the agent, its version, your platform,
+and a made-up path that shows the session folder layout. Do not share real
+paths, transcripts, or credentials. If you are unsure whether it is a bug,
+ask in [Antiburn Slack](https://antiburn.com/slack).
+
+[Report security problems privately](../SECURITY.md). Do not post them in
+Slack or public issues.

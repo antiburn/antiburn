@@ -16,7 +16,35 @@ establish recorded CWD provenance. Existing retained records gain provenance
 when the session is read again. Cloud upload support is tracked separately in
 [the desktop contract](cloud/desktop-contract.md#project-suggestions-and-worktrees).
 
-## Optional Cloud native capture
+## Local cost estimates
+
+See [pricing](pricing.md) for the rate tables and synthetic examples. Codex
+reads the response model separately from the selected model. It uses recorded
+response usage before a change in cumulative counters. The `priority` tier
+means Fast on OpenAI routes. Pi and OpenCode can report a speed or variant.
+OpenCode V2 SQLite reads the assistant's `native.serviceTier` before the
+selected variant. It also checks up to 1,024 recent `session.step.ended.1` rows
+of at most 64 KiB each. It accepts a served tier only for the same aggregate,
+session, assistant message and provider. A transfer without these rows uses
+the message fields. Session counters can cover extra generation work.
+
+The SQLite reader uses `event_aggregate_seq_idx` to find steps. When an
+assistant message has no inline content, it uses `session_part_session_message_idx`
+to read text parts for that session and message in ordinal order. Without
+the matching index, it skips that optional lookup. Steps and parts share
+the snapshot limits with messages. Changes to this evidence trigger a new
+analysis even if the message row stays the same.
+
+Claude Code, Pi and OpenCode distinguish missing counters from recorded zeros
+for estimates. Text estimates use only the content the reader retained. These
+estimates do not add measured tokens to turn rows or prove a paid tier for a check.
+
+## Which sessions can sync?
+
+Local analysis and workspace uploads use different readers. A session can
+appear in Desktop even if the upload reader cannot verify its project or
+its source. See the [supported sources](cloud/capture.md) and
+[folder approval rules](cloud/onboarding.md#choose-folders).
 
 The explicit non-default `cloud` feature in
 [`antiburn-cloud-capture`](../crates/antiburn-cloud-capture) preserves exact
@@ -40,7 +68,7 @@ supported tables and does not read rows from unknown tables. See the
 [OpenCode capture guide](cloud/opencode.md) for the public source pin and limits.
 This contract is separate from local parsing.
 
-Cursor CLI Cloud discovery requires the transcript's matching native sidecar.
+For Cursor CLI uploads, Desktop needs the transcript's matching native sidecar.
 An entry with no conversation does not qualify as a session and does not make
 discovery incomplete. See the [Cursor capture guide](cloud/cursor.md).
 
@@ -510,17 +538,17 @@ their source-specific meaning; none proves a served tier or measured savings.
 
 ### Saved-state revisions and conversion
 
-Parser revision is 67, analyzer revision is 25, evidence schema revision is 22,
-and resume snapshot revision is 25. Native file cursor and OpenCode V1 live
-journal revisions are both 5. Compatible parser-63, parser-64, parser-65, and parser-66
+Parser revision is 68, analyzer revision is 25, evidence schema revision is 22,
+and resume snapshot revision is 26. Native file cursor and OpenCode V1 live
+journal revisions are both 5. Compatible parser 63 through 67
 cursor/state-5 receipts retain committed progress. The named parser-62 predecessor
 uses claim-fenced conversion. Batch resume snapshots require the current parser.
 Unknown parser or cursor revisions fail closed; they do not authorize a rewind
 or resend.
 
-The regular file loader accepts parser 62 with cursor 4, or parser 63, 64, 65, 66, or 67
+The regular file loader accepts parser 62 with cursor 4, or parsers 63 through 68
 with cursor 5. V1 live journal validation accepts parser 62 with live state 4
-through its named converter, or parser 63, 64, 65, 66, or 67 with live state 5 and a
+through its named converter, or parsers 63 through 68 with live state 5 and a
 valid public baseline. Source identity, owner, sequence, and bounded source
 samples still require validation. A matching layout number alone does not admit
 another parser pair. The saved parser revision and cursor payload advance only
@@ -569,8 +597,8 @@ accepted results, cooldowns, attempts, or incurred usage. Startup selection also
 excludes pre-boundary publications; a newer selector cursor cannot make their
 older request context safe. The boundary binds the exact session incarnation,
 source, and project directory and survives restart.
-An exact proven parser-65 or parser-66 cursor-5 predecessor keeps its validated
-request context when it advances to parser 67. The historical parser-65 boundary name does not
+A verified cursor-5 receipt from parser 65, 66, or 67 keeps its validated
+request context when it advances to parser 68. The historical parser-65 boundary name does not
 change, and the upgrade does not create another origin reset.
 Transient read errors do not revoke that request-origin proof. Current evidence
 and idle-continuity checks still apply; new attachments still require a ready source.
@@ -853,8 +881,8 @@ Request-history records include message metadata and user text parts.
 
 | Limit                        |   Value | Scope                                                           |
 | ---------------------------- | ------: | --------------------------------------------------------------- |
-| Parser revision              |      67 | Accepted source parser revision                                 |
-| Resume snapshot revision     |      25 | File-reader resume state                                        |
+| Parser revision              |      68 | Accepted source parser revision                                 |
+| Resume snapshot revision     |      26 | File-reader resume state                                        |
 | Result observations          |    4096 | Retained results per strict journal page or legacy sink window  |
 | Result payload bytes         | 4194304 | Serialized result payload per strict page or legacy sink window |
 | Request history records      |    4096 | Combined message metadata and retained user text parts          |
@@ -1385,7 +1413,7 @@ and Pi can bind matched call and result strings to different known records.
 Codex retains both encoded argument and output string ranges; absent native IDs
 remain absent. Headers, context, comments, skipped lifecycle, and acceptance order
 survive explicit selected storage and contribute to its digest. Parser revision
-67 and resume snapshot revision 25 fence incompatible parser and scope snapshots.
+68 and resume snapshot revision 26 fence incompatible parser and scope snapshots.
 
 ### Current instruction discovery
 
@@ -1811,8 +1839,8 @@ retain their status and saved input, but capture gaps invalidate unverified publ
 message and cycle bindings. Tool-result validity needs its separate exact
 reconciliation; accepted idle history keeps its recorded boundary. Corrections
 and removals can still invalidate affected evidence. A matching receipt can drain already captured work after its
-lease expires; this does not report a live connection. D/S/O/C findings
-and prompts have partial support and cannot produce clean results. Model and
+lease expires; this does not report a live connection. D/S/O/F/C checks can
+pass when the session and the required facts are complete. Model and
 worker edits require an exact current-consumer target. O verification stays
 unavailable because saved evidence does not prove the provider API route. M/B/K
 resource findings remain unsupported.
@@ -1901,7 +1929,7 @@ transcript and do not change the local parser evidence below.
 | `WindsurfCascadeProtobuf`      | Windsurf      | Cascade `.pb` data                                                                                                                                                                                                                                                                                                | Discovery walks `~/.codeium/windsurf/cascade`; no bounded protobuf session parser                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | No parsed session facts                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Uncharacterized                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `DevinLocalSqlite`             | Devin         | `~/.local/share/devin/cli/sessions.db`                                                                                                                                                                                                                                                                            | Read-only WAL-visible transaction; requires migration 17 and the reviewed `sessions`, `message_nodes`, `subagent_heads`, and `tool_call_state` columns; one source per `sessions.id`; active path follows `main_chain_id`; freshness fingerprints include all reader inputs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Timestamped messages, models, deduplicated tool calls, and exact `run_subagent` child relations when child agent ID, child chain node, and actual child model agree; ACP schema 6 is optional child-only context                                                                                                                                                                                                                                                                                                                                                                                            | Partial; S findings only, no D/C or clean result                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `Uncharacterized`              | Unknown agent | Generic JSONL fallback                                                                                                                                                                                                                                                                                            | No native source contract; bounded generic framing                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | No detector-grade fact contract                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Uncharacterized                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `OpenCodeSqliteV2`             | OpenCode      | Core V2 `session_v2` / `session_message` database                                                                                                                                                                                                                                                                 | Read-only snapshot of the pinned shape, including its unique session sequence index; OpenCode v2.0.32 producer commit `843a6c514e606b436a7fe713422ace0a93ad3d61`. Caps at 100,000 rows, 128 MiB total row data, and 8 MiB per row; a cap makes coverage partial. Live reads use the registered local `/api/event` feed only when the server process has the selected database open. Admission is native, main-session, recent-activity, exact-CWD Live scope, and limited to one bound database and 256 active sessions; larger scopes fail closed.                                                                                                                                                                                                                                                     | Bounded public text, per-step model and variant, separate input/output/reasoning/cache token classes, native calculated cost, and direct terminal results after the per-session `event_sequence` boundary. Aggregate usage not assigned to retained messages stays unallocated. Request history before attach, missing attachments, and missing result content stay partial. The feed has no replay; disconnects and overflow publish a gap. Outer `execute` stays one result; nested activities do not become results.                                                                                     | Partial D/S/O/C findings and prompts for the pinned schema; no clean-result support. Model and worker edits need an exact current-consumer target. O verification is unavailable because saved evidence does not prove the provider API route. M/B/K remain unsupported. Stored costs are not billing claims. Unsupported schemas remain unavailable. WSL uses the separate transfer format below.                                                                                                                                                                                                                           |
+| `OpenCodeSqliteV2` | OpenCode | Core V2 `session_v2` / `session_message` database | Read-only snapshot with a unique session sequence index. OpenCode v2.0.32 producer commit `843a6c514e606b436a7fe713422ace0a93ad3d61`. Limits of 100,000 rows, 128 MiB total or 8 MiB per row make coverage partial. Live reads require a registered local `/api/event` server with the selected database open. Only recent native main sessions in the exact Live CWD qualify. Admission stops above 256 active sessions or one bound database. | Bounded public text, model, variant, recorded tier, separate token classes and calculated cost. Unassigned aggregate usage stays unallocated. Direct terminal results start after the session's `event_sequence` boundary. Earlier requests, missing attachments and missing results stay partial. Disconnects and overflow leave gaps. Outer `execute` counts once. | D/S/O/F/C checks require complete evidence to pass. Model and worker edits require an exact current consumer. O verification lacks proof of the provider API route. M/B/K need separate inventory. Stored costs are estimates. Unsupported schemas remain unavailable. WSL uses the separate transfer format below. |
 | `OpenCodeV2SessionExport`      | OpenCode      | V2 `SessionTransfer.Data` JSON from a registered WSL service                                                                                                                                                                                                                                                      | OpenCode v2.0.32 producer commit `843a6c514e606b436a7fe713422ace0a93ad3d61`; existing Linux curl and `service.json` under an absolute WSL command-environment `XDG_STATE_HOME/opencode` under the verified mounted home, or the default `.local/state/opencode`. Shared registration validation requires numeric loopback and matching PID/version. GET requests reject redirects and proxies and stream into bounded pipes. Selects at most 100 exports from 500 metadata rows. Caps at 16 MiB/export, 100,000 messages/export, 32 MiB/batch including session-list responses, 15 seconds/request, and 60 seconds/V2 batch. At most four exports share a streaming byte budget; pending requests do not reduce another response's 16 MiB limit. Each reader also has an 8 KiB scratch buffer and bounded HTTP-status lookbehind.        | Bounded stored public text and direct tool content through a dedicated partial transfer reader. Validates required session fields and all 11 pinned message tags. Completed exports survive later export errors and the export deadline if the final service identity checks pass. No detector-grade facts or native live-result order.                                                                                                                                                                                                                                                                     | Bounded WSL stored-session support, not a complete history or hierarchy claim. V1 discovery also runs and retains V1-only history. No service auto-start, offline V2 database read, or native live eligibility. State-root lookup reads the WSL command environment, not the running service's process environment. Synthetic producer-shaped and command-harness tests; real WSL runtime is not verified on the macOS test host.                                                                                                                                                                                            |
 
 Claude Desktop Cowork (agent mode) sessions use the same `ClaudeJsonl`
@@ -2001,8 +2029,8 @@ compactions, or incomplete history prevent clean. OpenCode uses validated
 ordered history, not `parentID` as a fabricated predecessor link.
 
 The route columns use engine turn migration 7 and desktop migration 39. Current
-revisions are parser 67, analyzer 25, evidence schema 22, coverage schema 6, and
-resume snapshot 25. Existing revision gates invalidate old projections and
+revisions are parser 68, analyzer 25, evidence schema 22, coverage schema 6, and
+resume snapshot 26. Existing revision gates invalidate old projections and
 snapshots; JSON and binary
 evidence round trips and full/resumed replay are covered by tests.
 

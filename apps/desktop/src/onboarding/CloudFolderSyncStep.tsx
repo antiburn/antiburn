@@ -28,7 +28,7 @@ import {
 import { siGithub } from "simple-icons"
 import { Tooltip, TooltipPortalContext } from "../components/presentation/Tooltip"
 import { ScrollPane } from "../components/ui/ScrollPane"
-import { folderSyncUploadScope } from "../lib/cloudFolderSync"
+import { folderSyncUploadScope, savedFolderRevision } from "../lib/cloudFolderSync"
 import { mergePickedFolders } from "./folderSyncCatalog"
 import {
   addFolderToDraft,
@@ -87,6 +87,7 @@ function WorkspacePicker({
   value,
   explicit,
   onChange,
+  active = true,
   disabled = false,
 }: {
   folder: Folder
@@ -94,9 +95,11 @@ function WorkspacePicker({
   value: string | null
   explicit: boolean
   onChange: (value: string) => void
+  active?: boolean
   disabled?: boolean
 }) {
   const [menu, setMenu] = useState<"pointer" | "immediate" | null>(null)
+  if (!active && menu !== null) setMenu(null)
   const container = useContext(TooltipPortalContext)
   const trigger = useRef<HTMLButtonElement>(null)
   const pointerOpen = useRef(false)
@@ -153,7 +156,7 @@ function WorkspacePicker({
           <button
             ref={trigger}
             type="button"
-            disabled={disabled}
+            disabled={!active || disabled}
             className="folder-sync-picker type-footnote rounded-control"
             aria-label={`Workspace for ${folder.name}, ${selectedLabel}`}
             title={selectedLabel}
@@ -670,7 +673,12 @@ export function CloudFolderSyncStep({
   const [draft, setDraft] = useState(() =>
     createFolderSyncDraft(inputs, seed, { preview: !confirmation }),
   )
-  const [revision, setRevision] = useState(confirmation?.revision)
+  const canChooseWorkspace = inputs.workspaces.some((item) => !item.unavailableReason)
+  const [review, setReview] = useState({
+    revision: confirmation?.revision,
+    workspacesVerified: canChooseWorkspace,
+  })
+  const { revision, workspacesVerified } = review
   const [pending, setPending] = useState<Pending | null>(null)
   const [busy, setBusy] = useState(false)
   const [saveError, setSaveError] = useState<{ message: string; conflict?: boolean } | null>(
@@ -725,16 +733,26 @@ export function CloudFolderSyncStep({
   const byId = new Map(inputs.folders.map((folder) => [folder.id, folder]))
   const workspaces = new Map(inputs.workspaces.map((workspace) => [workspace.id, workspace]))
   const available = confirmation?.available ?? true
-  const canChooseWorkspace = inputs.workspaces.some((item) => !item.unavailableReason)
+  const latestRevision = confirmation?.revision
   if (
     (settings || revision === undefined) &&
     !pending &&
     !busy &&
     !saveError &&
-    revision !== confirmation?.revision
+    revision !== latestRevision
   ) {
-    setRevision(confirmation?.revision)
+    setReview({ revision: latestRevision, workspacesVerified: canChooseWorkspace })
     setDraft({ ...createFolderSyncDraft(inputs, seed), expansion: draft.expansion })
+  } else if (
+    !settings &&
+    !workspacesVerified &&
+    canChooseWorkspace &&
+    revision !== undefined &&
+    latestRevision !== undefined &&
+    savedFolderRevision(revision) === savedFolderRevision(latestRevision)
+  ) {
+    // The first verified workspace list can replace an unknown list if saved choices did not change.
+    setReview({ revision: latestRevision, workspacesVerified: true })
   }
   const attachRoot = useCallback(
     (node: HTMLElement | null) => {
@@ -781,7 +799,7 @@ export function CloudFolderSyncStep({
     afterSave: () => void,
     reapproveFolderId?: string,
   ) {
-    if (!confirmation || !revision || inFlight.current) return
+    if (!mounted.current || !confirmation || !revision || inFlight.current) return
     const token = generation.current
     inFlight.current = true
     setBusy(true)
@@ -791,7 +809,7 @@ export function CloudFolderSyncStep({
       if (!mounted.current || generation.current !== token) return
       if ("message" in result) setSaveError(result)
       else {
-        setRevision(result.revision)
+        setReview({ revision: result.revision, workspacesVerified: canChooseWorkspace })
         setDraft({ ...createFolderSyncDraft(inputs, result.saved), expansion: next.expansion })
         afterSave()
       }
@@ -816,7 +834,7 @@ export function CloudFolderSyncStep({
   }
   function reloadSaved() {
     if (!confirmation) return
-    setRevision(confirmation.revision)
+    setReview({ revision: confirmation.revision, workspacesVerified: canChooseWorkspace })
     setDraft({ ...createFolderSyncDraft(inputs, seed), expansion: draft.expansion })
     restoreOpener()
     if (!settings) setFocusRequest({ kind: "start" })
@@ -836,6 +854,7 @@ export function CloudFolderSyncStep({
     catalog = inputs,
     pendingPick = false,
   ) {
+    if (!mounted.current || inFlight.current) return
     const protectedId = pendingPick ? id : getFolderSyncMembership(catalog, next, id).blockedBy
     if (!protectedId) return
     const name = catalog.folders.find((folder) => folder.id === protectedId)?.name
@@ -944,7 +963,7 @@ export function CloudFolderSyncStep({
     if (!membership.covered && !confirmation) void requestAccess(next, id, catalog)
   }
   async function pickFolder(element: HTMLElement, accessControl?: AccessControl) {
-    if (inFlight.current) return
+    if (!mounted.current || inFlight.current) return
     if (!accessControl?.dialog) opener.current = element
     inFlight.current = true
     setBusy(true)
@@ -1143,6 +1162,7 @@ export function CloudFolderSyncStep({
                   workspaces={inputs.workspaces}
                   value={row.workspaceId}
                   explicit={row.assignment === "explicit"}
+                  active={active}
                   disabled={busy || !canChooseWorkspace}
                   onChange={(id) => changeWorkspace(row, parent, id)}
                 />
@@ -1437,6 +1457,7 @@ export function CloudFolderSyncStep({
     <Root
       ref={attachRoot}
       hidden={!active}
+      inert={!active}
       className={
         active
           ? settings
@@ -1456,7 +1477,7 @@ export function CloudFolderSyncStep({
           <div className="folder-sync-byline">
             {settings ? (
               <div>
-                <h2 className="type-body text-label">Cloud folders</h2>
+                <h2 className="type-body text-label">Folders to sync</h2>
                 <p className="type-footnote text-label-secondary">Choose folders to sync.</p>
               </div>
             ) : (
@@ -1528,23 +1549,17 @@ export function CloudFolderSyncStep({
           )}
           <div className="onboarding-actions">
             <button
-              type="button"
-              className="onboarding-secondary"
-              disabled={busy}
-              onClick={actions.onContinueLocally}
-            >
-              Continue locally
-            </button>
-            <button
               ref={startButton}
               type="button"
               className="onboarding-primary"
               aria-description={confirmation ? folderSyncUploadScope : undefined}
               aria-describedby={!confirmation && startError ? `${errorId}-start` : undefined}
               title={confirmation ? folderSyncUploadScope : undefined}
-              disabled={busy || !available || ready.length === 0 || saveError?.conflict}
+              disabled={
+                !active || busy || !available || ready.length === 0 || saveError?.conflict
+              }
               onClick={async () => {
-                if (inFlight.current) return
+                if (!mounted.current || inFlight.current) return
                 if (confirmation) {
                   await confirm(draft, () => {})
                   return
@@ -1581,7 +1596,7 @@ export function CloudFolderSyncStep({
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
         {announcement}
       </div>
-      {pending && (
+      {active && pending && (
         <FolderSyncConfirmation
           title={
             pending.kind === "approve"
@@ -1791,6 +1806,7 @@ export function CloudFolderSyncStep({
           latestHostInputs.current = hostInputs
           const request = focusRequest
           if (
+            !active ||
             !request ||
             busy ||
             (pending && request.kind !== "access" && request.kind !== "picker")

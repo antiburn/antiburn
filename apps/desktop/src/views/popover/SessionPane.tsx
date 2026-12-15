@@ -47,8 +47,6 @@ import type {
  * out below because it is easy to get subtly wrong.
  */
 
-export type { SessionSubject } from "../../lib/sessionSubject"
-
 export interface SessionPaneProps {
   subject: SessionSubject
   /** The subject's loaded analysis, or null while loading or on failure. */
@@ -385,7 +383,11 @@ export function SessionPane({
       summary={payload?.summary ?? null}
       loading={loading}
       hygiene={hygiene}
-      refreshing={refreshing}
+      refreshing={
+        !payload?.analysisRefreshFailed &&
+        (refreshing || (payload?.analysisStale === true && !error))
+      }
+      refreshFailed={payload?.analysisRefreshFailed ?? false}
       error={error}
       session={{
         agent: subject.agent,

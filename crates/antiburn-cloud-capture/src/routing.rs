@@ -3,9 +3,9 @@
 //! These values describe tool activity recorded by the provider. They grant no
 //! access and do not change [`crate::ProjectSelection`] or capture admission.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod git;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod pi;
 
 use crate::{Candidate, Limits, Result};
@@ -117,7 +117,7 @@ impl Candidate {
     /// shell implementation. Hosts must keep routing and consent checks separate.
     pub fn routing_evidence(&self, limits: &Limits) -> Result<Option<RoutingEvidence>> {
         limits.validate()?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let crate::discovery::CandidateSource::Pi(source) = &self.source {
             return pi::read(source, limits);
         }

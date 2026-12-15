@@ -566,7 +566,7 @@ export function SessionFiltersHeader({
                   <>
                     <DropdownMenu.Separator className="ui-menu-separator" />
                     <FilterRadioGroup
-                      label="Cloud sync"
+                      label="Session sync"
                       value={filters.cloudSync ?? "all"}
                       options={CLOUD_OPTIONS}
                       counts={counts.cloudSync}

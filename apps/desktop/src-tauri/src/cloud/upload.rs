@@ -129,12 +129,14 @@ impl ApiResponse {
 }
 
 /// Read capabilities under the current account, destination, and consent checks.
+/// If a workspace check supplies an access revision, use the same bearer.
 pub(super) fn capabilities(
     engine: &mut impl RequestAuthority,
     account: &str,
     destination: (&str, Option<&str>),
     account_current: &dyn Fn() -> bool,
     current: &dyn Fn() -> bool,
+    expected_revision: Option<u64>,
 ) -> Result<(), Failure> {
     let origin = engine
         .with_engine(|engine| engine.resource_origin().map(str::to_owned))
@@ -142,6 +144,12 @@ pub(super) fn capabilities(
         .flatten()
         .ok_or(Failure::Unavailable)?;
     engine
-        .capture_request(account, destination, &origin, (account_current, current))?
+        .capture_request(
+            account,
+            destination,
+            &origin,
+            (account_current, current),
+            expected_revision,
+        )?
         .check_capabilities()
 }

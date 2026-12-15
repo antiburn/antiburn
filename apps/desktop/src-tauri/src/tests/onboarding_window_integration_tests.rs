@@ -41,7 +41,6 @@ fn onboarding_launch_selection_tracks_durable_completion() {
     assert!(OnboardingWindowState::load(&store).completed());
 }
 
-#[cfg(debug_assertions)]
 fn open_renderer(onboarding: &OnboardingWindowState) -> u64 {
     let OpenAction::StartLoading { generation } =
         onboarding.readiness().request_open(Instant::now())
@@ -49,6 +48,40 @@ fn open_renderer(onboarding: &OnboardingWindowState) -> u64 {
         panic!("expected a fresh onboarding renderer");
     };
     generation
+}
+
+#[test]
+fn onboarding_finishes_while_the_session_database_is_locked() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let window = OnboardingWindowState::load(&store);
+    let generation = open_renderer(&window);
+    let mut writer =
+        rusqlite::Connection::open(crate::store::database_path(directory.path())).unwrap();
+    let transaction = writer
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    store.lock().busy_timeout(Duration::ZERO).unwrap();
+    for step in [
+        OnboardingState::Sessions,
+        OnboardingState::Cloud,
+        OnboardingState::CloudUnavailable,
+    ] {
+        window.save(&store, generation, step).unwrap();
+        assert_eq!(store.onboarding_state().unwrap(), step);
+    }
+    let (previous, saved, revision) = window
+        .save(&store, generation, OnboardingState::Completed)
+        .unwrap();
+    assert_eq!(previous, OnboardingState::CloudUnavailable);
+    assert_eq!(saved, OnboardingState::Completed);
+    assert_eq!(window.completed_revision(), Some(revision));
+    transaction.commit().unwrap();
+    let reopened = Store::open(directory.path()).unwrap();
+    assert_eq!(
+        reopened.onboarding_state().unwrap(),
+        OnboardingState::Completed
+    );
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::{
 
 use antiburn_local::repositories::repo_root_identity;
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::repositories::project_path_is_ignored;
 use crate::repositories::{ScanFolderPolicyError, is_project_descendant, project_path_identity};
@@ -178,7 +178,7 @@ impl Store {
         deferred: Vec<RepositoryDeferral>,
     ) -> Result<(RepositoryPolicyPublishOutcome, bool)> {
         let mut connection = self.lock();
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if read_repository_policy_generation(&tx)? != expected_generation {
             return Ok((RepositoryPolicyPublishOutcome::Superseded, false));
         }

@@ -821,10 +821,11 @@ impl SourceCapabilities {
 
     /// The pinned V2 snapshot validates native sequence order per session.
     /// Selected skill documents prove use, not a complete historical inventory.
-    /// Variants do not prove effort or speed. Code Mode does not save request schemas.
+    /// A recorded response tier can prove speed. Variants do not prove effort.
     pub fn opencode_v2() -> Self {
         Self {
             source_format: SourceFormat::OpenCodeSqliteV2,
+            fast_tier: true,
             ..Self::opencode()
         }
     }

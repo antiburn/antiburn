@@ -998,6 +998,7 @@ mod tests {
         if cfg!(feature = "cloud") {
             expected.extend_from_slice(CLOUD_ACCOUNT_COMMANDS);
             expected.push("cloud_preview_window");
+            expected.push("cloud_session_sync");
             expected.sort_unstable();
         }
         assert_eq!(registered, expected);

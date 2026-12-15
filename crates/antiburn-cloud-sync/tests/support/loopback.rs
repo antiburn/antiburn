@@ -34,7 +34,8 @@ pub struct State {
     pub put_order: Vec<String>,
     pub stalled: BTreeMap<String, Arc<Semaphore>>,
     pub slow_bodies: BTreeSet<String>,
-    stalled_bodies: BTreeMap<String, oneshot::Sender<()>>,
+    /// Signal the test after the first PUT block, then stop reading until shutdown.
+    pub(super) stalled_bodies: BTreeMap<String, oneshot::Sender<()>>,
     pub put_body_starts: Vec<String>,
     pub in_flight: usize,
     pub peak_puts: usize,
@@ -43,6 +44,7 @@ pub struct State {
     pub reservation_failures: BTreeMap<String, (&'static str, &'static str)>,
     pub refused_reservations: Vec<String>,
     pub part_grant_requires_renewal: bool,
+    pub refuse_put: bool,
     pub defer_first_finalization: bool,
     pub renewals: usize,
     pub attempt: Option<(&'static str, &'static str)>,
@@ -130,18 +132,6 @@ impl Loopback {
             .stalled
             .insert(id.to_owned(), release.clone());
         release
-    }
-
-    /// Stop reading the first PUT after its first block. Signal the test
-    /// once that block arrives. Server shutdown drops the stalled connection.
-    pub fn stall_first_put_body(&self, id: &str) -> oneshot::Receiver<()> {
-        let (stalled, wait) = oneshot::channel();
-        self.state
-            .lock()
-            .unwrap()
-            .stalled_bodies
-            .insert(id.to_owned(), stalled);
-        wait
     }
 
     pub fn accept_integrity(&self, id: &str) {
@@ -296,20 +286,25 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
         if let Some(release) = release {
             release.acquire().await.unwrap().forget();
         }
-        {
+        let status = {
             let mut state = shared.lock().unwrap();
             state.in_flight -= 1;
-            let capture = state.requests.get_mut(id).unwrap();
-            let chunk = capture.manifest.as_ref().unwrap().chunk(&key).unwrap();
-            assert_eq!(request.body.len() as u64, chunk.compressed_bytes);
-            let mut digest = String::with_capacity(64);
-            for byte in Sha256::digest(request.body) {
-                write!(digest, "{byte:02x}").unwrap();
+            if state.refuse_put {
+                "401 Unauthorized"
+            } else {
+                let capture = state.requests.get_mut(id).unwrap();
+                let chunk = capture.manifest.as_ref().unwrap().chunk(&key).unwrap();
+                assert_eq!(request.body.len() as u64, chunk.compressed_bytes);
+                let mut digest = String::with_capacity(64);
+                for byte in Sha256::digest(request.body) {
+                    write!(digest, "{byte:02x}").unwrap();
+                }
+                assert_eq!(digest, chunk.compressed_sha256);
+                capture.parts.insert(key);
+                "200 OK"
             }
-            assert_eq!(digest, chunk.compressed_sha256);
-            capture.parts.insert(key);
-        }
-        write_response(&mut stream, "200 OK", &(), None, None).await;
+        };
+        write_response(&mut stream, status, &(), None, None).await;
     } else {
         if request.method == "POST" && request.target == "/v1/captures" {
             let reservation: ReservationRequest = serde_json::from_slice(&request.body).unwrap();

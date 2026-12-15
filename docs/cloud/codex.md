@@ -1,8 +1,11 @@
 # Codex rollout capture
 
-The [capture library](capture.md) can package one explicitly authorized Codex
-rollout. The host owns rollout discovery, source access, account-bound
-content consent, and scheduling. Run library calls on a bounded blocking worker.
+Codex records a session in a *rollout*, a JSONL file. The [capture library](capture.md)
+preserves that file byte for byte. It uses the first record to verify which
+session the file belongs to. A matching filename alone is not enough.
+
+The host finds the rollout, checks source access and upload consent for the
+account, and schedules library calls on a bounded blocking worker.
 
 ## Source identity and folder permission
 
@@ -17,7 +20,7 @@ missing, oversized, malformed, ambiguous, or mismatched header does not admit a
 source. The file must be regular with one hard link, and no path component may
 be a symlink.
 
-Cloud-enabled Desktop excludes automatic Guardian review when the first
+Desktop excludes automatic Guardian review from sync when the first
 header for the exact thread records `source: {"subagent":{"other":"guardian"}}`
 with no `thread_source` or with `thread_source: "guardian_review"`. These
 shapes follow [Codex state extraction][guardian-state] and the

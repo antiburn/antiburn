@@ -370,6 +370,10 @@ fn recorded_project_path(value: &str) -> Option<PathBuf> {
 
 /// Check path structure and each directory component without reading contents.
 pub(crate) fn verify_project_directory(path: &Path) -> Result<()> {
+    // Windows canonicalizes approved folders to verbatim drive paths. Provider
+    // records still require ordinary drive syntax.
+    #[cfg(windows)]
+    let path = &crate::windows::normalized_drive_path(path).map_err(|_| Error::InvalidSource)?;
     if path.to_str().and_then(recorded_project_path).is_none() {
         return Err(Error::InvalidSource);
     }
@@ -605,9 +609,12 @@ fn windows_recorded_paths_share_one_drive_spelling() {
 #[test]
 fn windows_project_selection_matches_case_variants_and_checks_descendants() {
     let root = tempfile::tempdir().unwrap();
-    let approved = root.path().join("Repo");
+    // Expand Windows short directory names so only the project name's case varies.
+    let canonical = root.path().canonicalize().unwrap();
+    let recorded = crate::windows::normalized_drive_path(&canonical).unwrap();
+    let approved = canonical.join("Repo");
     std::fs::create_dir_all(approved.join("Child")).unwrap();
-    std::fs::create_dir(root.path().join("Repo-other")).unwrap();
+    std::fs::create_dir(canonical.join("Repo-other")).unwrap();
     let selection = ProjectSelection::new(vec![approved]).unwrap();
     for (path, matches) in [
         (r"repo", true),
@@ -615,7 +622,7 @@ fn windows_project_selection_matches_case_variants_and_checks_descendants() {
         (r"repo\missing", false),
         (r"repo-other", false),
     ] {
-        let path = root.path().join(path);
+        let path = recorded.join(path);
         let evidence = ProjectEvidence::recorded(path.to_str().unwrap());
         assert_eq!(selection.matches(&evidence).unwrap(), matches, "{path:?}");
     }

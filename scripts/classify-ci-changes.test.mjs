@@ -194,6 +194,7 @@ test("fails closed for workflow and unknown paths", () => {
     "apps/desktop/src-tauri/vendor/foo/Cargo.toml",
     "scripts/ci-rust.mjs",
     "scripts/classify-ci-changes.mjs",
+    "scripts/test-windows-device-reads.sh",
   ]) {
     const outputs = plan("ready", [file]);
     assert.equal(outputs.engine_workspaces, ALL_WORKSPACES.engine, file);
@@ -482,15 +483,10 @@ test("routes frontend, Node manifest, and license inputs", () => {
     assert.equal(outputs.run_desktop, "false", file);
   }
 
-  for (const file of [
-    "scripts/third-party-notices.mjs",
-    "scripts/third-party-license-overrides/react-remove-scroll-bar-2.3.8.txt",
-  ]) {
-    const outputs = plan("ready", [file]);
-    assert.equal(outputs.run_licenses, "true", file);
-    assert.equal(outputs.run_frontend, "false", file);
-    assert.equal(outputs.run_desktop, "false", file);
-  }
+  const notices = plan("ready", ["scripts/third-party-notices.mjs"]);
+  assert.equal(notices.run_licenses, "true");
+  assert.equal(notices.run_frontend, "false");
+  assert.equal(notices.run_desktop, "false");
 });
 
 test("routes the root legal files to the frontend and the shell", () => {
@@ -1093,9 +1089,11 @@ test("routes the session check reader and CLI to their dependent workspaces", ()
   const reader = plan("ready", ["crates/antiburn-checks-store/src/lib.rs"]);
   assert.equal(reader.engine_workspaces, "checks-store,cli");
   assert.equal(desktopWorkspaces(reader), "shell");
-  const cli = plan("ready", ["apps/cli/src/delivery.rs"]);
-  assert.equal(cli.engine_workspaces, "cli");
-  assert.equal(desktopWorkspaces(cli), "");
+  for (const file of ["src/cloud/device.rs", "Cargo.toml", "Cargo.lock"]) {
+    const cli = plan("ready", [`apps/cli/${file}`]);
+    assert.equal(cli.engine_workspaces, "cli");
+    assert.equal(desktopWorkspaces(cli), "shell");
+  }
 });
 
 test("runtime policy changes check the library and desktop", () => {

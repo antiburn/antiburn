@@ -276,7 +276,7 @@ describe("composable facets and contextual counts", () => {
   })
 })
 
-describe("Cloud sync filters", () => {
+describe("Session sync filters", () => {
   it("counts accepted copies and first uploads in context and omits unknowns from narrower choices", () => {
     const make = (id: string, cloudSync: SessionListEntry["cloudSync"], extra = {}) =>
       entry({

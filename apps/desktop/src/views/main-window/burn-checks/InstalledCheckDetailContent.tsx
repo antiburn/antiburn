@@ -101,6 +101,11 @@ export function InstalledCheckDetailContent({
               <p>{showNoWrite ? "The check finished without a new result." : emptyMessage}</p>
             )}
             {eventLimit && <p className="mt-2">{eventLimit}</p>}
+            {showEmptyState && (!progressMessage || eventWait) && (
+              <p className="mt-2">
+                This check uses new activity after you turn it on. It skips earlier activity.
+              </p>
+            )}
           </CheckDetailPanel>
         </section>
       )}

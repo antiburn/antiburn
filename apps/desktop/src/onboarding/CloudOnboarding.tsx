@@ -1,11 +1,25 @@
-import { useMemo, useSyncExternalStore, type CSSProperties, type ReactNode } from "react"
+import {
+  useCallback,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+  type CSSProperties,
+  type ReactNode,
+  type Ref,
+} from "react"
 import { ArrowUp, ArrowUpRight, Check, Plus } from "lucide-react"
 import appIcon from "../assets/app-icon.png"
 import { CloudAccountAvatar } from "../components/CloudAccountAvatar"
 import type { CloudPort } from "../lib/cloud"
 import { cloudFolderSyncBinding, folderSyncUploadScope } from "../lib/cloudFolderSync"
 import { noteCloudAction } from "../lib/onboardingAnalytics"
-import { CloudSession, cloudGithubSignInLabel, cloudStatusMessage } from "./CloudSession"
+import { CloudAccountCheckButton } from "./CloudAccountCheckButton"
+import {
+  CloudSession,
+  cloudGithubSignInLabel,
+  cloudOfflineTitle,
+  cloudStatusMessage,
+} from "./CloudSession"
 import { CloudFolderSyncHost } from "./CloudFolderSyncHost"
 import { CloudOnboardingLocalTools } from "./CloudOnboardingLocalTools"
 import "./onboarding.css"
@@ -13,6 +27,7 @@ import "./cloud.css"
 
 /** Optional Cloud setup. Account or capture failures still permit local completion. */
 export interface CloudOnboardingProps {
+  /** Leave Cloud setup. Desktop navigation owns cleanup of pending browser sign-in. */
   onBack: () => void
   onComplete: () => void
   /** Open CLI settings on request. Read-only previews omit this action. */
@@ -29,22 +44,28 @@ const focusHeading = (node: HTMLHeadingElement | null) => node?.focus()
 
 function CloudHandoff({
   authEnabled,
+  offlineTitle,
+  headingRef,
   children,
 }: {
   authEnabled: boolean
+  offlineTitle: string | null
+  headingRef: Ref<HTMLHeadingElement>
   children: ReactNode
 }) {
   return (
     <section className="cloud-setup" aria-label="Account connection">
       <div className="cloud-connection">
         <img className="cloud-app-icon" src={appIcon} alt="" />
-        <h1 className="type-onboarding-title" tabIndex={-1} ref={focusHeading}>
-          {authEnabled ? "Sign in to Antiburn" : "Session sync is coming soon"}
+        <h1 className="type-onboarding-title" tabIndex={-1} ref={headingRef}>
+          {offlineTitle ?? (authEnabled ? "Sign in to Antiburn" : "Sign-in is unavailable")}
         </h1>
         <p className="type-onboarding-body text-onboarding-muted">
-          {authEnabled
-            ? "Sign in with GitHub, then approve this device in your browser. Choose which folders to sync in Desktop."
-            : "Learn about bringing your session insights together across devices."}
+          {offlineTitle
+            ? "Go back to use Antiburn locally."
+            : authEnabled
+              ? "Sign in with GitHub and approve this device in your browser. Signing in does not start session uploads."
+              : "You can use Antiburn locally without uploading sessions."}
         </p>
         {children}
       </div>
@@ -107,7 +128,7 @@ function CloudCompletion() {
   )
 }
 
-/** Keep the folder editor mounted through Back so it retains choices for the same grant. */
+/** Keep folder choices through Back and a temporary disconnect for the same grant. */
 export function CloudOnboarding({
   onBack,
   onComplete,
@@ -133,9 +154,16 @@ export function CloudOnboarding({
     session.getSnapshot,
     session.getSnapshot,
   )
-  const { cloud, screen } = value
+  const { cloud, screen, folderEditorBinding } = value
+  const accountHeading = useRef<HTMLHeadingElement>(null)
+  const attachAccountHeading = useCallback((node: HTMLHeadingElement | null) => {
+    accountHeading.current = node
+    focusHeading(node)
+  }, [])
   const showFolders = screen === "folders"
   const complete = screen === "complete"
+  const signInUnavailable =
+    screen === "handoff" && value.loaded && !value.accountReadFailed && !cloud.authEnabled
   const binding = cloudFolderSyncBinding(cloud)
   const folderSync = session.folderSyncPort
   const disabled = busy || value.accountBusy
@@ -144,23 +172,17 @@ export function CloudOnboarding({
   const waiting =
     !accessUpdateWaiting && cloud.authEnabled && ["waiting", "opening"].includes(cloud.status)
   const checkingSignIn = cloud.authEnabled && cloud.status === "returned"
+  const offline = cloud.status === "offline"
   const signInFailed =
     value.loaded &&
-    [
-      "expired",
-      "browser_failed",
-      "offline",
-      "rejected",
-      "invalid_response",
-      "credential_failed",
-    ].includes(cloud.status)
+    ["expired", "browser_failed", "rejected", "invalid_response", "credential_failed"].includes(
+      cloud.status,
+    )
   const footerError = error ?? (!complete ? value.error : null)
 
   function finish() {
     if (busy || (!complete && value.accountBusy)) return
-    if (analytics)
-      noteCloudAction(screen, complete || !cloud.authEnabled ? "done" : "use_locally")
-    if (waiting || checkingSignIn) void session.cancelSilently()
+    if (analytics) noteCloudAction(screen, "done")
     onComplete()
   }
 
@@ -169,24 +191,24 @@ export function CloudOnboarding({
     if (showFolders) {
       if (await session.goBackToIdentity()) return
     } else if (analytics) noteCloudAction(screen, "back")
-    if (waiting && !(await session.cancelSilently())) return
     onBack()
   }
 
   return (
     <div className="contents" ref={() => session.setVisible(visible)}>
-      {binding && folderSync && (
+      {folderEditorBinding && folderSync && (
         <CloudFolderSyncHost
-          key={JSON.stringify(binding)}
+          key={JSON.stringify(folderEditorBinding)}
           port={folderSync}
-          binding={binding}
-          active={visible && showFolders}
+          binding={folderEditorBinding}
+          active={visible && showFolders && binding !== null}
           onBack={() => void back()}
-          onContinueLocally={finish}
           onStart={() => {
             if (analytics) noteCloudAction("folders", "start_sync")
           }}
-          onStarted={() => session.completeFolderSync(binding)}
+          onStarted={() => {
+            if (binding) session.completeFolderSync(binding)
+          }}
         />
       )}
       {(!showFolders || !binding || !folderSync) && (
@@ -198,7 +220,11 @@ export function CloudOnboarding({
         >
           <div className="onboarding-drag-region" data-tauri-drag-region />
           {screen === "handoff" ? (
-            <CloudHandoff authEnabled={cloud.authEnabled}>
+            <CloudHandoff
+              authEnabled={cloud.authEnabled}
+              offlineTitle={offline ? cloudOfflineTitle(cloud.reconnecting) : null}
+              headingRef={attachAccountHeading}
+            >
               {waiting ? (
                 <button
                   className="onboarding-secondary"
@@ -207,7 +233,10 @@ export function CloudOnboarding({
                 >
                   Cancel sign-in
                 </button>
-              ) : !accessUpdateWaiting && !checkingSignIn ? (
+              ) : !offline &&
+                !accessUpdateWaiting &&
+                !checkingSignIn &&
+                (cloud.authEnabled || signInUnavailable) ? (
                 <button
                   className={cloud.authEnabled ? "onboarding-primary" : "onboarding-secondary"}
                   disabled={disabled || !value.loaded}
@@ -227,9 +256,9 @@ export function CloudOnboarding({
               >
                 {value.loaded
                   ? accessUpdateWaiting
-                    ? "Continue locally, then open Settings to cancel the pending device access update before signing in."
+                    ? "Go Back and finish onboarding locally, then open Settings > Sessions to cancel the pending device access update."
                     : cloud.authEnabled || cloud.status === "browser_failed"
-                      ? cloudStatusMessage(cloud.status)
+                      ? cloudStatusMessage(cloud.status, cloud.reconnecting)
                       : ""
                   : "Checking sign-in availability…"}
               </p>
@@ -242,31 +271,30 @@ export function CloudOnboarding({
                     <Check size={16} aria-hidden />
                   </span>
                 </CloudAccountAvatar>
-                <h1 className="type-onboarding-title" tabIndex={-1} ref={focusHeading}>
-                  You’re signed in to antiburn
+                <h1 className="type-onboarding-title" tabIndex={-1} ref={attachAccountHeading}>
+                  You’re signed in to Antiburn
                 </h1>
                 {canContinue ? (
                   <p className="type-callout text-onboarding-muted">{folderSyncUploadScope}</p>
                 ) : (
                   <p className="type-callout text-onboarding-muted" role="status">
-                    Desktop could not verify your Personal workspace. Check again or continue
-                    locally.
+                    Desktop could not verify your Personal workspace. Select Check again.
                   </p>
                 )}
                 {cloud.setupError && (
                   <p className="type-callout text-system-red-text" role="status">
-                    Could not read your saved Cloud setup. Try continuing to folders again.
+                    Could not read your saved sync settings. Try continuing to folders again.
                   </p>
                 )}
               </div>
             </section>
           ) : showFolders ? (
             <section className="cloud-setup">
-              <h1 className="type-onboarding-title" tabIndex={-1} ref={focusHeading}>
-                Cloud folder setup is unavailable
+              <h1 className="type-onboarding-title" tabIndex={-1} ref={attachAccountHeading}>
+                Folder sync setup is unavailable
               </h1>
               <p className="type-onboarding-body text-onboarding-muted">
-                Check your Cloud connection, or continue locally and try again in Settings.
+                Select Check again, or use Back to return to the sync introduction.
               </p>
             </section>
           ) : (
@@ -306,32 +334,26 @@ export function CloudOnboarding({
                     {footerError}
                   </span>
                 )}
-                {(showFolders ||
+                {(offline ||
+                  showFolders ||
                   (screen === "identity" && !canContinue) ||
                   value.accountReadFailed) && (
-                  <button
+                  <CloudAccountCheckButton
+                    session={session}
                     className="onboarding-secondary"
                     disabled={disabled || value.accountLoading}
-                    onClick={() => void session.load()}
+                    focusAfter={accountHeading}
+                  />
+                )}
+                {(complete || signInUnavailable) && (
+                  <button
+                    className="onboarding-primary"
+                    disabled={complete ? busy : disabled}
+                    onClick={finish}
                   >
-                    Check again
+                    {busy && complete ? "Opening Sessions…" : "Done"}
                   </button>
                 )}
-                <button
-                  className={
-                    complete || !cloud.authEnabled
-                      ? "onboarding-primary"
-                      : "onboarding-secondary"
-                  }
-                  disabled={complete ? busy : disabled}
-                  onClick={finish}
-                >
-                  {busy && complete
-                    ? "Opening Sessions…"
-                    : complete || !cloud.authEnabled
-                      ? "Done"
-                      : "Continue locally"}
-                </button>
                 {screen === "identity" && canContinue && (
                   <button
                     className="onboarding-primary aria-disabled:opacity-50"

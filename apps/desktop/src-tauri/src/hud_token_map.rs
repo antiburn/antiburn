@@ -103,8 +103,7 @@ pub struct HudTokenMapSession {
 pub struct HudSpendRate {
     pub usd_per_minute: f64,
     pub window_secs: u32,
-    /// Priced tokens over all tokens in the window, 0.0 to 1.0. Below 1.0
-    /// the rate is a floor, because some model has no catalog price.
+    /// Share of tokens covered by a listed or estimated rate.
     pub priced_share: f64,
 }
 
@@ -123,8 +122,6 @@ pub struct HudTokenMapPayload {
 #[derive(Default)]
 struct SpendTally {
     breakdown: HashMap<String, ModelTokens>,
-    /// Tokens whose turn recorded no model.
-    unattributed: u64,
 }
 
 fn usage_total(usage: &antiburn_local::analysis::Usage) -> u64 {
@@ -144,10 +141,11 @@ impl SpendTally {
             if ts < since_ms || usage_total(&sample.usage) == 0 {
                 continue;
             }
-            let Some(model) = sample.model.as_deref() else {
-                self.unattributed = self.unattributed.saturating_add(usage_total(&sample.usage));
-                continue;
-            };
+            let model = sample
+                .model
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or("unknown");
             let key = turn_pricing_key(model, sample.speed.as_deref());
             let entry = self.breakdown.entry(key).or_default();
             entry.input_tokens = entry.input_tokens.saturating_add(sample.usage.input_tokens);
@@ -171,7 +169,7 @@ impl SpendTally {
     fn rate(&self, window_secs: u32) -> Option<HudSpendRate> {
         let mut usd = 0.0;
         let mut priced_tokens = 0u64;
-        let mut all_tokens = self.unattributed;
+        let mut all_tokens = 0u64;
         for (key, tokens) in &self.breakdown {
             let count = tokens
                 .input_tokens
@@ -580,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unpriced_model_lowers_the_share_and_adds_no_dollars() {
+    fn an_unknown_model_adds_the_comparison_rate_to_known_costs() {
         let mut tally = SpendTally::default();
         tally.add(
             &[
@@ -590,19 +588,20 @@ mod tests {
             100_000,
         );
         let rate = tally.rate(60).expect("rate");
-        assert!((rate.usd_per_minute - 5.0).abs() < 1e-9);
-        assert!((rate.priced_share - 0.25).abs() < 1e-9);
+        // $5 for Opus plus three million input tokens at $2 per million.
+        assert!((rate.usd_per_minute - 11.0).abs() < 1e-9);
+        assert_eq!(rate.priced_share, 1.0);
     }
 
     #[test]
-    fn a_turn_with_no_model_counts_as_unpriced() {
+    fn a_turn_with_no_model_still_gets_an_estimate() {
         let mut tally = SpendTally::default();
         let mut untagged = priced(150_000, "claude-opus-4-6", 1_000_000, 0, 0);
         untagged.model = None;
         tally.add(&[untagged], 100_000);
         let rate = tally.rate(60).expect("rate");
-        assert_eq!(rate.usd_per_minute, 0.0);
-        assert_eq!(rate.priced_share, 0.0);
+        assert!(rate.usd_per_minute > 0.0);
+        assert_eq!(rate.priced_share, 1.0);
     }
 
     #[test]

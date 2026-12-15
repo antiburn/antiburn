@@ -360,13 +360,8 @@ fn reference_window(metrics: &[SessionMetrics]) -> u64 {
 }
 
 /// Aggregate per-session metrics into the averaged live summary.
-pub fn aggregate(sessions: &[NormalizedSession]) -> ActiveSessionsSummary {
-    let metrics: Vec<SessionMetrics> = sessions
-        .iter()
-        .map(analyze_session)
-        .filter(|m| m.event_count > 0)
-        .collect();
-
+pub fn aggregate(mut metrics: Vec<SessionMetrics>) -> ActiveSessionsSummary {
+    metrics.retain(|m| m.event_count > 0);
     let session_count = metrics.len();
     let summary = aggregate_metrics(metrics);
     ::tracing::trace!(event = "analysis_aggregate_done", sessions = session_count);

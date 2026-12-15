@@ -138,3 +138,40 @@ async fn test_recover_session_id_from_path_extracts_uuid_suffix() {
         Some("019e61cd-aaaa-bbbb-cccc-dddddddddddd")
     );
 }
+
+#[tokio::test]
+async fn test_recover_session_id_from_path_no_underscore_in_path() {
+    let path = Path::new("/tmp/019e61cd-aaaa-bbbb-cccc-dddddddddddd.jsonl");
+    assert_eq!(
+        OmpExplorer.recover_session_id_from_path(path).as_deref(),
+        None
+    )
+}
+
+#[tokio::test]
+async fn test_recover_session_id_from_path_trailing_underscore_in_path() {
+    let path = Path::new("/tmp/2026-12-14T00-00-00-000Z_.jsonl");
+    assert_eq!(
+        OmpExplorer.recover_session_id_from_path(path).as_deref(),
+        None
+    )
+}
+
+#[tokio::test]
+async fn test_recover_session_id_from_path_multiple_underscore_in_path() {
+    let path =
+        Path::new("/tmp/2026-12-14T00-00-00-000Z_test_019e61cd-aaaa-bbbb-cccc-dddddddddddd.jsonl");
+    assert_eq!(
+        OmpExplorer.recover_session_id_from_path(path).as_deref(),
+        Some("019e61cd-aaaa-bbbb-cccc-dddddddddddd")
+    )
+}
+
+#[tokio::test]
+async fn test_recover_session_id_from_path_dotfiles() {
+    let path = Path::new("/tmp/.jsonl");
+    assert_eq!(
+        OmpExplorer.recover_session_id_from_path(path).as_deref(),
+        None
+    )
+}

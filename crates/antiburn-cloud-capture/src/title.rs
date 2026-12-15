@@ -57,9 +57,13 @@ pub fn fingerprint<'a>(section: &'a MetadataSection, native_session_id: &str) ->
     Some(data_sha256)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod sources {
     use super::*;
+    #[cfg(unix)]
+    use crate::filesystem::open_source;
+    #[cfg(windows)]
+    use crate::windows::open_source;
     use crate::{
         Candidate, Error, Limits, MetadataProducer, Result,
         directory::Directory,
@@ -71,8 +75,8 @@ mod sources {
     use serde::Deserialize;
     use serde_json::{Value, json, value::RawValue};
     use std::{
+        fs::File,
         io::{BufRead, BufReader, ErrorKind, Read},
-        os::unix::fs::MetadataExt,
         path::Path,
         time::{Duration, Instant},
     };
@@ -81,29 +85,35 @@ mod sources {
     const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 
     impl CodexTitleHome {
-        /// Pin the home that contains the exact `sessions` directory the host
-        /// is approving. Call only on a blocking worker under source access.
-        pub fn admit(root: &Path, sessions_identity: (u64, u64)) -> Result<Self> {
-            let home = codex_home(root)?;
-            let file = crate::filesystem::open_source(home, true)?;
+        /// Bind the approval to the open directory and its creation time.
+        fn from_handle(file: &File) -> Result<Self> {
             let metadata = file.metadata()?;
-            let directory = Directory::source(home)?;
-            if directory.physical_identity()? != (metadata.dev(), metadata.ino())
-                || directory.source_dir("sessions")?.physical_identity()? != sessions_identity
-            {
-                return Err(Error::SourceChanged);
-            }
-            directory.verify_path(home)?;
+            #[cfg(unix)]
+            let (device, inode) = {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.dev(), metadata.ino())
+            };
+            #[cfg(windows)]
+            let (device, inode) = crate::windows::queue_file_identity(file)?;
             Ok(Self {
-                device: metadata.dev(),
-                inode: metadata.ino(),
+                device,
+                inode,
                 created: metadata.created()?,
             })
         }
 
-        fn matches(&self, metadata: &std::fs::Metadata) -> Result<bool> {
-            Ok((metadata.dev(), metadata.ino(), metadata.created()?)
-                == (self.device, self.inode, self.created))
+        /// Pin the home that contains the exact `sessions` directory the host
+        /// is approving. Call only on a blocking worker under source access.
+        pub fn admit(root: &Path, sessions_identity: (u64, u64)) -> Result<Self> {
+            let home = codex_home(root)?;
+            let file = open_source(home, true)?;
+            let directory = Directory::source(home)?;
+            directory.verify_identity(&file)?;
+            if directory.source_dir("sessions")?.physical_identity()? != sessions_identity {
+                return Err(Error::SourceChanged);
+            }
+            directory.verify_path(home)?;
+            Self::from_handle(&file)
         }
     }
 
@@ -138,6 +148,8 @@ mod sources {
                 CandidateSource::Codex(source, policy) => {
                     let approved_home = codex_title_home?;
                     let (mut file, generation) = source.pin(limits).ok()?;
+                    #[cfg(windows)]
+                    let _read_pin = crate::windows::pin_source_read(&file).ok()?;
                     crate::codex::read_header(
                         &mut file,
                         &source.native_session_id,
@@ -196,11 +208,10 @@ mod sources {
         if !allowed(home) || source.source_root_identity(home)? != expected_home {
             return Ok(None);
         }
-        let home_file = crate::filesystem::open_source(home, true)?;
+        let home_file = open_source(home, true)?;
         let directory = Directory::source(home)?;
-        if !approved_home.matches(&home_file.metadata()?)?
-            || directory.physical_identity()? != expected_home
-        {
+        directory.verify_identity(&home_file)?;
+        if CodexTitleHome::from_handle(&home_file)? != *approved_home {
             return Err(Error::SourceChanged);
         }
         let state = home.join("state_5.sqlite");
@@ -209,8 +220,8 @@ mod sources {
         }
         match AdmittedDatabase::open(&state) {
             Ok(database) => {
-                let opened_home = database.ancestor_handle(home)?.metadata()?;
-                if !approved_home.matches(&opened_home)? {
+                let opened_home = database.ancestor_handle(home)?;
+                if CodexTitleHome::from_handle(opened_home)? != *approved_home {
                     return Err(Error::SourceChanged);
                 }
                 let connection = database.connect(deadline)?;
@@ -278,6 +289,8 @@ mod sources {
         const FILENAME: &str = "session_index.jsonl";
 
         let file = directory.source_file(FILENAME)?;
+        #[cfg(windows)]
+        let _read_pin = crate::windows::pin_source_read(&file)?;
         let generation = FileGeneration::read(&file)?;
         if generation.len() > MAX_INDEX_BYTES {
             return Err(Error::Limit);
@@ -323,7 +336,7 @@ mod sources {
     pub(crate) fn cursor_store_title(
         path: &Path,
         id: &str,
-        expected_directory: (u64, u64),
+        expected_directory: &Directory,
         deadline: Instant,
     ) -> Result<Option<Value>> {
         #[derive(Deserialize)]
@@ -334,12 +347,8 @@ mod sources {
         }
 
         let database = AdmittedDatabase::open(path)?;
-        let directory = database
-            .ancestor_handle(path.parent().ok_or(Error::InvalidSource)?)?
-            .metadata()?;
-        if (directory.dev(), directory.ino()) != expected_directory {
-            return Err(Error::SourceChanged);
-        }
+        let directory = database.ancestor_handle(path.parent().ok_or(Error::InvalidSource)?)?;
+        expected_directory.verify_identity(directory)?;
         let connection = database.connect(deadline)?;
         require_table(&connection, "meta")?;
         let mut query = connection.prepare(
@@ -413,5 +422,5 @@ mod sources {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use sources::{cursor_store_title, database_allowed};

@@ -383,10 +383,7 @@ fn cloud_account_approval_requires_one_personal_anchor_and_rotation_cannot_chang
             *script.eligible.lock().unwrap() = Ok(vec![changed.clone()]);
             assert_eq!(engine.refresh(131, || true), Err(Failure::ReauthRequired));
             engine.wait_remote_logout();
-            assert_eq!(
-                *script.revoked.lock().unwrap(),
-                ["synthetic-refresh-0", "synthetic-refresh-1"]
-            );
+            assert_eq!(*script.revoked.lock().unwrap(), ["synthetic-refresh-1"]);
         } else {
             assert_eq!(callback, Err(Failure::ReauthRequired));
             engine.wait_remote_logout();

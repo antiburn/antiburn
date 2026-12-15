@@ -1,4 +1,4 @@
-#![cfg(all(unix, feature = "cloud"))]
+#![cfg(all(any(unix, windows), feature = "cloud"))]
 
 use antiburn_cloud_capture::{
     Candidate, Error, Limits, ProjectSelection, reopen_pi, routing::RepositoryActionTarget,
@@ -27,6 +27,8 @@ impl Journal {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let root = Path::new(root.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
         let cwd = root.join("checkout");
         fs::create_dir(&cwd).unwrap();
         Self {
@@ -112,6 +114,12 @@ fn records_origin_for_deleted_checkout_without_changing_source_or_identity() {
     assert_eq!(origin.tool.call_id, "remote:1");
     assert_eq!(origin.tool.result_entry_id, "2");
     assert_eq!(first.recorded_cwd, journal.cwd);
+    let file = fs::File::open(&journal.path).unwrap();
+    assert_eq!(
+        first.file_generation,
+        antiburn_cloud_capture::file_generation_key_from_handles(&[&file]).unwrap()
+    );
+    drop(file);
     fs::remove_dir(&journal.cwd).unwrap();
     let recovered = reopen_pi(&journal.path, "session", &Limits::default())
         .unwrap()
@@ -448,6 +456,70 @@ fn a_header_cwd_does_not_establish_the_tool_directory() {
     assert!(evidence.git_origin.is_none());
     assert_eq!(evidence.successful_writes.len(), 1);
     assert_eq!(evidence.successful_writes[0].path, target);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_writes_require_a_drive_path_or_a_relative_target_with_a_matching_cwd() {
+    let mut journal = Journal::new();
+    journal.entries[0]["cwd"] = json!(r"c:\Work Tree");
+    journal.cwd = PathBuf::from("C:/Work Tree");
+    for (index, target) in [
+        r".\src\file.rs",
+        "d:/Other/file.rs",
+        r"C:relative.rs",
+        r"\rooted.rs",
+        "/rooted.rs",
+        r".\D:\other.rs",
+        r".\\rooted.rs",
+        r"\\server\share\file.rs",
+        r"\\?\C:\work\file.rs",
+        r"\\.\C:\work\file.rs",
+        r"src\..\escape.rs",
+        r"C:\work\file.rs:stream",
+        r"src\CON.txt",
+        r"src\name. ",
+        "directory/",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = index.to_string();
+        journal.calls_with_cwd(vec![call(
+            "write",
+            &id,
+            json!({"path":target,"content":"a"}),
+        )]);
+        journal.result(
+            "write",
+            &id,
+            true,
+            &format!("Successfully wrote 1 bytes to {target}"),
+            Value::Null,
+        );
+    }
+    let evidence = journal
+        .write()
+        .routing_evidence(&Limits::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence.successful_writes.len(), 2);
+    let first = &evidence.successful_writes[0];
+    assert_eq!(first.path, Path::new(r"C:\Work Tree\src\file.rs"));
+    assert_eq!(first.recorded_target.as_deref(), Some(r".\src\file.rs"));
+    assert_eq!(
+        evidence.successful_writes[1].path,
+        Path::new(r"D:\Other\file.rs")
+    );
+
+    journal.entries[1]["cwd"] = json!(r"C:\work tree");
+    assert!(
+        journal
+            .write()
+            .routing_evidence(&Limits::default())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

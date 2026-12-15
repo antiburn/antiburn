@@ -1,7 +1,7 @@
 //! Model-key normalization and pricing lookup.
 //!
-//! The engine does not bundle a pricing catalog. Its caller installs a current
-//! snapshot at runtime, and unknown models remain explicitly unpriced.
+//! These lookups use only the caller's snapshot. The rate resolver handles
+//! bundled prices and comparison models separately.
 
 use std::collections::HashMap;
 

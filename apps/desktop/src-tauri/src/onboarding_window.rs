@@ -91,7 +91,13 @@ impl OnboardingWindowState {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         self.check_renderer(generation)?;
-        let (previous, saved) = store.set_onboarding_state(requested)?;
+        let (previous, saved) = store.set_onboarding_state(requested).inspect_err(|error| {
+            tracing::warn!(
+                event = "onboarding_progress_save_failed",
+                completing = requested == OnboardingState::Completed,
+                io_kind = ?error.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
+            );
+        })?;
         if saved == OnboardingState::Completed && !self.completed() {
             self.set_completed(true);
         }
@@ -133,6 +139,17 @@ pub(crate) fn completion_revision(app: &AppHandle) -> Option<u64> {
 pub(crate) fn reset(app: &AppHandle) -> anyhow::Result<()> {
     app.state::<OnboardingWindowState>()
         .reset(&app.state::<Store>())?;
+    let window_app = app.clone();
+    app.run_on_main_thread(move || {
+        if reopen_after_reset(&window_app).is_err() {
+            tracing::warn!(event = "onboarding_reopen_failed");
+        }
+    })?;
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+fn reopen_after_reset(app: &AppHandle) -> anyhow::Result<()> {
     crate::popover::retire_for_onboarding(app);
     crate::main_window::reset_for_onboarding(app);
     crate::tray::sync_onboarding(app);

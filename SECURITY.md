@@ -1,50 +1,75 @@
-# Security Policy
+# Security policy
 
 ## Reporting a vulnerability
 
-Please report vulnerabilities **privately** via GitHub's security advisories:
+Email [security@antiburn.com](mailto:security@antiburn.com) or use the
+[private GitHub form](https://github.com/antiburn/antiburn/security/advisories/new).
+Use either contact for Antiburn Cloud, Desktop, or the CLI. Do not open a
+public issue. For other bugs and feature requests, see [Support](SUPPORT.md).
 
-**[Report a vulnerability](https://github.com/antiburn/antiburn/security/advisories/new)**
+Describe the impact and how to reproduce the problem with made-up data.
+Leave out credentials, real transcripts, and customer data.
 
-Do not open public issues for security reports. We will acknowledge reports
-promptly, keep you informed of progress, and credit reporters in the fix's
-release notes unless you prefer otherwise.
+- For Antiburn Cloud, include the affected host, the action you took, and
+  when it happened, with the time zone.
+- For Desktop or the CLI, include the client version and operating system.
+
+Do not run scanners against any Antiburn service.
 
 ## Scope
 
-antiburn processes session data on-device and needs no account or backend.
-Optional analytics sends only the fields documented in
-[`docs/analytics.md`](docs/analytics.md). Reports of particular interest:
+Please report any of these problems:
 
-- any code path that sends session content, credentials, or anything else
-  about you to a service of ours, or to any third party — the one hard line
-  antiburn holds; returning your own token to its issuing provider is not a
-  violation of this, but sending it anywhere else is;
-- any code path that could cause network egress from `antiburn-local`, which
-  is supposed to have none;
-- discovery escaping its documented provider roots, following symlinks out of
-  an approved root, or writing to provider-owned stores;
-- a credential or token read for one purpose (calling its own issuing
-  provider, on your behalf) ending up logged, cached beyond that purpose, or
-  sent anywhere else;
-- transcript content leaving app-controlled local storage, appearing in logs,
-  or being exposed outside a visibility or analysis feature that needs it.
+- Antiburn uploads sessions without approval or to the wrong workspace.
+- Someone can access sessions without permission.
+- Any code in `antiburn-local` can send data over the network.
+- Session discovery reads outside documented provider folders, follows a
+  symlink outside an approved folder, or writes to a provider's data store.
+- Antiburn logs a provider credential or token, caches it beyond its intended
+  use, or sends it anywhere except to the issuing provider on your behalf.
+- Transcript content appears in logs, analytics, or requests outside the
+  features you enabled.
+
+## Expected network activity
+
+You can analyze sessions locally without an account. Local analysis does
+not upload sessions. The [privacy policy](docs/privacy-policy.md) explains
+what Antiburn stores and sends.
+
+- Signing in does not approve uploads. When you [approve a folder](docs/cloud/onboarding.md#choose-folders),
+  Antiburn uploads full matching sessions to the personal or team workspace
+  you chose. Sessions can include private thinking and file content from
+  outside that folder.
+- A CLI workspace search can send your query to Antiburn even if you have
+  not approved uploads. Use `antiburn search "example" --source local` to
+  search only on this computer.
+- If you enable [model-based checks](docs/privacy-policy.md#model-based-checks),
+  Antiburn can send selected session data to your chosen endpoint.
+  Model requests exclude private thinking.
+- Official releases start with [product analytics](docs/analytics.md) on.
+  Analytics exclude transcripts and credentials. You can turn analytics off
+  in **Settings > Privacy**.
 
 ## Supported versions
 
-Security fixes target the latest release; corrective releases are published
-rather than replacing assets under an existing tag.
+We fix Antiburn Cloud issues in the hosted service. Desktop and CLI security
+fixes target the latest release. We publish fixes in new releases instead of
+replacing files under an existing tag.
 
 ## What happens after you report
 
-How a report becomes a shipped fix, and what we do if a release or a signing key
-is ever compromised, is written down rather than improvised:
+We aim to acknowledge your report within two business days and keep you
+informed of progress. Tell us if you prefer anonymity or no credit.
 
-- [`docs/runbooks/security-releases.md`](docs/runbooks/security-releases.md) —
-  acknowledgement, the private fix, the release, and when the advisory goes out
-- [`docs/runbooks/compromised-release.md`](docs/runbooks/compromised-release.md)
-  — a published artifact or signing key in someone else's hands
-- [`docs/runbooks/rollback.md`](docs/runbooks/rollback.md) — superseding a bad
-  release without deleting or replacing anything published
-- [`docs/runbooks/updater-key-recovery.md`](docs/runbooks/updater-key-recovery.md)
-  — custody and rotation of the update signing key
+For Cloud, the Cloud maintainers review your report privately and let you
+know when they deploy a fix. If we publish a notice about the fix, we will
+credit you there unless you prefer otherwise.
+
+For Desktop and the CLI, we credit you in the release notes and advisory
+unless you prefer otherwise. Our [security release guide](docs/runbooks/security-releases.md)
+explains how we prepare fixes privately and publish releases and advisories.
+We also document how we:
+
+- [Respond to a compromised release or signing key](docs/runbooks/compromised-release.md).
+- [Correct a bad release](docs/runbooks/rollback.md) without deleting or replacing published files.
+- [Protect and rotate the update signing key](docs/runbooks/updater-key-recovery.md).

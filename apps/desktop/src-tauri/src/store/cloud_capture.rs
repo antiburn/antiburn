@@ -2,7 +2,7 @@
 
 use antiburn_cloud_capture::CaptureSourceKind;
 use serde::{Deserialize, Serialize};
-use std::path::{Component, Path};
+use std::path::Path;
 
 #[path = "cloud_projects.rs"]
 pub(crate) mod projects;
@@ -69,18 +69,26 @@ pub(crate) struct RootScope {
     pub source_kind: SourceKind,
 }
 
-/// Validate a historical recorded path without opening any project files.
+/// Validate a provider root or saved folder without opening project files.
 pub(crate) fn valid_project_path(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 4096
-        && !value.chars().any(char::is_control)
-        && Path::new(value).is_absolute()
-        && (value == "/" || !value.ends_with('/'))
-        && !value.contains("//")
-        && !value.split('/').any(|part| part == "." || part == "..")
-        && Path::new(value)
-            .components()
-            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+    if value.len() > 4096 || value.chars().any(char::is_control) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        antiburn_cloud_sync::policy::valid_windows_route_path(Path::new(value))
+    }
+    #[cfg(not(windows))]
+    {
+        use std::path::Component;
+        Path::new(value).is_absolute()
+            && (value == "/" || !value.ends_with('/'))
+            && !value.contains("//")
+            && !value.split('/').any(|part| part == "." || part == "..")
+            && Path::new(value)
+                .components()
+                .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+    }
 }
 
 #[cfg(test)]

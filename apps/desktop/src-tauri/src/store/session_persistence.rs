@@ -272,25 +272,25 @@ struct UpsertedSession {
     incarnation: Incarnation,
 }
 
-pub(super) fn upsert_sessions_locked(
-    connection: &mut Connection,
+/// Reserve the writer before checking source bindings or reading session state.
+pub(super) fn upsert_sessions_in(
+    tx: &rusqlite::Transaction<'_>,
     records: &[SessionRecord],
     evidence_agents: &[&str],
     source_confirmed: bool,
     folder_evidence: Option<&folder_session_evidence::FolderSessionEvidence>,
     checkout: Option<&model::PiCheckoutCheck>,
-) -> Result<SessionUpsertResult> {
-    let tx = connection.transaction()?;
+) -> Result<Vec<(SessionKey, Incarnation)>> {
     let mut incarnations = Vec::with_capacity(records.len());
     let now = crate::retention::unix_now();
     for record in records {
-        let upserted = upsert_session_in(&tx, record)?;
+        let upserted = upsert_session_in(tx, record)?;
         if let Some(evidence) = folder_evidence {
-            folder_session_evidence::replace_in(&tx, &record.key, evidence)?;
+            folder_session_evidence::replace_in(tx, &record.key, evidence)?;
         }
         if let Some(checkout) = checkout {
             write_pi_checkout_check(
-                &tx,
+                tx,
                 &record.key,
                 upserted.previous_generation.is_none(),
                 checkout,
@@ -302,14 +302,13 @@ pub(super) fn upsert_sessions_locked(
         if evidence_agents.contains(&record.key.agent.as_str())
             && (generation_increased
                 || upserted.activity_cursor_changed
-                || (source_confirmed && evidence_source_missing_in(&tx, &record.key)?))
+                || (source_confirmed && evidence_source_missing_in(tx, &record.key)?))
         {
-            enroll_evidence_after_source_update_in(&tx, &record.key, now, source_confirmed)?;
+            enroll_evidence_after_source_update_in(tx, &record.key, now, source_confirmed)?;
         }
         incarnations.push((record.key.clone(), upserted.incarnation));
     }
-    tx.commit()?;
-    Ok((incarnations, revision_of(connection)))
+    Ok(incarnations)
 }
 
 fn write_pi_checkout_check(

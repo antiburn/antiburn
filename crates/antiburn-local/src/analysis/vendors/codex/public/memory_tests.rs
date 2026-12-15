@@ -152,12 +152,12 @@ fn a_serialized_codex_collab_fixture_snapshot_keeps_its_legacy_bound() {
     assert_eq!(visit.outcome, VisitOutcome::AcceptedFull);
     sink.observe_source_outcome(visit.outcome);
     let snapshot = sink.snapshot(visit.resume.unwrap()).unwrap();
-    let state: ReadState = postcard::from_bytes(&snapshot.adapter.0).unwrap();
+    let (state, baseline): (ReadState, Usage) = postcard::from_bytes(&snapshot.adapter.0).unwrap();
     let public_bound = assert_public_bound(&state.public.0);
     // The old fixture ceiling still covers the parser and all old snapshot fields.
     snapshot_memory::assert_snapshot_bounds(
         &snapshot,
-        AdapterSnapshot(postcard::to_allocvec(&state.parser).unwrap()),
+        AdapterSnapshot(postcard::to_allocvec(&(&state.parser, baseline)).unwrap()),
         4 * 1024,
         snapshot_memory::encoded_size(&state.public),
         public_bound,

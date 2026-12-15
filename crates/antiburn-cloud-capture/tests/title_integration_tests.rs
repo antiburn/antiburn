@@ -1,4 +1,4 @@
-#![cfg(all(unix, feature = "cloud"))]
+#![cfg(all(any(unix, windows), feature = "cloud"))]
 
 use antiburn_cloud_capture::{Limits, title};
 use md5::{Digest, Md5};
@@ -119,7 +119,12 @@ fn codex_observes_only_the_matching_title_and_uses_the_recorded_clear() {
 fn cursor_reads_only_the_exact_session_meta_row_and_bounds_utf8() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
+    #[cfg(windows)]
+    let root = Path::new(root.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
     let work = root.join("work");
+    #[cfg(windows)]
+    let project_key = work.to_str().unwrap().replace([':', '\\'], "-");
+    #[cfg(unix)]
     let project_key = work
         .to_str()
         .unwrap()

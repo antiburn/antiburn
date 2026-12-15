@@ -1,7 +1,10 @@
 use super::*;
 use serde_json::json;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+#[cfg(windows)]
+use std::path::Path;
 use std::{
-    os::unix::fs::symlink,
     path::PathBuf,
     sync::{
         Arc,
@@ -31,14 +34,20 @@ async fn start(
     + 'static,
     current: impl Fn(u64) -> bool + Clone + Send + 'static,
 ) -> (PathBuf, JoinHandle<()>) {
-    let path = directory.join(SOCKET_NAME);
-    let directory = directory.to_owned();
+    let path = directory.to_owned();
+    #[cfg(unix)]
+    let directory = path.clone();
+    #[cfg(unix)]
     let (socket, lock) = tokio::task::spawn_blocking(move || bind(&directory))
         .await
         .unwrap()
         .unwrap();
+    #[cfg(unix)]
     let socket = UnixListener::from_std(socket).unwrap();
+    #[cfg(windows)]
+    let socket = Listener::bind(&path).unwrap();
     let task = tokio::spawn(async move {
+        #[cfg(unix)]
         let _lock = lock;
         serve(socket, load, current).await;
     });
@@ -46,8 +55,12 @@ async fn start(
 }
 
 async fn exchange(path: &Path, request: &[u8]) -> Vec<u8> {
-    let mut stream = UnixStream::connect(path).await.unwrap();
+    #[cfg(unix)]
+    let mut stream = UnixStream::connect(path.join(SOCKET_NAME)).await.unwrap();
+    #[cfg(windows)]
+    let mut stream = crate::cloud::device_broker::test_client(path);
     stream.write_all(request).await.unwrap();
+    #[cfg(unix)]
     stream.shutdown().await.unwrap();
     let mut result = Vec::new();
     timeout(Duration::from_secs(3), stream.read_to_end(&mut result))
@@ -125,6 +138,7 @@ async fn returns_unavailable_instead_of_truncating_a_claim() {
     task.abort();
 }
 
+#[cfg(unix)]
 #[test]
 fn binds_privately_and_recovers_only_after_the_previous_owner_exits() {
     let directory = directory();
@@ -145,6 +159,7 @@ fn binds_privately_and_recovers_only_after_the_previous_owner_exits() {
     assert!(bind(directory.path()).is_ok());
 }
 
+#[cfg(unix)]
 #[test]
 fn rejects_shared_directories_and_symlinked_entries() {
     let directory = directory();

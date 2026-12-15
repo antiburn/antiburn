@@ -23,6 +23,30 @@ fn input(source: RawSource) -> SessionInput {
     }
 }
 
+#[test]
+fn cursor_prices_missing_usage_by_character_without_measuring_tokens() {
+    let input = input(RawSource::Jsonl(
+        r#"{"role":"user","content":"éééé"}
+{"role":"assistant","message":{"model":"test-model","content":[{"type":"text","text":"reply"}]}}"#
+            .into(),
+    ));
+    let mut sink = SessionMetricsAccumulator::new("cursor", "synthetic");
+    reader_for("cursor").visit(&input, &mut sink).unwrap();
+    let metrics = sink.metrics();
+    let priced = &metrics.pricing_breakdown["test-model"];
+    assert_eq!((priced.input_tokens, priced.output_tokens), (1, 2));
+    assert_eq!(
+        (priced.cache_read_tokens, priced.cache_creation_tokens),
+        (0, 0)
+    );
+    assert!(
+        metrics
+            .model_breakdown
+            .values()
+            .all(|tokens| { tokens.input_tokens == 0 && tokens.output_tokens == 0 })
+    );
+}
+
 fn evidence(input: &SessionInput) -> SessionEvidence {
     let reader = reader_for("cursor");
     let store = MemoryTurnRowStore::new("cursor", "synthetic");

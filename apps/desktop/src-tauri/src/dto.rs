@@ -236,9 +236,11 @@ pub struct SessionAnalysis {
     /// pass is already queued or running behind, or whose transcript has
     /// since moved on. The data on screen is real, just not the latest —
     /// unlike [`Self::analysis_pending`], which means there is nothing to
-    /// show yet. The view keeps polling and swaps in the fresh pass once the
-    /// worker publishes it.
+    /// show yet.
     pub analysis_stale: bool,
+    /// The worker stopped refreshing an older analysis. Show the saved metrics
+    /// with a failure notice instead of a progress indicator.
+    pub analysis_refresh_failed: bool,
     /// The tools this session called, most-called first, capped at
     /// [`MAX_CALLED_TOOLS`]. `None` when the session has no tool evidence.
     ///

@@ -2082,9 +2082,9 @@
           "cost": {
             "cacheReadUsd": 0.0,
             "cacheWriteUsd": 0.0,
-            "inputUsd": 0.00007500000000000001,
+            "inputUsd": 0.000075,
             "outputUsd": 0.0,
-            "totalUsd": 0.00007500000000000001
+            "totalUsd": 0.000075
           },
           "hasThinking": false,
           "isCacheRehydration": false,

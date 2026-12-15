@@ -40,7 +40,7 @@ async fn save_choice(
     saved.folders.insert(
         id.into(),
         SavedFolder {
-            path: path.to_owned(),
+            path: folder.path,
             directory_id: Some(folder.id.as_str().into()),
         },
     );
@@ -77,7 +77,7 @@ fn resolve_routes(policy: &PolicySnapshot, routes: Vec<RouteEvidence>) -> Vec<Wo
 #[tokio::test]
 async fn nested_cwd_routes_to_the_nearest_reviewed_folder_without_crossing_a_checkout() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let root = crate::cloud::file_sources::provider_test_path(temp.path());
     let child = root.join("private");
     let cwd = child.join("src");
     fs::create_dir_all(&cwd).unwrap();
@@ -113,7 +113,7 @@ async fn nested_cwd_routes_to_the_nearest_reviewed_folder_without_crossing_a_che
         panic!("expected CWD evidence");
     };
     assert_eq!(&evidence.folders[1..3], ["private", "root"]);
-    assert_eq!(proofs[1].path, child);
+    assert!(route_paths_equal(&proofs[1].path, &child));
     assert_eq!(resolve_routes(&policy, routes.clone()), [workspace("team")]);
     policy.choices.get_mut("private").unwrap().decision = FolderDecision::Excluded;
     assert!(resolve_routes(&policy, routes).is_empty());
@@ -135,7 +135,7 @@ async fn nested_cwd_routes_to_the_nearest_reviewed_folder_without_crossing_a_che
 #[tokio::test]
 async fn live_origin_matches_an_alternate_checkout_until_a_saved_child_controls_it() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let root = crate::cloud::file_sources::provider_test_path(temp.path());
     let checkout = root.join("alternate");
     let child = checkout.join("private");
     let cwd = child.join("src");
@@ -196,7 +196,7 @@ async fn live_origin_matches_an_alternate_checkout_until_a_saved_child_controls_
 #[tokio::test]
 async fn replacement_ancestor_does_not_fall_back_to_an_enclosing_approval() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let root = crate::cloud::file_sources::provider_test_path(temp.path());
     let child = root.join("private");
     let cwd = child.join("src");
     fs::create_dir_all(&cwd).unwrap();
@@ -220,7 +220,7 @@ async fn historical_pi_origin_cannot_bypass_a_saved_ancestor_choice() {
     use antiburn_cloud_capture::routing::{RecordedGitOrigin, ToolRecordBinding};
 
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
+    let root = crate::cloud::file_sources::provider_test_path(temp.path());
     let child = root.join("private");
     let cwd = child.join("gone/src");
     fs::create_dir(&child).unwrap();
