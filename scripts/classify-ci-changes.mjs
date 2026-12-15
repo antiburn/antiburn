@@ -183,7 +183,11 @@ export const CROSS_WORKSPACE_INPUTS = {
   "fixtures/cloud/session-title/cleared.json": ["cloud-capture"],
   "fixtures/cloud/session-title/recorded.json": ["cloud-capture"],
   "fixtures/cloud/six-routes/": ["cloud-capture", "cloud-sync", "shell"],
-  "fixtures/cloud/six-routes/opencode/opencode.sql": ["cloud-capture", "shell"],
+  "fixtures/cloud/six-routes/opencode/opencode.sql": [
+    "cloud-capture",
+    "engine",
+    "shell",
+  ],
   "fixtures/pricing/mixed-model.json": ["engine"],
   "fixtures/pricing/rates.json": ["engine"],
   "plugins/antiburn-live/hooks/catalog.ts": ["engine"],

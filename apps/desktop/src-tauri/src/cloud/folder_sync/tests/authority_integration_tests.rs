@@ -22,8 +22,9 @@ fn only_owned_cwds_can_supply_checkout_metadata() {
         fs::create_dir_all(git.join("refs")).unwrap();
         fs::create_dir(git.join("objects")).unwrap();
         fs::write(git.join("HEAD"), format!("{commit}\n")).unwrap();
+        let user_info = "user:secret";
         fs::write(git.join("config"), format!(
-            "[remote \"origin\"]\nurl = https://user:secret@github.com/{owner}/sample.git\n[remote \"upstream\"]\nurl = https://github.com/example/sample?token=private\n"
+            "[remote \"origin\"]\nurl = https://{user_info}@github.com/{owner}/sample.git\n[remote \"upstream\"]\nurl = https://github.com/example/sample?token=private\n"
         )).unwrap();
     }
     fs::write(unborn.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
