@@ -28,6 +28,7 @@ const ALLOWED_FRONTEND_LICENSES = new Set([
   "ISC",
   "MIT",
   "MIT AND ISC",
+  "MIT AND ISC AND BSD-3-Clause",
   "MIT OR Apache-2.0",
   "OFL-1.1",
 ]);

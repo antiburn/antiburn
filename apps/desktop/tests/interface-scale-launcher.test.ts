@@ -15,7 +15,7 @@ const launcher = pathToFileURL(
   ),
 )
 const require = createRequire(launcher)
-const compilerPackage = require.resolve("@typescript/native/package.json")
+const compilerPackage = require.resolve("typescript-native/package.json")
 const compiler = path.resolve(path.dirname(compilerPackage), require(compilerPackage).bin.tsc)
 const playwright = require.resolve("@playwright/test/cli")
 const originalArgv = process.argv
