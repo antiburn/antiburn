@@ -211,7 +211,7 @@ fn query(
     let table = TABLES[index];
     let mut statement =
         connection.prepare(&page_sql(connection, table, checkpoint.after.is_some()))?;
-    let mut rows = statement.query(params![upper, limit as i64, checkpoint.after,])?;
+    let mut rows = statement.query(params![checkpoint.after.unwrap_or(upper), limit as i64])?;
     let mut by_root = BTreeMap::<String, i64>::new();
     let mut root_query = connection.prepare(&root_sql(connection, table.format, schema))?;
     let mut count = 0;
@@ -269,11 +269,9 @@ fn query(
 fn page_sql(connection: &Connection, table: Table, resume: bool) -> String {
     let activity = activity_sql(connection, table.name);
     // Apply the cutoff after visiting this range. Filtering before LIMIT could read the whole table.
-    let seek = if resume {
-        "AND s.rowid < ?3"
-    } else {
-        "AND ?3 IS NULL"
-    };
+    // Two upper bounds let SQLite seek to the initial row and scan past
+    // every previous page. The last row already lies within that bound.
+    let seek = if resume { "<" } else { "<=" };
     let relationship = match table.name {
         "part"
             if db_table_has_column(connection, "part", "message_id")
@@ -288,7 +286,7 @@ fn page_sql(connection: &Connection, table: Table, resume: bool) -> String {
     let owner = bounded_key(table.owner);
     format!(
         "SELECT s.rowid, {owner}, {activity}, {relationship}
-           FROM {} AS s WHERE s.rowid <= ?1 {seek} ORDER BY s.rowid DESC LIMIT ?2",
+           FROM {} AS s WHERE s.rowid {seek} ?1 ORDER BY s.rowid DESC LIMIT ?2",
         table.name
     )
 }

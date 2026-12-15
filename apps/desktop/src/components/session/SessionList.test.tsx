@@ -1194,7 +1194,7 @@ describe("SessionList — rows", () => {
       ]),
     })
 
-    expect(screen.getByLabelText(/Refreshing/)).toHaveTextContent("1/6 failed")
+    expect(screen.getByLabelText(/Refreshing/)).toHaveTextContent("1 failed · Refreshing")
     expect(screen.queryByText("Refreshing Burn Checks…")).toBeNull()
   })
 

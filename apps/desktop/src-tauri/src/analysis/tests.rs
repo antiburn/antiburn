@@ -2224,14 +2224,17 @@ fn cached_costs_re_price_from_the_stored_breakdown() {
     let cost = cost.expect("a known model prices");
     assert!((cost.input_usd - 5.0).abs() < 1e-9);
 
-    // An unpriceable model yields no estimate rather than a wrong zero.
+    // Keep the recorded model name when the estimate uses a benchmark.
     let unknown = serde_json::to_string(&HashMap::from([(
         "some-unreleased-model".to_string(),
-        ModelTokens::default(),
+        ModelTokens {
+            input_tokens: 1_000_000,
+            ..ModelTokens::default()
+        },
     )]))
     .unwrap();
     let (cost, models) = price_cached_breakdown(&unknown, &unknown);
-    assert!(cost.is_none());
+    assert!(cost.unwrap().input_usd > 0.0);
     assert_eq!(models, vec!["some-unreleased-model".to_string()]);
 
     // Garbage in the cache degrades to "unknown", never to a panic.

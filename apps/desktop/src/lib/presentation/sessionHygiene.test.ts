@@ -27,6 +27,16 @@ const PAYLOAD: SessionHygienePayload = {
 }
 
 describe("sessionHygieneChecks", () => {
+  it("waits for new evidence before showing passes and skips disabled checks", () => {
+    const payload = { ...PAYLOAD, badges: PAYLOAD.badges.slice(0, 2) }
+    const stale = sessionHygieneChecks({ ...payload, evidenceState: "stale" })
+    expect(stale.map((check) => check.status)).toEqual(["finding", "notAssessed"])
+    expect(sessionHygieneChecks(payload).map((check) => check.status)).toEqual([
+      "finding",
+      "clean",
+    ])
+  })
+
   it("maps every engine identifier to reader copy in a stable order", () => {
     expect(sessionHygieneChecks(PAYLOAD).map(({ id, title }) => ({ id, title }))).toEqual([
       { id: "sessionOverdepth", title: "Session went too deep" },

@@ -144,6 +144,8 @@ pub(crate) struct PublishedReplay {
     pub rows: Vec<TurnRow>,
     pub record: AnalysisRecord,
     pub relations: Vec<RelationRecord>,
+    pub stale: bool,
+    pub refresh_failed: bool,
 }
 
 /// Internal-scalar key holding the protected directories the last pass declined
@@ -3155,11 +3157,45 @@ impl Store {
         let Some(record) = analysis_in(&connection, key)? else {
             return Ok(None);
         };
-        let relations = relations_in(&connection, key)?;
+        // A failed pass can update the evidence generation without replacing
+        // the analysis. Compare the generation of the rows we actually serve.
+        let (stale, failed, cursor) = connection.query_row(
+            "SELECT e.status IN ('pending', 'processing')
+                    OR s.strict_fingerprint_pending = 1 OR s.source_generation <> ?4,
+                    e.status = 'failed', s.activity_cursor
+               FROM session s JOIN session_evidence e USING (environment_key, agent, session_id)
+              WHERE s.environment_key = ?1 AND s.agent = ?2 AND s.session_id = ?3",
+            params![
+                key.environment_key,
+                key.agent,
+                key.session_id,
+                record.analyzed_generation
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)),
+        )?;
+        let mut relations = relations_in(&connection, key)?;
+        if key.environment_key == "native" && key.agent == "opencode" {
+            let binding = selected_source::OpenCodeDatabaseBinding::from_activity_cursor(
+                &cursor,
+                key.provider_session_id(),
+            );
+            // A legacy parent may have a scoped child. Match the admitted
+            // database before using any scoped ID as a provider row key.
+            relations.retain(|relation| {
+                let id = key.provider_id_for(&relation.related_id);
+                relation.kind != RelationKind::Subagent
+                    || id == relation.related_id
+                    || binding.as_ref().is_some_and(|binding| {
+                        binding.session_key(id).session_id == relation.related_id
+                    })
+            });
+        }
         Ok(Some(PublishedReplay {
             rows,
             record,
             relations,
+            stale,
+            refresh_failed: stale && failed,
         }))
     }
 

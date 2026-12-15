@@ -758,7 +758,8 @@ pub fn query_model_breakdown(
     Ok(breakdown)
 }
 
-const PRICING_BREAKDOWN_SQL: &str = "SELECT COALESCE(model, ''), speed, input_tokens, output_tokens,
+const PRICING_BREAKDOWN_SQL: &str = "SELECT COALESCE(model, ''),
+        COALESCE(speed, json_extract(accounting_json, '$.pricingSpeed')), input_tokens, output_tokens,
         cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, accounting_json IS NOT NULL, ts_ms
    FROM turn
   WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3 AND claim_fence IN (?4, ?5) AND (claim_fence = ?4 OR (claim_fence = ?5 AND source_key IN (SELECT value FROM json_each(?6))))

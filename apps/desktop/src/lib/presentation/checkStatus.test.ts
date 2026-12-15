@@ -89,19 +89,19 @@ describe("sessionBurnCheckPresentation", () => {
     ])
   })
 
-  it("uses a pass verdict while keeping unassessed coverage visible", () => {
+  it("keeps an incomplete verdict when only some checks passed", () => {
     const value = sessionBurnCheckPresentation(
       sessionStatuses("clean", "clean", "notAssessed"),
       "ready",
     )
-    expect(value.state).toBe("assessedPassed")
-    expect(value.headline).toBe("All assessed Burn Checks passed")
-    expect(value.compactPhrase.text).toBe("2/2 passed")
+    expect(value.state).toBe("incomplete")
+    expect(value.headline).toBe("Burn Checks incomplete")
+    expect(value.compactPhrase.text).toBe("2 passed · 1 not assessed")
     expect(value.breakdownPhrases.map((phrase) => phrase.text)).toEqual([
       "2 passed",
       "1 not assessed",
     ])
-    expect(value.indicator.kind).toBe("pass")
+    expect(value.indicator.kind).toBe("segments")
     expect(value.accessibleDescription).toContain("2 session burn checks")
   })
 
@@ -126,7 +126,7 @@ describe("sessionBurnCheckPresentation", () => {
     ["activelyGrowing", "Burn Checks awaiting session data"],
     ["unsupported", "Burn Checks not supported"],
     ["failed", "Burn Checks unavailable"],
-    ["ready", "Burn Checks not assessed"],
+    ["ready", "No active session checks"],
   ] as const)("maps %s evidence with no result to %s", (lifecycle, expected) => {
     const value = sessionBurnCheckPresentation([], lifecycle)
     expect(value.headline).toBe(expected)
@@ -135,6 +135,15 @@ describe("sessionBurnCheckPresentation", () => {
       expect(value.state).toBe("unavailable")
       expect(value.indicator.kind).toBe("neutral")
     }
+  })
+
+  it("does not count stale passes with or without a previous finding", () => {
+    const stale = sessionBurnCheckPresentation(sessionStatuses("clean", "notAssessed"), "stale")
+    expect(stale.compactPhrase.text).toBe("Refreshing Burn Checks…")
+    expect(stale.indicator.kind).toBe("running")
+    const mixed = sessionBurnCheckPresentation(sessionStatuses("finding", "clean"), "stale")
+    expect(mixed.counts).toEqual({ failed: 1, passed: 0, unassessed: 1 })
+    expect(mixed.accessibleDescription).not.toContain("passed")
   })
 
   it("preserves results and discloses stale, growing, and failed refreshes", () => {
@@ -169,7 +178,8 @@ describe("sessionBurnCheckPresentation", () => {
 
   it("keeps processing separate from unavailable and unassessed counts", () => {
     const value = sessionBurnCheckPresentation(sessionStatuses("clean"), "processing")
-    expect(value.compactPhrase.text).toBe("1/1 passed")
+    expect(value.compactPhrase.text).toBe("1 passed · Running")
+    expect(value.accessibleDescription).not.toContain("All passed")
     expect(value.counts.unassessed).toBe(0)
     expect(value.contextPhrases).toEqual(["Running", "Evidence incomplete"])
   })

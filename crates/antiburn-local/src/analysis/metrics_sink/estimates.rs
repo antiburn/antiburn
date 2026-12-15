@@ -99,7 +99,7 @@ impl Gaps {
             model: model.and_then(|s| models.intern(s)),
             rate: pricing::request_rate(
                 model.unwrap_or_default(),
-                event.speed.as_deref(),
+                event.pricing_speed(),
                 if event.cumulative_delta {
                     0
                 } else {

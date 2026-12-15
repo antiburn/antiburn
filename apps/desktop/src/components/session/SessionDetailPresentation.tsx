@@ -129,6 +129,7 @@ export interface SessionDetailPresentationProps {
   hygiene: SessionHygienePayload
   /** Whether a newer analysis is on its way while `summary` stays on screen. */
   refreshing?: boolean
+  refreshFailed?: boolean
   /** Whether producing it failed. */
   error: boolean
   /** The session this view describes. */
@@ -722,6 +723,7 @@ export function SessionDetailPresentation({
   loading,
   hygiene,
   refreshing = false,
+  refreshFailed = false,
   error,
   session,
   supportsAnalysis,
@@ -1120,6 +1122,11 @@ export function SessionDetailPresentation({
       </div>
 
       <div key={sessionIdentityKey(session)} className="relative flex min-h-0 flex-1 flex-col">
+        {ready && !error && refreshFailed && (
+          <p role="status" className="type-callout text-system-orange px-10 py-3">
+            Refresh failed. Showing the last saved analysis.
+          </p>
+        )}
         {(showSkeleton || (ready && (error || empty))) && (
           <div className="min-h-0 flex-1 overflow-y-auto py-3">
             {showSkeleton && <SessionDetailSkeleton />}

@@ -421,6 +421,12 @@ pub struct NormalizedEvent {
 }
 
 impl NormalizedEvent {
+    pub(crate) fn pricing_speed(&self) -> Option<&str> {
+        self.speed
+            .as_deref()
+            .or_else(|| self.accounting.as_ref()?.pricing_speed.as_deref())
+    }
+
     pub fn subagent_launch_count(&self) -> u32 {
         self.proven_subagent_launches.unwrap_or_else(|| {
             self.tools

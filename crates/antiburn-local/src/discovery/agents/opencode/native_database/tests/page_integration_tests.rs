@@ -173,6 +173,32 @@ fn scope_validates_v1_part_ownership_and_promotes_v2_child_activity_in_its_store
 }
 
 #[test]
+fn a_deep_page_does_not_revisit_newer_messages() {
+    let connection = Connection::open_in_memory().unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE session_message(session_id TEXT, time_created INTEGER);
+         WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<10000)
+         INSERT INTO session_message SELECT 'root', n FROM rows;",
+        )
+        .unwrap();
+    let table = TABLES
+        .iter()
+        .find(|table| table.name == "session_message")
+        .unwrap();
+    let mut query = connection
+        .prepare(&page_sql(&connection, *table, true))
+        .unwrap();
+    let ids = query
+        .query_map(params![5, 3], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(ids, [4, 3, 2]);
+    assert!(query.get_status(rusqlite::StatementStatus::VmStep) < 1000);
+}
+
+#[test]
 fn resumed_scan_uses_the_rowid_index_without_a_sort() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("opencode.db");
@@ -182,7 +208,7 @@ fn resumed_scan_uses_the_rowid_index_without_a_sort() {
         let plan = connection
             .prepare(&sql)
             .unwrap()
-            .query_map(params![100, 4, 90], |row| row.get::<_, String>(3))
+            .query_map(params![90, 4], |row| row.get::<_, String>(3))
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();

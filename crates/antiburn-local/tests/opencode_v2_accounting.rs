@@ -504,6 +504,50 @@ fn partial_step_counts_allocate_only_missing_categories_to_each_model() {
 }
 
 #[test]
+fn cost_rounding_at_the_inclusive_limit_preserves_attribution() {
+    let (_directory, path, input) = fixture();
+    let mut message = assistant();
+    message["cost"] = json!(5.0);
+    insert(&path, "msg_cost", "assistant", 0, message);
+    let db = Connection::open(&path).unwrap();
+    for (cost, matched) in [
+        (5.000_000_001, true),
+        (4.999_999_999, true),
+        (5.000_000_002, false),
+        (4.999_999_998, false),
+    ] {
+        db.execute(
+            "UPDATE session_v2 SET cost=?1, tokens_input=10, tokens_output=3,
+             tokens_reasoning=2, tokens_cache_read=7, tokens_cache_write=5",
+            [cost],
+        )
+        .unwrap();
+        let mut capture = Capture::default();
+        reader_for_input(&input)
+            .visit(&input, &mut capture)
+            .unwrap();
+        let summary = capture.summary.unwrap();
+        let accounting = summary.accounting.unwrap();
+        assert_eq!(
+            accounting.token_reconciliation(),
+            UsageReconciliation::Matched
+        );
+        assert_eq!(
+            accounting.cost_reconciliation() == UsageReconciliation::Matched,
+            matched,
+            "aggregate cost {cost}"
+        );
+        assert_eq!(
+            summary
+                .coverage_gaps
+                .contains(&antiburn_local::analysis::PartialReason::AttributionIncomplete),
+            !matched,
+            "aggregate cost {cost}"
+        );
+    }
+}
+
+#[test]
 fn malformed_accounting_keeps_valid_steps_and_does_not_create_remainder_events() {
     let (_directory, path, input) = fixture();
     let mut malformed = assistant();

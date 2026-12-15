@@ -115,6 +115,9 @@ impl CalculatedCost {
 #[serde(rename_all = "camelCase")]
 pub struct StepAccounting {
     pub native_variant: Option<String>,
+    /// A request setting can select a price but cannot prove the served tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_speed: Option<String>,
     pub token_classes: Option<TokenClasses>,
     pub calculated_cost: Option<CalculatedCost>,
 }
@@ -124,8 +127,12 @@ impl StepAccounting {
         self.native_variant.as_ref().is_none_or(|variant| {
             variant.len() <= super::EVIDENCE_STRING_CAP && !variant.contains('\0')
         }) && self
-            .token_classes
-            .is_none_or(|tokens| tokens.normalized_usage().is_some())
+            .pricing_speed
+            .as_deref()
+            .is_none_or(|speed| matches!(speed, "standard" | "fast" | "ultrafast"))
+            && self
+                .token_classes
+                .is_none_or(|tokens| tokens.normalized_usage().is_some())
             && self
                 .calculated_cost
                 .is_none_or(|cost| cost.usd.is_finite() && cost.usd >= 0.0)
@@ -217,10 +224,12 @@ impl SourceAccounting {
         {
             return UsageReconciliation::Inconsistent;
         }
-        let difference = aggregate.usd - retained.usd;
-        if difference.abs() <= 0.000_000_001 {
+        // Round the inclusive limit at the same precision as the larger total.
+        // Subtracting the totals can put a one-nanodollar gap above the limit.
+        if aggregate.usd.max(retained.usd) <= aggregate.usd.min(retained.usd) + 0.000_000_001 {
             UsageReconciliation::Matched
-        } else if let Some(cost) = CalculatedCost::producer_calculated(difference) {
+        } else if let Some(cost) = CalculatedCost::producer_calculated(aggregate.usd - retained.usd)
+        {
             UsageReconciliation::Unallocated(cost)
         } else {
             UsageReconciliation::Inconsistent

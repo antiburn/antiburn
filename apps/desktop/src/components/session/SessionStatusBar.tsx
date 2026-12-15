@@ -1,6 +1,9 @@
 import type { SessionHygieneEvidenceState } from "../../lib/insightsIpc"
 import { sessionBurnCheckPresentation } from "../../lib/presentation/checkStatus"
-import type { SessionHygieneCheck } from "../../lib/presentation/sessionHygiene"
+import {
+  notAssessedReasonLabel,
+  type SessionHygieneCheck,
+} from "../../lib/presentation/sessionHygiene"
 import { BurnCheckStatus } from "../burn-checks/BurnCheckStatus"
 import { BURN_CHECK_MARKS, type BurnCheckMark } from "../burn-checks/burnCheckMarks"
 import { Tooltip } from "../presentation/Tooltip"
@@ -51,7 +54,10 @@ function tooltipCheckTitle(check: SessionHygieneCheck): string {
     : check.title
 }
 
-function renderTooltip(checks: SessionHygieneCheck[]) {
+function renderTooltip(
+  checks: SessionHygieneCheck[],
+  evidenceState: SessionHygieneEvidenceState,
+) {
   const groups = (["finding", "clean", "notAssessed"] as const)
     .map((status) => checks.filter((check) => check.status === status))
     .filter((group) => group.length > 0)
@@ -84,6 +90,11 @@ function renderTooltip(checks: SessionHygieneCheck[]) {
                     />
                     <span className={`type-callout text-pretty ${mark.textClass}`}>
                       {tooltipCheckTitle(check)}
+                      {evidenceState === "ready" &&
+                      check.status === "notAssessed" &&
+                      check.notAssessedReason ? (
+                        <span>: {notAssessedReasonLabel(check.notAssessedReason)}</span>
+                      ) : null}
                     </span>
                   </li>
                 ))}
@@ -104,8 +115,12 @@ export function SessionStatusBar({
   limitBadge,
 }: SessionStatusBarProps) {
   const presentation = sessionBurnCheckPresentation(checks, evidenceState)
-  const hasCheckDetails = checks.length > 0
-  const tooltip = hasCheckDetails ? renderTooltip(checks) : presentation.accessibleDescription
+  const details =
+    evidenceState === "stale" ? checks.filter((check) => check.status !== "clean") : checks
+  const tooltip =
+    details.length > 0
+      ? renderTooltip(details, evidenceState)
+      : presentation.accessibleDescription
 
   return (
     <div

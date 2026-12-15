@@ -114,7 +114,7 @@ describe("SessionStatusBar", () => {
     expect(verdict).not.toHaveTextContent("not assessed")
   })
 
-  it("uses a pass mark while disclosing partial all-pass coverage", () => {
+  it("shows partial coverage without a pass mark", () => {
     const checks = WITH_NOT_ASSESSED.map((check) =>
       check.status === "finding"
         ? { ...check, status: "clean" as const, ink: "system-green" as const }
@@ -122,11 +122,10 @@ describe("SessionStatusBar", () => {
     )
     render(<SessionStatusBar checks={checks} />)
     const verdict = screen.getByLabelText(
-      /5 session burn checks. 5 passed. Overpowered subagents not assessed\./,
+      /5 session burn checks. 5 passed. Overpowered subagents not assessed:/,
     )
-    expect(verdict).toHaveTextContent("5/5 passed")
-    expect(screen.getByText("5/5 passed")).toHaveClass("text-burn-check-pass-fill")
-    expect(verdict.querySelector('[data-burn-check-indicator="pass"]')).not.toBeNull()
+    expect(verdict).toHaveTextContent("5 passed · 1 not assessed")
+    expect(verdict.querySelector('[data-burn-check-indicator="pass"]')).toBeNull()
   })
 
   it("uses the terminal failure mark only when every check fails", () => {
@@ -166,13 +165,17 @@ describe("SessionStatusBar", () => {
     expect(verdict).toHaveTextContent("1/6 failed")
   })
 
-  it("prefixes the transient state onto an assessed but stale verdict", () => {
+  it("keeps prior findings without stale passes in the verdict or tooltip", async () => {
     render(<SessionStatusBar checks={CHECKS} evidenceState="stale" />)
     const verdict = screen.getByLabelText(/Refreshing/)
-    expect(verdict).toHaveTextContent("1/6 failed")
+    expect(verdict).toHaveTextContent("1 failed · Refreshing")
+    expect(verdict).not.toHaveAccessibleName(/passed/i)
+    fireEvent.focus(verdict)
+    expect(await screen.findByText("Failed · 1")).toBeVisible()
+    expect(screen.queryByText(/Passed ·/)).toBeNull()
   })
 
-  it("uses only the assessed checks for a singular result", () => {
+  it("distinguishes one finding from checks without a verdict", () => {
     const oneAssessed: SessionHygieneCheck[] = [
       CHECKS[0]!,
       { ...WITH_NOT_ASSESSED[2]! },
@@ -186,10 +189,32 @@ describe("SessionStatusBar", () => {
     ]
     render(<SessionStatusBar checks={oneAssessed} />)
     const verdict = screen.getByLabelText(/1 session burn check/)
-    expect(verdict).toHaveTextContent("1/1 failed")
+    expect(verdict).toHaveTextContent("1 failed · 2 not assessed")
   })
 
-  it("names a settled result when no checks were assessed", () => {
+  it("explains missing session data in the tooltip and accessible label", async () => {
+    const checks = [
+      WITH_NOT_ASSESSED[2]!,
+      {
+        ...CHECKS[1]!,
+        status: "notAssessed" as const,
+        title: "Model overthinking not assessed",
+        notAssessedReason: "signalMissing" as const,
+      },
+    ]
+    render(<SessionStatusBar checks={checks} evidenceState="ready" />)
+    const verdict = screen.getByLabelText(/Limited session data. 2 not assessed/)
+    expect(verdict).toHaveTextContent("Limited session data")
+    expect(verdict).toHaveAccessibleName(/Overpowered subagents not assessed: couldn't read/)
+    expect(verdict).toHaveAccessibleName(
+      /Model overthinking not assessed: this session did not record/,
+    )
+    fireEvent.focus(verdict)
+    expect(await screen.findByText(/couldn't read the whole session log/)).toBeVisible()
+    expect(screen.getByText(/this session did not record the setting/)).toBeVisible()
+  })
+
+  it("distinguishes unsupported checks from limited evidence", () => {
     const noneAssessed = CHECKS.map((check) => ({
       ...check,
       status: "notAssessed" as const,
@@ -197,7 +222,7 @@ describe("SessionStatusBar", () => {
       ink: "label-tertiary" as const,
     }))
     render(<SessionStatusBar checks={noneAssessed} evidenceState="ready" />)
-    expect(screen.getByText("Burn Checks not assessed")).toBeInTheDocument()
+    expect(screen.getByText("Burn Checks not supported")).toBeInTheDocument()
     expect(screen.getByLabelText(/6 not assessed/)).toBeInTheDocument()
   })
 
@@ -261,6 +286,7 @@ describe("SessionStatusBar", () => {
     )
     expect(await screen.findByText("Session overdepth detected")).toBeTruthy()
     expect(screen.getByText("Overpowered subagents")).toBeInTheDocument()
+    expect(screen.getByText(/couldn't read the whole session log/)).toBeInTheDocument()
     expect(screen.queryByText("Overpowered subagents not assessed")).toBeNull()
     expect(screen.getByText("Failed · 1")).toHaveClass("text-label-tertiary")
     expect(screen.getByText("Failed · 1")).not.toHaveClass("text-burn-check-failure-text")

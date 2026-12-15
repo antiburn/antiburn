@@ -502,13 +502,19 @@ impl ReaderState {
         event.uuid = Some(message_id.to_owned());
         event.thread_id = Some(message.session_id.clone());
 
+        // The message can retain the response tier after OpenCode removes the step.
+        event.speed = message
+            .session
+            .served_tiers
+            .get(message_id)
+            .filter(|(provider, _)| provider == provider_id)
+            .and_then(|(_, tier)| crate::pricing::rates::mode(Some(provider_id), tier))
+            .or_else(|| {
+                let tier = value.pointer("/native/serviceTier")?.as_str()?;
+                crate::pricing::rates::mode(Some(provider_id), tier)
+            })
+            .map(str::to_owned);
         self.observe_usage(value, &mut event, sink);
-        if let Some((provider, tier)) = message.session.served_tiers.get(message_id)
-            && provider == provider_id
-            && let Some(mode) = crate::pricing::rates::mode(Some(provider), tier)
-        {
-            event.speed = Some(mode.to_owned());
-        }
         let hint = ProviderHint {
             provider: provider_id.to_owned(),
             model: Some(model_id.to_owned()),
@@ -587,7 +593,10 @@ impl ReaderState {
         sink: &mut dyn RecordSink,
     ) {
         let mut accounting = StepAccounting::default();
-        event.speed = crate::analysis::pricing::message_speed(value, event.provider.as_deref());
+        if event.speed.is_none() {
+            accounting.pricing_speed =
+                crate::analysis::pricing::message_speed(value, event.provider.as_deref());
+        }
         event.missing_usage = [true; 4];
         if let Some(variant) = value.pointer("/model/variant") {
             match variant

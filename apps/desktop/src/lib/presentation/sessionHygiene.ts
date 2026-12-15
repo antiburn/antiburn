@@ -15,6 +15,7 @@ export interface SessionHygieneCheck {
   status: SessionHygieneBadgePayload["status"]
   notAssessedReason: InsightsNotAssessedReason | null
   findingEvidence?: SessionHygieneBadgePayload["findingEvidence"]
+  accounting?: SessionHygieneBadgePayload["accounting"]
   title: string
   /**
    * The check name alone, with no verdict. Use it where a separate line
@@ -182,13 +183,11 @@ export function sessionHygieneExplainers(): Array<{
   return CHECKS.map(({ id, name, explainer }) => ({ id, name, explainer }))
 }
 
-/** Add reader copy and semantic ink to the engine badge identifiers. */
+/** Omitted checks are disabled. Prior findings can remain visible, but a prior pass cannot cover new turns. */
 export function sessionHygieneChecks(payload: SessionHygienePayload): SessionHygieneCheck[] {
-  return CHECKS.map((definition) => {
-    const badge = payload.badges.find((candidate) => candidate.id === definition.id) ?? {
-      ...NOT_ASSESSED,
-      id: definition.id,
-    }
+  return CHECKS.flatMap<SessionHygieneCheck>((definition) => {
+    const badge = payload.badges.find((candidate) => candidate.id === definition.id)
+    if (!badge) return []
     const detail =
       badge.status === "finding" && badge.accounting
         ? ACCOUNTING_DETAIL[badge.accounting]
@@ -202,7 +201,7 @@ export function sessionHygieneChecks(payload: SessionHygienePayload): SessionHyg
         ink: "system-red-text" as const,
       }
     }
-    if (badge.status === "clean") {
+    if (badge.status === "clean" && payload.evidenceState !== "stale") {
       return {
         ...badge,
         title: definition.cleanTitle,
@@ -212,7 +211,9 @@ export function sessionHygieneChecks(payload: SessionHygienePayload): SessionHyg
       }
     }
     return {
-      ...badge,
+      id: badge.id,
+      status: "notAssessed",
+      notAssessedReason: badge.notAssessedReason,
       title: definition.notAssessedTitle,
       name: definition.name,
       detail,

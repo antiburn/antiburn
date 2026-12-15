@@ -292,7 +292,8 @@ pub use vendors::{has_dedicated_reader, reader_for, reader_for_input};
 // Reparse corrected native compaction, generated text, and lifecycle records.
 // Reparse Claude and Pi sessions after native delivery lineage changes.
 // Reparse Codex cycles and request history after inert-record handling changes.
-pub const PARSER_REVISION: i64 = 67;
+// Refresh stored OpenCode V2 checks with native response tiers.
+pub const PARSER_REVISION: i64 = 68;
 
 // +1 for turn row chart signals: `has_thinking`, `last_tool`, and
 // `subagent_launches` are now ingest-derived row columns

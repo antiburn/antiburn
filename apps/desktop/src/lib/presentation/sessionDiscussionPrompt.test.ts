@@ -58,6 +58,7 @@ const payload: SessionAnalysisPayload = {
   startedAtEpoch: null,
   analysisPending: false,
   analysisStale: false,
+  analysisRefreshFailed: false,
   calledTools: null,
 }
 const input: SessionDiscussionInput = {
@@ -232,7 +233,7 @@ describe("sessionDiscussionPrompt", () => {
     expect(result).not.toContain("capabilityMissing")
     expect(result).toContain("Not assessed — Obsolete model (reason unavailable)")
     expect(result).toContain("Evidence: Unavailable in the loaded payload")
-    expect(result).toContain("Not assessed — Excess cache rehydration (no result available)")
+    expect(result).not.toContain("Excess cache rehydration")
   })
 
   it.each<SessionHygieneFindingEvidence>([
@@ -297,11 +298,11 @@ describe("sessionDiscussionPrompt", () => {
     const result = prompt({ hygiene: { evidenceState, unusedResources: null, badges: [] } })
     expect(result).toContain(`Burn-check evidence: ${evidenceState}`)
     expect(result).not.toContain("- Passed —")
-    expect(result.match(/no result available/g)).toHaveLength(6)
+    expect(result).not.toContain("### Other checks")
   })
 
   it.each(["stale", "activelyGrowing"] as const)(
-    "retains loaded findings and passes with %s coverage limits",
+    "retains findings and limits pass claims for %s evidence",
     (evidenceState) => {
       const result = prompt({
         hygiene: {
@@ -320,11 +321,16 @@ describe("sessionDiscussionPrompt", () => {
       })
       expect(result).toContain("### Fast mode overuse — Fast mode overused")
       expect(result).toContain("7 delegated turns")
-      expect(result).toContain("- Passed — Model overthinking.")
+      if (evidenceState === "stale") {
+        expect(result).not.toContain("- Passed —")
+        expect(result).toContain("Model overthinking (refreshing)")
+      } else {
+        expect(result).toContain("- Passed — Model overthinking.")
+      }
       expect(result).toContain("Stale or growing evidence can describe an earlier transcript")
       expect(result).toContain("Passed applies only to the assessed check and stored scope")
       expect(result).not.toContain("no current completed assessment")
-      expect(result.match(/no result available/g)).toHaveLength(4)
+      expect(result).not.toContain("no result available")
     },
   )
 

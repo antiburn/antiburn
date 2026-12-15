@@ -2619,7 +2619,7 @@ fn native_progress_matches_reset_activity_and_admitted_pending_delivery() {
                 [],
             )
             .unwrap();
-        for revision in [62, 63, 64, 65, 66] {
+        for revision in [62, 63, 64, 65, 66, 67] {
             store
                 .lock()
                 .execute(
@@ -2639,7 +2639,7 @@ fn native_progress_matches_reset_activity_and_admitted_pending_delivery() {
             apply_ready_publications(&store, adapter, &activation);
         }
         let receipt = delivery_receipt(agent, "main");
-        for revision in [63, 64, 65, 66, PARSER_REVISION] {
+        for revision in [63, 64, 65, 66, 67, PARSER_REVISION] {
             let mut compatible = receipt.clone();
             if journal {
                 compatible["parser_revision"] = json!(revision);
@@ -2865,7 +2865,7 @@ fn native_progress_matches_reset_activity_and_admitted_pending_delivery() {
                 )
                 .unwrap();
         }
-        for revision in [PARSER_REVISION, 66, 65, 63, 64, -1] {
+        for revision in [PARSER_REVISION, 67, 66, 65, 63, 64, -1] {
             let mut saved = receipt.clone();
             if journal {
                 saved["parser_revision"] = json!(revision);

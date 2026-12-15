@@ -152,6 +152,8 @@ export interface SessionAnalysisPayload {
    * moved on. The data on screen is real, just not the latest — unlike
    * `analysisPending`, which means there is nothing to show yet. */
   analysisStale: boolean
+  /** The last refresh failed. Keep the older metrics visible without a spinner. */
+  analysisRefreshFailed: boolean
   /** The tools this session called, most-called first, bounded by the
    * backend. Null when the source records no tool evidence. The Tools tab
    * falls back to this list for an agent that records no startup context. */

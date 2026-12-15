@@ -212,6 +212,7 @@ fn native_v2_recommendations_have_source_specific_limits_and_do_not_admit_export
         let supported = matches!(
             detector,
             DetectorId::SessionsOverDepth
+                | DetectorId::OveruseOfFastMode
                 | DetectorId::OverpoweredSubagents
                 | DetectorId::UnusedMcpServers
                 | DetectorId::UnusedBuiltInTools

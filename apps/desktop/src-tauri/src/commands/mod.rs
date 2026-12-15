@@ -895,24 +895,6 @@ fn requeue_and_wake_worker(app: &tauri::AppHandle, store: &Store, key: &SessionK
     crate::insights_worker::wake(app);
 }
 
-/// Whether a served, replayed analysis is stale: a fresher pass is queued
-/// (`pending`) or running (`processing`) behind the served fence.
-///
-/// `failed` is deliberately excluded: a failed pass has given up, so nothing
-/// fresher is queued or running behind the served fence until something
-/// requeues it, at which point it reads `pending` again. The scan layer is
-/// what marks evidence `pending` on a real transcript change — see
-/// `upsert_sessions` — so this status check is the single source of
-/// staleness; it needs no separate fingerprint poll of the transcript.
-/// Split out from [`get_session_analysis`] and [`get_subagent_analysis`] so
-/// the rule itself is testable without a store or an app handle.
-fn analysis_is_stale(evidence_status: Option<crate::store::EvidenceStatus>) -> bool {
-    matches!(
-        evidence_status,
-        Some(crate::store::EvidenceStatus::Pending | crate::store::EvidenceStatus::Processing)
-    )
-}
-
 fn path_is_under(path: &str, root: &str) -> bool {
     let path = path.replace('\\', "/");
     let path = path.trim_end_matches('/');
@@ -970,22 +952,16 @@ fn session_analysis(
     // worker's job — see its announce callback in `insights_worker::spawn`
     // — so this command never caches one itself or reports a row fact
     // for it.
-    let (analysis, analysis_pending, analysis_stale, called_tools) =
+    let (analysis, analysis_pending, called_tools) =
         match analysis::analysis_from_rows(&store, &key, &session_id, kind) {
             Some(replayed) => {
                 let evidence_row = store.evidence(&key).ok().flatten();
                 let called_tools = stored_called_tools(evidence_row.as_ref());
-                let evidence_status = evidence_row.map(|row| row.status);
-                (
-                    replayed,
-                    false,
-                    analysis_is_stale(evidence_status),
-                    called_tools,
-                )
+                (replayed, false, called_tools)
             }
             None => {
                 requeue_and_wake_worker(app, &store, &key);
-                (analysis::SessionAnalysis::unavailable(), true, false, None)
+                (analysis::SessionAnalysis::unavailable(), true, None)
             }
         };
     let relations = resolve_lineage(app, &key, wsl_distro.as_deref());
@@ -1031,7 +1007,8 @@ fn session_analysis(
             .then(|| stored_project_path(stored.as_ref()))
             .flatten(),
         analysis_pending,
-        analysis_stale,
+        analysis_stale: analysis.replay_stale,
+        analysis_refresh_failed: analysis.refresh_failed,
         called_tools,
     })
 }
@@ -1119,24 +1096,17 @@ fn subagent_analysis(
         remote_host_id.as_deref(),
     )
     .map_err(str::to_owned)?;
-    let (analysis, analysis_pending, analysis_stale) = match analysis::subagent_analysis_from_rows(
+    let (analysis, analysis_pending) = match analysis::subagent_analysis_from_rows(
         &store,
         &parent_key,
         &parent_session_id,
         &subagent_id,
         kind,
     ) {
-        Some(replayed) => {
-            let evidence_status = store
-                .evidence(&parent_key)
-                .ok()
-                .flatten()
-                .map(|row| row.status);
-            (replayed, false, analysis_is_stale(evidence_status))
-        }
+        Some(replayed) => (replayed, false),
         None => {
             requeue_and_wake_worker(app, &store, &parent_key);
-            (analysis::SessionAnalysis::unavailable(), true, false)
+            (analysis::SessionAnalysis::unavailable(), true)
         }
     };
     Ok(SessionAnalysis {
@@ -1163,7 +1133,8 @@ fn subagent_analysis(
             .flatten(),
         project_path: None,
         analysis_pending,
-        analysis_stale,
+        analysis_stale: analysis.replay_stale,
+        analysis_refresh_failed: analysis.refresh_failed,
         // The stored tool evidence counts the whole session, so it cannot
         // describe one sub-agent.
         called_tools: None,
@@ -3467,39 +3438,6 @@ mod project_folder_tests {
         // A session with no activity still yields a parseable stamp rather
         // than an empty string the list would drop.
         assert_eq!(iso_from_epoch(None), "1970-01-01T00:00:00Z");
-    }
-
-    #[test]
-    fn a_ready_or_unsupported_fence_is_not_stale() {
-        assert!(!analysis_is_stale(Some(
-            crate::store::EvidenceStatus::Ready
-        )));
-        assert!(!analysis_is_stale(Some(
-            crate::store::EvidenceStatus::Unsupported
-        )));
-    }
-
-    #[test]
-    fn a_fence_left_by_a_requeue_or_a_running_pass_is_stale() {
-        // The served rows are the last winning publish's, but the evidence
-        // row itself is not terminal: a fresher pass is queued or running
-        // behind them.
-        assert!(analysis_is_stale(Some(
-            crate::store::EvidenceStatus::Pending
-        )));
-        assert!(analysis_is_stale(Some(
-            crate::store::EvidenceStatus::Processing
-        )));
-    }
-
-    #[test]
-    fn a_failed_pass_behind_an_earlier_publish_is_not_stale_on_its_own() {
-        // Nothing fresher is queued or running: the worker gave up. The
-        // served rows stay marked fresh until something requeues this row,
-        // at which point it reads `pending` again.
-        assert!(!analysis_is_stale(Some(
-            crate::store::EvidenceStatus::Failed
-        )));
     }
 
     fn session_record(source_kind: &str, source_label: &str) -> SessionRecord {

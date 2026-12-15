@@ -333,8 +333,7 @@ impl PublicState {
             Some("session_meta" | "turn_context" | "response_item" | "event_msg")
         ) {
             self.invalidate();
-            let recognized =
-                super::is_recognized_eventless(record["type"].as_str(), payload["type"].as_str());
+            let recognized = super::is_recognized_eventless(record);
             let inert = super::is_inert_codex_record(
                 record,
                 !super::is_proven_echo(record["type"].as_str(), payload["type"].as_str()),
@@ -360,7 +359,7 @@ impl PublicState {
             )
         {
             self.invalidate();
-            if !super::is_recognized_eventless(record["type"].as_str(), payload["type"].as_str()) {
+            if !super::is_recognized_eventless(record) {
                 sink.tool_result_gap();
             }
         }
@@ -382,10 +381,7 @@ impl PublicState {
                 )
             ) {
                 self.invalidate();
-                if !super::is_recognized_eventless(
-                    record["type"].as_str(),
-                    payload["type"].as_str(),
-                ) {
+                if !super::is_recognized_eventless(record) {
                     sink.tool_result_gap();
                 }
             }

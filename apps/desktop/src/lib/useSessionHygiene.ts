@@ -23,7 +23,7 @@ const FAILED_HYGIENE_READ: SessionHygienePayload = {
 export interface SessionHygieneResource {
   snapshot: SessionHygieneSnapshot
   getSnapshot: () => SessionHygieneSnapshot
-  /** Publish completed badges and report whether every requested badge was read. */
+  /** Publish retained results, mark missing reads as failed, and report whether the read was complete. */
   resolve: (
     identities: readonly LocalSessionIdentity[],
     signal: AbortSignal,
@@ -102,12 +102,10 @@ function createSessionHygieneStore() {
       if (!retained.has(key)) return
       const payload = payloads?.[index]
       // A background read and a navigation read can finish in either order.
-      if (payload && sequence > (publishedReads.get(key) ?? 0)) {
-        publishedReads.set(key, sequence)
-        next.set(key, payload)
-      } else if (!next.has(key)) {
-        next.set(key, FAILED_HYGIENE_READ)
-      }
+      if (sequence <= (publishedReads.get(key) ?? 0)) return
+      publishedReads.set(key, sequence)
+      // Only the backend can confirm that a previous result still applies.
+      next.set(key, payload ?? FAILED_HYGIENE_READ)
     })
     snapshot = next
     notifyLatest?.()
@@ -124,14 +122,14 @@ function createSessionHygieneStore() {
       const sequence = ++readSequence
       const payloads = await getSessionHygiene(identities, signal).catch(() => null)
       const current = retained()
-      if (signal.aborted || !current || !payloads) return false
+      if (signal.aborted || !current) return false
       publish(
-        identities.slice(0, payloads.length),
+        identities,
         payloads,
         sequence,
         new Map(current.map((session) => [identityKey(session), session])),
       )
-      return payloads.length === identities.length
+      return payloads?.length === identities.length
     },
     subscribe(requestKey: string, notify: () => void) {
       notifyLatest = notify

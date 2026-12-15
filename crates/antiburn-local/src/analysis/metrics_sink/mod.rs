@@ -756,7 +756,7 @@ impl SessionMetricsAccumulator {
         }
         let rate = super::pricing::request_rate(
             event.model.as_deref().unwrap_or_default(),
-            event.speed.as_deref(),
+            event.pricing_speed(),
             if event.cumulative_delta {
                 0
             } else {

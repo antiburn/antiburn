@@ -898,7 +898,7 @@ impl CodexStreamState {
                 sink.record(NormalizedRecord::Unusable(PartialReason::MalformedRecord));
                 return;
             }
-            let allowlisted = is_recognized_eventless(record_type, payload_type)
+            let allowlisted = is_recognized_eventless(&value)
                 || (is_usage_record && is_usage_free_record(&value));
             let inert = if !allowlisted {
                 is_inert_codex_record(&value, true)
@@ -1879,7 +1879,81 @@ fn is_spawn_agent_call(
 /// these fields name the spawned agent's configuration, not billing
 /// evidence, so this allowlist entry is a deliberate, verified override of
 /// the scalar-key scan for those two names only.
-fn is_recognized_eventless(record_type: Option<&str>, payload_type: Option<&str>) -> bool {
+fn is_recognized_eventless(record: &Value) -> bool {
+    is_protocol_record(record["type"].as_str(), record["payload"]["type"].as_str())
+        || is_tool_declaration(record)
+}
+
+/// Developer tool schemas describe available tools. They are not calls.
+/// Only accept the namespace form and keep usage or model records visible.
+fn is_tool_declaration(record: &Value) -> bool {
+    let payload = &record["payload"];
+    record["type"] == "response_item"
+        && payload["type"] == "additional_tools"
+        && payload["role"] == "developer"
+        && declaration_fields(
+            record,
+            &["type", "timestamp", "id", "payload", "ordinal", "metadata"],
+        )
+        && record.get("metadata").is_none_or(|metadata| {
+            declaration_fields(
+                metadata,
+                &[
+                    "client_authored",
+                    "history_sequence",
+                    "sampled_through_sequence",
+                ],
+            )
+        })
+        && declaration_fields(payload, &["type", "role", "id", "tools"])
+        && payload["tools"].as_array().is_some_and(|groups| {
+            groups.iter().all(|group| {
+                group["type"] == "namespace"
+                    && declaration_fields(group, &["type", "name", "description", "tools"])
+                    && group["tools"]
+                        .as_array()
+                        .is_some_and(|tools| tools.iter().all(is_declared_tool))
+            })
+        })
+}
+
+fn declaration_fields(value: &Value, allowed: &[&str]) -> bool {
+    value.as_object().is_some_and(|fields| {
+        fields.iter().all(|(key, value)| {
+            allowed.contains(&key.as_str())
+                && (matches!(
+                    key.as_str(),
+                    "payload" | "tools" | "parameters" | "format" | "metadata"
+                ) || !matches!(value, Value::Object(_) | Value::Array(_)))
+        })
+    })
+}
+
+fn is_declared_tool(tool: &Value) -> bool {
+    if tool["name"].as_str().is_none_or(str::is_empty) {
+        return false;
+    }
+    match tool["type"].as_str() {
+        Some("function") => declaration_fields(
+            tool,
+            &[
+                "type",
+                "name",
+                "description",
+                "parameters",
+                "strict",
+                "defer_loading",
+            ],
+        ),
+        Some("custom") => declaration_fields(
+            tool,
+            &["type", "name", "description", "format", "defer_loading"],
+        ),
+        _ => false,
+    }
+}
+
+fn is_protocol_record(record_type: Option<&str>, payload_type: Option<&str>) -> bool {
     matches!(
         record_type,
         Some(
@@ -3814,7 +3888,9 @@ mod tests {
         // Tier and model overrides apply only to known request and usage
         // records. Cumulative counters and missing flags reuse existing
         // usage keys. Only owned response items can supply fallback text.
-        const EXPECTED_FINGERPRINT: u64 = 10_087_379_337_591_727_805;
+        // Developer tool declarations can contain evidence keys in schemas.
+        // The guard rejects calls and usage outside those schemas.
+        const EXPECTED_FINGERPRINT: u64 = 1_335_049_579_124_109_389;
         let source = include_str!("codex.rs").replace("\r\n", "\n");
         let start = source.find("fn observe_model_and_effort").unwrap();
         let end = source.find("\n#[cfg(test)]\nmod tests").unwrap();
@@ -3825,6 +3901,44 @@ mod tests {
             });
 
         assert_eq!(fingerprint, EXPECTED_FINGERPRINT);
+    }
+
+    #[test]
+    fn developer_tool_schemas_are_not_calls_or_usage() {
+        let mut record = serde_json::json!({
+            "type":"response_item",
+            "ordinal":2,
+            "metadata":{"client_authored":true,"history_sequence":2,"sampled_through_sequence":1},
+            "payload":{"type":"additional_tools","role":"developer","tools":[
+                {"type":"namespace","name":"files","tools":[
+                    {"type":"function","name":"read","parameters":{"properties":{"model":{}}}}
+                ]}
+            ]}
+        });
+        assert!(super::is_tool_declaration(&record));
+        for key in [
+            "arguments",
+            "input",
+            "call_id",
+            "usage",
+            "model",
+            "service_tier",
+        ] {
+            for path in [
+                "",
+                "/metadata",
+                "/payload",
+                "/payload/tools/0",
+                "/payload/tools/0/tools/0",
+            ] {
+                let mut mixed = record.clone();
+                mixed.pointer_mut(path).unwrap()[key] = serde_json::json!("unexpected");
+                assert!(!super::is_recognized_eventless(&mixed), "{path}/{key}");
+            }
+        }
+        record["payload"]["tools"] = serde_json::json!([]);
+        record["payload"]["usage"] = serde_json::json!({"input_tokens":5});
+        assert!(!super::is_tool_declaration(&record));
     }
 
     /// An allowlisted `item_completed` whose own payload also carries a
@@ -4460,7 +4574,7 @@ mod tests {
             (Some("world_state"), None),
             (Some("event_msg"), Some("thread_settings_applied")),
         ] {
-            assert!(is_recognized_eventless(record_type, payload_type));
+            assert!(is_protocol_record(record_type, payload_type));
             assert!(!is_proven_echo(record_type, payload_type));
         }
 

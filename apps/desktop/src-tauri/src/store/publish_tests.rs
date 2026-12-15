@@ -671,9 +671,41 @@ fn published_replay_requires_a_publication_and_an_analysis_record() {
             .unwrap()
     );
     let snapshot = store.published_replay(key).unwrap().unwrap();
+    assert!(!snapshot.stale);
     assert!(snapshot.rows.is_empty());
     assert_eq!(snapshot.record, record);
     assert!(snapshot.relations.is_empty());
+    for (status, stale) in [
+        ("pending", true),
+        ("processing", true),
+        ("failed", false),
+        ("ready", false),
+    ] {
+        store
+            .lock()
+            .execute("UPDATE session_evidence SET status = ?1", [status])
+            .unwrap();
+        assert_eq!(
+            store.published_replay(key).unwrap().unwrap().stale,
+            stale,
+            "{status}"
+        );
+    }
+    store
+        .lock()
+        .execute(
+            "UPDATE session SET source_generation = source_generation + 1",
+            [],
+        )
+        .unwrap();
+    assert!(store.published_replay(key).unwrap().unwrap().stale);
+    store
+        .lock()
+        .execute("UPDATE session_evidence SET status = 'failed'", [])
+        .unwrap();
+    let failed = store.published_replay(key).unwrap().unwrap();
+    assert!(failed.stale);
+    assert!(failed.refresh_failed);
     store
         .lock()
         .execute("DELETE FROM session_analysis", [])

@@ -175,6 +175,7 @@ fn source_capabilities(format: SourceFormat) -> SourceCapabilities {
         SourceFormat::OpenCodeJsonl | SourceFormat::OpenCodeSqliteV1 => {
             SourceCapabilities::opencode()
         }
+        SourceFormat::OpenCodeSqliteV2 => SourceCapabilities::opencode_v2(),
         SourceFormat::PiV3Jsonl => SourceCapabilities::pi(),
         SourceFormat::OmpV3Jsonl => SourceCapabilities::omp(),
         SourceFormat::CursorJsonl
@@ -202,7 +203,6 @@ fn source_capabilities(format: SourceFormat) -> SourceCapabilities {
         | SourceFormat::WindsurfMirrorJson
         | SourceFormat::WindsurfCascadeProtobuf
         | SourceFormat::DevinLocalSqlite
-        | SourceFormat::OpenCodeSqliteV2
         | SourceFormat::OpenCodeV2SessionExport
         | SourceFormat::Uncharacterized => SourceCapabilities::uncharacterized(format),
         SourceFormat::CopilotCliJsonl => SourceCapabilities::copilot(),
@@ -289,6 +289,7 @@ fn source_formats_outside_the_clean_allowlist_deny_clean_with_synthetic_complete
                 | SourceFormat::CodexRolloutJsonl
                 | SourceFormat::OpenCodeJsonl
                 | SourceFormat::OpenCodeSqliteV1
+                | SourceFormat::OpenCodeSqliteV2
                 | SourceFormat::PiV3Jsonl
                 | SourceFormat::CopilotCliJsonl
         ) {
@@ -620,6 +621,16 @@ fn first_tier_matrix_matches_engine_gates_and_reachable_routes() {
                 .unwrap_or_else(|| panic!("missing first-tier row {label}/{detector:?}"));
             let documented = parse_product_support_columns(row);
 
+            let source =
+                if agent == AgentKind::OpenCode && detector == DetectorId::OveruseOfFastMode {
+                    assert!(!eligible(
+                        detector,
+                        &complete_evidence(SourceFormat::OpenCodeSqliteV1)
+                    ));
+                    SourceFormat::OpenCodeSqliteV2
+                } else {
+                    source
+                };
             let evidence = complete_evidence(source);
             // M/B/K product cells can be supplied by the desktop's current
             // inventory. The engine session gate covers the other checks.

@@ -385,7 +385,11 @@ export function SessionPane({
       summary={payload?.summary ?? null}
       loading={loading}
       hygiene={hygiene}
-      refreshing={refreshing}
+      refreshing={
+        !payload?.analysisRefreshFailed &&
+        (refreshing || (payload?.analysisStale === true && !error))
+      }
+      refreshFailed={payload?.analysisRefreshFailed ?? false}
       error={error}
       session={{
         agent: subject.agent,
