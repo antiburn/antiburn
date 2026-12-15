@@ -381,6 +381,25 @@ test("keeps the first retained subfolder in place when its row moves to the top 
     .toBeLessThanOrEqual(1)
 })
 
+test("returns focus to the picker after changing an inherited workspace by keyboard", async ({
+  page,
+}) => {
+  await openFolders(page, "removal")
+  const picker = workspace(page, "Brand")
+  await expect(picker).toHaveAccessibleName("Workspace for Brand, Studio Team")
+  await picker.focus()
+  await page.keyboard.press("ArrowDown")
+  const menu = page.getByRole("menu")
+  await expect(menu.getByRole("menuitemradio", { name: "Studio Team" })).toBeFocused()
+  await page.keyboard.press("Home")
+  await expect(menu.getByRole("menuitemradio", { name: "Personal" })).toBeFocused()
+  await page.keyboard.press("Enter")
+  await expect(menu).toHaveCount(0)
+  await expect(page.getByRole("dialog")).toHaveCount(0)
+  await expect(picker).toHaveAccessibleName("Workspace for Brand, Personal")
+  await expect(picker).toBeFocused()
+})
+
 test("uses the menu by keyboard, keeping the parent confirmation open when its menu closes", async ({
   page,
 }) => {

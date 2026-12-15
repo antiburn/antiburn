@@ -406,6 +406,74 @@ it("keeps an onboarding draft through Back and save failure, then completes afte
   })
 })
 
+it("approves an edited inherited workspace and its subfolders only on Start syncing", async () => {
+  const { port, folderSync, publish } = fixture()
+  const initial = await folderSync.read(binding)
+  const project = {
+    ...emptyFolder,
+    id: "project",
+    parentId: emptyFolder.id,
+    name: "Project",
+    displayPath: `${emptyFolder.displayPath}/Project`,
+  }
+  const nested = {
+    ...emptyFolder,
+    id: "nested",
+    parentId: project.id,
+    name: "Nested",
+    displayPath: `${project.displayPath}/Nested`,
+  }
+  const roots = [{ folderId: emptyFolder.id, workspaceId: binding.destinationId }]
+  const reviewedIds = [emptyFolder.id, project.id, nested.id]
+  publish({
+    inputs: { ...initial.inputs, folders: [emptyFolder, project, nested] },
+    saved: { roots, reviewedIds },
+  })
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+
+  const picker = await screen.findByRole("button", { name: "Workspace for Project, Personal" })
+  fireEvent.keyDown(picker, { key: "ArrowDown" })
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: "Team" }))
+  expect(screen.getByRole("button", { name: "Workspace for Project, Team" })).toBeVisible()
+  expect(folderSync.save).not.toHaveBeenCalled()
+
+  fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+  await screen.findByRole("heading", { name: "Your folder choices are saved" })
+  expect(folderSync.save).toHaveBeenCalledExactlyOnceWith(binding, {
+    expectedRevision: initial.revision,
+    mode: "onboarding",
+    selection: {
+      roots,
+      reviewedIds,
+      assignments: { [project.id]: "synthetic-team" },
+      excludedIds: [],
+    },
+    assignments: [
+      {
+        folderId: emptyFolder.id,
+        workspaceId: binding.destinationId,
+        assignment: "explicit",
+        blockedBy: null,
+      },
+      {
+        folderId: project.id,
+        workspaceId: "synthetic-team",
+        assignment: "explicit",
+        blockedBy: null,
+      },
+      {
+        folderId: nested.id,
+        workspaceId: "synthetic-team",
+        assignment: "inherited",
+        blockedBy: null,
+      },
+    ],
+    approveFolderIds: reviewedIds,
+  })
+})
+
 it("restores confirmation after a lost Start reply and ignores stale folders under that grant", async () => {
   const { port, folderSync, emit } = fixture()
   const commit = folderSync.save.getMockImplementation()!
