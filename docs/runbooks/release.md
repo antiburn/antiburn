@@ -594,9 +594,9 @@ application release.
    `dependency-checks` workflow with `desktop: false`; the desktop app
    checks run only for app releases). It then
    packages a deterministic source tarball with `LICENSE`, `NOTICE`,
-    `THIRD_PARTY_NOTICES`, the pricing and OpenCode test fixtures, and three
-    coverage documents under `docs/`: `check-coverage.md`, `session-coverage.md`,
-    and `support.md`. It extracts
+   `THIRD_PARTY_NOTICES`, the pricing and OpenCode test fixtures, and three
+   coverage documents under `docs/`: `check-coverage.md`, `session-coverage.md`,
+   and `support.md`. It extracts
    the archive into an isolated directory and requires `cargo test --locked`
    to pass before it inventories the dependency tree, verifies its checksums,
    attests provenance, and drafts the release. Main CI tests the repository
