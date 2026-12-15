@@ -18,7 +18,7 @@ const noShellUnlisten: UnlistenFn = () => undefined
  * so a new trigger is a new variant here and a new payload builder in Rust,
  * with no change to the notification UI.
  */
-export type NudgeKind =
+type NudgeKind =
   "updateAvailable" | "diskSpaceLow" | "usageMilestone" | "menuBarLocation" | "test"
 
 /** Visual tone — informational, positive, or attention. Mirrors Rust `NudgeTone`. */
