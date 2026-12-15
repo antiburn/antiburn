@@ -39,6 +39,8 @@ version and refuses the release if there is none.
 - `discover_recent_batches` does not guarantee activity order across pages.
   Regenerate saved `SessionLog::dedupe_key` values for database sessions.
   The key now includes the provider database path.
+- Codex and Pi discovery can return sessions outside the requested lookback.
+  Check session activity before applying a time limit.
 
 ## [0.15.4] - 2026-12-02
 
