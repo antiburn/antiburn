@@ -60,7 +60,7 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 # Shell and Registry carry the Focus/DND gate's probes:
 # `SHQueryUserNotificationState` for fullscreen/presentation/locked states and
 # one registry read for the global toasts switch.
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # `gtk_window.set_focus_on_map(false)` before showing the notification, so it
