@@ -34,7 +34,13 @@ for (const appearance of ["Dials", "Bars"] as const) {
     const close = dialog.getByRole("button", { name: "Close usage limits" })
     const boxes = () =>
       Promise.all([promo.boundingBox(), usage.boundingBox(), settings.boundingBox()])
-    const fades = () => page.locator("html").getAttribute("data-usage-fades")
+    const fades = async () => {
+      // Read the log after any fade queued by Close has had a frame to start.
+      await page.evaluate(
+        () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+      )
+      return page.locator("html").getAttribute("data-usage-fades")
+    }
     const fade = {
       frames: [{ opacity: 0.6 }, { opacity: 1 }],
       options: { duration: 100, easing: "cubic-bezier(0.23, 1, 0.32, 1)" },
