@@ -17,7 +17,7 @@ export const cloudGithubSignInLabel = "Sign in with GitHub"
 
 /** Use the same connection status in onboarding and Settings. */
 export const cloudOfflineTitle = (reconnecting?: boolean) =>
-  reconnecting ? "Reconnecting to Cloud" : "Cloud is temporarily unavailable"
+  reconnecting ? "Reconnecting to Antiburn" : "Cannot connect to Antiburn"
 
 const statusMessages: Record<CloudSnapshot["status"], string> = {
   idle: "",
@@ -30,12 +30,12 @@ const statusMessages: Record<CloudSnapshot["status"], string> = {
   expired: "This browser link expired. Try again to open a new link.",
   browser_failed: "Your browser could not open. Try again.",
   offline: "Try again in a moment.",
-  rejected: "Cloud could not verify this connection. Sign in again to continue.",
-  invalid_response: "Cloud returned an unexpected response. Try again later.",
+  rejected: "Antiburn could not verify this connection. Sign in again to continue.",
+  invalid_response: "Antiburn returned an unexpected response. Try again later.",
   credential_failed:
     "Antiburn could not read or save sign-in on this device. Unlock your device's password storage and try again.",
-  unavailable: "Cloud is not available in this build.",
-  reauth_required: "Sign in again to use Antiburn Cloud.",
+  unavailable: "Sign-in is unavailable in this build.",
+  reauth_required: "Sign in again to access your workspaces.",
 }
 
 /** Map closed desktop states to safe copy without exposing service errors. */
@@ -424,7 +424,7 @@ export class CloudSession {
         this.publish({
           loaded: true,
           accountReadFailed: true,
-          error: "Could not load Cloud.",
+          error: "Could not check your sign-in.",
         })
     } finally {
       clearTimeout(timeout)
@@ -440,7 +440,7 @@ export class CloudSession {
     action: Parameters<typeof noteCloudAction>[1] | null,
     task: () => Promise<CloudSnapshot>,
     failureMessage: (error: unknown) => string | null = () =>
-      "Cloud could not complete that action. Try again.",
+      "Antiburn could not complete that action. Try again.",
   ) {
     if (!this.active || this.snapshot.accountBusy) return false
     if (this.analytics && action) noteCloudAction(this.snapshot.screen, action)
@@ -504,8 +504,7 @@ export class CloudSession {
 
   /** Open the configured dashboard without sending device proof. */
   openDashboard = () =>
-    this.port.openDashboard?.() ??
-    Promise.reject(new Error("The Cloud dashboard is unavailable."))
+    this.port.openDashboard?.() ?? Promise.reject(new Error("The dashboard is unavailable."))
 
   /** Report whether onboarding can verify the signed-in workspace. */
   canContinueToFolders = (value: CloudViewSnapshot) =>
@@ -545,7 +544,7 @@ export class CloudSession {
       (error) =>
         this.snapshot.cloud.status === "reauth_required"
           ? null
-          : (cloudReadScopeMessage(error) ?? "Could not continue to Cloud folders. Try again."),
+          : (cloudReadScopeMessage(error) ?? "Could not open folder setup. Try again."),
     )
   }
 

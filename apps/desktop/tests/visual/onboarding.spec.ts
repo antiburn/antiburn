@@ -7,7 +7,7 @@ const headings = [
   "See your limits—and when they reset",
   "Stay informed without losing focus",
   "See what you could improve",
-  "Sync all your sessions",
+  "Sync sessions to a workspace",
 ] as const
 const steps = ["welcome", "sessions", "limits", "hud", "checks", "cloud"]
 for (const theme of ["light", "dark"] as const) {

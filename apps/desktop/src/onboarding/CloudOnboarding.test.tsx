@@ -41,7 +41,7 @@ it("offers folder selection and Back after sign-in without another browser step"
   const done = vi.fn()
   const onBack = vi.fn()
   render(<CloudOnboarding port={port} onBack={onBack} onComplete={done} />)
-  await screen.findByRole("heading", { name: "You’re signed in to antiburn" })
+  await screen.findByRole("heading", { name: "You’re signed in to Antiburn" })
   expect(screen.getByRole("button", { name: "Continue to folders" })).toBeEnabled()
   expect(screen.queryByRole("button", { name: /setup in browser/i })).not.toBeInTheDocument()
   expect(screen.queryByRole("textbox")).not.toBeInTheDocument()
@@ -62,7 +62,7 @@ it("shows the signed-in avatar and keeps the verified mark and focus on image fa
   const { container } = render(
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
   )
-  const heading = await screen.findByRole("heading", { name: "You’re signed in to antiburn" })
+  const heading = await screen.findByRole("heading", { name: "You’re signed in to Antiburn" })
   const avatar = container.querySelector(".cloud-identity-icon img")!
   expect(avatar).toHaveAttribute("src", avatarUrl)
   fireEvent.load(avatar)
@@ -81,7 +81,7 @@ it("explains why folders are unavailable without a verified Personal workspace",
   })
   const onBack = vi.fn()
   render(<CloudOnboarding port={port} analytics={false} onBack={onBack} onComplete={vi.fn()} />)
-  await screen.findByRole("heading", { name: "You’re signed in to antiburn" })
+  await screen.findByRole("heading", { name: "You’re signed in to Antiburn" })
   expect(screen.getByRole("status")).toHaveTextContent(
     "Desktop could not verify your Personal workspace.",
   )
@@ -105,7 +105,7 @@ it("returns focus to the identity heading when the workspace becomes available",
   check.focus()
   act(() => emit({ destination: destination ?? null }))
   await waitFor(() =>
-    expect(screen.getByRole("heading", { name: "You’re signed in to antiburn" })).toHaveFocus(),
+    expect(screen.getByRole("heading", { name: "You’re signed in to Antiburn" })).toHaveFocus(),
   )
   expect(screen.getByRole("button", { name: "Continue to folders" })).toBeEnabled()
 })
@@ -117,7 +117,7 @@ it("lets Back leave folders when the account has no workspace binding", async ()
   })
   const onBack = vi.fn()
   render(<CloudOnboarding port={port} analytics={false} onBack={onBack} onComplete={vi.fn()} />)
-  await screen.findByRole("heading", { name: "Cloud folder setup is unavailable" })
+  await screen.findByRole("heading", { name: "Folder sync setup is unavailable" })
   expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled()
   expect(screen.queryByRole("button", { name: "Continue locally" })).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole("button", { name: "Back" }))
@@ -130,7 +130,7 @@ it("lets Back leave folders when saving the draft fails", async () => {
   vi.mocked(port.save).mockRejectedValueOnce(new Error("Could not save Cloud setup."))
   const onBack = vi.fn()
   render(<CloudOnboarding port={port} onBack={onBack} onComplete={vi.fn()} />)
-  await screen.findByRole("heading", { name: "Cloud folder setup is unavailable" })
+  await screen.findByRole("heading", { name: "Folder sync setup is unavailable" })
   fireEvent.click(screen.getByRole("button", { name: "Back" }))
   await waitFor(() => expect(onBack).toHaveBeenCalledOnce())
   expect(port.save).toHaveBeenCalledOnce()
@@ -185,7 +185,7 @@ it("hides the folder editor during reconnect and resumes the same draft for the 
 
   read.mockClear()
   act(() => emit(reconnectingAccount))
-  expect(screen.getByRole("heading", { name: "Reconnecting to Cloud" })).toBeVisible()
+  expect(screen.getByRole("heading", { name: "Reconnecting to Antiburn" })).toBeVisible()
   expect(screen.queryByRole("menu")).not.toBeInTheDocument()
   expect(workspace).toBeInTheDocument()
   expect(workspace).not.toBeVisible()
@@ -232,10 +232,10 @@ it("returns from folders to sign-in when the account needs reauthentication", as
   const { port, emit } = fixture()
   const onBack = vi.fn()
   render(<CloudOnboarding port={port} analytics={false} onBack={onBack} onComplete={vi.fn()} />)
-  await screen.findByRole("heading", { name: "Cloud folder setup is unavailable" })
+  await screen.findByRole("heading", { name: "Folder sync setup is unavailable" })
   act(() => emit({ status: "reauth_required", identity: null, destination: null }))
   expect(await screen.findByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
-  expect(screen.getByText("Sign in again to use Antiburn Cloud.")).toBeVisible()
+  expect(screen.getByText("Sign in again to access your workspaces.")).toBeVisible()
 
   act(() => emit({ status: "reauth_required" }))
   expect(screen.getByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
@@ -247,7 +247,7 @@ it("returns from folders to sign-in when the account needs reauthentication", as
       draft: { screen: "identity" },
     }),
   )
-  expect(screen.getByRole("heading", { name: "You’re signed in to antiburn" })).toHaveFocus()
+  expect(screen.getByRole("heading", { name: "You’re signed in to Antiburn" })).toHaveFocus()
   expect(screen.getByRole("button", { name: "Continue to folders" })).toBeEnabled()
   expect(onBack).not.toHaveBeenCalled()
   expect(port.save).not.toHaveBeenCalled()
@@ -260,7 +260,7 @@ it("leaves access upgrades to Settings for an incomplete grant", async () => {
   render(
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
   )
-  await screen.findByRole("heading", { name: "You’re signed in to antiburn" })
+  await screen.findByRole("heading", { name: "You’re signed in to Antiburn" })
   expect(screen.queryByRole("button", { name: "Update device access" })).toBeNull()
   expect(screen.getByRole("button", { name: "Continue to folders" })).toBeEnabled()
 
@@ -321,7 +321,7 @@ it("waits for a fresh workspace list before showing folder choices", async () =>
 
   await act(async () => resolveWorkspaces([personal, team]))
   expect(
-    await screen.findByRole("heading", { name: "Cloud folder setup is unavailable" }),
+    await screen.findByRole("heading", { name: "Folder sync setup is unavailable" }),
   ).toBeVisible()
   expect(workspaces).toHaveBeenLastCalledWith({
     accountId: "synthetic-account",
@@ -351,14 +351,14 @@ it("keeps the signed-in screen and retries the workspace check", async () => {
   workspaces.mockRejectedValueOnce(new Error("Could not verify Cloud workspaces."))
   fireEvent.click(next)
   expect(await screen.findByRole("alert")).toHaveTextContent("Try again")
-  expect(screen.getByRole("heading", { name: "You’re signed in to antiburn" })).toBeVisible()
+  expect(screen.getByRole("heading", { name: "You’re signed in to Antiburn" })).toBeVisible()
   expect(screen.queryByRole("button", { name: "Continue locally" })).not.toBeInTheDocument()
   expect(screen.getByRole("button", { name: "Back" })).toBeEnabled()
   expect(next).toBeEnabled()
   expect(port.save).not.toHaveBeenCalled()
   fireEvent.click(next)
   expect(
-    await screen.findByRole("heading", { name: "Cloud folder setup is unavailable" }),
+    await screen.findByRole("heading", { name: "Folder sync setup is unavailable" }),
   ).toBeVisible()
   expect(port.save).toHaveBeenCalledOnce()
 })
@@ -379,7 +379,7 @@ it("offers sign-in instead of retrying an unauthorized workspace check", async (
     throw new Error("Cloud workspace sign-in required.")
   })
   fireEvent.click(next)
-  expect(await screen.findByText("Sign in again to use Antiburn Cloud.")).toBeVisible()
+  expect(await screen.findByText("Sign in again to access your workspaces.")).toBeVisible()
   expect(screen.getByRole("button", { name: "Sign in with GitHub" })).toBeEnabled()
   expect(workspaces).toHaveBeenCalledOnce()
   expect(port.save).not.toHaveBeenCalled()
@@ -422,7 +422,7 @@ it("offers an account check and Back while Cloud is offline", async () => {
   const onBack = vi.fn()
   render(<CloudOnboarding port={port} analytics={false} onBack={onBack} onComplete={vi.fn()} />)
   expect(
-    await screen.findByRole("heading", { name: "Cloud is temporarily unavailable" }),
+    await screen.findByRole("heading", { name: "Cannot connect to Antiburn" }),
   ).toBeVisible()
   expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled()
   expect(screen.queryByRole("button", { name: "Sign in with GitHub" })).not.toBeInTheDocument()
@@ -495,7 +495,7 @@ it("keeps Cancel sign-in available during browser approval", async () => {
 it.each([
   ["offline", "Try again in a moment."],
   ["browser_failed", "Your browser could not open. Try again."],
-  ["reauth_required", "Sign in again to use Antiburn Cloud."],
+  ["reauth_required", "Sign in again to access your workspaces."],
   ["waiting", "Complete sign-in in your browser, then return here."],
   ["returned", "Approval received. Checking your sign-in…"],
 ] as const)("lets Desktop handle Back during %s", async (status, message) => {
@@ -517,7 +517,7 @@ it.each([
   expect(done).not.toHaveBeenCalled()
 })
 
-it("offers waitlist actions only after a successful Cloud read", async () => {
+it("offers local completion only after a successful Cloud read", async () => {
   const { port } = fixture(emptyCloudSnapshot)
   let failRead!: (error: Error) => void
   vi.mocked(port.read).mockImplementationOnce(
@@ -528,7 +528,7 @@ it("offers waitlist actions only after a successful Cloud read", async () => {
   expect(screen.getByRole("button", { name: "Back" })).toBeEnabled()
   expect(screen.queryByRole("button", { name: "Done" })).not.toBeInTheDocument()
   await act(async () => failRead(new Error("Synthetic read failure")))
-  expect(screen.getByRole("alert")).toHaveTextContent("Could not load Cloud.")
+  expect(screen.getByRole("alert")).toHaveTextContent("Could not check your sign-in.")
   expect(screen.getByRole("button", { name: "Back" })).toBeEnabled()
   expect(screen.queryByRole("button", { name: "Done" })).not.toBeInTheDocument()
   expect(screen.queryByRole("button", { name: "Learn more" })).not.toBeInTheDocument()

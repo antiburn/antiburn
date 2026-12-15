@@ -40,7 +40,7 @@ pub(super) fn response(callback: Option<&Callback>) -> String {
         <html lang="en"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>{title} | Antiburn</title><style>{STYLE}</style></head>
-        <body><main><header><span aria-hidden="true">{BRAND_MARK}</span>Antiburn Cloud</header>
+        <body><main><header><span aria-hidden="true">{BRAND_MARK}</span>Antiburn</header>
         <h1>{title}</h1><p>{detail}</p><p class="next">{next}</p>
         </main></body></html>"#
     );

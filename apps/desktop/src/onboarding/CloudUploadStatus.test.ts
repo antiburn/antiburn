@@ -200,7 +200,7 @@ it("keeps the measured byte subtotal when discovery and transfer activity change
   ).toBe("42 sessions uploaded · at least 4 left · at least 350 B remaining")
   expect(
     cloudUploadMessage({ ...active, uploading: 0, waitingForCloud: true }, false, null).text,
-  ).toBe("42 sessions uploaded · at least 4 left · waiting for Cloud")
+  ).toBe("42 sessions uploaded · at least 4 left · waiting for Antiburn")
 })
 
 it("keeps the uploaded and remaining counts through confirmation and completion", () => {

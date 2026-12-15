@@ -152,7 +152,7 @@ it("shows the empty folder editor while Settings waits for the first snapshot", 
   })
   const add = await screen.findByRole("button", { name: "Add folder" })
   expect(screen.getByText("No folders added yet")).toBeVisible()
-  expect(screen.queryByText("Checking Cloud folders…")).not.toBeInTheDocument()
+  expect(screen.queryByText("Checking folders to sync…")).not.toBeInTheDocument()
   expect(add).toBeDisabled()
   const stop = new SettingsTargetFocus().attach(container, "sessions", "cloudFolders", 1)
   onTestFinished(stop)
@@ -184,7 +184,7 @@ it("loads saved onboarding folders into the empty editor and keeps later edits",
   )
   const add = await screen.findByRole("button", { name: "Add folder" })
   expect(screen.getByText("No folders added yet")).toBeVisible()
-  expect(screen.queryByText("Checking Cloud folders…")).not.toBeInTheDocument()
+  expect(screen.queryByText("Checking folders to sync…")).not.toBeInTheDocument()
   expect(screen.getByRole("button", { name: "Back" })).toBeEnabled()
   expect(screen.queryByRole("button", { name: "Continue locally" })).not.toBeInTheDocument()
   const start = screen.getByRole("button", { name: "Start syncing" })
@@ -475,7 +475,7 @@ it("saves a Settings change only on confirmation and publishes one durable statu
     }),
   )
 
-  const upload = screen.getByRole("switch", { name: "Upload sessions to Antiburn Cloud" })
+  const upload = screen.getByRole("switch", { name: "Upload sessions" })
   new SettingsTargetFocus().attach(container, "sessions", "cloudUpload", 2)()
   expect(upload).toHaveFocus()
   expect(upload).toBeChecked()
@@ -543,7 +543,7 @@ it("shows the result of Sync now while the queue continues in the background", a
   const { port, folderSync, publishStatus } = fixture()
   publishStatus({ hasApprovals: true, coverageGaps: ["SourceAccess"] })
   render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
-  await screen.findByRole("switch", { name: "Upload sessions to Antiburn Cloud" })
+  await screen.findByRole("switch", { name: "Upload sessions" })
   const sync = screen.getByRole("button", { name: "Sync now" })
   fireEvent.click(sync)
   expect(folderSync.syncNow).toHaveBeenCalledExactlyOnceWith(binding, 0)
@@ -589,7 +589,7 @@ it("uses a fresh status when Sync now races automatic work and returns no reques
     return null
   })
   render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
-  await screen.findByRole("switch", { name: "Upload sessions to Antiburn Cloud" })
+  await screen.findByRole("switch", { name: "Upload sessions" })
   const sync = screen.getByRole("button", { name: "Sync now" })
   await act(async () => fireEvent.click(sync))
   expect(screen.getByRole("button", { name: "Syncing.." })).toBe(sync)
@@ -601,7 +601,9 @@ it("uses a fresh status when Sync now races automatic work and returns no reques
   expect(sync).toHaveAttribute("aria-disabled", "true")
   expect(screen.queryByText(/after the check|could not start/i)).not.toBeInTheDocument()
   publishStatus({ waitingForCloud: true })
-  expect(await screen.findByTitle("At least 3 sessions left · waiting for Cloud")).toBeVisible()
+  expect(
+    await screen.findByTitle("At least 3 sessions left · waiting for Antiburn"),
+  ).toBeVisible()
   expect(screen.getByRole("button", { name: "Sync now" })).toBe(sync)
   expect(sync).not.toHaveAttribute("aria-disabled")
 })
@@ -665,7 +667,7 @@ it("pauses during a requested check and keeps upload progress when workspace ref
   )
   folderSync.refreshWorkspaces.mockRejectedValueOnce(new Error("workspace service unavailable"))
   render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
-  const pause = await screen.findByRole("switch", { name: "Upload sessions to Antiburn Cloud" })
+  const pause = await screen.findByRole("switch", { name: "Upload sessions" })
   const sync = screen.getByRole("button", { name: "Sync now" })
   fireEvent.click(sync)
   fireEvent.click(sync, { detail: 0 })
@@ -694,7 +696,7 @@ it("shows a saved pause when the next upload status read fails", async () => {
   publishStatus({ hasApprovals: true, sessionsLeft: 2, measuredBytesLeft: 350 })
   render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
   const toggle = await screen.findByRole("switch", {
-    name: "Upload sessions to Antiburn Cloud",
+    name: "Upload sessions",
   })
   const visible = { selector: "span:not(.sr-only)" }
   expect(
@@ -794,7 +796,7 @@ it("focuses the upload switch after a cold status read without changing its valu
   expect(row).toHaveAttribute("data-settings-target-pending", "true")
   await act(async () => deliver(status))
   const toggle = await screen.findByRole("switch", {
-    name: "Upload sessions to Antiburn Cloud",
+    name: "Upload sessions",
   })
   await waitFor(() => expect(toggle).toHaveFocus())
   expect(toggle).toBeChecked()
@@ -812,7 +814,7 @@ it("waits for the upload setup action if the first folder read fails", async () 
     container,
   })
   const stop = new SettingsTargetFocus().attach(container, "sessions", "cloudUpload", 1)
-  expect(await screen.findByRole("alert")).toHaveTextContent("Could not load Cloud folders.")
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not load folders to sync.")
   expect(container.querySelector('[data-settings-control="cloudUpload"]')).toHaveAttribute(
     "data-settings-target-pending",
     "true",
@@ -833,7 +835,7 @@ it("replaces the former account and upload status when a workspace refresh requi
     throw new Error("Cloud workspace sign-in required.")
   })
   render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
-  await screen.findByRole("switch", { name: "Upload sessions to Antiburn Cloud" })
+  await screen.findByRole("switch", { name: "Upload sessions" })
   fireEvent.click(screen.getByRole("button", { name: "Refresh workspaces" }))
   expect(await screen.findByRole("button", { name: "Sign in with GitHub" })).toBeVisible()
   expect(screen.queryByText("Signed in as Example")).toBeNull()
@@ -986,13 +988,13 @@ it("keeps committed folder choices if the status refresh fails and an older read
     .mockRejectedValueOnce(new Error("Could not read status"))
   publish({})
   fireEvent.click(within(dialog).getByRole("button", { name: "Add Empty folder" }))
-  expect(await screen.findByText("Could not check Cloud folders.")).toBeVisible()
+  expect(await screen.findByText("Could not check folders to sync.")).toBeVisible()
   expect(dialog).not.toBeInTheDocument()
   await act(async () => finishOldRead(oldSnapshot))
   expect(
     screen.getByRole("button", { name: "Workspace for Empty folder, Personal" }),
   ).toBeVisible()
-  expect(screen.getByText("Could not check Cloud folders.")).toBeVisible()
+  expect(screen.getByText("Could not check folders to sync.")).toBeVisible()
   fireEvent.click(screen.getByRole("button", { name: "Try again" }))
   expect(
     await screen.findByText("Ready to check for sessions", {

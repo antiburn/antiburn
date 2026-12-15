@@ -2612,7 +2612,7 @@ pub fn open_claude_desktop_limits_docs(app: tauri::AppHandle) -> CommandResult<(
         .map_err(fail)
 }
 
-/// Open the public early-access page. The caller cannot supply a destination.
+/// Open the workspace information page. The caller cannot supply a destination.
 #[tauri::command]
 pub async fn open_cloud_waitlist(app: tauri::AppHandle) -> CommandResult<()> {
     run_blocking(move || {

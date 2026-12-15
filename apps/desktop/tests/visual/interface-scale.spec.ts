@@ -206,7 +206,7 @@ test.describe("interface-scale integrated chrome", () => {
     )
   })
 
-  test("session retention and the Cloud waitlist fit at 150% in a narrow window", async ({
+  test("session retention and the workspace link fit at 150% in a narrow window", async ({
     page,
   }, testInfo) => {
     await page.setViewportSize({ width: 480, height: 640 })
@@ -215,15 +215,15 @@ test.describe("interface-scale integrated chrome", () => {
 
     const retention = page.locator('[data-settings-control="retention"]')
     const explanation = page.getByText(
-      "Unlimited session history is planned for Antiburn Cloud.",
+      "Learn how to upload sessions to a personal or team workspace.",
     )
-    const waitlist = page.getByRole("button", { name: "Join the Cloud waitlist" })
+    const workspaceLink = page.getByRole("button", { name: "About workspaces" })
     await expect(retention).toBeVisible()
     await retention.scrollIntoViewIfNeeded()
-    await expect(waitlist).toBeVisible()
+    await expect(workspaceLink).toBeVisible()
     await expect(page.getByText("Older sessions", { exact: true })).toHaveCount(0)
     const copy = await explanation.boundingBox()
-    const action = await waitlist.boundingBox()
+    const action = await workspaceLink.boundingBox()
     expect(action!.y).toBeGreaterThanOrEqual(copy!.y + copy!.height)
     await expectNoHorizontalOverflow(page)
     await expectControlsReachable(page)

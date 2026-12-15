@@ -65,7 +65,7 @@ export interface AppSettings {
    * everything already indexed stays browsable.
    */
   discoveryPaused: boolean
-  /** Stores Cloud intent; this build does not upload sessions. */
+  /** This preference does not approve folders for upload. */
   cloudUploadEnabled: boolean
   /**
    * The master switch for desktop notifications. Off means nothing is

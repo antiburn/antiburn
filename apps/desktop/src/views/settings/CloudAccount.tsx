@@ -37,11 +37,11 @@ function CloudDashboardShortcut({ open }: { open: () => Promise<void> }) {
             .finally(() => setOpening(false))
         }}
       >
-        Open Cloud dashboard <ArrowUpRight size={13} aria-hidden />
+        Open dashboard <ArrowUpRight size={13} aria-hidden />
       </button>
       {failed && (
         <p className="basis-full text-system-red-text" role="alert">
-          Could not open the Cloud dashboard. Try again.
+          Could not open the dashboard. Try again.
         </p>
       )}
     </>
@@ -157,7 +157,7 @@ export function CloudAccount({
     !!cloud.reconnecting ||
     ["reauth_required", "credential_failed"].includes(cloud.status)
   const accountMessage = readFailed
-    ? "Could not check Cloud sign-in."
+    ? "Could not check sign-in."
     : (value.error ??
       (waitingForBrowser
         ? cloudStatusMessage("waiting")
@@ -168,7 +168,7 @@ export function CloudAccount({
   if (!value.loaded)
     return (
       <div role="status" aria-busy="true" className="flex items-center gap-3 px-4 py-3">
-        <span className="sr-only">Loading Cloud settings</span>
+        <span className="sr-only">Loading sync settings</span>
         <span className="h-10 w-10 rounded-full bg-surface-secondary" aria-hidden />
         <span className="h-4 w-32 rounded-control bg-surface-secondary" aria-hidden />
       </div>
@@ -188,16 +188,16 @@ export function CloudAccount({
             tabIndex={-1}
           >
             {checkingAccount
-              ? "Checking Cloud sign-in…"
+              ? "Checking sign-in…"
               : offline
                 ? cloudOfflineTitle(cloud.reconnecting)
                 : cloud.identity
                   ? `Signed in as ${cloud.identity.login}`
                   : readFailed
-                    ? "Cloud account"
+                    ? "Antiburn account"
                     : cloud.authEnabled
                       ? "Not signed in"
-                      : "Antiburn Cloud is coming soon"}
+                      : "Sign-in is unavailable"}
           </p>
           {workspaces?.workspaceCount != null && (
             <p className="type-footnote text-label-secondary" aria-live="polite">
@@ -290,14 +290,14 @@ export function CloudAccount({
             description={
               signedIn
                 ? accountLoading
-                  ? "Checking Cloud workspace access…"
+                  ? "Checking workspace access…"
                   : binding
-                    ? "Cloud folder setup is unavailable."
-                    : "Could not verify your Cloud workspaces."
+                    ? "Folder sync setup is unavailable."
+                    : "Could not verify your workspaces."
                 : offline
-                  ? "Cloud folders are unavailable."
+                  ? "Folder sync is unavailable."
                   : cloud.authEnabled
-                    ? "Sign in to manage Cloud folders."
+                    ? "Sign in to choose folders to sync."
                     : "Uploads are unavailable on this device."
             }
           >

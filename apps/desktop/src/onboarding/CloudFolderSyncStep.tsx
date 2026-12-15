@@ -1477,7 +1477,7 @@ export function CloudFolderSyncStep({
           <div className="folder-sync-byline">
             {settings ? (
               <div>
-                <h2 className="type-body text-label">Cloud folders</h2>
+                <h2 className="type-body text-label">Folders to sync</h2>
                 <p className="type-footnote text-label-secondary">Choose folders to sync.</p>
               </div>
             ) : (

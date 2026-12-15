@@ -659,7 +659,7 @@ describe("MainActivityView", () => {
         resolve,
       })
       await ready(session)
-      await screen.findByText("Could not load Cloud sync status.")
+      await screen.findByText("Could not load session sync status.")
       act(() => session.selectEntry(session.getSnapshot().entries![0]!))
 
       fireEvent.keyDown(await screen.findByText("Detail: current"), { key: "ArrowRight" })
@@ -704,7 +704,7 @@ describe("MainActivityView", () => {
     vi.spyOn(Cloud, "readSessionCloudSync").mockReturnValue(pending)
     renderActivity()
 
-    const message = await screen.findByText("Checking Cloud sync status.")
+    const message = await screen.findByText("Checking session sync status.")
     expect(message).toHaveAttribute("role", "status")
     expect(message).toBeVisible()
     expect(screen.queryByText("No matching sessions")).not.toBeInTheDocument()
@@ -713,7 +713,7 @@ describe("MainActivityView", () => {
 
     await act(async () => finish([{ copy: "synced", uploading: false }]))
     expect(await screen.findByText("newest")).toBeVisible()
-    expect(screen.queryByText("Checking Cloud sync status.")).not.toBeInTheDocument()
+    expect(screen.queryByText("Checking session sync status.")).not.toBeInTheDocument()
   })
 
   it("lets a Cloud filter load older sessions while a Team status is unavailable", async () => {
@@ -749,7 +749,7 @@ describe("MainActivityView", () => {
     )
     const { session } = renderActivity()
     await ready(session)
-    await screen.findByText("Could not load Cloud sync status.")
+    await screen.findByText("Could not load session sync status.")
     fireEvent.click(screen.getByRole("button", { name: "Find older matches" }))
     expect(await screen.findByText("older-personal")).toBeVisible()
     expect(screen.queryByText("unverified-team")).not.toBeInTheDocument()

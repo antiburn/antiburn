@@ -383,7 +383,7 @@ it("keeps authority and folder choices when a draft save fails", async () => {
   port.save = vi.fn(async () => {
     throw new Error("Synthetic private provider detail")
   })
-  const message = "Cloud could not complete that action. Try again."
+  const message = "Antiburn could not complete that action. Try again."
   const session = new CloudSession(port, { analytics: false })
   const stop = session.subscribe(vi.fn())
   await settle()

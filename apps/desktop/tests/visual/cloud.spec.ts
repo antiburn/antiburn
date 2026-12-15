@@ -2,11 +2,9 @@ import { expect, test } from "@playwright/test"
 import { clickDisclosureEdge } from "./folder-sync-actions"
 
 for (const theme of ["light", "dark"] as const) {
-  test(`Cloud waitlist supports local completion in ${theme}`, async ({ page }) => {
+  test(`Unavailable sign-in supports local completion in ${theme}`, async ({ page }) => {
     await page.goto(`/tests/visual/?surface=cloud&cloud=marketing&theme=${theme}`)
-    await expect(
-      page.getByRole("heading", { name: "Session sync is coming soon" }),
-    ).toBeVisible()
+    await expect(page.getByRole("heading", { name: "Sign-in is unavailable" })).toBeVisible()
     const learnMore = page.getByRole("button", { name: "Learn more" })
     await expect(learnMore).toBeEnabled()
     await expect(page.getByRole("button", { name: "Sign in with GitHub" })).toHaveCount(0)
@@ -34,7 +32,7 @@ for (const theme of ["light", "dark"] as const) {
     )
     await expect(sync).toBeDisabled()
     await expect(status).toBeVisible()
-    await expect(folders.getByRole("heading", { name: "Cloud folders" })).toBeVisible()
+    await expect(folders.getByRole("heading", { name: "Folders to sync" })).toBeVisible()
     await expect(folders.getByText("Choose folders to sync.")).toBeVisible()
     await expect(folders.getByRole("button", { name: "Add folder" })).toBeEnabled()
     await expect(folders.getByText(/Only supported Codex logs/)).toHaveCount(0)
@@ -60,7 +58,7 @@ test("shows only the primary checkout with a worktree count in narrow Settings",
   )
   await page.getByRole("button", { name: "Open Settings navigation" }).click()
   await page.getByRole("tab", { name: "Sessions", exact: true }).click()
-  const toggle = page.getByRole("switch", { name: "Upload sessions to Antiburn Cloud" })
+  const toggle = page.getByRole("switch", { name: "Upload sessions" })
   const sync = page.getByRole("button", { name: "Syncing.." })
   const statusText =
     "42 sessions uploaded · at least 12,345 left · 2 uploading · at least 8 MB remaining"
@@ -108,7 +106,7 @@ test("Cloud Dev walkthrough signs in and saves folders with the editor", async (
   await page.getByRole("button", { name: "Sign in with GitHub" }).click()
   await expect(page.getByRole("button", { name: "Cancel sign-in" })).toBeVisible()
   await expect(
-    page.getByRole("heading", { name: "You’re signed in to antiburn" }),
+    page.getByRole("heading", { name: "You’re signed in to Antiburn" }),
   ).toBeFocused()
   await expect(page.getByRole("button", { name: "Continue locally" })).toHaveCount(0)
   await page.getByRole("button", { name: "Continue to folders" }).press("Enter")
