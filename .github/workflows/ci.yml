@@ -272,7 +272,7 @@ jobs:
       # list of its own workspace only. One workspace maps to the shared
       # CARGO_TARGET_DIR; the others add their lockfiles to the cache key.
       - name: Restore Rust dependency cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             crates/antiburn-checks -> ../../target/ci
@@ -309,7 +309,7 @@ jobs:
           cargo run --manifest-path tests/sqlite-compat/Cargo.toml --locked
 
       - name: Install nextest
-        uses: taiki-e/install-action@b20dedce73af6905cdc30d6611090c9b67557c8d # v2
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
           tool: cargo-nextest
 
@@ -407,7 +407,7 @@ jobs:
       # The other entries keep their default target paths, which do not
       # exist, and add their lockfiles to the cache key.
       - name: Restore Rust dependency cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             apps/desktop/src-tauri -> ../../../target/ci
@@ -429,7 +429,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && matrix.part.name == 'shell' && !endsWith(matrix.platform.name, '-arm64') }}
 
       - name: Install nextest
-        uses: taiki-e/install-action@b20dedce73af6905cdc30d6611090c9b67557c8d # v2
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
           tool: cargo-nextest
 
@@ -675,7 +675,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Restore and prepare release dependency cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps/desktop/src-tauri -> target
           shared-key: desktop-release
