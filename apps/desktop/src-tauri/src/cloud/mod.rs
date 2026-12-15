@@ -5,7 +5,7 @@
 //! socket waiting runs separately and must recheck generations after admission.
 
 mod auth;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod device_broker;
 mod engine;
 mod file_sources;
@@ -450,7 +450,7 @@ pub fn initialize(
         account_admission: Arc::default(),
         recorded_status: Mutex::new(AuthStatus::Idle),
     });
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     device_broker::start(app.clone(), directory.to_path_buf());
     if config.is_some() {
         tauri::async_runtime::spawn(recover_account(app.clone()));

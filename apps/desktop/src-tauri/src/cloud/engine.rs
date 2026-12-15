@@ -418,7 +418,7 @@ impl RequestAuthority for Engine {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[path = "device_broker/grant.rs"]
 mod device_grant;
 
