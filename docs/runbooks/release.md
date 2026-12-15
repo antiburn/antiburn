@@ -424,7 +424,9 @@ tag only after the commit is on `main`.
    for this version.
 2. **trusted-main-ci** — waits for and verifies the successful main push run for
    this exact tag SHA. It never substitutes a PR run and never re-runs the
-   matrix.
+   matrix. In parallel, `windows-cloud` runs synthetic tests on Windows x64
+   and ARM64. Both must pass Desktop upload and CLI device read tests before
+   signing. The tests have no signing credentials.
 3. **sbom** produces separate CycloneDX inventories for Desktop and the CLI
    with the release features on all targets, plus the frontend's production
    dependencies. This job has no signing credentials.
@@ -487,15 +489,18 @@ work, but it does not replace these signed-artifact checks.
       buys); on Windows, note whether SmartScreen warns.
       Check both Windows architectures, including an ARM64 install from
       Windows PowerShell 5.1 and an emulated x64 PowerShell 7 session.
-- [ ] **Cloud sync requires approval.** On all six targets, use disposable
+- [ ] **Workspace sync requires approval.** On all six targets, use disposable
       profiles and synthetic sessions. Test a clean install and an upgrade
       with local sessions. Confirm that Sessions works offline and the
       installed CLI accepts `workspaces --help`. Reconnect, open
       **Settings > Sessions**, select **Sign in with GitHub** and approve
       the device in the browser. Check for session uploads before and after
-      sign-in. Expect none. On Windows, confirm that capture stays unavailable.
-      On macOS and Linux, choose a folder and
-      workspace, confirm sync and check that an unrelated folder stays local.
+      sign-in. Expect none. Choose a folder and a personal or team workspace.
+      Confirm sync. Check that the synthetic session appears in that workspace
+      and that an unrelated folder stays local. With Desktop running, use
+      `antiburn workspaces --json` to find the workspace ID. Run
+      `antiburn search "synthetic marker" --source cloud --workspace <id> --json`
+      with a unique phrase from the session. Confirm the CLI finds the upload.
       Upgrade a signed-in profile and verify that the folder destinations
       and paused or active state persist. See [CLI acceptance](../cli-installation.md#repeatable-acceptance-runsheet).
 - [ ] **Windows publisher and timestamps verify.** Dot-source

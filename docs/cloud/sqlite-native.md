@@ -1,9 +1,13 @@
 # Typed SQLite native stream
 
-`antiburn-sqlite-native`, version `1`, preserves selected SQLite table cells
-without turning their contents into a normalized session model. It is a typed
-UTF-8 JSONL stream. It is not a database backup, a sequence of raw database
-pages, or a JSON export of cell contents.
+Use `antiburn-sqlite-native` version `1` to preserve selected SQLite cells in
+a typed UTF-8 JSONL stream. [OpenCode](opencode.md#session-owned-rows) and
+[Cursor](cursor.md#ide-composer) define which rows belong to a session.
+The stream contains neither raw database pages nor a database backup.
+
+For example, the same bytes stored as TEXT in one row and BLOB in another
+must remain distinguishable after export. A reader must use the recorded
+storage class even if both values look like JSON.
 
 TEXT and BLOB cells keep their exact bytes and distinct storage classes.
 Integer cells keep their signed 64-bit value. Real cells keep the bits of the

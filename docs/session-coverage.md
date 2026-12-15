@@ -39,7 +39,12 @@ Claude Code, Pi and OpenCode distinguish missing counters from recorded zeros
 for estimates. Text estimates use only the content the reader retained. These
 estimates do not add measured tokens to turn rows or prove a paid tier for a check.
 
-## Optional Cloud native capture
+## Which sessions can sync?
+
+Local analysis and workspace uploads use different readers. A session can
+appear in Desktop even if the upload reader cannot verify its project or
+its source. See the [supported sources](cloud/capture.md) and
+[folder approval rules](cloud/onboarding.md#choose-folders).
 
 The explicit non-default `cloud` feature in
 [`antiburn-cloud-capture`](../crates/antiburn-cloud-capture) preserves exact
@@ -63,7 +68,7 @@ supported tables and does not read rows from unknown tables. See the
 [OpenCode capture guide](cloud/opencode.md) for the public source pin and limits.
 This contract is separate from local parsing.
 
-Cursor CLI Cloud discovery requires the transcript's matching native sidecar.
+For Cursor CLI uploads, Desktop needs the transcript's matching native sidecar.
 An entry with no conversation does not qualify as a session and does not make
 discovery incomplete. See the [Cursor capture guide](cloud/cursor.md).
 

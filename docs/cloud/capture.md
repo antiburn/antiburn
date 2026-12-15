@@ -1,21 +1,25 @@
 # Desktop capture
 
-Official Desktop releases include Cloud. On macOS and Linux, Desktop captures
-sessions only for [approved folders](onboarding.md#choose-folders). Windows
-supports sign-in but not Desktop capture.
+Desktop packages the original provider records for each session that matches
+an [approved folder or repository](desktop-contract.md#destination-and-content-consent).
+An approval selects whole sessions. It does not remove messages, tool output,
+or private data from those records. For setup, see [Choose folders](onboarding.md#choose-folders).
 
-Desktop capture preserves provider-native source without using the local normalized session model.
-Claude, Codex, Pi, and Cursor CLI transcript streams retain exact file bytes.
-OpenCode and supported Cursor composer streams retain typed session-owned SQLite
-cells, not database copies.
-Here native refers only to the provider's original session formats, bytes,
-schemas, and recorded identities, not the desktop capture operation.
+Each capture includes [metadata](capture-metadata.md) and one or more source
+streams. Here, *native* means the provider's original format, bytes, schema,
+and recorded identities.
 
-The standalone
-[`antiburn-cloud-capture`](../../crates/antiburn-cloud-capture) crate has no network
-client. Its default feature set is empty. All capture code requires the explicit
-non-default Rust feature `cloud`. The library does not enable desktop sync,
-select a service URL, or grant consent.
+| Source | What the capture preserves |
+| --- | --- |
+| [Claude Code](#claude-files) | Exact transcript bytes and any eligible companion stream |
+| [Codex](codex.md) | Exact rollout file bytes |
+| [Pi](pi.md) | Exact session file bytes, including all branches |
+| [Cursor CLI](cursor.md#cli-transcript) | Exact transcript bytes |
+| [Cursor IDE](cursor.md#ide-composer) | Typed SQLite cells for the composer and its referenced bubbles |
+| [OpenCode V2](opencode.md) | Typed SQLite cells for session-owned rows, including eligible stored media |
+
+The [SQLite stream](sqlite-native.md) preserves selected cells without copying
+the database. The [stream layout](#stream-order) lists wire names and schemas.
 
 `CaptureManifest.version` and `CaptureMetadata.version` are the integer `1`.
 Strings, missing versions, and unsupported numbers are invalid. The synthetic
@@ -23,34 +27,35 @@ fixture package has its own identity, separate from this numeric format version.
 
 ## Capture and local analysis
 
-`antiburn-cloud-capture` owns bounded native source discovery and capture,
-private disk spooling, and upload reconciliation through a host-supplied
-`Transport`. It does not depend on `antiburn-local` or calculate local session
-metrics, cost estimates, or Burn Check results.
+[`antiburn-cloud-capture`](../../crates/antiburn-cloud-capture) discovers and
+captures sources within configured limits. It saves chunks in a private disk
+spool and checks upload status through a host-supplied `Transport`. The crate
+has no network client or default features. Its capture API requires `cloud`.
+It does not depend on `antiburn-local`.
 
 [`antiburn-local`](../../crates/antiburn-local) owns local session discovery,
 parsing, and analysis. Its parsed evidence and metrics support the desktop's local
 session views, API-equivalent cost estimates, and Burn Checks. A capture package
 contains native source streams and capture metadata, not those local results.
-Cloud owns semantic parsing of uploaded source.
+The hosted service parses the uploaded source separately.
 Successful capture does not prove local parser or Check support. Local parsing
 and Burn Check coverage remain governed by [session coverage](../session-coverage.md)
 and [check coverage](../check-coverage.md).
 
-The desktop host must obtain Cloud content consent separately from local analysis
-and model-provider requests. Local discovery or a configured check provider does
-not authorize capture. Cloud content consent does not authorize model-provider
-requests. Enabling this library does not connect the desktop to a capture or
-upload transport; the desktop host owns that integration.
+The desktop host selects the service URL and supplies the upload transport.
+Local discovery and model settings cannot authorize uploads. Folder approval
+does not authorize requests to a model provider.
 
 ## Standalone sync worker
 
 [`antiburn-cloud-sync`](../../crates/antiburn-cloud-sync) runs approved deliveries
 with SQLite, the capture spool, and Tokio HTTP. It also requires the explicit
-`cloud` feature. Cloud-enabled Desktop uses this worker on macOS and Linux.
+`cloud` feature.
 The worker can run without Tauri or a local session index. The Desktop folder
 editor supplies the current [folder policy](desktop-contract.md#destination-and-content-consent)
 and binds each approval to exact provider source scopes in the verified inventory.
+
+### Select sessions and resume discovery
 
 The host submits exact source locators, owned activity in Unix milliseconds,
 and verified route evidence. The queue saves first-read times and observations
@@ -59,10 +64,11 @@ several transactions. The queue advances the provider cursor only after all
 decisions for the page commit. A restart resumes the saved page when the
 policy revision still matches, even if the store is not currently readable.
 The worker still needs current source access before sending content.
-Each new approval can select verified activity at or after 30 days before
-its approval time, including that boundary. It can select saved observations
+Each approval sets a fixed cutoff 30 days before the approval time. Verified
+activity at or after that cutoff qualifies. The worker can select saved observations
 without another store walk. The queue tracks deliveries by owned activity,
 destination and any selected metadata change.
+
 Before a source read, the queue saves when the read can start. Desktop
 saves the activity proof before it measures an export or checks the folder
 route. It keeps the proof when a later check rejects that source read. If
@@ -72,6 +78,8 @@ saw. Later reads keep that bound for previously unseen activity from the same
 source. Activity dated after the bound stays unverified and cannot start a new
 upload, even after a successful read.
 
+### Verify the source again before export
+
 The worker reopens the source in its original format and checks the exact
 identity, version, and activity. Desktop compares the opened store with the
 reviewed store. For a folder route, measurement and export must match all
@@ -80,8 +88,9 @@ requires a new routing read. A previously frozen folder capture without this
 proof cannot send new content. Desktop retains its saved bytes and can read
 its receipt if it already has a plan. Claude Code, Codex, OpenCode V2, and
 Cursor need proved source-owned working-directory (CWD) evidence. Pi can qualify
-without an approved CWD if a selected write or repository route still matches
-the saved proof and a surviving approval. The worker checks the proof against
+without an approved CWD if a [repository route](#pinned-pi-routing) still matches
+the saved proof and a surviving approval. A write alone cannot qualify.
+The worker checks the proof against
 the reopened transcript and requires the same file generation before
 reservation. Source access alone grants no upload consent.
 
@@ -118,6 +127,8 @@ approval, and exclusions block possible case aliases. Desktop rechecks
 directory identity and rejects reparse points. A Git marker limits a Windows
 folder route without granting approval for the repository. Working directories
 inside `.git` do not qualify.
+
+### Schedule exports and uploads
 
 The delivery queue admits up to 64 selections and 1 MiB of encoded data per
 transaction. Each free lane takes its newest ready delivery across workspaces.
@@ -169,14 +180,15 @@ release after acceptance or cancellation. Other destinations can continue.
 HTTP 429 and server errors can extend the current delivery's retry delay with
 a `Retry-After` hint bounded to 1 to 300 seconds. These waits survive a worker restart.
 
+### Verify receipts
+
 The standalone loopback suite checks a separate integrity receipt for each
 of eight cases: Claude Code root, Claude Code child, Codex, Pi, OpenCode V2,
 Cursor CLI, Cursor IDE inline composer, and Cursor Desktop chunked composer.
 The two Cursor composer cases use separate workspace and global stores with
 the same `CursorIdeComposer` format. These synthetic cases do not verify
 installed application stores, hosted receipts, or receipts from packaged
-Desktop builds. Windows runs standalone capture and sync tests. The Desktop
-worker remains disabled on Windows.
+Desktop builds. Windows runs standalone capture and sync tests.
 
 ```sh
 cargo nextest run --manifest-path crates/antiburn-cloud-sync/Cargo.toml --locked --features cloud
@@ -859,7 +871,7 @@ signed URL and any explicit expiry. When a part URL reply includes the
 headers, they must match the saved attempt. Additional response JSON fields
 do not change these rules.
 
-Cloud sets a 24-hour deadline for each attempt. The worker uses the service
+The service sets a 24-hour deadline for each attempt. The worker uses the service
 deadline and does not extend it on activity. `Spool::open` checks expired
 attempts. Expiry clears provisional receipts and sets `attempt_retired`.
 The record and chunks still count toward local spool capacity. The
@@ -869,13 +881,13 @@ restore credit for that attempt. On reconnect, Desktop checks status. If a
 matching status is pending after expiry and the finalize reply was lost,
 Desktop can replay the exact request. If Desktop already received a `202`,
 it keeps polling a pending retired attempt. A pending status alone does not
-authorize renewal. If finalization may have reached Cloud and status conflicts,
+authorize renewal. If finalization may have reached the service and status conflicts,
 Desktop replays the exact finalize request before renewal. A replacement attempt
 starts without the old receipts under the same capture and plan. If the renewal
 reply was lost, Desktop confirms the new ID by reading the frozen plan under the saved
 reservation. It then saves the attempt and asks for fresh status. When renewal
 supplies the first ID for an older capture, Desktop clears unbound receipts
-before asking for status. If Cloud refused finalization, Desktop can submit it
+before asking for status. If the service refused finalization, Desktop can submit it
 again after that check. Only a validated status restores credit.
 
 Finalization returns HTTP 202 with `operation_id` and `status_url`. Desktop
@@ -942,9 +954,9 @@ companion are gone. The older worker can also revisit saved observations without
 their title evidence and select another delivery for the same activity.
 Pausing uploads still allows policy reevaluation.
 
-To keep Cloud sync active during a rollback, use a build that supports
+To keep sync active during a rollback, use a build that supports
 title-selected deliveries. To run a build that predates title support, close
-Desktop and use that build with Cloud disabled. Keep the sync database and
+Desktop and use that build with the `cloud` feature disabled. Keep the sync database and
 spool together, and preserve the sources for pending exports. To resume, close
 the older build and reopen the original profile with a title-aware build.
 
@@ -1040,8 +1052,8 @@ cargo nextest run --manifest-path crates/antiburn-cloud-capture/Cargo.toml --fea
 CI selects this workspace for capture source and synthetic package changes. It
 checks the default library separately and enables `cloud` for Clippy and Nextest.
 The non-UTF-8 filesystem cases run on Linux, which permits those filenames.
-Windows library and standalone worker tests do not establish Desktop capture
-support.
+On Windows, test Desktop access and receipts separately from the library and
+standalone worker.
 
 The explicit reference writer reads only these two synthetic packages:
 

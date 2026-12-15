@@ -1,22 +1,26 @@
-# Cloud desktop contract
+# Desktop sign-in and sync contract
 
-Official Desktop releases include Cloud on all platforms. Installing,
-upgrading, or signing in does not start uploads for local-only users.
-On macOS and Linux, [approve folders](onboarding.md#choose-folders) to sync.
-Windows supports sign-in but not Desktop capture or CLI Cloud reads.
+Desktop needs both a browser-approved device connection and a saved folder
+approval before it can upload sessions. Installing, upgrading, or signing in
+does not approve uploads. To set up sync, see [Choose where to keep your
+sessions](onboarding.md).
 
-Desktop uses a browser-approved device connection, not a general
-OAuth or OpenID Connect service. Builds without the `cloud` feature omit Cloud
-account commands, account permissions, the callback scheme, and account controls.
-Their Cloud onboarding step links to the public Cloud page. Local sessions and
-Checks do not need Cloud.
+| Client operation | Required access |
+| --- | --- |
+| Browse local sessions | Local source access. No account required. |
+| [Read workspace sessions from the CLI](#read-sessions-from-the-cli) | An active Desktop connection with read access and current workspace permissions. |
+| [Upload a session](#destination-and-content-consent) | A matching folder or repository approval, verified source activity, and current upload access to that workspace. |
+| [Show a session as synced](#sync-status-in-sessions) | An acceptance receipt for the source in at least one workspace the account can access. |
 
-## Local analysis and Cloud capture
+The device connection is specific to Antiburn. It does not provide a general
+OAuth or OpenID Connect service.
+
+## Local analysis and capture
 
 [`antiburn-local`](../../crates/antiburn-local) owns local session discovery,
 parsing, and analysis. Its parsed evidence and metrics support local session
-views, API-equivalent cost estimates, and Burn Checks. It does not own Cloud
-consent, capture spools, or uploads.
+views, API-equivalent cost estimates, and Burn Checks. It does not manage
+upload consent, saved captures, or uploads.
 
 The separate [`antiburn-cloud-capture`](../../crates/antiburn-cloud-capture)
 library prepares bounded native source packages and reconciles uploads through
@@ -24,37 +28,38 @@ a host-supplied `Transport`. These packages contain native source streams and
 capture metadata, not serialized local evidence, cost estimates, or Check results.
 See the [capture contract](capture.md) for source fidelity and transport rules.
 
-On macOS and Linux, the Cloud-enabled Desktop app uses the standalone
+Desktop builds with the `cloud` feature use the standalone
 [`antiburn-cloud-sync`](../../crates/antiburn-cloud-sync) worker. The worker
 discovers and delivers sessions for confirmed folder choices while Desktop
 runs, even when onboarding and Settings are closed. Signing in, listing
 folders, and granting filesystem access do not approve uploads.
 
-Local analysis needs no Cloud account or content consent. Model-based Burn Checks
-use their own configured connection and **Run checks** setting. They can send
-selected inputs when Cloud is disabled; Cloud content consent does not authorize
-these provider requests. See [data and network requests](../../apps/desktop/README.md#data-and-network-requests)
+Model-based Burn Checks use their own connection and **Run checks** setting.
+They can send selected inputs even when sync is off. Approving a folder does
+not authorize these requests. See [data and network requests](../../apps/desktop/README.md#data-and-network-requests)
 for the separate controls and input limits.
 
 ## Desktop build gate
 
-Cloud requires the explicit, non-default Cargo feature `cloud`. Neither an
+Workspace access requires the non-default Cargo feature `cloud`. Neither an
 environment variable nor the `distribution` feature enables it. The desktop
-debug launcher and official release commands select it explicitly.
+debug launcher and official release commands select it explicitly. Builds
+without it omit account commands, account permissions, the callback scheme,
+and account controls.
 
 The standard debug launchers use a separate app identifier and data directory.
 Settings, folder consent, auth state, and retry files remain separate from the
 release app. Credentials stay bound to their original service origins.
 
 Desktop reads `AppInfo.cloudEnabled` once per onboarding window. Earlier steps
-remain available during the lookup. After Checks or when resuming a saved Cloud
+remain available during the lookup. After Checks or when resuming a saved sync
 step, Desktop waits up to five seconds if the lookup is still pending.
-A true result makes the Cloud teaching and setup screens available.
+A true result opens the sync introduction and setup screens.
 A false result, a failure, or a timeout shows the informational screen. Late
-replies do not change that screen. **Learn more** opens the public Cloud page in
-the system browser. **Done** opens Sessions. Service configuration, offline
-errors, and unsupported capture platforms do not turn the build feature off.
-In configured Cloud setup, **Back** returns to the sync introduction from
+replies do not change that screen. **Learn more** opens the public sync page in
+the system browser. **Done** opens Sessions. Service configuration and
+offline errors do not turn the build feature off.
+During setup, **Back** returns to the sync introduction from
 sign-in or account setup. Choose **Use locally for now** there to finish
 onboarding without source or content consent.
 
@@ -69,16 +74,16 @@ must match the service's exact issuer and resource strings. Debug assertions
 also permit canonical loopback HTTP service origins. A custom release build
 that explicitly enables debug assertions uses the same debug behavior.
 
-Cloud builds without debug assertions, including official releases, default
+Builds with `cloud` but without debug assertions, including official releases, default
 both origins to `https://api.antiburn.com` when
 neither variable is set. Set both variables to override that default with
 canonical HTTPS origins. The resource origin owns the device API routes.
 
-For the **Open Cloud dashboard** shortcut in Settings, set the build-time
+For the **Open dashboard** shortcut in Settings, set the build-time
 `ANTIBURN_CLOUD_DASHBOARD` to the dashboard's canonical origin without a
 trailing slash. It must use HTTPS, or loopback HTTP in a build with debug
 assertions.
-**Open Cloud dashboard** opens the root of this origin in the system browser.
+**Open dashboard** opens the root of this origin in the system browser.
 An invalid or missing dashboard origin hides this shortcut. It does not
 change device sign-in.
 
@@ -93,7 +98,7 @@ cd apps/desktop
 pnpm tauri dev --features cloud --config src-tauri/tauri.debug.conf.json
 ```
 
-Enabling Cloud does not grant access. The service still controls sign-in.
+The build feature does not grant access. The service still controls sign-in.
 Capture and upload require the current service capabilities and explicit
 ongoing content consent.
 
@@ -116,7 +121,7 @@ does not restore an ephemeral listener or reuse its verifier.
 An OS missing-launcher error before browser handoff clears only that attempt and
 permits retry. Other opener errors do not prove that handoff failed.
 After an abandoned approval, start a new sign-in. A missing callback cannot
-prove that Cloud revoked a grant. Use Cloud Settings to check active devices.
+prove that the service revoked a grant. Check active devices in web settings.
 
 The user signs in through the browser. The browser may require work email
 verification and show matching workspace invitations before approval. It must
@@ -164,7 +169,7 @@ this change.
 Desktop commits the replacement generation before trying to revoke the previous
 grant. After a restart it uses only the proof for the committed generation. If
 both proofs remain, Desktop attempts to revoke the other grant in the background.
-A later access update replaces that proof only after Cloud confirms revocation.
+A later access update replaces that proof only after the service confirms revocation.
 After a rejected refresh or sign-out, Desktop keeps a staged proof in the
 credential store until the logout worker tries it. The saved proof cannot sign in.
 Desktop can start a fresh sign-in while that work runs.
@@ -192,7 +197,7 @@ Token, session, workspace list, and logout requests send no cookies or Origin
 header. Token and logout proof does not use a bearer header. The HTTP client
 does not follow redirects or automatically resend a request.
 
-Desktop ignores unknown JSON fields in Cloud API responses. It still requires
+Desktop ignores unknown JSON fields in API responses. It still requires
 and validates the fields it uses. A legacy workspace-scoped grant is not an
 account grant. Desktop rejects an account session response that contains
 `workspace_id` or `workspace`, including a null value. On token responses,
@@ -227,7 +232,7 @@ valid. Missing, invalid, or ambiguous organization metadata leaves the
 workspace available without a suggestion. Personal has an empty array.
 The identities do not affect workspace access or folder consent.
 Current Desktop builds ignore the older `github_organization` field. When
-Desktop 0.13.0 requests workspace metadata with its header, Cloud sends the
+Desktop 0.13.0 requests workspace metadata with its header, the service sends the
 optional `github_organization` field instead of `identities`. This also applies
 to Personal workspaces.
 Desktop verifies that the list includes the signed-in account's Personal
@@ -237,7 +242,7 @@ and grant before it opens the editor. **Refresh workspaces** in
 a grant or change consent. Desktop checks current access again when it saves
 folder choices.
 A workspace list response of `401` clears cached access so Desktop can
-refresh the saved grant. The same rule applies to a Cloud upload API or a
+refresh the saved grant. The same rule applies to an upload API or a
 CLI token request that rejects the current device bearer with `401`. A late
 response for an older token cannot clear newer access. A `403` tells the user
 that workspace access is denied without changing the connection. Neither
@@ -266,18 +271,13 @@ the workspace list, not the browser return, to determine eligible destinations.
 
 ### Read sessions from the CLI
 
-Windows Desktop does not provide the local socket. The bundled CLI accepts
-explicit Cloud commands but hides them from the command list. An explicit
-Cloud read can report `not_connected` even when Desktop is signed in.
-Signing in again does not enable CLI Cloud reads on Windows.
-
-On macOS and Linux, a Cloud-enabled CLI can reuse an active, read-capable
-device connection from a running Antiburn Desktop app. The app owns sign-in
-and refresh. Desktop requests a read-only token with `POST
+Keep Desktop running and signed in to read workspace sessions with the CLI.
+The CLI needs the `cloud` feature and a device connection with read access.
+Desktop handles sign-in and refresh. It requests a read-only token with `POST
 /v1/devices/grants/current/token`. It sends the device bearer and a JSON body
 with a nonempty `scope`. For session commands it requests `sessions:list
 sessions:read`. Author-filtered search also requests `members:read` if the parent
-grant has it. Cloud checks directory permission when it handles the search.
+grant has it. The service checks directory permission when it handles the search.
 Without that permission it can return ordinary hits with `author_filter_applied: false`.
 Member lookup requests only `members:read`. Desktop checks
 that the response contains a distinct access token and exactly the requested
@@ -285,11 +285,12 @@ actions. It sends no cookies or `Origin` header.
 The read token cannot upload or claim membership. It expires with the original
 access token, within 15 minutes, and has no refresh token.
 
-Desktop gives the CLI only the read token over a private local socket that
-checks the OS user. If Desktop cannot get a read token, it does not pass the
-device bearer instead. Desktop does not store the read token or give the CLI a
-refresh credential. The socket does not isolate processes that run as the
-same OS user.
+Desktop sends only the read token to the CLI. It uses a local named pipe on
+Windows and a Unix domain socket on macOS and Linux. Both check that the
+client runs as the same OS user as Desktop. This check cannot distinguish
+processes that run as that user. Desktop does not store the read token or
+give the CLI a refresh credential. If it cannot get a read token, it never
+substitutes the device bearer.
 
 The CLI starts with the Personal workspace. It can request another workspace
 by ID. The service checks current workspace and session permissions on every
@@ -322,12 +323,13 @@ Linux. On Windows, Desktop stores a DPAPI-encrypted file bound to the current
 Windows user. There is no plaintext or database fallback. The connection has a
 fixed one-year deadline. Refresh does not extend that deadline.
 
-Desktop bounds synchronous Cloud work before it enters Tokio's blocking pool.
+Desktop limits synchronous work for the service before it enters Tokio's blocking pool.
 Workspace and folder reads can run while a save or scan is in progress.
 Credential changes and folder policy writes keep their required order.
 Sign-out and browser cancellation invalidate the earlier account or browser
 generation before waiting for cleanup. A request that has lost its account or
-browser attempt cannot replace newer state. Cloud tables initialize before the first operation that needs them.
+browser attempt cannot replace newer state. Desktop initializes the local
+workspace tables before the first operation that needs them.
 A database failure does not prevent local sign-out.
 
 Loopback accept, read, write, cancellation polling, and expiry use Tokio async I/O
@@ -364,7 +366,7 @@ credential before dispatch, the credential remains unused.
 When Desktop gets a matching rotation reply, it saves the new refresh proof
 in the OS credential store and commits the active generation. Recovery after
 restart requires both writes to complete. A temporary failure during account
-or workspace verification keeps the saved proof. It does not permit Cloud
+or workspace verification keeps the saved proof. It does not permit service
 reads or uploads with the new access token. Desktop
 retries verification with increasing delays of up to 30 seconds between
 attempts, and checks for recovery in the background. **Check again** requests
@@ -384,7 +386,7 @@ is available. A newer credential stays intact. If state is missing or damaged,
 explicit sign-out uses the credential for this profile, issuer, and resource to
 identify the generation to close. An unknown state version still blocks cleanup.
 Desktop tries to revoke available proofs at their original service. Offline
-sign-out cannot confirm revocation. Check active devices in Cloud Settings to
+sign-out cannot confirm revocation. Check active devices in web settings to
 revoke a grant. No remote response or local reset is required to reconnect.
 
 Callback URLs, codes, tokens, PKCE material, and raw provider errors do not enter
@@ -425,7 +427,7 @@ scopes from the verified inventory with each approval. Team approval also
 binds the current membership generation. Missing access blocks the affected
 work. Desktop never routes it to Personal instead. A move revokes the old
 assignment and can approve a new one. It does not move or delete sessions
-already in Cloud.
+already in the previous workspace.
 
 Desktop does not import earlier prerelease folder selections or one-time
 capture requests into this editor. Add and approve the folders again. Earlier
@@ -453,7 +455,7 @@ immediate children. A project can qualify before it has indexed sessions.
 Use **Add folder** to choose a repo, an empty folder, or a folder without Git.
 On macOS, automatic suggestions omit protected folders even after the app
 gets access. Use the picker to start access review for a protected folder.
-Filesystem access does not grant Cloud consent.
+Filesystem access does not authorize uploads.
 
 The editor lists one primary checkout per verified fetch origin, even when
 checkouts use different Git common directories. It prefers a folder whose name
@@ -561,13 +563,13 @@ advertised limit. Missing support blocks new capture and keeps saved bytes intac
 ### Background sync and saved bytes
 
 **Start syncing** finishes the folder step after Desktop saves the selection.
-It does not wait for discovery, transfer, or Cloud acceptance. **Done** is
+It does not wait for discovery, transfer, or service acceptance. **Done** is
 available while sync continues. Onboarding waits for Sessions to open before
 closing its window. **Sync now** in Settings requests a new check for the current
 approvals when sync is idle. It does not start another check while a sync is
 active. The request does not approve folders or clear a device pause.
 
-**Upload sessions to Antiburn Cloud** pauses or resumes new upload work for the
+The upload switch in **Settings > Sessions** pauses or resumes uploads for the
 signed-in account's destinations on this device. It is available after folder
 approval. The setting survives restart. A folder change does not clear a pause.
 Pause, sign-out, and consent changes stop new work covered by that change.
@@ -581,9 +583,9 @@ reconcile the old request with the service; it cannot send new content.
 
 If a reinstall removes the saved upload data, sign in and approve the folders
 again. Desktop can prepare a new capture from a source that is still available.
-It retries if Cloud still has a reservation for an earlier upload of that
+It retries if the service still has a reservation for an earlier upload of that
 session.
-An accepted Cloud session does not depend on the saved upload data.
+An accepted session does not depend on the saved upload data.
 
 Desktop sends capture requests to the configured resource origin. The
 [capture routes](capture.md#desktop-http-routes) define request and response
@@ -594,10 +596,10 @@ can sign an HTTP upload URL for a separate loopback storage service.
 
 The worker saves verified integrity acceptance and terminal state before
 releasing its spool bytes. HTTP 202, an operation ID, a successful PUT, and a
-transfer receipt do not prove acceptance. If a request may have reached Cloud,
+transfer receipt do not prove acceptance. If a request may have reached the service,
 the worker keeps its bytes until it has the required proof to finish the old
 request. Confirmed cancellation releases an unaccepted capture. It does not
-delete a provider file or a published Cloud session. See the
+delete a provider file or a published workspace session. See the
 [capture contract](capture.md) for recovery when a reservation or plan reply
 is lost.
 
@@ -609,7 +611,7 @@ Folder row counts do not contribute to these measurements.
 
 | Measurement | Meaning |
 | --- | --- |
-| **Sessions uploaded** | Distinct source sessions that finish during this sync. A session needs a new Cloud receipt and no remaining delivery for the routes Desktop found. Sessions already in Cloud, retries, and cancellations do not add to this count. |
+| **Sessions uploaded** | Distinct source sessions that finish during this sync. A session needs a new acceptance receipt and no remaining delivery for the routes Desktop found. Previously accepted sessions, retries, and cancellations do not add to this count. |
 | **Sessions left** | Distinct source sessions with at least one owed delivery. A child with its own source identity counts separately. |
 | **Uploads left** | Owed deliveries by source version and workspace. One session can owe two uploads to two workspaces. A retry of the same capture does not add another upload. |
 | **Uploading** | Distinct source sessions with at least one owed delivery whose upload body has started sending. |
@@ -638,7 +640,7 @@ appear in the manual check result below the line. Desktop waits two seconds
 before showing a new byte measurement and removes it when the value becomes
 unknown or reaches zero. The session counts stay visible across those changes.
 
-A session stays in the remaining count until Cloud confirms its uploads, even
+A session stays in the remaining count until the service confirms its uploads, even
 if no bytes remain to send. Desktop can count confirmed uploads while it
 checks other folders. The worker keeps the count when the sync finishes.
 Opening or closing Settings does not reset it.
@@ -646,9 +648,9 @@ Accepted, canceled, excluded, and revoked deliveries are out of the owed
 counts, even if the worker keeps an old request to reconcile it. **Uploading**
 requires a part request that has started sending its body.
 
-### Cloud evidence in Sessions
+### Sync status in Sessions
 
-The main-window Sessions list reads Cloud evidence for loaded local session
+The main-window Sessions list checks acceptance receipts for loaded local session
 identities in bounded batches with a current sign-in. Desktop binds each eligible
 local session and its provider source locator during authorized discovery,
 including when a matching receipt already exists. Receipts without a verified
@@ -656,7 +658,7 @@ binding remain unknown until discovery proves that binding. The folder-sync
 worker records the binding before it routes the observed source version.
 If a provider reuses a local session identity, acceptance of a capture bound
 to the new local source can establish Synced status for that source. A provider's
-own cloud session origin has no bearing on Antiburn Cloud status.
+own cloud session origin does not establish sync status in Antiburn.
 
 Synced requires durable acceptance in at least one workspace the current account
 can access on the current service. A suppressed or deleted copy supplies no
@@ -669,17 +671,16 @@ and failed jobs supply no active upload evidence. Unknown status appears under
 All sessions and has no membership in the two narrower choices. The sync
 tooltip names the active upload destination or the accessible workspaces with
 accepted copies. Workspace display names do not establish copy acceptance or
-workspace access. For an active upload, the tooltip uses “Syncing to your
-Personal workspace” or “Syncing to Team workspace:” with the Team name on the
-next line. The tooltip identifies an accepted Personal copy as “Synced
-to your Personal workspace” and a named Team copy as “Synced to Team workspace:
-Example Team”, with the name on the next line.
+workspace access. For an active upload, the tooltip uses "Syncing to your
+Personal workspace" or "Syncing to Team workspace:" with the team name on the
+next line. For an accepted copy, it uses "Synced to your Personal workspace"
+or "Synced to Team workspace:" with the team name on the next line.
 
-Cloud changes refresh the loaded rows and contextual counts in place. The
+Sync changes refresh the loaded rows and contextual counts in place. The
 account, service, and local source revisions qualify each reply. Desktop shows
 verified batches as they finish and clears stale evidence from failed batches.
 Pending reads and failures carry separate list feedback from
-a settled result with no matches. Users can look for older matches when a Cloud
+a settled result with no matches. Users can look for older matches when a sync
 status check fails for loaded rows. While Sessions is visible, Desktop checks
 Team access for loaded rows about every 30 seconds even if uploads are paused.
 Adjacent batches can reuse the result of a successful Team access check or a
@@ -698,11 +699,11 @@ leaves the last verified proof in place. A Team
 receipt without saved access proof remains Unknown offline, and known deletion
 or suppression removes the copy from Synced. A sign-out, account or service
 change, expired grant, or required sign-in ends receipt display for that scope.
-Receipt display authority never enables upload or other Cloud requests.
+Permission to display a receipt never authorizes uploads or other API requests.
 
 ### Local tools status
 
-In Cloud-enabled release and debug builds, completion reads `get_local_tools_status`
+In release and debug builds with `cloud`, completion reads `get_local_tools_status`
 and observes `local-tools:changed`. Both report the
 [CLI installation status](../cli-installation.md#onboarding-status).
 Onboarding tries to attach the listener first. It still reads the status if it
@@ -729,20 +730,20 @@ retained bytes, and receipt-based progress. Use synthetic provider sources and
 credentials.
 
 Synthetic service-transport HTTP tests run only with debug assertions enabled.
-General Cloud tests remain enabled in every test profile. These mocks do not
+General workspace tests remain enabled in every test profile. These mocks do not
 prove a live service connection.
 
 The Desktop backend loopback test saves a folder policy, reads provider-owned
 activity and requires eight integrity receipts in one workspace. See the
-[receipt cases](capture.md#standalone-sync-worker). CI also runs the standalone
-worker receipt test on Windows. Desktop capture stays disabled there until the
-Windows host passes native access and receipt checks. Loopback tests use
+[receipt cases](capture.md#verify-receipts). Check source access, receipts,
+and same-user CLI connections on Windows, macOS, and Linux. CI also runs the
+standalone worker receipt test on Windows. Loopback tests use
 synthetic credentials and do not prove hosted or packaged Desktop delivery.
 
 Run desktop Rust formatting, Clippy, and focused Nextest checks with `--features cloud`.
 Run `cargo nextest run --release --features cloud -E 'test(cloud_auth)'` in
 `apps/desktop/src-tauri` after building the frontend to check release origins.
 Also check the ordinary build with `--no-default-features`. Frontend checks cover
-Cloud stores, consent, ordinary-build entry-point exclusion, and searchable
+workspace stores, consent, ordinary-build entry-point exclusion, and searchable
 Settings controls. System-browser and OS-keyring acceptance on each supported
 platform remains separate from synthetic checks.

@@ -119,10 +119,10 @@ Procedure:
 
 ### What readers have to do
 
-Download the new version from the releases page and install it over the existing
-one. Nothing is lost by doing so: the local database lives in the application
-data directory and is untouched by a reinstall. There is no migration, no export
-first, and no account to re-authenticate — antiburn has none.
+Download the new version from the releases page and install it over the
+existing one. Keep the application data directory. It contains the local
+session database. If you sync sessions, check **Settings > Sessions** after
+the update and sign in again if prompted.
 
 ## If the key is lost but not exposed
 

@@ -2,19 +2,46 @@
 
 Effective: 19 November 2026
 
-This policy explains first-party analytics and optional model-based Burn Check assessment
-requests sent by the antiburn desktop application.
-Antiburn is operated by **Cadence AI (Vic) Pty Ltd** ("we", "us"). Contact us
-at [support@teamcadence.ai](mailto:support@teamcadence.ai).
+Cadence AI (Vic) Pty Ltd operates Antiburn. This policy explains what the
+desktop app and CLI keep locally, what they send when you use a cloud
+workspace or a model provider, and what we collect through product analytics.
+Contact us at [support@teamcadence.ai](mailto:support@teamcadence.ai).
 
 ## What stays on your computer
 
-Antiburn reads coding-agent session files already on your computer and stores
-its session index locally. Ordinary session analysis does not upload sessions,
+The open-source desktop app and CLI work without an account. Antiburn reads
+coding-agent session files on your computer and stores its index locally.
+Local analysis does not upload sessions,
 transcripts, prompts, messages, titles, source code, filenames, paths,
 repository or branch names, working directories, token counts, or costs.
 
-If you enable **Run checks** under **Settings → Checks → Model-based checks**, authored YAML
+## Optional cloud workspaces
+
+We operate personal and team cloud workspaces as a commercial service.
+Installing or upgrading Antiburn, signing in, and joining a team do not
+approve any folders for upload. To sync sessions, choose a workspace for
+each folder, review its subfolders, and confirm your choices.
+
+Approval covers matching activity since 30 days before you approve the
+folder and new activity after that. Antiburn uploads the **full matching
+session**. Messages, private thinking, tool calls, tool results, and session
+metadata can contain secrets or file content from outside the folder.
+An approval can also cover linked worktrees and other checkouts with the
+same verified Git fetch origin. If a session matches two workspaces, both
+can receive the full session. Team members with access to it can read it.
+
+Use **Settings > Sessions** to pause uploads or change folder approvals.
+Changing the destination does not move or delete earlier uploads. See
+[folder selection and sync scope](cloud/onboarding.md#choose-folders).
+
+When the CLI connects to a workspace through the desktop app, a search
+can send your query to Antiburn even if you have not approved any uploads.
+Use `antiburn search "example migration" --source local` to search only
+on this computer. See [CLI search and access](../apps/cli/README.md#list-search-and-read-cloud-sessions).
+
+## Model-based checks
+
+If you enable **Run checks** under **Settings > Checks > Model-based checks**, authored YAML
 definitions can review new local session activity. The provider controls under
 **Model-based checks** select Jev through TypeSafe, an Ollama endpoint that supports
 System One, Cloudflare, or a Custom System One endpoint. Custom supports direct
@@ -27,7 +54,7 @@ upload.
 Skill inventory inputs contain declared metadata, not full skill bodies. Selected
 tool results can still contain file text, including skill bodies. These fields
 can contain private work content, source code, paths, or credentials.
-Private thinking is excluded. User-slot text can include API or extension input;
+Model requests exclude private thinking. User-slot text can include API or extension input;
 it does not prove human approval. Explicitly synthetic OpenCode text and Pi's
 inert Antiburn advisory do not become user requests. Partial history, truncated
 text, and missing fields are identified as quality limits. Missing images are
@@ -109,32 +136,30 @@ invoice. Deleting one session does not change these totals because the usage has
 already occurred. **Clear index…** in Settings → Privacy removes the totals and
 rolling usage records.
 
+## Local changes and cleanup
+
 If you confirm an Auto Fix, Antiburn can change one existing supported coding
 agent setting on your computer. It shows the setting, scope, current value, and
 new value before the change. It does not modify a source transcript. Burn Check
 attempts, safe display facts, and verified savings stay in the local database.
-
-Local analysis does not require an account. If you sign in to Antiburn Cloud,
-Desktop uploads sessions only from folders you approve for sync. See
-[folder selection and sync scope](cloud/onboarding.md#choose-folders).
-Antiburn does not use a third-party analytics,
-telemetry, crash-reporting, or session-replay SDK.
 
 SSH collection has been retired. Upgrade cleanup removes previously synced SSH
 sessions and their cached transcripts, analysis, and evidence from this computer.
 If a cached file cannot be removed, Antiburn logs the error and retries cleanup
 on the next launch. Cached files can remain on this computer until removal
 succeeds. Local and WSL sessions, preferences, and remote originals are unchanged.
-Cleanup does not connect to remote hosts or upload saved copies. Cloud content upload
-needs separate, explicit consent. SSH aliases, host names, remote paths, and
+Cleanup does not connect to remote hosts or upload saved copies.
+SSH aliases, host names, remote paths, and
 connection diagnostics are not analytics data.
 
 ## Analytics we collect
 
+Antiburn does not use a third-party analytics, telemetry, crash-reporting,
+or session-replay SDK. Analytics and workspace sync have separate controls.
 Official release builds send limited first-party events about how the application works,
 which features are used, and coarse hourly ranges for the application's own
 resource use. This includes application launch and progress through the
-first-run steps shown in the Overview.
+first-run setup screens.
 
 The event schema contains thirty-three fields:
 

@@ -1,7 +1,7 @@
 ---
 version: alpha
-name: antiburn Desktop
-description: "antiburn desktop design system (native-feeling, Tauri; ships macOS/Windows/Linux). Light and Dark are documented together: every colors entry carries both values. Use semantic Tailwind utilities for shared product chrome; promote recurring feature values to tokens and keep one-off visualization or geometry values local and documented."
+name: Antiburn desktop
+description: "Antiburn desktop design system for macOS, Windows, and Linux. Each color entry includes light and dark values. Use semantic Tailwind utilities for shared controls. Define tokens for repeated values and document one-off chart or layout values where you use them."
 sources:
   - src/onboarding/onboarding.css
   - src/onboarding/cloud.css
@@ -678,7 +678,7 @@ components:
     bottomEdgeFade: "ScrollPane bottomEdgeFade opt-in; activates with more than 1px below the viewport; mirrors the top fade"
 ---
 
-# antiburn Desktop — Design System
+# Antiburn desktop design system
 
 The token reference is the YAML front matter above. Light and Dark live in one file:
 every `colors` entry carries both values, and only those values differ between themes.
@@ -1357,12 +1357,12 @@ token-burn verdict, while the unique title uses `type-body font-medium! text-lab
 Titles stay on one line, truncate at rest, and reveal their overflow at about 45px per second with an
 interruptible horizontal transition after a deliberate card hover. Reduced motion keeps the truncated resting
 title and disables the reveal.
-In main-window Sessions, Cloud sync uses a passive, borderless `session-sync-pill` at the right edge
+In main-window Sessions, Session sync uses a passive, borderless `session-sync-pill` at the right edge
 of the title line, after fork marks. Its translucent fill sits slightly lighter than the row in both themes.
 It shares the cost and limit pills' capsule radius,
 horizontal padding, and 1px vertical padding. Its 13px Lucide glyph matches their 13px content
 line height and uses steady secondary ink in both themes. CloudUpload identifies an active
-transfer or finalization and CloudCheck identifies a copy accepted by Antiburn Cloud. Both glyphs
+transfer or finalization and CloudCheck identifies a copy the workspace accepted. Both glyphs
 use the same dimensions. The title gives up space first. Local-only rows without an active upload
 have no pill. The shared session tooltip names the active upload destination or the workspaces
 with accessible synced copies. Use “Syncing to your Personal workspace” or “Syncing to Team workspace:”
@@ -1407,7 +1407,7 @@ control. Its tooltip explains that active sessions are always included. Counts, 
 calendar-day collection, including active sessions and rows without a transcript id. High-cost classification uses this same collection across
 all agents before facets apply. Its automatic threshold is the greater of $2 or three times the median known cost, with at least eight known
 costs required. Known zero costs count; unknown costs do not. High-cost badges, counts, and filtering use the same strict above-threshold comparison.
-Agent checkboxes support multiple selection. Check result, Cloud sync, and Spend use single-choice rows. Cloud sync sits
+Agent checkboxes support multiple selection. Check result, Session sync, and Spend use single-choice rows. Session sync sits
 above Spend and offers All sessions, Local only, and Synced while signed in on a Cloud-enabled build. The Local only and
 Synced menu rows place 14px Lucide Laptop and CloudCheck icons before their labels, using secondary ink and a separate
 selection checkmark. Both choices have removable chips and contextual counts based on the other facets.
@@ -2095,9 +2095,11 @@ The previews and footers keep their existing live announcements.
 
 ## Cloud onboarding
 
-Official releases and Cloud-enabled development builds offer optional setup.
-Keep sign-in separate from folder approval. Windows supports sign-in but
-does not support session uploads.
+Keep local use available without an account. Present personal and team
+cloud workspaces as optional destinations in Antiburn. Keep device approval
+separate from folder approval. Show the destination and subfolder choices
+before the user confirms an upload. Use the same approval flow on macOS,
+Windows, and Linux.
 
 Cloud setup uses the onboarding palette, controls, and motion tokens.
 **Use locally for now** appears on the sync introduction. **Back** returns

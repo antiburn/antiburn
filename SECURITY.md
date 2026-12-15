@@ -12,14 +12,15 @@ release notes unless you prefer otherwise.
 
 ## Scope
 
-antiburn processes session data on-device and needs no account or backend.
-Optional analytics sends only the fields documented in
-[`docs/analytics.md`](docs/analytics.md). Reports of particular interest:
+Antiburn analyzes sessions locally without an account. Users can separately
+[approve uploads](docs/cloud/onboarding.md#choose-folders) to personal or team
+workspaces and enable model-based checks. See the [privacy policy](docs/privacy-policy.md)
+and [analytics fields](docs/analytics.md) for expected network activity.
 
-- any code path that sends session content, credentials, or anything else
-  about you to a service of ours, or to any third party — the one hard line
-  antiburn holds; returning your own token to its issuing provider is not a
-  violation of this, but sending it anywhere else is;
+Please report:
+
+- uploads without approval, uploads to the wrong workspace, or access to
+  sessions outside a user's permissions;
 - any code path that could cause network egress from `antiburn-local`, which
   is supposed to have none;
 - discovery escaping its documented provider roots, following symlinks out of
@@ -27,8 +28,8 @@ Optional analytics sends only the fields documented in
 - a credential or token read for one purpose (calling its own issuing
   provider, on your behalf) ending up logged, cached beyond that purpose, or
   sent anywhere else;
-- transcript content leaving app-controlled local storage, appearing in logs,
-  or being exposed outside a visibility or analysis feature that needs it.
+- transcript content in logs, analytics, or requests outside the features
+  the user enabled.
 
 ## Supported versions
 

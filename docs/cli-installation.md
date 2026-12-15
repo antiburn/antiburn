@@ -1,17 +1,35 @@
 # Desktop CLI runtime
 
-Distribution and supported debug builds prepare a per-user `antiburn-cli` in a
-background worker. This is a separate native executable. Existing Desktop and
-AppImage launchers remain untouched. Installation uses
-only the packaged payload: no downloads, compilation, Node installation, or
-administrator prompt.
+Open Antiburn once to install the bundled open-source CLI for your user
+account. The desktop app installs `antiburn-cli` in the background from
+the package. It needs no separate download, compiler, Node installation,
+or administrator access.
 
-Official installs and upgrades include Cloud. Local use works offline.
-Installation, upgrades and sign-in do not start uploads for local-only users.
-Open **Settings > Sessions**, sign in with GitHub and approve the
-device in your browser. To sync on macOS or Linux, choose folders and a workspace, review the subfolders
-and confirm your choices. See [Cloud onboarding](cloud/onboarding.md).
-Windows supports sign-in but not session uploads or CLI Cloud reads.
+On macOS or Linux, open a new terminal and run:
+
+```sh
+command -v antiburn
+antiburn capabilities --json
+antiburn search "example migration" --source local --limit 10
+```
+
+If the command is missing, open **Settings > CLI** and select **Repair**.
+Check the [terminal link and PATH](#paths-and-ownership) if another command
+has the same name.
+
+On Windows, find the executable in **Settings > CLI > Technical details**.
+Antiburn does not add a terminal link on Windows. Open PowerShell in the
+directory that contains `antiburn-cli.exe` and run:
+
+```powershell
+.\antiburn-cli.exe capabilities --json
+.\antiburn-cli.exe search "example migration" --source local --limit 10
+```
+
+Local queries work offline without an account. For optional personal or
+team cloud workspace reads, sign in with GitHub in **Settings > Sessions**,
+approve the device in your browser, and keep Antiburn open. Uploads require
+separate [folder approval](cloud/onboarding.md) on macOS, Windows, and Linux.
 
 `antiburn capabilities --json` returns the CLI package version and
 `delivery_protocols: ["delivery-v1"]`. It reads no config or database, starts no

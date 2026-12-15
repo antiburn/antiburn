@@ -1,15 +1,17 @@
-# antiburn desktop
+# Antiburn desktop
 
-The antiburn desktop application: a main window and menu-bar / system-tray
-companion around the local [`antiburn-local`](../../crates/antiburn-local) engine.
+The open-source Antiburn desktop app uses [`antiburn-local`](../../crates/antiburn-local)
+to analyze coding-agent sessions on your computer. Open the main window or
+use the menu bar or system tray to review activity, Burn Check findings,
+and API-equivalent cost estimates. Local analysis needs no account.
 
-The app finds coding-agent sessions on this machine, analyzes them with the
-local engine, and shows activity, session findings, and API-equivalent cost
-estimates. SSH collection is retired. Upgrade cleanup removes saved SSH sessions
+Official releases include the [open-source CLI](../cli/README.md). Antiburn
+offers optional personal and team cloud workspaces as a commercial service.
+Installing, upgrading, or signing in does not approve folders for upload.
+
+SSH collection has ended. Upgrade cleanup removes saved SSH sessions
 and local copies; local and WSL sessions and remote originals are unchanged. See
 [remote sessions](../../docs/remote-sessions.md).
-The session index stays on this device. Local session discovery and analysis need
-no Antiburn account, server, or backend.
 
 ## Data and network requests
 
@@ -84,9 +86,9 @@ appear after completion unless an existing preference disables them.
 
 The introduction uses isolated example data to demonstrate Sessions, provider
 limits, the HUD, notifications, and Checks. After Checks, official releases
-offer Cloud setup. Select **Use locally for now** to finish without signing in.
-Builds without Cloud show an information screen. Select **Learn more** to
-open the public Cloud page or **Done** to open Sessions.
+offer workspace sync. Select **Use locally for now** to finish without signing in.
+Builds without sync show an information screen. Select **Learn more** to
+read about workspaces or **Done** to open Sessions.
 
 Official Desktop and CLI builds select the non-default Rust feature `cloud`.
 The desktop `dev` and `dev:bundle` launchers select it for debug development.
@@ -117,16 +119,18 @@ updates still require visual and motion comparisons against that reference.
 asset response. Explicit bundled asset URLs support opaque-origin frames on
 WKWebView without enabling same-origin access or network connections.
 
-Cloud-enabled builds keep account controls in **Settings > Sessions**. Complete
-sign-in in your browser. Windows supports sign-in but not Desktop capture or
-CLI Cloud reads. On macOS and Linux, select **Continue to folders** in onboarding.
-Use **Add folder** or add a suggestion, choose a workspace, and review its
+Open **Settings > Sessions** to sign in with GitHub and approve the device
+in your browser. Official builds support folder sync and CLI workspace
+reads on macOS, Windows, and Linux.
+
+During onboarding, select **Continue to folders**.
+Use **Add folder** or add a suggestion, choose **Personal** or a team workspace, and review its
 subfolders. **Start syncing** approves the reviewed choices. Settings uses the
 same editor and saves each confirmed change. Earlier prerelease folder
 selections do not carry over. Add and approve those folders again to sync them.
-See [Cloud onboarding](../../docs/cloud/onboarding.md).
+See [how to choose folders](../../docs/cloud/onboarding.md).
 
-The folder count covers a rolling 30 days of local sessions. Each new Cloud
+The folder count covers a rolling 30 days of local sessions. Each new folder
 approval has a fixed backfill cutoff 30 days before that approval, inclusive,
 and covers matching new activity. Desktop can sync advertised formats for
 Claude Code, Codex, OpenCode V2, Pi, and Cursor from exact approved provider
@@ -141,19 +145,16 @@ metadata and any companion. See the [capture limits](../../docs/cloud/desktop-co
 
 The standalone worker runs while Desktop is open, even if onboarding and
 Settings are closed. **Done** does not wait for uploads. In Settings,
-**Sync now** checks current approvals for work. **Upload sessions to Antiburn
-Cloud** pauses or resumes uploads for this device. The worker reports
+**Sync now** checks approved folders for changes. **Upload sessions**
+pauses or resumes uploads for this device. The worker reports
 remaining sessions, uploads, and compressed bytes to transfer from its queue.
 It shows **Up to date** only when discovery is complete and no delivery is owed.
 The worker keeps saved bytes until it can verify integrity acceptance or
 confirm cancellation. Local scanning and model-based Checks have separate
 controls.
 
-The Desktop backend loopback test on macOS and Linux verifies eight synthetic
-receipts after saving a reviewed folder. CI also checks the standalone worker
-on Windows. Desktop capture stays disabled on Windows until the native host
-passes its receipt and filesystem access checks. Hosted and packaged Desktop
-receipts remain unverified. See the
+The Desktop backend loopback test verifies eight synthetic receipts after
+saving a reviewed folder. The worker test alone does not verify Desktop uploads. See the
 [worker receipt cases](../../docs/cloud/capture.md#standalone-sync-worker).
 
 ## Layout
@@ -522,7 +523,7 @@ Settings teardown, and the memory rules behind those policies.
   test. The test bypasses the master switch because it follows a direct action. Other
   kinds use the master preference and their own gate, and nothing repeats. See
   the policy at the top of
-  `src-tauri/src/notifications.rs`. Delivery is antiburn's own always-on-top
+  `src-tauri/src/notifications.rs`. Delivery is Antiburn's own always-on-top
   window rather than the platform's notification centre: the `antiburn-nudge`
   crate under `src-tauri/crates/nudge/`, applied at the seam in
   `src-tauri/src/nudges.rs`. Nothing about a notification leaves the machine.
@@ -739,7 +740,7 @@ To register another campaign, update the YAML campaign type and validator,
 the IPC payload type, Rust campaign enum and fixed wire mapping, tests, and
 measurement documentation together. Do not add arbitrary YAML event names or
 free-form tracking properties. External URLs are currently limited to HTTPS
-pages in the antiburn GitHub repository, matching the native opener permission;
+pages in the Antiburn GitHub repository, matching the native opener permission;
 adding another destination requires updating that scope and the shared link
 validator together.
 

@@ -38,13 +38,13 @@ contract. Do not link delivery plans or local run evidence from maintained docs.
 
 ## Cloud boundaries
 
-Read the public contracts in `docs/cloud/` before changing Cloud features.
-Keep Cloud behind the explicit, non-default Rust feature `cloud`. Official
+Read the public contracts in `docs/cloud/` before changing workspace features.
+Keep sync and workspace reads behind the non-default Rust feature `cloud`. Official
 releases select it for Desktop and the bundled CLI on every target. The desktop
 development launcher selects it for local testing. Keep local-only builds
 working. Installing, upgrading, or signing in must not enable session uploads
-without folder approval. Windows supports sign-in but not Desktop capture or
-CLI Cloud reads. Use `#[cfg(debug_assertions)]` for local
+without folder approval. Test uploads and CLI workspace reads on Windows,
+macOS, and Linux. Use `#[cfg(debug_assertions)]` for local
 debug configuration; do not add a separate build-profile flag.
 
 Keep source, documentation, commits, and PR text limited to public client

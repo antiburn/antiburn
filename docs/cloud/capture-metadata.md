@@ -1,10 +1,13 @@
 # Capture metadata
 
-Every [native capture](capture.md) has one separate `capture-metadata` stream.
-Its compact UTF-8 JSON uses the same `CaptureMetadata` structure for Claude JSONL,
-Codex JSONL, Pi JSONL, OpenCode SQLite, and Cursor sources. Native file
-bytes and typed SQLite cells stay in their own streams. Metadata does not rewrite
-the source.
+Every [capture](capture.md) has one `capture-metadata` stream. It identifies
+the provider and session and can record observations such as a [Git
+checkout](#desktop-git-checkout) or [session title](#desktop-session-title).
+For example, Desktop can record a Codex title without editing the rollout.
+
+Claude, Codex, Pi, OpenCode, and Cursor use the same `CaptureMetadata`
+structure in compact UTF-8 JSON. Native file bytes and typed SQLite cells
+stay in separate streams.
 
 The [JSON Schema](capture-metadata.schema.json) uses Draft 2020-12 and integer
 `version: 1`. It describes the full metadata object, not the capture manifest or

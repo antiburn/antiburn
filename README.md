@@ -1,190 +1,210 @@
-# antiburn
+# Antiburn
 
-> Tiny, fast, local burn checks for all your coding sessions.
+**See where your coding agents spend tokens. Find the session that explains why.**
+
+Antiburn shows your usage limits, estimates the cost of each session, and flags
+expensive choices like running a whole group of subagents on a premium model.
+The desktop app and CLI are free and open source. Start locally without an account.
+
+[Download Antiburn](https://github.com/antiburn/antiburn/releases/latest) ·
+[Install from the terminal](#install) ·
+[Set up a workspace](docs/cloud/onboarding.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/3369144d-61b0-4b94-8373-41f2541cba95" />
-  <img width="100%" alt="antiburn: the popover with live limit meters and today's sessions, a session's context chart with a compaction, and its cost and tools breakdowns" src="https://github.com/user-attachments/assets/d1c1404e-4e6e-4ef3-8dbd-726150888e3d" />
+  <img width="100%" alt="Antiburn showing usage limits, today's sessions, a context chart, and a breakdown of cost and tool use" src="https://github.com/user-attachments/assets/d1c1404e-4e6e-4ef3-8dbd-726150888e3d" />
 </picture>
 
 [![License](https://img.shields.io/github/license/antiburn/antiburn)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-informational)](docs/support.md)
 [![Release](https://img.shields.io/github/v/release/antiburn/antiburn?filter=antiburn-v*)](https://github.com/antiburn/antiburn/releases/latest)
 [![CI](https://github.com/antiburn/antiburn/actions/workflows/ci.yml/badge.svg)](https://github.com/antiburn/antiburn/actions/workflows/ci.yml)
-[![GitHub stars](https://img.shields.io/github/stars/antiburn/antiburn)](https://github.com/antiburn/antiburn/stargazers)
-[![aislop score](https://badges.scanaislop.com/score/antiburn/antiburn.svg)](https://scanaislop.com/antiburn/antiburn)
-[![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)](https://tauri.app/)
-[![Slack](https://img.shields.io/badge/Slack-join-4A154B?logo=slack&logoColor=white)](https://antiburn.com/slack?utm_source=github&utm_medium=readme&utm_campaign=github_readme&utm_content=slack_badge)
 
-A little free desktop app to check your sessions for the most common causes of token burn - sessions that go too deep, subagents that go too hard, skills and MCPs that go unused, etc etc etc.
+## What used up my limit?
 
-antiburn supports Claude Code, Codex, Cursor, GitHub Copilot, Cline, OpenCode, Kiro, Amp, Antigravity, Devin (Windsurf), Pi, and Oh My Pi. See [supported agents on antiburn.com](https://antiburn.com/docs/agents/supported-agents/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=supported_agents) for what antiburn reads from each one, and the [support matrix](docs/support.md) for platform limits, discovery details, and local data storage.
+Open Antiburn from the menu bar or system tray. Check how much of your
+provider limit remains, then open a session to see what happened.
 
-## Agent plugin
+- **Trace a spike.** Follow the context chart to the turn where usage jumped.
+  See which model ran, which tools it called, and how much work it delegated.
+- **Compare costs.** See what the same token usage would cost at API rates,
+  even if you pay for a subscription. [Estimates](docs/pricing.md) work
+  offline. They are separate from your provider's bill.
+- **Find a change worth making.** Burn Checks point to the sessions and
+  settings behind repeated cache writes, long conversations, and unused tools.
 
-The [antiburn plugin page](plugins/README.md) describes the unified Claude Code
-plugin, its local development build, and the current distribution status.
-The plugin works independently of the desktop app.
+Antiburn reads sessions from Claude Code, Codex, Cursor, GitHub Copilot,
+Cline, OpenCode, Kiro, Amp, Antigravity, Devin (Windsurf), Pi, and Oh My Pi.
+[Support varies by agent](docs/support.md). An agent can support local analysis
+without supporting uploads or every check.
 
-## Checks
+## Why sign in?
 
-Each check has a docs page explaining what it measures and how to fix it. The [config guides for checks on antiburn.com](https://antiburn.com/guides/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=checks_config_guides) cover the Claude Code, Codex, and Pi settings behind most of them.
+Say you fixed a flaky test last month. You remember the error but not which
+agent you used, which machine you were on, or what finally worked.
 
-- [Excess cache rehydration on antiburn.com](https://antiburn.com/docs/findings/excess-cache-rehydration/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=excess_cache_rehydration) - cache writes are expensive; let's all work out how to avoid too many of them.
-- [Fast mode overuse on antiburn.com](https://antiburn.com/docs/findings/fast-mode-overuse/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=fast_mode_overuse) - fast mode is great if you're not close to limit, but be careful if you are.
-- [Model overthinking on antiburn.com](https://antiburn.com/docs/findings/model-overthinking/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=model_overthinking) - I know `xhigh` and `ultra` sound cool but they're usually better avoided.
-- [Old model usage on antiburn.com](https://antiburn.com/docs/findings/old-model-usage/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=old_model_usage) - worth checking if you're still pinned to old models, especially in subagents.
-- [Overpowered subagents on antiburn.com](https://antiburn.com/docs/findings/overpowered-subagents/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=overpowered_subagents) - using subagents on premium models is generally a bad idea.
-- [Session overdepth on antiburn.com](https://antiburn.com/docs/findings/session-overdepth/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=session_overdepth) - compaction works now, friends don't let friends have 950k context windows.
-- [Unused built-in tools on antiburn.com](https://antiburn.com/docs/findings/unused-built-in-tools/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=unused_builtin_tools) - Claude (especially) has a bunch of heavy built-in tools that you should probably disable.
-- [Unused MCP servers on antiburn.com](https://antiburn.com/docs/findings/unused-mcp-servers/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=unused_mcp_servers) - MCPs are usually situational, just turn them on when you need them.
-- [Unused skills on antiburn.com](https://antiburn.com/docs/findings/unused-skills/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=unused_skills) - most of us have skills installed that cost tokens every session, but that we never use any more.
+With a **personal workspace**, you can search sessions you uploaded from
+different computers. Find the error in the original conversation and pick up
+where you left off.
 
-### Write your own checks with YAML
+With a **team workspace**, a teammate can find that same investigation
+without asking you to reconstruct it. Search by repository or pull request
+when GitHub links are available. Open the session to see what the agent tried
+and which tests passed. Team owners and admins can also compare estimated
+costs across projects.
 
-[Burn Checks](docs/burn-check/README.md) let you define what to check in `.yml`
-files. Put a file in your project's `.antiburn/checks/` folder or use
-`~/.antiburn/checks/` for checks across projects. antiburn discovers the files,
-but does not run them until a configured connection is selected and **Run checks**
-is on. Check results appear in Checks. The repository includes five examples for
-exploration, task scope, instructions, skill guidance, and fast-mode advice.
+### Choose what to upload
 
-The `v1-alpha` runtime supports public user and assistant messages, tool calls
-and results, and response-cycle endings that recorded evidence can prove. A
-check can also run when antiburn attaches to a session or observes 120 seconds
-without source activity. Available events depend on the agent's recorded
-evidence; the app does not invent missing events. A check can set status with
-local rules or ask a compatible model a bounded question. See the
-[supported subset](docs/burn-check/authoring.md#supported-subset) for exact events
-and limits.
+1. Open **Settings > Sessions** in Antiburn and sign in with GitHub.
+2. Choose a project folder. Select **Personal** or a team you belong to.
+3. Review the folders and destinations before you confirm. Linked worktrees
+   and other checkouts with the same verified Git fetch origin can count too.
 
-Open **Settings → Checks → Model-based checks**, choose **Add connection**, and
-configure a supported System One connection: Jev, an Ollama endpoint that supports
-System One, Cloudflare, or Custom. Ordinary chat endpoints are not supported.
-The first connection becomes selected without enabling checks. Select **Use**
-for another saved connection, then enable **Run checks**. An optional **Test
-connection** sends synthetic input. Model requests can incur provider charges.
-Selected public text, tool results, and referenced current files can contain
-private data and can leave your device. Private thinking stays excluded.
+Installing, upgrading, or signing in does not turn on uploads. Each approval
+covers eligible sessions with activity in the previous 30 days and new
+activity from then on. Antiburn uploads the **full session**, which can
+include prompts, code, tool output, and secrets. If a session matches two
+workspaces, both can receive the full session.
 
-Alpha is experimental and can introduce breaking changes. It does not support
-message actions, effective session skill inventories, `repo.branch`, or proof
-of which instructions were active in the past. Beta and stable scope are not
-set. YAML checks do not provide Auto Fix, verification watches, or savings
-estimates. Read the [specification](docs/burn-check/specification.md) and its
-implementation limits before writing a check.
+[Set up sync and manage folders](docs/cloud/onboarding.md) ·
+[See what gets uploaded](docs/cloud/capture.md)
 
-YAML checks replace four fixed model-based detectors. Their old findings do not
-become YAML results. See [upgrade notes](docs/burn-check/README.md#upgrade-from-fixed-model-based-checks)
-for the history and settings changes.
+### What's open source?
 
-To help your coding agent author checks, install the
-[Burn Check authoring skill](.agents/skills/antiburn-checks/SKILL.md) with
-the [Skills CLI](https://skills.sh/docs):
+This repository contains the MIT-licensed desktop app, local analysis engine,
+CLI, and client code that prepares and uploads sessions. You can build and
+use the local tools without signing in or running a server.
 
-```sh
-npx skills add antiburn/antiburn --skill antiburn-checks
-```
+Personal and team cloud workspaces are part of Antiburn's optional
+commercial service. The hosted dashboard and server are closed source.
+They are not included in this repository.
 
 ## Install
 
-Full walkthrough: [installation on antiburn.com](https://antiburn.com/docs/getting-started/installation/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=installation_walkthrough) and [updating on antiburn.com](https://antiburn.com/docs/getting-started/updating/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=updating_walkthrough).
+Download the [latest release](https://github.com/antiburn/antiburn/releases/latest)
+or use a command below. The app includes the CLI.
 
-macOS 13 or later, with Homebrew (Apple silicon and Intel):
+**macOS 13 or later, Apple silicon or Intel**
 
 ```sh
 brew install --cask antiburn/tap/antiburn
 ```
 
-If you already installed antiburn from a DMG or curl, quit it and move the old
-`/Applications/antiburn.app` to the Trash before installing with Homebrew. Keep
-the local data folder to preserve your settings and history. See
-[installation and updates](docs/support.md#installation-and-updates).
+Switching to Homebrew? Quit Antiburn and move the existing
+`/Applications/antiburn.app` to the Trash first. Keep the app data folder
+to preserve your settings and local history.
 
-Shell installer for macOS or Linux:
+**macOS or Linux**
 
 ```sh
 curl -fsSL https://antiburn.com/install.sh | sh
 ```
 
-Windows 11 PowerShell (x64 and ARM64):
+**Windows 11, x64 or ARM64, in PowerShell**
 
 ```powershell
 irm https://antiburn.com/install.ps1 | iex
 ```
 
-The installers verify release checksums. macOS also verifies the application
-signature with Gatekeeper. Manual packages are available from the
-[latest release](https://github.com/antiburn/antiburn/releases/latest).
+The installers verify release checksums. macOS also checks the app signature
+with Gatekeeper. See [installation and updates](docs/support.md#installation-and-updates)
+for package choices and troubleshooting.
 
-## Optional Cloud sync
+## Search from the terminal
 
-Official Desktop releases include Antiburn Cloud. You can keep working offline.
-Installing, upgrading, or signing in does not start uploads for local-only users.
-To sign in with GitHub, open **Settings > Sessions**. On macOS and Linux,
-[choose folders and a workspace](docs/cloud/onboarding.md#choose-folders) to
-sync. Windows supports sign-in but not session uploads or CLI Cloud reads.
+Local search matches session IDs and titles. Workspace search also finds
+words in the conversation. Keep Desktop running and signed in for workspace
+search. Replace `<workspace_id>` with an ID from `antiburn workspaces`.
+
+On Windows, [locate the bundled CLI](docs/cli-installation.md) and use
+`.\antiburn-cli.exe` in PowerShell in place of `antiburn`.
+
+```sh
+antiburn search 'invoice retry' --source local --json
+antiburn workspaces --json
+antiburn search 'invoice retry' --source cloud --workspace '<workspace_id>' --json
+```
+
+See the [CLI guide](apps/cli/README.md) for filters, transcripts, and cost
+reports. The [Claude Code plugin](plugins/README.md) works independently
+of Desktop.
+
+## Checks
+
+Start with the finding that matches your session:
+
+- Large prompts or repeated work: [session depth](https://antiburn.com/docs/findings/session-overdepth/)
+  and [cache rehydration](https://antiburn.com/docs/findings/excess-cache-rehydration/).
+- Model choices: [Fast mode](https://antiburn.com/docs/findings/fast-mode-overuse/),
+  [reasoning effort](https://antiburn.com/docs/findings/model-overthinking/),
+  [older models](https://antiburn.com/docs/findings/old-model-usage/), and
+  [subagent models](https://antiburn.com/docs/findings/overpowered-subagents/).
+- Context you rarely use: [built-in tools](https://antiburn.com/docs/findings/unused-built-in-tools/),
+  [MCP servers](https://antiburn.com/docs/findings/unused-mcp-servers/), and
+  [skills](https://antiburn.com/docs/findings/unused-skills/).
+
+### Write your own checks with YAML
+
+Want an agent to verify a fix before ending a session? Start with the
+[example checks](docs/burn-check/README.md). Put a `.yml` file in
+`.antiburn/checks/` for one project or `~/.antiburn/checks/` for all projects.
+Antiburn finds these files automatically.
+
+To run installed checks on new activity, configure a compatible connection
+in **Settings > Checks > Model-based checks** and turn on **Run checks**.
+Model requests can send selected messages, tool results, and file contents
+to your provider and incur charges. This setting is separate from sync.
+
+The [YAML format](docs/burn-check/authoring.md#supported-subset) is experimental.
+To give your coding agent the [authoring skill](.agents/skills/antiburn-checks/SKILL.md):
+
+```sh
+npx skills add antiburn/antiburn --skill antiburn-checks
+```
+
+## Privacy
+
+Local analysis reads sessions on your computer. Provider usage meters can
+contact your provider. Desktop also downloads public model prices.
+
+Official builds send product analytics by default. Analytics can include
+unrecognized transcript record type names, but not the messages in those
+records. Turn analytics off in **Settings > Privacy**. See the
+[privacy policy](docs/privacy-policy.md) and [analytics fields](docs/analytics.md).
 
 ## Development
 
-`antiburn-local` owns local session discovery, parsing, and analysis. The separate
-`antiburn-cloud-capture` library owns bounded native source capture, private
-spooling, and upload reconciliation through a host-supplied transport. It has no
-network client. The Tauri desktop app in `apps/desktop` owns the UI and host
-integration. See [capture and local analysis](docs/cloud/capture.md#capture-and-local-analysis)
-for the data boundary.
+Install the Rust toolchain in `rust-toolchain.toml`, Node.js 22 or later,
+pnpm, and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
 
-Cargo defaults omit `cloud`. The [Desktop development launcher](apps/desktop/README.md)
-selects it explicitly and uses a separate debug profile.
-
-Rust uses the toolchain in `rust-toolchain.toml`. Desktop development also needs
-Node 22+, pnpm, and the
-[Tauri platform dependencies](https://v2.tauri.app/start/prerequisites/).
-
-```bash
+```sh
 corepack enable
 pnpm install
 pnpm --filter @antiburn/desktop dev
 ```
 
-Run the engine checks:
+Cargo defaults to a local build. The [Desktop launcher](apps/desktop/README.md)
+selects the `cloud` feature and uses an isolated debug profile. See the
+[client contract](docs/cloud/desktop-contract.md) for connection settings.
 
-```bash
+Run the local engine checks:
+
+```sh
 cd crates/antiburn-local
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo nextest run
 ```
 
-See the [desktop guide](apps/desktop/README.md) for app commands and the
-[debugging guide](docs/debugging.md) for isolated profiles and developer tools.
-
-## Privacy
-
-Local session analysis needs no Antiburn account, server, or backend. The app can
-make direct provider requests for enabled usage features and model-based checks.
-
-antiburn has analytics that we use to improve the app, but analytics events never include anything you care about: sessions, prompts, file paths, repository names, credentials, etc. You can turn analytics off, and builds from a clean checkout have no analytics endpoint. See [privacy and data on antiburn.com](https://antiburn.com/docs/privacy/privacy-and-data/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=privacy_data) and the complete [analytics contract](docs/analytics.md).
-
-Open source, so if you're worried, point your coding agent at this repo to audit exactly what data leaves the device.
+[Contributing](CONTRIBUTING.md) · [Debugging](docs/debugging.md) ·
+[Security policy](SECURITY.md) · [Third-party notices](THIRD_PARTY_NOTICES)
 
 ## Community
 
-Questions, fixes, what's burning: [join the antiburn Slack via antiburn.com](https://antiburn.com/slack?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=slack_community).
+[Join Slack](https://antiburn.com/slack?utm_source=github&utm_medium=readme&utm_campaign=github_readme&utm_content=slack_badge)
+to compare setups. For a reproducible bug, [open an issue](SUPPORT.md)
+with a synthetic example.
 
-Bugs and feature requests go in [GitHub issues](https://github.com/antiburn/antiburn/issues).
-
-## Project links
-
-- [Docs on antiburn.com](https://antiburn.com/docs/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=project_docs)
-- [Config guides on antiburn.com](https://antiburn.com/guides/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=project_config_guides)
-- [Resources on antiburn.com](https://antiburn.com/resources/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=resources)
-- [Release notes on antiburn.com](https://antiburn.com/release-notes/?utm_source=github&utm_medium=referral&utm_campaign=antiburn_readme&utm_content=release_notes)
-- [Contributing](CONTRIBUTING.md)
-- [Support](SUPPORT.md)
-- [Governance](GOVERNANCE.md)
-- [Code of Conduct](CODE_OF_CONDUCT.md)
-- [Security policy](SECURITY.md)
-- [MIT License](LICENSE)
-- [Copyright notice](NOTICE)
-- [Third-party notices](THIRD_PARTY_NOTICES)
+[Documentation](https://antiburn.com/docs/) · [Configuration guides](https://antiburn.com/guides/) ·
+[Release notes](https://antiburn.com/release-notes/) · [Governance](GOVERNANCE.md) ·
+[Code of conduct](CODE_OF_CONDUCT.md) · [MIT license](LICENSE) · [Copyright](NOTICE)

@@ -1,10 +1,17 @@
 # Antiburn CLI
 
-Desktop distribution builds package the native `antiburn` CLI target under the private runtime filename `antiburn-cli` and prepare its durable per-user runtime automatically. See [installation, ownership and acceptance](../../docs/cli-installation.md). Run `antiburn capabilities --json` without opening any database. The desktop launcher remains separately packaged.
+Use the open-source Antiburn CLI to find sessions, read a transcript, or
+check for new findings. The [desktop app installs the CLI](../../docs/cli-installation.md)
+for your user account. Local queries work without an account or network
+connection. Antiburn also offers optional personal and team cloud workspaces
+as a commercial service.
 
-The CLI gives agent harnesses a JSON interface for Antiburn check updates and local session search.
-
-**Current status:** `antiburn checks <session_id>` reads Antiburn's local SQLite database in read-only mode, derives six evidence-based checks with `antiburn-local`, synthesizes a bounded priced-session outlier from cached analysis, and returns only new or changed problematic findings. It omits raw evidence from stdout and tracks per-session changes in a separate local state file.
+`antiburn capabilities --json` checks the CLI without opening a database.
+`antiburn checks <session_id>` opens the local SQLite database read-only.
+It derives six checks with `antiburn-local` and compares the session's price
+with a limited set of cached sessions. It returns only new or changed
+problem findings, omits raw evidence, and tracks changes in a separate
+local state file.
 
 The CLI starts a Tokio current-thread runtime. Stdout and stderr use Tokio async I/O. The SQLite lookup runs in `spawn_blocking` because rusqlite is synchronous. The low-volume JSON Lines tracing subscriber uses its synchronous file writer for diagnostics. Argument parsing, validation, and JSON serialization remain synchronous.
 
@@ -100,8 +107,8 @@ logging or load config. Source builds do not install a shell command automatical
 ## Search and get local sessions
 
 ```sh
-antiburn search "example migration" --limit 10
-antiburn search "example migration" --json
+antiburn search "example migration" --source local --limit 10
+antiburn search "example migration" --source local --json
 antiburn get example-session-id --agent pi --environment native --json
 ```
 
@@ -184,15 +191,16 @@ human authorship.
 
 ## List, search, and read Cloud sessions
 
-Official Desktop installs and upgrades include the CLI with Cloud. The default
-Cargo build uses only local sessions. On macOS and Linux, the bundled CLI can
-reuse the Cloud connection in a running Desktop app. On Windows, search uses
-the local index. Explicit Cloud reads can report `not_connected` even if
-Desktop is signed in. Signing in again cannot enable Cloud reads on Windows.
+On macOS, Windows, or Linux, sign in with GitHub in **Settings > Sessions** and keep
+the desktop app open. The bundled CLI can search sessions you have permission
+to read without uploading your own. Installing, upgrading, and signing in do
+not approve uploads. To sync your sessions, [approve folders and choose a
+workspace](../../docs/cloud/onboarding.md#choose-folders) in the desktop app.
 
-On macOS and Linux, sign in with GitHub in **Settings > Sessions**. To upload
-sessions, choose folders and a workspace there and confirm your choices.
-Installing or upgrading does not enable sync for local-only users.
+The default Cargo build reads only local sessions. Use the bundled CLI for
+workspace queries. On Windows, run `.\antiburn-cli.exe` in the directory
+shown in **Settings > CLI > Technical details** instead of `antiburn`.
+
 If a command reports missing device access, open Antiburn Desktop Settings,
 choose **Update device access**, then retry. Settings shows one update for all
 actions missing from this release. Canceling leaves your current connection in place. The CLI

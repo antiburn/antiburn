@@ -1,17 +1,16 @@
 # OpenCode desktop capture
 
-Official Desktop releases on macOS and Linux support OpenCode capture for
-[approved folders](onboarding.md#choose-folders).
+One OpenCode database can hold sessions for many projects. For each session
+that matches an [approved folder](onboarding.md#choose-folders), Desktop
+captures the [rows that belong to that session](#session-owned-rows) in a
+[typed SQLite stream](sqlite-native.md). It checks the [V2 schema](#structural-v2-support)
+rather than relying on the installed OpenCode version.
 
-OpenCode capture preserves session-owned SQLite values for later document
-projection. It does not use normalized metrics, start OpenCode, read external
-attachment files, or download URLs. See [desktop capture](capture.md) for consent,
-private spooling, fixed chunks, and saved retries, and
-[SQLite native format](sqlite-native.md) for the row stream.
-
-The explicit non-default `cloud` feature enables this library path on Unix and
-Windows. The library has no network client. Windows Desktop capture remains
-unavailable.
+Capture can include media stored in those rows. It does not start OpenCode,
+read external attachments, download URLs, or use local session metrics.
+The library requires the non-default `cloud` feature on Unix and Windows.
+It has no network client. See [desktop capture](capture.md) for consent,
+private storage, chunk sizes, and retries.
 
 ## Source selection
 
@@ -260,7 +259,7 @@ It checks the database, open journal, and shared-memory handles against their
 admitted file IDs. It does not create Windows sidecars. A checkpointed WAL-mode
 database with no sidecars can qualify when the library can block writers during
 the read. A live WAL that needs shared-memory initialization cannot qualify
-until the producer prepares it. Desktop capture on Windows remains unavailable.
+until the producer prepares it.
 
 | Bound | Limit |
 | --- | --- |

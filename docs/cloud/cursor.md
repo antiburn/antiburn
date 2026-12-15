@@ -1,9 +1,15 @@
-# Cursor capture source
+# Cursor session capture
 
-The capture library supports the Cursor sources below on Unix with the `cloud`
-feature. These rules do not describe all Cursor releases or grant upload
-consent. Local Cursor analysis uses a separate
-[source contract](../session-coverage.md).
+Cursor stores IDE and CLI sessions differently. With the `cloud` feature,
+the [capture library](capture.md) reads two layouts:
+
+- [IDE composer](#ide-composer): verify the workspace and global stores
+  together, then export the selected SQLite rows.
+- [CLI transcript](#cli-transcript): match the transcript to its CLI
+  metadata, then export the original JSONL bytes.
+
+These rules cover the layouts below, not every Cursor release. See the
+[local source contract](../session-coverage.md) for local analysis.
 
 The host must authorize the exact provider source and bind the candidate to a
 stable account and source scope. It must approve a recorded project folder
@@ -137,5 +143,3 @@ The [Cursor fixtures](../../fixtures/cloud/cursor) are synthetic. Tests create
 temporary stores and files and verify selected bytes, row order, project
 rechecks, and exclusion of unrelated inputs. The fixture shapes are not a
 release range claim.
-
-Desktop capture on Windows remains unavailable.

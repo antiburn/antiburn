@@ -170,9 +170,9 @@ asked for.
 
 The grant store implements the engine's public trait.
 
-## Cloud folder selection
+## Choose folders to sync
 
-Cloud-enabled builds use the same folder editor in onboarding and
+You can choose folders during setup or in
 **Settings > Sessions**. The automatic catalog skips Documents, Desktop,
 Downloads, and their descendants, even when macOS already allows access.
 It also skips worktrees whose Git metadata points into a protected folder.
@@ -185,9 +185,9 @@ and allow access under **Privacy & Security > Files and Folders**. Then select
 **Check again** in Antiburn. If the directory moved or a different directory
 now uses its path, select **Choose folder again**.
 
-Files and Folders permission allows a local read. A separate Cloud
-confirmation approves uploads. A saved folder can be removed without
-opening it.
+The macOS permission lets Antiburn read the folder. You must separately
+[approve uploads](cloud/onboarding.md#choose-folders) to a workspace.
+You can remove a saved folder without opening it.
 
 Rust keeps the path returned by the folder picker. The worker does not have a verified
 way to reopen a protected selection without prompting after the editor closes

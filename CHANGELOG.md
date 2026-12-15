@@ -1,32 +1,35 @@
 # Changelog
 
-Changes to the **antiburn desktop application**, the thing an `antiburn-v*` tag
-releases. The engine crate keeps its own changelog in
-[`crates/antiburn-local/CHANGELOG.md`](crates/antiburn-local/CHANGELOG.md),
-released separately under `antiburn-local-v*`.
+These notes cover Antiburn Desktop and its bundled CLI. The
+[local engine](crates/antiburn-local/CHANGELOG.md) has its own releases.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-**This file is load-bearing.** `.github/workflows/release-app.yml` reads the
-section matching the tagged version and refuses the release if there is none:
-the section becomes the release notes, the body of the update prompt inside the
-app, and the `notes` field of `latest.json`. Write it for the reader who is
-about to be asked to install something, not for the commit log.
-
-Entries describe what changed for a person using antiburn. Internal refactors,
-CI changes, and documentation that no user acts on stay out — see
-`docs/runbooks/release.md`.
+The [release workflow](docs/runbooks/release.md) uses each version's notes
+in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
 
 ## [Unreleased]
 
 ### Added
 
-- Antiburn Cloud is available when you install or upgrade Desktop. Open
-  **Settings > Sessions** to sign in with GitHub. On macOS and Linux, choose
-  folders and a workspace to sync. Windows supports sign-in but not session
-  uploads or CLI Cloud reads. You can keep working offline. If you use
-  Antiburn locally, installing or upgrading does not start session uploads.
+- Search your coding sessions across computers with a personal cloud
+  workspace. Choose a team workspace to share a project's history so a
+  teammate can find what you tried and which fix worked.
+- Open **Settings > Sessions**, sign in with GitHub, and choose which folders
+  to sync and where to send them. Sync uploads full sessions. You can keep
+  using Antiburn locally without an account. Upgrading does not turn on sync.
+- Search conversations from the bundled CLI with `antiburn search "invoice retry" --source cloud`.
+
+### Changed
+
+- Session cost estimates now account for model speed and long requests.
+  Antiburn includes offline prices and updates them automatically.
+
+### Fixed
+
+- OpenCode sessions keep their last saved analysis visible during a refresh.
+  Burn Checks explain when a session lacks the details needed to run a check.
 
 ## [0.13.0] - 2026-12-02
 
