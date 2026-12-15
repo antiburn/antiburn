@@ -11,17 +11,25 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-15
+
+Desktop now keeps saved sessions and analysis locally for **30 days after
+their last activity**. Your agents' original transcripts stay on disk.
+
 ### Added
 
 - Search sessions across your computers in a personal cloud workspace. Share
   project sessions in a team workspace so teammates can see which fixes you tried.
 - On Windows, macOS, and Linux, sign in with GitHub in **Settings > Sessions**
   and choose a workspace for each folder. Desktop uploads full sessions only
-  after you approve a folder. You can still work locally without an account.
+  after you approve a folder. Sync includes eligible sessions active in the
+  past 30 days and new activity. Other checkouts with the same verified Git
+  origin can also match. You can still work locally without an account.
 - Search conversation text with the bundled CLI. Keep Desktop running and
   signed in, then try `antiburn search "invoice retry" --source cloud`.
   On Windows, find the CLI in **Settings > CLI > Technical details**. Open
   PowerShell in that folder and use `.\antiburn-cli.exe` instead of `antiburn`.
+- Find Kiro Crew sessions alongside Kiro IDE and CLI sessions.
 
 ### Changed
 
@@ -33,6 +41,8 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
 
 ### Fixed
 
+- Desktop uses less CPU when scanning Claude transcripts and recovering
+  missing Claude Desktop sessions. It stays responsive during scans and updates.
 - Select **Done** to open Sessions without waiting for a scan to finish.
   If a scan blocks folder approval during setup, Desktop retries automatically.
 - Desktop keeps the last OpenCode V2 analysis visible during a refresh.
