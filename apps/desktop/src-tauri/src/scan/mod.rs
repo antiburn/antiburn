@@ -1497,6 +1497,7 @@ async fn pass(
         owner::PassInputs {
             now,
             since_secs,
+            watcher: matches!(trigger, ScanTrigger::WatcherAgents { .. }),
             progress: full_pass,
             home,
             repository_policy,
@@ -1544,7 +1545,11 @@ async fn pass(
 
     // Keep the last discovery totals when a retry pass checks a subset.
     if !controller.cancelled() && !matches!(trigger, ScanTrigger::SourceRefresh { .. }) {
-        let totals = per_agent_totals(records);
+        let mut totals = per_agent_totals(records);
+        if matches!(trigger, ScanTrigger::WatcherAgents { .. }) {
+            // A live OpenCode probe covers only the active window.
+            totals.retain(|(agent, ..)| agent != AgentKind::OpenCode.slug());
+        }
         // An empty batch does not prove that the store can write again.
         if !totals.is_empty() {
             let io = incremental.io.clone();
@@ -2397,10 +2402,8 @@ fn indexed_source_label(log: &SessionLog, key: &SessionKey) -> String {
 #[cfg(test)]
 fn opencode_database_test_key(path: &std::path::Path, native_id: &str) -> SessionKey {
     let file = std::fs::File::open(path).unwrap();
-    let file_identity = antiburn_local::discovery::SourceStat::from_open_std_file(&file)
-        .unwrap()
-        .identity
-        .unwrap();
+    let file_identity =
+        antiburn_local::discovery::SourceStat::opencode_database_identity(&file).unwrap();
     crate::store::selected_source::OpenCodeDatabaseBinding {
         database_path: path.to_path_buf(),
         file_identity,

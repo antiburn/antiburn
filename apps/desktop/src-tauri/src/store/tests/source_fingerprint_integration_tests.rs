@@ -25,6 +25,94 @@ fn insert_fingerprint_work(store: &Store, id: &str, next_attempt: i64) {
 }
 
 #[test]
+fn hidden_aliases_take_no_queue_slots_or_fingerprint_wakeups() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    insert_fingerprint_work(&store, "old", 100);
+    insert_fingerprint_work(&store, "current", 200);
+    store
+        .lock()
+        .execute_batch(
+            "INSERT INTO session_evidence (environment_key, agent, session_id)
+                 SELECT environment_key, agent, session_id FROM session;
+             INSERT INTO opencode_database_alias VALUES
+                 ('old', 'stable', 'current'), ('current', 'stable', 'current');",
+        )
+        .unwrap();
+
+    assert_eq!(store.next_source_fingerprint_attempt().unwrap(), Some(200));
+    let work = store
+        .claim_source_fingerprints(200, &HashSet::new(), 1, 200, || false)
+        .unwrap();
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].key.session_id, "current");
+    assert_eq!(store.next_source_fingerprint_attempt().unwrap(), None);
+
+    let claim = store
+        .claim_next_evidence(&["opencode"], 200, 60)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.key, work[0].key);
+    assert!(
+        store
+            .claim_next_evidence(&["opencode"], 200, 60)
+            .unwrap()
+            .is_none()
+    );
+    let ticket: Option<i64> = store
+        .lock()
+        .query_row(
+            "SELECT service_ticket FROM session_evidence WHERE session_id = 'old'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(ticket, None);
+}
+
+#[test]
+fn a_new_alias_invalidates_work_claimed_before_reconciliation() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    insert_fingerprint_work(&store, "old", 100);
+    store
+        .lock()
+        .execute(
+            "INSERT INTO session_evidence (environment_key, agent, session_id)
+         VALUES ('native', 'opencode', 'old')",
+            [],
+        )
+        .unwrap();
+    let claim = store
+        .claim_next_evidence(&["opencode"], 100, 60)
+        .unwrap()
+        .unwrap();
+    let work = store
+        .claim_source_fingerprints(100, &HashSet::new(), 1, 100, || false)
+        .unwrap();
+    store
+        .lock()
+        .execute_batch(
+            "INSERT INTO opencode_database_alias VALUES
+            ('old', 'stable', 'current'), ('current', 'stable', 'current');",
+        )
+        .unwrap();
+
+    assert!(!store.renew_evidence_lease(&claim, || 110, 60).unwrap());
+    assert!(
+        !store
+            .complete_source_fingerprint(&work[0], "late", 110, || false)
+            .unwrap()
+    );
+    assert!(
+        store
+            .claim_next_evidence(&["opencode"], 161, 60)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn claim_batch_rolls_back_when_a_later_claim_fails() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open_in_memory(directory.path()).unwrap();

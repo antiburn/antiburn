@@ -111,6 +111,19 @@ OpenCode's native SQLite batch reader pages by activity and native ID within
 each database. Desktop keeps separate rows for the same native ID in different
 databases. A read uses the database path and file identity recorded at
 discovery. Selecting V2 hides the V1 copy of the same session in that database.
+During a live scan, Desktop probes up to 256 recent rows per database table.
+The full scan checks older rows that the probe can miss.
+
+On macOS, Desktop uses the volume UUID and inode when the filesystem reports
+a UUID. Otherwise it uses the device number and inode. For older records,
+Desktop accepts a changed device number only on the startup data volume.
+The database path, inode, and provider session ID must match, and the file
+must predate the first scan. Desktop keeps the earlier records and uses one
+session key for future scans.
+If retention removes a row before this scan, Desktop keeps the old file
+identity and first scan time with the V2 selection. For sessions removed
+before this update, Desktop requires an exact device and inode match.
+
 Cursor's local composer
 reader recognizes inline headers and the characterized v18 chunked headers
 used by Cursor IDE and Desktop. Cursor CLI uses separate transcript and store

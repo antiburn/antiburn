@@ -625,7 +625,7 @@ pub(super) fn db_session_metadata_blocking(
                 "session_v2",
                 &["id", "directory", "title"],
                 MAX_V2_ADMISSION_BYTES as u64,
-            );
+            )?;
             conn.query_row(
                 &format!("SELECT {selected}, {byte_length} FROM session_v2 WHERE id = ?1 LIMIT 1"),
                 params![root_session_id],
@@ -1305,7 +1305,7 @@ fn database_identity(conn: &Connection) -> Option<String> {
 
 pub(crate) fn database_identity_at_path(path: &Path) -> Option<String> {
     let file = crate::discovery::source_fs::open(path).ok()?;
-    crate::discovery::SourceStat::from_open_std_file(&file)?.identity
+    crate::discovery::SourceStat::opencode_database_identity(&file)
 }
 
 fn verify_path_identity(path: &Path, expected_identity: &str) -> Option<()> {
@@ -1431,7 +1431,7 @@ fn db_session_v2_admission_revision(
             ),
         ].into_iter().map(|(table, predicate, columns, order, limit)| {
             let (selected, byte_length) =
-                bounded_v2_columns(conn, table, columns, MAX_V2_ADMISSION_BYTES as u64);
+                bounded_v2_columns(conn, table, columns, MAX_V2_ADMISSION_BYTES as u64)?;
             let statement = conn.prepare(&format!(
                 "SELECT {selected}, {byte_length} FROM {table} WHERE {predicate} = ?1 ORDER BY {order} LIMIT {limit}"
             )).ok()?;
@@ -1550,7 +1550,7 @@ fn db_session_v2_fingerprint_cancellable_with_identity(
             hash.write_bytes(column.as_bytes());
         }
         let (selected, byte_length) =
-            bounded_v2_columns(conn, table, columns, MAX_V2_FINGERPRINT_ROW_BYTES);
+            bounded_v2_columns(conn, table, columns, MAX_V2_FINGERPRINT_ROW_BYTES)?;
         let placeholders = sql_in_placeholders(ids.len());
         let sql = format!(
             "WITH cluster(id) AS (SELECT id FROM session_v2 WHERE id IN ({placeholders}))
@@ -1662,17 +1662,18 @@ fn bounded_v2_columns(
     table: &str,
     columns: &[&str],
     max_bytes: u64,
-) -> (String, String) {
+) -> Option<(String, String)> {
+    let present = crate::analysis::opencode_v2_schema::table_columns(conn, table).ok()?;
     let mut values = Vec::new();
     let mut sizes = Vec::new();
     for column in columns {
-        if !db_table_has_column(conn, table, column) {
+        if !present.contains(*column) {
             values.push("NULL".to_owned());
             continue;
         }
         let value = format!("{table}.{column}");
         let size = format!(
-            "CASE typeof({value}) WHEN 'null' THEN 0 WHEN 'integer' THEN 8 WHEN 'real' THEN 8 ELSE length(CAST({value} AS BLOB)) END"
+            "CASE typeof({value}) WHEN 'null' THEN 0 WHEN 'integer' THEN 8 WHEN 'real' THEN 8 ELSE octet_length({value}) END"
         );
         values.push(value);
         sizes.push(format!("({size})"));
@@ -1687,7 +1688,7 @@ fn bounded_v2_columns(
         .map(|value| format!("CASE WHEN ({byte_length}) <= {max_bytes} THEN {value} END"))
         .collect::<Vec<_>>()
         .join(", ");
-    (selected, byte_length)
+    Some((selected, byte_length))
 }
 
 fn hash_v2_fork_boundary_dependency(

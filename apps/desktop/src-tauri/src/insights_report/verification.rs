@@ -36,7 +36,7 @@ pub(crate) fn has_current_evidence_after(
     let sql = format!(
         "SELECT EXISTS (
             SELECT 1
-              FROM session s
+              FROM current_session s
               JOIN session_evidence e
                 ON e.environment_key = s.environment_key
                AND e.agent = s.agent
@@ -482,7 +482,7 @@ pub(crate) fn old_model_remediation_evidence(
                 e.effective_model_target_hash, e.effective_model_scope,
                 e.effective_model, t.cache_write_1h_tokens
            FROM turn t
-           JOIN session s USING (environment_key, agent, session_id)
+           JOIN current_session s USING (environment_key, agent, session_id)
            JOIN session_evidence e USING (environment_key, agent, session_id)
           WHERE t.environment_key = :environment_key AND t.agent = :agent AND t.role = 'assistant'
             AND t.scope = 'main' AND t.ts_ms IS NOT NULL AND t.ts_ms > :boundary_ms

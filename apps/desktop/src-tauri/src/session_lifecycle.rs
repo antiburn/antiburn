@@ -1676,6 +1676,13 @@ impl Default for SessionEvents {
 }
 
 impl SessionEvents {
+    /// Read all startup pages on a blocking worker before publishing the registry.
+    pub(crate) fn seeded(source: &dyn ReconcileSource, now: i64) -> Self {
+        let events = Self::default();
+        seed(&events, source, now);
+        events
+    }
+
     /// Subscribe to future events. Broadcast lag requires snapshot recovery.
     pub fn subscribe(&self) -> broadcast::Receiver<Sequenced> {
         self.bus.subscribe()
@@ -1893,15 +1900,11 @@ pub async fn report_async(app: &AppHandle, observation: Observation) {
     }
 }
 
-/// Seed the registry synchronously before starting the actor. Shutdown aborts the
-/// returned task with the other schedulers.
+/// Start the actor with the registry prepared before the first scan.
 pub fn spawn(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> {
     let events = app.state::<SessionEvents>();
     let source: Arc<dyn ReconcileSource> = Arc::new((*app.state::<Store>()).clone());
     let inbox = events.claim_actor();
-    if inbox.is_some() {
-        seed(&events, source.as_ref(), crate::scan::unix_now());
-    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let Some(inbox) = inbox else {

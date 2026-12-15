@@ -56,6 +56,36 @@ fn locator(log: SessionLog) -> (PathBuf, String, SourceFormat, i64) {
 }
 
 #[tokio::test]
+async fn live_probe_visits_each_table_head_and_leaves_deep_edits_for_the_sweep() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("opencode.db");
+    let connection = store(&path);
+    session(&connection, "ses_deep", None, RECENT);
+    session(&connection, "ses_active", None, OLD);
+    connection.execute_batch(
+        "INSERT INTO session_message VALUES ('msg_deep','ses_deep','user',1,1700000000000,1800000000000,'{}');
+         WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < 1000)
+         INSERT INTO session_v2 (id,project_id,slug,directory,version,time_created,time_updated)
+         SELECT 'ses_old_'||x,'global','old','/test','2',1700000000000,1700000000000 FROM n;
+         WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < 1000)
+         INSERT INTO session_message SELECT 'msg_old_'||x,'ses_old_'||x,'user',1,1700000000000,1700000000000,'{}' FROM n;
+         INSERT INTO session_message VALUES ('msg_new','ses_active','user',1,1800000001000,1800000001000,'{}');",
+    ).unwrap();
+    session(&connection, "ses_new", None, RECENT);
+    let live = probe_database(&path, CUTOFF).await.unwrap();
+    let ids = live
+        .into_iter()
+        .map(|log| locator(log).1)
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["ses_active", "ses_new"]);
+    assert!(
+        logs(&path, 64, None)
+            .iter()
+            .any(|entry| entry.1 == "ses_deep")
+    );
+}
+
+#[tokio::test]
 async fn serialized_checkpoint_resumes_after_last_row_and_defers_late_inserts_to_next_sweep() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("opencode.db");
@@ -79,6 +109,34 @@ async fn serialized_checkpoint_resumes_after_last_row_and_defers_late_inserts_to
     let restarted = logs(&path, 2, None);
     assert_eq!(restarted.len(), 3);
     assert!(restarted.iter().any(|entry| entry.1 == "ses_late"));
+}
+
+#[test]
+fn page_keeps_latest_activity_across_messages_and_siblings() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("opencode.db");
+    let connection = store(&path);
+    session(&connection, "ses_root", None, OLD);
+    session(&connection, "ses_a", Some("ses_root"), OLD);
+    session(&connection, "ses_b", Some("ses_root"), OLD);
+    connection
+        .execute_batch(
+            "INSERT INTO session_message VALUES
+            ('msg_first','ses_a','user',1,1700000000000,1800000000000,'{}'),
+            ('msg_latest','ses_a','user',2,1700000000000,1800000009000,'{}'),
+            ('msg_last','ses_a','user',3,1700000000000,1800000001000,'{}'),
+            ('msg_sibling','ses_b','user',1,1700000000000,1800000002000,'{}');",
+        )
+        .unwrap();
+    assert_eq!(
+        logs(&path, 64, None),
+        [(
+            path,
+            "ses_root".into(),
+            SourceFormat::OpenCodeSqliteV2,
+            RECENT / 1000 + 9
+        )]
+    );
 }
 
 #[test]

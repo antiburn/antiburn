@@ -99,6 +99,69 @@ fn key(id: &str) -> SessionKey {
 }
 
 #[tokio::test]
+async fn backed_up_opencode_probe_does_not_block_another_agent() {
+    let mut inbox = ProbeInbox::new();
+    let mut queue = ScanQueue::new();
+    let path = std::path::Path::new("opencode.db");
+    let opencode = inbox.sender(AgentKind::OpenCode);
+    let page = |start: usize| DiscoveryBatch {
+        agent: AgentKind::OpenCode,
+        candidates: (start..start + BATCH_SIZE)
+            .map(|index| {
+                source(
+                    path,
+                    &format!("ses_{index}"),
+                    SourceFormat::OpenCodeSqliteV2,
+                )
+            })
+            .collect(),
+        complete: false,
+    };
+    for start in (0..OPENCODE_PENDING_LIMIT).step_by(BATCH_SIZE) {
+        opencode.try_send(page(start)).unwrap();
+        for log in inbox.recv(&queue).await.unwrap().candidates {
+            enqueue(&mut queue, log, WorkOrigin::Live);
+        }
+    }
+    while queue.dispatch().is_some() {}
+    assert_eq!(queue.running_len(), 3);
+    opencode.try_send(page(OPENCODE_PENDING_LIMIT)).unwrap();
+    opencode
+        .try_send(page(OPENCODE_PENDING_LIMIT + BATCH_SIZE))
+        .unwrap();
+    assert!(
+        opencode
+            .try_send(page(OPENCODE_PENDING_LIMIT + 2 * BATCH_SIZE))
+            .is_err()
+    );
+
+    let agent = AgentKind::Claude;
+    inbox
+        .sender(agent)
+        .try_send(DiscoveryBatch {
+            agent,
+            candidates: vec![SessionLog {
+                agent_type: agent,
+                source: SessionSource::File("active.jsonl".into()),
+                updated_at: Some(1),
+                environment: DiscoveryEnvironment::Native,
+            }],
+            complete: false,
+        })
+        .unwrap();
+    let batch = tokio::time::timeout(Duration::from_secs(1), inbox.recv(&queue))
+        .await
+        .expect("the other agent has capacity")
+        .unwrap();
+    assert_eq!(batch.agent, agent);
+    for log in batch.candidates {
+        enqueue(&mut queue, log, WorkOrigin::Live);
+    }
+    assert_eq!(queue.dispatch().unwrap().work.payload.agent_type, agent);
+    assert_eq!(opencode.capacity(), 0);
+}
+
+#[tokio::test]
 async fn repeated_opencode_pages_leave_unchanged_metadata_and_hash_schedule_intact() {
     use antiburn_local::discovery::agents::opencode::read_database_page;
 
@@ -168,6 +231,30 @@ async fn repeated_opencode_pages_leave_unchanged_metadata_and_hash_schedule_inta
     assert_eq!(updated.title.as_deref(), Some("Renamed session"));
     assert_ne!(updated.activity_cursor, saved.activity_cursor);
     assert_ne!(updated.source_fingerprint, saved.source_fingerprint);
+}
+
+#[test]
+fn admitted_pages_skip_only_older_activity_from_the_same_database_and_format() {
+    let path = std::path::Path::new("opencode.db");
+    let mut log = source(path, "ses_selected", SourceFormat::OpenCodeSqliteV2);
+    let mut pages = AdmittedPages::default();
+    assert!(!pages.covers(&log));
+    pages.remember(&identity(&log), 2);
+    assert!(pages.covers(&log));
+    log.updated_at = Some(2);
+    assert!(pages.covers(&log));
+    log.updated_at = Some(3);
+    assert!(!pages.covers(&log));
+    assert!(!pages.covers(&source(
+        path,
+        "ses_selected",
+        SourceFormat::OpenCodeSqliteV1
+    )));
+    assert!(!pages.covers(&source(
+        std::path::Path::new("opencode-beta.db"),
+        "ses_selected",
+        SourceFormat::OpenCodeSqliteV2,
+    )));
 }
 
 #[tokio::test]

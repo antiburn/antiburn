@@ -126,7 +126,9 @@ export function cloudStatusKey(entry: SessionListEntry): string {
   return entry.sourceRevision ? JSON.stringify([key, entry.sourceRevision]) : key
 }
 
-export function orderedActivityEntries(snapshot: MainActivitySnapshot): SessionListEntry[] {
+export function orderedActivityEntries(
+  snapshot: Pick<MainActivitySnapshot, "entries" | "settings" | "now">,
+): SessionListEntry[] {
   return groupActivityByDay(
     (snapshot.entries ?? []).map((entry) => ({
       entry,
@@ -308,6 +310,7 @@ export class MainActivitySession {
   private sessionMemoriesDirty = false
   private usageTask: Promise<void> | null = null
   private usageDirty = false
+  private liveUsageDirty = false
   private usageRevision = 0
   private readonly exposure = new SurfaceExposureTracker()
   private exposureOrigin: SurfaceOrigin = "automatic"
@@ -716,7 +719,7 @@ export class MainActivitySession {
           if (generation !== this.generation) return
           this.usageRevision += 1
           if (this.snapshot.active) this.update({ liveUsage })
-          this.refreshUsage()
+          this.refreshUsage(false)
           this.refreshSessionQuota()
         }),
       ),
@@ -733,14 +736,14 @@ export class MainActivitySession {
       this.stops.push(
         liveSessions.subscribe(() => {
           if (generation !== this.generation || !this.listRunning) return
-          const entries = this.snapshot.entries
-          if (entries)
-            this.update({
-              entries: this.withRegistryActivity(entries),
-              localEntries: this.snapshot.localEntries
-                ? this.withRegistryActivity(this.snapshot.localEntries)
-                : null,
-            })
+          const { entries, localEntries } = this.snapshot
+          const rows = entries && this.withRegistryActivity(entries)
+          const local =
+            this.localEntriesRunning && localEntries
+              ? this.withRegistryActivity(localEntries)
+              : localEntries
+          if (rows === entries && local === localEntries) return
+          this.update({ ...(rows !== entries ? { entries: rows } : {}), localEntries: local })
         }),
       )
     }
@@ -758,67 +761,52 @@ export class MainActivitySession {
     this.syncActive()
   }
 
+  /** Recalculate the cohort only when the updated row changes its cost. */
+  private replaceRow(
+    rows: SessionListEntry[],
+    index: number,
+    entry: ActivityEntryPayload,
+  ): SessionListEntry[] {
+    const next = rows.slice()
+    const previous = rows[index]!
+    const replacement = this.withRegistryActivity([toActivityEntry(entry)])[0]!
+    next[index] = replacement
+    if (previous.cost?.totalUsd === replacement.cost?.totalUsd) {
+      if (replacement.cost && previous.cost)
+        replacement.cost.isHighCost = previous.cost.isHighCost === true
+      return next
+    }
+    const threshold = costOutlierThreshold(
+      next.flatMap((item) => (item.cost ? [item.cost.totalUsd] : [])),
+    )
+    next.forEach((item, i) => {
+      if (!item.cost) return
+      const isHighCost = threshold != null && item.cost.totalUsd > threshold
+      if (item.cost.isHighCost !== isHighCost)
+        next[i] = { ...item, cost: { ...item.cost, isHighCost } }
+    })
+    return next
+  }
+
   private applySessionUpdate(update: SessionUpdatedPayload): void {
     const entry = update.entry
     const entries = this.snapshot.entries
-    const key = localSessionKey(
-      entry.agent,
-      entry.sessionId,
-      entry.wslDistro,
-      entry.remoteHostId,
-    )
+    const key = activityEntryKey(entry)
     this.listPatches?.set(key, entry)
     this.appendPatches?.set(key, entry)
     if (!entry.remoteHostId) this.localPatches?.set(key, entry)
     const localEntries = this.snapshot.localEntries
-    if (!entry.remoteHostId && localEntries) {
-      const hasLocal = localEntries.some(
-        (item) =>
-          localSessionKey(
-            item.agent,
-            item.sessionId ?? "",
-            item.wslDistro,
-            item.remoteHostId,
-          ) === key,
-      )
-      if (hasLocal) {
-        this.update({
-          localEntries: this.withRegistryActivity(
-            localEntries.map((item) =>
-              localSessionKey(
-                item.agent,
-                item.sessionId ?? "",
-                item.wslDistro,
-                item.remoteHostId,
-              ) === key
-                ? toActivityEntry(entry)
-                : item,
-            ),
-          ),
-        })
-      }
+    const localPatch: Partial<MainActivitySnapshot> = {}
+    if (!entry.remoteHostId && localEntries && this.localEntriesRunning) {
+      const index = localEntries.findIndex((item) => activityEntryKey(item) === key)
+      if (index >= 0) localPatch.localEntries = this.replaceRow(localEntries, index, entry)
     }
-    const loaded = entries?.find((item) => activityEntryKey(item) === key)
+    const index = entries?.findIndex((item) => activityEntryKey(item) === key) ?? -1
     const days = this.snapshot.settings.activityWindowDays
     const now = new Date()
-    if (entries && loaded) {
-      const replaced = entries.map((item) =>
-        localSessionKey(item.agent, item.sessionId ?? "", item.wslDistro, item.remoteHostId) ===
-        key
-          ? toActivityEntry(entry)
-          : item,
-      )
-      const threshold = costOutlierThreshold(
-        replaced.flatMap((item) => (item.cost ? [item.cost.totalUsd] : [])),
-      )
-      const classified = replaced.map((item) => {
-        if (!item.cost) return item
-        const isHighCost = threshold != null && item.cost.totalUsd > threshold
-        return item.cost.isHighCost === isHighCost
-          ? item
-          : { ...item, cost: { ...item.cost, isHighCost } }
-      })
-      this.update({ entries: this.withRegistryActivity(classified) })
+    if (entries && index >= 0) {
+      const loaded = entries[index]!
+      this.update({ ...localPatch, entries: this.replaceRow(entries, index, entry) })
       if (
         loaded.timestamp !== entry.timestamp &&
         isWithinActivityDays(loaded.timestamp, days, now) !==
@@ -833,12 +821,15 @@ export class MainActivitySession {
       !this.snapshot.settings.disabledAgents.includes(entry.agent)
     ) {
       // A live row can move ahead of the native scan position between reads.
-      this.update({ entries: this.mergeActivityRows([entry], new Map(), true) })
+      this.update({ ...localPatch, entries: this.mergeActivityRows([entry], new Map(), true) })
       this.updateListInterests()
       // The cached rows do not show whether the session was already counted.
       if (isWithinActivityDays(entry.timestamp, days, now)) this.refreshActivityStream()
       if (!entry.remoteHostId) this.retryLocalEntries()
-    } else if (this.listRunning) this.refreshList()
+    } else if (this.listRunning) {
+      if (localPatch.localEntries) this.update(localPatch)
+      this.refreshList()
+    }
     const subject = this.snapshot.subject
     // The analysis surface reloads only when the change touched what it
     // renders, and only for the session on screen.
@@ -852,9 +843,10 @@ export class MainActivitySession {
         subject.remoteHostId,
       ) === key
     ) {
-      // Session quota loads alongside analysis: same subject match, same
-      // trigger, per loadSessionQuota's contract.
-      this.refreshAnalysis()
+      // A write can arrive faster than analysis completes. Show the current
+      // result and read again. Only explicit invalidation rejects that result.
+      if (this.analysisTask) this.analysisDirty = true
+      else this.refreshAnalysis()
       this.refreshSessionQuota()
       this.refreshSessionMemories()
     }
@@ -1409,7 +1401,6 @@ export class MainActivitySession {
   }
 
   refreshSessionQuota = (): void => {
-    this.sessionQuotaVersion += 1
     this.sessionQuotaDirty = true
     if (!this.snapshot.active || !this.snapshot.subject || this.sessionQuotaTask) return
     const run = ++this.sessionQuotaRun
@@ -1456,7 +1447,6 @@ export class MainActivitySession {
   }
 
   refreshSessionMemories = (): void => {
-    this.sessionMemoriesVersion += 1
     this.sessionMemoriesDirty = true
     if (!this.snapshot.active || !this.snapshot.subject || this.sessionMemoriesTask) return
     const run = ++this.sessionMemoriesRun
@@ -1502,12 +1492,13 @@ export class MainActivitySession {
     }
   }
 
-  private refreshUsage(): void {
+  private refreshUsage(readLive = true): void {
     this.usageDirty = true
+    this.liveUsageDirty ||= readLive
     if (!this.snapshot.active || this.usageTask) return
     this.usageTask = this.loadUsage().finally(() => {
       this.usageTask = null
-      if (this.usageDirty && this.snapshot.active) this.refreshUsage()
+      if (this.usageDirty && this.snapshot.active) this.refreshUsage(this.liveUsageDirty)
     })
   }
 
@@ -1516,8 +1507,10 @@ export class MainActivitySession {
       this.usageDirty = false
       const version = this.workVersion
       const revision = this.usageRevision
+      const readLive = this.liveUsageDirty
+      this.liveUsageDirty = false
       const [liveUsage, allocations] = await Promise.all([
-        getLiveUsage().catch(() => null),
+        readLive ? getLiveUsage().catch(() => null) : null,
         getSessionLimitAllocations().catch(() => null),
       ])
       if (version !== this.workVersion) continue

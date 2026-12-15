@@ -1,8 +1,44 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
-import { classifyMainWindowFailure } from "./bootstrapDiagnostics"
+import { classifyMainWindowFailure, installBootstrapDiagnostics } from "./bootstrapDiagnostics"
+import { reportMainWindowRenderFailure } from "./ipc"
+
+vi.mock("./ipc", () => ({
+  reportMainWindowRenderFailure: vi.fn().mockResolvedValue(undefined),
+}))
 
 describe("bootstrapDiagnostics", () => {
+  it("reports each distinct global failure once per renderer generation", () => {
+    const events = Object.assign(new EventTarget(), { __ANTIBURN_WINDOW_GENERATION__: 1 })
+    vi.stubGlobal("window", events)
+    const uninstall = installBootstrapDiagnostics()
+    try {
+      const emit = (error: Error) => events.dispatchEvent(new ErrorEvent("error", { error }))
+      emit(new TypeError("first"))
+      emit(new TypeError("second"))
+      expect(reportMainWindowRenderFailure).toHaveBeenCalledOnce()
+      emit(new RangeError())
+      expect(reportMainWindowRenderFailure).toHaveBeenCalledTimes(2)
+      const rejection = () =>
+        events.dispatchEvent(
+          Object.assign(new Event("unhandledrejection"), { reason: new TypeError() }),
+        )
+      rejection()
+      rejection()
+      expect(reportMainWindowRenderFailure).toHaveBeenCalledTimes(3)
+      events.__ANTIBURN_WINDOW_GENERATION__ = 2
+      emit(new TypeError())
+      expect(reportMainWindowRenderFailure).toHaveBeenNthCalledWith(4, 2, {
+        kind: "window_error",
+        category: "type_error",
+        errorName: "TypeError",
+      })
+    } finally {
+      uninstall()
+      vi.unstubAllGlobals()
+    }
+  })
+
   it("keeps messages, paths, URLs, and rejection values outside reports", () => {
     const secret = new TypeError("token at /Users/example/private https://secret.invalid")
     expect(classifyMainWindowFailure("window_error", secret)).toEqual({

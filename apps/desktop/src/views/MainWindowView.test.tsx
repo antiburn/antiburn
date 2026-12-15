@@ -454,7 +454,7 @@ describe("MainWindowView", () => {
     fireEvent(window, new Event("resize"))
     expect(screen.getByRole("tablist", { name: "Main sections" })).toBeVisible()
     expect(screen.queryByRole("button", { name: "Open navigation" })).toBeNull()
-    expect(activityMocks.listSubscriptions).toBe(2)
+    expect(activityMocks.listSubscriptions).toBe(1)
   })
   it("redirects a legacy Overview request to Sessions", async () => {
     render(<MainWindowView />)

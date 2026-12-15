@@ -1,7 +1,11 @@
 //! Bounded metadata pages for one native OpenCode database.
 
+use super::super::{
+    OpenCodeExplorer, data_roots, discover_recent_in_impl, existing_database_paths,
+};
 use super::*;
 use crate::analysis::SourceFormat;
+use crate::discovery::{DiscoveryBatch, dedupe_environment_sessions, send_discovery_batches};
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
@@ -65,6 +69,123 @@ const TABLES: [Table; 5] = [
 pub struct Page {
     pub logs: Vec<SessionLog>,
     pub next: Option<Checkpoint>,
+}
+
+impl OpenCodeExplorer {
+    /// Probe the newest physical page of each table for live activity. A full
+    /// sweep still checks older rows. Return false if any store needs a retry.
+    pub async fn probe_recent_batches(
+        &self,
+        now: i64,
+        since_secs: i64,
+        batch_size: usize,
+        sender: tokio::sync::mpsc::Sender<DiscoveryBatch>,
+    ) -> bool {
+        let paths = tokio::task::spawn_blocking(|| {
+            data_roots()
+                .into_iter()
+                .map(|root| {
+                    let paths = existing_database_paths(&root);
+                    (root, paths)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await;
+        let Ok(paths) = paths else {
+            tracing::warn!(event = "opencode_sqlite_discovery_worker_failed");
+            return false;
+        };
+        let cutoff = now.saturating_sub(since_secs.max(0));
+        let mut legacy = Vec::new();
+        let mut complete = true;
+        for (root, result) in paths {
+            let paths = match result {
+                Ok(paths) => paths,
+                Err(stage) => {
+                    tracing::warn!(event = "opencode_sqlite_paths_failed", stage);
+                    complete = false;
+                    continue;
+                }
+            };
+            if paths.is_empty() {
+                legacy.push(root);
+            }
+            for path in paths {
+                let result = tokio::select! {
+                    _ = sender.closed() => return false,
+                    result = probe_database(&path, cutoff) => result,
+                };
+                match result {
+                    Ok(mut logs) => {
+                        if !logs.is_empty()
+                            && !send_discovery_batches(
+                                AgentKind::OpenCode,
+                                &mut logs,
+                                batch_size,
+                                false,
+                                &sender,
+                            )
+                            .await
+                        {
+                            return false;
+                        }
+                    }
+                    Err(stage) => {
+                        tracing::warn!(event = "opencode_sqlite_probe_failed", stage);
+                        complete = false;
+                    }
+                }
+            }
+        }
+        if !legacy.is_empty() {
+            let mut logs = tokio::select! {
+                _ = sender.closed() => return false,
+                logs = discover_recent_in_impl(&legacy, now, since_secs, false) => logs,
+            };
+            dedupe_environment_sessions(&mut logs);
+            if !send_discovery_batches(AgentKind::OpenCode, &mut logs, batch_size, false, &sender)
+                .await
+            {
+                return false;
+            }
+        }
+        complete
+    }
+}
+
+/// A full page normally resumes in the same table. A live probe advances
+/// to the next table so a large header table cannot hide new messages.
+async fn probe_database(path: &Path, cutoff: i64) -> Result<Vec<SessionLog>, &'static str> {
+    let mut checkpoint: Option<Checkpoint> = None;
+    let mut logs = Vec::new();
+    let mut retried = false;
+    loop {
+        let page =
+            match read_database_page(path.to_owned(), cutoff, MAX_PAGE_ROWS, checkpoint.clone())
+                .await
+            {
+                Err("open" | "schema" | "snapshot" | "frontier" | "page" | "schema_version")
+                    if !retried =>
+                {
+                    retried = true;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+                result => result?,
+            };
+        logs.extend(page.logs);
+        let Some(mut next) = page.next else { break };
+        if next.after.take().is_some() {
+            next.table += 1;
+        }
+        if !next.upper[next.table..].iter().any(Option::is_some) {
+            break;
+        }
+        checkpoint = Some(next);
+    }
+    logs.sort_by_key(|log: &SessionLog| std::cmp::Reverse(log.updated_at));
+    dedupe_environment_sessions(&mut logs);
+    Ok(logs)
 }
 
 /// Read one page in a read-only snapshot. Abort if the caller stops waiting.
@@ -212,8 +333,7 @@ fn query(
     let mut statement =
         connection.prepare(&page_sql(connection, table, checkpoint.after.is_some()))?;
     let mut rows = statement.query(params![checkpoint.after.unwrap_or(upper), limit as i64])?;
-    let mut by_root = BTreeMap::<String, i64>::new();
-    let mut root_query = connection.prepare(&root_sql(connection, table.format, schema))?;
+    let mut by_owner = BTreeMap::<String, i64>::new();
     let mut count = 0;
     while let Some(row) = rows.next()? {
         budget.checkpoint()?;
@@ -231,13 +351,8 @@ fn query(
         if activity < cutoff.saturating_mul(1000) || updated <= 0 {
             continue;
         }
-        let Some((root, root_activity)) = resolve_root(&mut root_query, table.format, &id, budget)?
-        else {
-            continue;
-        };
-        let updated = updated.max(root_activity);
-        by_root
-            .entry(root)
+        by_owner
+            .entry(id)
             .and_modify(|value| *value = (*value).max(updated))
             .or_insert(updated);
     }
@@ -249,6 +364,26 @@ fn query(
         .iter()
         .any(Option::is_some)
         .then_some(checkpoint);
+    if by_owner.is_empty() {
+        return Ok(Page {
+            logs: Vec::new(),
+            next,
+        });
+    }
+    // All rows in this page share one snapshot. Resolve each owner only once.
+    let mut by_root = BTreeMap::<String, i64>::new();
+    let mut root_query = connection.prepare(&root_sql(connection, table.format, schema))?;
+    for (id, updated) in by_owner {
+        let Some((root, root_activity)) = resolve_root(&mut root_query, table.format, &id, budget)?
+        else {
+            continue;
+        };
+        let updated = updated.max(root_activity);
+        by_root
+            .entry(root)
+            .and_modify(|value| *value = (*value).max(updated))
+            .or_insert(updated);
+    }
     let logs = by_root
         .into_iter()
         .map(|(session_id, updated)| SessionLog {

@@ -7,6 +7,25 @@ use antiburn_local::pricing::ModelTokens;
 use super::*;
 
 #[test]
+fn notification_commands_that_can_create_webviews_are_async() {
+    // A synchronous command can deadlock WebView2 during cold window creation.
+    fn require_async<F: std::future::Future<Output = CommandResult<()>> + Send>(
+        _: impl FnOnce(tauri::AppHandle) -> F,
+    ) {
+    }
+    require_async(post_test_notification);
+    require_async(|app| {
+        antiburn_nudge::commands::nudge_action(
+            app,
+            "test-1".into(),
+            antiburn_nudge::NudgeKind::Test,
+            "settings".into(),
+            None,
+        )
+    });
+}
+
+#[test]
 fn hud_locking_commands_dispatch_to_blocking_workers() {
     let source = include_str!("../hud_commands.rs");
     for name in [

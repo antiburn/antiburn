@@ -31,7 +31,11 @@ export interface MainWindowHealthCheckRequest {
 
 export type MainWindowRendererStatus = "healthy" | "fallback" | "degraded"
 export type MainWindowRenderFailureKind =
-  "render_fallback" | "window_error" | "unhandled_rejection" | "responder_install_failed"
+  | "render_fallback"
+  | "session_detail"
+  | "window_error"
+  | "unhandled_rejection"
+  | "responder_install_failed"
 export type MainWindowRenderFailureCategory =
   | "type_error"
   | "reference_error"

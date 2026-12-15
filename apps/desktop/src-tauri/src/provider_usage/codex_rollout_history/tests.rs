@@ -491,6 +491,32 @@ fn defers_unavailable_and_incomplete_sources_while_importing_others() {
 }
 
 #[test]
+fn exhausted_budget_advances_one_file_and_stops_when_only_complete_files_remain() {
+    let directory = tempfile::tempdir().unwrap();
+    let account = "a".repeat(64);
+    let first = directory.path().join("first.jsonl");
+    let second = directory.path().join("second.jsonl");
+    fs::write(&first, "{}\n").unwrap();
+    fs::write(&second, "{}\n").unwrap();
+    let store = candidate_store(directory.path(), &first, "first", &account);
+    drop(candidate_store(
+        directory.path(),
+        &second,
+        "second",
+        &account,
+    ));
+
+    let batch = import_with_budget(&store, 1_800_000_001, Duration::ZERO).unwrap();
+    assert_eq!(batch.completed_sources, 1);
+    assert!(batch.continue_soon);
+    let batch = import_with_budget(&store, 1_800_000_002, Duration::ZERO).unwrap();
+    assert_eq!(batch.completed_sources, 1);
+    assert!(!batch.continue_soon);
+    let batch = import_with_budget(&store, 1_800_000_003, Duration::ZERO).unwrap();
+    assert!(!batch.continue_soon);
+}
+
+#[test]
 fn completed_sources_do_not_request_another_immediate_batch() {
     let candidate = RolloutCandidate {
         key: SessionKey::new("native", AGENT, "synthetic"),

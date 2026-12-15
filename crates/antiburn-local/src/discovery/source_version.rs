@@ -581,6 +581,56 @@ pub struct SourceStat {
 }
 
 impl SourceStat {
+    /// Identify an open OpenCode database for admission and subsequent reads.
+    /// Call this on a blocking worker. macOS can reassign device numbers at boot.
+    pub fn opencode_database_identity(file: &std::fs::File) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::MetadataExt;
+
+            let mut attributes = libc::attrlist {
+                bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+                reserved: 0,
+                commonattr: 0,
+                volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
+                dirattr: 0,
+                fileattr: 0,
+                forkattr: 0,
+            };
+            #[repr(C)]
+            struct Volume {
+                length: u32,
+                uuid: [u8; 16],
+            }
+            let mut volume = Volume {
+                length: 0,
+                uuid: [0; 16],
+            };
+            // SAFETY: The file owns the descriptor. The buffer holds the Darwin
+            // length field and the single requested fixed-size UUID.
+            let result = unsafe {
+                libc::fgetattrlist(
+                    file.as_raw_fd(),
+                    std::ptr::from_mut(&mut attributes).cast(),
+                    std::ptr::from_mut(&mut volume).cast(),
+                    size_of::<Volume>(),
+                    0,
+                )
+            };
+            if result == 0
+                && volume.length as usize == size_of::<Volume>()
+                && volume.uuid != [0; 16]
+            {
+                let uuid = uuid::Uuid::from_bytes(volume.uuid);
+                let inode = file.metadata().ok()?.ino();
+                return Some(format!("mac-volume:{uuid}:{inode}"));
+            }
+        }
+        // Some network filesystems do not supply a volume UUID.
+        Self::from_open_std_file(file)?.identity
+    }
+
     pub async fn from_open_file(file: &tokio::fs::File) -> Option<Self> {
         let metadata = file.metadata().await.ok()?;
         Some(Self::from_open_metadata(file, &metadata))
@@ -924,6 +974,26 @@ mod tests {
         assert!(first.changed_nanos.is_some());
         assert_eq!(first, first_again);
         assert_ne!(first.identity, second.identity);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn opencode_identity_tracks_the_open_volume_and_inode_across_replacement() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("opencode.db");
+        let original = std::fs::File::create(&path).unwrap();
+        let identity = SourceStat::opencode_database_identity(&original).unwrap();
+        assert!(identity.starts_with("mac-volume:"));
+        std::fs::rename(&path, directory.path().join("old.db")).unwrap();
+        let replacement = std::fs::File::create(path).unwrap();
+        assert_eq!(
+            SourceStat::opencode_database_identity(&original).unwrap(),
+            identity
+        );
+        assert_ne!(
+            SourceStat::opencode_database_identity(&replacement).unwrap(),
+            identity
+        );
     }
 
     fn descriptor(agent: AgentKind, source: SessionSource) -> SourceDescriptor {

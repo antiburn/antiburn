@@ -118,6 +118,7 @@ pub enum RendererStatus {
 #[serde(rename_all = "snake_case")]
 pub enum RenderFailureKind {
     RenderFallback,
+    SessionDetail,
     WindowError,
     UnhandledRejection,
     ResponderInstallFailed,

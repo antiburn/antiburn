@@ -32,6 +32,17 @@ const INVENTORY_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_ROOTS: usize = 512;
 const PAGE_SOURCES: usize = 8;
 const ACTIVE_TREE_SCANS: usize = 8;
+const SCAN_SLICE: Duration = Duration::from_millis(100);
+
+/// Pause between pages without dropping tree handles or restarting discovery.
+/// Cap the pause so a slow filesystem does not add a second long wait.
+async fn pace_discovery(started: &mut tokio::time::Instant) {
+    let elapsed = started.elapsed();
+    if elapsed >= SCAN_SLICE {
+        tokio::time::sleep(elapsed.min(Duration::from_secs(1))).await;
+        *started = tokio::time::Instant::now();
+    }
+}
 
 /// Root IDs bind the account to the provider's exact native store identity.
 /// Exclusions use the saved local paths.
@@ -184,7 +195,9 @@ pub(super) async fn scan_roots(
             .filter_map(|_| pending_trees.pop_front())
             .map(|root| (root, None)),
     );
+    let mut started = tokio::time::Instant::now();
     while let Some((root, state)) = ready.pop_front() {
+        pace_discovery(&mut started).await;
         if !current_account(app, account.generation) {
             return Err("The Cloud account changed.".into());
         }

@@ -359,7 +359,7 @@ macro_rules! attributed_turn_query {
                AND t.environment_key NOT LIKE 'ssh:%'
              GROUP BY t.environment_key, t.agent, t.session_id, t.model, t.speed
        ) g
-       JOIN session s
+       JOIN current_session s
          ON s.environment_key = g.environment_key
         AND s.agent = g.agent AND s.session_id = g.session_id
        LEFT JOIN session_analysis a
@@ -425,7 +425,7 @@ macro_rules! attributed_turn_bucket_query {
               ) t
              GROUP BY t.environment_key, t.agent, t.session_id, t.model, t.speed, bucket
        ) g
-       JOIN session s
+       JOIN current_session s
          ON s.environment_key = g.environment_key
         AND s.agent = g.agent AND s.session_id = g.session_id
        LEFT JOIN session_analysis a

@@ -57,6 +57,7 @@ const SOURCE_PAGES_PER_PASS: usize = 4;
 const EVALUATIONS: usize = 4;
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
 const WORKER_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const BACKGROUND_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 struct IdleQuery {
@@ -114,6 +115,8 @@ struct WorkerTurns {
     lifecycle: tokio::sync::broadcast::Receiver<crate::session_lifecycle::Sequenced>,
     idle_deadline: IdleQuery,
     idle_catch_up: IdleQuery,
+    next_background: tokio::time::Instant,
+    retry_delay: Duration,
 }
 
 impl WorkerTurns {
@@ -128,6 +131,8 @@ impl WorkerTurns {
             lifecycle,
             idle_deadline: IdleQuery::default(),
             idle_catch_up: IdleQuery::default(),
+            next_background: tokio::time::Instant::now(),
+            retry_delay: Duration::ZERO,
         }
     }
 
@@ -136,6 +141,18 @@ impl WorkerTurns {
             .failure
             .as_ref()
             .or(self.idle_catch_up.failure.as_ref())
+    }
+
+    /// Settings changes and shutdown can interrupt the delay. A completed
+    /// assessment does not reset it.
+    fn schedule_retry(&mut self) {
+        self.retry_delay = (self.retry_delay * 2).clamp(WORKER_POLL_INTERVAL, DISCOVERY_INTERVAL);
+        self.next_background = tokio::time::Instant::now() + self.retry_delay;
+    }
+
+    fn update_succeeded(&mut self) {
+        self.retry_delay = Duration::ZERO;
+        self.next_background = tokio::time::Instant::now() + BACKGROUND_INTERVAL;
     }
 
     async fn next(
@@ -157,20 +174,41 @@ impl WorkerTurns {
                     u64::try_from(deadline.saturating_sub(now_ms).max(1000)).unwrap_or(60_000),
                 )
             });
-        let discover = tokio::select! {
+        let background = async {
+            tokio::time::sleep_until(self.next_background).await;
+            tokio::select! {
+                biased;
+                () = state.evidence.notified() => Some(true),
+                event = self.lifecycle.recv() => match event {
+                    Ok(message) => Some(lifecycle_changes_projects(&message.event)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Some(true),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+                },
+                () = std::future::ready(()), if catch_up_more || !self.retry_delay.is_zero() => Some(false),
+                _ = self.poll.tick() => Some(false),
+                () = tokio::time::sleep(idle_delay) => Some(false),
+            }
+        };
+        let mut discover = tokio::select! {
+            biased;
             () = state.wake.notified() => true,
-            _ = self.poll.tick() => false,
-            () = tokio::time::sleep(idle_delay) => false,
-            () = tokio::task::yield_now(), if catch_up_more => false,
-            event = self.lifecycle.recv() => match event {
-                Ok(message) => lifecycle_changes_projects(&message.event),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => true,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return WorkerWake::Closed,
-            },
             settled = self.tasks.join_next(), if !self.tasks.is_empty() => {
                 return WorkerWake::Settled(settled);
             },
+            result = background => match result {
+                Some(discover) => discover,
+                None => return WorkerWake::Closed,
+            },
         };
+        // A burst can include a project change after an analysis update.
+        // Bound the drain so a busy producer cannot hold the worker here.
+        for _ in 0..self.lifecycle.len().min(1024) {
+            match self.lifecycle.try_recv() {
+                Ok(message) => discover |= lifecycle_changes_projects(&message.event),
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => discover = true,
+                Err(_) => break,
+            }
+        }
         let idle_requested = !state.stopping.load(Ordering::Acquire)
             && request_idle()
             && self
@@ -195,6 +233,7 @@ pub(crate) struct InstalledChecks {
     directories: Arc<directories::DirectoryInventory>,
     capabilities: RwLock<Option<execution::CapabilityState>>,
     wake: Notify,
+    evidence: Notify,
     completed: Notify,
     stopping: AtomicBool,
     credentials_restored: AtomicBool,
@@ -468,6 +507,13 @@ fn update_delivery_readiness<E>(
             ),
         Ordering::Release,
     );
+}
+
+/// Batch evidence publications without delaying explicit configuration changes.
+pub(crate) fn evidence_changed(app: &tauri::AppHandle) {
+    if let Some(state) = app.try_state::<InstalledChecks>() {
+        state.evidence.notify_one();
+    }
 }
 
 pub(crate) fn wake(app: &tauri::AppHandle) {
@@ -2520,8 +2566,10 @@ async fn run(app: &tauri::AppHandle) -> Result<()> {
                     last_discovery = Some(Instant::now());
                 }
                 previous_update_failure = None;
+                turns.update_succeeded();
             } else {
                 last_discovery = None;
+                turns.schedule_retry();
             }
             refresh_watcher(
                 app,
@@ -2537,6 +2585,8 @@ async fn run(app: &tauri::AppHandle) -> Result<()> {
             continue;
         }
         if !state.credentials_restored.load(Ordering::Acquire) {
+            catch_up_more = false;
+            turns.update_succeeded();
             continue;
         }
         if idle_requested {
@@ -2587,6 +2637,7 @@ async fn run(app: &tauri::AppHandle) -> Result<()> {
         ) {
             catch_up_more = false;
             last_discovery = None;
+            turns.schedule_retry();
             continue;
         }
         if reconciled {
@@ -2653,12 +2704,14 @@ async fn run(app: &tauri::AppHandle) -> Result<()> {
             }
             catch_up_more = false;
             last_discovery = None;
+            turns.schedule_retry();
             continue;
         }
         let result = result.map_err(|error| (diagnostics::RuntimeStage::SourceCatchUp, error));
         match result {
             Ok((changed, more)) => {
                 previous_update_failure = None;
+                turns.update_succeeded();
                 if changed {
                     let _ = app.emit(crate::commands::CHECKS_REPORT_CHANGED_EVENT, ());
                 }
@@ -2669,6 +2722,7 @@ async fn run(app: &tauri::AppHandle) -> Result<()> {
             }
             Err((stage, error)) => {
                 catch_up_more = false;
+                turns.schedule_retry();
                 if !reconciled {
                     last_discovery = None;
                 }

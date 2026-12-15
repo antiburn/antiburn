@@ -74,6 +74,18 @@ struct Request {
     args: serde_json::Value,
 }
 impl Request {
+    /// Frame changes read native window state while holding the frame lock.
+    /// Data and analytics requests can read SQLite and must stay on a worker.
+    fn changes_frame(&self) -> bool {
+        matches!(
+            self.command.as_str(),
+            "popover_peek_ready"
+                | "popover_peek_presented"
+                | "popover_peek_retarget_ready"
+                | "popover_peek_concealed"
+        )
+    }
+
     fn parse(body: &str, generation: u64) -> Option<Self> {
         if body.len() > 16_384 {
             return None;
@@ -147,7 +159,8 @@ define_class!(
                 };
                 let handler = state.handler;
                 let weak = state.owner.clone();
-                tauri::async_runtime::spawn_blocking(move || {
+                let changes_frame = request.changes_frame();
+                let dispatch = move || {
                     let Some(owner) = weak.upgrade() else {
                         return;
                     };
@@ -161,7 +174,17 @@ define_class!(
                     };
                     let _ = NativeWindow(owner)
                         .eval(format!("window.__ANTIBURN_NATIVE_DELIVER__?.({response})"));
-                });
+                };
+                if changes_frame {
+                    let app = owner.app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(error) = app.run_on_main_thread(dispatch) {
+                            tracing::warn!(%error, "failed to dispatch the preview frame request");
+                        }
+                    });
+                } else {
+                    tauri::async_runtime::spawn_blocking(dispatch);
+                }
             }
         }
     }
@@ -386,6 +409,24 @@ mod tests {
             assert!(asset_path(&format!("antiburn-anchored://localhost/{path}")).is_none());
         }
     }
+    #[test]
+    fn only_frame_requests_need_the_event_loop() {
+        for (command, changes_frame) in [
+            ("get_popover_peek_state", false),
+            ("get_popover_peek_data", false),
+            ("note_interaction", false),
+            ("popover_peek_ready", true),
+            ("popover_peek_presented", true),
+            ("popover_peek_retarget_ready", true),
+            ("popover_peek_concealed", true),
+        ] {
+            let body =
+                serde_json::json!({"id":1,"rendererGeneration":4,"command":command,"args":{}});
+            let request = Request::parse(&body.to_string(), 4).unwrap();
+            assert_eq!(request.changes_frame(), changes_frame, "{command}");
+        }
+    }
+
     #[test]
     fn requests_require_current_renderer_and_allowlisted_operations() {
         let body = |generation, command| {

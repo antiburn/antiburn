@@ -1526,6 +1526,30 @@ fn backlog_transitions_report_once_per_busy_stretch() {
     assert!(matches!(handle.note_backlog_idle(), Some((0, _, false))));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_report_burst_keeps_one_trailing_change_after_the_pool_stops() {
+    let changed = Arc::new(Notify::new());
+    let (sender, mut reports) = tokio::sync::mpsc::unbounded_channel();
+    let worker = Arc::clone(&changed);
+    let task = tokio::spawn(async move {
+        publish_report_changes(&worker, || sender.send(()).unwrap()).await;
+    });
+    changed.notify_one();
+    reports.recv().await.unwrap();
+    let start = tokio::time::Instant::now();
+    for _ in 0..10 {
+        changed.notify_one();
+    }
+    reports.recv().await.unwrap();
+    assert_eq!(start.elapsed(), REPORT_PROGRESS_INTERVAL);
+    assert!(
+        tokio::time::timeout(REPORT_PROGRESS_INTERVAL * 2, reports.recv())
+            .await
+            .is_err()
+    );
+    task.abort();
+}
+
 #[test]
 fn a_busy_pool_asks_for_a_report_refresh_at_most_once_per_interval() {
     let store = store();

@@ -51,7 +51,7 @@ function deferred<T>() {
 
 function setup(visibleInitially = true, overrides: Partial<BurnChecksControllerAdapter> = {}) {
   let visible: (value: boolean) => void = () => undefined
-  let changed: () => void = () => undefined
+  let changed: (change?: "summaryOnly" | null) => void = () => undefined
   let snoozesChanged: () => void = () => undefined
   const adapter: BurnChecksControllerAdapter = {
     getReport: vi.fn().mockResolvedValue(report(100)),
@@ -80,15 +80,86 @@ function setup(visibleInitially = true, overrides: Partial<BurnChecksControllerA
     session,
     stop,
     setVisible: (value: boolean) => visible(value),
-    changed: () => changed(),
+    changed: (change?: "summaryOnly" | null) => changed(change),
     snoozesChanged: () => snoozesChanged(),
   }
 }
 
 const sessions: BurnChecksController[] = []
-afterEach(() => sessions.splice(0).forEach((session) => session.dispose()))
+afterEach(() => {
+  sessions.splice(0).forEach((session) => session.dispose())
+  vi.useRealTimers()
+})
 
 describe("BurnChecksController", () => {
+  it("batches progress after a slow read and lets an explicit refresh take priority", async () => {
+    vi.useFakeTimers()
+    const first = deferred<ChecksReportPayload>()
+    const { adapter, session, changed, setVisible } = setup(true, {
+      getReport: vi.fn().mockResolvedValue(report(200)).mockReturnValueOnce(first.promise),
+    })
+    sessions.push(session)
+    await vi.advanceTimersByTimeAsync(0)
+    changed("summaryOnly")
+    await vi.advanceTimersByTimeAsync(10_000)
+    first.resolve(report(100))
+    await vi.advanceTimersByTimeAsync(1_000)
+    changed("summaryOnly")
+    expect(adapter.getReport).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(adapter.getReport).toHaveBeenCalledTimes(2)
+    changed("summaryOnly")
+    session.refresh()
+    expect(adapter.getReport).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(adapter.getReport).toHaveBeenCalledTimes(3)
+    changed("summaryOnly")
+    setVisible(false)
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(adapter.getReport).toHaveBeenCalledTimes(3)
+    setVisible(true)
+    expect(adapter.getReport).toHaveBeenCalledTimes(4)
+  })
+
+  it("backs off repeated failed invalidations without postponing the last change", async () => {
+    vi.useFakeTimers()
+    const { adapter, session, changed } = setup(true, {
+      getReport: vi.fn().mockRejectedValue(new Error("busy")),
+    })
+    sessions.push(session)
+    await vi.advanceTimersByTimeAsync(0)
+    changed("summaryOnly")
+    changed()
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(adapter.getReport).toHaveBeenCalledTimes(2)
+    changed()
+    await vi.advanceTimersByTimeAsync(3_000)
+    changed()
+    expect(adapter.getReport).toHaveBeenCalledTimes(2)
+    vi.mocked(adapter.getReport).mockResolvedValue(report(300))
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(session.getSnapshot().error).toBe(false)
+    expect(adapter.getReport).toHaveBeenCalledTimes(3)
+  })
+
+  it("promotes pending progress to a full read and keeps changes after that read", async () => {
+    vi.useFakeTimers()
+    const { adapter, session, changed } = setup()
+    sessions.push(session)
+    await vi.advanceTimersByTimeAsync(0)
+    changed("summaryOnly")
+    changed()
+    expect(adapter.getReport).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(0)
+    changed()
+    changed("summaryOnly")
+    expect(adapter.getReport).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(250)
+    expect(adapter.getReport).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(adapter.getReport).toHaveBeenCalledTimes(3)
+  })
+
   it("retains successful data throughout event refreshes and replaces it with an empty result", async () => {
     const { adapter, session, changed } = setup()
     sessions.push(session)

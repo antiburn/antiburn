@@ -1144,7 +1144,7 @@ fn current_sessions(
                      WHERE c.check_id = ?8 AND c.activation_scope_key = ?9 AND c.generation = ?10
                        AND c.session_key_json = json_array(s.environment_key, s.agent, s.session_id)
                        AND c.state IN ('pending', 'claimed', 'dispatching', 'answered')))
-           FROM session s LEFT JOIN session_evidence e USING(environment_key, agent, session_id)
+           FROM current_session s LEFT JOIN session_evidence e USING(environment_key, agent, session_id)
            WHERE s.environment_key = ?1 AND s.cwd = ?2
              AND COALESCE(s.updated_at_epoch, s.started_at_epoch) >= ?3
              AND COALESCE(s.updated_at_epoch, s.started_at_epoch) < ?4
@@ -1264,7 +1264,7 @@ fn current_branches(
                      WHERE attempt.candidate_id = latest_candidate.candidate_id
                        AND attempt.decision_name <> '' ORDER BY attempt.rowid DESC LIMIT 1)
          FROM ranked c
-         JOIN session s ON s.environment_key = json_extract(c.session_key_json, '$[0]')
+         JOIN current_session s ON s.environment_key = json_extract(c.session_key_json, '$[0]')
            AND s.agent = json_extract(c.session_key_json, '$[1]')
            AND s.session_id = json_extract(c.session_key_json, '$[2]')
           LEFT JOIN session_evidence e USING(environment_key, agent, session_id)

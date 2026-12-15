@@ -1,4 +1,4 @@
-import { activityDayAge, isWithinActivityDays } from "./activityWindow"
+import { activityDayAge } from "./activityWindow"
 
 /**
  * The ordering and grouping half of an activity list, as pure functions over
@@ -58,26 +58,20 @@ export function groupActivityByDay<T extends ActivityFeedItem>(
   items: readonly T[],
   { days, now = new Date() }: { days: number; now?: Date },
 ): ActivityDayGroup<T>[] {
-  const inRange = items.filter(
-    (item) => item.isActive || isWithinActivityDays(item.at, days, now),
-  )
-
-  const groups: ActivityDayGroup<T>[] = []
-
-  const activeItems = inRange.filter((item) => item.isActive)
-  if (activeItems.length > 0) {
-    groups.push({ label: "Active", items: newestFirst(activeItems) })
+  const byAge = new Map<number, T[]>()
+  for (const item of items) {
+    const age = item.isActive ? -1 : activityDayAge(item.at, now)
+    if (age === null || (!item.isActive && age >= days)) continue
+    const group = byAge.get(age)
+    if (group) group.push(item)
+    else byAge.set(age, [item])
   }
-
-  for (let age = 0; age < days; age += 1) {
-    const dayItems = inRange.filter(
-      (item) => !item.isActive && activityDayAge(item.at, now) === age,
-    )
-    if (dayItems.length === 0) continue
-    groups.push({ label: activityDayLabel(age), items: newestFirst(dayItems) })
-  }
-
-  return groups
+  return [...byAge]
+    .sort(([left], [right]) => left - right)
+    .map(([age, dayItems]) => ({
+      label: age === -1 ? "Active" : activityDayLabel(age),
+      items: newestFirst(dayItems),
+    }))
 }
 
 /** How many items the grouped list will actually render. */

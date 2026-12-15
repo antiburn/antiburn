@@ -167,8 +167,8 @@ describe("SessionStatusBar", () => {
 
   it("keeps prior findings without stale passes in the verdict or tooltip", async () => {
     render(<SessionStatusBar checks={CHECKS} evidenceState="stale" />)
-    const verdict = screen.getByLabelText(/Refreshing/)
-    expect(verdict).toHaveTextContent("1 failed · Refreshing")
+    const verdict = screen.getByLabelText(/Evidence incomplete/)
+    expect(verdict).toHaveTextContent("1 failed · 5 not assessed")
     expect(verdict).not.toHaveAccessibleName(/passed/i)
     fireEvent.focus(verdict)
     expect(await screen.findByText("Failed · 1")).toBeVisible()

@@ -388,6 +388,9 @@ fn recent_sessions_sql(origin_filter: &str, exclusion_filter: &str, continuation
     format!(
         "{SESSION_SELECT_SQL}
           WHERE COALESCE(updated_at_epoch, 0) >= :since_epoch{origin_filter}{exclusion_filter}{continuation}
+            AND (s.environment_key <> 'native' OR s.agent <> 'opencode' OR NOT EXISTS (
+                SELECT 1 FROM opencode_database_alias a
+                 WHERE a.session_id = s.session_id AND a.session_id <> a.canonical_id))
           ORDER BY COALESCE(updated_at_epoch, 0) DESC, session_id DESC, environment_key DESC, agent DESC
           LIMIT :limit"
     )
@@ -399,7 +402,7 @@ fn recent_sessions_sql(origin_filter: &str, exclusion_filter: &str, continuation
 const SESSIONS_ACTIVE_PAGE_FIRST_SQL: &str =
     "SELECT environment_key, agent, session_id, incarnation,
             COALESCE(updated_at_epoch, 0)
-       FROM session
+       FROM current_session
       WHERE COALESCE(updated_at_epoch, 0) >= ?1
       ORDER BY COALESCE(updated_at_epoch, 0) DESC, session_id DESC,
                environment_key DESC, agent DESC
@@ -418,7 +421,7 @@ const SESSIONS_ACTIVE_PAGE_FIRST_SQL: &str =
 const SESSIONS_ACTIVE_PAGE_NEXT_SQL: &str =
     "SELECT environment_key, agent, session_id, incarnation,
             COALESCE(updated_at_epoch, 0)
-       FROM session
+       FROM current_session
       WHERE COALESCE(updated_at_epoch, 0) >= ?1
         AND COALESCE(updated_at_epoch, 0) <= ?3
         AND (COALESCE(updated_at_epoch, 0) < ?3
@@ -667,6 +670,10 @@ impl Store {
             state_dir,
         };
         store.migrate()?;
+        #[cfg(any(target_os = "macos", test))]
+        store
+            .lock()
+            .execute_batch(include_str!("selected_source/retention.sql"))?;
         store.load_onboarding_progress()?;
         store.lock().execute(
             "WITH legacy AS (
@@ -828,7 +835,7 @@ impl Store {
     pub fn session_count(&self) -> Result<u32> {
         let connection = self.lock();
         let count: i64 =
-            connection.query_row("SELECT COUNT(*) FROM session", [], |row| row.get(0))?;
+            connection.query_row("SELECT COUNT(*) FROM current_session", [], |row| row.get(0))?;
         Ok(count.max(0) as u32)
     }
 
@@ -1657,7 +1664,7 @@ impl Store {
     ) -> Result<u64> {
         let excluded = serde_json::to_string(excluded_agents.slugs())?;
         Ok(self.lock().query_row(
-            "SELECT COUNT(*) FROM session
+            "SELECT COUNT(*) FROM current_session
              WHERE COALESCE(updated_at_epoch, 0) BETWEEN ?1 AND ?2
                AND agent NOT IN (SELECT value FROM json_each(?3))",
             params![since_epoch, through_epoch, excluded],
@@ -1674,6 +1681,18 @@ impl Store {
     ) -> Result<()> {
         let connection = self.lock();
         connection.execute_batch(include_str!("activity_changes.sql"))?;
+        connection.execute_batch(
+            "CREATE TEMP TRIGGER IF NOT EXISTS activity_opencode_alias
+               AFTER INSERT ON main.opencode_database_alias
+               WHEN NEW.session_id <> NEW.canonical_id
+             BEGIN
+               UPDATE activity_stream_changes SET newest_epoch = max(newest_epoch, coalesce((
+                 SELECT updated_at_epoch FROM main.session
+                  WHERE environment_key = 'native' AND agent = 'opencode'
+                    AND session_id = NEW.session_id), 0))
+                WHERE 'opencode' NOT IN (SELECT value FROM json_each(excluded));
+             END;",
+        )?;
         connection.execute(
             "INSERT OR REPLACE INTO activity_stream_changes VALUES (?1, ?2, -1)",
             params![staged, serde_json::to_string(excluded.slugs())?],
@@ -1739,7 +1758,7 @@ impl Store {
     ) -> Result<bool> {
         let connection = self.lock();
         let mut statement = connection.prepare(
-            "SELECT DISTINCT agent FROM session
+            "SELECT DISTINCT agent FROM current_session
              WHERE COALESCE(updated_at_epoch, 0) BETWEEN ?1 AND ?2 AND incarnation > ?3",
         )?;
         let mut rows = statement.query(params![oldest_epoch, newest_epoch, after_sequence])?;
@@ -1919,7 +1938,7 @@ impl Store {
             "SELECT COALESCE(e.status IN ('failed', 'unsupported')
                              OR ({current_ready}), 0),
                     CASE WHEN {current_ready} THEN e.evidence_json END
-               FROM session s
+               FROM current_session s
                LEFT JOIN session_evidence e
                  ON e.environment_key = s.environment_key
                 AND e.agent = s.agent
@@ -2048,7 +2067,7 @@ impl Store {
         let connection = self.lock();
         let mut statement = connection.prepare(
             "SELECT session_id
-               FROM session
+               FROM current_session
               WHERE environment_key = 'native' AND agent = ?1
               ORDER BY session_id",
         )?;
@@ -2433,7 +2452,7 @@ impl Store {
         let enroll_sql = format!(
             "INSERT INTO session_evidence (environment_key, agent, session_id)
                  SELECT session.environment_key, session.agent, session.session_id
-                   FROM session
+                   FROM current_session AS session
                   WHERE session.agent IN ({agent_placeholders})
                     AND NOT EXISTS (
                         SELECT 1 FROM session_evidence
@@ -2469,7 +2488,7 @@ impl Store {
                     OR evidence.retry_count <> 0
                 )
                 AND EXISTS (
-                    SELECT 1 FROM session
+                    SELECT 1 FROM current_session AS session
                      WHERE session.environment_key = evidence.environment_key
                        AND session.agent = evidence.agent
                        AND session.session_id = evidence.session_id
@@ -2577,6 +2596,8 @@ impl Store {
         tx.execute("DELETE FROM opencode_v2_capture", [])?;
         tx.execute("DELETE FROM opencode_v2_selection", [])?;
         tx.execute("DELETE FROM opencode_legacy_database_key", [])?;
+        tx.execute("DELETE FROM opencode_database_alias", [])?;
+        tx.execute("DELETE FROM opencode_retained_identity", [])?;
         // Clear bindings even when this build cannot create Cloud tables.
         let has_cloud_bindings: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema
@@ -2856,7 +2877,7 @@ impl Store {
                 AND evidence.agent = ?2 AND evidence.session_id = ?3
                 AND evidence.status = 'processing' AND evidence.claim_fence = ?13
                 AND EXISTS (
-                    SELECT 1 FROM session
+                    SELECT 1 FROM current_session AS session
                      WHERE session.environment_key = evidence.environment_key
                        AND session.agent = evidence.agent
                         AND session.session_id = evidence.session_id
@@ -3210,16 +3231,33 @@ impl Store {
                 &cursor,
                 key.provider_session_id(),
             );
-            // A legacy parent may have a scoped child. Match the admitted
-            // database before using any scoped ID as a provider row key.
-            relations.retain(|relation| {
+            // A parent and its child can use different generations of keys.
+            // Check both raw and scoped child IDs against the parent's database.
+            let mut matched = Vec::with_capacity(relations.len());
+            for relation in relations {
                 let id = key.provider_id_for(&relation.related_id);
-                relation.kind != RelationKind::Subagent
-                    || id == relation.related_id
-                    || binding.as_ref().is_some_and(|binding| {
-                        binding.session_key(id).session_id == relation.related_id
-                    })
-            });
+                if relation.kind == RelationKind::Subagent {
+                    let Some(binding) = binding.as_ref() else {
+                        if id == relation.related_id
+                            && key.provider_session_id() == key.session_id
+                            && !cursor.starts_with(selected_source::OPENCODE_DATABASE_CURSOR_PREFIX)
+                        {
+                            matched.push(relation);
+                        }
+                        continue;
+                    };
+                    let canonical = selected_source::opencode_database_session_key_in(
+                        &connection,
+                        binding,
+                        id,
+                    )?;
+                    if canonical.session_id != relation.related_id {
+                        continue;
+                    }
+                }
+                matched.push(relation);
+            }
+            relations = matched;
         }
         Ok(Some(PublishedReplay {
             rows,
@@ -3521,7 +3559,7 @@ impl Store {
                            AND spa.agent = s.agent
                            AND spa.session_id = s.session_id
                     ), '[]')
-               FROM session s
+               FROM current_session s
                LEFT JOIN session_analysis a
                  ON a.environment_key = s.environment_key
                 AND a.agent = s.agent

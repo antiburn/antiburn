@@ -97,7 +97,7 @@ pub fn spawn_disk_monitor(app: AppHandle) -> tauri::async_runtime::JoinHandle<()
             // A shown or deliberately-consumed edge is marked. A suppressed one
             // is left pending and retried on the next poll.
             if trigger.should_nudge(free_gb, threshold_gb)
-                && nudge_low_disk(&app, free_gb, threshold_gb)
+                && nudge_low_disk(&app, free_gb, threshold_gb).await
             {
                 let now_ms = now_ms();
                 trigger.mark_fired(now_ms);
@@ -244,8 +244,19 @@ impl LowDiskTrigger {
 /// decision lives in [`crate::notifications`] rather than here. A `false` means
 /// the edge is still pending and the next poll — a minute later, on a disk just
 /// as full — should try again.
-fn nudge_low_disk(app: &AppHandle, free_gb: u64, threshold_gb: u32) -> bool {
-    crate::notifications::note_disk_space_low(app, free_gb, threshold_gb)
+async fn nudge_low_disk(app: &AppHandle, free_gb: u64, threshold_gb: u32) -> bool {
+    let app = app.clone();
+    match spawn_blocking(move || {
+        crate::notifications::note_disk_space_low(&app, free_gb, threshold_gb)
+    })
+    .await
+    {
+        Ok(consumed) => consumed,
+        Err(error) => {
+            tracing::warn!(event = "disk_warning_notification_failed", %error);
+            false
+        }
+    }
 }
 
 /// Free space on the startup volume, in bytes.

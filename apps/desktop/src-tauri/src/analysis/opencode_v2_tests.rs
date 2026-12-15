@@ -101,10 +101,7 @@ fn database() -> (tempfile::TempDir, std::path::PathBuf) {
 
 fn parent_cursor(path: &std::path::Path, revision: &str) -> String {
     let file = std::fs::File::open(path).unwrap();
-    let identity = SourceStat::from_open_std_file(&file)
-        .unwrap()
-        .identity
-        .unwrap();
+    let identity = SourceStat::opencode_database_identity(&file).unwrap();
     format!(
         "{OPENCODE_DATABASE_CURSOR_PREFIX}{}",
         serde_json::json!([path, "ses_parent", identity, revision])

@@ -17,7 +17,8 @@ fn projections_do_not_return_individually_small_fields_from_an_oversized_row() {
             "session_v2",
             &["directory", "title", "metadata"],
             limit,
-        );
+        )
+        .unwrap();
         let values = connection
             .query_row(
                 &format!("SELECT {selected}, {size} FROM session_v2"),

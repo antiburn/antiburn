@@ -1,4 +1,4 @@
-import { useCallback, useState, useSyncExternalStore } from "react"
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react"
 
 import type { SessionListEntry } from "../components/session/SessionList"
 import { onCheckAvailabilityChanged } from "./checkAvailability"
@@ -96,7 +96,7 @@ function createSessionHygieneStore() {
     sequence: number,
     retained: ReadonlyMap<string, LocalSessionIdentity>,
   ) {
-    const next = new Map(snapshot)
+    let next: Map<string, SessionHygienePayload> | undefined
     batch.forEach((session, index) => {
       const key = identityKey(session)
       if (!retained.has(key)) return
@@ -105,8 +105,22 @@ function createSessionHygieneStore() {
       if (sequence <= (publishedReads.get(key) ?? 0)) return
       publishedReads.set(key, sequence)
       // Only the backend can confirm that a previous result still applies.
-      next.set(key, payload ?? FAILED_HYGIENE_READ)
+      const result = payload ?? FAILED_HYGIENE_READ
+      const previous = snapshot.get(key)
+      if (previous === result) return
+      // Keep transport failures distinct. A later subscription retries those reads.
+      if (
+        previous &&
+        previous !== FAILED_HYGIENE_READ &&
+        result !== FAILED_HYGIENE_READ &&
+        previous.evidenceState === result.evidenceState &&
+        JSON.stringify(previous) === JSON.stringify(result)
+      )
+        return
+      next ??= new Map(snapshot)
+      next.set(key, result)
     })
+    if (!next) return
     snapshot = next
     notifyLatest?.()
   }
@@ -215,19 +229,23 @@ function createSessionHygieneStore() {
 export function useSessionHygieneResource(
   requestedSessions: readonly LocalSessionIdentity[],
 ): SessionHygieneResource {
-  const requestKey = JSON.stringify([
-    ...new Map(
-      requestedSessions.map((session) => [
-        identityKey(session),
-        [
-          session.agent,
-          session.sessionId,
-          session.wslDistro ?? null,
-          session.remoteHostId ?? null,
-        ] satisfies IdentityTuple,
+  const requestKey = useMemo(
+    () =>
+      JSON.stringify([
+        ...new Map(
+          requestedSessions.map((session) => [
+            identityKey(session),
+            [
+              session.agent,
+              session.sessionId,
+              session.wslDistro ?? null,
+              session.remoteHostId ?? null,
+            ] satisfies IdentityTuple,
+          ]),
+        ).values(),
       ]),
-    ).values(),
-  ])
+    [requestedSessions],
+  )
   const [store] = useState(createSessionHygieneStore)
   const subscribe = useCallback(
     (notify: () => void) => store.subscribe(requestKey, notify),

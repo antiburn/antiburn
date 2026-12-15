@@ -9,7 +9,7 @@ use antiburn_local::discovery::agents::opencode::{
 use antiburn_local::discovery::source_version::SourceStat;
 
 // A permit stays with the blocking work even if its async owner stops.
-static HASH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+static HASH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 struct HashCancellation(Arc<AtomicBool>);
 
@@ -78,7 +78,7 @@ pub(super) fn admission_revision_blocking(log: &SessionLog) -> Option<String> {
         return None;
     };
     let file = std::fs::File::open(db_path).ok()?;
-    let identity = SourceStat::from_open_std_file(&file)?.identity?;
+    let identity = SourceStat::opencode_database_identity(&file)?;
     let connection = rusqlite::Connection::open_with_flags(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -93,7 +93,10 @@ pub(super) fn admission_revision_blocking(log: &SessionLog) -> Option<String> {
     Some(revision_value(db_path, session_id, Some(identity), scope))
 }
 
+/// Return a hash for the requested snapshot. The owner must check the current
+/// revision on the blocking worker immediately before it publishes the hash.
 pub(super) async fn strict_fingerprint(log: &SessionLog, revision: &str) -> Option<String> {
+    let permit = HASH_SLOTS.acquire().await.ok()?;
     if admission_revision(log).await.as_deref() != Some(revision) {
         return None;
     }
@@ -107,7 +110,6 @@ pub(super) async fn strict_fingerprint(log: &SessionLog, revision: &str) -> Opti
     };
     let path = db_path.clone();
     let session = session_id.clone();
-    let permit = HASH_SLOTS.acquire().await.ok()?;
     let cancellation = HashCancellation(Arc::new(AtomicBool::new(false)));
     let cancelled = cancellation.0.clone();
     let started = Instant::now();
@@ -118,7 +120,7 @@ pub(super) async fn strict_fingerprint(log: &SessionLog, revision: &str) -> Opti
     let snapshot = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let file = std::fs::File::open(&path).ok()?;
-        let identity = SourceStat::from_open_std_file(&file)?.identity?;
+        let identity = SourceStat::opencode_database_identity(&file)?;
         let (scope, (hash, rows)) =
             db_session_fingerprint_snapshot_with_identity(&path, &session, &identity, &|| {
                 cancelled.load(Ordering::Acquire)
@@ -131,16 +133,18 @@ pub(super) async fn strict_fingerprint(log: &SessionLog, revision: &str) -> Opti
     .await
     .ok()
     .flatten();
-    let unchanged = admission_revision(log).await.as_deref() == Some(revision);
+    let snapshot_matches = snapshot
+        .as_ref()
+        .is_some_and(|(scope, _)| scope == revision);
     ::tracing::debug!(
         event = "scan_strict_fingerprint_finished",
         agent = log.agent_type.slug(),
         elapsed_ms = started.elapsed().as_millis() as u64,
-        unchanged,
+        snapshot_matches,
         available = snapshot.is_some()
     );
-    let (snapshot_revision, fingerprint) = snapshot?;
-    (unchanged && snapshot_revision == revision).then_some(fingerprint)
+    let (_, fingerprint) = snapshot?;
+    snapshot_matches.then_some(fingerprint)
 }
 
 /// Check for a deleted provider row immediately before the owner updates its retry state.

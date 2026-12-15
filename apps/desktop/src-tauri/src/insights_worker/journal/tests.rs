@@ -183,10 +183,7 @@ fn record_with_database_binding(fixture: &SyntheticJournal, revision: &str) -> S
     let mut record = fixture.record("/synthetic");
     let path = fixture.path.canonicalize().unwrap();
     let file = std::fs::File::open(&path).unwrap();
-    let identity = SourceStat::from_open_std_file(&file)
-        .unwrap()
-        .identity
-        .unwrap();
+    let identity = SourceStat::opencode_database_identity(&file).unwrap();
     record.source_fingerprint = None;
     record.updated_at_epoch = Some(100);
     record.activity_cursor = format!(

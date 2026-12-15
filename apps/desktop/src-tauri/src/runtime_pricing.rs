@@ -133,7 +133,7 @@ pub struct PricingState {
 }
 
 impl PricingState {
-    /// Load the last valid snapshot before background work starts.
+    /// Read and validate the pricing cache on the startup worker before scans start.
     pub fn load(data_dir: &Path) -> Self {
         let state = Self {
             cache_path: data_dir.join(CACHE_FILE),

@@ -121,7 +121,7 @@ interface SessionDetailSubject {
 }
 
 export interface SessionDetailPresentationProps {
-  /** The analysis to render; null while loading or after a failure. */
+  /** The last saved analysis for this session, if available. */
   summary: ActiveSessionsSummary | null
   /** Whether the analysis is still being produced. */
   loading: boolean
@@ -129,8 +129,7 @@ export interface SessionDetailPresentationProps {
   hygiene: SessionHygienePayload
   /** Whether a newer analysis is on its way while `summary` stays on screen. */
   refreshing?: boolean
-  refreshFailed?: boolean
-  /** Whether producing it failed. */
+  /** Show a read error only if the session has no saved analysis. */
   error: boolean
   /** The session this view describes. */
   session: SessionDetailSubject
@@ -723,8 +722,7 @@ export function SessionDetailPresentation({
   loading,
   hygiene,
   refreshing = false,
-  refreshFailed = false,
-  error,
+  error: loadFailed,
   session,
   supportsAnalysis,
   analysisPending,
@@ -825,6 +823,7 @@ export function SessionDetailPresentation({
   const ready = !loading && !showSkeleton
 
   const empty = !summary || isEmptySummary(summary)
+  const error = loadFailed && empty
   const showEmptyState = ready && !error && empty
 
   const costSubagentCount = subagentCount || (costSplit?.subagentCount ?? 0)
@@ -937,7 +936,7 @@ export function SessionDetailPresentation({
         session.remoteHostId,
       )}
       relations={relations}
-      refreshing={refreshing}
+      refreshing={refreshing && !loadFailed && !empty}
       onOpenRelatedSession={onOpenRelatedSession}
       onDetailAction={onDetailAction}
       onRevealSource={onRevealSource}
@@ -1122,11 +1121,6 @@ export function SessionDetailPresentation({
       </div>
 
       <div key={sessionIdentityKey(session)} className="relative flex min-h-0 flex-1 flex-col">
-        {ready && !error && refreshFailed && (
-          <p role="status" className="type-callout text-system-orange px-10 py-3">
-            Refresh failed. Showing the last saved analysis.
-          </p>
-        )}
         {(showSkeleton || (ready && (error || empty))) && (
           <div className="min-h-0 flex-1 overflow-y-auto py-3">
             {showSkeleton && <SessionDetailSkeleton />}

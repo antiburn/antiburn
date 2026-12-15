@@ -10,7 +10,8 @@
 //! from setup or Settings. Setup can start live usage before it finishes.
 
 use std::future;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -67,8 +68,14 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
             let batch = tokio::select! {
                 _ = interval.tick() => {
                     rollout_due = None;
-                    let app = app.clone();
-                    blocking::run(move |blocking| run_pass(&app, blocking)).await
+                    let worker = app.clone();
+                    let batch = blocking::run(move |blocking| run_pass(&worker, blocking)).await;
+                    if batch.is_some() && app.try_state::<Store>()
+                        .is_some_and(|store| store.settings_snapshot().live_usage_active())
+                    {
+                        refresh_automatically(app.clone(), BACKGROUND_MAX_AGE).await;
+                    }
+                    batch
                 }
                 _ = wait_for_rollout_continuation(rollout_due) => {
                     rollout_due = None;
@@ -172,7 +179,8 @@ mod blocking {
 pub struct LiveUsage {
     pub sources: Vec<Box<dyn provider_usage::live::LiveUsageSource>>,
     ledger: std::sync::Mutex<provider_usage::live::MilestoneLedger>,
-    summarizing: std::sync::Mutex<()>,
+    automatic: Arc<tokio::sync::Mutex<()>>,
+    summarizing: std::sync::Mutex<Option<CompletedRefresh>>,
     snapshot: std::sync::Mutex<LiveUsageSummary>,
     last_detection: std::sync::Mutex<provider_usage::live::DetectionMap>,
     utc_offset_minutes: std::sync::Mutex<i32>,
@@ -183,6 +191,7 @@ impl LiveUsage {
         LiveUsage {
             sources: provider_usage::live::sources::registered(),
             ledger: std::sync::Mutex::default(),
+            automatic: Arc::default(),
             summarizing: std::sync::Mutex::default(),
             snapshot: std::sync::Mutex::default(),
             last_detection: std::sync::Mutex::default(),
@@ -274,21 +283,6 @@ impl LiveUsage {
             store.set_internal_value(UTC_OFFSET_KEY, &value.to_string());
         }
     }
-
-    /// Hold this for one whole summarization, and no two can overlap.
-    ///
-    /// The old synchronous command guaranteed only one pass ran at a time
-    /// because it ran on the IPC thread. Now that the refresh command hands
-    /// its work to a blocking thread, two passes can run at once — the
-    /// popover and Settings → Usage each ask on their own schedule — and an
-    /// interleaved pass would ask a provider for the same reading twice.
-    /// This restores the one-pass-at-a-time guarantee explicitly, and spares
-    /// the providers a second identical request while it is at it.
-    pub fn summarizing(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.summarizing
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 }
 
 impl Default for LiveUsage {
@@ -306,12 +300,6 @@ fn run_pass(app: &AppHandle, _blocking: blocking::Thread) -> RolloutImportBatch 
     // provider network collection, and after the rollout import so a
     // freshly imported reading can seed a sample the same pass it lands.
     learn_limit_factors(app, store.inner());
-    // Read fresh each pass, and default to not acting: an unreadable
-    // preference is not permission (same rule as every notifier).
-    let Ok(settings) = store.settings() else {
-        return batch;
-    };
-    background_pass(app, &settings);
     batch
 }
 
@@ -405,11 +393,20 @@ fn run_rollout_import_inner(app: &AppHandle) -> RolloutImportBatch {
     }
 }
 
-fn background_pass(app: &AppHandle, settings: &crate::store::AppSettings) {
-    if !settings.live_usage_active() {
+/// Admit one automatic job to the blocking pool. Take the shared collection
+/// lock only inside the worker, since foreground workers can wait for it.
+async fn refresh_automatically(app: AppHandle, max_age: Duration) {
+    let requested = Instant::now();
+    let Some(live) = app.try_state::<LiveUsage>() else {
         return;
-    }
-    let _ = refresh_publish_and_evaluate(app, BACKGROUND_MAX_AGE, None);
+    };
+    let permit = live.automatic.clone().lock_owned().await;
+    blocking::run(move |_| {
+        let _permit = permit;
+        let live = app.state::<LiveUsage>();
+        collect_and_publish(&app, &live, requested, max_age, None);
+    })
+    .await;
 }
 
 /// How stale a reading a preference repaint accepts.
@@ -428,17 +425,13 @@ const REPAINT_MAX_AGE: Duration = Duration::from_secs(86_400);
 /// webview keep the previous figures until the next collection. This repaints
 /// them at once instead.
 ///
-/// The caller is the settings transition, which runs on the main thread. A
-/// pass takes the summarize lock, and a collection already in flight can hold
-/// that lock across a provider request, so calling the pass here would stall
-/// the whole interface for the length of that request. Hop to a blocking
-/// thread, where every other pass already runs. The repaint is fire-and-forget
-/// because the transition has nothing to report and nothing to wait for.
+/// The settings transition runs on the main thread. Queue the repaint there
+/// and read the latest preferences after any active collection finishes.
 pub(crate) fn republish_after_settings_change(app: &AppHandle) {
-    let app = app.clone();
-    drop(tauri::async_runtime::spawn_blocking(move || {
-        let _ = refresh_publish_and_evaluate(&app, REPAINT_MAX_AGE, None);
-    }));
+    drop(tauri::async_runtime::spawn(refresh_automatically(
+        app.clone(),
+        REPAINT_MAX_AGE,
+    )));
 }
 
 /// Keep the previous reading of a provider whose check failed for a reason
@@ -481,7 +474,31 @@ fn carry_forward_readings(summary: &mut LiveUsageSummary, previous: &LiveUsageSu
     }
 }
 
-/// Collect, publish, and evaluate one live-usage reading.
+/// Only concurrent requests can share a publication. A repaint can accept
+/// older readings than a foreground poll, but cannot satisfy that poll.
+struct CompletedRefresh {
+    finished: Instant,
+    max_age: Duration,
+    offset: i32,
+    settings: crate::store::AppSettings,
+}
+
+impl CompletedRefresh {
+    fn covers(
+        &self,
+        requested: Instant,
+        max_age: Duration,
+        offset: i32,
+        settings: &crate::store::AppSettings,
+    ) -> bool {
+        self.finished >= requested
+            && self.max_age <= max_age
+            && self.offset == offset
+            && &self.settings == settings
+    }
+}
+
+/// Collect, publish, and evaluate one live-usage reading on a blocking thread.
 ///
 /// Every app-level refresh uses this path. This keeps milestone evaluation at
 /// the collection boundary, including when the visible popover finds a crossing
@@ -498,13 +515,43 @@ pub(crate) fn refresh_publish_and_evaluate(
             ..LiveUsageSummary::default()
         };
     };
-    let _summarizing = live.summarizing();
+    collect_and_publish(app, &live, Instant::now(), max_age, utc_offset_minutes)
+}
+
+/// Serialize provider access through publication. A queued caller can use
+/// the last result only if its freshness and local settings still match.
+fn collect_and_publish(
+    app: &AppHandle,
+    live: &LiveUsage,
+    requested: Instant,
+    max_age: Duration,
+    utc_offset_minutes: Option<i32>,
+) -> LiveUsageSummary {
+    let mut completed = live
+        .summarizing
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     // Read after the lock because another collection can hold it through a request.
     let now = crate::scan::unix_now();
     let store = app.try_state::<Store>();
     if let Some(offset) = utc_offset_minutes {
         live.set_utc_offset_minutes(offset, store.as_deref());
     }
+    let offset_minutes = live.utc_offset_minutes();
+    if let (Some(last), Some(store)) = (completed.as_ref(), store.as_deref())
+        && last.covers(
+            requested,
+            max_age,
+            offset_minutes,
+            &store.settings_snapshot(),
+        )
+    {
+        let summary = live.snapshot();
+        #[cfg(debug_assertions)]
+        let summary = crate::tray::simulate_codex_only(app, summary);
+        return summary;
+    }
+    *completed = None;
     let settings = store.as_deref().and_then(|store| store.settings().ok());
     let online = settings
         .as_ref()
@@ -528,7 +575,7 @@ pub(crate) fn refresh_publish_and_evaluate(
         .as_ref()
         .map(|settings| settings.working_week)
         .unwrap_or_default();
-    let offset = provider_usage::live::working_week::offset_from_minutes(live.utc_offset_minutes());
+    let offset = provider_usage::live::working_week::offset_from_minutes(offset_minutes);
     let snapshots: Vec<provider_usage::live::milestones::LiveUsageSnapshot> = collected
         .snapshots
         .iter()
@@ -545,7 +592,7 @@ pub(crate) fn refresh_publish_and_evaluate(
         store.as_deref(),
         Some(app),
         now,
-        live.utc_offset_minutes(),
+        offset_minutes,
     );
     carry_forward_readings(&mut summary, &live.snapshot());
     live.replace_snapshot(summary.clone(), store.as_deref());
@@ -563,10 +610,16 @@ pub(crate) fn refresh_publish_and_evaluate(
     let summary = crate::tray::simulate_codex_only(app, summary);
     let _ = app.emit(EVENT_CHANGED, &summary);
     if let Some(settings) = settings.as_ref() {
-        evaluate_milestones(app, &live, settings, &snapshots, now);
+        evaluate_milestones(app, live, settings, &snapshots, now);
     }
     #[cfg(feature = "analytics")]
     schedule_claude_limit_reset_diagnostic(app);
+    *completed = settings.map(|settings| CompletedRefresh {
+        finished: Instant::now(),
+        max_age,
+        offset: offset_minutes,
+        settings,
+    });
     summary
 }
 
@@ -762,6 +815,38 @@ fn milestone_snapshot(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn concurrent_refreshes_share_only_compatible_publications() {
+        let requested = Instant::now();
+        let finished = requested + Duration::from_secs(1);
+        let mut settings = crate::store::AppSettings {
+            live_usage_enabled: true,
+            live_usage_started: true,
+            ..Default::default()
+        };
+        let last = CompletedRefresh {
+            finished,
+            max_age: BACKGROUND_MAX_AGE,
+            offset: 60,
+            settings: settings.clone(),
+        };
+        assert!(last.covers(requested, REPAINT_MAX_AGE, 60, &settings));
+        assert!(last.covers(requested, BACKGROUND_MAX_AGE, 60, &settings));
+        assert!(!last.covers(requested, Duration::from_secs(50), 60, &settings));
+        assert!(!last.covers(requested, BACKGROUND_MAX_AGE, 0, &settings));
+        assert!(!last.covers(
+            finished + Duration::from_secs(1),
+            BACKGROUND_MAX_AGE,
+            60,
+            &settings
+        ));
+        settings.working_week = crate::store::WorkingWeek::Five;
+        assert!(!last.covers(requested, REPAINT_MAX_AGE, 60, &settings));
+        settings.working_week = last.settings.working_week;
+        settings.live_usage_enabled = false;
+        assert!(!last.covers(requested, BACKGROUND_MAX_AGE, 60, &settings));
+    }
+
     #[test]
     fn learning_waits_for_discovery_and_worker_drain_and_resets_with_the_index() {
         let dir = tempfile::tempdir().unwrap();

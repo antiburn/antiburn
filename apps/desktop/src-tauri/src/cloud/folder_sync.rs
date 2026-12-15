@@ -179,6 +179,20 @@ pub(super) fn session_transfers(
         .collect()
 }
 
+/// A scan can change the hint order even if it only updates existing rows.
+fn scan_affects_hints(payload: &str) -> bool {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Changes {
+        list_changed: bool,
+        re_described: usize,
+    }
+    match serde_json::from_str::<Changes>(payload) {
+        Ok(changes) => changes.list_changed || changes.re_described > 0,
+        Err(_) => true,
+    }
+}
+
 /// Start the one device-local suggestion task after Desktop registers the
 /// local scanner. This path never opens the Cloud queue or checks an account.
 pub(crate) fn preload(app: &AppHandle) {
@@ -191,7 +205,10 @@ pub(crate) fn preload(app: &AppHandle) {
         return;
     }
     let handle = app.clone();
-    app.listen(crate::scan::EVENT_FINISHED, move |_| {
+    app.listen(crate::scan::EVENT_FINISHED, move |event| {
+        if !scan_affects_hints(event.payload()) {
+            return;
+        }
         handle
             .state::<Controller>()
             .folder_sync
@@ -201,11 +218,23 @@ pub(crate) fn preload(app: &AppHandle) {
     tauri::async_runtime::spawn(crawl_folders(app.clone()));
 }
 
+/// Coalesce productive scans without moving the deadline for new folders
+/// that have no indexed sessions.
+async fn wait_for_hints(changed: &Notify, recheck: Instant) -> bool {
+    let earliest = Instant::now() + Duration::from_secs(5);
+    tokio::time::sleep_until(earliest.min(recheck)).await;
+    Instant::now() >= recheck
+        || tokio::time::timeout_at(recheck, changed.notified())
+            .await
+            .is_err()
+}
+
 async fn crawl_folders(app: AppHandle) {
     let controller = app.state::<Controller>();
     let host = &controller.folder_sync;
     let mut roots = host.roots(&app).await.clone();
     let mut previous = None;
+    let mut recheck = Instant::now();
     loop {
         let store = app.state::<crate::store::Store>().inner().clone();
         let hints = tokio::task::spawn_blocking(move || store.cloud_recent_worktree_cwds())
@@ -234,6 +263,14 @@ async fn crawl_folders(app: AppHandle) {
                     page.status = CatalogStatus::Incomplete;
                 }
                 let done = page.status != CatalogStatus::More;
+                if done {
+                    let delay = if page.status == CatalogStatus::Incomplete || roots.retry_config {
+                        Duration::from_secs(120)
+                    } else {
+                        Duration::from_secs(600)
+                    };
+                    recheck = Instant::now() + delay;
+                }
                 if host.suggestions.lock().await.merge(page) {
                     let _ = app.emit(EVENT_CHANGED, ());
                 }
@@ -242,14 +279,8 @@ async fn crawl_folders(app: AppHandle) {
                 }
             }
         }
-        if tokio::time::timeout(Duration::from_secs(120), host.local_scan_changed.notified())
-            .await
-            .is_err()
-        {
+        if wait_for_hints(&host.local_scan_changed, recheck).await {
             previous = None;
-        } else {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            let _ = app.emit(EVENT_CHANGED, ());
         }
         if roots.retry_config {
             let retry = FolderRoots::from_desktop(&app).await;

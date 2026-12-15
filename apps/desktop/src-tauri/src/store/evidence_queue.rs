@@ -67,7 +67,7 @@ impl Store {
         let unassigned = transaction.query_row(
             &format!(
                 "SELECT COUNT(*) FROM session_evidence AS evidence
-                   JOIN session ON session.environment_key = evidence.environment_key
+                   JOIN current_session AS session ON session.environment_key = evidence.environment_key
                     AND session.agent = evidence.agent AND session.session_id = evidence.session_id
                   WHERE evidence.agent IN ({agent_placeholders})
                     AND evidence.service_ticket IS NULL
@@ -84,7 +84,7 @@ impl Store {
                              ORDER BY session.first_seen_at, session.environment_key,
                                       session.agent, session.session_id) AS row_number
                            FROM session_evidence AS evidence
-                           JOIN session ON session.environment_key = evidence.environment_key
+                           JOIN current_session AS session ON session.environment_key = evidence.environment_key
                             AND session.agent = evidence.agent AND session.session_id = evidence.session_id
                           WHERE evidence.agent IN ({agent_placeholders})
                             AND evidence.service_ticket IS NULL
@@ -121,7 +121,7 @@ impl Store {
                 &format!(
                     "SELECT evidence.environment_key, evidence.agent, evidence.session_id
                        FROM session_evidence AS evidence
-                       JOIN session
+                       JOIN current_session AS session
                          ON session.environment_key = evidence.environment_key
                         AND session.agent = evidence.agent
                         AND session.session_id = evidence.session_id
@@ -208,7 +208,7 @@ impl Store {
         }))
     }
 
-    /// Extend a claim when its fence and source generation remain current.
+    /// Extend a claim only while its key stays visible and its fence and generation match.
     /// Read the clock under the Store lock. The clock must not use the Store.
     pub fn renew_evidence_lease(
         &self,
@@ -225,7 +225,7 @@ impl Store {
                 AND evidence.agent = ?2 AND evidence.session_id = ?3
                 AND evidence.status = 'processing' AND evidence.claim_fence = ?4
                 AND EXISTS (
-                    SELECT 1 FROM session
+                    SELECT 1 FROM current_session AS session
                      WHERE session.environment_key = evidence.environment_key
                        AND session.agent = evidence.agent
                         AND session.session_id = evidence.session_id
@@ -268,7 +268,7 @@ impl Store {
                     AND evidence.agent = ?2 AND evidence.session_id = ?3
                     AND evidence.status = 'processing' AND evidence.claim_fence = ?4
                     AND EXISTS (
-                        SELECT 1 FROM session
+                        SELECT 1 FROM current_session AS session
                          WHERE session.environment_key = evidence.environment_key
                            AND session.agent = evidence.agent
                            AND session.session_id = evidence.session_id
@@ -297,7 +297,7 @@ impl Store {
                     AND evidence.agent = ?2 AND evidence.session_id = ?3
                     AND evidence.status = 'processing' AND evidence.claim_fence = ?4
                     AND EXISTS (
-                        SELECT 1 FROM session
+                        SELECT 1 FROM current_session AS session
                          WHERE session.environment_key = evidence.environment_key
                            AND session.agent = evidence.agent
                            AND session.session_id = evidence.session_id

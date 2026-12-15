@@ -216,7 +216,7 @@ export class NudgeSession {
     const nudge = this.snapshot.nudge
     if (!nudge || this.snapshot.exiting || this.pendingExit) return
     this.beginExit(() => {
-      void nudgeAction(nudge.kind, action.id, action.target).catch(() => {})
+      void nudgeAction(nudge, action.id, action.target).catch(() => {})
     })
   }
 
@@ -224,7 +224,7 @@ export class NudgeSession {
     const nudge = this.snapshot.nudge
     if (!nudge || this.snapshot.exiting || this.pendingExit) return
     this.beginExit(() => {
-      void dismissNudge().catch(() => {})
+      void dismissNudge(nudge.id).catch(() => {})
     })
   }
 
@@ -241,7 +241,7 @@ export class NudgeSession {
       nudge.kind === "updateAvailable" ? null : bodyClickAction(nudge.actions ?? [])
     const actionId = chosen?.id ?? NUDGE_OPEN_APP_ACTION_ID
     this.beginExit(() => {
-      void nudgeAction(nudge.kind, actionId, chosen?.target).catch(() => {})
+      void nudgeAction(nudge, actionId, chosen?.target).catch(() => {})
     })
   }
 
@@ -396,13 +396,15 @@ export class NudgeSession {
 
   private startTimer(ms: number): void {
     this.clearTimer()
-    if (ms <= 0) return
+    const nudgeId = this.snapshot.nudge?.id
+    if (ms <= 0 || nudgeId === undefined) return
     this.remaining = ms
     this.deadline = Date.now() + ms
     this.timerId = window.setTimeout(() => {
+      if (this.snapshot.nudge?.id !== nudgeId) return
       this.timerId = null
       this.beginExit(() => {
-        void dismissNudge().catch(() => {})
+        void dismissNudge(nudgeId).catch(() => {})
       })
     }, ms)
   }

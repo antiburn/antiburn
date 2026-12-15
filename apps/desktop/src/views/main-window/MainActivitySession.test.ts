@@ -2280,8 +2280,10 @@ describe("MainActivitySession", () => {
     await vi.waitFor(() => expect(mocks.getSessionQuota).toHaveBeenCalledTimes(1))
     mocks.events.get("update")!(update(entry("one")))
     await vi.waitFor(() => expect(mocks.getSessionQuota).toHaveBeenCalledTimes(2))
+    const reads = mocks.getLiveUsage.mock.calls.length
     mocks.events.get("usage")!(null)
     await vi.waitFor(() => expect(mocks.getSessionQuota).toHaveBeenCalledTimes(3))
+    expect(mocks.getLiveUsage).toHaveBeenCalledTimes(reads)
   })
 
   it("releases listeners and ignores late results after disposal", async () => {
@@ -2433,6 +2435,26 @@ describe("MainActivitySession event ordering", () => {
     await vi.waitFor(() => expect(session.getSnapshot().entries).toHaveLength(2))
     expect(session.getSnapshot().entries![0]!.title).toBe("New title")
     expect(session.getSnapshot().hasMoreSessions).toBe(true)
+  })
+
+  it("publishes analysis while repeated row updates queue one follow-up", async () => {
+    const first = deferred<SessionAnalysisPayload>()
+    const second = deferred<SessionAnalysisPayload>()
+    mocks.listRecentSessions.mockResolvedValue([entry("one")])
+    mocks.loadSessionAnalysis
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+    const { session } = start()
+    await ready(session)
+    for (let i = 0; i < 5; i++) mocks.events.get("update")!(update(entry("one")))
+    first.resolve(payload("First"))
+    await vi.waitFor(() => expect(mocks.loadSessionAnalysis).toHaveBeenCalledTimes(2))
+    expect(session.getSnapshot().analysis?.payload?.title).toBe("First")
+    second.resolve(payload("Second"))
+    await vi.waitFor(() =>
+      expect(session.getSnapshot().analysis?.payload?.title).toBe("Second"),
+    )
+    expect(mocks.loadSessionAnalysis).toHaveBeenCalledTimes(2)
   })
 
   it("discards analysis superseded by invalidation before publishing its replacement", async () => {

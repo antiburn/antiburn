@@ -58,7 +58,7 @@ impl Store {
             .query_row(
                 "SELECT incarnation, source_generation, source_label, admission_revision,
                     fingerprint_source_path, source_fingerprint, updated_at_epoch, source_format
-                FROM session WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+                FROM current_session WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
                   AND admission_revision IS NOT NULL AND source_kind = 'providerDb'
                   AND environment_key = 'native' AND agent = 'opencode'
                    AND source_format IN ('\"open_code_sqlite_v2\"', '\"open_code_v2_sqlite\"')",
@@ -97,7 +97,7 @@ impl Store {
         revision: &str,
     ) -> Result<bool> {
         Ok(self.lock().query_row(
-            "SELECT EXISTS(SELECT 1 FROM session
+            "SELECT EXISTS(SELECT 1 FROM current_session
               WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
                 AND admission_revision = ?4 AND fingerprint_source_path IS NULL)",
             params![key.environment_key, key.agent, key.session_id, revision],
@@ -135,7 +135,9 @@ impl Store {
               WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
                 AND incarnation = ?4 AND source_generation = ?5 AND source_label = ?6
                 AND source_kind = 'providerDb'
-                AND admission_revision = ?7 AND source_fingerprint IS ?9",
+                AND admission_revision = ?7 AND source_fingerprint IS ?9
+                AND EXISTS (SELECT 1 FROM current_session
+                    WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3)",
             params![pending.key.environment_key, pending.key.agent, pending.key.session_id,
                 pending.incarnation, pending.generation, pending.source_label,
                 pending.admission_revision, fingerprint, pending.fingerprint, now, next_attempt],
@@ -155,7 +157,7 @@ impl Store {
 
     pub(crate) fn next_source_fingerprint_attempt(&self) -> Result<Option<i64>> {
         Ok(self.lock().query_row(
-            "SELECT MIN(COALESCE(fingerprint_next_attempt_at_epoch, 0)) FROM session
+            "SELECT MIN(COALESCE(fingerprint_next_attempt_at_epoch, 0)) FROM current_session
               WHERE fingerprint_source_path IS NOT NULL AND fingerprint_in_flight = 0
                 AND environment_key = 'native' AND agent = 'opencode' AND source_kind = 'providerDb'
                  AND source_format IN ('\"open_code_sqlite_v2\"', '\"open_code_v2_sqlite\"')",
@@ -207,7 +209,7 @@ impl Store {
         // An idle scan needs no writer. Recheck eligibility when claiming each candidate.
         let keys = {
             let mut statement = connection.prepare(
-                "SELECT environment_key, agent, session_id FROM session
+                "SELECT environment_key, agent, session_id FROM current_session
                   WHERE fingerprint_source_path IS NOT NULL AND fingerprint_in_flight = 0
                     AND environment_key = 'native' AND agent = 'opencode' AND source_kind = 'providerDb'
                      AND source_format IN ('\"open_code_sqlite_v2\"', '\"open_code_v2_sqlite\"')

@@ -79,22 +79,21 @@ export interface Nudge {
 /**
  * Report a clicked CTA back to the crate.
  *
- * The crate hands `(kind, actionId, target)` to the shell's `on_action`
- * callback and then dismisses the notification, so this both acts and closes.
+ * The shell runs the clicked action but dismisses only the card that sent it.
  */
 export async function nudgeAction(
-  kind: NudgeKind,
+  nudge: Pick<Nudge, "id" | "kind">,
   actionId: string,
   target?: NudgeActionTarget,
 ): Promise<void> {
   if (!isTauri()) return
-  await invoke("nudge_action", { kind, actionId, target })
+  await invoke("nudge_action", { nudgeId: nudge.id, kind: nudge.kind, actionId, target })
 }
 
 /** Hide the notification without acting (close button, or the auto-dismiss timeout). */
-export async function dismissNudge(): Promise<void> {
+export async function dismissNudge(nudgeId: string): Promise<void> {
   if (!isTauri()) return
-  await invoke("nudge_dismiss")
+  await invoke("nudge_dismiss", { nudgeId })
 }
 
 /**

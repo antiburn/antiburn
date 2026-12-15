@@ -204,8 +204,14 @@ pub fn quit_app(app: tauri::AppHandle) {
 /// reader sees exactly what they will get), bypassing only the master
 /// preference — pressing the button *is* the permission.
 #[tauri::command]
-pub fn post_test_notification(app: tauri::AppHandle) {
-    crate::notifications::note_test(&app);
+pub async fn post_test_notification(app: tauri::AppHandle) -> CommandResult<()> {
+    // A cold preview builds a webview. Never wait for the nudge lifecycle
+    // lock or create a WebView2 controller inside the caller's IPC callback.
+    run_blocking(move || {
+        crate::notifications::note_test(&app);
+        Ok(())
+    })
+    .await
 }
 
 /// Post a sample notification of one kind, for copy work.
@@ -224,8 +230,11 @@ pub async fn post_sample_notification(app: tauri::AppHandle, kind: String) -> Re
             .await
             .map_err(str::to_string)?;
     }
-    crate::notifications::note_sample(&app, kind);
-    Ok(())
+    run_blocking(move || {
+        crate::notifications::note_sample(&app, kind);
+        Ok(())
+    })
+    .await
 }
 
 /// Whether the local database is still accepting writes.

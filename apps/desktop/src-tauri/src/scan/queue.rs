@@ -3,6 +3,7 @@ use std::time::Instant;
 
 const SHARED_SLOTS: usize = 15;
 const TOTAL_SLOTS: usize = 16;
+const OPENCODE_DATABASE_SLOTS: usize = 2;
 
 #[derive(Default)]
 struct RecentFirstTurns {
@@ -38,6 +39,7 @@ pub(super) struct QueueInput<T> {
     pub live: bool,
     /// One fragment of an activity sweep can predate another for the same key.
     pub keep_newest_activity: bool,
+    pub opencode_database: bool,
 }
 
 pub(super) struct QueuedWork<T> {
@@ -51,6 +53,7 @@ pub(super) struct QueuedWork<T> {
     pub dirtied_at: Instant,
     pub origin: WorkOrigin,
     pub live: bool,
+    opencode_database: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,6 +74,7 @@ struct RunningWork {
     lane: DispatchLane,
     origin: WorkOrigin,
     live: bool,
+    opencode_database: bool,
 }
 
 pub(super) struct ScanQueue<T> {
@@ -150,6 +154,7 @@ impl<T> ScanQueue<T> {
                     dirtied_at: input.observed_at,
                     origin: input.origin,
                     live: input.live,
+                    opencode_database: input.opencode_database,
                 },
             );
         }
@@ -166,6 +171,16 @@ impl<T> ScanQueue<T> {
             DispatchLane::ReservedLive
         };
         let fair = lane == DispatchLane::Shared && self.turns.is_fair_turn();
+        // Leave a slot for live database changes without blocking other agents.
+        let database_running = self
+            .running
+            .values()
+            .filter(|work| work.opencode_database)
+            .count();
+        let live_database_running = self
+            .running
+            .values()
+            .any(|work| work.opencode_database && work.live);
         let pass_capacity = self
             .running
             .values()
@@ -177,6 +192,10 @@ impl<T> ScanQueue<T> {
             .iter()
             .filter(|(key, work)| {
                 !self.running.contains_key(*key)
+                    && (!work.opencode_database
+                        || database_running
+                            < OPENCODE_DATABASE_SLOTS
+                                + usize::from(work.live || live_database_running))
                     && (lane == DispatchLane::Shared || work.live)
                     && (work.origin != WorkOrigin::Pass || work.live || pass_capacity)
             })
@@ -201,6 +220,7 @@ impl<T> ScanQueue<T> {
                 lane,
                 origin: work.origin,
                 live: work.live,
+                opencode_database: work.opencode_database,
             },
         );
         if lane == DispatchLane::Shared {
@@ -239,11 +259,11 @@ impl<T> ScanQueue<T> {
         self.pending.len()
     }
 
-    pub(super) fn pending_live_len(&self) -> usize {
+    pub(super) fn pending_live(&self) -> impl Iterator<Item = &T> {
         self.pending
             .values()
             .filter(|work| work.origin == WorkOrigin::Live)
-            .count()
+            .map(|work| &work.payload)
     }
 
     pub(super) fn contains_pending(&self, key: &str) -> bool {
@@ -278,11 +298,43 @@ mod tests {
             origin: WorkOrigin::Pass,
             live: false,
             keep_newest_activity: false,
+            opencode_database: false,
         }
     }
 
     fn release(queue: &mut ScanQueue<usize>, dispatch: &Dispatch<usize>) {
         assert!(queue.release(&dispatch.work.key, dispatch.work.generation));
+    }
+
+    #[test]
+    fn database_backlog_leaves_room_for_live_changes_and_other_agents() {
+        let mut queue = ScanQueue::new();
+        let now = Instant::now();
+        for key in ["a", "b", "c"] {
+            let mut work = input(key, Some(100), now);
+            work.opencode_database = true;
+            queue.enqueue(work);
+        }
+        let first = queue.dispatch().unwrap();
+        let second = queue.dispatch().unwrap();
+        queue.enqueue(input("file", Some(1), now));
+        let file = queue.dispatch().unwrap();
+        assert_eq!(file.work.key, "file");
+        assert!(queue.dispatch().is_none());
+        for key in ["live-a", "live-b"] {
+            let mut work = input(key, Some(200), now);
+            work.opencode_database = true;
+            work.live = true;
+            work.origin = WorkOrigin::Live;
+            queue.enqueue(work);
+        }
+        let live = queue.dispatch().unwrap();
+        assert!(live.work.live);
+        assert!(queue.dispatch().is_none());
+        release(&mut queue, &first);
+        assert!(queue.dispatch().unwrap().work.live);
+        release(&mut queue, &second);
+        assert_eq!(queue.dispatch().unwrap().work.key, "c");
     }
 
     #[test]

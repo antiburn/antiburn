@@ -45,6 +45,17 @@ impl Run {
     fn finished(&self) -> bool {
         *self.done.borrow()
     }
+
+    async fn result(&self) -> Result<ReducedReport, String> {
+        let mut done = self.done.clone();
+        if done.wait_for(|finished| *finished).await.is_err() {
+            return Err(NO_RESULT_ERROR.to_string());
+        }
+        self.outcome
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Err(NO_RESULT_ERROR.to_string()))
+    }
 }
 
 /// Owns the single report slot behind the insights IPC commands.
@@ -69,7 +80,7 @@ impl InsightsController {
         self.lock_slot().as_ref().is_some_and(|run| !run.finished())
     }
 
-    /// Sets the cancel flag of the running reduction, when one runs.
+    /// Cancels the running reduction and all queued reads when no consumer remains.
     ///
     /// This is the only cancellation signal. A new report request joins
     /// the running reduction instead of cancelling it.
@@ -92,14 +103,16 @@ impl InsightsController {
         }
     }
 
-    fn register_checks(&self, consumer_id: String) -> ConsumerRequest<'_> {
+    fn register_checks(
+        &self,
+        consumers: &mut Consumers,
+        consumer_id: String,
+    ) -> ConsumerRequest<'_> {
         let request_id = self
             .next_consumer_request
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1);
-        self.lock_consumers()
-            .checks
-            .insert(request_id, consumer_id.clone());
+        consumers.checks.insert(request_id, consumer_id.clone());
         ConsumerRequest {
             controller: self,
             consumer_id,
@@ -154,11 +167,17 @@ impl InsightsController {
         F: FnOnce(ReportRequest, Arc<AtomicBool>) -> Fut,
         Fut: Future<Output = anyhow::Result<ReducedReport>> + Send + 'static,
     {
-        let _consumer_request = self.register_checks(consumer_id);
-        self.report_with(request, check_preferences_revision, reduce)
-            .await
+        // Release takes the consumer lock before the slot lock. Keep that order
+        // so it always sees the run that owns this registration.
+        let (run, _consumer_request) = {
+            let mut consumers = self.lock_consumers();
+            let run = self.select_run(request, check_preferences_revision, reduce);
+            (run, self.register_checks(&mut consumers, consumer_id))
+        };
+        run.result().await
     }
 
+    #[cfg(test)]
     async fn report_with<F, Fut>(
         &self,
         request: ReportRequest,
@@ -169,74 +188,89 @@ impl InsightsController {
         F: FnOnce(ReportRequest, Arc<AtomicBool>) -> Fut,
         Fut: Future<Output = anyhow::Result<ReducedReport>> + Send + 'static,
     {
-        let run = {
-            let mut slot = self.lock_slot();
-            // Deduplication: this request awaits a run that has not started
-            // to read yet. Its own reducer is never invoked. A run with the
-            // cancel flag set is not joined: that flag came from a caller
-            // that already left, and a fresh request must not inherit its
-            // cancellation.
-            let joinable = slot
-                .as_ref()
-                .filter(|run| {
-                    !run.finished()
-                        && !run.cancel.load(Ordering::SeqCst)
-                        && !run.started.load(Ordering::SeqCst)
-                        && run.check_preferences_revision == check_preferences_revision
-                })
-                .cloned();
-            match joinable {
-                Some(run) => run,
-                None => {
-                    // A run that already reads cannot see changes made after
-                    // it started. Queue behind it instead of joining it. Do
-                    // not queue behind a cancelled run: it stops soon and
-                    // its answer has no reader.
-                    let previous = slot
-                        .as_ref()
-                        .filter(|run| !run.finished() && !run.cancel.load(Ordering::SeqCst))
-                        .map(|run| run.done.clone());
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    let started = Arc::new(AtomicBool::new(false));
-                    let (done_tx, done_rx) = watch::channel(false);
-                    let run = Arc::new(Run {
-                        cancel: Arc::clone(&cancel),
-                        started: Arc::clone(&started),
-                        done: done_rx,
-                        outcome: OnceLock::new(),
-                        check_preferences_revision,
-                    });
-                    let task_run = Arc::clone(&run);
-                    let future = reduce(request, cancel);
-                    tokio::spawn(async move {
-                        if let Some(mut previous) = previous {
-                            let _ = previous.wait_for(|finished| *finished).await;
-                        }
-                        started.store(true, Ordering::SeqCst);
-                        let result = future.await.map_err(|error| {
-                            if insights_report::is_cancelled(&error) {
-                                REPORT_CANCELLED_ERROR.to_string()
-                            } else {
-                                error.to_string()
-                            }
-                        });
-                        let _ = task_run.outcome.set(result);
-                        let _ = done_tx.send(true);
-                    });
-                    *slot = Some(Arc::clone(&run));
-                    run
-                }
-            }
-        };
+        self.select_run(request, check_preferences_revision, reduce)
+            .result()
+            .await
+    }
 
-        let mut done = run.done.clone();
-        if done.wait_for(|finished| *finished).await.is_err() {
-            return Err(NO_RESULT_ERROR.to_string());
+    fn select_run<F, Fut>(
+        &self,
+        request: ReportRequest,
+        check_preferences_revision: u64,
+        reduce: F,
+    ) -> Arc<Run>
+    where
+        F: FnOnce(ReportRequest, Arc<AtomicBool>) -> Fut,
+        Fut: Future<Output = anyhow::Result<ReducedReport>> + Send + 'static,
+    {
+        let mut slot = self.lock_slot();
+        // Deduplication: this request awaits a run that has not started
+        // to read yet. Its own reducer is never invoked. A run with the
+        // cancel flag set is not joined: that flag came from a caller
+        // that already left, and a fresh request must not inherit its
+        // cancellation.
+        let joinable = slot
+            .as_ref()
+            .filter(|run| {
+                !run.finished()
+                    && !run.cancel.load(Ordering::SeqCst)
+                    && !run.started.load(Ordering::SeqCst)
+                    && run.check_preferences_revision == check_preferences_revision
+            })
+            .cloned();
+        match joinable {
+            Some(run) => run,
+            None => {
+                // A run that already reads cannot see changes made after
+                // it started. Queue behind it instead of joining it. Do
+                // not queue behind a cancelled run: it stops soon and
+                // its answer has no reader.
+                let previous = slot
+                    .as_ref()
+                    .filter(|run| !run.finished() && !run.cancel.load(Ordering::SeqCst));
+                // The slot only holds the newest run. Share cancellation
+                // with its predecessors so they stop when the last reader leaves.
+                let cancel = previous
+                    .map(|run| Arc::clone(&run.cancel))
+                    .unwrap_or_default();
+                let previous = previous.map(|run| run.done.clone());
+                let started = Arc::new(AtomicBool::new(false));
+                let (done_tx, done_rx) = watch::channel(false);
+                let run = Arc::new(Run {
+                    cancel: Arc::clone(&cancel),
+                    started: Arc::clone(&started),
+                    done: done_rx,
+                    outcome: OnceLock::new(),
+                    check_preferences_revision,
+                });
+                let task_run = Arc::clone(&run);
+                let future = reduce(request, cancel);
+                tokio::spawn(async move {
+                    if let Some(mut previous) = previous {
+                        let _ = previous.wait_for(|finished| *finished).await;
+                    }
+                    if task_run.cancel.load(Ordering::SeqCst) {
+                        let _ = task_run
+                            .outcome
+                            .set(Err(REPORT_CANCELLED_ERROR.to_string()));
+                        let _ = done_tx.send(true);
+                        return;
+                    }
+                    started.store(true, Ordering::SeqCst);
+                    let result = future.await.map_err(|error| {
+                        if insights_report::is_cancelled(&error) {
+                            REPORT_CANCELLED_ERROR.to_string()
+                        } else {
+                            error.to_string()
+                        }
+                    });
+                    let _ = task_run.outcome.set(result);
+                    let _ = done_tx.send(true);
+                });
+                *slot = Some(Arc::clone(&run));
+                run
+            }
         }
-        run.outcome
-            .get()
-            .cloned()
-            .unwrap_or_else(|| Err(NO_RESULT_ERROR.to_string()))
     }
 
     fn lock_slot(&self) -> MutexGuard<'_, Option<Arc<Run>>> {
@@ -402,6 +436,81 @@ mod tests {
         let result = task.await.unwrap();
         assert_eq!(result.unwrap_err(), REPORT_CANCELLED_ERROR);
         assert!(!controller.is_calculating());
+    }
+
+    #[tokio::test]
+    async fn release_during_selection_cancels_the_new_read() {
+        let controller = Arc::new(InsightsController::default());
+        let (released, wait) = tokio::sync::oneshot::channel();
+        let mut release = None;
+        let result = controller
+            .report_for_consumer("checks".into(), request(), 0, |_, cancel| {
+                // Probe the exact point before the new run enters the slot.
+                // A release must still wait for the registration here.
+                assert!(matches!(
+                    controller.consumers.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                let controller = Arc::clone(&controller);
+                release = Some(std::thread::spawn(move || {
+                    controller.release_checks("checks");
+                    // The queued run can stop before it polls the receiver.
+                    let _ = released.send(());
+                }));
+                async move {
+                    wait.await.unwrap();
+                    assert!(cancel.load(Ordering::SeqCst));
+                    Err(anyhow::Error::new(ReportCancelled))
+                }
+            })
+            .await;
+        release.unwrap().join().unwrap();
+        assert_eq!(result.unwrap_err(), REPORT_CANCELLED_ERROR);
+        assert_eq!(controller.cancel_requests(), 1);
+        assert!(controller.lock_consumers().checks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn releasing_the_last_reader_stops_both_running_and_queued_work() {
+        let controller = Arc::new(InsightsController::default());
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let first = {
+            let controller = Arc::clone(&controller);
+            tokio::spawn(async move {
+                controller
+                    .report_for_consumer(
+                        "checks".into(),
+                        request(),
+                        0,
+                        move |_, cancel| async move {
+                            started.send(()).unwrap();
+                            wait.await.unwrap();
+                            assert!(cancel.load(Ordering::SeqCst));
+                            Err(anyhow::Error::new(ReportCancelled))
+                        },
+                    )
+                    .await
+            })
+        };
+        running.await.unwrap();
+        let second = {
+            let controller = Arc::clone(&controller);
+            tokio::spawn(async move {
+                controller
+                    .report_for_consumer("checks".into(), request(), 0, |_, _| async {
+                        panic!("a cancelled queued report must not read the database")
+                    })
+                    .await
+            })
+        };
+        while controller.lock_consumers().checks.len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        controller.release_checks("checks");
+        release.send(()).unwrap();
+        assert_eq!(first.await.unwrap().unwrap_err(), REPORT_CANCELLED_ERROR);
+        assert_eq!(second.await.unwrap().unwrap_err(), REPORT_CANCELLED_ERROR);
     }
 
     #[tokio::test]

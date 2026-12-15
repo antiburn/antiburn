@@ -82,6 +82,7 @@ pub struct WorkerHandle {
     index_generation: std::sync::atomic::AtomicU64,
     wake: Notify,
     capture_wake: Notify,
+    report_changed: Notify,
     backlog: Mutex<Backlog>,
     /// Ends `spawn`'s launch-time throttle early. See [`notify_ramp`].
     ramp: Notify,
@@ -447,6 +448,24 @@ pub fn spawn(app: &tauri::AppHandle) -> tauri::async_runtime::JoinHandle<()> {
             ::tracing::error!(event = "opencode_v2_capture_recovery_failed", error = %error);
             return;
         }
+        let report_app = app.clone();
+        workers.spawn(supervision::run("report_changes", move || {
+            let report_app = report_app.clone();
+            async move {
+                let handle = report_app.state::<WorkerHandle>();
+                publish_report_changes(&handle.report_changed, || {
+                    ::tracing::debug!(
+                        event = "checks_report_changed_emitted",
+                        source = "insights_worker_batch"
+                    );
+                    let _ = report_app.emit(
+                        commands::CHECKS_REPORT_CHANGED_EVENT,
+                        commands::CHECKS_REPORT_SUMMARY_ONLY,
+                    );
+                })
+                .await;
+            }
+        }));
         let live_app = app.clone();
         workers.spawn(supervision::run("live_delivery", move || {
             run_live_worker(live_app.clone())
@@ -521,7 +540,7 @@ async fn run_worker(app: tauri::AppHandle) {
     // The worker reports a typed fact only. The projection worker
     // rebuilds the rich row and emits the frontend events.
     let announce = move |key: &SessionKey| {
-        crate::installed_checks::wake(&announce_app);
+        crate::installed_checks::evidence_changed(&announce_app);
         crate::session_lifecycle::report(
             &announce_app,
             crate::session_lifecycle::SyncObservation::RowChanged {
@@ -534,17 +553,7 @@ async fn run_worker(app: tauri::AppHandle) {
             },
         );
     };
-    let report_app = app.clone();
-    let report_changed = move || {
-        ::tracing::debug!(
-            event = "checks_report_changed_emitted",
-            source = "insights_worker_batch"
-        );
-        let _ = report_app.emit(
-            commands::CHECKS_REPORT_CHANGED_EVENT,
-            commands::CHECKS_REPORT_SUMMARY_ONLY,
-        );
-    };
+    let report_changed = || app.state::<WorkerHandle>().report_changed.notify_one();
     let backlog_app = app.clone();
     let announce_backlog = move |active: bool| {
         let _ = backlog_app.emit(
@@ -622,8 +631,18 @@ async fn run_live_worker(app: tauri::AppHandle) {
     }
 }
 
+/// Publish the first change immediately. Notify retains one pending change
+/// during the delay, even if the last worker goes idle before it ends.
+async fn publish_report_changes(changed: &Notify, emit: impl Fn()) {
+    loop {
+        changed.notified().await;
+        emit();
+        tokio::time::sleep(REPORT_PROGRESS_INTERVAL).await;
+    }
+}
+
 pub(super) fn announce_live_result(app: &tauri::AppHandle, key: &SessionKey) {
-    crate::installed_checks::wake(app);
+    crate::installed_checks::evidence_changed(app);
     crate::session_lifecycle::report(
         app,
         crate::session_lifecycle::SyncObservation::RowChanged {
@@ -635,10 +654,7 @@ pub(super) fn announce_live_result(app: &tauri::AppHandle, key: &SessionKey) {
             at: unix_now(),
         },
     );
-    let _ = app.emit(
-        commands::CHECKS_REPORT_CHANGED_EVENT,
-        commands::CHECKS_REPORT_SUMMARY_ONLY,
-    );
+    app.state::<WorkerHandle>().report_changed.notify_one();
 }
 
 async fn process_next_live<J, F, JF, FF>(

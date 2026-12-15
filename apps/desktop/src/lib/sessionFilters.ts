@@ -1,5 +1,5 @@
 import type { SessionListEntry } from "../components/session/SessionList"
-import { sessionBurnCheckPresentation } from "./presentation/checkStatus"
+import { sessionBurnCheckCounts } from "./presentation/checkStatus"
 import { INITIAL_SESSION_HYGIENE, sessionHygieneChecks } from "./presentation/sessionHygiene"
 import type { BurnCheckDetectorId } from "./insightsIpc"
 import { visibleSessionHygieneChecks } from "./snoozedBurnChecks"
@@ -111,10 +111,10 @@ function hygieneCountsFor(
         remoteHostId: entry.remoteHostId ?? null,
       })
     : INITIAL_SESSION_HYGIENE
-  return sessionBurnCheckPresentation(
+  return sessionBurnCheckCounts(
     visibleSessionHygieneChecks(sessionHygieneChecks(payload), snoozed),
     payload.evidenceState,
-  ).counts
+  )
 }
 
 function resultMatches(

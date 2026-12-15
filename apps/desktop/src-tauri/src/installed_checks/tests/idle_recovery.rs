@@ -82,6 +82,41 @@ fn idle_query_retry_delay_starts_when_the_failed_query_returns() {
     assert!(query.retry_at.unwrap() >= failed_at.unwrap() + WORKER_POLL_INTERVAL);
 }
 
+#[tokio::test(start_paused = true)]
+async fn evidence_waits_for_retry_but_settings_can_interrupt_the_delay() {
+    let fixture = Fixture::new();
+    let host = fixture.host();
+    let events = crate::session_lifecycle::SessionEvents::default();
+    let mut turns = WorkerTurns::new(events.subscribe());
+    let state = InstalledChecks::default();
+    turns.update_succeeded();
+    let start = tokio::time::Instant::now();
+    for _ in 0..10 {
+        state.evidence.notify_one();
+    }
+    assert!(matches!(
+        turns.next(&host, &state, true, || false).await,
+        WorkerWake::Update { discover: true, .. }
+    ));
+    assert!(start.elapsed() >= BACKGROUND_INTERVAL);
+    turns.schedule_retry();
+    state.evidence.notify_one();
+    let start = tokio::time::Instant::now();
+    assert!(matches!(
+        turns.next(&host, &state, false, || false).await,
+        WorkerWake::Update { discover: true, .. }
+    ));
+    assert!(start.elapsed() >= WORKER_POLL_INTERVAL);
+    turns.schedule_retry();
+    let start = tokio::time::Instant::now();
+    state.wake.notify_one();
+    assert!(matches!(
+        turns.next(&host, &state, false, || false).await,
+        WorkerWake::Update { discover: true, .. }
+    ));
+    assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
 #[tokio::test]
 async fn production_worker_turns_keep_assessments_and_sources_running_during_idle_query_failures() {
     for stage in [

@@ -3,6 +3,9 @@ use antiburn_local::analysis::SourceFormat;
 use antiburn_local::discovery::{SourceStat, source_path_access};
 use sha2::{Digest, Sha256};
 
+#[cfg(any(target_os = "macos", test))]
+mod macos;
+
 pub(crate) const OPENCODE_DATABASE_CURSOR_PREFIX: &str = "opencode-admission-v2:";
 const OPENCODE_DATABASE_KEY_PREFIX: &str = "opencode-db:";
 const FILE_STORE_KEY_PREFIX: &str = "file-store:";
@@ -44,8 +47,7 @@ impl OpenCodeDatabaseBinding {
         }
         std::fs::File::open(&self.database_path)
             .ok()
-            .and_then(|file| SourceStat::from_open_std_file(&file))
-            .and_then(|stat| stat.identity)
+            .and_then(|file| SourceStat::opencode_database_identity(&file))
             .is_some_and(|identity| identity == self.file_identity)
     }
 
@@ -169,6 +171,10 @@ pub(super) fn opencode_database_session_key_in(
     binding: &OpenCodeDatabaseBinding,
     native_id: &str,
 ) -> Result<SessionKey> {
+    #[cfg(any(target_os = "macos", test))]
+    if let Some(key) = macos::canonical_key(connection, binding, native_id)? {
+        return Ok(key);
+    }
     let legacy = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM opencode_legacy_database_key
           WHERE native_id = ?1 AND database_path = ?2 AND file_identity = ?3)",
@@ -210,10 +216,14 @@ pub(super) fn opencode_database_session_key_in(
 
 pub(crate) const OPENCODE_V1_SOURCE_SQL: &str =
     "s.environment_key = 'native' AND s.agent = 'opencode'
-    AND s.source_kind = 'providerDb' AND s.source_format = '\"open_code_sqlite_v2\"'";
+    AND s.source_kind = 'providerDb' AND s.source_format = '\"open_code_sqlite_v2\"'
+    AND NOT EXISTS (SELECT 1 FROM opencode_database_alias a
+        WHERE a.session_id = s.session_id AND a.session_id <> a.canonical_id)";
 pub(crate) const OPENCODE_V2_SOURCE_SQL: &str =
     "s.environment_key = 'native' AND s.agent = 'opencode'
     AND s.source_kind = 'providerDb' AND s.source_format = '\"open_code_v2_sqlite\"'
+    AND NOT EXISTS (SELECT 1 FROM opencode_database_alias a
+        WHERE a.session_id = s.session_id AND a.session_id <> a.canonical_id)
     AND s.wsl_distro IS NULL AND s.cwd IS NOT NULL AND s.cwd <> ''
     AND NOT EXISTS(SELECT 1 FROM session_relation r
       WHERE r.environment_key = s.environment_key AND r.agent = s.agent
@@ -315,10 +325,12 @@ pub(super) fn persist_selection_in(connection: &Connection, record: &SessionReco
             record.key.provider_session_id(),
         );
         if record.key.provider_session_id() != record.key.session_id {
+            let native_id = record.key.provider_session_id();
+            let binding = binding
+                .as_ref()
+                .context("Missing OpenCode database binding")?;
             anyhow::ensure!(
-                binding.as_ref().is_some_and(|binding| {
-                    binding.session_key(record.key.provider_session_id()) == record.key
-                }),
+                opencode_database_session_key_in(connection, binding, native_id)? == record.key,
                 "OpenCode session does not match its indexed database",
             );
         } else {
@@ -372,6 +384,8 @@ impl Store {
         binding: &OpenCodeDatabaseBinding,
         native_id: &str,
     ) -> Result<SessionKey> {
+        #[cfg(target_os = "macos")]
+        macos::reconcile(self, binding, native_id)?;
         opencode_database_session_key_in(&self.lock(), binding, native_id)
     }
 

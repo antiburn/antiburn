@@ -230,11 +230,20 @@ describe("PopoverSession surface presentation", () => {
   })
 
   it("does not count a hidden prewarmed renderer as a surface view", async () => {
+    vi.useFakeTimers()
     const session = new PopoverSession()
-    const unsubscribe = session.subscribe(() => undefined)
-
-    await vi.waitFor(() => expect(popoverShownHandler).not.toBeNull())
-    await vi.waitFor(() => expect(session.getSnapshot().entries).not.toBeNull())
+    const render = vi.fn()
+    const unsubscribe = session.subscribe(render)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(session.getSnapshot().entries).toEqual([])
+    render.mockClear()
+    emitUpdated(changedEntry())
+    emitLifecycleActivity()
+    indexChangedHandler?.({ seq: 1, cause: "scan_pass" })
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(render).not.toHaveBeenCalled()
+    expect(listRecentSessions).toHaveBeenCalledOnce()
+    expect(getProviderUsage).toHaveBeenCalledOnce()
 
     expect(noteInteraction).not.toHaveBeenCalled()
     unsubscribe()
@@ -472,6 +481,15 @@ describe("PopoverSession surface presentation", () => {
     })
     unsubscribeSecond()
   })
+})
+
+describe("PopoverSession visible activity", () => {
+  beforeEach(() => {
+    isCurrentWindowVisible.mockResolvedValue(true)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
 
   it("coalesces allocation events behind one refresh floor", async () => {
     vi.useFakeTimers()
@@ -691,6 +709,9 @@ describe("PopoverSession surface presentation", () => {
 })
 
 describe("PopoverSession live sessions", () => {
+  beforeEach(() => {
+    isCurrentWindowVisible.mockResolvedValue(true)
+  })
   const ref = { environmentKey: "native", agent: "claude-code", sessionId: "session-1" }
 
   it("follows the lifecycle bus and the snapshot", async () => {
@@ -698,6 +719,7 @@ describe("PopoverSession live sessions", () => {
     const unsubscribe = session.subscribe(() => undefined)
     await vi.waitFor(() => expect(lifecycleHandlers.size).toBe(2))
     await vi.waitFor(() => expect(getLiveSessions).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(session.getSnapshot().entries).not.toBeNull())
     expect(session.getSnapshot().sessionLive).toBe(false)
     expect(session.getSnapshot().liveProviders).toEqual([])
 
@@ -813,7 +835,61 @@ describe("PopoverSession live sessions", () => {
  * usage freshness rides lifecycle `activity` on a shared floor.
  */
 describe("PopoverSession event-driven refresh", () => {
+  beforeEach(() => {
+    isCurrentWindowVisible.mockResolvedValue(true)
+  })
   const entryPayload = activityEntry
+
+  it("shares an active usage read and queues one read for membership changes", async () => {
+    const session = new PopoverSession()
+    const unsubscribe = session.subscribe(() => {})
+    await vi.waitFor(() => expect(session.getSnapshot().entries).not.toBeNull())
+    let finish!: () => void
+    getProviderUsage.mockClear().mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve(EMPTY_PROVIDER_USAGE)
+        }),
+    )
+    const pending = session.refreshUsage()
+    expect(session.refreshUsage()).toBe(pending)
+    indexChangedHandler?.({ seq: 1, cause: "scan_pass" })
+    indexChangedHandler?.({ seq: 2, cause: "scan_pass" })
+    expect(getProviderUsage).toHaveBeenCalledOnce()
+    finish()
+    await pending
+    expect(getProviderUsage).toHaveBeenCalledTimes(2)
+    expect(session.getSnapshot().usageRefreshing).toBe(false)
+    unsubscribe()
+  })
+
+  it("queues one fresh usage read when the popover reopens during a read", async () => {
+    const session = new PopoverSession()
+    const unsubscribe = session.subscribe(() => {})
+    await vi.waitFor(() => expect(session.getSnapshot().entries).not.toBeNull())
+    let finish!: () => void
+    const fresh = { ...EMPTY_PROVIDER_USAGE }
+    getProviderUsage
+      .mockClear()
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = () => resolve(EMPTY_PROVIDER_USAGE)
+        }),
+      )
+      .mockResolvedValueOnce(fresh)
+    const pending = session.refreshUsage()
+    popoverHiddenHandler?.()
+    expect(session.getSnapshot().visible).toBe(false)
+    popoverShownHandler?.()
+    expect(session.getSnapshot().visible).toBe(true)
+    expect(getProviderUsage).toHaveBeenCalledOnce()
+    finish()
+    await pending
+    expect(getProviderUsage).toHaveBeenCalledTimes(2)
+    expect(session.getSnapshot().usage).toBe(fresh)
+    expect(session.getSnapshot().usageRefreshing).toBe(false)
+    unsubscribe()
+  })
 
   it("refetches the list once for an update whose session is not on screen", async () => {
     const session = new PopoverSession()
@@ -890,7 +966,7 @@ describe("PopoverSession event-driven refresh", () => {
     await vi.advanceTimersByTimeAsync(0)
     expect(getProviderUsage).toHaveBeenCalledTimes(baseline + 1)
 
-    // Hidden, a membership change refreshes the list but not usage.
+    // Hidden windows defer membership changes until the next show event.
     popoverHiddenHandler?.()
     indexChangedHandler?.({ seq: 3, cause: "scan_pass" })
     await vi.advanceTimersByTimeAsync(0)
@@ -900,10 +976,6 @@ describe("PopoverSession event-driven refresh", () => {
     vi.useRealTimers()
   })
 
-  // R6: usage freshness while the popover is visible is its own poll,
-  // independent of any scan. The session starts visible (see `visible`'s
-  // doc comment), so polling starts immediately; `popover:hidden` stops it
-  // and `popover:shown` resumes it.
   it("polls usage on its own interval while visible, stopping and resuming with the popover", async () => {
     vi.useFakeTimers()
     vi.setSystemTime("2027-01-15T08:00:00Z")

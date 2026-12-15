@@ -145,6 +145,22 @@ afterEach(() => {
 })
 
 describe("useSessionHygiene", () => {
+  it("keeps the same snapshot when a fresh read returns identical badges", async () => {
+    const sessions = [FIRST]
+    ipcMocks.invoke
+      .mockResolvedValueOnce([payload("clean")])
+      .mockResolvedValueOnce([payload("clean")])
+    const { result } = renderHook(() => useSessionHygieneResource(sessions))
+    await waitFor(() => expect(result.current.snapshot.size).toBe(1))
+    const original = result.current.snapshot
+    await act(async () => {
+      expect(
+        await result.current.resolve(sessions, new AbortController().signal, () => sessions),
+      ).toBe(true)
+    })
+    expect(result.current.snapshot).toBe(original)
+  })
+
   it.each(["failed", "short", "canceled"] as const)(
     "handles a %s navigation read without keeping unverified passes",
     async (outcome) => {
