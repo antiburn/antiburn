@@ -54,7 +54,7 @@ for (const appearance of ["Dials", "Bars"] as const) {
     await expect(empty).toBeFocused()
     await expect(label).toBeVisible()
     expect(await boxes()).toEqual(originalBoxes)
-    expect(await fades()).toBe(JSON.stringify([fade]))
+    await expect.poll(fades).toBe(JSON.stringify([fade]))
     const emptyBox = await empty.boundingBox()
     expect(emptyBox).toMatchObject({ width: originalBoxes[1]!.width, height: 40 })
     const restingInk = await label.evaluate((node) => getComputedStyle(node).color)
@@ -115,7 +115,7 @@ for (const appearance of ["Dials", "Bars"] as const) {
     await close.click()
     await expect(meter).toBeFocused()
     expect(await boxes()).toEqual(originalBoxes)
-    expect(await fades()).toBe(JSON.stringify([fade, fade]))
+    await expect.poll(fades).toBe(JSON.stringify([fade, fade]))
 
     await meter.click()
     await unpin.click()
@@ -141,6 +141,30 @@ for (const appearance of ["Dials", "Bars"] as const) {
     expect(await fades()).toBe(JSON.stringify([fade, fade]))
   })
 }
+
+test("the last-unpin fade starts with the empty pin visible and focused", async ({ page }) => {
+  await page.goto("/tests/visual/?surface=main&state=populated&onboarding=complete&promoAge=0")
+  const usage = page.locator(".sidebar-usage-limits")
+  const dialog = page.getByRole("dialog", { name: "Usage limits" })
+  const empty = usage.locator(".sidebar-pin-usage")
+  await page.getByRole("button", { name: "Hide Claude Mod promotion" }).press("Enter")
+  await expect(page.getByRole("button", { name: "Claude Mod, new" })).toHaveCount(0)
+  await usage.getByRole("button", { name: /^Codex/ }).click()
+  await dialog.getByRole("button", { name: /^Unpin Codex/ }).click()
+  await empty.locator("svg").evaluate((icon) => {
+    const button = icon.closest("button")!
+    const animate = icon.animate.bind(icon)
+    icon.animate = (frames, options) => {
+      const visible = getComputedStyle(button).opacity === "1"
+      button.dataset.fadeStart = `${visible}:${document.activeElement === button}`
+      return animate(frames, options)
+    }
+  })
+
+  await dialog.getByRole("button", { name: "Close usage limits" }).click()
+
+  await expect(empty).toHaveAttribute("data-fade-start", "true:true")
+})
 
 test("the empty pin reveals from the left when the sidebar promo is dismissed", async ({
   page,

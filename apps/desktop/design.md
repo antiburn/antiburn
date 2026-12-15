@@ -2063,10 +2063,10 @@ Keep the row and the dialog’s pin toggles at full opacity while pressed. In
 the dialog, the pin’s fill indicates whether the limit is pinned.
 
 When the pointer activates Close after pinning the first meter or removing the
-last, fade the incoming usage content from 60% of its resting opacity to its
-resting opacity over `duration-quick` with `ease-out-quart`. Keep the slot and
-focus indicator steady. Cancel the fade on reopen. Keyboard or backdrop
-dismissal, reduced motion, and other usage changes appear immediately.
+last, restore focus and then fade the incoming usage content from 60% of its
+resting opacity to its resting opacity over `duration-quick` with `ease-out-quart`.
+Keep the slot and focus indicator steady. Cancel the fade on reopen. Keyboard
+or backdrop dismissal, reduced motion, and other usage changes appear immediately.
 The Usage limits dialog uses the existing provider meters, ghost
 pin/refresh/close controls, and a Sidebar display selector.
 

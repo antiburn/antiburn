@@ -120,6 +120,7 @@ export function SidebarUsage({
   const { settings, loaded, updateSidebar: update } = useAppSettings()
   const [open, setOpen] = useState(false)
   const usageRegion = useRef<HTMLDivElement | null>(null)
+  const usageFadeFrame = useRef<number | null>(null)
   const usageFades = useRef<Animation[]>([])
   const startedWithPins = useRef(false)
   const editedHasPins = useRef<boolean | null>(null)
@@ -177,6 +178,10 @@ export function SidebarUsage({
     void update({ sidebarUsagePins: nextPins })
   }
   function openDialog() {
+    if (usageFadeFrame.current !== null) {
+      cancelAnimationFrame(usageFadeFrame.current)
+      usageFadeFrame.current = null
+    }
     for (const fade of usageFades.current) fade.cancel()
     usageFades.current = []
     startedWithPins.current = pins.length > 0
@@ -202,13 +207,21 @@ export function SidebarUsage({
     }
 
     flushSync(() => setOpen(false))
-    const style = getComputedStyle(region)
-    const duration = Number.parseFloat(style.getPropertyValue("--duration-quick"))
-    const easing = style.getPropertyValue("--ease-out-quart").trim()
-    const faces = region.querySelectorAll("[data-usage-limits-trigger] > *")
-    usageFades.current = Array.from(faces, (face) => {
-      const opacity = Number(getComputedStyle(face).opacity)
-      return face.animate([{ opacity: 0.6 * opacity }, { opacity }], { duration, easing })
+    const faces = Array.from(region.querySelectorAll("[data-usage-limits-trigger] > *"))
+    // The dialog queues fallback focus on close. Read opacity after it runs.
+    usageFadeFrame.current = requestAnimationFrame(() => {
+      usageFadeFrame.current = null
+      if (usageRegion.current !== region) return
+
+      const style = getComputedStyle(region)
+      const duration = Number.parseFloat(style.getPropertyValue("--duration-quick"))
+      const easing = style.getPropertyValue("--ease-out-quart").trim()
+      usageFades.current = faces
+        .filter((face) => region.contains(face))
+        .map((face) => {
+          const opacity = Number(getComputedStyle(face).opacity)
+          return face.animate([{ opacity: 0.6 * opacity }, { opacity }], { duration, easing })
+        })
     })
   }
   return (
