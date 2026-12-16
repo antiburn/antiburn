@@ -168,11 +168,9 @@ async fn cli_search_uses_only_the_requested_child_and_fails_closed_on_bad_echo()
             "{}",
             String::from_utf8_lossy(&local.stderr)
         );
-        assert_eq!(
-            serde_json::from_slice::<Value>(&local.stdout).unwrap()["sessions"][0]["local"]["identity"]
-                ["session_id"],
-            "needle"
-        );
+        let response: Value = serde_json::from_slice(&local.stdout).unwrap();
+        assert_eq!(response["source"], "local");
+        assert_eq!(response["sessions"][0]["identity"]["session_id"], "needle");
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
