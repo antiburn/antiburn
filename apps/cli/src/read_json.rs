@@ -1,5 +1,4 @@
-//! Project validated public responses after access, identity and revision checks.
-//! Keep the wire types and the default JSON serializers independent of this format.
+//! Format validated reads after access, identity and revision checks.
 
 mod transcript;
 
@@ -13,14 +12,12 @@ pub(crate) use transcript::document;
 pub(crate) use transcript::evidence;
 
 fn envelope(response: &impl Serialize) -> Result<Value, String> {
-    let mut value = serde_json::to_value(response).map_err(|_| "could not format compact JSON")?;
-    value["compact_version"] = json!(1);
-    Ok(value)
+    serde_json::to_value(response).map_err(|_| "could not format the response as JSON".into())
 }
 
 #[cfg(feature = "cloud")]
-fn render(value: &Value) -> Result<String, String> {
-    String::from_utf8(encode_json(value)?).map_err(|_| "invalid compact encoding".into())
+pub(crate) fn render(value: &impl Serialize) -> Result<String, String> {
+    String::from_utf8(encode_json(value)?).map_err(|_| "invalid JSON encoding".into())
 }
 
 fn omit_nulls(value: &mut Value) {
@@ -29,38 +26,20 @@ fn omit_nulls(value: &mut Value) {
     }
 }
 
-/// Keep one navigation object, including for older Cloud responses without `page`.
+/// Keep both identities only when a search can return both sources.
 pub(crate) fn search(response: &SearchResponse, sort: Option<&str>) -> Result<Vec<u8>, String> {
     let mut body = envelope(response)?;
-    let fields = body.as_object_mut().ok_or("invalid search result")?;
-    fields.remove("rank_version");
-    let mut page = fields.remove("page").unwrap_or_else(|| json!({}));
-    for key in ["next_cursor", "previous_cursor", "truncated"] {
-        if let Some(value) = fields.remove(key) {
-            page[key] = value;
-        }
-    }
-    omit_nulls(&mut page);
     let source = response.source;
-    if source != "all" {
-        fields.remove("sources");
-    }
-    body["page"] = page;
     let catalog = body.get("catalog_coverage").cloned();
     for row in body["sessions"].as_array_mut().into_iter().flatten() {
         if source == "all" {
             if let Some(cloud) = row.get_mut("cloud") {
                 session(cloud, sort, true, catalog.as_ref());
             }
-            if let Some(local) = row.get_mut("local") {
-                omit_nulls(local);
-            }
         } else {
             *row = row[source].take();
             if source == "cloud" {
                 session(row, sort, false, catalog.as_ref());
-            } else {
-                omit_nulls(row);
             }
         }
     }
@@ -82,10 +61,6 @@ pub(crate) fn list(
     if let Some(sort) = sort {
         body["sort"] = json!(sort);
     }
-    if let Some(fields) = body.as_object_mut() {
-        fields.remove("rank_version");
-    }
-    omit_nulls(&mut body["page"]);
     let catalog = body.get("catalog_coverage").cloned();
     for row in body["items"].as_array_mut().into_iter().flatten() {
         session(row, sort, false, catalog.as_ref());
@@ -155,32 +130,4 @@ fn session(row: &mut Value, sort: Option<&str>, mixed: bool, catalog: Option<&Va
             omit_nulls(link);
         }
     }
-}
-
-#[cfg(feature = "cloud")]
-pub(crate) fn directory(
-    response: &impl Serialize,
-    workspace: Option<uuid::Uuid>,
-) -> Result<String, String> {
-    let mut body = envelope(response)?;
-    if let Some(workspace) = workspace {
-        body["workspace_id"] = json!(workspace);
-    }
-    omit_nulls(&mut body["page"]);
-    for item in body["items"].as_array_mut().into_iter().flatten() {
-        omit_nulls(item);
-    }
-    render(&body)
-}
-
-#[cfg(feature = "cloud")]
-pub(crate) fn costs(response: &impl Serialize) -> Result<String, String> {
-    let mut body = envelope(response)?;
-    body["date_basis"] = json!("session_start");
-    for bucket in body["buckets"].as_array_mut().into_iter().flatten() {
-        if let Some(fields) = bucket.as_object_mut() {
-            fields.retain(|key, value| key == "known_usd" || !value.is_null());
-        }
-    }
-    render(&body)
 }

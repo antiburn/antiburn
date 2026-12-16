@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::{
     cli::{EvidenceArgs, GetArgs, MessageView, validate_evidence_cursor},
     config::Config,
-    document::{encode_json, read_nullable},
+    document::read_nullable,
     terminal::{Terminal, attachment_label, safe_text},
 };
 
@@ -160,12 +160,8 @@ pub(crate) async fn get(args: GetArgs, config: &Config) -> Result<String, String
     if page.message_view.is_none() && (page.title.is_none() || page.events.is_none()) {
         return Err("message_view_unavailable: Cloud did not confirm the original view".into());
     }
-    if args.output.compact {
-        return crate::compact::evidence(&page, &args.evidence);
-    }
-    if args.output.json {
-        return String::from_utf8(encode_json(&page)?)
-            .map_err(|_| "invalid evidence encoding".into());
+    if args.json {
+        return crate::read_json::evidence(&page, &args.evidence, message_view);
     }
     Ok(page.to_text(&args.evidence))
 }
@@ -262,7 +258,7 @@ impl EvidencePage {
                 text.push_str("Recorded event coverage is incomplete.\n");
             }
         }
-        text.push_str("Use --json for public document values, coverage, and any fragments.\n");
+        text.push_str("Use --json for coverage and fragments.\n");
         if let Some(continuation) = &self.continuation {
             let _ = writeln!(text, "Continuation: {}", safe_text(continuation));
         }
@@ -303,7 +299,7 @@ fn write_evidence_part(text: &mut String, message: &Value, part: &Value, args: &
     }
     if untyped_text {
         text.push_str(
-            "Text omitted because the page lacks a part type. Use --json to inspect it.\n",
+            "Text omitted because the page lacks a part type. Restart with --message-view original --json to inspect it.\n",
         );
     } else if let Some(event) = event {
         let _ = writeln!(text, "{}", event.label(part["status"].as_str()));

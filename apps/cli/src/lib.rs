@@ -2,11 +2,11 @@ pub mod checks;
 pub mod cli;
 #[cfg(feature = "cloud")]
 mod cloud;
-mod compact;
 mod config;
 mod delivery;
 mod document;
 mod logging;
+mod read_json;
 pub mod search;
 mod sessions;
 mod terminal;
@@ -206,12 +206,6 @@ async fn run_command(
                 .map_err(CliError::runtime);
         }
         Command::Get(args) => {
-            #[cfg(feature = "cloud")]
-            if args.output.compact && args.message_view == Some(cli::MessageView::Original) {
-                return Err(CliError::usage(
-                    "use --json without --compact for --message-view original",
-                ));
-            }
             #[cfg(feature = "cloud")]
             if matches!(args.source, cli::GetSource::Local) {
                 if args.workspace.is_some() {

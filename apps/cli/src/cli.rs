@@ -69,17 +69,6 @@ pub enum Command {
     Costs(CostsArgs),
 }
 
-/// Choose how to render a read without changing its request.
-#[derive(Debug, Args, Clone, Copy)]
-pub(crate) struct ReadOutput {
-    /// Print the full structured response as JSON.
-    #[arg(long)]
-    pub(crate) json: bool,
-    /// Print concise JSON with citation IDs. Takes precedence over --json.
-    #[arg(long)]
-    pub(crate) compact: bool,
-}
-
 /// Search terms, optional filters, paging, and result limit supplied on the command line.
 #[derive(Debug, Args)]
 pub struct SearchArgs {
@@ -99,8 +88,9 @@ pub struct SearchArgs {
         },
     )]
     pub(crate) source: Option<SearchMode>,
-    #[command(flatten)]
-    pub(crate) output: ReadOutput,
+    /// Print results as JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
     /// Cloud workspace UUID to search. Defaults to cloud.workspace_id or your Personal workspace.
     #[cfg(feature = "cloud")]
     #[arg(long, hide = HIDE_CLOUD_HELP, value_name = "UUID", value_parser = parse_workspace)]
@@ -122,8 +112,9 @@ pub struct ListArgs {
     /// Maximum results (1 to 100).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=i64::from(MAX_SEARCH_LIMIT)))]
     pub(crate) limit: Option<u16>,
-    #[command(flatten)]
-    pub(crate) output: ReadOutput,
+    /// Print results as JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
     #[command(flatten)]
     pub(crate) filters: SessionFilters,
     #[command(flatten)]
@@ -242,8 +233,9 @@ pub struct GetArgs {
     #[cfg(feature = "cloud")]
     #[command(flatten)]
     pub(crate) evidence: EvidenceArgs,
-    #[command(flatten)]
-    pub(crate) output: ReadOutput,
+    /// Print the selected document or evidence page as JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 /// Select the Cloud message projection independently of evidence paging.
@@ -352,8 +344,9 @@ pub struct WorkspacesArgs {
     /// Sort by workspace ID. The default order is ascending.
     #[arg(long, value_parser = ["workspace_id", "-workspace_id"], allow_hyphen_values = true)]
     pub(crate) sort: Option<String>,
-    #[command(flatten)]
-    pub(crate) output: ReadOutput,
+    /// Print results as JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 #[cfg(feature = "cloud")]
@@ -375,8 +368,9 @@ pub struct MembersArgs {
     pub(crate) after: Option<String>,
     #[arg(long, allow_hyphen_values = true)]
     pub(crate) before: Option<String>,
-    #[command(flatten)]
-    pub(crate) output: ReadOutput,
+    /// Print results as JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 /// One dated Costs report with a single breakdown.
@@ -404,8 +398,9 @@ pub struct CostsArgs {
     /// Keep sessions linked to a visible repository ID or owner/name.
     #[arg(long, value_parser = parse_selector)]
     pub(crate) repo: Option<String>,
-    #[command(flatten)]
-    pub(crate) output: ReadOutput,
+    /// Print results as JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 #[cfg(feature = "cloud")]

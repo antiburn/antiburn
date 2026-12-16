@@ -331,13 +331,19 @@ impl CloudSession {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-pub(crate) struct Page {
+#[derive(Deserialize, Serialize)]
+pub(super) struct Page {
     #[serde(alias = "size")]
     pub limit: u16,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[serde(
+        deserialize_with = "Deserialize::deserialize",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub next_cursor: Option<String>,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[serde(
+        deserialize_with = "Deserialize::deserialize",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub previous_cursor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", alias = "total_count")]
     pub total: Option<String>,
@@ -351,7 +357,7 @@ pub(super) struct SessionPage {
     pub page: Page,
     #[serde(skip_serializing)]
     pub author_filter_applied: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     pub rank_version: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_incomplete: Option<bool>,
@@ -635,13 +641,8 @@ pub(crate) async fn list(args: ListArgs, config: &Config) -> Result<String, Stri
     page.validate_catalog(&args.filters)?;
     page.validate_event_filters(&args.filters)?;
     page.validate_summary(args.filters.summary)?;
-    if args.output.compact {
-        return crate::compact::list(&page, args.workspace, args.page.sort.as_deref());
-    }
-    if args.output.json {
-        return serde_json::to_string(&page)
-            .map(|body| format!("{body}\n"))
-            .map_err(|_| "could not encode the session page".into());
+    if args.json {
+        return crate::read_json::list(&page, args.workspace, args.page.sort.as_deref());
     }
     let terminal = Terminal::stdout();
     let mut text = String::new();

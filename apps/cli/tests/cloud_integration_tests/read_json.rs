@@ -32,7 +32,6 @@ fn only_adjacent_successful_results_with_call_ids_share_a_summary() {
         "--source",
         "cloud",
         "--evidence",
-        "--compact",
     ]));
     server.join().unwrap();
     let parts = &body["document"]["messages"][0]["parts"];
@@ -59,7 +58,6 @@ fn repeated_continuation_stops_the_read() {
             "cloud",
             "--continuation",
             "same",
-            "--compact",
         ]),
         "repeated",
     );
@@ -88,7 +86,6 @@ fn search_keeps_separate_text_and_event_targets_and_one_cursor() {
             "cloud",
             "--outcome",
             "failed",
-            "--compact",
         ],
         json!({"view":"flat","query":"timeout","outcome":"failed","limit":20}),
         reply,
@@ -114,7 +111,7 @@ fn mixed_search_keeps_both_identities_and_source_coverage() {
     let result = expect_search(
         &listener,
         &fixture,
-        &["search", "sample", "--source", "all", "--compact"],
+        &["search", "sample", "--source", "all"],
         json!({"view":"flat","query":"sample","limit":20}),
         search_page(
             vec![item(SESSION, "Cloud match", Some("scope/sample-one"))],
@@ -127,6 +124,42 @@ fn mixed_search_keeps_both_identities_and_source_coverage() {
     assert_eq!(pair["local"]["identity"]["session_id"], "sample-one");
     assert_eq!(result["sources"]["cloud"]["truncated"], false);
     assert_eq!(result["sources"]["local"]["truncated"], false);
+}
+
+#[test]
+fn only_an_exact_part_read_includes_tool_output_in_the_conversation() {
+    let mut page = evidence_page();
+    let part = json!({
+        "id":"part:1","type":"tool_result","name":"bash",
+        "outcome":{"status":"failed","exit_code":"1"},
+        "output":[{"format":"text","value":"synthetic failure details"}]
+    });
+    page["content"]["document"]["messages"][0]["parts"] = json!([part]);
+    let mut args = vec![
+        "get",
+        SESSION,
+        "--source",
+        "cloud",
+        "--matched-revision",
+        REVISION,
+        "--message-id",
+        "message:1",
+    ];
+    for exact in [false, true] {
+        if exact {
+            args.extend(["--part-id", "part:1"]);
+        }
+        let (origin, server) = serve(http("200 OK", &page.to_string()));
+        let result = read_success(Fixture::new(&origin).run(&args));
+        server.join().unwrap();
+        let action = &result["document"]["messages"][0]["parts"][0];
+        assert_eq!(action["outcome"], part["outcome"]);
+        if exact {
+            assert_eq!(action["output"], part["output"]);
+        } else {
+            assert!(!result.to_string().contains("synthetic failure details"));
+        }
+    }
 }
 
 #[test]
@@ -148,7 +181,6 @@ fn sparse_part_restores_only_the_validated_citation() {
         "message:1",
         "--part-id",
         "part:1",
-        "--compact",
     ];
     let (origin, server) = serve(http("200 OK", &page.to_string()));
     let result = read_success(Fixture::new(&origin).run(&args));
@@ -186,7 +218,6 @@ fn evidence_keeps_utf8_offsets_without_dumping_tool_fragments() {
         "cloud",
         "--continuation",
         "start",
-        "--compact",
     ]));
     server.join().unwrap();
     assert_eq!(result["continuation"], "next");
@@ -223,7 +254,6 @@ fn fragments_require_a_speaker_and_a_typed_part_on_this_page() {
         "--source",
         "cloud",
         "--evidence",
-        "--compact",
     ]));
     server.join().unwrap();
     let fragments = result["fragments"].as_array().unwrap();
@@ -253,7 +283,7 @@ fn text_read_explains_why_an_untyped_part_is_missing() {
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("message:1 / part:1\nText omitted"));
-    assert!(text.contains("part type. Use --json"));
+    assert!(text.contains("part type. Restart with --message-view original --json"));
     assert!(!text.contains("unclassified content"));
 }
 
@@ -282,7 +312,6 @@ fn sparse_fragments_follow_the_speaker_and_part_at_the_original_offsets() {
         "--source",
         "cloud",
         "--evidence",
-        "--compact",
     ]));
     server.join().unwrap();
     assert_eq!(result["fragments"][0]["data_omitted"], true);
@@ -309,35 +338,12 @@ fn empty_page_explains_the_message_gap_and_how_to_continue() {
         "--source",
         "cloud",
         "--evidence",
-        "--compact",
     ]));
     server.join().unwrap();
     let notice = result["document"]["notice"].as_str().unwrap();
     assert!(notice.contains("missing_history"));
     assert!(!notice.contains("unknown_rate"));
     assert!(notice.contains("--continuation"));
-}
-
-#[test]
-fn compact_original_is_rejected_before_accessing_a_document() {
-    for flag in ["--full", "--evidence"] {
-        let output = Fixture::new("http://127.0.0.1:1")
-            .command()
-            .args([
-                "get",
-                SESSION,
-                "--source",
-                "cloud",
-                "--message-view",
-                "original",
-                "--compact",
-                flag,
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2));
-        assert_private_error(output, "use --json without --compact");
-    }
 }
 
 #[test]
@@ -359,18 +365,11 @@ fn full_and_paged_reads_keep_failed_actions_and_group_gaps() {
     ]);
     let mut page = evidence_page();
     page["content"]["document"] = doc.clone();
-    let (origin, server) = serve(http("200 OK", &full.to_string()));
-    assert_eq!(
-        read_success(Fixture::new(&origin).run(&["get", SESSION, "--source", "cloud"])),
-        full
-    );
-    server.join().unwrap();
     for (flag, reply) in [("--full", full), ("--evidence", page)] {
         let args = ["get", SESSION, "--source", "cloud", flag];
         let (origin, server) = serve(http("200 OK", &reply.to_string()));
         let fixture = Fixture::new(&origin);
-        let result =
-            read_success(fixture.run_connected(fixture.command().args(args).arg("--compact")));
+        let result = read_success(fixture.run(&args));
         server.join().unwrap();
         assert_eq!(result["stale"], reply["stale"]);
         let doc = &result["document"];

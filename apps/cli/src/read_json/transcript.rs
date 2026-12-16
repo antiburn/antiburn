@@ -9,6 +9,10 @@ use super::{encode_json, envelope, omit_nulls, session};
 use crate::document::SessionDocument;
 
 pub(crate) fn document(response: &SessionDocument) -> Result<Vec<u8>, String> {
+    #[cfg(feature = "cloud")]
+    if response.is_original() {
+        return encode_json(response);
+    }
     let mut body = envelope(response)?;
     transcript(&mut body, None, None);
     encode_json(&body)
@@ -18,6 +22,7 @@ pub(crate) fn document(response: &SessionDocument) -> Result<Vec<u8>, String> {
 pub(crate) fn evidence(
     response: &impl serde::Serialize,
     args: &crate::cli::EvidenceArgs,
+    view: crate::cli::MessageView,
 ) -> Result<String, String> {
     let mut body = envelope(response)?;
     let message_id = args.message_id.as_deref();
@@ -33,9 +38,9 @@ pub(crate) fn evidence(
     let mut fragments = content["fragments"].take();
     for fragment in fragments.as_array_mut().into_iter().flatten() {
         let path = fragment["path"].as_str().unwrap_or_default();
-        if !(body["message_view"] == "conversation"
-            && fragment["encoding"] == "utf8"
-            && conversation_text(&content, path))
+        if view == crate::cli::MessageView::Conversation
+            && !(fragment["encoding"] == "utf8" && conversation_text(&content, path))
+            && !(part_id.is_some() && tool_payload(path))
             && let Some(fields) = fragment.as_object_mut()
         {
             fields.remove("data");
@@ -49,8 +54,18 @@ pub(crate) fn evidence(
         body["ranges"] = content["ranges"].take();
     }
     body["document"] = content["document"].take();
-    transcript(&mut body, message_id, part_id);
+    if view == crate::cli::MessageView::Conversation {
+        transcript(&mut body, message_id, part_id);
+    }
     super::render(&body)
+}
+
+#[cfg(feature = "cloud")]
+fn tool_payload(path: &str) -> bool {
+    matches!(
+        path.split('/').collect::<Vec<_>>().as_slice(),
+        ["", "messages", _, "parts", _, "input" | "output", ..]
+    )
 }
 
 /// Paths use original indices. A fragment needs both the speaker and the
@@ -96,6 +111,7 @@ fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>)
     }
     let has_fragments = body.get("fragments").is_some();
     let has_more = body.get("continuation").is_some();
+    let local = body["source"] == "local";
     let document = &mut body["document"];
     keep(document, &["header", "messages", "coverage"]);
     if let Some(header) = document.get_mut("header") {
@@ -110,6 +126,9 @@ fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>)
                 "outcome",
             ],
         );
+        if let Some(agent) = header.get_mut("agent") {
+            omit_nulls(agent);
+        }
     }
     if let Some(coverage) = document.get_mut("coverage") {
         summarize_coverage(coverage);
@@ -121,6 +140,7 @@ fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>)
                 &[
                     "id",
                     "role",
+                    "turn_id",
                     "recorded_at",
                     "history_origin",
                     "outcome",
@@ -133,7 +153,8 @@ fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>)
             {
                 message["id"] = json!(id);
             }
-            let speaker = matches!(message["role"].as_str(), Some("user" | "assistant") | None);
+            let speaker = matches!(message["role"].as_str(), Some("user" | "assistant") | None)
+                || (local && message["role"] == "unknown");
             if let Some(parts) = message.get_mut("parts").and_then(Value::as_array_mut) {
                 select_parts(parts, speaker, part_id);
                 if !parts.is_empty() {
@@ -149,8 +170,10 @@ fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>)
                 .and_then(|item| item["reason"].as_str());
             let next = if has_more {
                 "Use --continuation to read the next page."
+            } else if local {
+                "Check the source in the recording app."
             } else {
-                "Use --json without --compact for details."
+                "Use --message-view original to inspect the recorded details."
             };
             let reason = reason
                 .map(|r| format!(" Recorded message gap: {r}."))
@@ -233,6 +256,9 @@ fn select_part(part: &mut Value, speaker: bool, part_id: Option<&str>) -> bool {
             }
         }
         Some("tool_call" | "tool_result" | "skill_use") => {
+            if part_id.is_some() {
+                keys.extend(["input", "output"]);
+            }
             keys.extend([
                 "name",
                 "namespace",

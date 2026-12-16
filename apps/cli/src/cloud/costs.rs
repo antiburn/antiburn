@@ -52,9 +52,13 @@ struct Exclusions {
 
 #[derive(Deserialize, Serialize)]
 struct Bucket {
+    #[serde(skip_serializing_if = "Option::is_none")]
     key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     period: Option<Period>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     known_usd: Option<String>,
@@ -118,13 +122,17 @@ pub(crate) async fn get(args: CostsArgs, config: &Config) -> Result<String, Stri
     {
         return Err("Cloud Costs report does not match the request".into());
     }
-    if args.output.compact {
-        return crate::compact::costs(&report);
-    }
-    if args.output.json {
-        return serde_json::to_string(&report)
-            .map(|body| format!("{body}\n"))
-            .map_err(|_| "could not encode the Costs report".into());
+    if args.json {
+        #[derive(Serialize)]
+        struct Costs {
+            date_basis: &'static str,
+            #[serde(flatten)]
+            report: Report,
+        }
+        return crate::read_json::render(&Costs {
+            date_basis: "session_start",
+            report,
+        });
     }
     Ok(report.to_text())
 }

@@ -468,9 +468,10 @@ impl SessionDocument {
         self.revision.as_deref()?.parse().ok()
     }
 
-    /// Serialize the typed document, escaping terminal control and format characters.
-    pub(crate) fn to_json(&self) -> Result<Vec<u8>, String> {
-        encode_json(self)
+    /// Only an explicit original read can pass Cloud validation without a view echo.
+    #[cfg(feature = "cloud")]
+    pub(crate) fn is_original(&self) -> bool {
+        self.source == Source::Cloud && self.message_view != Some(MessageView::Conversation)
     }
 
     /// Escape captured text so it cannot control the terminal.
@@ -619,7 +620,18 @@ impl SessionDocument {
             }
         }
         if omitted_parts {
-            writeln!(output, "Use --json to read the other message parts.")?;
+            #[cfg(feature = "cloud")]
+            if self.source == Source::Cloud {
+                writeln!(
+                    output,
+                    "Use --message-view original --json for recorded details."
+                )?;
+                return Ok(());
+            }
+            writeln!(
+                output,
+                "Some parts are omitted. Check the source in the recording app."
+            )?;
         }
         Ok(())
     }

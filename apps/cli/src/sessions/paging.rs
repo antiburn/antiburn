@@ -19,8 +19,8 @@ impl Context {
     pub(super) fn write(&self, text: &mut String, response: &SearchResponse) {
         let command = self.command_words(response);
         for (label, flag, cursor) in [
-            ("Continue with", "--after", &response.next_cursor),
-            ("Previous page:", "--before", &response.previous_cursor),
+            ("Continue with", "--after", &response.page.next_cursor),
+            ("Previous page:", "--before", &response.page.previous_cursor),
         ] {
             let Some(cursor) = cursor else {
                 continue;
@@ -122,7 +122,7 @@ mod tests {
 
     use crate::cli::{Cli, Command};
 
-    use super::super::{SearchResponse, SearchSources, SessionOutput, SourceState};
+    use super::super::{SearchPage, SearchResponse, SessionOutput};
 
     #[tokio::test]
     async fn non_utf8_config_path_keeps_both_manual_paging_hints() {
@@ -139,19 +139,18 @@ mod tests {
         };
         let response = SearchResponse {
             source: "cloud",
-            sources: SearchSources {
-                local: None,
-                cloud: Some(SourceState { truncated: true }),
-            },
+            sources: None,
             workspace_id: Some(uuid::Uuid::from_u128(1)),
             sessions: Vec::new(),
-            truncated: true,
-            next_cursor: Some("synthetic-next".into()),
-            previous_cursor: Some("synthetic-previous".into()),
-            rank_version: Some(1),
+            page: SearchPage {
+                limit: 7,
+                truncated: true,
+                next_cursor: Some("synthetic-next".into()),
+                previous_cursor: Some("synthetic-previous".into()),
+                total: None,
+            },
             author_filter_applied: None,
             schema_version: None,
-            page: None,
             index_incomplete: None,
             catalog_coverage: None,
             event_coverage: None,

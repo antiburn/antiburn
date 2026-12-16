@@ -99,51 +99,33 @@ fn searches_local_metadata_with_a_bound_and_full_session_identity() {
     let fixture = Fixture::new();
     fixture.create_database();
     let before = fs::read(&fixture.database).unwrap();
-    let compact = fixture.search(&["EXAMPLE-shared", "--compact"]);
-    assert_eq!(compact["source"], "local");
-    assert_eq!(
-        compact["sessions"][0]["identity"]["session_id"],
-        "example-shared"
-    );
-    assert_eq!(compact["sessions"][0]["identity"]["agent"], "codex");
-    assert_eq!(compact["page"]["truncated"], true);
-    assert!(compact.get("sources").is_none());
 
     assert_eq!(
         fixture.search(&["  EXAMPLE-shared  "]),
         json!({
             "source": "local",
-            "sources": {"local": {"truncated": true}},
             "sessions": [
                 {
-                    "local": {
-                        "identity": {"environment_key": "native", "agent": "codex", "session_id": "example-shared"},
-                        "title": null,
-                        "updated_at_epoch": 30
-                    }
+                    "identity": {"environment_key": "native", "agent": "codex", "session_id": "example-shared"},
+                    "updated_at_epoch": 30
                 },
                 {
-                    "local": {
-                        "identity": {"environment_key": "native", "agent": "pi", "session_id": "example-shared"},
-                        "title": "Example migration",
-                        "updated_at_epoch": 20
-                    }
+                    "identity": {"environment_key": "native", "agent": "pi", "session_id": "example-shared"},
+                    "title": "Example migration",
+                    "updated_at_epoch": 20
                 }
             ],
-            "truncated": true
+            "page":{"limit":2,"truncated":true}
         })
     );
     let response = fixture.search(&["example", "--limit", "6"]);
-    assert_eq!(response["truncated"], false);
+    assert_eq!(response["page"]["truncated"], false);
     let sessions = response["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 5);
-    assert_eq!(
-        sessions[2]["local"]["identity"]["environment_key"],
-        "wsl:example"
-    );
-    assert_eq!(sessions[3]["local"]["updated_at_epoch"], 5);
-    assert_eq!(sessions[4]["local"]["updated_at_epoch"], Value::Null);
-    assert_eq!(sessions[4]["local"]["title"], Value::Null);
+    assert_eq!(sessions[2]["identity"]["environment_key"], "wsl:example");
+    assert_eq!(sessions[3]["updated_at_epoch"], 5);
+    assert!(sessions[4].get("updated_at_epoch").is_none());
+    assert!(sessions[4].get("title").is_none());
     assert_eq!(fs::read(&fixture.database).unwrap(), before);
     assert!(!fixture.root.path().join("state.json").exists());
     assert!(!fixture.root.path().join("calls.log").exists());
@@ -155,17 +137,14 @@ fn matches_literal_titles_but_not_first_message_excerpts() {
     fixture.create_database();
     let response = fixture.search(&["100%_DONE"]);
     assert_eq!(
-        response["sessions"][0]["local"]["identity"]["session_id"],
+        response["sessions"][0]["identity"]["session_id"],
         "plain-id"
     );
-    assert_eq!(
-        response["sessions"][0]["local"]["title"],
-        "Literal 100%_done"
-    );
+    assert_eq!(response["sessions"][0]["title"], "Literal 100%_done");
     for query in ["hidden prompt", "%' OR 1 = 1 --", "missing"] {
         assert_eq!(
             fixture.search(&[query]),
-            json!({"source": "local", "sources": {"local": {"truncated": false}}, "sessions": [], "truncated": false})
+            json!({"source": "local", "sessions": [], "page":{"limit":2,"truncated":false}})
         );
     }
 }
@@ -227,35 +206,16 @@ fn local_get_uses_the_exact_indexed_source_and_escapes_captured_text() {
         "Don't print \"this\" or \\ \x1b[2J\u{009b}\u{202e}"
     );
     assert_eq!(
-        result["document"]["messages"][1]["parts"][1]["text"],
+        result["document"]["messages"][1]["parts"][0]["text"],
         "Synthetic reply"
     );
     assert!(!json.contains("Uncommitted tail"));
+    assert!(!json.contains("Synthetic private reasoning"));
     assert_eq!(
-        result["document"]["messages"][1]["parts"][0]["type"],
-        "thinking"
+        result["document"]["messages"][1]["parts"][0]["id"],
+        "message:1:1"
     );
     let text = get(&["--agent", "claude-code", "--environment", "native"]);
-    let compact = get(&[
-        "--agent",
-        "claude-code",
-        "--environment",
-        "native",
-        "--compact",
-    ]);
-    let body: Value = serde_json::from_slice(&compact.stdout).unwrap();
-    assert_eq!(body["compact_version"], 1);
-    assert_eq!(body["environment_key"], "native");
-    assert_eq!(
-        body["document"]["messages"][1]["parts"][0],
-        result["document"]["messages"][1]["parts"][1]
-    );
-    assert!(!body.to_string().contains("Synthetic private reasoning"));
-    assert!(
-        !String::from_utf8(compact.stdout)
-            .unwrap()
-            .contains('\u{202e}')
-    );
     assert!(text.status.success(), "{:?}", text.stderr);
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.starts_with("Example migration\n"));
@@ -813,7 +773,7 @@ fn local_search_applies_the_configured_sqlite_length_limit() {
     fs::write(&fixture.config, config.to_string()).unwrap();
     let response = fixture.search(&["plain-id"]);
     assert_eq!(
-        response["sessions"][0]["local"]["title"].as_str(),
+        response["sessions"][0]["title"].as_str(),
         Some(title.as_str())
     );
 }

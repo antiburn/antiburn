@@ -305,7 +305,7 @@ fn bound_skill_command_preserves_exact_arguments_with_an_empty_path() {
             "invoice retry",
             "--source",
             "local",
-            "--compact",
+            "--json",
         ],
     );
 }

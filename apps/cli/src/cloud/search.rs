@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::{
     cli::{SearchMode, SessionFilters, SessionPageArgs},
     config::Config,
-    sessions::{SearchResponse, SearchSources, SourceState},
+    sessions::{SearchPage, SearchResponse, SearchSources, SourceState},
 };
 
 use super::{
@@ -257,7 +257,6 @@ pub(crate) async fn search(
         &config,
     )
     .await?;
-    let mut public_page = result.schema_version.map(|_| result.page.clone());
     let previous_cursor = if combined {
         None
     } else {
@@ -324,33 +323,27 @@ pub(crate) async fn search(
     {
         return Err("combined continuation exceeds the size limit; narrow the search".into());
     }
-    if let Some(page) = &mut public_page {
-        page.limit = limit;
-        page.next_cursor.clone_from(&next_cursor);
-        page.previous_cursor.clone_from(&previous_cursor);
-        if combined {
-            page.total = None;
-        }
-    }
     Ok(SearchResponse {
         source: if combined { "all" } else { "cloud" },
-        sources: SearchSources {
-            local: combined.then_some(SourceState {
+        sources: combined.then_some(SearchSources {
+            local: SourceState {
                 truncated: local_truncated,
-            }),
-            cloud: Some(SourceState {
+            },
+            cloud: SourceState {
                 truncated: cloud_truncated,
-            }),
-        },
+            },
+        }),
         workspace_id: Some(request.workspace_id),
         sessions,
-        truncated: next_cursor.is_some(),
-        next_cursor,
-        previous_cursor,
-        rank_version: result.rank_version,
+        page: SearchPage {
+            limit,
+            truncated: next_cursor.is_some(),
+            next_cursor,
+            previous_cursor,
+            total: if combined { None } else { result.page.total },
+        },
         author_filter_applied: author.and(result.author_filter_applied),
         schema_version: result.schema_version,
-        page: public_page,
         index_incomplete: result.index_incomplete,
         catalog_coverage: result.catalog_coverage,
         event_coverage: result.event_coverage,
