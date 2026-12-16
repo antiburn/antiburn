@@ -19,7 +19,7 @@ from `items[].identity` to disambiguate sessions across agents and environments.
 Replace quoted placeholders with values from the request or the results.
 
 ```sh
-antiburn search 'chart labels' --source local --json
+antiburn search 'invoice retry' --source local --json
 antiburn get '<session_id>' --source local --agent '<agent>' --environment '<environment_key>' --json
 ```
 
