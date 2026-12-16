@@ -23,6 +23,9 @@ antiburn search 'invoice retry' --source local --json
 antiburn get '<session_id>' --source local --agent '<agent>' --environment '<environment_key>' --json
 ```
 
+Local reads show tool outcomes. If you need the exact input or output,
+check the recording app or the same session in an authorized workspace.
+
 **Personal or team workspace.** Choose the requested workspace by name and ID.
 For a teammate's work, use the team workspace. Never substitute local results
 for a failed workspace read.

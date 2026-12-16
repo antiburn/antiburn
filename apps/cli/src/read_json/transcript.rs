@@ -138,6 +138,8 @@ fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>)
     }
     if let Some(messages) = document.get_mut("messages").and_then(Value::as_array_mut) {
         messages.retain_mut(|message| {
+            let speaker = crate::document::conversation_speaker(message)
+                || (local && message["role"] == "unknown");
             keep(
                 message,
                 &[
@@ -156,8 +158,6 @@ fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>)
             {
                 message["id"] = json!(id);
             }
-            let speaker = matches!(message["role"].as_str(), Some("user" | "assistant") | None)
-                || (local && message["role"] == "unknown");
             if let Some(parts) = message.get_mut("parts").and_then(Value::as_array_mut) {
                 select_parts(parts, speaker, part_id);
                 if !parts.is_empty() {
@@ -188,8 +188,8 @@ fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>)
     }
 }
 
-/// Combine only adjacent, identical successful results with explicit call IDs.
-/// Compare before removing hidden parts so an omitted part still ends a run.
+/// Group adjacent successes by visible summary, not by hidden output.
+/// An omitted part still ends a run. An exact read has at most one part.
 fn select_parts(parts: &mut Vec<Value>, speaker: bool, part_id: Option<&str>) {
     let mut previous = None;
     let mut selected: Vec<Value> = Vec::new();
@@ -198,7 +198,8 @@ fn select_parts(parts: &mut Vec<Value>, speaker: bool, part_id: Option<&str>) {
             previous = None;
             continue;
         }
-        let success = part["type"] == "tool_result"
+        let success = part_id.is_none()
+            && part["type"] == "tool_result"
             && part["name"].is_string()
             && part["outcome"]["status"] == "succeeded"
             && (part["outcome"]["exit_code"].is_null() || part["outcome"]["exit_code"] == "0")

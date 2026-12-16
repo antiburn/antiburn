@@ -182,7 +182,9 @@ and exits with a nonzero status. Missing fields do not prove absence or zero.
   results with the same summary, `count` includes the first result and
   `additional_results` lists the other part and call IDs. The conversation
   groups coverage limitations with the same area, reason, note and range.
-  [Read an exact part](#read-a-matching-passage) to inspect tool input or output.
+  A shared summary does not mean the outputs match. For Cloud sessions,
+  [read an exact part](#read-a-matching-passage) to inspect tool input or output.
+  For local sessions, check the recording app for tool input or output.
 
 ## Search and get local sessions
 
@@ -201,7 +203,8 @@ Errors go to stderr with a non-zero exit code and no result on stdout.
 
 Local search matches a literal substring in stored IDs and titles, ignoring
 ASCII case. `get` takes an exact ID. If more than one session has that ID,
-use `--agent` and `--environment` from `local.identity` in the search result.
+use `--agent` and `--environment` from `sessions[].identity` for local search
+or `sessions[].local.identity` for combined search.
 Search reads metadata only. It does not read transcripts or return titles
 taken from the first message. Titles and activity times can be `null`.
 

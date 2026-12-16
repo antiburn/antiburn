@@ -89,12 +89,6 @@ fn session(row: &mut Value, sort: Option<&str>, mixed: bool, catalog: Option<&Va
     } else if let Some(usage) = fields.get_mut("usage").and_then(Value::as_object_mut) {
         usage.remove("coverage_reasons");
     }
-    if let Some(relationships) = fields
-        .get_mut("relationships")
-        .and_then(Value::as_object_mut)
-    {
-        relationships.retain(|_, value| !value.is_null() && value != false);
-    }
     if fields.contains_key("links") {
         for key in [
             "repositories",
@@ -105,7 +99,7 @@ fn session(row: &mut Value, sort: Option<&str>, mixed: bool, catalog: Option<&Va
             fields.remove(key);
         }
     }
-    for key in ["author", "agent", "match", "matched_event"] {
+    for key in ["author", "agent", "match", "matched_event", "relationships"] {
         if let Some(value) = fields.get_mut(key) {
             omit_nulls(value);
         }

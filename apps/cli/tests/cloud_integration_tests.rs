@@ -2061,6 +2061,8 @@ fn flat_reads_keep_public_metadata_and_omit_unknown_nested_fields() {
     assert_eq!(short["links"]["pull_requests"][0]["number"], 42);
     assert_eq!(short["links"]["pull_requests_truncated"], true);
     assert_eq!(short["relationships"]["parent_session_id"], OTHER);
+    assert_eq!(short["relationships"]["is_fork"], false);
+    assert!(short["relationships"].get("is_side_chat").is_none());
     assert!(short.get("usage").is_none());
     assert!(short.get("cost").is_none());
     assert!(!short.to_string().contains("private"));

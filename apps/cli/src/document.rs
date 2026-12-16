@@ -389,6 +389,11 @@ enum Role {
     Unknown,
 }
 
+/// A sparse page can omit the speaker of a typed part. Never infer a role for it.
+pub(crate) fn conversation_speaker(message: &serde_json::Value) -> bool {
+    message.get("role").is_none() || matches!(message["role"].as_str(), Some("user" | "assistant"))
+}
+
 impl SessionDocument {
     /// Parse supported documents once. If decoding fails, check the envelope version first.
     #[cfg(feature = "cloud")]
@@ -468,7 +473,7 @@ impl SessionDocument {
         self.revision.as_deref()?.parse().ok()
     }
 
-    /// Only an explicit original read can pass Cloud validation without a view echo.
+    /// Call after view validation. A missing echo then means a legacy original read.
     #[cfg(feature = "cloud")]
     pub(crate) fn is_original(&self) -> bool {
         self.source == Source::Cloud && self.message_view != Some(MessageView::Conversation)
@@ -607,6 +612,13 @@ impl SessionDocument {
                 } else if matches!(part.kind.as_str(), "text" | "refusal")
                     && let Some(text) = &part.text
                 {
+                    #[cfg(feature = "cloud")]
+                    if self.message_view == Some(MessageView::Conversation)
+                        && !matches!(message.role, Role::User | Role::Assistant)
+                    {
+                        omitted_parts = true;
+                        continue;
+                    }
                     write!(output, "{}", safe_text(&message.id))?;
                     output.write_all(b" / ")?;
                     write!(output, "{}", safe_text(&part.id))?;
@@ -620,6 +632,11 @@ impl SessionDocument {
             }
         }
         if omitted_parts {
+            #[cfg(feature = "cloud")]
+            if self.is_original() {
+                writeln!(output, "Use --json for recorded details.")?;
+                return Ok(());
+            }
             #[cfg(feature = "cloud")]
             if self.source == Source::Cloud {
                 writeln!(

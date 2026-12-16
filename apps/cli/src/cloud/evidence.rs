@@ -246,7 +246,7 @@ impl EvidencePage {
         {
             for message in messages {
                 for part in message["parts"].as_array().into_iter().flatten() {
-                    write_evidence_part(&mut text, message, part, args);
+                    write_evidence_part(&mut text, message, part, args, self.message_view);
                 }
             }
         }
@@ -266,11 +266,19 @@ impl EvidencePage {
     }
 }
 
-fn write_evidence_part(text: &mut String, message: &Value, part: &Value, args: &EvidenceArgs) {
+fn write_evidence_part(
+    text: &mut String,
+    message: &Value,
+    part: &Value,
+    args: &EvidenceArgs,
+    view: Option<MessageView>,
+) {
     let kind = part["type"].as_str().unwrap_or_default();
-    let body = matches!(kind, "text" | "refusal")
-        .then(|| part["text"].as_str())
-        .flatten();
+    let body = (matches!(kind, "text" | "refusal")
+        && (view != Some(MessageView::Conversation)
+            || crate::document::conversation_speaker(message)))
+    .then(|| part["text"].as_str())
+    .flatten();
     let event = crate::document::codex_event(
         kind,
         part["semantic_type"].as_str(),

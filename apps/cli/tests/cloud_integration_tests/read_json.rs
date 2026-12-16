@@ -10,7 +10,8 @@ fn only_adjacent_successful_results_with_call_ids_share_a_summary() {
     let result = |id: u8, status: &str| {
         json!({
             "id":format!("p{id}"),"name":"read","type":"tool_result",
-            "tool_call_part_id":format!("call{id}"),"outcome":{"status":status}
+            "tool_call_part_id":format!("call{id}"),"outcome":{"status":status},
+            "output":[{"format":"text","value":format!("result {id}")}]
         })
     };
     let mut unpaired = result(5, "succeeded");
@@ -36,6 +37,7 @@ fn only_adjacent_successful_results_with_call_ids_share_a_summary() {
     server.join().unwrap();
     let parts = &body["document"]["messages"][0]["parts"];
     assert_eq!(parts[0]["count"], 2);
+    assert!(parts[0].get("output").is_none());
     assert_eq!(
         parts[0]["additional_results"][0],
         json!({"id":"p2","tool_call_part_id":"call2"})
@@ -321,6 +323,71 @@ fn fragments_require_a_speaker_and_a_typed_part_on_this_page() {
         assert_eq!(fragment["offset_bytes"], 3);
     }
     assert_eq!(fragments[4]["data"], "fragment");
+}
+
+#[test]
+fn explicit_null_role_is_not_a_sparse_speaker() {
+    let mut page = evidence_page();
+    page["content"]["document"]["messages"] = json!([
+        {"role":null,"parts":[{"type":"text","text":"Unclassified text"}]},
+        {"role":"assistant","parts":[{"type":"text","text":"Visible answer"}]}
+    ]);
+    let (origin, server) = serve(http("200 OK", &page.to_string()));
+    let result = read_success(Fixture::new(&origin).run(&[
+        "get",
+        SESSION,
+        "--source",
+        "cloud",
+        "--evidence",
+    ]));
+    server.join().unwrap();
+    assert!(!result.to_string().contains("Unclassified text"));
+    assert!(result.to_string().contains("Visible answer"));
+}
+
+#[test]
+fn text_reads_filter_setup_by_view_and_suggest_only_missing_options() {
+    let mut full = document(SESSION, "Visible answer");
+    full["document"]["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id":"setup","role":"developer","parts":[
+                {"id":"p1","type":"text","content_state":"complete","text":"Setup instructions"},
+                {"id":"p2","type":"thinking","content_state":"complete","text":"Hidden reasoning"}
+            ]
+        }));
+    let mut page = evidence_page();
+    page["content"]["document"] = full["document"].clone();
+    for (flag, mut reply) in [("--full", full), ("--evidence", page)] {
+        for view in ["conversation", "original"] {
+            reply["message_view"] = json!(view);
+            let (origin, server) = serve(http("200 OK", &reply.to_string()));
+            let fixture = Fixture::new(&origin);
+            let output = fixture.run_connected(fixture.command().args([
+                "get",
+                SESSION,
+                "--source",
+                "cloud",
+                flag,
+                "--message-view",
+                view,
+            ]));
+            server.join().unwrap();
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.contains("Visible answer"));
+            assert_eq!(text.contains("Setup instructions"), view == "original");
+            assert!(!text.contains("Hidden reasoning"));
+            if flag == "--full" {
+                assert_eq!(
+                    text.contains("--message-view original"),
+                    view == "conversation"
+                );
+                assert!(text.contains("--json for recorded details."));
+            }
+        }
+    }
 }
 
 #[test]
