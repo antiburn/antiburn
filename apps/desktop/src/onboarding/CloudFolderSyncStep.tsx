@@ -396,6 +396,7 @@ const countScope = "Local sessions from the last 30 days. Collapsed folders incl
 type FolderListProps = {
   catalog: FolderSyncInputs
   preserveRemovalPosition: boolean
+  showCard: boolean
   primaryByWorktree: ReadonlyMap<string, string>
   addFolderControl: RefObject<HTMLButtonElement | null>
   children: ReactNode
@@ -404,6 +405,7 @@ type ScrollAnchor = {
   viewport: Element
   rows: readonly { element: HTMLElement; top: number }[]
   removalScrollTop?: number
+  restoreAddFocus?: boolean
   focused?: { element: Element; folderId: string; parentId: string | null } | undefined
 }
 
@@ -496,7 +498,11 @@ class FolderList extends Component<FolderListProps, object, ScrollAnchor | null>
   getSnapshotBeforeUpdate(previous: FolderListProps): ScrollAnchor | null {
     const list = this.list
     const removing = this.props.preserveRemovalPosition && !previous.preserveRemovalPosition
-    if (!list || (!removing && previous.catalog === this.props.catalog)) return null
+    if (!list) return null
+    const restoreAddFocus =
+      previous.showCard !== this.props.showCard &&
+      document.activeElement === previous.addFolderControl.current
+    if (!removing && !restoreAddFocus && previous.catalog === this.props.catalog) return null
     let viewport = list.parentElement
     while (viewport && !/auto|scroll/.test(getComputedStyle(viewport).overflowY))
       viewport = viewport.parentElement
@@ -528,6 +534,7 @@ class FolderList extends Component<FolderListProps, object, ScrollAnchor | null>
     const folderId = focused?.getAttribute("data-folder-id")
     return {
       viewport: scroller,
+      restoreAddFocus,
       focused:
         control && folderId
           ? {
@@ -565,6 +572,8 @@ class FolderList extends Component<FolderListProps, object, ScrollAnchor | null>
     }
     const row = anchor.rows.find(({ element }) => element.isConnected)
     if (row) anchor.viewport.scrollTop += row.element.getBoundingClientRect().top - row.top
+    if (anchor.restoreAddFocus && document.activeElement === document.body)
+      this.props.addFolderControl.current?.focus()
     const focused = anchor.focused
     if (focused && !focused.element.isConnected && document.activeElement === document.body) {
       const primaryId = this.props.primaryByWorktree.get(focused.folderId)
@@ -577,7 +586,9 @@ class FolderList extends Component<FolderListProps, object, ScrollAnchor | null>
         parent?.querySelector<HTMLButtonElement>(".folder-sync-disclosure") ??
         parent ??
         this.props.addFolderControl.current
-      target?.focus({ preventScroll: true })
+      target?.focus({
+        preventScroll: !this.props.showCard || target !== this.props.addFolderControl.current,
+      })
     }
   }
 
@@ -715,7 +726,7 @@ type FocusRequest =
   | { kind: "element"; element: HTMLElement | null }
   | { kind: "picker"; element: HTMLElement }
   | ({ kind: "access" } & AccessControl)
-  | { kind: "ordinary"; id: string }
+  | { kind: "ordinary"; id: string; fadeIn: boolean }
   | { kind: "add" }
   | { kind: "start" }
 
@@ -778,7 +789,7 @@ export function CloudFolderSyncStep({
     null,
   )
   const errorId = useId()
-  const [pickError, setPickError] = useState<"heading" | "empty" | null>(null)
+  const [pickError, setPickError] = useState<"primary" | "empty" | null>(null)
   const [accessError, setAccessError] = useState<(AccessControl & { message: string }) | null>(
     null,
   )
@@ -796,8 +807,9 @@ export function CloudFolderSyncStep({
   const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null)
   const [motionId, setMotionId] = useState<string | null>(null)
   const [openSuggestions, setOpenSuggestions] = useState<Readonly<Record<string, boolean>>>({})
-  const rows = getFolderSyncRows(inputs, draft),
-    suggestions = getFolderSyncSuggestions(inputs, draft)
+  const rows = getFolderSyncRows(inputs, draft)
+  const suggestions = getFolderSyncSuggestions(inputs, draft)
+  const showCard = !settings && (rows.length === 0 || suggestions.length === 0)
   const primaryByWorktree = getFolderSyncWorktreeDuplicates(rows, inputs.workspaces, {
     keepVisibleIds: confirmation?.needsApprovalIds ?? [],
     savedReviewedIds: seed?.reviewedIds ?? [],
@@ -806,8 +818,7 @@ export function CloudFolderSyncStep({
   const ready = getFolderSyncReady(inputs, draft).filter(
     ({ folderId }) => !primaryByWorktree.has(folderId) || savedReviewedIds.has(folderId),
   )
-  const showHeadingPickError =
-    pickError === "heading" || (pickError === "empty" && rows.length > 0)
+  const showPickerError = pickError === "primary" || (pickError === "empty" && rows.length > 0)
   const startError = confirmation || ready.length > 0 ? saveError : null
   const needsApproval = new Set(confirmation?.needsApprovalIds)
   const readyIds = new Set(ready.map(({ folderId }) => folderId))
@@ -859,8 +870,7 @@ export function CloudFolderSyncStep({
           const token = generation.current
           if (entered.current)
             queueMicrotask(() => {
-              if (mounted.current && token === generation.current)
-                addButton.current?.focus({ preventScroll: true })
+              if (mounted.current && token === generation.current) addButton.current?.focus()
             })
           else {
             node.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true })
@@ -1018,7 +1028,7 @@ export function CloudFolderSyncStep({
           announce("Could not open System Settings. Try again.")
         })
     })
-  function addFolder(id: string, catalog = inputs) {
+  function addFolder(id: string, catalog = inputs, pointer = false) {
     const folder = catalog.folders.find((entry) => entry.id === id)
     if (!folder) return
     const overlap = getFolderSyncOverlap(catalog, draft, id)
@@ -1048,7 +1058,12 @@ export function CloudFolderSyncStep({
     setMotionId(null)
     setDraft(next)
     if (membership.covered || membership.excludedBy) focusRow(next, id, true, catalog)
-    else setFocusRequest({ kind: "ordinary", id })
+    else
+      setFocusRequest({
+        kind: "ordinary",
+        id,
+        fadeIn: pointer && !settings && rows.length === 0,
+      })
     const blocker = catalog.folders.find((entry) => entry.id === membership.blockedBy)
     if (membership.covered && blocker) announce(`${folder.name} is under ${blocker.name}.`)
     else
@@ -1057,7 +1072,11 @@ export function CloudFolderSyncStep({
       )
     if (!membership.covered && !confirmation) void requestAccess(next, id, catalog)
   }
-  async function pickFolder(element: HTMLElement, accessControl?: AccessControl) {
+  async function pickFolder(
+    element: HTMLElement,
+    accessControl?: AccessControl,
+    pointer = false,
+  ) {
     if (!mounted.current || inFlight.current) return
     if (!accessControl?.dialog) opener.current = element
     inFlight.current = true
@@ -1077,6 +1096,7 @@ export function CloudFolderSyncStep({
           addFolder(
             outcome.folderId,
             outcome.folders ? { ...inputs, folders: outcome.folders } : inputs,
+            pointer,
           )
         } else {
           const nextPicked = outcome.changes
@@ -1090,10 +1110,14 @@ export function CloudFolderSyncStep({
             : pickedFolders
           const host = latestHostInputs.current
           setPickedFolders(nextPicked)
-          addFolder(outcome.folderId, {
-            ...host,
-            folders: nextPicked ? mergePickedFolders(host.folders, nextPicked) : host.folders,
-          })
+          addFolder(
+            outcome.folderId,
+            {
+              ...host,
+              folders: nextPicked ? mergePickedFolders(host.folders, nextPicked) : host.folders,
+            },
+            pointer,
+          )
         }
       } else setFocusRequest({ kind: "picker", element })
     } catch {
@@ -1102,7 +1126,7 @@ export function CloudFolderSyncStep({
         setBusy(false)
         if (accessControl)
           setAccessError({ ...accessControl, message: "Could not choose a folder. Try again." })
-        else setPickError(element === addButton.current ? "heading" : "empty")
+        else setPickError(settings && element !== addButton.current ? "empty" : "primary")
         setFocusRequest({ kind: "picker", element })
       }
     }
@@ -1462,49 +1486,118 @@ export function CloudFolderSyncStep({
       </ul>
     )
   }
+  const addLabel = (
+    <>
+      <Plus size={14} aria-hidden />
+      Add folder
+    </>
+  )
+  const pickErrorId = showPickerError ? `${errorId}-pick` : undefined
+  const pickerError = showPickerError && (
+    <p id={pickErrorId} role="alert" className="text-right type-footnote text-system-red-text">
+      Could not choose a folder. Try Add folder again.
+    </p>
+  )
+  const addControl = (
+    <button
+      ref={addButton}
+      type="button"
+      disabled={busy || !canChooseWorkspace}
+      aria-label="Add folder"
+      aria-describedby={
+        showCard ? [`${errorId}-prompt`, pickErrorId].filter(Boolean).join(" ") : pickErrorId
+      }
+      className={
+        showCard
+          ? "folder-sync-card"
+          : settings
+            ? "ui-push-button shrink-0"
+            : "folder-sync-add onboarding-secondary type-body"
+      }
+      onClick={(event) => void pickFolder(event.currentTarget, undefined, event.detail > 0)}
+    >
+      {showCard ? (
+        <>
+          <span aria-hidden className="folder-sync-art">
+            <span className="folder-sync-rear" />
+            <span className="folder-sync-page" />
+            <span className="folder-sync-pocket" />
+          </span>
+          <span id={`${errorId}-prompt`} className="folder-sync-card-copy">
+            <span className="type-title-3">
+              {rows.length
+                ? "Have another project to sync?"
+                : "Have a project you want to sync?"}
+            </span>{" "}
+            <span className="type-body-large text-onboarding-muted">
+              {suggestions.length
+                ? "Add your own folder or use a suggestion below."
+                : "Choose the folder where you keep it."}
+            </span>
+          </span>
+          <span aria-hidden className="folder-sync-add onboarding-secondary type-body">
+            {addLabel}
+          </span>
+        </>
+      ) : (
+        addLabel
+      )}
+    </button>
+  )
   const Root = settings ? "div" : "main"
   const list = (
     <FolderList
       catalog={inputs}
       preserveRemovalPosition={focusRequest?.kind === "removal"}
+      showCard={showCard}
       primaryByWorktree={primaryByWorktree}
       addFolderControl={addButton}
     >
-      <section aria-label="Added folders">
-        {rows.length ? (
-          <ul className="folder-sync-panel">{rows.map((row) => renderRow(row, 0, null))}</ul>
-        ) : (
-          <div className="folder-sync-empty">
-            <FolderIcon size={20} aria-hidden />
-            <div>
-              <strong className="type-callout">No folders added yet</strong>
-              <p className="type-callout text-onboarding-muted">
-                <button
-                  disabled={busy || !canChooseWorkspace}
-                  type="button"
-                  aria-describedby={pickError === "empty" ? `${errorId}-pick` : undefined}
-                  onClick={(event) => {
-                    void pickFolder(event.currentTarget)
-                  }}
-                  className="folder-sync-inline-add"
-                >
-                  Add a folder
-                </button>{" "}
-                {suggestions.length ? "or choose a suggestion below." : "to sync its sessions."}
-              </p>
-              {pickError === "empty" && (
-                <p
-                  id={`${errorId}-pick`}
-                  role="alert"
-                  className="type-footnote text-system-red-text"
-                >
-                  Could not choose a folder. Try Add a folder again.
+      {(settings || rows.length > 0) && (
+        <section aria-label="Added folders">
+          {rows.length ? (
+            <ul className="folder-sync-panel">{rows.map((row) => renderRow(row, 0, null))}</ul>
+          ) : (
+            <div className="folder-sync-empty">
+              <FolderIcon size={20} aria-hidden />
+              <div>
+                <strong className="type-callout">No folders added yet</strong>
+                <p className="type-callout text-onboarding-muted">
+                  <button
+                    disabled={busy || !canChooseWorkspace}
+                    type="button"
+                    aria-describedby={pickError === "empty" ? `${errorId}-pick` : undefined}
+                    onClick={(event) => {
+                      void pickFolder(event.currentTarget)
+                    }}
+                    className="folder-sync-inline-add"
+                  >
+                    Add a folder
+                  </button>{" "}
+                  {suggestions.length
+                    ? "or choose a suggestion below."
+                    : "to sync its sessions."}
                 </p>
-              )}
+                {pickError === "empty" && (
+                  <p
+                    id={`${errorId}-pick`}
+                    role="alert"
+                    className="type-footnote text-system-red-text"
+                  >
+                    Could not choose a folder. Try Add a folder again.
+                  </p>
+                )}
+              </div>
             </div>
-          </div>
-        )}
-      </section>
+          )}
+        </section>
+      )}
+      {showCard && (
+        <div className="folder-sync-card-slot">
+          {addControl}
+          {pickerError}
+        </div>
+      )}
       {suggestions.length > 0 && (
         <section aria-labelledby="folder-sync-suggested-title">
           <h2 id="folder-sync-suggested-title" className="type-title-3">
@@ -1548,7 +1641,7 @@ export function CloudFolderSyncStep({
                       aria-label={`Add ${folder.name}`}
                       onClick={(event) => {
                         opener.current = event.currentTarget
-                        addFolder(folder.id)
+                        addFolder(folder.id, inputs, event.detail > 0)
                       }}
                     >
                       <Plus size={12} aria-hidden />
@@ -1617,34 +1710,12 @@ export function CloudFolderSyncStep({
               </div>
             ) : (
               <p className="type-onboarding-body text-onboarding-muted">
-                Choose folders and subfolders to include when you start syncing.
+                Antiburn syncs sessions from the folders and subfolders you select.
               </p>
             )}
-            <button
-              ref={addButton}
-              type="button"
-              disabled={busy || !canChooseWorkspace}
-              aria-describedby={showHeadingPickError ? `${errorId}-pick` : undefined}
-              className={
-                settings
-                  ? "ui-push-button shrink-0"
-                  : "folder-sync-add onboarding-secondary type-body"
-              }
-              onClick={(event) => void pickFolder(event.currentTarget)}
-            >
-              <Plus size={14} aria-hidden />
-              Add folder
-            </button>
+            {!showCard && addControl}
           </div>
-          {showHeadingPickError && (
-            <p
-              id={`${errorId}-pick`}
-              role="alert"
-              className="text-right type-footnote text-system-red-text"
-            >
-              Could not choose a folder. Try Add folder again.
-            </p>
-          )}
+          {!showCard && pickerError}
         </header>
         {notice}
         {settings ? (
@@ -2032,9 +2103,13 @@ export function CloudFolderSyncStep({
           else if (request.kind === "row") {
             target = closedFolderControl(row) ?? row ?? addButton.current
             if (request.reveal) target?.scrollIntoView?.({ block: "nearest" })
-          } else if (request.kind === "removal" && request.id && viewport.current) {
+          } else if (
+            request.kind === "removal" &&
+            (request.id || showCard) &&
+            viewport.current
+          ) {
             const bounds = viewport.current.getBoundingClientRect()
-            const preferred = closedFolderControl(row) ?? row
+            const preferred = request.id ? (closedFolderControl(row) ?? row) : addButton.current
             const fits = (element: HTMLElement) => {
               if (element.closest("[inert]")) return false
               const rect = element.getBoundingClientRect()
@@ -2046,9 +2121,20 @@ export function CloudFolderSyncStep({
               const addedRows = viewport.current.querySelectorAll<HTMLElement>(
                 '[data-folder-id][tabindex="-1"]',
               )
-              target = [...addedRows].find(fits) ?? addButton.current
+              target =
+                [...addedRows].find(fits) ??
+                (showCard && rows.length ? viewport.current : addButton.current)
             }
           } else if (request.kind === "ordinary") {
+            if (request.fadeIn && row?.animate) {
+              const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches
+              const style = getComputedStyle(row)
+              const duration = reduced ? "--duration-reduced-motion" : "--duration-fast"
+              row.animate([{ opacity: reduced ? 0.9 : 0.75 }, { opacity: 1 }], {
+                duration: Number.parseFloat(style.getPropertyValue(duration)),
+                easing: style.getPropertyValue("--ease-out-quart").trim(),
+              })
+            }
             const bounds = viewport.current?.getBoundingClientRect()
             const fits = (element: HTMLElement) => {
               const rect = element.getBoundingClientRect()
@@ -2063,7 +2149,7 @@ export function CloudFolderSyncStep({
                     ) ?? []),
                   ].find(fits) ?? addButton.current)
           }
-          target?.focus({ preventScroll: true })
+          target?.focus({ preventScroll: !showCard || target !== addButton.current })
         }}
       />
     </Root>

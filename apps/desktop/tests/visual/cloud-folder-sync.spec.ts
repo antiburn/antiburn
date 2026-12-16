@@ -153,6 +153,19 @@ test("previews verified repositories in a suggestion without adding it", async (
   await expect(disclosure).toHaveAttribute("aria-expanded", "false")
 })
 
+test("brings the focused card into view when returning to a long folder list", async ({
+  page,
+}) => {
+  await openFolders(page, "no-suggestions")
+  for (let i = 1; i <= 10; i++) await pickFolder(page, `/Example/Project ${i}`)
+  await folderViewport(page).evaluate((element) => element.scrollTo(0, 0))
+  await expect(addFolder(page)).not.toBeInViewport()
+  await page.getByRole("button", { name: "Back", exact: true }).click()
+  await page.getByRole("button", { name: "Continue to folders" }).press("Enter")
+  await expect(addFolder(page)).toBeFocused()
+  await expect(addFolder(page)).toBeInViewport({ ratio: 1 })
+})
+
 test("runs a zero-session draft without discovery, host actions, or external requests", async ({
   page,
   baseURL,
@@ -404,6 +417,31 @@ test("fits workspace pills before truncating and keeps both actions visible in a
   await expect(page.getByRole("tooltip")).toHaveText(workspaceName)
   await cancel.click()
   await expect(workspace(page, folderName)).toBeFocused()
+})
+
+test("keeps removal focus in view when the Add folder card is below the list", async ({
+  page,
+}) => {
+  await openFolders(page, "no-suggestions")
+  for (let i = 1; i <= 16; i++) await pickFolder(page, `/Example/Project ${i}`)
+  const viewport = folderViewport(page)
+  await viewport.evaluate((element) => element.scrollTo(0, 0))
+  await expect(addFolder(page)).not.toBeInViewport()
+  await page.getByRole("button", { name: "Remove Project 2", exact: true }).click()
+  await expect(workspace(page, "Project 2")).toHaveCount(0)
+  expect(await viewport.evaluate((element) => element.scrollTop)).toBe(0)
+  await expect(viewport.locator(":focus")).toBeInViewport({ ratio: 1 })
+
+  const remove = page.getByRole("button", { name: "Remove Project 6", exact: true })
+  await remove.focus()
+  expect(await positionRow(remove, 60)).toBeGreaterThan(0)
+  const retained = workspace(page, "Project 5")
+  const before = await rowOffset(retained)
+  await page.keyboard.press("Enter")
+  await expect(remove).toHaveCount(0)
+  expect(await rowOffset(retained)).toBeCloseTo(before, 1)
+  await expect(viewport.locator(":focus")).toBeInViewport({ ratio: 1 })
+  await expect(addFolder(page)).not.toBeInViewport()
 })
 
 test("keeps the visible rows in place when removing a nested folder", async ({ page }) => {
@@ -697,6 +735,92 @@ test("centers the nested chevron with the folder icon when metadata wraps", asyn
 })
 
 for (const theme of ["light", "dark"] as const) {
+  test(`offers one folder picker across all onboarding states in ${theme}`, async ({
+    page,
+  }, testInfo) => {
+    await openFolders(page, "no-suggestions", theme)
+    const add = addFolder(page)
+    const suggested = page.getByRole("heading", { name: "Suggested" })
+    const card = page.locator(".folder-sync-card")
+    await expect(add).toHaveAccessibleDescription(
+      "Have a project you want to sync? Choose the folder where you keep it.",
+    )
+    await expect(add).toHaveCSS("height", "72px")
+    await expect(add.locator(".folder-sync-art")).toHaveCSS("width", "64px")
+    await expect(suggested).toHaveCount(0)
+    await expect(startSync(page)).toBeDisabled()
+    await capture(page, testInfo, `${theme}-no-suggestions`)
+
+    await pickFolder(page, "/Example/New project")
+    await expect(workspace(page, "New project")).toBeVisible()
+    await expect(startSync(page)).toBeEnabled()
+    await expect(add).toHaveAccessibleDescription(
+      "Have another project to sync? Choose the folder where you keep it.",
+    )
+    await expect(suggested).toHaveCount(0)
+    const list = await page.getByRole("region", { name: "Added folders" }).boundingBox()
+    const prompt = await card.boundingBox()
+    expect(prompt!.y - list!.y - list!.height).toBeCloseTo(20, 1)
+    await capture(page, testInfo, `${theme}-added-only`)
+    await page.setViewportSize({ width: 480, height: 620 })
+    const copy = await card.locator(".folder-sync-card-copy").boundingBox()
+    const face = await card.locator(".folder-sync-add").boundingBox()
+    expect(face!.y).toBeGreaterThan(copy!.y + copy!.height)
+    await capture(page, testInfo, `${theme}-added-only-narrow`)
+
+    await page.setViewportSize({ width: 860, height: 620 })
+    await openFolders(page, "empty", theme)
+    await expect(add).toHaveAccessibleDescription(
+      "Have a project you want to sync? Add your own folder or use a suggestion below.",
+    )
+    await expect(suggested).toBeVisible()
+    const outlined = await card.locator(".folder-sync-add").boundingBox()
+    await pickFolder(page, "/Example/New project")
+    await expect(workspace(page, "New project")).toBeVisible()
+    await expect(suggested).toBeVisible()
+    await expect(card).toHaveCount(0)
+    await expect(add).toHaveCount(1)
+    expect(await add.boundingBox()).toMatchObject({
+      width: outlined!.width,
+      height: outlined!.height,
+    })
+    await capture(page, testInfo, `${theme}-added-and-suggested`)
+  })
+
+  test(`keeps the paper peek on the whole card and respects reduced motion in ${theme}`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" })
+    await openFolders(page, "no-suggestions", theme)
+    const card = addFolder(page)
+    const art = card.locator(".folder-sync-art")
+    const paper = art.locator(".folder-sync-page")
+    const rise = () => paper.evaluate((el) => new DOMMatrix(getComputedStyle(el).transform).m42)
+    await art.hover()
+    await expect.poll(rise).toBe(-4)
+    await card.locator(".folder-sync-card-copy").hover()
+    expect(await rise()).toBe(-4)
+    await card.locator(".folder-sync-add").hover()
+    expect(await rise()).toBe(-4)
+    await expect(art).toHaveCSS("transform", "none")
+    await page.mouse.down()
+    await expect(art).toHaveCSS("transform", "matrix(0.98, 0, 0, 0.98, 0, 0)")
+    await page.mouse.move(0, 0)
+    await page.mouse.up()
+    await expect(paper).toHaveCSS("transform", "none")
+    await page.emulateMedia({ reducedMotion: "reduce" })
+    await card.hover()
+    await expect(art).toHaveCSS("opacity", "0.9")
+    await expect(paper).toHaveCSS("transform", "none")
+    await expect(art).toHaveCSS("transform", "none")
+    await page.evaluate(() => {
+      window.__ANTIBURN_VISUAL_FOLDER_PICK__ = null
+    })
+    await card.press("Enter")
+    await expect(card).toBeFocused()
+    await expect(startSync(page)).toBeDisabled()
+  })
+
   test(`keeps suggested Add visible and keyboard-operable in ${theme}`, async ({ page }) => {
     await page.emulateMedia({ reducedMotion: "no-preference" })
     await openFolders(page, "empty", theme)
@@ -721,10 +845,12 @@ for (const theme of ["light", "dark"] as const) {
     })
     expect(geometry).toMatchObject({ height: 40, face: "28px", insideRow: true })
     expect(geometry.width).toBeGreaterThanOrEqual(40)
-    const picker = await addFolder(page).evaluate((button) => {
-      const style = getComputedStyle(button)
-      return { background: style.backgroundColor, border: style.borderTopColor }
-    })
+    const picker = await addFolder(page)
+      .locator(".folder-sync-add")
+      .evaluate((button) => {
+        const style = getComputedStyle(button)
+        return { background: style.backgroundColor, border: style.borderTopColor }
+      })
     const resting = await face()
     expect(resting).toEqual({
       background: picker.background,
@@ -780,7 +906,7 @@ for (const theme of ["light", "dark"] as const) {
 
   test(`matches the compact folder states in ${theme}`, async ({ page }, testInfo) => {
     await openFolders(page, "empty", theme)
-    await expect(page.getByText("No folders added yet")).toBeVisible()
+    await expect(page.getByText("Have a project you want to sync?")).toBeVisible()
     const suggested = page.getByRole("heading", { name: "Suggested" })
     await expect(suggested).toBeVisible()
     await expect(suggested).toHaveCSS("font-size", "15px")

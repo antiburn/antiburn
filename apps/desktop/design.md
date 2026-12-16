@@ -2156,7 +2156,7 @@ editor with synthetic access and save outcomes.
 
 Keep the heading and 80px minimum footer pinned around one scroll region for
 Added and Suggested. Use type-title-3 for the Suggested heading. Use 39px horizontal
-body insets, an 8px heading gap, a 26px section gap, a bottom-only fade, and a stable
+body insets, an 8px heading gap, a 20px section gap, a bottom-only fade, and a stable
 scrollbar gutter. Rows have a 44px minimum height, 22px indentation per level, an
 8px trailing inset, a 20px folder glyph and a 12px identity gap. Reserve the
 privacy, workspace and removal columns as labels wrap. Center the disclosure
@@ -2171,6 +2171,21 @@ Mix 6% `onboarding-ink` into the face on fine-pointer hover and 12% on press.
 Disabled buttons use the common opacity and keep the resting fill. Reduced
 motion keeps the press fill and removes the scale. The header **Add folder**
 shares the same outline color. **Start syncing** uses the solid primary style.
+
+In onboarding, reserve the first folder position for a neutral **Add folder**
+card until the user adds a folder. Mention suggestions only when they appear
+below it. If the catalog settles with no suggestions, keep the card below any
+added folders and invite the user to add another project. Show **Suggested**
+only above real suggestions. When both lists have entries, put **Add folder**
+in the header. Keep the same outlined action in each position.
+
+The whole card is one button with one focus stop. Use a 72px minimum height,
+a 64px paper folder and subtle dots behind the action. At 490px or less,
+place the action below the copy. Keep the folder grounded as the papers
+rise on hover (`duration-medium`), press (`duration-quick`) and return
+(`duration-fast`). Use `ease-out-quart`. Fade in the first row after pointer
+selection without delaying focus. Reduced motion uses only opacity changes
+with `duration-reduced-motion`. Settings keeps its existing empty row.
 
 Nested **Review** and Settings Suggested **Add** use a 28px neutral fill on
 fine-pointer hover.

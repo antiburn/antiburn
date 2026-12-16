@@ -3,6 +3,7 @@ import type { Folder, FolderSyncInputs, FolderSyncSeed, Workspace } from "./fold
 /** Named synthetic previews share a stable catalog and workspace identity. */
 export const folderSyncScenarios = [
   "empty",
+  "no-suggestions",
   "large",
   "overlap-shared",
   "overlap-mixed",
@@ -135,6 +136,9 @@ export function createFolderSyncFixture(scenario: FolderSyncScenario): FolderSyn
       },
       seed: { roots: [root("studio")] },
     }
+  }
+  if (scenario === "no-suggestions") {
+    return { inputs: { ...inputs, suggestionIds: [] }, seed: { roots: [] } }
   }
   if (scenario === "nested-review") {
     return { inputs, seed: { roots: [root("studio")], reviewedIds: ["studio"] } }

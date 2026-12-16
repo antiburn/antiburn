@@ -66,7 +66,7 @@ it("leaves the draft empty and returns focus when the platform picker is cancell
 
   await waitFor(() => expect(screen.getByRole("button", { name: "Add folder" })).toHaveFocus())
   expect(screen.queryByRole("dialog")).toBeNull()
-  expect(screen.getByText("No folders added yet")).toBeVisible()
+  expect(screen.getByText("Have a project you want to sync?")).toBeVisible()
   expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
 })
 
