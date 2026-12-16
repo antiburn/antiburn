@@ -741,14 +741,36 @@ it("clears an unconfirmed opt-out when the destination loses access", async () =
   ).not.toBeChecked()
 })
 
-it("uses the parent option to restore a subfolder’s shared workspace choice", async () => {
+it.each([false, true])("restores inheritance (unreviewed level: %s)", async (nested) => {
+  const actions = callbacks()
+  const catalog = nested
+    ? {
+        ...inputs,
+        folders: [
+          ...inputs.folders.map((folder) =>
+            folder.id === "brand"
+              ? { ...folder, parentId: "clients", displayPath: "~/Studio/Clients/Brand" }
+              : folder,
+          ),
+          {
+            id: "clients",
+            parentId: "studio",
+            name: "Clients",
+            displayPath: "~/Studio/Clients",
+            kind: "folder" as const,
+            access: "ready" as const,
+          },
+        ],
+      }
+    : inputs
   render(
     <CloudFolderSyncStep
-      inputs={inputs}
-      actions={callbacks()}
+      inputs={catalog}
+      actions={actions}
       seed={{
         roots: [{ folderId: "studio", workspaceId: "personal" }],
         assignments: { brand: "team" },
+        reviewedIds: ["studio", "brand", "campaigns"],
       }}
     />,
   )
@@ -771,8 +793,18 @@ it("uses the parent option to restore a subfolder’s shared workspace choice", 
   fireEvent.keyDown(screen.getByRole("button", { name: "Workspace for Brand, Studio Team" }), {
     key: "ArrowDown",
   })
-  const team = await screen.findByRole("menuitemradio", { name: "Studio Team", checked: true })
+  const team = await screen.findByRole("menuitemradio", {
+    name: "Studio Team",
+    checked: true,
+  })
   expect(team).toHaveAccessibleDescription('Follows "Studio"')
+  fireEvent.keyDown(team, { key: "Escape" })
+  fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+  expect(actions.startSync).toHaveBeenCalledExactlyOnceWith(
+    expect.arrayContaining([
+      { folderId: "brand", workspaceId: "team", assignment: "inherited" },
+    ]),
+  )
 })
 it("removes the parent and all its subfolders when Remove all is confirmed", async () => {
   render(
