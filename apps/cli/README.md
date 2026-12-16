@@ -266,7 +266,8 @@ antiburn get '<session_id>' --source local --agent claude-code --environment nat
   --continuation '<next_cursor>' --json
 ```
 
-Stop when `page.next_cursor` is `null`. Use `--message-view original` to
+The CLI can return an empty page while it checks for repeated records.
+Keep reading until `page.next_cursor` is `null`. Use `--message-view original` to
 inspect the local document before the CLI simplifies it for conversation
 view. This does not export the JSONL file. If a `--full` read exceeds the
 output limit, read one page at a time instead. On `source_changed`, discard
