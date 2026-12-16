@@ -20,6 +20,8 @@ use tempfile::TempDir;
 
 #[path = "cloud_integration_tests/document_views.rs"]
 mod document_views;
+#[path = "cloud_integration_tests/read_json.rs"]
+mod read_json;
 
 const WORKSPACE: &str = "18bb7532-8c59-45bc-b4b7-fc11ad27c5c1";
 const SESSION: &str = "be5fdb34-fd2d-4aad-a1ac-9369a4ca5a15";
@@ -508,9 +510,9 @@ fn searches_cloud_without_opening_the_local_database() {
     let result = read_success(fixture.run(&["search", "A + B", "--source", "cloud"]));
     assert_eq!(result["source"], "cloud");
     assert_eq!(result["workspace_id"], WORKSPACE);
-    assert_eq!(result["sessions"][0]["cloud"]["session_id"], SESSION);
-    assert!(result["sources"].get("local").is_none());
-    assert_eq!(result["sources"]["cloud"]["truncated"], true);
+    assert_eq!(result["sessions"][0]["session_id"], SESSION);
+    assert!(result.get("sources").is_none());
+    assert_eq!(result["page"]["truncated"], true);
     assert_cloud_post(
         server,
         &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
@@ -543,7 +545,7 @@ fn debug_command_uses_its_installed_cloud_broker_without_a_config() {
         json!({"origin": origin, "read_token": KEY, "personal_workspace_id": WORKSPACE}),
     ));
     assert_eq!(result["source"], "cloud");
-    assert_eq!(result["sessions"][0]["cloud"]["session_id"], SESSION);
+    assert_eq!(result["sessions"][0]["session_id"], SESSION);
     assert_cloud_post(
         server,
         &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
@@ -562,8 +564,8 @@ fn default_search_stays_local_without_a_device_connection() {
             .unwrap(),
     );
     assert_eq!(result["source"], "local");
-    assert!(result["sources"].get("cloud").is_none());
-    assert!(result["sessions"][0].get("local").is_some());
+    assert!(result.get("sources").is_none());
+    assert!(result["sessions"][0].get("identity").is_some());
 }
 
 #[test]
@@ -775,7 +777,18 @@ fn reads_one_document_and_drops_unknown_fields() {
     let output = fixture.run(&["get", SESSION, "--source", "cloud"]);
     let text = std::str::from_utf8(&output.stdout).unwrap();
     assert!(text.contains(r"Synthetic\u2060 reply\udb40\udc61."));
-    assert_eq!(read_success(output), document(SESSION, message));
+    let result = read_success(output);
+    assert_eq!(
+        result["document"]["messages"],
+        document(SESSION, message)["document"]["messages"]
+    );
+    assert!(!result.to_string().contains("synthetic"));
+    assert!(result.get("title").is_none());
+    assert!(
+        result["document"]["header"]["agent"]
+            .get("version")
+            .is_none()
+    );
     assert_cloud_request(
         server,
         &format!(
@@ -1118,12 +1131,14 @@ fn readable_workspaces_uses_the_broker_and_preserves_paging_metadata() {
             &example,
             "/v1/me/workspaces?page%5Bsize%5D=1"
         ),
-        example
+        json!({"items":example["items"],"page":{"size":1}})
     );
     let mut default = example;
     default["page"]["size"] = json!(10);
     let path = "/v1/me/workspaces?page%5Bsize%5D=10";
-    assert_eq!(workspace_request(&["workspaces"], &default, path), default);
+    let result = workspace_request(&["workspaces"], &default, path);
+    assert_eq!(result["items"], default["items"]);
+    assert_eq!(result["page"], json!({"size":10}));
     let mut first = default.clone();
     first["page"] = json!({"size":1,"next_cursor":"a+/=","previous_cursor":null,"total_count":"2"});
     let options = [
@@ -1134,7 +1149,7 @@ fn readable_workspaces_uses_the_broker_and_preserves_paging_metadata() {
         "--sort",
         "-workspace_id",
     ];
-    let first = workspace_request(
+    let result = workspace_request(
         &options,
         &first,
         "/v1/me/workspaces?page%5Bsize%5D=1&sort=-workspace_id&include_total=true",
@@ -1143,14 +1158,14 @@ fn readable_workspaces_uses_the_broker_and_preserves_paging_metadata() {
     next["items"][0] = json!({"workspace_id":"81000000-0000-4000-8000-000000000001","display_label":"Synthetic personal","kind":"personal"});
     next["page"] = json!({"size":1,"next_cursor":null,"previous_cursor":"b&c","total_count":"2"});
     let mut args = options.to_vec();
-    args.extend(["--after", first["page"]["next_cursor"].as_str().unwrap()]);
+    args.extend(["--after", result["page"]["next_cursor"].as_str().unwrap()]);
     assert_eq!(
         workspace_request(
             &args,
             &next,
             "/v1/me/workspaces?page%5Bsize%5D=1&page%5Bafter%5D=a%2B%2F%3D&sort=-workspace_id&include_total=true"
         ),
-        next
+        json!({"items":next["items"],"page":{"size":1,"previous_cursor":"b&c","total_count":"2"}})
     );
     let mut args = options.to_vec();
     args.extend([
@@ -1163,7 +1178,7 @@ fn readable_workspaces_uses_the_broker_and_preserves_paging_metadata() {
             &first,
             "/v1/me/workspaces?page%5Bsize%5D=1&page%5Bbefore%5D=b%26c&sort=-workspace_id&include_total=true"
         ),
-        first
+        result
     );
 }
 
@@ -1268,7 +1283,7 @@ fn expect_search(
 }
 
 #[test]
-fn personal_search_keeps_the_null_author_for_an_exact_filter() {
+fn personal_search_omits_the_unknown_author_for_an_exact_filter() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
     let args = [
@@ -1290,8 +1305,8 @@ fn personal_search_keeps_the_null_author_for_an_exact_filter() {
         json!({"view":"flat","query":"sample","author_id":THIRD,"limit":20}),
         page,
     );
-    row.as_object_mut().unwrap().remove("source_key");
-    assert_eq!(result["sessions"][0]["cloud"], row);
+    assert_eq!(result["sessions"][0]["session_id"], SESSION);
+    assert!(result["sessions"][0].get("author").is_none());
     assert_eq!(result["author_filter_applied"], true);
 }
 
@@ -1305,8 +1320,8 @@ fn team_search_keeps_the_author_id_when_the_display_name_is_null() {
     let fixture = Fixture::new(&origin);
     let result = read_success(fixture.run(&["search", "team", "--workspace", OTHER]));
     assert_cloud_post(server, &format!("{ROUTE_PREFIX}/{OTHER}/sessions/search"));
-    row.as_object_mut().unwrap().remove("source_key");
-    assert_eq!(result["sessions"][0]["cloud"], row);
+    assert_eq!(result["workspace_id"], OTHER);
+    assert_eq!(result["sessions"][0]["author"], json!({"user_id":THIRD}));
 }
 
 #[test]
@@ -1467,7 +1482,7 @@ fn local_continuation_rechecks_access_with_one_cloud_row() {
         json!({"view":"flat","query":"sample","limit":3}),
         search_page(vec![item(SESSION, "Cloud match", None)], 3, None),
     );
-    args.extend(["--after", first["next_cursor"].as_str().unwrap()]);
+    args.extend(["--after", first["page"]["next_cursor"].as_str().unwrap()]);
     let page = expect_search(
         &listener,
         &fixture,
@@ -1511,8 +1526,7 @@ fn scoped_author_activity_and_reverse_page_use_the_search_wire_contract() {
         reply,
     );
     assert_eq!(response["author_filter_applied"], true);
-    row.as_object_mut().unwrap().remove("source_key");
-    assert_eq!(response["sessions"][0]["cloud"], row);
+    assert_eq!(response["sessions"][0]["match"], json!({"field":"title"}));
     expect_search(
         &listener,
         &fixture,
@@ -1582,7 +1596,7 @@ fn combined_one_row_pages_exhaust_cloud_before_each_distinct_local_identity() {
         } else {
             local.push(page["sessions"][0]["local"]["identity"].to_string());
         }
-        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        cursor = page["page"]["next_cursor"].as_str().map(str::to_owned);
         assert_eq!(cursor.is_some(), index < 5);
     }
     local.sort();
@@ -1628,7 +1642,7 @@ fn combined_limit_one_skips_only_a_local_identity_on_a_previously_emitted_pair()
         assert_eq!(hit["local"]["identity"]["environment_key"], environment);
         assert_eq!(hit["local"]["identity"]["session_id"], id);
         assert!(!result.to_string().contains(key));
-        cursor = result["next_cursor"].as_str().map(str::to_owned);
+        cursor = result["page"]["next_cursor"].as_str().map(str::to_owned);
         if let Some(token) = &cursor {
             let decoded = String::from_utf8(URL_SAFE_NO_PAD.decode(token).unwrap()).unwrap();
             assert!(!decoded.contains(key));
@@ -1677,7 +1691,7 @@ fn duplicate_cloud_keys_on_different_pages_never_hide_an_eligible_row() {
             assert!(row.get("cloud").is_none());
             local_ids.push(row["local"]["identity"].clone());
         }
-        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        cursor = page["page"]["next_cursor"].as_str().map(str::to_owned);
         if let Some(value) = &cursor {
             use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
             assert!(
@@ -1750,7 +1764,7 @@ fn flat_search_accepts_an_absent_pairing_key_but_rejects_a_malformed_key() {
             assert_private_error(output, "does not match the request");
         } else {
             assert!(
-                read_success(output)["sessions"][0]["cloud"]
+                read_success(output)["sessions"][0]
                     .get("source_key")
                     .is_none()
             );
@@ -1778,7 +1792,7 @@ fn a_local_continuation_does_not_pair_a_new_hit_from_its_access_check() {
         search_page(vec![item(OTHER, "Other", None)], 1, None),
     );
     let mut next = args.to_vec();
-    next.extend(["--after", first["next_cursor"].as_str().unwrap()]);
+    next.extend(["--after", first["page"]["next_cursor"].as_str().unwrap()]);
     let second = expect_search(
         &listener,
         &fixture,
@@ -1817,7 +1831,7 @@ fn a_pair_cannot_hide_a_local_hit_after_the_publication_changes() {
         search_page(vec![row.clone()], 2, None),
     );
     let mut next = vec!["search", "sample", "--source", "all", "--limit", "1"];
-    next.extend(["--after", first["next_cursor"].as_str().unwrap()]);
+    next.extend(["--after", first["page"]["next_cursor"].as_str().unwrap()]);
     let continued = expect_search(
         &listener,
         &fixture,
@@ -1891,7 +1905,7 @@ fn changing_readers_invalidates_the_cursor_but_does_not_change_the_upload_bindin
         )
     };
     assert_private_error(
-        changed_reader(&["--after", first["next_cursor"].as_str().unwrap()]),
+        changed_reader(&["--after", first["page"]["next_cursor"].as_str().unwrap()]),
         "another search or account",
     );
     let server = serve_on(listener, http("200 OK", &page.to_string()));
@@ -2040,7 +2054,33 @@ fn flat_reads_keep_public_metadata_and_omit_unknown_nested_fields() {
     );
     assert_eq!(result["schema_version"], 1);
     assert_eq!(result["page"], reply["page"]);
-    assert_eq!(result["items"][0], expected);
+    assert_eq!(result["workspace_id"], WORKSPACE);
+    let short = &result["items"][0];
+    assert_eq!(result["catalog_coverage"], "current");
+    assert!(short.get("catalog_coverage").is_none());
+    assert_eq!(short["links"]["pull_requests"][0]["number"], 42);
+    assert_eq!(short["links"]["pull_requests_truncated"], true);
+    assert_eq!(short["relationships"]["parent_session_id"], OTHER);
+    assert_eq!(short["relationships"]["is_fork"], false);
+    assert!(short["relationships"].get("is_side_chat").is_none());
+    assert!(short.get("usage").is_none());
+    assert!(short.get("cost").is_none());
+    assert!(!short.to_string().contains("private"));
+    assert!(result.to_string().len() * 2 < expected.to_string().len());
+    for (sort, field) in [("-cost", "cost"), ("-total_tokens", "usage")] {
+        let (origin, server) = serve(http("200 OK", &reply.to_string()));
+        let sorted = read_success(Fixture::new(&origin).run(&[
+            "search", "--source", "cloud", "--sort", sort, "--limit", "2",
+        ]));
+        assert_cloud_post(
+            server,
+            &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+        );
+        assert_eq!(sorted["sort"], sort);
+        let mut counters = expected[field].clone();
+        counters.as_object_mut().unwrap().remove("coverage_reasons");
+        assert_eq!(sorted["sessions"][0][field], counters);
+    }
 
     let (origin, server) = serve(http("200 OK", &reply.to_string()));
     let search =
@@ -2049,7 +2089,7 @@ fn flat_reads_keep_public_metadata_and_omit_unknown_nested_fields() {
         server,
         &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
     );
-    assert_eq!(search["sessions"][0]["cloud"], expected);
+    assert_eq!(&search["sessions"][0], short);
     assert_eq!(search["catalog_coverage"], "current");
 }
 
@@ -2285,8 +2325,18 @@ fn costs_keeps_exact_amounts_and_distinguishes_unknown_from_zero() {
             "{ROUTE_PREFIX}/{WORKSPACE}/costs?group_by=author&from=2026-01-01&until=2026-02-01&author_id={THIRD}&repository=example%2Fwidgets"
         ),
     );
-    assert_eq!(result, reply);
+    assert_eq!(result["date_basis"], "session_start");
+    assert_eq!(result["known_usd"], reply["known_usd"]);
+    assert_eq!(result["excluded"], reply["excluded"]);
     reply["known_usd"] = json!("1.000000000000000000001");
+    let (origin, server) = serve(http("200 OK", &reply.to_string()));
+    let result = read_success(Fixture::new(&origin).run(&args));
+    server.join().unwrap();
+    assert_eq!(result["known_usd"], reply["known_usd"]);
+    assert_eq!(result["price"], reply["price"]);
+    assert_eq!(result["coverage"], reply["coverage"]);
+    assert_eq!(result["buckets"][0].get("known_usd"), Some(&Value::Null));
+    assert!(result["buckets"][0].get("url").is_none());
     let (origin, server) = serve(http("200 OK", &reply.to_string()));
     let fixture = Fixture::new(&origin);
     let output = fixture.run_connected(fixture.command().args(args));
@@ -2364,7 +2414,7 @@ fn a_list_hit_selects_the_document_and_revision_used_for_a_citation() {
         );
         assert_eq!(result["revision"], REVISION);
         assert_eq!(result["session_id"], SESSION);
-        assert_eq!(result.get("title"), Some(&json!(title)));
+        assert_eq!(result["title"], json!(title));
         assert_eq!(result["document"]["header"]["title"], "Recorded title");
         let message = &result["document"]["messages"][0];
         assert_eq!(message["id"], "message:1");
@@ -2471,7 +2521,7 @@ fn tool_search_returns_a_target_for_a_revision_pinned_evidence_read() {
     );
     assert_eq!(result["event_coverage"], search_reply["event_coverage"]);
     assert_eq!(result["summary"], search_reply["summary"]);
-    let hit = &result["sessions"][0]["cloud"];
+    let hit = &result["sessions"][0];
     assert_eq!(hit["matched_event"], event);
     let mut reply = evidence_page();
     reply["continuation"] = Value::Null;
@@ -2500,12 +2550,11 @@ fn tool_search_returns_a_target_for_a_revision_pinned_evidence_read() {
         ),
     );
     assert_eq!(evidence["continuation"], Value::Null);
-    assert_eq!(
-        evidence["content"]["document"]["messages"][0]["turn_id"],
-        "turn:1"
-    );
+    assert_eq!(evidence["document"]["messages"][0]["turn_id"], "turn:1");
     assert_eq!(evidence["events"], reply["events"]);
-    assert_eq!(evidence["content"], reply["content"]);
+    assert_eq!(evidence["document"], reply["content"]["document"]);
+    assert_eq!(evidence["ranges"], reply["content"]["ranges"]);
+    assert!(evidence.get("content").is_none());
     assert!(evidence["summary"].get("source_key").is_none());
 }
 
@@ -2651,7 +2700,12 @@ fn evidence_accepts_a_selected_part_without_its_container_id() {
         {"path":"/messages/6/parts","start":2}
     ]);
     reply["events"] = json!({"indexed":true,"truncated":false,"items":[]});
-    assert_eq!(read_success(read_targeted_evidence(&reply, true)), reply);
+    let result = read_success(read_targeted_evidence(&reply, true));
+    assert_eq!(result["document"]["messages"][0]["id"], "message:1");
+    assert_eq!(
+        result["document"]["messages"][0]["parts"],
+        reply["content"]["document"]["messages"][0]["parts"]
+    );
 
     assert_private_error(
         read_targeted_evidence(&reply, false),
@@ -2695,7 +2749,9 @@ fn evidence_accepts_partial_targets_with_fragments_at_the_selected_indices() {
          "encoding":"json","offset_bytes":0,"data":"{\"example\":","complete":false}
     ]);
     reply["continuation"] = json!("next+/=");
-    assert_eq!(read_success(read_targeted_evidence(&reply, true)), reply);
+    let result = read_success(read_targeted_evidence(&reply, true));
+    assert_eq!(result["fragments"], reply["content"]["fragments"]);
+    assert_eq!(result["continuation"], "next+/=");
 
     for path in [
         "/messages/5/parts/9/input/value",
@@ -2721,7 +2777,8 @@ fn evidence_accepts_partial_targets_with_fragments_at_the_selected_indices() {
 
     reply["content"]["fragments"][0]["path"] = json!("/messages/4");
     reply["content"]["fragments"][0]["encoding"] = json!("json");
-    assert_eq!(read_success(read_targeted_evidence(&reply, true)), reply);
+    let result = read_success(read_targeted_evidence(&reply, true));
+    assert_eq!(result["fragments"][0]["data_omitted"], true);
 }
 
 fn read_targeted_evidence(reply: &Value, select_part: bool) -> Output {
@@ -2779,7 +2836,8 @@ fn evidence_preserves_fragment_offsets_and_opaque_continuation() {
             "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?view=evidence&continuation=opaque%2B%2F%3D"
         ),
     );
-    assert_eq!(result, reply);
+    assert_eq!(result["fragments"], reply["content"]["fragments"]);
+    assert_eq!(result["continuation"], reply["continuation"]);
 }
 
 fn member_exchange(args: &[&str], query: Value, status: &str, response: &str) -> Output {
@@ -2826,13 +2884,13 @@ fn member_directory_sends_only_the_selected_filter_and_opaque_page() {
     ] {
         assert_eq!(
             read_success(member_exchange(&args, query, "200 OK", &page.to_string())),
-            page
+            json!({"workspace_id":OTHER,"items":page["items"],"page":{"size":10}})
         );
     }
     let mut first = page.clone();
     first["page"]["size"] = json!(1);
     first["page"]["next_cursor"] = json!("s+/=1");
-    let first = read_success(member_exchange(
+    let result = read_success(member_exchange(
         &["--limit", "1"],
         json!({"page":{"size":1}}),
         "200 OK",
@@ -2848,13 +2906,13 @@ fn member_directory_sends_only_the_selected_filter_and_opaque_page() {
                 "--limit",
                 "1",
                 "--after",
-                first["page"]["next_cursor"].as_str().unwrap()
+                result["page"]["next_cursor"].as_str().unwrap()
             ],
             json!({"page":{"size":1,"after":"s+/=1"}}),
             "200 OK",
             &next.to_string()
         )),
-        next
+        json!({"workspace_id":OTHER,"items":[{"user_id":next["items"][0]["user_id"]}],"page":{"size":1,"previous_cursor":"b&?"}})
     );
     assert_eq!(
         read_success(member_exchange(
@@ -2868,7 +2926,7 @@ fn member_directory_sends_only_the_selected_filter_and_opaque_page() {
             "200 OK",
             &first.to_string()
         )),
-        first
+        result
     );
 }
 

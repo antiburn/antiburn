@@ -24,8 +24,10 @@ pub(super) const SESSION_METADATA_COLUMNS: &str = "environment_key, agent, sessi
 pub struct SearchSession {
     pub identity: SessionIdentity,
     /// The stored title, excluding titles marked as excerpts and unknown sources.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Last known activity in Unix seconds, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at_epoch: Option<i64>,
 }
 

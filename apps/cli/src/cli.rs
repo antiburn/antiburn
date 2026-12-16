@@ -88,7 +88,7 @@ pub struct SearchArgs {
         },
     )]
     pub(crate) source: Option<SearchMode>,
-    /// Print structured JSON instead of a text summary.
+    /// Print results as JSON.
     #[arg(long)]
     pub(crate) json: bool,
     /// Cloud workspace UUID to search. Defaults to cloud.workspace_id or your Personal workspace.
@@ -112,7 +112,7 @@ pub struct ListArgs {
     /// Maximum results (1 to 100).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=i64::from(MAX_SEARCH_LIMIT)))]
     pub(crate) limit: Option<u16>,
-    /// Print the items and page metadata as JSON.
+    /// Print results as JSON.
     #[arg(long)]
     pub(crate) json: bool,
     #[command(flatten)]
@@ -233,7 +233,7 @@ pub struct GetArgs {
     #[cfg(feature = "cloud")]
     #[command(flatten)]
     pub(crate) evidence: EvidenceArgs,
-    /// Print structured JSON instead of a text summary.
+    /// Print the selected document or evidence page as JSON.
     #[arg(long)]
     pub(crate) json: bool,
 }
@@ -344,7 +344,7 @@ pub struct WorkspacesArgs {
     /// Sort by workspace ID. The default order is ascending.
     #[arg(long, value_parser = ["workspace_id", "-workspace_id"], allow_hyphen_values = true)]
     pub(crate) sort: Option<String>,
-    /// Print the items and page metadata as JSON.
+    /// Print results as JSON.
     #[arg(long)]
     pub(crate) json: bool,
 }
@@ -368,7 +368,7 @@ pub struct MembersArgs {
     pub(crate) after: Option<String>,
     #[arg(long, allow_hyphen_values = true)]
     pub(crate) before: Option<String>,
-    /// Print member IDs, display names, and page metadata as JSON.
+    /// Print results as JSON.
     #[arg(long)]
     pub(crate) json: bool,
 }
@@ -398,7 +398,7 @@ pub struct CostsArgs {
     /// Keep sessions linked to a visible repository ID or owner/name.
     #[arg(long, value_parser = parse_selector)]
     pub(crate) repo: Option<String>,
-    /// Print the exact report fields as JSON.
+    /// Print results as JSON.
     #[arg(long)]
     pub(crate) json: bool,
 }

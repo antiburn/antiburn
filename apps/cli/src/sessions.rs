@@ -70,62 +70,55 @@ impl SessionMatch {
                 cloud.workspace_id,
                 cloud.revision
             );
-            if let Some((kind, message_id, part_id)) = cloud.evidence_target() {
-                let _ = write!(text, "  Match: {}", safe_text(kind));
-                if let Some(id) = message_id {
-                    let _ = write!(text, " · message {}", safe_text(id));
-                }
-                if let Some(id) = part_id {
-                    let _ = write!(text, " · part {}", safe_text(id));
-                }
-                text.push('\n');
-            }
+            cloud.write_matches(text);
         }
     }
 }
 
 /// Records whether this source reported more matches on this page.
 /// Local truncation stays false until combined search reaches the local index.
+#[cfg(feature = "cloud")]
 #[derive(Serialize)]
 pub(crate) struct SourceState {
     pub truncated: bool,
 }
 
+#[cfg(feature = "cloud")]
 #[derive(Serialize)]
 pub(crate) struct SearchSources {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub local: Option<SourceState>,
-    #[cfg(feature = "cloud")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cloud: Option<SourceState>,
+    pub local: SourceState,
+    pub cloud: SourceState,
 }
 
-/// The search response uses the same session entry shape for every source.
 #[derive(Serialize)]
-pub(crate) struct SearchResponse {
-    pub source: &'static str,
-    pub sources: SearchSources,
-    #[cfg(feature = "cloud")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace_id: Option<uuid::Uuid>,
-    pub sessions: Vec<SessionMatch>,
+pub(crate) struct SearchPage {
     pub truncated: bool,
-    /// Cloud page cursor for the next `--after`, when more results exist.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_cursor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub rank_version: Option<u32>,
+    pub total: Option<String>,
+    pub limit: u16,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SearchResponse {
+    pub source: &'static str,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<SearchSources>,
+    #[cfg(feature = "cloud")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<uuid::Uuid>,
+    pub sessions: Vec<SessionMatch>,
+    pub page: SearchPage,
     /// Whether the service applied a requested author filter. Absent when no author filter was set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author_filter_applied: Option<bool>,
     #[cfg(feature = "cloud")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema_version: Option<u32>,
-    #[cfg(feature = "cloud")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub page: Option<cloud::query::Page>,
     #[cfg(feature = "cloud")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_incomplete: Option<bool>,
@@ -149,6 +142,7 @@ pub struct SessionOutput {
 enum SessionResult {
     Search {
         response: Box<SearchResponse>,
+        sort: Option<String>,
         #[cfg(feature = "cloud")]
         paging: Option<Box<paging::Context>>,
     },
@@ -169,8 +163,13 @@ impl SessionOutput {
             json,
             result: SessionResult::Search {
                 #[cfg(feature = "cloud")]
+                sort: args.page.sort.clone(),
+                #[cfg(not(feature = "cloud"))]
+                sort: None,
+                #[cfg(feature = "cloud")]
                 paging: (!json
-                    && (response.next_cursor.is_some() || response.previous_cursor.is_some()))
+                    && (response.page.next_cursor.is_some()
+                        || response.page.previous_cursor.is_some()))
                 .then(|| {
                     Box::new(paging::Context {
                         args,
@@ -190,14 +189,13 @@ impl SessionOutput {
         terminal: crate::terminal::Terminal,
     ) -> Result<(), String> {
         if self.json {
-            return match self.result {
-                SessionResult::Search { response, .. } => {
-                    super::write_response(writer, &response).await
+            let bytes = match self.result {
+                SessionResult::Search { response, sort, .. } => {
+                    crate::read_json::search(&response, sort.as_deref())?
                 }
-                SessionResult::Get(response) => {
-                    super::write_output(writer, &response.to_json()?).await
-                }
+                SessionResult::Get(response) => crate::read_json::document(&response)?,
             };
+            return super::write_output(writer, &bytes).await;
         }
         let mut text = String::new();
         match self.result {
@@ -205,6 +203,7 @@ impl SessionOutput {
                 response,
                 #[cfg(feature = "cloud")]
                 paging,
+                ..
             } => {
                 let count = response.sessions.len();
                 let _ = writeln!(
@@ -225,7 +224,7 @@ impl SessionOutput {
                         text.push_str("Some matching sessions lack a current search index.\n");
                     }
                 }
-                if response.truncated {
+                if response.page.truncated {
                     text.push_str("More matches may exist. Narrow the query or raise --limit.\n");
                 }
                 #[cfg(feature = "cloud")]
@@ -319,13 +318,8 @@ pub(crate) async fn search(
         .map_err(CliError::runtime)?;
     Ok(SearchResponse {
         source: "local",
-        sources: SearchSources {
-            local: Some(SourceState {
-                truncated: result.truncated,
-            }),
-            #[cfg(feature = "cloud")]
-            cloud: None,
-        },
+        #[cfg(feature = "cloud")]
+        sources: None,
         #[cfg(feature = "cloud")]
         workspace_id: None,
         sessions: result
@@ -333,15 +327,16 @@ pub(crate) async fn search(
             .into_iter()
             .map(SessionMatch::local)
             .collect(),
-        truncated: result.truncated,
-        next_cursor: None,
-        previous_cursor: None,
-        rank_version: None,
+        page: SearchPage {
+            limit,
+            truncated: result.truncated,
+            next_cursor: None,
+            previous_cursor: None,
+            total: None,
+        },
         author_filter_applied: None,
         #[cfg(feature = "cloud")]
         schema_version: None,
-        #[cfg(feature = "cloud")]
-        page: None,
         #[cfg(feature = "cloud")]
         index_incomplete: None,
         #[cfg(feature = "cloud")]

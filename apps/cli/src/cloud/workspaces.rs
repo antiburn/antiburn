@@ -31,11 +31,20 @@ enum Kind {
 #[derive(Deserialize, Serialize)]
 struct Page {
     size: u16,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[serde(
+        deserialize_with = "Deserialize::deserialize",
+        skip_serializing_if = "Option::is_none"
+    )]
     next_cursor: Option<String>,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[serde(
+        deserialize_with = "Deserialize::deserialize",
+        skip_serializing_if = "Option::is_none"
+    )]
     previous_cursor: Option<String>,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[serde(
+        deserialize_with = "Deserialize::deserialize",
+        skip_serializing_if = "Option::is_none"
+    )]
     total_count: Option<String>,
 }
 
@@ -73,9 +82,7 @@ pub(crate) async fn list(args: WorkspacesArgs, config: &Config) -> Result<String
         return Err(INVALID_PAGE.into());
     }
     if args.json {
-        return serde_json::to_string(&list)
-            .map(|json| format!("{json}\n"))
-            .map_err(|e| e.to_string());
+        return crate::read_json::render(&list);
     }
     let mut text = String::new();
     if list.items.is_empty() {

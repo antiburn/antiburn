@@ -46,7 +46,13 @@ fn cloud_reads_require_the_selected_message_view() {
             if let Some(error) = error {
                 assert_private_error(output, error);
             } else {
-                assert_eq!(read_success(output), body);
+                let result = read_success(output);
+                if options.is_empty() {
+                    assert_eq!(result, body);
+                } else {
+                    assert_eq!(result["document"], body["content"]["document"]);
+                    assert_eq!(result["ranges"], body["content"]["ranges"]);
+                }
             }
             assert_cloud_request(
                 server,
@@ -99,7 +105,7 @@ fn an_old_server_can_read_original_after_rejecting_the_new_query_field() {
 }
 
 #[test]
-fn compact_evidence_keeps_attachment_markers_and_sparse_anchors_without_headers() {
+fn evidence_keeps_attachment_markers_and_sparse_anchors_without_headers() {
     let mut page = evidence_page();
     let envelope = page.as_object_mut().unwrap();
     envelope.remove("title");
@@ -133,7 +139,12 @@ fn compact_evidence_keeps_attachment_markers_and_sparse_anchors_without_headers(
         "next",
     ];
     let (origin, server) = serve(http("200 OK", &page.to_string()));
-    assert_eq!(read_success(Fixture::new(&origin).run(&args)), page);
+    let result = read_success(Fixture::new(&origin).run(&args));
+    assert_eq!(result["ranges"], page["content"]["ranges"]);
+    assert_eq!(
+        result["document"]["messages"],
+        page["content"]["document"]["messages"]
+    );
     assert_cloud_request(server, &query);
 
     let (origin, server) = serve(http("200 OK", &page.to_string()));

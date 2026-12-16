@@ -35,18 +35,28 @@ struct MemberList {
 #[derive(Deserialize, Serialize)]
 struct Member {
     user_id: Uuid,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[serde(
+        deserialize_with = "Deserialize::deserialize",
+        skip_serializing_if = "Option::is_none"
+    )]
     display_name: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
 struct Page {
     size: u16,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[serde(
+        deserialize_with = "Deserialize::deserialize",
+        skip_serializing_if = "Option::is_none"
+    )]
     next_cursor: Option<String>,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[serde(
+        deserialize_with = "Deserialize::deserialize",
+        skip_serializing_if = "Option::is_none"
+    )]
     previous_cursor: Option<String>,
-    total_count: (),
+    #[serde(skip_serializing, rename = "total_count")]
+    _total_count: (),
 }
 
 pub(crate) async fn list(args: MembersArgs, config: &Config) -> Result<String, String> {
@@ -67,9 +77,16 @@ pub(crate) async fn list(args: MembersArgs, config: &Config) -> Result<String, S
     };
     let result = fetch(&client, args.workspace, query).await?;
     if args.json {
-        return serde_json::to_string(&result)
-            .map(|json| format!("{json}\n"))
-            .map_err(|e| e.to_string());
+        #[derive(Serialize)]
+        struct Directory {
+            workspace_id: Uuid,
+            #[serde(flatten)]
+            members: MemberList,
+        }
+        return crate::read_json::render(&Directory {
+            workspace_id: args.workspace,
+            members: result,
+        });
     }
     let mut text = String::new();
     for member in result.items {

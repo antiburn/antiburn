@@ -6,6 +6,7 @@ mod config;
 mod delivery;
 mod document;
 mod logging;
+mod read_json;
 pub mod search;
 mod sessions;
 mod terminal;

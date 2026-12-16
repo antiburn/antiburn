@@ -154,6 +154,8 @@ struct Limitation {
     area: String,
     reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     start: Option<String>,
@@ -387,6 +389,11 @@ enum Role {
     Unknown,
 }
 
+/// A sparse page can omit the speaker of a typed part. Never infer a role for it.
+pub(crate) fn conversation_speaker(message: &serde_json::Value) -> bool {
+    message.get("role").is_none() || matches!(message["role"].as_str(), Some("user" | "assistant"))
+}
+
 impl SessionDocument {
     /// Parse supported documents once. If decoding fails, check the envelope version first.
     #[cfg(feature = "cloud")]
@@ -466,9 +473,10 @@ impl SessionDocument {
         self.revision.as_deref()?.parse().ok()
     }
 
-    /// Serialize the typed document, escaping terminal control and format characters.
-    pub(crate) fn to_json(&self) -> Result<Vec<u8>, String> {
-        encode_json(self)
+    /// Call after view validation. A missing echo then means a legacy original read.
+    #[cfg(feature = "cloud")]
+    pub(crate) fn is_original(&self) -> bool {
+        self.source == Source::Cloud && self.message_view != Some(MessageView::Conversation)
     }
 
     /// Escape captured text so it cannot control the terminal.
@@ -556,9 +564,61 @@ impl SessionDocument {
                     )?;
                     continue;
                 }
-                if matches!(part.kind.as_str(), "text" | "refusal")
+                #[cfg(feature = "cloud")]
+                if let Some(Payload::Json { value }) = &part.details.value
+                    && let Some(event) =
+                        codex_event(&part.kind, part.details.semantic_type.as_deref(), value)
+                {
+                    writeln!(
+                        output,
+                        "{} / {}\n{}",
+                        safe_text(&message.id),
+                        safe_text(&part.id),
+                        event.label(part.details.status.as_deref())
+                    )?;
+                    omitted_parts = true;
+                    continue;
+                }
+                if matches!(
+                    part.kind.as_str(),
+                    "tool_call" | "tool_result" | "skill_use"
+                ) {
+                    #[cfg(feature = "cloud")]
+                    let operation = part
+                        .details
+                        .semantics
+                        .as_ref()
+                        .and_then(|s| s.operation.as_deref());
+                    #[cfg(not(feature = "cloud"))]
+                    let operation = None;
+                    let outcome = part.details.outcome.as_ref();
+                    let action = action_label(
+                        &part.kind,
+                        part.details.name.as_deref(),
+                        operation,
+                        outcome
+                            .map(|o| o.status.as_str())
+                            .or(part.details.status.as_deref()),
+                        outcome.and_then(|o| o.exit_code.as_deref()),
+                        part.details.tool_call_part_id.as_deref(),
+                    );
+                    writeln!(
+                        output,
+                        "{} / {}\n{action}",
+                        safe_text(&message.id),
+                        safe_text(&part.id)
+                    )?;
+                    omitted_parts |= part.details.input.is_some() || part.details.output.is_some();
+                } else if matches!(part.kind.as_str(), "text" | "refusal")
                     && let Some(text) = &part.text
                 {
+                    #[cfg(feature = "cloud")]
+                    if self.message_view == Some(MessageView::Conversation)
+                        && !matches!(message.role, Role::User | Role::Assistant)
+                    {
+                        omitted_parts = true;
+                        continue;
+                    }
                     write!(output, "{}", safe_text(&message.id))?;
                     output.write_all(b" / ")?;
                     write!(output, "{}", safe_text(&part.id))?;
@@ -572,10 +632,87 @@ impl SessionDocument {
             }
         }
         if omitted_parts {
-            writeln!(output, "Use --json to read the other message parts.")?;
+            #[cfg(feature = "cloud")]
+            if self.is_original() {
+                writeln!(output, "Use --json for recorded details.")?;
+                return Ok(());
+            }
+            #[cfg(feature = "cloud")]
+            if self.source == Source::Cloud {
+                writeln!(
+                    output,
+                    "Use --message-view original --json for recorded details."
+                )?;
+                return Ok(());
+            }
+            writeln!(
+                output,
+                "Some parts are omitted. Check the source in the recording app."
+            )?;
         }
         Ok(())
     }
+}
+
+/// Only display the public event identifiers. The payload can contain captured text.
+#[cfg(feature = "cloud")]
+pub(crate) struct CodexEvent<'a> {
+    pub(crate) code: &'a str,
+    pub(crate) status: Option<&'a str>,
+}
+
+#[cfg(feature = "cloud")]
+impl CodexEvent<'_> {
+    pub(crate) fn label(&self, status: Option<&str>) -> String {
+        action_label(
+            "antiburn.codex_event",
+            Some(self.code),
+            None,
+            status.or(self.status),
+            None,
+            None,
+        )
+    }
+}
+
+#[cfg(feature = "cloud")]
+pub(crate) fn codex_event<'a>(
+    kind: &str,
+    semantic_type: Option<&str>,
+    value: &'a Value,
+) -> Option<CodexEvent<'a>> {
+    if kind != "structured" || semantic_type != Some("antiburn.codex_event") {
+        return None;
+    }
+    Some(CodexEvent {
+        code: value["code"].as_str()?,
+        status: value["status"].as_str(),
+    })
+}
+
+/// Do not infer success or pair a result by its position in the transcript.
+pub(crate) fn action_label(
+    kind: &str,
+    name: Option<&str>,
+    operation: Option<&str>,
+    outcome: Option<&str>,
+    exit_code: Option<&str>,
+    call_id: Option<&str>,
+) -> String {
+    let mut label = safe_text(kind).to_string();
+    for (prefix, value) in [
+        (": ", name),
+        (" · ", operation),
+        (" · ", outcome),
+        (" · exit ", exit_code),
+        (" · call ", call_id),
+    ] {
+        if let Some(value) = value {
+            label.push_str(prefix);
+            label.push_str(&safe_text(value).to_string());
+        }
+    }
+    label
 }
 
 /// Encode public document fields without raw terminal control or format characters.

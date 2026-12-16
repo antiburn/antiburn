@@ -201,6 +201,7 @@ fn local_document(
                     .map(|area| Limitation {
                         area: area.into(),
                         reason: "local_projection_limited".into(),
+                        count: None,
                         note: None,
                         start: None,
                         end: None,
