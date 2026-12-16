@@ -85,6 +85,50 @@ fn full_joins_overlapping_slices_and_counts_utf8_bytes() {
 }
 
 #[test]
+fn full_original_rejects_conflicting_nulls_in_either_order() {
+    for (before, after) in [(Value::Null, json!("1.0")), (json!("1.0"), Value::Null)] {
+        let (mut first, mut last) = pages();
+        for (page, version) in [(&mut first, before), (&mut last, after)] {
+            page["message_view"] = json!("original");
+            page["document"]["header"] = json!({"agent":{"version":version}});
+        }
+        failed(
+            run_view(first, http("200 OK", &last.to_string()), "original"),
+            "evidence_unavailable",
+        );
+    }
+}
+
+#[test]
+fn full_original_keeps_matching_nulls_and_fills_omitted_fields() {
+    let (mut first, mut last) = pages();
+    for page in [&mut first, &mut last] {
+        page["message_view"] = json!("original");
+        page["document"]["header"] = json!({"agent":{"version":null}});
+    }
+    last["document"]["header"]["agent"]["name"] = json!("Example");
+    let result = read_success(run_view(
+        first,
+        http("200 OK", &last.to_string()),
+        "original",
+    ));
+    assert_eq!(
+        result["document"]["header"]["agent"],
+        json!({"version":null,"name":"Example"})
+    );
+}
+
+#[test]
+fn full_rejects_a_fragment_that_overwrites_null() {
+    let (mut first, last) = pages();
+    first["document"]["messages"][0]["parts"][1]["text"] = Value::Null;
+    failed(
+        run(first, http("200 OK", &last.to_string())),
+        "evidence_unavailable",
+    );
+}
+
+#[test]
 fn full_original_joins_usage_evidence_fragments() {
     let (mut first, mut last) = pages();
     let prefix = r#"{"id":"usage:1","scope":{"kind":"session"},"tokens":{"total":"4"#;

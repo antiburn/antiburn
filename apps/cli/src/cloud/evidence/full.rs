@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, map::Entry};
 
 use super::{
     CloudClient, Encoding, EvidenceArgs, EvidencePage, Fragment, MessageView, PageKind,
@@ -88,7 +88,7 @@ impl Document {
                 continue;
             }
             let mut path = format!("/{key}");
-            let field = self.fields.entry(key).or_insert(Value::Null);
+            let field = field_slot(self.fields.entry(key));
             merge(field, value, &mut path, &mut starts, &mut self.indices)?;
         }
         for fragment in page.page.fragments.drain(..) {
@@ -128,13 +128,12 @@ impl Document {
         // containers inside arbitrary payloads from numeric keys.
         let mut tokens = path.split('/').skip(1).peekable();
         let root = tokens.next().ok_or(INVALID)?;
-        let mut current = self.fields.entry(root).or_insert(Value::Null);
+        let (mut current, mut vacant) = field_slot(self.fields.entry(root));
         let mut parent = format!("/{root}");
         while let Some(token) = tokens.next() {
-            if current.is_null() && parent == "/usage_evidence" && array_index(token).is_none() {
+            if vacant && parent == "/usage_evidence" && array_index(token).is_none() {
                 *current = Value::Object(Map::new());
-            }
-            if current.is_null()
+            } else if vacant
                 && (matches!(
                     parent.as_str(),
                     "/messages"
@@ -151,34 +150,33 @@ impl Document {
                 *current = Value::Array(Vec::new());
                 self.indices.insert(parent.clone(), Vec::new());
             }
-            current = match current {
-                Value::Object(fields) => fields
-                    .entry(token.replace("~1", "/").replace("~0", "~"))
-                    .or_insert(Value::Null),
+            (current, vacant) = match current {
+                Value::Object(fields) => {
+                    field_slot(fields.entry(token.replace("~1", "/").replace("~0", "~")))
+                }
                 Value::Array(items) => {
                     let index = array_index(token).ok_or(INVALID)?;
                     let positions = self.indices.get_mut(&parent).ok_or(INVALID)?;
-                    let slot = match positions.binary_search(&index) {
-                        Ok(slot) => slot,
+                    match positions.binary_search(&index) {
+                        Ok(slot) => (&mut items[slot], false),
                         Err(slot) if slot == items.len() && tokens.peek().is_none() => {
                             positions.push(index);
                             items.push(Value::Null);
-                            slot
+                            (&mut items[slot], true)
                         }
                         _ => return Err(INVALID),
-                    };
-                    &mut items[slot]
+                    }
                 }
                 _ => return Err(INVALID),
             };
             parent.push('/');
             parent.push_str(token);
         }
-        if !current.is_null() {
+        if !vacant {
             return Err(INVALID);
         }
         merge(
-            current,
+            (current, vacant),
             value,
             &mut parent,
             &mut HashMap::new(),
@@ -221,10 +219,18 @@ fn escape(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
 }
 
+/// A new slot uses null until merge fills it. An existing null is a supplied value.
+fn field_slot(entry: Entry<'_>) -> (&mut Value, bool) {
+    match entry {
+        Entry::Occupied(field) => (field.into_mut(), false),
+        Entry::Vacant(field) => (field.insert(Value::Null), true),
+    }
+}
+
 /// Only identical leaves may overlap. Resolve nested ranges against their
 /// original path, even when a filtered view skips earlier array elements.
 fn merge(
-    dest: &mut Value,
+    (dest, vacant): (&mut Value, bool),
     value: Value,
     path: &mut String,
     starts: &mut HashMap<String, u32>,
@@ -233,25 +239,19 @@ fn merge(
     let length = path.len();
     match value {
         Value::Object(fields) => {
-            if dest.is_null() {
+            if vacant {
                 *dest = Value::Object(Map::new());
             }
             let object = dest.as_object_mut().ok_or(INVALID)?;
             for (key, value) in fields {
                 path.push('/');
                 path.push_str(&escape(&key));
-                merge(
-                    object.entry(key).or_insert(Value::Null),
-                    value,
-                    path,
-                    starts,
-                    indices,
-                )?;
+                merge(field_slot(object.entry(key)), value, path, starts, indices)?;
                 path.truncate(length);
             }
         }
         Value::Array(values) => {
-            if dest.is_null() {
+            if vacant {
                 *dest = Value::Array(Vec::new());
             }
             let array = dest.as_array_mut().ok_or(INVALID)?;
@@ -262,22 +262,22 @@ fn merge(
                     .checked_add(u32::try_from(offset).map_err(|_| INVALID)?)
                     .ok_or(INVALID)?;
                 let slot = match positions.binary_search(&index) {
-                    Ok(slot) => slot,
+                    Ok(slot) => (&mut array[slot], false),
                     Err(slot) if slot == array.len() => {
                         positions.push(index);
                         array.push(Value::Null);
-                        slot
+                        (&mut array[slot], true)
                     }
                     _ => return Err(INVALID),
                 };
                 path.push('/');
                 path.push_str(&index.to_string());
-                merge(&mut array[slot], value, path, starts, indices)?;
+                merge(slot, value, path, starts, indices)?;
                 path.truncate(length);
             }
             indices.insert(path.clone(), positions);
         }
-        leaf if dest.is_null() || *dest == leaf => *dest = leaf,
+        leaf if vacant || *dest == leaf => *dest = leaf,
         _ => return Err(INVALID),
     }
     Ok(())

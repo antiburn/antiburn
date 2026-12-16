@@ -1,6 +1,7 @@
 use super::{
-    Fixture, REVISION, ROUTE_PREFIX, SESSION, WORKSPACE, assert_cloud_request,
-    assert_private_error, document, evidence_page, http, json, read_success, serve,
+    ErrorKind, Fixture, REVISION, ROUTE_PREFIX, SESSION, TcpListener, WORKSPACE,
+    assert_cloud_request, assert_private_error, document, evidence_page, http, json, read_success,
+    serve, serve_on,
 };
 
 #[test]
@@ -120,9 +121,15 @@ fn cloud_reads_require_the_selected_message_view() {
 
 #[test]
 fn original_view_never_retries_without_the_selected_view() {
-    let (origin, server) = serve(http("400 Bad Request", r#"{"code":"invalid_query"}"#));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    fixture.set_cloud_option("request_timeout_secs", json!(1));
+    let server = serve_on(
+        listener.try_clone().unwrap(),
+        http("400 Bad Request", r#"{"code":"invalid_query"}"#),
+    );
     assert_private_error(
-        Fixture::new(&origin).run(&[
+        fixture.run(&[
             "get",
             SESSION,
             "--source",
@@ -139,6 +146,10 @@ fn original_view_never_retries_without_the_selected_view() {
         &format!(
             "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?view=evidence&revision={REVISION}&message_view=original"
         ),
+    );
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock),
+        "the CLI retried after invalid_query"
     );
 }
 
