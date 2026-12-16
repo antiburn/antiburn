@@ -36,11 +36,14 @@ pub(crate) fn evidence(
     // A fragment can split an arbitrary JSON payload. Keep its original byte
     // coordinates, but never print an unclassified payload as speaker text.
     let mut fragments = content["fragments"].take();
+    // Cloud pins the selected part in the continuation. The CLI cannot
+    // repeat --part-id, and only exact reads receive tool payload fields.
+    let allow_payload = part_id.is_some() || args.continuation.is_some();
     for fragment in fragments.as_array_mut().into_iter().flatten() {
         let path = fragment["path"].as_str().unwrap_or_default();
         if view == crate::cli::MessageView::Conversation
             && !(fragment["encoding"] == "utf8" && conversation_text(&content, path))
-            && !(part_id.is_some() && tool_payload(path))
+            && !(allow_payload && tool_payload(path))
             && let Some(fields) = fragment.as_object_mut()
         {
             fields.remove("data");

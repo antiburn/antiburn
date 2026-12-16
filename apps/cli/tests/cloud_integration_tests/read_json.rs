@@ -198,7 +198,7 @@ fn sparse_part_restores_only_the_validated_citation() {
 }
 
 #[test]
-fn evidence_keeps_utf8_offsets_without_dumping_tool_fragments() {
+fn browsing_keeps_utf8_offsets_without_dumping_tool_fragments() {
     let mut page = evidence_page();
     page["content"]["document"]["messages"] = json!([{
         "id":"m1","role":"assistant","recorded_at":"2026-01-01T00:00:00Z",
@@ -216,8 +216,7 @@ fn evidence_keeps_utf8_offsets_without_dumping_tool_fragments() {
         SESSION,
         "--source",
         "cloud",
-        "--continuation",
-        "start",
+        "--evidence",
     ]));
     server.join().unwrap();
     assert_eq!(result["continuation"], "next");
@@ -229,6 +228,65 @@ fn evidence_keeps_utf8_offsets_without_dumping_tool_fragments() {
     assert_eq!(result["fragments"][0], page["content"]["fragments"][0]);
     assert_eq!(result["fragments"][1]["data_omitted"], true);
     assert!(!result.to_string().contains("payload"));
+}
+
+#[test]
+fn exact_tool_output_survives_continuation_without_repeating_the_target() {
+    let mut page = evidence_page();
+    page["content"]["document"]["messages"][0]["parts"] =
+        json!([{"id":"part:1","type":"tool_result","name":"read"}]);
+    page["continuation"] = json!("first");
+    let read = |page: &serde_json::Value, args: &[&str]| {
+        let (origin, server) = serve(http("200 OK", &page.to_string()));
+        let result = read_success(Fixture::new(&origin).run(args));
+        server.join().unwrap();
+        result
+    };
+    let mut result = read(
+        &page,
+        &[
+            "get",
+            SESSION,
+            "--source",
+            "cloud",
+            "--matched-revision",
+            REVISION,
+            "--message-id",
+            "message:1",
+            "--part-id",
+            "part:1",
+        ],
+    );
+    assert_eq!(result["target"]["part_id"], "part:1");
+    page["content"]["document"]["messages"][0]["parts"] = json!([]);
+    let mut joined = String::new();
+    for (chunk, next) in [
+        (r#"[{"format":"text","value":"café"#, Some("last")),
+        (r#" done"}]"#, None),
+    ] {
+        page["content"]["fragments"] = json!([{
+            "path":"/messages/0/parts/0/output", "encoding":"json",
+            "offset_bytes":joined.len(), "data":chunk, "complete":next.is_none()
+        }]);
+        page["continuation"] = json!(next);
+        result = read(
+            &page,
+            &[
+                "get",
+                SESSION,
+                "--source",
+                "cloud",
+                "--continuation",
+                result["continuation"].as_str().unwrap(),
+            ],
+        );
+        assert_eq!(result["fragments"], page["content"]["fragments"]);
+        joined.push_str(result["fragments"][0]["data"].as_str().unwrap());
+    }
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&joined).unwrap()[0]["value"],
+        "café done"
+    );
 }
 
 #[test]
