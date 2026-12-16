@@ -206,11 +206,16 @@ fn import_with_budget(
             .filter(|reading| reading.observed_at.unix_timestamp() >= cutoff)
             .map(|reading| reading.snapshot(&candidate.account_key))
             .collect::<Vec<_>>();
-        store.record_provider_usage_snapshots(&snapshots)?;
-        result.imported_observations += snapshots
-            .iter()
-            .map(|snapshot| snapshot.windows.len())
-            .sum::<usize>();
+        if !snapshots.is_empty()
+            && !store
+                .record_provider_usage_snapshots(&snapshots)?
+                .is_empty()
+        {
+            result.imported_observations += snapshots
+                .iter()
+                .map(|snapshot| snapshot.windows.len())
+                .sum::<usize>();
+        }
 
         let checkpoint = RolloutCheckpoint {
             cursor_bytes: batch.next_offset,

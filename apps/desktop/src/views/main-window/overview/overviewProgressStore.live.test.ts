@@ -191,6 +191,7 @@ beforeEach(() => {
 const stops: Array<() => void> = []
 afterEach(() => {
   for (const stop of stops.splice(0)) stop()
+  vi.useRealTimers()
 })
 
 /** Run one full pass through the fake controller, same sequence as `pass()`
@@ -380,6 +381,86 @@ describe("overviewProgressStore's steady mode", () => {
 })
 
 describe("overview progress recovery", () => {
+  it("batches progress, prioritizes full changes and stops the timer when hidden", async () => {
+    const store = await import("./overviewProgressStore")
+    vi.useFakeTimers()
+    stops.push(store.subscribeOverviewProgress(() => undefined))
+    await vi.advanceTimersByTimeAsync(500)
+    const reads = () => mocks.invoke.mock.calls.filter(([name]) => name === "get_checks_report")
+    const initial = reads().length
+    expect(initial).toBeGreaterThan(0)
+    emit("checks:report-changed", "summaryOnly")
+    await vi.advanceTimersByTimeAsync(1_000)
+    emit("checks:report-changed", "summaryOnly")
+    await vi.advanceTimersByTimeAsync(999)
+    expect(reads()).toHaveLength(initial)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(reads()).toHaveLength(initial + 1)
+    emit("checks:report-changed", "summaryOnly")
+    emit("checks:report-changed", null)
+    await vi.advanceTimersByTimeAsync(249)
+    expect(reads()).toHaveLength(initial + 1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(reads()).toHaveLength(initial + 2)
+    emit("checks:report-changed", "summaryOnly")
+    emit("main:visibility-changed", false)
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(reads()).toHaveLength(initial + 2)
+  })
+
+  it("retries a failed refresh without another event and stops after recovery", async () => {
+    const store = await import("./overviewProgressStore")
+    vi.useFakeTimers()
+    stops.push(store.subscribeOverviewProgress(() => undefined))
+    await vi.advanceTimersByTimeAsync(500)
+    expect(store.overviewProgress().checks.windowSessions).toBe(142)
+
+    const invoke = mocks.invoke.getMockImplementation()!
+    let reads = 0
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command !== "get_checks_report") return invoke(command, args)
+      if (++reads <= 6) throw new Error("busy")
+      return { ...SETTLED_REPORT, windowSessions: 143 }
+    })
+    emit("checks:report-changed", null)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(reads).toBe(1)
+    for (const delay of [2_000, 4_000, 8_000, 16_000, 30_000, 30_000]) {
+      const before = reads
+      await vi.advanceTimersByTimeAsync(delay - 1)
+      expect(reads).toBe(before)
+      expect(store.overviewProgress().checks.windowSessions).toBe(142)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(reads).toBe(before + 1)
+    }
+    expect(store.overviewProgress().checks.windowSessions).toBe(143)
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(reads).toBe(7)
+  })
+
+  it("backs off even when full changes follow failed reads", async () => {
+    const store = await import("./overviewProgressStore")
+    vi.useFakeTimers()
+    const invoke = mocks.invoke.getMockImplementation()!
+    let reads = 0
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command !== "get_checks_report") return invoke(command, args)
+      reads += 1
+      throw new Error("busy")
+    })
+    stops.push(store.subscribeOverviewProgress(() => undefined))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(reads).toBe(1)
+    for (const delay of [2_000, 4_000]) {
+      const before = reads
+      emit("checks:report-changed", null)
+      await vi.advanceTimersByTimeAsync(delay - 1)
+      expect(reads).toBe(before)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(reads).toBe(before + 1)
+    }
+  })
+
   it("reloads folder permissions when a replay writes after the scan finishes", async () => {
     let deferred = [{ dir: "Documents", pathCount: 1 }]
     let permissionReads = 0

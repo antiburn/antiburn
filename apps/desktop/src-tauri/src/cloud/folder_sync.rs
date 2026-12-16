@@ -53,6 +53,10 @@ const MAX_EDITOR_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Refresh open folder views and upload status after Cloud access changes.
 pub(super) fn notify_access_changed(app: &AppHandle) {
+    app.state::<Controller>()
+        .folder_sync
+        .access_changed
+        .notify_one();
     let _ = app.emit(EVENT_CHANGED, ());
     status::notify(app);
 }
@@ -68,6 +72,8 @@ pub(super) struct Host {
     suggestions: Mutex<Suggestions>,
     catalog_started: AtomicBool,
     local_scan_changed: Notify,
+    sources_changed: Notify,
+    access_changed: Notify,
     editor_access: std::sync::Mutex<EditorAccess>,
     editor_check_done: Notify,
     sequence: AtomicU64,
@@ -124,6 +130,8 @@ impl Host {
             suggestions: Mutex::default(),
             catalog_started: AtomicBool::new(false),
             local_scan_changed: Notify::new(),
+            sources_changed: Notify::new(),
+            access_changed: Notify::new(),
             editor_access: std::sync::Mutex::default(),
             editor_check_done: Notify::new(),
             sequence: AtomicU64::new(0),
@@ -209,11 +217,10 @@ pub(crate) fn preload(app: &AppHandle) {
         if !scan_affects_hints(event.payload()) {
             return;
         }
-        handle
-            .state::<Controller>()
-            .folder_sync
-            .local_scan_changed
-            .notify_one();
+        let controller = handle.state::<Controller>();
+        let host = &controller.folder_sync;
+        host.local_scan_changed.notify_one();
+        host.sources_changed.notify_one();
     });
     tauri::async_runtime::spawn(crawl_folders(app.clone()));
 }

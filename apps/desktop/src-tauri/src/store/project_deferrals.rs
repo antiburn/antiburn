@@ -115,7 +115,7 @@ impl ProjectDeferrals {
             let live: HashSet<usize> = connection
                 .prepare(
                     "SELECT CAST(entry.key AS INTEGER), cwd FROM json_each(?1) entry
-                       CROSS JOIN session ON environment_key = 'native'
+                       CROSS JOIN current_session ON environment_key = 'native'
                         AND agent = json_extract(entry.value, '$.key.agent')
                         AND session_id = json_extract(entry.value, '$.key.session_id')
                         AND incarnation = json_extract(entry.value, '$.incarnation')",
@@ -171,7 +171,7 @@ impl ProjectDeferrals {
             }
             if !missing_cwds.is_empty() {
                 let mut statement = connection.prepare(
-                    "SELECT cwd FROM session WHERE environment_key = 'native' AND cwd IS NOT NULL",
+                    "SELECT cwd FROM current_session WHERE environment_key = 'native' AND cwd IS NOT NULL",
                 )?;
                 let mut rows = statement.query([])?;
                 while !missing_cwds.is_empty() {

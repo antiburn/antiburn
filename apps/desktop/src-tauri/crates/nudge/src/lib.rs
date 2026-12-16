@@ -14,7 +14,7 @@
 //!   notification webview calls.
 //!
 //! The crate↔frontend contract is two strings: the window label [`NUDGE_LABEL`]
-//! and the [`NUDGE_SHOW_EVENT`] event carrying a serialized [`Nudge`].
+//! and the [`NUDGE_SHOW_EVENT`] event carrying a [`Nudge`] and its generation.
 //!
 //! Types use the default `Wry` runtime — this is an in-repo crate for the
 //! antiburn app, so there's no need to be generic over the runtime.
@@ -60,7 +60,7 @@ pub fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
 /// when its window has this label.
 pub const NUDGE_LABEL: &str = "nudge";
 
-/// Event emitted to the notification webview carrying a [`Nudge`] payload.
+/// The webview accepts only events newer than its last displayed generation.
 pub const NUDGE_SHOW_EVENT: &str = "nudge:show";
 
 /// Event emitted to the notification webview carrying a `bool`: whether the
@@ -118,7 +118,9 @@ impl TeardownGeneration {
 
 /// Keep the payload and its generation together. A replacement advances the
 /// teardown counter before it can publish its payload.
+#[derive(Clone, serde::Serialize)]
 struct PendingNudge {
+    #[serde(flatten)]
     nudge: Nudge,
     generation: u64,
 }
@@ -252,13 +254,11 @@ impl NudgeManager {
         );
         // Retain the payload so it can be re-delivered if the notification
         // webview's listener wasn't attached yet (see [`Self::on_nudge_ready`]).
+        let delivery = PendingNudge { nudge, generation };
         if let Ok(mut pending) = self.pending.lock() {
-            *pending = Some(PendingNudge {
-                nudge: nudge.clone(),
-                generation,
-            });
+            *pending = Some(delivery.clone());
         }
-        let _ = self.app.emit_to(NUDGE_LABEL, NUDGE_SHOW_EVENT, &nudge);
+        let _ = self.app.emit_to(NUDGE_LABEL, NUDGE_SHOW_EVENT, &delivery);
     }
 
     /// Re-emit the pending nudge, if one is still meant to be on screen. Called
@@ -267,13 +267,9 @@ impl NudgeManager {
     /// appears. A no-op once the notification has been dismissed (pending is
     /// cleared then).
     pub fn on_nudge_ready(&self) {
-        let pending = self
-            .pending
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|pending| pending.nudge.clone()));
-        if let Some(nudge) = pending {
-            let _ = self.app.emit_to(NUDGE_LABEL, NUDGE_SHOW_EVENT, &nudge);
+        let pending = self.pending.lock().ok().and_then(|guard| guard.clone());
+        if let Some(delivery) = pending {
+            let _ = self.app.emit_to(NUDGE_LABEL, NUDGE_SHOW_EVENT, &delivery);
         }
     }
 
@@ -281,52 +277,38 @@ impl NudgeManager {
     /// monitor, and order it front without activating — sized and positioned
     /// before it's shown, so it never resizes on screen. Called by the
     /// `nudge_reveal` command once the frontend has measured its content.
-    pub fn reveal(&self, height: f64) {
-        self.content_height_bits
-            .store(height.to_bits(), Ordering::Release);
-        let generation = self.teardown_generation.current();
-        let _lifecycle = match self.lifecycle.try_lock() {
-            Ok(lifecycle) => lifecycle,
-            Err(TryLockError::WouldBlock) => {
-                let app = self.app.clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    let Some(manager) = app.try_state::<NudgeManager>() else {
-                        return;
-                    };
-                    let Ok(_lifecycle) = manager.lifecycle.lock() else {
-                        return;
-                    };
-                    if !manager.teardown_generation.is_current(generation) {
-                        return;
-                    }
-                    manager.reveal_locked(height);
-                });
+    pub fn reveal(&self, height: f64, generation: u64) {
+        self.with_current_generation(generation, move |manager| {
+            if !manager.is_showing() {
                 return;
             }
-            Err(TryLockError::Poisoned(_)) => return,
-        };
-        self.reveal_locked(height);
-    }
-
-    fn reveal_locked(&self, height: f64) {
-        if !self.is_showing() {
-            return;
-        }
-        if let Some(window) = self.app.get_webview_window(NUDGE_LABEL) {
-            window::reveal(&window, height, (self.placement)(), self.interface_scale());
-        }
+            manager
+                .content_height_bits
+                .store(height.to_bits(), Ordering::Release);
+            if let Some(window) = manager.app.get_webview_window(NUDGE_LABEL) {
+                window::reveal(
+                    &window,
+                    height,
+                    (manager.placement)(),
+                    manager.interface_scale(),
+                );
+            }
+        });
     }
 
     /// Resize the already-visible notification to `height` (e.g. when it expands
     /// or collapses on hover). On macOS the frame animates with the system ease;
     /// elsewhere it snaps. Called by the `nudge_resize` command after the
     /// frontend remeasures its content.
-    pub fn resize(&self, height: f64) {
-        self.content_height_bits
-            .store(height.to_bits(), Ordering::Release);
-        if let Some(window) = self.app.get_webview_window(NUDGE_LABEL) {
-            window::resize(&window, height, self.interface_scale());
-        }
+    pub fn resize(&self, height: f64, generation: u64) {
+        self.with_current_generation(generation, move |manager| {
+            manager
+                .content_height_bits
+                .store(height.to_bits(), Ordering::Release);
+            if let Some(window) = manager.app.get_webview_window(NUDGE_LABEL) {
+                window::resize(&window, height, manager.interface_scale());
+            }
+        });
     }
 
     fn interface_scale(&self) -> f64 {
@@ -379,7 +361,7 @@ impl NudgeManager {
     /// Hide the notification without invoking any action.
     pub fn dismiss(&self) {
         let generation = self.teardown_generation.current();
-        self.dismiss_generation(generation);
+        self.with_current_generation(generation, Self::dismiss_locked);
     }
 
     fn dismiss_displayed(&self, displayed_id: &str) {
@@ -389,11 +371,13 @@ impl NudgeManager {
             .ok()
             .and_then(|pending| pending.as_ref()?.generation_for(displayed_id));
         if let Some(generation) = generation {
-            self.dismiss_generation(generation);
+            self.with_current_generation(generation, Self::dismiss_locked);
         }
     }
 
-    fn dismiss_generation(&self, generation: u64) {
+    /// Check the sender's generation under the lifecycle lock. If window creation
+    /// holds the lock, wait on a worker so the event loop can finish creation.
+    fn with_current_generation(&self, generation: u64, apply: impl FnOnce(&Self) + Send + 'static) {
         let _lifecycle = match self.lifecycle.try_lock() {
             Ok(lifecycle) => lifecycle,
             Err(TryLockError::WouldBlock) => {
@@ -408,14 +392,14 @@ impl NudgeManager {
                     if !manager.teardown_generation.is_current(generation) {
                         return;
                     }
-                    manager.dismiss_locked();
+                    apply(&manager);
                 });
                 return;
             }
             Err(TryLockError::Poisoned(_)) => return,
         };
         if self.teardown_generation.is_current(generation) {
-            self.dismiss_locked();
+            apply(self);
         }
     }
 
@@ -538,6 +522,22 @@ mod tests {
     use super::{
         ExpectedKeyRelease, Nudge, NudgeKind, NudgeTone, PendingNudge, TeardownGeneration,
     };
+
+    #[test]
+    fn ready_replay_keeps_the_original_generation_after_replacement() {
+        let counter = TeardownGeneration::default();
+        let first = PendingNudge {
+            nudge: Nudge::new("first", NudgeKind::Test, NudgeTone::Info, "Test", "", ""),
+            generation: counter.advance(),
+        };
+        let replay = first.clone();
+        let replacement = counter.advance();
+        let event = serde_json::to_value(replay).unwrap();
+        assert_eq!(event["id"], "first");
+        assert_eq!(event["generation"], first.generation);
+        assert!(first.generation < replacement);
+        assert!(!counter.is_current(first.generation));
+    }
 
     #[test]
     fn delayed_click_cannot_dismiss_a_replacement_during_or_after_show() {

@@ -73,11 +73,13 @@ pub struct Page {
 
 impl OpenCodeExplorer {
     /// Probe the newest physical page of each table for live activity. A full
-    /// sweep still checks older rows. Return false if any store needs a retry.
+    /// sweep still checks older rows. Pass `None` for the legacy window when
+    /// another task already reads JSON. Return false if any store needs a retry.
     pub async fn probe_recent_batches(
         &self,
         now: i64,
         since_secs: i64,
+        legacy_since_secs: Option<i64>,
         batch_size: usize,
         sender: tokio::sync::mpsc::Sender<DiscoveryBatch>,
     ) -> bool {
@@ -137,10 +139,12 @@ impl OpenCodeExplorer {
                 }
             }
         }
-        if !legacy.is_empty() {
+        if !legacy.is_empty()
+            && let Some(legacy_since_secs) = legacy_since_secs
+        {
             let mut logs = tokio::select! {
                 _ = sender.closed() => return false,
-                logs = discover_recent_in_impl(&legacy, now, since_secs, false) => logs,
+                logs = discover_recent_in_impl(&legacy, now, legacy_since_secs, false) => logs,
             };
             dedupe_environment_sessions(&mut logs);
             if !send_discovery_batches(AgentKind::OpenCode, &mut logs, batch_size, false, &sender)

@@ -2075,12 +2075,42 @@ impl Explorers {
                 .await;
             }
         };
-        let explorers = *self;
-        let wsl_sender = sender.clone();
-        let wsl = async move {
-            let sender = wsl_sender;
+        let wsl = self.send_wsl_batches(now, since_secs, batch_size, sender.clone(), environments);
+        tokio::select! {
+            _ = sender.closed() => {},
+            _ = async { tokio::join!(native, wsl); } => {},
+        }
+    }
+
+    /// Include WSL when the caller schedules native agents separately.
+    pub async fn discover_wsl_batches(
+        &self,
+        now: i64,
+        since_secs: i64,
+        batch_size: usize,
+        sender: tokio::sync::mpsc::Sender<DiscoveryBatch>,
+    ) {
+        self.send_wsl_batches(
+            now,
+            since_secs,
+            batch_size,
+            sender,
+            crate::platform::environment::discover_wsl_environments(),
+        )
+        .await;
+    }
+
+    async fn send_wsl_batches(
+        &self,
+        now: i64,
+        since_secs: i64,
+        batch_size: usize,
+        sender: tokio::sync::mpsc::Sender<DiscoveryBatch>,
+        environments: impl std::future::Future<Output = Vec<WslEnvironmentInfo>> + Send,
+    ) {
+        let wsl = async {
             for info in environments.await {
-                let mut logs = explorers
+                let mut logs = self
                     .discover_wsl_file_sessions_in(&info, now, since_secs)
                     .await;
                 dedupe_environment_sessions(&mut logs);
@@ -2102,7 +2132,7 @@ impl Explorers {
         };
         tokio::select! {
             _ = sender.closed() => {},
-            _ = async { tokio::join!(native, wsl); } => {},
+            _ = wsl => {},
         }
     }
 

@@ -272,6 +272,9 @@ function onChecksReport(report: ChecksReportPayload | null, current: boolean): v
 /* ---- Ref-counted subscriptions: start on the first listener, stop on the
    last, same lifecycle as `createExternalStore`. ---- */
 
+const progressDelayMs = 2_000
+const changeDelayMs = 250
+const maxRetryDelayMs = 30_000
 let generation = 0
 let checksConsumerId: string | null = null
 let nextConsumer = 0
@@ -290,31 +293,66 @@ async function start(): Promise<void> {
   let visibilityRevision = 0
   let readGeneration = 0
   let checksPending = false
-  let checksDirty = false
+  let pendingChange: "summaryOnly" | "full" | null = null
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let retryDelay = 0
+  let nextReadAt = 0
   let permissionRequest = 0
 
-  function refreshChecks(): void {
+  function clearTimer(): void {
+    if (timer !== null) clearTimeout(timer)
+    timer = null
+  }
+  stops.push(clearTimer)
+
+  function queueChecks(change: "summaryOnly" | null = null): void {
     if (!visible) return
-    checksDirty = true
-    if (checksPending) return
+    if (change === "summaryOnly") pendingChange ??= change
+    else if (pendingChange !== "full") {
+      pendingChange = "full"
+      clearTimer()
+    }
+    scheduleChecks()
+  }
+  requestChecks = queueChecks
+
+  function scheduleChecks(): void {
+    if (!pendingChange || checksPending || timer !== null) return
+    const delay = Math.max(
+      pendingChange === "summaryOnly" ? progressDelayMs : 0,
+      nextReadAt - performance.now(),
+    )
+    if (delay > 0) timer = setTimeout(refreshChecks, delay)
+    else refreshChecks()
+  }
+
+  function refreshChecks(): void {
+    timer = null
     checksPending = true
-    checksDirty = false
+    pendingChange = null
     const read = readGeneration
     const runsAtRequest = scanRunsSeen
     const idleAtRequest = liveScanStatus?.running === false
     void getChecksReport(checksConsumerId!)
       .then((report) => {
         if (thisGeneration !== generation || read !== readGeneration) return
+        if (!report) throw new Error("Checks are unavailable")
+        retryDelay = 0
+        nextReadAt = performance.now() + changeDelayMs
         onChecksReport(report, idleAtRequest && runsAtRequest === scanRunsSeen)
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (thisGeneration !== generation || read !== readGeneration) return
+        retryDelay = Math.min(maxRetryDelayMs, retryDelay * 2 || progressDelayMs)
+        nextReadAt = performance.now() + retryDelay
+        pendingChange = "full"
+      })
       .finally(() => {
         if (thisGeneration !== generation || read !== readGeneration) return
         checksPending = false
-        if (checksDirty) refreshChecks()
+        scheduleChecks()
       })
   }
-  requestChecks = refreshChecks
 
   function refreshPermissions(): void {
     if (!visible) return
@@ -336,6 +374,10 @@ async function start(): Promise<void> {
     permissionRequest += 1
     checksPending = false
     if (!visible) {
+      clearTimer()
+      pendingChange = null
+      retryDelay = 0
+      nextReadAt = 0
       if (checksConsumerId) void cancelChecksReport(checksConsumerId).catch(() => undefined)
       checksConsumerId = null
       return
@@ -373,8 +415,8 @@ async function start(): Promise<void> {
     ),
     attach(
       thisGeneration,
-      onChecksReportChanged(() => {
-        if (thisGeneration === generation) refreshChecks()
+      onChecksReportChanged((change) => {
+        if (thisGeneration === generation) queueChecks(change)
       }),
     ),
   ])

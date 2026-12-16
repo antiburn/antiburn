@@ -233,7 +233,7 @@ fn observer_current_in(
     Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM burn_check_session_attachment t
          JOIN burn_check_activation a USING(check_id, activation_scope_key)
-         JOIN session s ON json_array(s.environment_key, s.agent, s.session_id) = t.branch_key
+         JOIN current_session s ON json_array(s.environment_key, s.agent, s.session_id) = t.branch_key
          WHERE t.check_id = ?1 AND t.activation_scope_key = ?2 AND t.generation = ?3
            AND t.branch_key = ?4 AND t.incarnation = ?5 AND t.observer_epoch = ?6
            AND (?7 IS NULL OR (t.activity_revision = ?7 AND t.continuity_eligible = 1))
@@ -264,7 +264,7 @@ pub(crate) fn attach_in(
     let scope = crate::check_store::StoreCheckStore::activation_scope_key(&activation.scope);
     let branch = session.to_identity_json();
     let row: Option<(Option<String>, String)> = tx.query_row("SELECT t.observer_epoch, s.source_label
-        FROM burn_check_session_attachment t JOIN session s ON s.environment_key = ?5 AND s.agent = ?6 AND s.session_id = ?7
+        FROM burn_check_session_attachment t JOIN current_session s ON s.environment_key = ?5 AND s.agent = ?6 AND s.session_id = ?7
         WHERE t.check_id = ?1 AND t.activation_scope_key = ?2 AND t.generation = ?3 AND t.branch_key = ?4
           AND t.incarnation = s.incarnation", params![activation.definition_id, scope, activation.generation.0, branch,
             session.environment_key, session.agent, session.session_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
@@ -407,7 +407,7 @@ pub(crate) fn activity_in(
         "invalid activity token"
     );
     let mut stmt = tx.prepare("SELECT t.check_id, t.activation_scope_key, t.generation, t.observer_epoch, t.last_activity_token, t.last_activity_order_json
-        FROM burn_check_session_attachment t JOIN session s ON json_array(s.environment_key, s.agent, s.session_id) = t.branch_key
+        FROM burn_check_session_attachment t JOIN current_session s ON json_array(s.environment_key, s.agent, s.session_id) = t.branch_key
         JOIN burn_check_activation a USING(check_id, activation_scope_key)
         WHERE t.branch_key = ?1 AND t.incarnation = s.incarnation AND t.source_label = s.source_label
           AND s.cwd = json_extract(t.activation_scope_key, '$.session_cwd') AND t.generation = a.generation AND a.enabled = 1
@@ -456,7 +456,7 @@ pub(crate) fn rebind_source_in(
     let mut effects = super::trace_effects::InvalidationEffects::default();
     let mut statement = tx.prepare("SELECT t.check_id, t.activation_scope_key, t.generation, s.source_label
         FROM burn_check_session_attachment t JOIN burn_check_activation a USING(check_id, activation_scope_key)
-        JOIN session s ON json_array(s.environment_key, s.agent, s.session_id) = t.branch_key
+        JOIN current_session s ON json_array(s.environment_key, s.agent, s.session_id) = t.branch_key
         WHERE t.branch_key = ?1 AND t.incarnation = s.incarnation AND t.observer_epoch IS NOT NULL
           AND t.generation = a.generation AND a.enabled = 1 AND s.cwd = json_extract(t.activation_scope_key, '$.session_cwd')
           AND (t.source_label IS NOT s.source_label OR t.source_format IS NOT ?2)")?;
@@ -590,7 +590,7 @@ pub(crate) fn frontier_in(
         idle_deadline_ms = CASE WHEN continuity_eligible = 0 THEN ?3 + 120000 ELSE idle_deadline_ms END,
         observation_started_at_ms = CASE WHEN continuity_eligible = 0 THEN ?3 ELSE observation_started_at_ms END,
         continuity_eligible = 1 WHERE branch_key = ?1 AND observer_epoch IS NOT NULL
-        AND incarnation = (SELECT incarnation FROM session WHERE environment_key = ?4 AND agent = ?5 AND session_id = ?6)
+        AND incarnation = (SELECT incarnation FROM current_session WHERE environment_key = ?4 AND agent = ?5 AND session_id = ?6)
         AND source_label = (SELECT source_label FROM session WHERE environment_key = ?4 AND agent = ?5 AND session_id = ?6)
         AND json_extract(activation_scope_key, '$.session_cwd') =
             (SELECT cwd FROM session WHERE environment_key = ?4 AND agent = ?5 AND session_id = ?6)",
@@ -598,7 +598,7 @@ pub(crate) fn frontier_in(
     let mut stmt = tx.prepare("SELECT t.check_id, t.activation_scope_key, t.generation, t.incarnation, t.observer_epoch,
         t.activity_revision, t.last_activity_at_ms, t.source_format, t.session_selection_json
         FROM burn_check_session_attachment t JOIN burn_check_activation a USING(check_id, activation_scope_key)
-        JOIN session s ON json_array(s.environment_key, s.agent, s.session_id) = t.branch_key
+        JOIN current_session s ON json_array(s.environment_key, s.agent, s.session_id) = t.branch_key
         WHERE t.branch_key = ?1 AND t.source_receipt = ?2 AND t.continuity_eligible = 1 AND t.idle_deadline_ms <= ?3
           AND t.idle_emitted_revision IS NULL AND t.generation = a.generation AND a.enabled = 1
           AND t.incarnation = s.incarnation AND t.source_label = s.source_label
@@ -671,7 +671,8 @@ impl Store {
         Ok(self.lock().query_row("SELECT EXISTS(SELECT 1 FROM burn_check_session_attachment t
             JOIN burn_check_activation a USING(check_id, activation_scope_key)
             WHERE t.source_format = '\"open_code_v2_sqlite\"' AND t.observer_epoch IS NOT NULL
-              AND EXISTS(SELECT 1 FROM session s WHERE json_array(s.environment_key, s.agent, s.session_id) = t.branch_key
+              AND EXISTS(SELECT 1 FROM current_session s WHERE s.environment_key = json_extract(t.branch_key, '$[0]')
+                AND s.agent = json_extract(t.branch_key, '$[1]') AND s.session_id = json_extract(t.branch_key, '$[2]')
                 AND s.incarnation = t.incarnation AND s.source_label = t.source_label
                 AND s.cwd = json_extract(t.activation_scope_key, '$.session_cwd'))
               AND t.generation = a.generation AND a.enabled = 1
@@ -690,8 +691,9 @@ impl Store {
         let mut stmt = tx.prepare("SELECT s.environment_key, s.agent, s.session_id, s.incarnation,
             CASE WHEN v.capture_epoch IS NOT NULL THEN json_array(v.capture_epoch, v.claim_fence, v.last_sequence)
               WHEN s.agent = 'opencode' THEN j.cursor_json ELSE f.cursor_json END
-            FROM burn_check_session_attachment t JOIN session s
-              ON t.branch_key = json_array(s.environment_key, s.agent, s.session_id) AND t.incarnation = s.incarnation
+            FROM burn_check_session_attachment t JOIN current_session s
+              ON s.environment_key = json_extract(t.branch_key, '$[0]') AND s.agent = json_extract(t.branch_key, '$[1]')
+              AND s.session_id = json_extract(t.branch_key, '$[2]') AND t.incarnation = s.incarnation
             JOIN burn_check_activation a USING(check_id, activation_scope_key)
             LEFT JOIN native_file_delivery f USING(environment_key, agent, session_id)
             LEFT JOIN opencode_journal_delivery j USING(environment_key, agent, session_id)
@@ -742,7 +744,8 @@ impl Store {
         Ok(self.lock().query_row("SELECT MIN(t.idle_deadline_ms) FROM burn_check_session_attachment t
             JOIN burn_check_activation a USING(check_id, activation_scope_key)
             WHERE t.observer_epoch IS NOT NULL AND t.continuity_eligible = 1 AND t.idle_emitted_revision IS NULL
-              AND EXISTS(SELECT 1 FROM session s WHERE json_array(s.environment_key, s.agent, s.session_id) = t.branch_key
+              AND EXISTS(SELECT 1 FROM current_session s WHERE s.environment_key = json_extract(t.branch_key, '$[0]')
+                AND s.agent = json_extract(t.branch_key, '$[1]') AND s.session_id = json_extract(t.branch_key, '$[2]')
                 AND s.incarnation = t.incarnation AND s.source_label = t.source_label
                 AND s.cwd = json_extract(t.activation_scope_key, '$.session_cwd') AND s.wsl_distro IS NULL
                 AND NOT EXISTS(SELECT 1 FROM session_relation r WHERE r.environment_key = s.environment_key AND r.agent = s.agent
@@ -756,7 +759,8 @@ impl Store {
         let mut stmt = tx.prepare("SELECT DISTINCT t.branch_key FROM burn_check_session_attachment t
             JOIN burn_check_activation a USING(check_id, activation_scope_key)
             WHERE t.observer_epoch IS NOT NULL AND t.continuity_eligible = 1 AND t.idle_emitted_revision IS NULL
-              AND EXISTS(SELECT 1 FROM session s WHERE json_array(s.environment_key, s.agent, s.session_id) = t.branch_key
+              AND EXISTS(SELECT 1 FROM current_session s WHERE s.environment_key = json_extract(t.branch_key, '$[0]')
+                AND s.agent = json_extract(t.branch_key, '$[1]') AND s.session_id = json_extract(t.branch_key, '$[2]')
                 AND s.incarnation = t.incarnation AND s.source_label = t.source_label
                 AND s.cwd = json_extract(t.activation_scope_key, '$.session_cwd') AND s.wsl_distro IS NULL
                 AND NOT EXISTS(SELECT 1 FROM session_relation r WHERE r.environment_key = s.environment_key AND r.agent = s.agent

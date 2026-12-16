@@ -53,7 +53,8 @@ fn fork_inference_does_not_return_a_partial_winner_after_budget_exhaustion() {
 fn rust_value_sizes_match_the_sql_metadata_size_rule() {
     let connection = Connection::open_in_memory().unwrap();
     connection.execute_batch("CREATE TABLE sizes(value); INSERT INTO sizes VALUES (NULL), (1), (1.5), ('é'), (x'010203');").unwrap();
-    let (selected, bytes) = bounded_v2_columns(&connection, "sizes", &["value"], 100).unwrap();
+    let (selected, bytes) =
+        bounded_database_columns(&connection, "sizes", &["value"], 100).unwrap();
     let mut statement = connection
         .prepare(&format!("SELECT {selected}, {bytes} FROM sizes"))
         .unwrap();

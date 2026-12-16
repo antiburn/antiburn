@@ -7,6 +7,15 @@ use antiburn_local::pricing::ModelTokens;
 use super::*;
 
 #[test]
+fn main_window_content_ready_is_async_for_popover_creation() {
+    fn require_async<F: std::future::Future<Output = ()> + Send>(
+        _: impl FnOnce(tauri::WebviewWindow, u64) -> F,
+    ) {
+    }
+    require_async(main_window_content_ready);
+}
+
+#[test]
 fn notification_commands_that_can_create_webviews_are_async() {
     // A synchronous command can deadlock WebView2 during cold window creation.
     fn require_async<F: std::future::Future<Output = CommandResult<()>> + Send>(

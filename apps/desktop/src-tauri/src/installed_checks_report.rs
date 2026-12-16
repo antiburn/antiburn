@@ -1,6 +1,7 @@
 //! Project winning installed definitions into the existing Checks report.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicBool;
 
 use antiburn_checks::domain::{ActivationScope, FrozenCandidate, RunScope};
 use antiburn_checks::fit::PreparationRecord;
@@ -10,7 +11,7 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 
 use crate::dto::BurnCheckSamplePayload;
-use crate::insights_report::ReportRequest;
+use crate::insights_report::{ReportRequest, ensure_not_cancelled};
 use crate::remediation::{
     BurnCheckEvidenceItem, BurnCheckEvidenceLabel, BurnCheckEvidenceStatus, BurnCheckSampleSession,
     BurnCheckTargetEvidence,
@@ -302,18 +303,33 @@ pub(crate) fn read_installed_checks(
     )
 }
 
-/// Read exact session counts before capping display targets. This performs no writes.
+#[cfg(test)]
 pub(crate) fn read_installed_checks_in_window(
     store: &Store,
     definitions: &[InstalledCheckDefinition],
     request: &ReportRequest,
 ) -> Result<Vec<InstalledCheckReportPayload>> {
+    aggregate_installed_checks(store, definitions, request, &AtomicBool::new(false))
+}
+
+/// Read exact counts on the report's private reader. Never hold the writer
+/// connection across the session and branch queries.
+pub(crate) fn aggregate_installed_checks(
+    reader: &Store,
+    definitions: &[InstalledCheckDefinition],
+    request: &ReportRequest,
+    cancel: &AtomicBool,
+) -> Result<Vec<InstalledCheckReportPayload>> {
+    ensure_not_cancelled(cancel)?;
     ensure!(
         request.environment_key == "native",
         "Checks requires the native environment"
     );
     let groups = grouped_definitions(definitions)?;
-    let connection = store.lock();
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let connection = reader.lock();
     let transaction = match connection.unchecked_transaction() {
         Ok(transaction) => transaction,
         Err(error) => {
@@ -326,8 +342,11 @@ pub(crate) fn read_installed_checks_in_window(
     };
     groups
         .values()
-        .map(
-            |definitions| match read_row(&transaction, definitions, request) {
+        .map(|definitions| {
+            ensure_not_cancelled(cancel)?;
+            let result = read_row(&transaction, definitions, request, cancel);
+            ensure_not_cancelled(cancel)?;
+            match result {
                 Ok(row) => {
                     trace_report(&row);
                     Ok(row)
@@ -336,8 +355,8 @@ pub(crate) fn read_installed_checks_in_window(
                     ::tracing::error!(event = "installed_check_report_failed", error = %error);
                     Ok(failed_report(definitions))
                 }
-            },
-        )
+            }
+        })
         .collect()
 }
 
@@ -1074,10 +1093,20 @@ struct CurrentSession {
     capture_alert_relevant: bool,
 }
 
+#[cfg(test)]
 fn current_sessions(
     connection: &Connection,
     definition: &InstalledCheckDefinition,
     request: &ReportRequest,
+) -> Result<Vec<CurrentSession>> {
+    report_sessions(connection, definition, request, &AtomicBool::new(false))
+}
+
+fn report_sessions(
+    connection: &Connection,
+    definition: &InstalledCheckDefinition,
+    request: &ReportRequest,
+    cancel: &AtomicBool,
 ) -> Result<Vec<CurrentSession>> {
     let scope: ActivationScope = serde_json::from_str(&definition.activation_scope_key)?;
     let ready = source_ready_at_sql(5, 6, 7, "?12");
@@ -1206,10 +1235,9 @@ fn current_sessions(
                 ))
             },
         )?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(anyhow::Error::from)?
-        .into_iter()
-        .map(|(mut session, code)| {
+        .map(|row| {
+            ensure_not_cancelled(cancel)?;
+            let (mut session, code) = row?;
             session.v2_status = code
                 .as_deref()
                 .map(OpenCodeV2SourceStatus::from_code)
@@ -1228,6 +1256,16 @@ fn current_branches(
     definition: &InstalledCheckDefinition,
     request: &ReportRequest,
 ) -> Result<Vec<BranchResult>> {
+    report_branches(connection, definition, request, &AtomicBool::new(false))
+}
+
+fn report_branches(
+    connection: &Connection,
+    definition: &InstalledCheckDefinition,
+    request: &ReportRequest,
+    cancel: &AtomicBool,
+) -> Result<Vec<BranchResult>> {
+    ensure_not_cancelled(cancel)?;
     if !saved_activation_current(connection, definition)? {
         return Ok(Vec::new());
     }
@@ -1285,7 +1323,7 @@ fn current_branches(
              AND (({ready}) OR ({OPENCODE_V2_SOURCE_SQL}))
           ORDER BY c.branch_key",
     ))?;
-    let branches = statement
+    statement
         .query_map(
             params![
                 definition.check_id,
@@ -1331,10 +1369,9 @@ fn current_branches(
                 ))
             },
         )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    branches
-        .into_iter()
-        .map(|(mut branch, session)| {
+        .map(|row| {
+            ensure_not_cancelled(cancel)?;
+            let (mut branch, session) = row?;
             if definition.is_local {
                 branch.has_started = local_branch_started(
                     connection,
@@ -1696,6 +1733,7 @@ fn read_row(
     connection: &Connection,
     definitions: &[&InstalledCheckDefinition],
     request: &ReportRequest,
+    cancel: &AtomicBool,
 ) -> Result<InstalledCheckReportPayload> {
     let meta = metadata(definitions);
     let mut sessions = BTreeMap::<(String, String), SessionResult>::new();
@@ -1705,6 +1743,7 @@ fn read_row(
     let mut waiting_for_events: Option<InstalledCheckWaitingFor> = None;
     let mut has_started = false;
     for definition in definitions {
+        ensure_not_cancelled(cancel)?;
         let mut blocked_sources = BTreeSet::new();
         for diagnostic in &definition.diagnostics {
             diagnostics.add(diagnostic.clone(), None)?;
@@ -1712,7 +1751,7 @@ fn read_row(
         if definition.availability == InstalledCheckAvailability::Available
             && current_activation(connection, definition)?
         {
-            let active = current_sessions(connection, definition, request)?;
+            let active = report_sessions(connection, definition, request, cancel)?;
             let waiting = match waiting_for_trigger(
                 connection,
                 definition,
@@ -1742,6 +1781,7 @@ fn read_row(
                 });
             }
             for session in active {
+                ensure_not_cancelled(cancel)?;
                 if session.v2_status.is_some() && !session.ready && !session.capture_alert_relevant
                 {
                     continue;
@@ -1806,7 +1846,8 @@ fn read_row(
                 result.checking |= session.checking;
             }
         }
-        for branch in current_branches(connection, definition, request)? {
+        for branch in report_branches(connection, definition, request, cancel)? {
+            ensure_not_cancelled(cancel)?;
             let source_blocked =
                 blocked_sources.contains(&(branch.agent.clone(), branch.session_id.clone()));
             has_started |= branch.has_started && !source_blocked;
@@ -2115,10 +2156,11 @@ pub(crate) fn enrich_samples(
     store: &Store,
     rows: &mut [InstalledCheckReportPayload],
     now_epoch: i64,
+    cancel: &AtomicBool,
 ) -> Result<()> {
-    let repositories = store.repositories()?;
     let mut samples = BTreeMap::<SessionKey, BurnCheckSampleSession>::new();
     for row in rows.iter_mut() {
+        ensure_not_cancelled(cancel)?;
         for target in &mut row.targets {
             let key = SessionKey::new(
                 target.session.environment_key.clone(),
@@ -2128,6 +2170,11 @@ pub(crate) fn enrich_samples(
             samples.entry(key).or_insert_with(|| target.session.clone());
         }
     }
+    if samples.is_empty() {
+        return Ok(());
+    }
+    let repositories = store.repositories()?;
+    ensure_not_cancelled(cancel)?;
     let keyed_payloads = crate::main_window::sample_payloads_with_keys_from_store(
         state,
         store,
@@ -2139,6 +2186,7 @@ pub(crate) fn enrich_samples(
     .into_iter()
     .collect::<BTreeMap<_, _>>();
     for row in rows.iter_mut() {
+        ensure_not_cancelled(cancel)?;
         for target in &mut row.targets {
             let key = SessionKey::new(
                 target.session.environment_key.clone(),

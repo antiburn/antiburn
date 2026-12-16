@@ -253,9 +253,10 @@ enum TitleInput {
 }
 
 pub(super) struct PassInputs {
+    pub initial_probe: bool,
+    pub history: Option<DatabaseReconciliation>,
     pub now: i64,
     pub since_secs: i64,
-    pub watcher: bool,
     pub progress: bool,
     pub home: PathBuf,
     pub repository_policy: RepositoryPolicySnapshot,
@@ -377,11 +378,12 @@ pub(super) async fn discover_and_run(
     scope: &PassScope,
     inputs: PassInputs,
     writer: &mut IncrementalAdmission<'_>,
-) -> anyhow::Result<Described> {
+) -> anyhow::Result<(Described, Option<OpenCodeResult>)> {
     let PassInputs {
+        initial_probe,
+        history,
         now,
         since_secs,
-        watcher,
         progress,
         home,
         repository_policy,
@@ -393,17 +395,61 @@ pub(super) async fn discover_and_run(
     let scope = scope.clone();
     let mut discovery = JoinSet::new();
     let access = project_access_snapshot(writer.store, &repository_policy);
+    let probe_app = app.clone();
     discovery.spawn(async move {
+        if let Some(mut history) = history {
+            let agents = AgentKind::ALL
+                .iter()
+                .copied()
+                .filter(|agent| *agent != AgentKind::OpenCode)
+                .collect::<Vec<_>>();
+            let full = matches!(scope, PassScope::Full);
+            let other_sender = sender.clone();
+            let other = async move {
+                if full {
+                    tokio::join!(
+                        Explorers::DISK.discover_recent_batches_for_agents_with_project_access(
+                            &agents,
+                            now,
+                            since_secs,
+                            BATCH_SIZE,
+                            access,
+                            other_sender.clone(),
+                        ),
+                        Explorers::DISK.discover_wsl_batches(
+                            now,
+                            since_secs,
+                            BATCH_SIZE,
+                            other_sender
+                        ),
+                    );
+                }
+            };
+            let probe_sender = sender.clone();
+            let (_, delay, _) = tokio::join!(
+                other,
+                history.advance(now, since_secs, full, BATCH_SIZE, sender),
+                async {
+                    if initial_probe {
+                        scheduled_probe(&probe_app, now, None, probe_sender).await;
+                    }
+                }
+            );
+            return Some(OpenCodeResult::History(history, delay));
+        }
         match scope {
             PassScope::Full => {
                 Explorers::DISK
                     .discover_recent_batches_with_project_access(
                         now, since_secs, BATCH_SIZE, access, sender,
                     )
-                    .await
+                    .await;
+                None
             }
             PassScope::Agents(mut agents) => {
-                let probe = watcher && agents.remove(&AgentKind::OpenCode);
+                // A source refresh filters candidates to its retry keys. The
+                // following history sweep also visits older updated rows.
+                let probe = agents.remove(&AgentKind::OpenCode);
                 let agents = agents.into_iter().collect::<Vec<_>>();
                 let other = Explorers::DISK.discover_recent_batches_for_agents_with_project_access(
                     &agents,
@@ -413,11 +459,14 @@ pub(super) async fn discover_and_run(
                     access,
                     sender.clone(),
                 );
-                tokio::join!(other, async {
+                let (_, result) = tokio::join!(other, async {
                     if probe {
-                        probe_opencode(now, sender).await;
+                        Some(scheduled_probe(&probe_app, now, Some(since_secs), sender).await)
+                    } else {
+                        None
                     }
                 });
+                result
             }
         }
     });
@@ -434,10 +483,14 @@ pub(super) async fn discover_and_run(
         hooks: None,
     };
     let described = run(receiver, live_receiver, Some(app), &policy, writer).await;
-    if let Some(Err(error)) = discovery.try_join_next() {
-        writer.fail(anyhow::anyhow!("Session discovery task failed: {error}"));
+    if writer.io.cancelled() || writer.error.is_some() {
+        return Ok((described, None));
     }
-    Ok(described)
+    let result = discovery
+        .join_next()
+        .await
+        .context("Missing discovery task")??;
+    Ok((described, result))
 }
 
 pub(super) async fn refresh_logs(
@@ -817,14 +870,22 @@ async fn run_with_titles(
         }
     }
     let mut claims_interrupted = false;
+    // The scheduler resumes due work in a separate turn. Stop claiming new
+    // snapshots after the budget, but let an admitted hash finish.
+    let hash_deadline = Instant::now() + Duration::from_secs(1);
 
     loop {
         if writer.io.cancelled() || writer.storage_busy() {
             break;
         }
-        if fingerprints_ready && check_fingerprints && fingerprints.len() < 2 {
+        if fingerprints_ready
+            && check_fingerprints
+            && fingerprints.is_empty()
+            && attempted_fingerprints.len() < 16
+            && (attempted_fingerprints.is_empty() || Instant::now() < hash_deadline)
+        {
             let attempted = Arc::clone(&attempted_fingerprints);
-            let limit = 2 - fingerprints.len();
+            let limit = 1;
             let io = writer.io.clone();
             match writer
                 .store_operation("claim_fingerprints", move |store| {
@@ -872,7 +933,7 @@ async fn run_with_titles(
                                     .await;
                             }
                             let fingerprint =
-                                fingerprint::strict_fingerprint(&log, &revision).await;
+                                fingerprint::fingerprint_attempt(&log, &revision).await;
                             #[cfg(test)]
                             if let Some(hooks) = &hooks {
                                 hooks
@@ -1014,7 +1075,13 @@ async fn run_with_titles(
                                 {
                                     return Ok(false);
                                 }
-                                store.complete_source_fingerprint(&work, &fingerprint, io.now(), || io.cancelled())
+                                use antiburn_local::discovery::agents::opencode::DbFingerprintAttempt;
+                                match fingerprint {
+                                    DbFingerprintAttempt::Complete((hash, rows)) =>
+                                        store.complete_source_fingerprint(&work, &format!("sv1:db:{hash}:{rows}"), io.now(), || io.cancelled()),
+                                    DbFingerprintAttempt::TooLarge =>
+                                        store.stop_oversized_fingerprint(&work, io.now(), || io.cancelled()),
+                                }
                             }).await;
                             match writer.io.checked(StorageOperation::SessionIndex, result) {
                                 Ok(true) => {
@@ -1188,9 +1255,12 @@ async fn run_with_titles(
             }
             result = stamp_reads.join_next(), if !stamp_reads.is_empty() => {
                 let stamps = result.and_then(Result::ok).flatten();
+                let now = tokio::time::Instant::now();
                 if !probing.contains(&AgentKind::OpenCode)
-                    && opencode_poll.begin(stamps, tokio::time::Instant::now())
+                    && controller.is_some_and(|controller| controller.opencode_schedule().admit_hint(now))
+                    && opencode_poll.begin(stamps, now)
                 {
+                    dirty_agents.remove(&AgentKind::OpenCode);
                     spawn_agent_probe(&mut probes, &mut probing, &mut probe_agents, AgentKind::OpenCode, project_access.clone(), &inbox);
                 }
             }
@@ -1200,11 +1270,17 @@ async fn run_with_titles(
                 let agent = probe_agents.remove(&id).expect("each discovery probe has an owner");
                 probing.remove(&agent);
                 if agent == AgentKind::OpenCode {
-                    opencode_poll.finish(matches!(&result, Ok((_, true))), tokio::time::Instant::now());
+                    let success = matches!(&result, Ok((_, true)));
+                    opencode_poll.finish(success, tokio::time::Instant::now());
+                    if !success && let Some(controller) = controller {
+                        controller.opencode_schedule().retry_probe = Some(tokio::time::Instant::now() + Duration::from_secs(10));
+                        controller.kick.notify_one();
+                        dirty_agents.insert(agent);
+                    }
                 }
                 match result {
                     Ok(_) => {
-                        if dirty_agents.remove(&agent) {
+                        if agent != AgentKind::OpenCode && dirty_agents.remove(&agent) {
                             spawn_agent_probe(&mut probes, &mut probing, &mut probe_agents, agent, project_access.clone(), &inbox);
                         }
                     }
@@ -1218,7 +1294,7 @@ async fn run_with_titles(
                 let Some(result) = result else { continue; };
                 match result.map_err(anyhow::Error::from).and_then(|result| result) {
                     Ok(agents) => for agent in agents {
-                        if probing.contains(&agent) { dirty_agents.insert(agent); }
+                        if agent == AgentKind::OpenCode || probing.contains(&agent) { dirty_agents.insert(agent); }
                         else { spawn_agent_probe(&mut probes, &mut probing, &mut probe_agents, agent, project_access.clone(), &inbox); }
                     },
                     Err(error) => {
@@ -1403,6 +1479,11 @@ async fn run_with_titles(
                         let burst = app.state::<ScanController>().peek_burst();
                         let signature = burst.as_ref().map(|burst| (burst.events, burst.paths.clone()));
                         let now = tokio::time::Instant::now();
+                        if dirty_agents.contains(&AgentKind::OpenCode) && !probing.contains(&AgentKind::OpenCode)
+                            && app.state::<ScanController>().opencode_schedule().admit_hint(now) {
+                            dirty_agents.remove(&AgentKind::OpenCode);
+                            spawn_agent_probe(&mut probes, &mut probing, &mut probe_agents, AgentKind::OpenCode, project_access.clone(), &inbox);
+                        }
                         if signature != last_burst && hints.is_empty() {
                             last_burst = signature;
                             spawn_live_hints(&mut hints, app.clone(), burst, inbox.other_sender.clone());
@@ -1644,10 +1725,43 @@ fn project_access_snapshot(
 
 /// Watcher bursts and live polls need active sessions. The scheduled pass
 /// checks the full retention window, including edits to older rows.
-async fn probe_opencode(now: i64, sender: mpsc::Sender<DiscoveryBatch>) -> bool {
+async fn scheduled_probe(
+    app: &AppHandle,
+    now: i64,
+    legacy_window: Option<i64>,
+    sender: mpsc::Sender<DiscoveryBatch>,
+) -> OpenCodeResult {
+    let controller = app.state::<ScanController>();
+    if !controller
+        .opencode_schedule()
+        .admit_hint(tokio::time::Instant::now())
+    {
+        controller.kick.notify_one();
+        return OpenCodeResult::Deferred;
+    }
+    let success = probe_opencode(now, legacy_window, sender).await;
+    if !success {
+        controller.opencode_schedule().retry_probe =
+            Some(tokio::time::Instant::now() + Duration::from_secs(10));
+        controller.kick.notify_one();
+    }
+    OpenCodeResult::Probe(success)
+}
+
+async fn probe_opencode(
+    now: i64,
+    legacy_window: Option<i64>,
+    sender: mpsc::Sender<DiscoveryBatch>,
+) -> bool {
     let explorer = antiburn_local::discovery::agents::opencode::OpenCodeExplorer;
     explorer
-        .probe_recent_batches(now, ACTIVE_SESSION_WINDOW_SECS, BATCH_SIZE, sender)
+        .probe_recent_batches(
+            now,
+            ACTIVE_SESSION_WINDOW_SECS,
+            legacy_window,
+            BATCH_SIZE,
+            sender,
+        )
         .await
 }
 
@@ -1663,7 +1777,7 @@ fn spawn_agent_probe(
     let sender = inbox.sender(agent);
     let handle = probes.spawn(async move {
         if agent == AgentKind::OpenCode {
-            return probe_opencode(unix_now(), sender).await;
+            return probe_opencode(unix_now(), Some(CURRENT_WINDOW_SECS), sender).await;
         }
         Explorers::DISK
             .discover_recent_batches_for_agents_with_project_access(

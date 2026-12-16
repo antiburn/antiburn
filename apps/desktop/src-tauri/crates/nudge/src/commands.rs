@@ -54,16 +54,16 @@ pub fn nudge_dismiss(manager: State<'_, NudgeManager>, nudge_id: String) {
 /// `height`, so the crate can size + show the window at its final size instead
 /// of resizing on screen.
 #[tauri::command]
-pub fn nudge_reveal(manager: State<'_, NudgeManager>, height: f64) {
-    manager.reveal(height);
+pub fn nudge_reveal(manager: State<'_, NudgeManager>, height: f64, generation: u64) {
+    manager.reveal(height, generation);
 }
 
 /// Invoked by the notification webview when it remeasures after
 /// expanding/collapsing on hover, so the crate can animate the already-visible
 /// window to the new height.
 #[tauri::command]
-pub fn nudge_resize(manager: State<'_, NudgeManager>, height: f64) {
-    manager.resize(height);
+pub fn nudge_resize(manager: State<'_, NudgeManager>, height: f64, generation: u64) {
+    manager.resize(height, generation);
 }
 
 /// Invoked by the notification webview once its `nudge:show` listener is

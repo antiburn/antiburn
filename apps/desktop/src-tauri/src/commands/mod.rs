@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::AtomicBool};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use antiburn_local::analysis::{
@@ -52,7 +53,7 @@ pub(crate) mod session_locations;
 pub(crate) mod session_stream;
 
 use crate::insights_ipc::InsightsController;
-use crate::insights_report::ReportRequest;
+use crate::insights_report::{ReportRequest, ensure_not_cancelled, reduce_report_with_selection};
 use crate::popover;
 use crate::provider_usage;
 use crate::remediation::{
@@ -145,10 +146,10 @@ pub fn popover_content_ready(window: tauri::WebviewWindow, generation: u64) {
     }
 }
 
-/// Record when the main window's first activity and cached usage state
-/// settle. Mirrors [`popover_content_ready`].
+/// Record when the main window is ready. Keep this async so popover
+/// creation runs outside the WebView2 IPC callback.
 #[tauri::command]
-pub fn main_window_content_ready(window: tauri::WebviewWindow, generation: u64) {
+pub async fn main_window_content_ready(window: tauri::WebviewWindow, generation: u64) {
     if window.label() == crate::main_window::LABEL {
         crate::main_window::content_ready(&window, generation);
     }
@@ -899,14 +900,19 @@ fn repository_label(repositories: &[RepositoryRecord], cwd: Option<&str>) -> Str
     }
 }
 
-/// Requeues one session's evidence row and wakes the durable worker, so a
-/// gap the drilldown just found (rows not ready, or ready but stale) closes
-/// on its own without the caller waiting on it. Errors are swallowed: this
-/// is a best-effort nudge, not a step the drilldown's own response depends
-/// on — the worker's next pass either way is what actually closes the gap.
-fn requeue_and_wake_worker(app: &tauri::AppHandle, store: &Store, key: &SessionKey) {
-    let _ = store.request_drilldown_evidence(key);
+/// Request missing analysis only if the worker can retry the source.
+fn requeue_and_wake_worker(
+    app: &tauri::AppHandle,
+    store: &Store,
+    key: &SessionKey,
+) -> CommandResult<()> {
+    if !store.request_drilldown_evidence(key).map_err(fail)? {
+        return Err(fail(
+            "The session file is too large to analyze. No saved analysis is available.",
+        ));
+    }
     crate::insights_worker::wake(app);
+    Ok(())
 }
 
 fn path_is_under(path: &str, root: &str) -> bool {
@@ -954,40 +960,32 @@ fn session_analysis(
         remote_host_id.as_deref(),
     )
     .map_err(str::to_owned)?;
-    let store = app.state::<Store>();
+    let reader = app.state::<crate::UiReadStore>();
+    let store = &reader.0;
 
-    // Rows are the only way this command computes an analysis: every agent
-    // is in the evidence cohort, so this always serves the worker's last
-    // published pass — the last one that ever finished, even while a fresh
-    // pass is requeued or in flight over an actively-written session. A
-    // session that has never published at all reports a pending payload
-    // instead of re-parsing the transcript in-process, and nudges the
-    // worker so the gap closes on its own. Publishing a fresh pass is the
-    // worker's job — see its announce callback in `insights_worker::spawn`
-    // — so this command never caches one itself or reports a row fact
-    // for it.
+    // Serve the last published analysis even if the current file exceeds
+    // the size limit. Only the worker can publish another pass.
     let (analysis, analysis_pending, called_tools) =
-        match analysis::analysis_from_rows(&store, &key, &session_id, kind) {
+        match analysis::analysis_from_rows(store, &key, &session_id, kind) {
             Some(replayed) => {
                 let evidence_row = store.evidence(&key).ok().flatten();
                 let called_tools = stored_called_tools(evidence_row.as_ref());
                 (replayed, false, called_tools)
             }
             None => {
-                requeue_and_wake_worker(app, &store, &key);
+                requeue_and_wake_worker(app, &app.state::<Store>(), &key)?;
                 (analysis::SessionAnalysis::unavailable(), true, None)
             }
         };
-    let relations = resolve_lineage(app, &key, wsl_distro.as_deref());
-
     let stored = store.session(&key).ok().flatten();
+    let relations = resolve_lineage(store, &key, wsl_distro.as_deref(), stored.as_ref());
 
     let orchestration = match &analysis.orchestration {
         Some(orchestration) => Some(orchestration.clone()),
         // The listing came back empty. That is usually the truth, but it is
         // also what a momentarily unreadable transcript looks like, so a roster
         // the store already recorded is shown rather than silently dropped.
-        None => cached_orchestration(&store, &key),
+        None => cached_orchestration(store, &key),
     };
 
     Ok(SessionAnalysis {
@@ -1097,11 +1095,7 @@ fn subagent_analysis(
     let Some(kind) = kind_from_slug(&agent) else {
         return Err(format!("unknown agent {agent}"));
     };
-    // Rows are the only way this command computes an analysis — see the
-    // matching comment in `get_session_analysis`. A parent session that has
-    // never published at all reports a pending payload and nudges the
-    // worker, instead of re-parsing the sub-agent's own transcript
-    // in-process.
+    // The parent session owns the worker's evidence for this subagent.
     let store = app.state::<Store>();
     let parent_key = SessionKey::for_origin(
         &agent,
@@ -1111,7 +1105,7 @@ fn subagent_analysis(
     )
     .map_err(str::to_owned)?;
     let (analysis, analysis_pending) = match analysis::subagent_analysis_from_rows(
-        &store,
+        &app.state::<crate::UiReadStore>().0,
         &parent_key,
         &parent_session_id,
         &subagent_id,
@@ -1119,7 +1113,7 @@ fn subagent_analysis(
     ) {
         Some(replayed) => (replayed, false),
         None => {
-            requeue_and_wake_worker(app, &store, &parent_key);
+            requeue_and_wake_worker(app, &store, &parent_key)?;
             (analysis::SessionAnalysis::unavailable(), true)
         }
     };
@@ -1197,19 +1191,15 @@ fn cached_orchestration(store: &Store, key: &SessionKey) -> Option<Orchestration
 /// `upsert_session_in` writes for it — so this reads that back instead of
 /// re-discovering it: no `locate`, no transcript read, on a drilldown open.
 fn resolve_lineage(
-    app: &tauri::AppHandle,
+    store: &Store,
     key: &SessionKey,
     wsl_distro: Option<&str>,
+    stored: Option<&SessionRecord>,
 ) -> SessionRelations {
-    let store = app.state::<Store>();
     let parent_id = store.fork_parent(key).ok().flatten();
 
     let mut relations = SessionRelations {
-        title: store
-            .session(key)
-            .ok()
-            .flatten()
-            .and_then(|record| record.title),
+        title: stored.and_then(|record| record.title.clone()),
         ..SessionRelations::default()
     };
 
@@ -1371,125 +1361,131 @@ pub async fn get_checks_report(
     window: tauri::WebviewWindow,
     consumer_id: String,
 ) -> CommandResult<ChecksReportPayload> {
-    let started_at = Instant::now();
     if !matches!(window.label(), popover::LABEL | crate::main_window::LABEL) {
         return Err(fail("only Checks surfaces can read the Checks report"));
     }
     if consumer_id.is_empty() || consumer_id.len() > 128 {
         return Err(fail("the Checks consumer ID is invalid"));
     }
-    let report_consumer_id = consumer_id.clone();
     let report_window = window.label().to_owned();
-    let app = window.app_handle();
-    crate::insights_worker::wake(app);
-    let store = app.state::<Store>();
-    let data_dir = store.state_dir().to_path_buf();
+    let app = window.app_handle().clone();
+    let controller = window.state::<InsightsController>();
     let request = insights_report_request(epoch_now());
-    let mut reduced = None;
-    let mut report_policy_snapshot = None;
+    controller
+        .report_for_consumer(consumer_id.clone(), request, move |request, cancel| {
+            build_checks_report(app, request, cancel, consumer_id, report_window)
+        })
+        .await
+}
+
+/// Share the policy retries and installed check work with every reader of this run.
+async fn build_checks_report(
+    app: tauri::AppHandle,
+    request: ReportRequest,
+    cancel: Arc<AtomicBool>,
+    report_consumer_id: String,
+    report_window: String,
+) -> anyhow::Result<ChecksReportPayload> {
+    let started_at = Instant::now();
+    crate::insights_worker::wake(&app);
+    let data_dir = app.state::<Store>().state_dir().to_path_buf();
     for _ in 0..3 {
+        ensure_not_cancelled(&cancel)?;
         let policy_app = app.clone();
-        let (enabled_checks, check_preferences_revision) = run_blocking(move || {
-            policy_app
-                .state::<Store>()
-                .check_preferences_snapshot()
-                .map_err(fail)
+        let (enabled_checks, revision) = tokio::task::spawn_blocking(move || {
+            policy_app.state::<Store>().check_preferences_snapshot()
         })
-        .await?;
-        let enabled_selection = DetectorSelection::from_enabled(enabled_checks);
-        let candidate = app
-            .state::<InsightsController>()
-            .checks_report(
-                data_dir.clone(),
-                request.clone(),
-                consumer_id.clone(),
-                enabled_selection,
-                check_preferences_revision,
-            )
-            .await?;
-        let policy_app = app.clone();
-        let policy_current = run_blocking(move || {
-            let store = policy_app.state::<Store>();
-            Ok(store.check_preferences_revision().map_err(fail)? == check_preferences_revision)
-        })
-        .await?;
-        if policy_current {
-            reduced = Some(candidate);
-            report_policy_snapshot = Some(check_preferences_revision);
-            break;
-        }
-    }
-    let reduced =
-        reduced.ok_or_else(|| fail("check preferences changed during report reduction"))?;
-    let report_preferences_revision =
-        report_policy_snapshot.ok_or_else(|| fail("check report policy is unavailable"))?;
-    let reduction_ms = started_at.elapsed().as_millis() as u64;
-    let app = app.clone();
-    run_blocking(move || {
-        let app = &app;
-        let store = app.state::<Store>();
-        let yaml_enabled = crate::jev::settings::yaml_discovery_enabled(&store);
-        // The report carries three measurements that no other command reduces:
-        // unknown record vocabulary, quota incidents, and provider incidents.
-        // Each recorder compares the outcome against the last one it sent, so
-        // repeated reports of the same state record nothing.
-        crate::analytics::record_unrecognized_records(app, &reduced.report.unrecognized_records);
-        crate::analytics::record_quota_incidents(app, &reduced.report.quota_pressure);
-        crate::analytics::record_provider_incidents(app, &reduced.report.provider_incidents);
-        let mut payload = ChecksReportPayload::from_reduced_report(&reduced);
-        payload.installed_checks =
-            crate::insights_report::installed_checks::read_installed_checks_in_window(
-                &store,
-                &crate::installed_checks::metadata(app),
-                &request,
-            )
-            .map_err(fail)?;
-        crate::insights_report::installed_checks::enrich_samples(
-            &app.state::<crate::main_window::MainWindowState>(),
-            &store,
-            &mut payload.installed_checks,
-            epoch_now(),
+        .await??;
+        ensure_not_cancelled(&cancel)?;
+        let reduced = reduce_report_with_selection(
+            data_dir.clone(),
+            request.clone(),
+            Arc::clone(&cancel),
+            DetectorSelection::from_enabled(enabled_checks),
         )
-        .map_err(fail)?;
-        app.state::<RemediationController>()
-            .apply_category_lifecycles(
-                &app.state::<Store>(),
-                &mut payload,
-                &request.environment_key,
-            )
-            .map_err(fail)?;
-        let finding_count = payload
-            .categories
-            .iter()
-            .map(|category| category.finding)
-            .sum::<u64>();
-        let clean_count = payload
-            .categories
-            .iter()
-            .map(|category| category.clean)
-            .sum::<u64>();
-        ::tracing::debug!(
-            event = "checks_report_finished",
-            consumer_id = %report_consumer_id,
-            window = %report_window,
-            categories = payload.categories.len(),
-            findings = finding_count,
-            clean = clean_count,
-            worker_woken = true,
-            duration_ms = started_at.elapsed().as_millis() as u64,
-            reduction_ms,
-            lifecycle_ms = started_at.elapsed().as_millis() as u64 - reduction_ms,
-        );
-        #[cfg(debug_assertions)]
-        let payload = {
-            let mut payload = payload;
-            crate::tray::simulate_burn_checks(app, &mut payload);
-            payload
-        };
-        ensure_checks_report_policy(&store, report_preferences_revision, yaml_enabled)?;
-        Ok(payload)
-    })
-    .await
+        .await?;
+        ensure_not_cancelled(&cancel)?;
+        let policy_app = app.clone();
+        let current = tokio::task::spawn_blocking(move || {
+            policy_app.state::<Store>().check_preferences_revision()
+        })
+        .await??;
+        if current != revision {
+            continue;
+        }
+        let reduction_ms = started_at.elapsed().as_millis() as u64;
+        return tokio::task::spawn_blocking(move || {
+            ensure_not_cancelled(&cancel)?;
+            let app = &app;
+            let store = app.state::<Store>();
+            let reader = store.open_reader(std::time::Duration::from_secs(5))?;
+            let yaml_enabled = crate::jev::settings::yaml_discovery_enabled(&store);
+            // The report carries three measurements that no other command reduces:
+            // unknown record vocabulary, quota incidents, and provider incidents.
+            // Each recorder compares the outcome against the last one it sent, so
+            // repeated reports of the same state record nothing.
+            crate::analytics::record_unrecognized_records(
+                app,
+                &reduced.report.unrecognized_records,
+            );
+            crate::analytics::record_quota_incidents(app, &reduced.report.quota_pressure);
+            crate::analytics::record_provider_incidents(app, &reduced.report.provider_incidents);
+            let mut payload = ChecksReportPayload::from_reduced_report(&reduced);
+            payload.installed_checks =
+                crate::insights_report::installed_checks::aggregate_installed_checks(
+                    &reader,
+                    &crate::installed_checks::metadata(app),
+                    &request,
+                    &cancel,
+                )?;
+            ensure_not_cancelled(&cancel)?;
+            crate::insights_report::installed_checks::enrich_samples(
+                &app.state::<crate::main_window::MainWindowState>(),
+                &reader,
+                &mut payload.installed_checks,
+                epoch_now(),
+                &cancel,
+            )?;
+            ensure_not_cancelled(&cancel)?;
+            app.state::<RemediationController>()
+                .apply_category_lifecycles(&reader, &mut payload, &request.environment_key)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let finding_count = payload
+                .categories
+                .iter()
+                .map(|category| category.finding)
+                .sum::<u64>();
+            let clean_count = payload
+                .categories
+                .iter()
+                .map(|category| category.clean)
+                .sum::<u64>();
+            ::tracing::debug!(
+                event = "checks_report_finished",
+                consumer_id = %report_consumer_id,
+                window = %report_window,
+                categories = payload.categories.len(),
+                findings = finding_count,
+                clean = clean_count,
+                worker_woken = true,
+                duration_ms = started_at.elapsed().as_millis() as u64,
+                reduction_ms,
+                lifecycle_ms = started_at.elapsed().as_millis() as u64 - reduction_ms,
+            );
+            #[cfg(debug_assertions)]
+            let payload = {
+                let mut payload = payload;
+                crate::tray::simulate_burn_checks(app, &mut payload);
+                payload
+            };
+            ensure_not_cancelled(&cancel)?;
+            ensure_checks_report_policy(&store, revision, yaml_enabled)
+                .map_err(anyhow::Error::msg)?;
+            Ok(payload)
+        })
+        .await?;
+    }
+    anyhow::bail!("check preferences changed during report reduction")
 }
 
 fn ensure_checks_report_policy(

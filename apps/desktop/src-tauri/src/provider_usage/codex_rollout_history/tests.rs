@@ -442,6 +442,28 @@ fn resumes_a_large_rollout_without_losing_the_tail_reading() {
 }
 
 #[test]
+fn an_incomplete_record_backs_off_until_the_cursor_advances() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("partial.jsonl");
+    let now = 1_800_000_001;
+    fs::write(&source, "{").unwrap();
+    let store = candidate_store(directory.path(), &source, "partial", &"a".repeat(64));
+    for (attempt, retry) in [(0, 60), (60, 180), (180, 420)] {
+        let batch = import_rollout_batch(&store, now + attempt).unwrap();
+        assert_eq!(batch.next_retry_epoch, Some(now + retry));
+        assert!(!batch.continue_soon);
+    }
+    fs::write(&source, "{}\n{").unwrap();
+    assert!(
+        import_rollout_batch(&store, now + 420)
+            .unwrap()
+            .continue_soon
+    );
+    let stalled = import_rollout_batch(&store, now + 421).unwrap();
+    assert_eq!(stalled.next_retry_epoch, Some(now + 481));
+}
+
+#[test]
 fn defers_unavailable_and_incomplete_sources_while_importing_others() {
     let directory = tempfile::tempdir().expect("tempdir");
     let missing = directory.path().join("missing.jsonl");

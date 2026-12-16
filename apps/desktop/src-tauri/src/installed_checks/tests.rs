@@ -2736,8 +2736,8 @@ async fn overlapping_global_and_disabled_project_folder_preserves_failure_and_re
     }
 }
 
-#[test]
-fn source_read_failure_has_a_friendly_report_and_clears_when_the_source_is_fixed() {
+#[tokio::test(start_paused = true)]
+async fn source_read_failure_has_a_friendly_report_and_clears_when_the_source_is_fixed() {
     let fixture = Fixture::new();
     let mut host = fixture.host();
     host.reconcile(&Admission::Ready).unwrap();
@@ -2759,6 +2759,14 @@ fn source_read_failure_has_a_friendly_report_and_clears_when_the_source_is_fixed
     let report = read_installed_checks(&fixture.store, &host.definitions).unwrap();
     assert_eq!(report[0].diagnostics[0].code, "source-read-failed");
     assert!(!report[0].diagnostics[0].message.contains("missing field"));
+    host.reconcile(&Admission::Ready).unwrap();
+    assert_eq!(
+        host.definitions[0].diagnostics[0].code,
+        "source-read-failed"
+    );
+    assert_eq!(host.catch_up().unwrap(), (false, false));
+    tokio::time::advance(WORKER_POLL_INTERVAL).await;
+    host.catch_up().unwrap();
     fixture
         .store
         .lock()
@@ -2768,6 +2776,13 @@ fn source_read_failure_has_a_friendly_report_and_clears_when_the_source_is_fixed
             [payload],
         )
         .unwrap();
+    tokio::time::advance(WORKER_POLL_INTERVAL).await;
+    assert_eq!(host.catch_up().unwrap(), (false, false));
+    assert_eq!(
+        host.definitions[0].diagnostics[0].code,
+        "source-read-failed"
+    );
+    tokio::time::advance(WORKER_POLL_INTERVAL).await;
     host.catch_up().unwrap();
     assert!(
         read_installed_checks(&fixture.store, &host.definitions).unwrap()[0]

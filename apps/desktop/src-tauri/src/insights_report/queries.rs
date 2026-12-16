@@ -49,6 +49,7 @@ SELECT bucket, COUNT(*), SUM(awaiting_provider_support), SUM(evidence_pending),
   FROM (
     SELECT CASE
              WHEN s.started_at_epoch IS NULL THEN 'unknown_start'
+             WHEN s.size_limited THEN 'failed'
              WHEN e.status IS NULL OR e.status = 'pending' THEN 'pending'
              WHEN e.status = 'processing' THEN 'processing'
              WHEN e.status = 'failed' THEN 'failed'
@@ -62,11 +63,13 @@ SELECT bucket, COUNT(*), SUM(awaiting_provider_support), SUM(evidence_pending),
            END AS bucket,
            CASE WHEN s.started_at_epoch IS NOT NULL AND e.status IS NULL
                  THEN 1 ELSE 0 END AS awaiting_provider_support,
-            CASE WHEN e.status = 'pending' OR e.status = 'processing'
+            CASE WHEN NOT s.size_limited AND e.status IN ('pending', 'processing')
                  THEN 1 ELSE 0 END AS evidence_pending,
-            CASE WHEN e.status = 'pending' AND e.next_attempt_at_epoch > ?7
+            CASE WHEN NOT s.size_limited AND e.status = 'pending' AND e.next_attempt_at_epoch > ?7
                  THEN 1 ELSE 0 END AS evidence_deferred
-      FROM current_session s
+      FROM (SELECT *, strict_fingerprint_pending = 1 AND
+                    fingerprint_next_attempt_at_epoch IS 9223372036854775807 AS size_limited
+              FROM current_session) s
       LEFT JOIN session_evidence e
         ON e.environment_key = s.environment_key
        AND e.agent = s.agent

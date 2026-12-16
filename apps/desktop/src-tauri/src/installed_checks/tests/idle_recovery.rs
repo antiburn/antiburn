@@ -84,37 +84,65 @@ fn idle_query_retry_delay_starts_when_the_failed_query_returns() {
 
 #[tokio::test(start_paused = true)]
 async fn evidence_waits_for_retry_but_settings_can_interrupt_the_delay() {
-    let fixture = Fixture::new();
-    let host = fixture.host();
     let events = crate::session_lifecycle::SessionEvents::default();
     let mut turns = WorkerTurns::new(events.subscribe());
     let state = InstalledChecks::default();
     turns.update_succeeded();
     let start = tokio::time::Instant::now();
     for _ in 0..10 {
-        state.evidence.notify_one();
+        state.background.notify_one();
     }
     assert!(matches!(
-        turns.next(&host, &state, true, || false).await,
-        WorkerWake::Update { discover: true, .. }
+        turns.next(&state, true).await,
+        WorkerWake::Update { discover: false }
     ));
     assert!(start.elapsed() >= BACKGROUND_INTERVAL);
     turns.schedule_retry();
-    state.evidence.notify_one();
+    state.background.notify_one();
     let start = tokio::time::Instant::now();
     assert!(matches!(
-        turns.next(&host, &state, false, || false).await,
-        WorkerWake::Update { discover: true, .. }
+        turns.next(&state, false).await,
+        WorkerWake::Update { discover: false }
     ));
     assert!(start.elapsed() >= WORKER_POLL_INTERVAL);
     turns.schedule_retry();
     let start = tokio::time::Instant::now();
     state.wake.notify_one();
     assert!(matches!(
-        turns.next(&host, &state, false, || false).await,
-        WorkerWake::Update { discover: true, .. }
+        turns.next(&state, false).await,
+        WorkerWake::Update { discover: true }
     ));
     assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn directory_bursts_wait_for_retry_and_allow_completed_tasks_to_settle() {
+    let events = crate::session_lifecycle::SessionEvents::default();
+    let mut turns = WorkerTurns::new(events.subscribe());
+    let state = InstalledChecks::default();
+    turns.schedule_retry();
+    let start = tokio::time::Instant::now();
+    turns.tasks.spawn(async { Ok(None) });
+    tokio::task::yield_now().await;
+    for _ in 0..100 {
+        state.directory_changed();
+    }
+    assert!(matches!(
+        turns.next(&state, false).await,
+        WorkerWake::Settled(Some(Ok(Ok(None))))
+    ));
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(matches!(
+        turns.next(&state, false).await,
+        WorkerWake::Update { discover: true }
+    ));
+    assert!(start.elapsed() >= WORKER_POLL_INTERVAL);
+    turns.update_succeeded();
+    state.background.notify_one();
+    assert!(matches!(
+        turns.next(&state, false).await,
+        WorkerWake::Update { discover: false }
+    ));
 }
 
 #[tokio::test]
@@ -146,28 +174,26 @@ async fn production_worker_turns_keep_assessments_and_sources_running_during_idl
         let worker = tokio::spawn(async move {
             let mut settled = Vec::new();
             let mut more = false;
+            let mut idle = IdleChecks::default();
             loop {
-                match turns
-                    .next(
-                        &FaultyQueries {
-                            host: &host,
-                            fault: &worker_fault,
-                        },
-                        &worker_state,
-                        more,
-                        || true,
-                    )
-                    .await
-                {
-                    WorkerWake::Update { discover, .. } => {
+                match turns.next(&worker_state, more).await {
+                    WorkerWake::Update { discover } => {
                         if worker_state.stopping.load(Ordering::Acquire) {
                             break;
                         }
+                        idle.poll(
+                            &FaultyQueries {
+                                host: &host,
+                                fault: &worker_fault,
+                            },
+                            true,
+                        );
+                        turns.idle_delay = idle.delay;
                         if discover {
                             host.reconcile(&Admission::Ready)?;
                         }
                         more = host.catch_up()?.1;
-                        set_runtime_failure(&mut host.definitions, turns.idle_failure());
+                        set_runtime_failure(&mut host.definitions, idle.failure());
                         ensure!(
                             finish_inventory_update(
                                 &worker_state,

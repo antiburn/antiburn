@@ -434,13 +434,17 @@ pub fn summarize_collected(
                 if saved.wrote_observation {
                     storage_health::note_ok(app, operation);
                 }
-                crate::usage_alerts::learn_limit_factors(app, store);
+                crate::usage_alerts::learn_after_usage_change(
+                    app,
+                    !saved.changed_periods.is_empty(),
+                );
             }
         } else {
             match result {
-                Ok(_) => {
+                Ok(saved) if !saved.changed_periods.is_empty() => {
                     crate::provider_usage::factor::learn(store, now);
                 }
+                Ok(_) => {}
                 Err(error) => {
                     ::tracing::warn!(event = "provider_usage_history_write_failed", error = %error);
                 }

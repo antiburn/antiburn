@@ -62,8 +62,7 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
             tokio::time::interval_at(tokio::time::Instant::now() + STARTUP_DELAY, TICK);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut rollout_due = None;
-        // Readings imported since the last learning pass.
-        let mut imported = 0usize;
+        let mut imported = false;
         loop {
             let batch = tokio::select! {
                 _ = interval.tick() => {
@@ -86,13 +85,12 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
             let Some(batch) = batch else {
                 continue;
             };
-            imported += batch.imported_observations;
+            imported |= batch.imported_observations > 0;
             // Learn once the import has nothing more to read at once, so the
             // Overview gets the new estimates without a wait for the next tick.
-            if !batch.continue_soon && imported > 0 {
-                imported = 0;
-                let app = app.clone();
-                blocking::run(move |_blocking| learn_and_notify(&app)).await;
+            if !batch.continue_soon && imported {
+                imported = false;
+                learn_after_usage_change(&app, true);
             }
             schedule_rollout_continuation(&mut rollout_due, batch);
         }
@@ -180,6 +178,7 @@ pub struct LiveUsage {
     pub sources: Vec<Box<dyn provider_usage::live::LiveUsageSource>>,
     ledger: std::sync::Mutex<provider_usage::live::MilestoneLedger>,
     automatic: Arc<tokio::sync::Mutex<()>>,
+    learning: std::sync::Mutex<LearningQueue>,
     summarizing: std::sync::Mutex<Option<CompletedRefresh>>,
     snapshot: std::sync::Mutex<LiveUsageSummary>,
     last_detection: std::sync::Mutex<provider_usage::live::DetectionMap>,
@@ -192,6 +191,7 @@ impl LiveUsage {
             sources: provider_usage::live::sources::registered(),
             ledger: std::sync::Mutex::default(),
             automatic: Arc::default(),
+            learning: std::sync::Mutex::default(),
             summarizing: std::sync::Mutex::default(),
             snapshot: std::sync::Mutex::default(),
             last_detection: std::sync::Mutex::default(),
@@ -296,35 +296,121 @@ fn run_pass(app: &AppHandle, _blocking: blocking::Thread) -> RolloutImportBatch 
     let Some(store) = app.try_state::<Store>() else {
         return batch;
     };
-    // Factor learning uses only local durable inputs. It must run without
-    // provider network collection, and after the rollout import so a
-    // freshly imported reading can seed a sample the same pass it lands.
-    learn_limit_factors(app, store.inner());
+    // Pricing updates can reopen old periods without a scan or a live reading.
+    // Exclude the recent recompute window when checking for unfinished work.
+    if !batch.continue_soon && batch.imported_observations == 0 {
+        let pending = match store.provider_limit_candidate_periods(i64::MAX) {
+            Ok(periods) => !periods.is_empty(),
+            Err(error) => {
+                ::tracing::warn!(event = "limit_factor_pending_lookup_failed", error = %error);
+                return batch;
+            }
+        };
+        learn_after_usage_change(app, pending);
+        #[cfg(feature = "analytics")]
+        if !pending && crate::analytics::allowed(app) {
+            report_quiet_quota_windows(app, &store);
+        }
+    }
     batch
+}
+
+/// A reset can close an observed window without a new reading or a turn.
+/// Keep the same evidence and consent gates as the learning pass.
+#[cfg(feature = "analytics")]
+fn report_quiet_quota_windows(app: &AppHandle, store: &Store) {
+    let live = app.state::<LiveUsage>();
+    {
+        let queue = live.learning.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.active || queue.dirty {
+            return;
+        }
+    }
+    let scan = app.state::<crate::scan::ScanController>();
+    let worker = app.state::<crate::insights_worker::WorkerHandle>();
+    let generation = worker.index_generation();
+    let now = crate::scan::unix_now();
+    let lanes = match provider_usage::factor::recent_quota_lanes(store, now) {
+        Ok(lanes) => lanes,
+        Err(error) => {
+            ::tracing::warn!(event = "quota_window_lookup_failed", error = %error);
+            return;
+        }
+    };
+    if !lanes.is_empty()
+        && evidence_ready_for_learning(&scan, &worker, store)
+        && worker.index_generation() == generation
+    {
+        crate::analytics::record_quota_window_closed(app, store, &lanes, now);
+    }
 }
 
 /// The event that tells each webview that the limit estimates changed.
 /// Mirrors `LIMIT_ESTIMATES_CHANGED_EVENT` in `src/lib/ipc.ts`.
 pub(crate) const LIMIT_ESTIMATES_CHANGED_EVENT: &str = "limit-estimates:changed";
 
-/// Learn only after discovery and evidence processing settle.
-///
-/// Returns `true` when the pass ran and at least one lane has a factor.
-pub(crate) fn learn_limit_factors(app: &AppHandle, store: &Store) -> bool {
-    let (Some(scan), Some(worker)) = (
+/// One worker owns all requests for this app. A new generation needs a first
+/// pass even if discovery reused every session.
+#[derive(Default)]
+struct LearningQueue {
+    generation: Option<u64>,
+    dirty: bool,
+    active: bool,
+    wake: bool,
+}
+
+impl LearningQueue {
+    fn request(&mut self, generation: u64, changed: bool) -> bool {
+        self.dirty |= changed || self.generation != Some(generation);
+        self.generation = Some(generation);
+        if self.active {
+            self.wake = true;
+            return false;
+        }
+        self.active = self.dirty;
+        self.active
+    }
+
+    fn begin(&mut self) -> Option<u64> {
+        self.dirty = false;
+        self.wake = false;
+        self.generation
+    }
+
+    /// Retry a blocked pass on the next wake. Inputs that arrived during
+    /// the pass already supplied that wake, so keep the worker for them.
+    fn finish(&mut self, complete: bool) -> bool {
+        self.dirty |= !complete;
+        self.active = self.dirty && self.wake;
+        self.active
+    }
+}
+
+/// Run on a blocking thread. Only a committed point change invalidates estimates.
+fn learn_limit_factors(app: &AppHandle, generation: u64) -> bool {
+    let (Some(scan), Some(worker), Some(store)) = (
         app.try_state::<crate::scan::ScanController>(),
         app.try_state::<crate::insights_worker::WorkerHandle>(),
+        app.try_state::<Store>(),
     ) else {
         return false;
     };
-    if !evidence_ready_for_learning(&scan, &worker, store) {
+    if worker.index_generation() != generation
+        || !evidence_ready_for_learning(&scan, &worker, &store)
+    {
         return false;
     }
     let now = crate::scan::unix_now();
-    let (learned, touched) = provider_usage::factor::learn(store, now);
-    crate::analytics::record_limit_factor_observed(app, &learned);
-    crate::analytics::record_quota_window_closed(app, store, &touched, now);
-    !learned.is_empty()
+    let pass = provider_usage::factor::learn(&store, now);
+    if worker.index_generation() != generation {
+        return false;
+    }
+    if pass.changed {
+        let _ = app.emit(LIMIT_ESTIMATES_CHANGED_EVENT, ());
+    }
+    crate::analytics::record_limit_factor_observed(app, &pass.learned);
+    crate::analytics::record_quota_window_closed(app, &store, &pass.touched, now);
+    pass.complete
 }
 
 fn evidence_ready_for_learning(
@@ -339,36 +425,58 @@ fn evidence_ready_for_learning(
             .is_ok_and(|pending| pending == 0)
 }
 
-/// Learn factors now, and tell the webviews to read the estimates again.
-///
-/// Call this on a blocking thread.
-fn learn_and_notify(app: &AppHandle) {
-    let Some(store) = app.try_state::<Store>() else {
-        return;
-    };
-    if learn_limit_factors(app, store.inner()) {
-        let _ = app.emit(LIMIT_ESTIMATES_CHANGED_EVENT, ());
+/// Retry pending work even if a provider returned its cached reading.
+pub(crate) fn learn_after_usage_change(app: &AppHandle, changed: bool) {
+    if let Some(worker) = app.try_state::<crate::insights_worker::WorkerHandle>() {
+        learn_after_scan(app, worker.index_generation(), changed);
     }
 }
 
-/// Retry learning after a scan or publication batch settles.
-/// Ignore callbacks from an index that was cleared.
+/// Published turns can change a recent estimate without a new meter reading.
 pub(crate) fn learn_after_data_settles(app: &AppHandle, generation: u64) {
-    if app
-        .state::<crate::insights_worker::WorkerHandle>()
-        .index_generation()
-        != generation
-    {
+    learn_after_scan(app, generation, true);
+}
+
+/// Coalesce scan, publication and usage requests before any database work.
+pub(crate) fn learn_after_scan(app: &AppHandle, generation: u64, changed: bool) {
+    let Some(live) = app.try_state::<LiveUsage>() else {
         return;
-    }
-    let app = app.clone();
-    drop(tauri::async_runtime::spawn_blocking(move || {
+    };
+    {
+        let mut queue = live.learning.lock().unwrap_or_else(|e| e.into_inner());
         if app
             .state::<crate::insights_worker::WorkerHandle>()
             .index_generation()
-            == generation
+            != generation
+            || !queue.request(generation, changed)
         {
-            learn_and_notify(&app);
+            return;
+        }
+    }
+    let app = app.clone();
+    drop(tauri::async_runtime::spawn(async move {
+        let live = app.state::<LiveUsage>();
+        loop {
+            let worker = app.clone();
+            let complete = blocking::run(move |_| {
+                let live = worker.state::<LiveUsage>();
+                let generation = live
+                    .learning
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .begin();
+                generation.is_some_and(|generation| learn_limit_factors(&worker, generation))
+            })
+            .await
+            .unwrap_or(false);
+            if !live
+                .learning
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .finish(complete)
+            {
+                break;
+            }
         }
     }));
 }
@@ -815,6 +923,37 @@ fn milestone_snapshot(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unchanged_wakes_skip_learning_until_the_index_or_inputs_change() {
+        let mut queue = LearningQueue::default();
+        assert!(queue.request(0, false));
+        assert!(!queue.request(0, true));
+        assert_eq!(queue.begin(), Some(0));
+        assert!(!queue.request(0, false));
+        assert!(!queue.finish(true));
+        assert!(!queue.request(0, false));
+        assert!(queue.request(0, true));
+        assert_eq!(queue.begin(), Some(0));
+        assert!(!queue.finish(true));
+        assert!(queue.request(1, false));
+    }
+
+    #[test]
+    fn a_blocked_pass_retries_on_wake_and_late_evidence_gets_one_follow_up() {
+        let mut queue = LearningQueue::default();
+        assert!(queue.request(0, true));
+        assert_eq!(queue.begin(), Some(0));
+        assert!(!queue.finish(false));
+        assert!(queue.request(0, false));
+        assert_eq!(queue.begin(), Some(0));
+        assert!(!queue.request(0, true));
+        assert!(!queue.request(0, true));
+        assert!(queue.finish(true));
+        assert_eq!(queue.begin(), Some(0));
+        assert!(!queue.finish(true));
+        assert!(!queue.request(0, false));
+    }
+
     #[test]
     fn concurrent_refreshes_share_only_compatible_publications() {
         let requested = Instant::now();

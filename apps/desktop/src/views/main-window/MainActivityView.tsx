@@ -156,7 +156,7 @@ export function MainActivityView({
     () => (readBadges ? sessionHygieneIdentities(entries ?? []) : []),
     [entries, readBadges],
   )
-  const localHygiene = useSessionHygieneResource(identities)
+  const localHygiene = useSessionHygieneResource(identities, readBadges)
   const sessionHygiene = sharedHygiene ?? localHygiene
   const snoozes = useSnoozedBurnChecks()
   const snoozedDetectors = useMemo(() => snoozedDetectorIds(snoozes.records), [snoozes.records])
@@ -735,7 +735,7 @@ export function MainActivityView({
               onOpenDetail={(entry) => {
                 if (entry.sessionId) openDetail(itemForSubject(subjectForEntry(entry)))
               }}
-              active={state.active && visible}
+              active={active && state.active && visible}
               renderAgentIcon={renderAgentIcon}
               now={new Date(state.now)}
               badgeMetric={state.settings.sessionBadgeMetric}
@@ -781,7 +781,7 @@ export function MainActivityView({
             >
               <SessionPane
                 embedded
-                active={state.active}
+                active={active && state.active}
                 subject={item.subject}
                 payload={state.analysis?.key === item.id ? state.analysis.payload : null}
                 loading={state.loading}

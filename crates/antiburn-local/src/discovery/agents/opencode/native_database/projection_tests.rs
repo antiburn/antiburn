@@ -4,7 +4,7 @@ use super::*;
 fn projections_do_not_return_individually_small_fields_from_an_oversized_row() {
     for (field_bytes, limit) in [
         (600_000_u64, MAX_V2_ADMISSION_BYTES as u64),
-        (6 * 1024 * 1024, MAX_V2_FINGERPRINT_ROW_BYTES),
+        (6 * 1024 * 1024, MAX_FINGERPRINT_ROW_BYTES),
     ] {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch(&format!(
@@ -12,7 +12,7 @@ fn projections_do_not_return_individually_small_fields_from_an_oversized_row() {
              INSERT INTO session_v2 VALUES (CAST(zeroblob({field_bytes}) AS TEXT), CAST(zeroblob({field_bytes}) AS TEXT), CAST(zeroblob({field_bytes}) AS TEXT));"
         )).unwrap();
         let _budget = QueryBudget::strict(&connection);
-        let (selected, size) = bounded_v2_columns(
+        let (selected, size) = bounded_database_columns(
             &connection,
             "session_v2",
             &["directory", "title", "metadata"],

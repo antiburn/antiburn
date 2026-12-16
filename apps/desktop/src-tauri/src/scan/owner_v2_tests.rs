@@ -368,6 +368,95 @@ async fn opencode_absent_cwd_is_checked_once_and_repairs_older_metadata() {
 }
 
 #[tokio::test]
+async fn oversized_hash_waits_for_a_new_revision_and_then_resumes_evidence() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("opencode.db");
+    let native = fixture(&path, home.path());
+    migrate(&native, home.path());
+    native
+        .execute_batch("UPDATE session_message SET data = zeroblob(8388609)")
+        .unwrap();
+    let log = source(&path, "ses_selected", SourceFormat::OpenCodeSqliteV2);
+    let key = opencode_database_test_key(&path, "ses_selected");
+    let store = Store::open_in_memory(home.path()).unwrap();
+    for epoch in [1000, 2000] {
+        scan_at(&store, home.path(), vec![log.clone()], epoch).await;
+        assert_eq!(
+            store.next_source_fingerprint_attempt().unwrap(),
+            Some(87_400)
+        );
+        assert_eq!(
+            store.evidence(&key).unwrap().unwrap().last_error.as_deref(),
+            Some("source-unreadable:fingerprint-size-limit")
+        );
+        assert!(
+            store
+                .claim_next_evidence(&["opencode"], epoch, 60)
+                .unwrap()
+                .is_none()
+        );
+    }
+    native
+        .execute_batch(
+            "UPDATE session_message SET data = '{}', time_updated = 3000;
+        UPDATE session_v2 SET time_updated = 3000",
+        )
+        .unwrap();
+    scan_at(&store, home.path(), vec![log], 3000).await;
+    assert!(
+        store
+            .session(&key)
+            .unwrap()
+            .unwrap()
+            .source_fingerprint
+            .is_some()
+    );
+    assert_eq!(
+        store
+            .claim_next_evidence(&["opencode"], 3000, 60)
+            .unwrap()
+            .unwrap()
+            .key,
+        key
+    );
+}
+
+#[tokio::test]
+async fn a_payload_only_repair_recovers_at_the_daily_size_check() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("opencode.db");
+    let native = fixture(&path, home.path());
+    migrate(&native, home.path());
+    native
+        .execute_batch("UPDATE session_message SET data = zeroblob(8388609)")
+        .unwrap();
+    let log = source(&path, "ses_selected", SourceFormat::OpenCodeSqliteV2);
+    let key = opencode_database_test_key(&path, "ses_selected");
+    let store = Store::open_in_memory(home.path()).unwrap();
+    scan_at(&store, home.path(), vec![log], 1000).await;
+    native
+        .execute_batch("UPDATE session_message SET data = '{}'")
+        .unwrap();
+    scan_at(&store, home.path(), vec![], 87_400).await;
+    assert!(
+        store
+            .session(&key)
+            .unwrap()
+            .unwrap()
+            .source_fingerprint
+            .is_some()
+    );
+    assert_eq!(
+        store
+            .claim_next_evidence(&["opencode"], 87_400, 60)
+            .unwrap()
+            .unwrap()
+            .key,
+        key
+    );
+}
+
+#[tokio::test]
 async fn unchanged_opencode_revision_restores_a_quarantined_fingerprint_path() {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("opencode.db");

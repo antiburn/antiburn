@@ -14,11 +14,32 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
-    EvidenceClaim, EvidenceFailure, SessionKey, Store, delete_turn_rows_for_fence,
-    read_published_fence, turn_session_key,
+    EvidenceBacklogCounts, EvidenceClaim, EvidenceFailure, NOT_PARKED_SQL, SessionKey, Store,
+    delete_turn_rows_for_fence, read_published_fence, turn_session_key,
 };
 
 impl Store {
+    /// Count visible work for the Insights pane in one environment.
+    pub fn evidence_backlog_counts(&self, environment_key: &str) -> Result<EvidenceBacklogCounts> {
+        Ok(self.lock().query_row(
+            &format!(
+                "SELECT COUNT(*) FILTER (WHERE status = 'pending'),
+                        COUNT(*) FILTER (WHERE status = 'processing')
+                   FROM session_evidence
+                   JOIN current_session AS session USING (environment_key, agent, session_id)
+                  WHERE environment_key = ?1 AND status IN ('pending', 'processing')
+                    AND {NOT_PARKED_SQL}"
+            ),
+            [environment_key],
+            |row| {
+                Ok(EvidenceBacklogCounts {
+                    pending: row.get(0)?,
+                    processing: row.get(1)?,
+                })
+            },
+        )?)
+    }
+
     /// Claim the next eligible evidence row for an enabled agent.
     pub fn claim_next_evidence(
         &self,
@@ -71,6 +92,7 @@ impl Store {
                     AND session.agent = evidence.agent AND session.session_id = evidence.session_id
                   WHERE evidence.agent IN ({agent_placeholders})
                     AND evidence.service_ticket IS NULL
+                    AND {NOT_PARKED_SQL}
                     AND evidence.status IN ('pending', 'processing')"
             ),
             rusqlite::params_from_iter(agents.iter().copied()),
@@ -88,6 +110,7 @@ impl Store {
                             AND session.agent = evidence.agent AND session.session_id = evidence.session_id
                           WHERE evidence.agent IN ({agent_placeholders})
                             AND evidence.service_ticket IS NULL
+                            AND {NOT_PARKED_SQL}
                             AND evidence.status IN ('pending', 'processing')
                      )
                      UPDATE session_evidence

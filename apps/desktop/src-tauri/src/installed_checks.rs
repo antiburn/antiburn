@@ -101,10 +101,7 @@ trait IdleQueries {
 type AssessmentTaskResult = Result<Option<RunSettlement>, StoreError>;
 
 enum WorkerWake {
-    Update {
-        discover: bool,
-        idle_requested: bool,
-    },
+    Update { discover: bool },
     Settled(Option<Result<AssessmentTaskResult, tokio::task::JoinError>>),
     Closed,
 }
@@ -113,8 +110,7 @@ struct WorkerTurns {
     tasks: JoinSet<AssessmentTaskResult>,
     poll: tokio::time::Interval,
     lifecycle: tokio::sync::broadcast::Receiver<crate::session_lifecycle::Sequenced>,
-    idle_deadline: IdleQuery,
-    idle_catch_up: IdleQuery,
+    idle_delay: Duration,
     next_background: tokio::time::Instant,
     retry_delay: Duration,
 }
@@ -129,18 +125,10 @@ impl WorkerTurns {
             tasks: JoinSet::new(),
             poll,
             lifecycle,
-            idle_deadline: IdleQuery::default(),
-            idle_catch_up: IdleQuery::default(),
+            idle_delay: WORKER_POLL_INTERVAL,
             next_background: tokio::time::Instant::now(),
             retry_delay: Duration::ZERO,
         }
-    }
-
-    fn idle_failure(&self) -> Option<&diagnostics::RuntimeFailure> {
-        self.idle_deadline
-            .failure
-            .as_ref()
-            .or(self.idle_catch_up.failure.as_ref())
     }
 
     /// Settings changes and shutdown can interrupt the delay. A completed
@@ -155,30 +143,14 @@ impl WorkerTurns {
         self.next_background = tokio::time::Instant::now() + BACKGROUND_INTERVAL;
     }
 
-    async fn next(
-        &mut self,
-        queries: &impl IdleQueries,
-        state: &InstalledChecks,
-        catch_up_more: bool,
-        request_idle: impl FnOnce() -> bool,
-    ) -> WorkerWake {
-        let now_ms = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
-        let idle_delay = self
-            .idle_deadline
-            .run(diagnostics::RuntimeStage::IdleDeadline, || {
-                queries.next_idle_deadline()
-            })
-            .flatten()
-            .map_or(Duration::from_secs(60), |deadline| {
-                Duration::from_millis(
-                    u64::try_from(deadline.saturating_sub(now_ms).max(1000)).unwrap_or(60_000),
-                )
-            });
+    async fn next(&mut self, state: &InstalledChecks, catch_up_more: bool) -> WorkerWake {
+        if let Some(settled) = self.tasks.try_join_next() {
+            return WorkerWake::Settled(Some(settled));
+        }
         let background = async {
             tokio::time::sleep_until(self.next_background).await;
             tokio::select! {
-                biased;
-                () = state.evidence.notified() => Some(true),
+                () = state.background.notified() => Some(false),
                 event = self.lifecycle.recv() => match event {
                     Ok(message) => Some(lifecycle_changes_projects(&message.event)),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Some(true),
@@ -186,11 +158,10 @@ impl WorkerTurns {
                 },
                 () = std::future::ready(()), if catch_up_more || !self.retry_delay.is_zero() => Some(false),
                 _ = self.poll.tick() => Some(false),
-                () = tokio::time::sleep(idle_delay) => Some(false),
+                () = tokio::time::sleep(self.idle_delay) => Some(false),
             }
         };
         let mut discover = tokio::select! {
-            biased;
             () = state.wake.notified() => true,
             settled = self.tasks.join_next(), if !self.tasks.is_empty() => {
                 return WorkerWake::Settled(settled);
@@ -200,6 +171,8 @@ impl WorkerTurns {
                 None => return WorkerWake::Closed,
             },
         };
+        // A poll or evidence wake can win the race with a directory change.
+        discover |= state.directory_changed.swap(false, Ordering::AcqRel);
         // A burst can include a project change after an analysis update.
         // Bound the drain so a busy producer cannot hold the worker here.
         for _ in 0..self.lifecycle.len().min(1024) {
@@ -209,20 +182,46 @@ impl WorkerTurns {
                 Err(_) => break,
             }
         }
-        let idle_requested = !state.stopping.load(Ordering::Acquire)
-            && request_idle()
+        WorkerWake::Update { discover }
+    }
+}
+
+#[derive(Default)]
+struct IdleChecks {
+    deadline: IdleQuery,
+    catch_up: IdleQuery,
+    delay: Duration,
+}
+
+impl IdleChecks {
+    fn failure(&self) -> Option<&diagnostics::RuntimeFailure> {
+        self.deadline
+            .failure
+            .as_ref()
+            .or(self.catch_up.failure.as_ref())
+    }
+
+    /// Run both store queries on the blocking worker, once per update.
+    fn poll(&mut self, queries: &impl IdleQueries, enabled: bool) -> bool {
+        let now_ms = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+        self.delay = self
+            .deadline
+            .run(diagnostics::RuntimeStage::IdleDeadline, || {
+                queries.next_idle_deadline()
+            })
+            .flatten()
+            .map_or(Duration::from_secs(60), |deadline| {
+                Duration::from_millis(
+                    u64::try_from(deadline.saturating_sub(now_ms).max(1000)).unwrap_or(60_000),
+                )
+            });
+        enabled
             && self
-                .idle_catch_up
+                .catch_up
                 .run(diagnostics::RuntimeStage::IdleCatchUp, || {
-                    queries.request_idle_catch_up(
-                        time::OffsetDateTime::now_utc().unix_timestamp() * 1000,
-                    )
+                    queries.request_idle_catch_up(now_ms)
                 })
-                .is_some_and(|requested| requested > 0);
-        WorkerWake::Update {
-            discover,
-            idle_requested,
-        }
+                .is_some_and(|requested| requested > 0)
     }
 }
 
@@ -233,7 +232,8 @@ pub(crate) struct InstalledChecks {
     directories: Arc<directories::DirectoryInventory>,
     capabilities: RwLock<Option<execution::CapabilityState>>,
     wake: Notify,
-    evidence: Notify,
+    directory_changed: AtomicBool,
+    background: Notify,
     completed: Notify,
     stopping: AtomicBool,
     credentials_restored: AtomicBool,
@@ -512,7 +512,7 @@ fn update_delivery_readiness<E>(
 /// Batch evidence publications without delaying explicit configuration changes.
 pub(crate) fn evidence_changed(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<InstalledChecks>() {
-        state.evidence.notify_one();
+        state.background.notify_one();
     }
 }
 
@@ -541,6 +541,11 @@ pub(crate) async fn settle_disable(app: &tauri::AppHandle) -> Result<()> {
 }
 
 impl InstalledChecks {
+    fn directory_changed(&self) {
+        self.directory_changed.store(true, Ordering::Release);
+        self.background.notify_one();
+    }
+
     fn complete_disable(&self, turn: u64) {
         if self.disabled_turn.fetch_max(turn, Ordering::AcqRel) < turn {
             self.completed.notify_waiters();
@@ -599,7 +604,6 @@ pub(crate) fn shutdown(app: &tauri::AppHandle) {
                 .is_err()
             {
                 task.abort();
-                let _ = task.await;
             }
         });
     }
@@ -703,6 +707,12 @@ struct ProjectChecks<E> {
     active: Vec<EffectiveActivation>,
 }
 
+/// A failed publication read delays only this activation and generation.
+struct SourceRetry {
+    at: tokio::time::Instant,
+    delay: Duration,
+}
+
 /// The production helper also runs in deterministic Store/source integration tests.
 struct InstalledCheckHost<E> {
     store: Arc<Store>,
@@ -714,6 +724,7 @@ struct InstalledCheckHost<E> {
     inventory_generation: Option<u64>,
     diagnostic_log: diagnostics::DiagnosticLog,
     source_states: BTreeMap<antiburn_checks::domain::ActivationId, diagnostics::SourceState>,
+    source_retries: BTreeMap<antiburn_checks::domain::ActivationId, SourceRetry>,
     scope_work: BTreeMap<ActivationScope, bool>,
     projects: BTreeMap<ActivationScope, ProjectChecks<E>>,
     definitions: Vec<InstalledCheckDefinition>,
@@ -744,6 +755,7 @@ impl<E: DecisionEvaluator + 'static> InstalledCheckHost<E> {
             inventory_generation: None,
             diagnostic_log: diagnostics::DiagnosticLog::default(),
             source_states: BTreeMap::new(),
+            source_retries: BTreeMap::new(),
             scope_work: BTreeMap::new(),
             projects: BTreeMap::new(),
             definitions: Vec::new(),
@@ -945,6 +957,11 @@ impl<E: DecisionEvaluator + 'static> InstalledCheckHost<E> {
                 .get(&id.scope)
                 .is_some_and(|project| project.active.iter().any(|active| active.id == *id))
         });
+        self.source_retries.retain(|id, _| {
+            self.projects
+                .get(&id.scope)
+                .is_some_and(|project| project.active.iter().any(|active| active.id == *id))
+        });
         self.diagnostic_log.retain_conditions(|id| {
             self.projects
                 .get(&id.scope)
@@ -952,6 +969,9 @@ impl<E: DecisionEvaluator + 'static> InstalledCheckHost<E> {
         });
         for project in self.projects.values() {
             for activation in &project.active {
+                if self.source_retries.contains_key(&activation.id) {
+                    update_source_diagnostic(&mut metadata, activation, true);
+                }
                 update_condition_diagnostic(&mut metadata, &self.diagnostic_log, activation);
             }
         }
@@ -1188,6 +1208,8 @@ impl<E: DecisionEvaluator + 'static> InstalledCheckHost<E> {
             }
         }
         self.scope_work = scopes.clone();
+        let now = tokio::time::Instant::now();
+        let retries = &self.source_retries;
         let active = self
             .projects
             .iter()
@@ -1196,6 +1218,11 @@ impl<E: DecisionEvaluator + 'static> InstalledCheckHost<E> {
                 project
                     .active
                     .iter()
+                    .filter(|activation| {
+                        retries
+                            .get(&activation.id)
+                            .is_none_or(|retry| now >= retry.at)
+                    })
                     .map(move |activation| (scope.clone(), activation.clone()))
             })
             .collect::<Vec<_>>();
@@ -1247,10 +1274,24 @@ impl<E: DecisionEvaluator + 'static> InstalledCheckHost<E> {
             let progress = project.store.load_source_progress(activation)?;
             let page = match source.read_batch(progress.publication_cursor) {
                 Ok(page) => {
-                    update_source_diagnostic(&mut self.definitions, activation, false);
+                    self.source_retries.remove(&activation.id);
+                    changed |= update_source_diagnostic(&mut self.definitions, activation, false);
                     page
                 }
                 Err(_) => {
+                    let delay = self
+                        .source_retries
+                        .get(&activation.id)
+                        .map_or(WORKER_POLL_INTERVAL, |retry| {
+                            (retry.delay * 2).min(DISCOVERY_INTERVAL)
+                        });
+                    self.source_retries.insert(
+                        activation.id.clone(),
+                        SourceRetry {
+                            at: tokio::time::Instant::now() + delay,
+                            delay,
+                        },
+                    );
                     let source_changed =
                         update_source_diagnostic(&mut self.definitions, activation, true);
                     if source_changed {
@@ -1476,6 +1517,7 @@ impl<E: DecisionEvaluator + 'static> InstalledCheckHost<E> {
         }
         pause_metadata(&mut self.definitions);
         self.source_states.clear();
+        self.source_retries.clear();
         self.scope_work.clear();
         self.diagnostic_log.retain_conditions(|_| false);
         Ok(())
@@ -1697,7 +1739,7 @@ fn live_projects(store: &Store) -> Result<Vec<ActivationScope>> {
     let _phase = diagnostics::SlowPhase::start("discover_scopes");
     let connection = store.lock();
     let mut statement = connection.prepare(
-        "SELECT DISTINCT s.environment_key, s.cwd FROM session s
+        "SELECT DISTINCT s.environment_key, s.cwd FROM current_session s
          WHERE s.environment_key = 'native' AND s.wsl_distro IS NULL
            AND ((s.agent IN ('claude-code', 'codex', 'pi') AND s.source_kind = 'file')
               OR (s.agent = 'opencode' AND s.source_kind = 'providerDb'
@@ -1749,7 +1791,7 @@ fn scope_has_work(store: &Store, scope: &ActivationScope) -> Result<bool> {
     }
     let can_arrive = crate::insights_report::installed_checks::source_can_arrive_sql(5, 3);
     Ok(store.lock().query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM session s
+        &format!("SELECT EXISTS(SELECT 1 FROM current_session s
             LEFT JOIN session_evidence e USING(environment_key, agent, session_id)
            WHERE s.environment_key = ?1 AND s.cwd = ?2
               AND s.agent IN ('claude-code', 'codex', 'pi', 'opencode', 'cursor')
@@ -2403,7 +2445,9 @@ fn refresh_watcher(
 ) {
     if watcher.is_none() {
         let watch_app = app.clone();
-        match watch::DirectoryWatcher::new(move || wake(&watch_app)) {
+        match watch::DirectoryWatcher::new(move || {
+            watch_app.state::<InstalledChecks>().directory_changed();
+        }) {
             Ok(created) => {
                 *watcher = Some(created);
                 *previous_failure = None;
@@ -2427,7 +2471,7 @@ fn refresh_watcher(
             })
         })
     {
-        app.state::<InstalledChecks>().wake.notify_one();
+        app.state::<InstalledChecks>().directory_changed();
     }
 }
 
@@ -2450,27 +2494,23 @@ async fn run(app: &tauri::AppHandle) -> Result<()> {
         app.state::<crate::session_lifecycle::SessionEvents>()
             .subscribe(),
     );
-    let mut last_discovery = None::<Instant>;
-    let mut previous_admission = None;
-    let mut previous_connection_generation = None;
+    let mut worker = CheckWorker {
+        started,
+        host,
+        idle: IdleChecks::default(),
+        last_discovery: None,
+        previous_admission: None,
+        previous_connection_generation: None,
+        watcher: None,
+        previous_gate: None,
+        previous_reconciliation: None,
+        previous_update_failure: None,
+        previous_watch_failure: None,
+    };
     let mut catch_up_more = false;
-    let mut watcher: Option<watch::DirectoryWatcher> = None;
-    let mut previous_gate = None;
-    let mut previous_reconciliation = None;
-    let mut previous_update_failure = None;
-    let mut previous_watch_failure = None;
-    loop {
-        let (mut discover, idle_requested) = match turns
-            .next(&host, &state, catch_up_more, || {
-                crate::jev::settings::yaml_discovery_enabled(&app.state::<Store>())
-                    && state.credentials_restored.load(Ordering::Acquire)
-            })
-            .await
-        {
-            WorkerWake::Update {
-                discover,
-                idle_requested,
-            } => (discover, idle_requested),
+    while !state.stopping.load(Ordering::Acquire) {
+        let discover = match turns.next(&state, catch_up_more).await {
+            WorkerWake::Update { discover } => discover,
             WorkerWake::Closed => break,
             WorkerWake::Settled(settled) => {
                 match settled {
@@ -2498,6 +2538,79 @@ async fn run(app: &tauri::AppHandle) -> Result<()> {
         if state.stopping.load(Ordering::Acquire) {
             break;
         }
+        let worker_app = app.clone();
+        let (returned, result) = tokio::task::spawn_blocking(move || {
+            let result = worker.update(&worker_app, discover)?;
+            Ok::<_, anyhow::Error>((worker, result))
+        })
+        .await??;
+        worker = returned;
+        turns.idle_delay = worker.idle.delay;
+        catch_up_more = false;
+        match result {
+            UpdateOutcome::Retry => turns.schedule_retry(),
+            UpdateOutcome::Paused => turns.update_succeeded(),
+            UpdateOutcome::Ready { more } => {
+                turns.update_succeeded();
+                catch_up_more = more;
+                for job in worker
+                    .host
+                    .evaluation_jobs(EVALUATIONS.saturating_sub(turns.tasks.len()))
+                {
+                    if state.stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    turns.tasks.spawn(job.run_selected(Arc::clone(&runtime)));
+                }
+            }
+        }
+    }
+    tokio::task::spawn_blocking(move || drop(worker)).await?;
+    while let Some(result) = turns.tasks.join_next().await {
+        if let Err(error) = result {
+            diagnostics::RuntimeFailure::classify(
+                diagnostics::RuntimeStage::TaskJoin,
+                &error.into(),
+            )
+            .trace_shutdown();
+        }
+    }
+    Ok(())
+}
+
+enum UpdateOutcome {
+    Retry,
+    Paused,
+    Ready { more: bool },
+}
+
+/// One blocking task owns the store and watcher for the whole update.
+/// The async loop keeps the assessment handles so shutdown can cancel them.
+struct CheckWorker {
+    started: Instant,
+    host: InstalledCheckHost<InstalledDecisionEvaluator>,
+    idle: IdleChecks,
+    last_discovery: Option<Instant>,
+    previous_admission: Option<Admission>,
+    previous_connection_generation: Option<u64>,
+    watcher: Option<watch::DirectoryWatcher>,
+    previous_gate: Option<&'static str>,
+    previous_reconciliation: Option<(usize, usize, usize, bool)>,
+    previous_update_failure: Option<diagnostics::RuntimeFailure>,
+    previous_watch_failure: Option<diagnostics::RuntimeFailure>,
+}
+
+impl CheckWorker {
+    fn update(&mut self, app: &tauri::AppHandle, mut discover: bool) -> Result<UpdateOutcome> {
+        let state = app.state::<InstalledChecks>();
+        let host = &mut self.host;
+        if state.stopping.load(Ordering::Acquire) {
+            return Ok(UpdateOutcome::Paused);
+        }
+        let requested = state.requested_turn.load(Ordering::Acquire);
+        let enabled = crate::jev::settings::yaml_discovery_enabled(&host.store);
+        let restored = state.credentials_restored.load(Ordering::Acquire);
+        let idle_requested = self.idle.poll(host, enabled && restored);
         if host.inventory_generation.is_some_and(|generation| {
             !host
                 .store
@@ -2505,12 +2618,12 @@ async fn run(app: &tauri::AppHandle) -> Result<()> {
                 .unwrap_or(false)
         }) {
             state.delivery_ready.store(false, Ordering::Release);
-            watcher = None;
+            self.watcher = None;
             discover = true;
         }
-        let gate = if !crate::jev::settings::yaml_discovery_enabled(&app.state::<Store>()) {
+        let gate = if !enabled {
             "disabled"
-        } else if !state.credentials_restored.load(Ordering::Acquire) {
+        } else if !restored {
             "restoring_credentials"
         } else {
             match admission(app) {
@@ -2521,73 +2634,63 @@ async fn run(app: &tauri::AppHandle) -> Result<()> {
                 Admission::AuthenticationRejected => "authentication_rejected",
             }
         };
-        if previous_gate != Some(gate) {
+        if self.previous_gate != Some(gate) {
             ::tracing::debug!(
                 event = "installed_check_admission",
                 state = gate,
-                since_start_ms = started.elapsed().as_millis() as u64
+                since_start_ms = self.started.elapsed().as_millis() as u64
             );
-            previous_gate = Some(gate);
+            self.previous_gate = Some(gate);
         }
-        if !crate::jev::settings::yaml_discovery_enabled(&app.state::<Store>()) {
+        if !enabled {
             state.delivery_ready.store(false, Ordering::Release);
-            let requested = state.requested_turn.load(Ordering::Acquire);
             diagnostics::worker_result(
                 diagnostics::RuntimeStage::DisableSettlement,
                 host.pause_disabled(),
             )?;
-            discover |= previous_admission.is_some()
-                || last_discovery.is_none_or(|last| last.elapsed() >= DISCOVERY_INTERVAL);
+            discover |= self.previous_admission.is_some()
+                || self
+                    .last_discovery
+                    .is_none_or(|last| last.elapsed() >= DISCOVERY_INTERVAL);
             let update = if discover {
-                let (returned_host, result) = diagnostics::worker_result(
-                    diagnostics::RuntimeStage::Reconcile,
-                    tauri::async_runtime::spawn_blocking(move || {
-                        let result = host.refresh_paused_inventory();
-                        (host, result)
-                    })
-                    .await
-                    .map_err(Into::into),
-                )?;
-                host = returned_host;
-                result
+                host.refresh_paused_inventory()
             } else {
                 Ok(())
             };
-            if finish_app_inventory_update(
+            let outcome = if finish_app_inventory_update(
                 app,
                 &state,
-                &mut host,
+                host,
                 update,
                 diagnostics::RuntimeStage::Reconcile,
-                &mut previous_update_failure,
-                turns.idle_failure(),
+                &mut self.previous_update_failure,
+                self.idle.failure(),
             ) {
                 if discover {
-                    last_discovery = Some(Instant::now());
+                    self.last_discovery = Some(Instant::now());
                 }
-                previous_update_failure = None;
-                turns.update_succeeded();
+                self.previous_update_failure = None;
+                UpdateOutcome::Paused
             } else {
-                last_discovery = None;
-                turns.schedule_retry();
-            }
-            refresh_watcher(
-                app,
-                &mut watcher,
-                &host.watch_directories,
-                host.inventory_generation,
-                &mut previous_watch_failure,
-            );
-            catch_up_more = false;
-            previous_admission = None;
-            previous_connection_generation = None;
+                self.last_discovery = None;
+                UpdateOutcome::Retry
+            };
+            self.previous_admission = None;
+            self.previous_connection_generation = None;
             state.complete_disable(requested);
-            continue;
+            if discover {
+                refresh_watcher(
+                    app,
+                    &mut self.watcher,
+                    &host.watch_directories,
+                    host.inventory_generation,
+                    &mut self.previous_watch_failure,
+                );
+            }
+            return Ok(outcome);
         }
-        if !state.credentials_restored.load(Ordering::Acquire) {
-            catch_up_more = false;
-            turns.update_succeeded();
-            continue;
+        if !restored || state.stopping.load(Ordering::Acquire) {
+            return Ok(UpdateOutcome::Paused);
         }
         if idle_requested {
             crate::insights_worker::wake(app);
@@ -2597,53 +2700,36 @@ async fn run(app: &tauri::AppHandle) -> Result<()> {
             .execution_snapshot();
         let connection_generation = snapshot.as_ref().map(|snapshot| snapshot.generation);
         let current_admission = admission(app);
-        discover |= previous_admission.as_ref() != Some(&current_admission)
-            || previous_connection_generation != connection_generation
-            || last_discovery.is_none_or(|last| last.elapsed() >= DISCOVERY_INTERVAL);
-        if previous_admission.as_ref() != Some(&current_admission)
-            || previous_connection_generation != connection_generation
+        discover |= self
+            .last_discovery
+            .is_none_or(|last| last.elapsed() >= DISCOVERY_INTERVAL);
+        if self.previous_admission.as_ref() != Some(&current_admission)
+            || self.previous_connection_generation != connection_generation
         {
+            discover = true;
             state.delivery_ready.store(false, Ordering::Release);
         }
-        let reconciliation = if discover {
+        if discover {
             let (capabilities, capability_error) =
                 execution::coordinator_capabilities(&state, connection_generation);
             host.capabilities = capabilities;
             host.capability_error = capability_error;
-            let work_admission = current_admission.clone();
-            let (returned_host, result) = diagnostics::worker_result(
+            let reconciliation = host.reconcile(&current_admission);
+            if !finish_app_inventory_update(
+                app,
+                &state,
+                host,
+                reconciliation,
                 diagnostics::RuntimeStage::Reconcile,
-                tauri::async_runtime::spawn_blocking(move || {
-                    let result = host.reconcile(&work_admission);
-                    (host, result)
-                })
-                .await
-                .map_err(Into::into),
-            )?;
-            host = returned_host;
-            result
-        } else {
-            Ok(())
-        };
-        let reconciled = discover && reconciliation.is_ok();
-        if !finish_app_inventory_update(
-            app,
-            &state,
-            &mut host,
-            reconciliation,
-            diagnostics::RuntimeStage::Reconcile,
-            &mut previous_update_failure,
-            turns.idle_failure(),
-        ) {
-            catch_up_more = false;
-            last_discovery = None;
-            turns.schedule_retry();
-            continue;
-        }
-        if reconciled {
+                &mut self.previous_update_failure,
+                self.idle.failure(),
+            ) {
+                self.last_discovery = None;
+                return Ok(UpdateOutcome::Retry);
+            }
             update_delivery_readiness(
                 &state,
-                &host,
+                host,
                 current_admission == Admission::Ready && admission(app) == Admission::Ready,
             );
             let summary = (
@@ -2655,7 +2741,7 @@ async fn run(app: &tauri::AppHandle) -> Result<()> {
                     .sum::<usize>(),
                 state.delivery_ready.load(Ordering::Acquire),
             );
-            if previous_reconciliation != Some(summary) {
+            if self.previous_reconciliation != Some(summary) {
                 ::tracing::debug!(
                     event = "installed_check_reconciled",
                     definitions = summary.0,
@@ -2663,37 +2749,31 @@ async fn run(app: &tauri::AppHandle) -> Result<()> {
                     active_checks = summary.2,
                     delivery_ready = summary.3
                 );
-                previous_reconciliation = Some(summary);
+                self.previous_reconciliation = Some(summary);
             }
-            last_discovery = Some(Instant::now());
-            previous_admission = Some(current_admission);
-            previous_connection_generation = connection_generation;
+            self.last_discovery = Some(Instant::now());
+            self.previous_admission = Some(current_admission);
+            self.previous_connection_generation = connection_generation;
             refresh_watcher(
                 app,
-                &mut watcher,
+                &mut self.watcher,
                 &host.watch_directories,
                 host.inventory_generation,
-                &mut previous_watch_failure,
+                &mut self.previous_watch_failure,
             );
         }
-        let (returned_host, result) = diagnostics::worker_result(
-            diagnostics::RuntimeStage::SourceCatchUp,
-            tauri::async_runtime::spawn_blocking(move || {
-                let result = host.catch_up();
-                (host, result)
-            })
-            .await
-            .map_err(Into::into),
-        )?;
-        host = returned_host;
+        if state.stopping.load(Ordering::Acquire) {
+            return Ok(UpdateOutcome::Paused);
+        }
+        let result = host.catch_up();
         if !finish_app_inventory_update(
             app,
             &state,
-            &mut host,
+            host,
             Ok(()),
             diagnostics::RuntimeStage::SourceCatchUp,
-            &mut previous_update_failure,
-            turns.idle_failure(),
+            &mut self.previous_update_failure,
+            self.idle.failure(),
         ) {
             if let Err(error) = result {
                 diagnostics::RuntimeFailure::classify(
@@ -2702,50 +2782,30 @@ async fn run(app: &tauri::AppHandle) -> Result<()> {
                 )
                 .trace("installed_check_update_failed");
             }
-            catch_up_more = false;
-            last_discovery = None;
-            turns.schedule_retry();
-            continue;
+            self.last_discovery = None;
+            return Ok(UpdateOutcome::Retry);
         }
         let result = result.map_err(|error| (diagnostics::RuntimeStage::SourceCatchUp, error));
         match result {
             Ok((changed, more)) => {
-                previous_update_failure = None;
-                turns.update_succeeded();
+                self.previous_update_failure = None;
                 if changed {
                     let _ = app.emit(crate::commands::CHECKS_REPORT_CHANGED_EVENT, ());
                 }
-                for job in host.evaluation_jobs(EVALUATIONS.saturating_sub(turns.tasks.len())) {
-                    turns.tasks.spawn(job.run_selected(Arc::clone(&runtime)));
-                }
-                catch_up_more = more;
+                Ok(UpdateOutcome::Ready { more })
             }
             Err((stage, error)) => {
-                catch_up_more = false;
-                turns.schedule_retry();
-                if !reconciled {
-                    last_discovery = None;
-                }
                 let failure = diagnostics::RuntimeFailure::classify(stage, &error);
                 failure.trace_if_changed(
-                    &mut previous_update_failure,
+                    &mut self.previous_update_failure,
                     "installed_check_update_failed",
                 );
                 publish_runtime_failure(&state, &failure);
                 let _ = app.emit(crate::commands::CHECKS_REPORT_CHANGED_EVENT, ());
+                Ok(UpdateOutcome::Retry)
             }
         }
     }
-    while let Some(result) = turns.tasks.join_next().await {
-        if let Err(error) = result {
-            diagnostics::RuntimeFailure::classify(
-                diagnostics::RuntimeStage::TaskJoin,
-                &error.into(),
-            )
-            .trace_shutdown();
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

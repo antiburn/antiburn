@@ -1434,33 +1434,25 @@ pub(crate) fn restore_at_launch(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         let _change = CREDENTIAL_CHANGE.lock().await;
         let store = app.state::<Store>().inner().clone();
-        if let Err(error) = migrate_provider_state(&store) {
-            STARTUP_ERRORS.set_unbound(Some(error));
-            crate::installed_checks::credentials_restored(&app);
-            changed(&app);
-            return;
-        }
-        if let Err(error) = profiles(&store) {
-            STARTUP_ERRORS.set_unbound(Some(error));
-            crate::installed_checks::credentials_restored(&app);
-            changed(&app);
-            return;
-        }
         let worker_app = app.clone();
         let result = tauri::async_runtime::spawn_blocking(move || {
+            if let Err(error) = migrate_provider_state(&store).and_then(|_| profiles(&store)) {
+                STARTUP_ERRORS.set_unbound(Some(error));
+                return;
+            }
             let worker = worker_app.state::<WorkerHandle>();
-            restore_saved_key_with_origin(&store, &worker, read_key, &SystemCredentialVault)
+            let result =
+                restore_saved_key_with_origin(&store, &worker, read_key, &SystemCredentialVault);
+            STARTUP_ERRORS.record_restore_result(&store, result);
         })
         .await;
-        let result = match result {
-            Ok(result) => result,
-            Err(_) => Err(StartupRestoreFailure::Unbound(
-                "Credential storage is unavailable.",
-            )),
-        };
-        STARTUP_ERRORS.record_restore_result(&app.state::<Store>(), result);
+        if result.is_err() {
+            STARTUP_ERRORS.set_unbound(Some("Credential storage is unavailable."));
+        }
         crate::installed_checks::credentials_restored(&app);
-        changed(&app);
+        if let Err(error) = tauri::async_runtime::spawn_blocking(move || changed(&app)).await {
+            ::tracing::warn!(event = "credential_availability_failed", %error);
+        }
     });
 }
 

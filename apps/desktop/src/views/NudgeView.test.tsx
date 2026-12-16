@@ -114,9 +114,11 @@ const updateAvailable: Nudge = {
   timeoutMs: 10_000,
 }
 
-/** Push a nudge at the view, the way the crate's `nudge:show` event does. */
-function showNudge(payload: Nudge) {
-  act(() => listeners.get("nudge:show")?.({ payload }))
+let nextGeneration = 1
+
+/** Supply the original generation to simulate a ready replay. */
+function showNudge(nudge: Nudge, generation = nextGeneration++) {
+  act(() => listeners.get("nudge:show")?.({ payload: { ...nudge, generation } }))
 }
 
 /** The crate's native cursor sample (macOS), which bypasses pointer events. */
@@ -146,6 +148,7 @@ function finishAnimation(element: Element) {
 }
 
 beforeEach(() => {
+  nextGeneration = 1
   invoke.mockReset()
   invoke.mockResolvedValue(null)
   listeners.clear()
@@ -296,16 +299,29 @@ describe("NudgeView", () => {
     // Expanding remeasures the same nudge → resize (animated), not another reveal.
     expect(callsTo("nudge_reveal")).toBe(1)
     expect(callsTo("nudge_resize")).toBeGreaterThanOrEqual(1)
+    expect(invoke).toHaveBeenCalledWith("nudge_reveal", { height: 0, generation: 1 })
+    expect(invoke).toHaveBeenCalledWith("nudge_resize", { height: 0, generation: 1 })
   })
 
-  it("reveals once, ignoring a re-delivered event with the same id", () => {
+  it("reveals once when the shell replays the same generation", () => {
     render(<NudgeView />)
-    showNudge(usageMilestone)
-    // Re-delivery of the same id: the crate re-emits its pending payload when
-    // the webview reports that its listener is attached.
-    showNudge(usageMilestone)
+    showNudge(usageMilestone, 1)
+    showNudge(usageMilestone, 1)
 
     expect(callsTo("nudge_reveal")).toBe(1)
+  })
+
+  it("ignores an older ready replay during the replacement's exit", () => {
+    const { container } = render(<NudgeView />)
+    showNudge(diskSpaceLow, 2)
+    fireEvent.click(screen.getByText(diskSpaceLow.title))
+    showNudge(usageMilestone, 1)
+
+    expect(screen.getByText(diskSpaceLow.title)).toBeInTheDocument()
+    expect(callsTo("nudge_reveal")).toBe(1)
+    expect(callsTo("nudge_action")).toBe(0)
+    finishAnimation(notificationCard(container))
+    expect(callsTo("nudge_action")).toBe(1)
   })
 
   it("asks the crate to re-deliver anything emitted before the listener attached", async () => {

@@ -38,6 +38,7 @@ import {
   type StorageHealthPayload,
 } from "../../lib/ipc"
 import { costOutlierThreshold } from "../../lib/presentation/sessionAnalysis"
+import { localSessionKey } from "../../lib/presentation/localIdentity"
 import {
   isLive,
   liveModels,
@@ -141,6 +142,10 @@ function compareByRecency(a: SessionListEntry, b: SessionListEntry): number {
   return aId > bId ? -1 : aId < bId ? 1 : 0
 }
 
+function entryKey(entry: ActivityEntryPayload): string {
+  return localSessionKey(entry.agent, entry.sessionId, entry.wslDistro, entry.remoteHostId)
+}
+
 /** Narrow the shell's status string to the repository list's union. */
 function repositoryStatus(status: string): LocalRepositoryStatus {
   switch (status) {
@@ -174,8 +179,9 @@ export class PopoverSession {
   private contentReadyRetryGeneration: number | null = null
 
   /** Set while a coalesced `refreshEntries` call is in flight. */
-  private entriesRefreshInFlight = false
+  private entriesRefreshInFlight: Promise<void> | null = null
   private entriesRefreshQueued = false
+  private entryPatches: Map<string, ActivityEntryPayload> | null = null
 
   /**
    * When a usage refresh last ran from lifecycle activity. Read against
@@ -250,7 +256,9 @@ export class PopoverSession {
     const next = { ...current, overviewLimitsExpanded: expanded }
     this.update({ settings: next })
     void setSettings(next)
-      .then((saved) => this.update({ settings: saved }))
+      .then((saved) => {
+        if (this.snapshot.settings === next) this.update({ settings: saved })
+      })
       .catch(() => {})
   }
 
@@ -260,7 +268,9 @@ export class PopoverSession {
     const next = { ...current, sessionBadgeMetric: metric }
     this.update({ settings: next })
     void setSettings(next)
-      .then((saved) => this.update({ settings: saved }))
+      .then((saved) => {
+        if (this.snapshot.settings === next) this.update({ settings: saved })
+      })
       .catch(() => {})
   }
 
@@ -320,6 +330,8 @@ export class PopoverSession {
 
   private resume(): void {
     this.update({ visible: true, now: Date.now() })
+    if (this.snapshot.entries)
+      liveSessions.setInterest(this, listInterests(this.snapshot.entries))
     this.syncLiveness()
     this.startNowTicking()
     this.startUsagePolling()
@@ -331,6 +343,7 @@ export class PopoverSession {
     this.snapshot = { ...this.snapshot, visible: false, usageRefreshing: false }
     this.usageQueued = false
     this.usageTask = null
+    this.invalidateEntryReads()
     this.generation += 1
     this.visibilityRevision += 1
     this.exposure.suspend()
@@ -362,14 +375,17 @@ export class PopoverSession {
   // First load: read independent shell state together, then list sessions for
   // the stored time window. The cached limits do not wait for either read.
   private loadInitial = async (generation: number): Promise<void> => {
+    const previousSettings = this.snapshot.settings
     const usage = this.loadCachedUsage(generation)
     const [stored, health] = await Promise.all([
       getSettings().catch(() => DEFAULT_SETTINGS),
       getStorageHealth().catch(() => HEALTHY_STORAGE),
     ])
     if (generation !== this.generation) return
-    applyTheme(stored.theme)
-    this.update({ settings: stored })
+    if (this.snapshot.settings === previousSettings) {
+      applyTheme(stored.theme)
+      this.update({ settings: stored })
+    }
     this.applyStorageHealth(health)
     // The repository list is read on first paint rather than waiting for a
     // scan to finish, because the source-access banner needs it — a blocked
@@ -378,7 +394,7 @@ export class PopoverSession {
     // depends on, and the activity list is what a reader opened the popover
     // for.
     void this.refreshRepositoryList()
-    await Promise.all([this.loadInitialEntries(stored.activityWindowDays, generation), usage])
+    await Promise.all([this.refreshEntries(this.windowDays(), generation), usage])
     if (generation !== this.generation) return
     this.initialContentReady = true
     this.reportContentReady()
@@ -396,18 +412,27 @@ export class PopoverSession {
       const previousDays = this.windowDays()
       const previousDisabled = (this.snapshot.settings?.disabledAgents ?? []).join(",")
       const wasLiveUsageActive = liveUsageActive(this.snapshot.settings)
+      const scopeChanged =
+        settings.activityWindowDays !== previousDays ||
+        settings.disabledAgents.join(",") !== previousDisabled
       applyTheme(settings.theme)
-      this.update({ settings })
+      if (scopeChanged) {
+        this.invalidateEntryReads()
+        this.sessionLimitAllocationResultRevision += 1
+        liveSessions.clearInterest(this)
+        this.update({
+          settings,
+          entries: null,
+          entriesUnavailable: false,
+          sessionLimitAllocations: EMPTY_SESSION_LIMIT_ALLOCATIONS,
+        })
+      } else this.update({ settings })
       if (!liveUsageActive(settings)) {
         this.cancelSessionLimitAllocationRefresh()
       } else if (!wasLiveUsageActive && this.visible) {
         this.requestSessionLimitAllocationRefresh(true)
       }
-      if (
-        settings.activityWindowDays !== previousDays ||
-        settings.disabledAgents.join(",") !== previousDisabled
-      ) {
-        this.sessionLimitAllocationResultRevision += 1
+      if (scopeChanged) {
         if (this.visible) this.requestEntriesRefresh()
         this.requestSessionLimitAllocationRefresh(false, true)
       }
@@ -462,6 +487,7 @@ export class PopoverSession {
   }
 
   private applySessionUpdate(update: SessionUpdatedPayload): void {
+    this.entryPatches?.set(entryKey(update.entry), update.entry)
     this.patchOrRefetchEntry(update.entry)
     const facets = update.facets
     if (facets.metadata || facets.analysis || facets.usage || facets.limits) {
@@ -537,6 +563,13 @@ export class PopoverSession {
     return withRegistryActivity(liveSessions.getSnapshot(), entries)
   }
 
+  /** Detach old reads so a new scope can load without waiting for the previous query. */
+  private invalidateEntryReads(): void {
+    this.entryPatches = null
+    this.entriesRefreshInFlight = null
+    this.entriesRefreshQueued = false
+  }
+
   /**
    * Refresh `refreshEntries` at most once at a time: a burst of
    * `session:updated` or `session:index-changed` events (a watcher-driven
@@ -549,16 +582,16 @@ export class PopoverSession {
       this.entriesRefreshQueued = true
       return
     }
-    this.entriesRefreshInFlight = true
-    void this.refreshEntries(this.windowDays())
-      .catch(() => {})
-      .finally(() => {
-        this.entriesRefreshInFlight = false
-        if (this.entriesRefreshQueued) {
-          this.entriesRefreshQueued = false
-          this.requestEntriesRefresh()
-        }
-      })
+    const task = this.refreshEntries(this.windowDays())
+    this.entriesRefreshInFlight = task
+    void task.finally(() => {
+      if (this.entriesRefreshInFlight !== task) return
+      this.entriesRefreshInFlight = null
+      if (this.entriesRefreshQueued) {
+        this.entriesRefreshQueued = false
+        this.requestEntriesRefresh()
+      }
+    })
   }
 
   // Storage health changes rarely and matters immediately, so it is pushed
@@ -623,6 +656,7 @@ export class PopoverSession {
       this.visibilityRevision += 1
       this.exposure.conceal()
       this.update({ visible: false })
+      liveSessions.clearInterest(this)
       this.usageQueued = false
       this.entriesRefreshQueued = false
       this.sessionLimitAllocationResultRevision += 1
@@ -651,6 +685,8 @@ export class PopoverSession {
       return
     }
     this.resume()
+    if (this.snapshot.settings && this.snapshot.entries === null && !this.entryPatches)
+      this.requestEntriesRefresh()
     if (this.initialContentReady) void this.refreshUsage()
   }
 
@@ -726,39 +762,41 @@ export class PopoverSession {
    * Refreshers
    * -------------------------------------------------------------------- */
 
-  private loadInitialEntries = async (days: number, generation: number): Promise<void> => {
-    try {
-      await this.refreshEntries(days, generation)
-    } catch {
-      if (generation === this.generation && this.snapshot.entries === null) {
-        this.update({ entries: [] })
-      }
-    }
-  }
-
   private refreshEntries = async (
     days: number,
     generation = this.generation,
   ): Promise<void> => {
+    const patches = new Map<string, ActivityEntryPayload>()
+    this.entryPatches = patches
     try {
       const payloads = await listRecentSessions(days)
-      if (generation !== this.generation) return
-      const entries = toActivityEntries(payloads)
+      if (generation !== this.generation || this.entryPatches !== patches) return
+      const initial = this.snapshot.entries === null
+      const entries = toActivityEntries(
+        patches.size ? payloads.map((row) => patches.get(entryKey(row)) ?? row) : payloads,
+      )
+      if (patches.size) entries.sort(compareByRecency)
       this.update({
         entries: this.withRegistryActivity(entries),
         entriesUnavailable: false,
       })
       // The listed rows are this surface's interest: the registry names
       // any of them the bounded snapshot omitted.
-      liveSessions.setInterest(this, listInterests(entries))
-    } catch (error) {
+      if (this.visible) liveSessions.setInterest(this, listInterests(entries))
+      if (initial && patches.size) {
+        for (const row of payloads) patches.delete(entryKey(row))
+        if (patches.size) this.requestEntriesRefresh()
+      }
+    } catch {
+      if (this.entryPatches !== patches) return
       if (
         generation === this.generation &&
         (this.snapshot.entries === null || this.snapshot.entries.length === 0)
       ) {
-        this.update({ entriesUnavailable: true })
+        this.update({ entries: [], entriesUnavailable: true })
       }
-      throw error
+    } finally {
+      if (this.entryPatches === patches) this.entryPatches = null
     }
   }
 

@@ -823,7 +823,7 @@ export function SessionDetailPresentation({
   const ready = !loading && !showSkeleton
 
   const empty = !summary || isEmptySummary(summary)
-  const error = loadFailed && empty
+  const error = loadFailed && !summary
   const showEmptyState = ready && !error && empty
 
   const costSubagentCount = subagentCount || (costSplit?.subagentCount ?? 0)
@@ -936,7 +936,7 @@ export function SessionDetailPresentation({
         session.remoteHostId,
       )}
       relations={relations}
-      refreshing={refreshing && !loadFailed && !empty}
+      refreshing={active && refreshing && !loadFailed && !empty}
       onOpenRelatedSession={onOpenRelatedSession}
       onDetailAction={onDetailAction}
       onRevealSource={onRevealSource}

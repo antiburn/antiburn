@@ -534,7 +534,6 @@ fn finish_startup(
 
     // A Dock open or second launch during preparation needs only one window.
     let repeated_launch = app.state::<RepeatedLaunch>().finish_setup();
-    popover::prewarm(app);
     if launch_intent == launch_intent::LaunchIntent::Explicit || repeated_launch {
         let trigger = if launch_intent == launch_intent::LaunchIntent::Explicit {
             main_window::OpenTrigger::ColdLaunch
@@ -548,6 +547,8 @@ fn finish_startup(
                 error = %error
             );
         }
+    } else {
+        popover::prewarm(app);
     }
 
     Ok(())

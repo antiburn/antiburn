@@ -327,7 +327,8 @@ pub(super) fn start(
 }
 
 /// Finish only the request ID accepted by this pass. Read its result before
-/// the worker can start another pass.
+/// the worker can start another pass. Allow discovery to wait only when
+/// all approved cursors are complete and the queue has no uploads left.
 pub(super) async fn finish(
     host: &Host,
     app: &AppHandle,
@@ -336,8 +337,8 @@ pub(super) async fn finish(
     revision: i64,
     id: Option<u64>,
     success: bool,
-) {
-    let result = if success && id.is_some() {
+) -> bool {
+    let result = if success {
         let cached = host.editor_access().cached(account);
         let owner = account.owner.clone();
         queue
@@ -345,21 +346,27 @@ pub(super) async fn finish(
                 anyhow::ensure!(saved_revision(tx, &owner)? == revision);
                 anyhow::ensure!(!Queue::paused_in(tx, &owner)?);
                 let policy = PolicyStore::load(tx, &owner)?;
-                Ok::<_, anyhow::Error>(CheckResult::from(progress_with_access(
-                    tx,
-                    &owner,
-                    &policy,
-                    cached.as_ref(),
-                )?))
+                progress_with_access(tx, &owner, &policy, cached.as_ref())
             })
             .await
             .ok()
     } else {
         None
     };
-    checks(host).finish(Scope::new(account, revision), id, success, result);
+    let idle = result.as_ref().is_some_and(discovery_idle);
+    checks(host).finish(
+        Scope::new(account, revision),
+        id,
+        success,
+        result.map(CheckResult::from),
+    );
     host.status_wake.notify_one();
     notify(app);
+    idle
+}
+
+fn discovery_idle(progress: &SyncProgress) -> bool {
+    progress.coverage.is_complete() && !progress.routing_pending && progress.uploads_left == 0
 }
 
 pub(super) fn reset(host: &Host, app: &AppHandle) {

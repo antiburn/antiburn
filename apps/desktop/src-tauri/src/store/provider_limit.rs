@@ -377,6 +377,15 @@ const ATTRIBUTED_TURN_TIMESTAMP_SQL: &str = attributed_turn_query!(
     "FROM turn t INDEXED BY turn_usage_timestamp CROSS JOIN session_evidence e"
 );
 
+// Exclude aliases before the turn limit. Only native OpenCode turns need a lookup.
+macro_rules! visible_turn_sql {
+    () => {
+        " AND (t.environment_key <> 'native' OR t.agent <> 'opencode'
+            OR NOT EXISTS (SELECT 1 FROM opencode_database_alias alias
+                WHERE alias.session_id = t.session_id AND alias.session_id <> alias.canonical_id))"
+    };
+}
+
 /// Group published usage by session, model, speed, and chart bucket.
 /// Retain turn timestamps for meter allocation. Bound the token-bearing
 /// rows before JSON aggregation, and join session metadata once per group.
@@ -420,7 +429,9 @@ macro_rules! attributed_turn_bucket_query {
                     WHERE t.ts_ms > ?1 AND t.ts_ms <= ?2
                       AND t.environment_key NOT LIKE 'ssh:%'
                       AND (t.input_tokens > 0 OR t.output_tokens > 0
-                           OR t.cache_read_tokens > 0 OR t.cache_write_tokens > 0)
+                           OR t.cache_read_tokens > 0 OR t.cache_write_tokens > 0)",
+            visible_turn_sql!(),
+            "
                     LIMIT ?4
               ) t
              GROUP BY t.environment_key, t.agent, t.session_id, t.model, t.speed, bucket
@@ -455,7 +466,8 @@ macro_rules! attributed_turn_minutes_query {
                     AND e.agent = t.agent AND e.session_id = t.session_id
                     AND e.published_fence = t.claim_fence
                   WHERE t.ts_ms > ?1 AND t.ts_ms <= ?2
-                    AND t.environment_key NOT LIKE 'ssh:%'"
+                    AND t.environment_key NOT LIKE 'ssh:%'",
+            visible_turn_sql!()
         )
     };
 }
@@ -791,6 +803,8 @@ impl Store {
                      ON e.environment_key = t.environment_key
                     AND e.agent = t.agent AND e.session_id = t.session_id
                     AND e.published_fence = t.claim_fence
+                   JOIN current_session s ON s.environment_key = t.environment_key
+                    AND s.agent = t.agent AND s.session_id = t.session_id
                   WHERE t.environment_key = ?1 AND t.agent = ?2 AND t.session_id = ?3
                     AND t.ts_ms IS NOT NULL",
                 params![key.environment_key, key.agent, key.session_id],

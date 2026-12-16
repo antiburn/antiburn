@@ -143,6 +143,7 @@ export function PopoverView() {
     state.entries?.filter((entry) => isCurrentOrRecentlyActive(entry, state.now)) ?? []
   const hygieneBySession = useSessionHygiene(
     state.visible ? sessionHygieneIdentities(state.entries ?? []) : [],
+    state.visible,
   )
 
   // Focus the activity heading when the popover renderer mounts.
@@ -231,14 +232,14 @@ export function PopoverView() {
             <div>
               <UsageLimitsBar
                 live={state.liveUsage}
-                liveProviders={state.liveProviders}
-                liveModels={state.liveModels}
+                liveProviders={state.visible ? state.liveProviders : []}
+                liveModels={state.visible ? state.liveModels : {}}
                 expanded={limitsExpanded}
                 onToggleExpanded={() => {
                   void peekTriggers.leave()
                   session.setOverviewLimitsExpanded(!limitsExpanded)
                 }}
-                refreshing={state.usageRefreshing}
+                refreshing={state.visible && state.usageRefreshing}
                 onHoverProvider={(provider, anchor) => {
                   if (provider && anchor) {
                     void peekTriggers.hover(
@@ -285,6 +286,7 @@ export function PopoverView() {
             </p>
           ) : (
             <SessionList
+              active={state.visible}
               entries={currentEntries}
               snoozedDetectors={snoozedDetectors}
               days={CURRENT_SESSION_GROUP_DAYS}

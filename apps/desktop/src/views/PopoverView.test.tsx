@@ -536,17 +536,22 @@ describe("PopoverView", () => {
 
   it("reads hygiene only while visible and refreshes it on return", async () => {
     hudPreference.popoverVisible = false
+    mockCommands({ list_recent_sessions: [activityEntry({ isActive: true })] })
     render(<PopoverView />)
-    await screen.findByText("Wire the tray popover")
+    const card = () => screen.getByText("Active session").closest(".session-card")
+    await screen.findByText("Active session")
+    expect(card()).not.toHaveClass("activity-row-active")
     const reads = () =>
       invoke.mock.calls.filter(([command]) => command === "get_session_hygiene")
     expect(reads()).toHaveLength(0)
     emit("popover:shown", undefined)
     await waitFor(() => expect(reads()).toHaveLength(1))
+    expect(card()).toHaveClass("activity-row-active")
     emit("popover:hidden", undefined)
     emit("checks:report-changed", null)
     await act(async () => Promise.resolve())
     expect(reads()).toHaveLength(1)
+    expect(card()).not.toHaveClass("activity-row-active")
     emit("popover:shown", undefined)
     await waitFor(() => expect(reads()).toHaveLength(2))
   })

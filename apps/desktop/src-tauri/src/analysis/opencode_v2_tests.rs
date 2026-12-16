@@ -293,6 +293,33 @@ async fn publish_database(
 }
 
 #[tokio::test]
+async fn replay_reuses_published_metrics_but_rechecks_status_and_roster() {
+    let (directory, path) = database();
+    let (store, key, _) =
+        publish_database(directory.path(), path, PublishedEvidence::Ready, &[], true).await;
+    let read = || analysis_from_rows(&store, &key, &key.session_id, AgentKind::OpenCode).unwrap();
+    let first = read();
+    assert!(first.orchestration.is_some());
+    let cached = store.replay_cache.0.lock().unwrap().clone().unwrap();
+    store.requeue_session_evidence(&key).unwrap();
+    let next = read();
+    assert!(next.replay_stale);
+    assert!(Arc::ptr_eq(
+        &cached,
+        store.replay_cache.0.lock().unwrap().as_ref().unwrap()
+    ));
+    store
+        .lock()
+        .execute("UPDATE session_relation SET label = 'Updated'", [])
+        .unwrap();
+    let changed = read();
+    assert_eq!(changed.orchestration.unwrap().members[0].label, "Updated");
+    store.delete_session(&key).unwrap();
+    assert!(store.replay_cache.0.lock().unwrap().is_none());
+    assert!(analysis_from_rows(&store, &key, &key.session_id, AgentKind::OpenCode).is_none());
+}
+
+#[tokio::test]
 async fn opencode_v2_replays_provider_rows_for_database_scoped_drilldowns() {
     let (directory, path) = database();
     let (store, key, live) = publish_database(

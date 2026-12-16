@@ -1637,6 +1637,10 @@ pub fn content_ready(window: &WebviewWindow, generation: u64) {
         return;
     };
     if let Some((open_kind, elapsed)) = state.mark_content_ready(generation, Instant::now()) {
+        // Give the requested renderer the first paint before building a hidden webview.
+        if matches!(open_kind, OpenKind::ColdLaunch | OpenKind::FirstOpen) {
+            on_main(app, crate::popover::prewarm);
+        }
         ::tracing::info!(
             event = "main_window_content_ready",
             window = LABEL,

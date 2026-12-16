@@ -7,12 +7,9 @@ import {
   type SessionCloudSyncStatus,
 } from "../../lib/cloud"
 import { activityDayAge, isWithinActivityDays } from "../../components/activity/activityWindow"
-import { groupActivityByDay } from "../../components/activity/activityFeedGrouping"
 import { toActivityEntries, toActivityEntry } from "../../lib/activityEntries"
 import {
   DEFAULT_SETTINGS,
-  EMPTY_LIVE_USAGE,
-  EMPTY_SESSION_LIMIT_ALLOCATIONS,
   getSettings,
   setSettings,
   openSessionActivityStream,
@@ -30,15 +27,11 @@ import {
   onLiveUsageChanged,
   type ActivityEntryPayload,
   type AppSettings,
-  type SessionAnalysisPayload,
-  type LiveUsageSummaryPayload,
-  type SessionLimitAllocationSummaryPayload,
-  type SessionQuotaPayload,
   type SessionUpdatedPayload,
   type SurfaceOrigin,
   type SessionFilterAction,
 } from "../../lib/ipc"
-import { getSessionMemories, type SessionMemoriesPayload } from "../../lib/memoriesIpc"
+import { getSessionMemories } from "../../lib/memoriesIpc"
 import { localSessionKey } from "../../lib/presentation/localIdentity"
 import { listInterests, liveSessions, withRegistryActivity } from "../../lib/sessionLifecycle"
 import { costOutlierThreshold } from "../../lib/presentation/sessionAnalysis"
@@ -62,109 +55,22 @@ import {
   type SessionNavigationHint,
 } from "../../lib/sessionAnalytics"
 import { SurfaceExposureTracker } from "../../lib/surfaceExposure"
+import {
+  activityEntryKey,
+  analysisSurfaceState,
+  cloudStatusKey,
+  hasUnlistedPatch,
+  initialActivitySnapshot,
+  orderedActivityEntries,
+  subjectForEntry,
+  type MainActivitySnapshot,
+} from "./mainActivitySnapshot"
 
-export interface MainActivitySnapshot {
-  active: boolean
-  /** The collection applies filters to all rows received from the stream. */
-  entries: SessionListEntry[] | null
-  /** The last total for the current date range and enabled agents. */
-  sessionTotal: number | null
-  localEntries: SessionListEntry[] | null
-  localEntriesError: boolean
-  availableAgents: readonly string[]
-  listError: boolean
-  hasMoreSessions: boolean
-  loadingMoreSessions: boolean
-  loadMoreSessionsError: boolean
-  settings: AppSettings
-  settingsError: boolean
-  subject: SessionSubject | null
-  history: SessionSubject[]
-  analysis: { key: string; payload: SessionAnalysisPayload | null; error: boolean } | null
-  loading: boolean
-  refreshing: boolean
-  now: number
-  liveUsage: LiveUsageSummaryPayload
-  allocations: SessionLimitAllocationSummaryPayload
-  /** The open subject's quota contributions, loaded alongside its analysis. */
-  sessionQuota: SessionQuotaPayload | null
-  /** The memories the open subject read or wrote, loaded beside its quota. */
-  sessionMemories: SessionMemoriesPayload | null
-  filters: SessionFilters
-  cloudSyncAvailable: boolean
-  cloudSyncStatuses: ReadonlyMap<string, SessionCloudSyncStatus>
-  cloudSyncReading: boolean
-  cloudSyncError: boolean
-  /** A newer shell target must reveal the compact detail pane, even for the same session. */
-  detailRevealRevision: number
-}
+export { cloudStatusKey, orderedActivityEntries, subjectForEntry, type MainActivitySnapshot }
 
-export function subjectForEntry(entry: SessionListEntry): SessionSubject {
-  return {
-    agent: entry.agent,
-    sessionId: entry.sessionId ?? "",
-    repo: entry.repo,
-    timestamp: entry.timestamp,
-    wslDistro: entry.wslDistro ?? null,
-    ...(entry.remoteHostId ? { remoteHostId: entry.remoteHostId } : {}),
-    title: entry.title,
-  }
-}
-
-function activityEntryKey(entry: SessionListEntry | ActivityEntryPayload): string {
-  return localSessionKey(
-    entry.agent,
-    entry.sessionId ?? "",
-    entry.wslDistro,
-    entry.remoteHostId,
-  )
-}
-
-/** Keep Cloud evidence tied to the current local source for a stable list identity. */
-export function cloudStatusKey(entry: SessionListEntry): string {
-  const key = activityEntryKey(entry)
-  return entry.sourceRevision ? JSON.stringify([key, entry.sourceRevision]) : key
-}
-
-export function orderedActivityEntries(
-  snapshot: Pick<MainActivitySnapshot, "entries" | "settings" | "now">,
-): SessionListEntry[] {
-  return groupActivityByDay(
-    (snapshot.entries ?? []).map((entry) => ({
-      entry,
-      key: localSessionKey(
-        entry.agent,
-        entry.sessionId ?? "",
-        entry.wslDistro,
-        entry.remoteHostId,
-      ),
-      at: entry.timestamp,
-      isActive: entry.isActive,
-    })),
-    { days: snapshot.settings.activityWindowDays, now: new Date(snapshot.now) },
-  ).flatMap((group) => group.items.map((item) => item.entry))
-}
-
-function analysisSurfaceState(
-  subject: SessionSubject,
-  analysis: MainActivitySnapshot["analysis"],
-): "ready" | "empty" | "error" | null {
-  if (!analysis || analysis.key !== sessionKey(subject)) return null
-  if (analysis.error) return "error"
-  const payload = analysis.payload
-  if (!payload) return "empty"
-  if (payload.analysisPending) return null
-  const hasData =
-    (payload.summary?.sessions.length ?? 0) > 0 ||
-    payload.cost !== null ||
-    payload.topLevelCost !== null ||
-    payload.efficiency !== null ||
-    (payload.orchestration?.members.length ?? 0) > 0 ||
-    (payload.relations?.parent ?? null) !== null ||
-    (payload.relations?.children.length ?? 0) > 0 ||
-    payload.models.length > 0
-  return hasData ? "ready" : "empty"
-}
+const DETAIL_REFRESH_MIN_MS = 1_000
+const LIST_REFRESH_MIN_MS = 1_000
+const ALLOCATION_REFRESH_MIN_MS = 30_000
 
 /** Own main-window requests without changing the popover's session state. */
 export class MainActivitySession {
@@ -230,36 +136,7 @@ export class MainActivitySession {
     }
   }
 
-  private snapshot: MainActivitySnapshot = {
-    active: false,
-    entries: null,
-    localEntries: null,
-    localEntriesError: false,
-    availableAgents: [],
-    listError: false,
-    sessionTotal: null,
-    hasMoreSessions: false,
-    loadingMoreSessions: false,
-    loadMoreSessionsError: false,
-    settings: DEFAULT_SETTINGS,
-    settingsError: false,
-    subject: null,
-    history: [],
-    analysis: null,
-    loading: false,
-    refreshing: false,
-    now: Date.now(),
-    liveUsage: EMPTY_LIVE_USAGE,
-    allocations: EMPTY_SESSION_LIMIT_ALLOCATIONS,
-    sessionQuota: null,
-    sessionMemories: null,
-    filters: parseSessionFilters(DEFAULT_SETTINGS.sessionFilter),
-    cloudSyncAvailable: false,
-    cloudSyncStatuses: new Map(),
-    cloudSyncReading: false,
-    cloudSyncError: false,
-    detailRevealRevision: 0,
-  }
+  private snapshot = initialActivitySnapshot()
   private listeners = new Set<() => void>()
   private activeListeners = new Set<() => void>()
   private listListeners = new Set<() => void>()
@@ -270,7 +147,6 @@ export class MainActivitySession {
   private workVersion = 0
   private analysisVersion = 0
   private analysisRun = 0
-  private listVersion = 0
   private listWorkVersion = 0
   private settingsVersion = 0
   private visible = false
@@ -297,9 +173,17 @@ export class MainActivitySession {
   private listTask: Promise<void> | null = null
   private appendTask: Promise<void> | null = null
   private listDirty = false
+  private listTimer: ReturnType<typeof setTimeout> | null = null
+  private nextListRead = 0
+  private localReadPending = false
   private invalidated = false
   private analysisTask: Promise<void> | null = null
   private analysisDirty = false
+  private detailTimer: ReturnType<typeof setTimeout> | null = null
+  private nextDetailRead = 0
+  private pendingAnalysis = false
+  private pendingQuota = false
+  private pendingMemories = false
   private sessionQuotaVersion = 0
   private sessionQuotaRun = 0
   private sessionQuotaTask: Promise<void> | null = null
@@ -312,6 +196,8 @@ export class MainActivitySession {
   private usageDirty = false
   private liveUsageDirty = false
   private usageRevision = 0
+  private nextAllocationRead = 0
+  private allocationTimer: ReturnType<typeof setTimeout> | null = null
   private readonly exposure = new SurfaceExposureTracker()
   private exposureOrigin: SurfaceOrigin = "automatic"
   private pendingVisit: { key: string; hint: SessionNavigationHint } | null = null
@@ -702,13 +588,17 @@ export class MainActivitySession {
         onSessionIndexChanged((change) => {
           if (generation !== this.generation) return
           if (change.cause !== "scan_pass") {
+            this.listWorkVersion += 1
             this.invalidated = true
             if (this.snapshot.cloudSyncAvailable) this.resetCloudSync()
             this.onSessionInventoryInvalidated?.()
           }
-          if (this.listRunning) this.refreshList()
+          if (this.listRunning) {
+            if (change.cause === "scan_pass") this.scheduleListRead(true)
+            else this.refreshList()
+          }
           if (this.snapshot.active) {
-            this.refreshUsage()
+            this.scheduleAllocationRead()
             if (change.cause !== "scan_pass") this.refreshAnalysis()
           }
         }),
@@ -719,8 +609,11 @@ export class MainActivitySession {
           if (generation !== this.generation) return
           this.usageRevision += 1
           if (this.snapshot.active) this.update({ liveUsage })
-          this.refreshUsage(false)
-          this.refreshSessionQuota()
+          this.scheduleAllocationRead()
+          if (this.snapshot.active && this.snapshot.subject && !this.sessionQuotaDirty) {
+            this.pendingQuota = true
+            this.scheduleDetailRead()
+          }
         }),
       ),
       this.listen(
@@ -812,7 +705,7 @@ export class MainActivitySession {
         isWithinActivityDays(loaded.timestamp, days, now) !==
           isWithinActivityDays(entry.timestamp, days, now)
       )
-        this.refreshActivityStream()
+        this.scheduleListRead(!entry.remoteHostId)
       if (this.snapshot.active) this.selectDefaultEntry()
     } else if (
       this.appendedHistory &&
@@ -824,17 +717,24 @@ export class MainActivitySession {
       this.update({ ...localPatch, entries: this.mergeActivityRows([entry], new Map(), true) })
       this.updateListInterests()
       // The cached rows do not show whether the session was already counted.
-      if (isWithinActivityDays(entry.timestamp, days, now)) this.refreshActivityStream()
-      if (!entry.remoteHostId) this.retryLocalEntries()
+      if (isWithinActivityDays(entry.timestamp, days, now))
+        this.scheduleListRead(!entry.remoteHostId)
+      else if (!entry.remoteHostId) this.retryLocalEntries()
     } else if (this.listRunning) {
       if (localPatch.localEntries) this.update(localPatch)
-      this.refreshList()
+      const readLocal =
+        !entry.remoteHostId &&
+        !localPatch.localEntries &&
+        !!(localEntries || !this.localPatches)
+      if (entries || !this.listPatches) this.scheduleListRead(readLocal)
+      else if (readLocal) this.retryLocalEntries()
     }
-    const subject = this.snapshot.subject
-    // The analysis surface reloads only when the change touched what it
-    // renders, and only for the session on screen.
+    const { subject, active } = this.snapshot
+    if (!active) return
+    const { analysis, usage, limits, metadata, title } = update.facets
+    if (analysis || usage || limits) this.scheduleAllocationRead()
     if (
-      (update.facets.analysis || update.facets.checks || update.facets.metadata) &&
+      (analysis || usage || limits || metadata || title) &&
       subject &&
       localSessionKey(
         subject.agent,
@@ -843,19 +743,55 @@ export class MainActivitySession {
         subject.remoteHostId,
       ) === key
     ) {
-      // A write can arrive faster than analysis completes. Show the current
-      // result and read again. Only explicit invalidation rejects that result.
+      // The detail payload owns the stored title, source paths and active flag.
+      this.pendingAnalysis ||= (analysis || metadata || title) && !this.analysisDirty
+      this.pendingQuota ||= (analysis || usage || limits) && !this.sessionQuotaDirty
+      this.pendingMemories ||= analysis && !this.sessionMemoriesDirty
+      this.scheduleDetailRead()
+    }
+  }
+
+  /** Read the first change now and merge later facets until the next read. */
+  private scheduleDetailRead(): void {
+    if (
+      this.detailTimer !== null ||
+      !(this.pendingAnalysis || this.pendingQuota || this.pendingMemories)
+    )
+      return
+    const delay = this.nextDetailRead - Date.now()
+    if (delay > 0) {
+      this.detailTimer = setTimeout(() => {
+        this.detailTimer = null
+        this.scheduleDetailRead()
+      }, delay)
+    } else this.readChangedDetails()
+  }
+
+  private readChangedDetails = (): void => {
+    const { pendingAnalysis, pendingQuota, pendingMemories } = this
+    this.resetDetailReads()
+    this.nextDetailRead = Date.now() + DETAIL_REFRESH_MIN_MS
+    if (pendingQuota) this.refreshSessionQuota()
+    if (pendingMemories) this.refreshSessionMemories()
+    if (pendingAnalysis) {
+      // Publish the current read before the next one. Only invalidation rejects it.
       if (this.analysisTask) this.analysisDirty = true
       else this.refreshAnalysis()
-      this.refreshSessionQuota()
-      this.refreshSessionMemories()
     }
-    if (
-      this.snapshot.active &&
-      (update.facets.usage || update.facets.limits || update.facets.analysis)
-    ) {
-      this.refreshUsage()
-    }
+  }
+
+  /** A queued successor can start much later than its event. Keep the first update after selection immediate. */
+  private noteDetailReadStart(): void {
+    if (this.nextDetailRead !== 0) this.nextDetailRead = Date.now() + DETAIL_REFRESH_MIN_MS
+  }
+
+  private resetDetailReads(): void {
+    if (this.detailTimer !== null) clearTimeout(this.detailTimer)
+    this.detailTimer = null
+    this.nextDetailRead = 0
+    this.pendingAnalysis = false
+    this.pendingQuota = false
+    this.pendingMemories = false
   }
 
   /** Active pills come from the lifecycle registry, never from row timestamps. */
@@ -881,6 +817,7 @@ export class MainActivitySession {
       this.concealDetail()
     }
     if (scopeChanged) {
+      this.listWorkVersion += 1
       this.closeActivityStream()
       this.sessionTotalDay = null
     }
@@ -905,6 +842,7 @@ export class MainActivitySession {
     if (scopeChanged) {
       if (this.listRunning) this.updateListInterests()
       this.refreshList()
+      if (this.snapshot.active) this.refreshUsage(false)
     }
   }
 
@@ -917,9 +855,13 @@ export class MainActivitySession {
     const listChanged = listActive !== this.listRunning
     const detailChanged = detailActive !== this.snapshot.active
     const localEntriesActive = listActive && this.localEntriesListeners.size > 0
-    const startLocalEntries = localEntriesActive && !this.localEntriesRunning
+    const localChanged = localEntriesActive !== this.localEntriesRunning
     this.localEntriesRunning = localEntriesActive
-    if (startLocalEntries && !listChanged) this.retryLocalEntries()
+    if (localChanged && !listChanged) {
+      this.localPatches = null
+      this.updateListInterests()
+      if (localEntriesActive) this.retryLocalEntries()
+    }
     if (!listChanged && !detailChanged) return
     this.workVersion += 1
     if (listChanged) this.listWorkVersion += 1
@@ -928,10 +870,13 @@ export class MainActivitySession {
     if (this.timer) clearInterval(this.timer)
     this.timer = null
     if (!detailActive) {
+      this.resetDetailReads()
+      this.cancelAllocationRead()
       this.cloudRevision += 1
       this.cloudReadQueued = null
     }
     if (!listActive) {
+      this.resetListReads()
       if (listChanged) this.reconcileOnResume = true
       liveSessions.clearInterest(this)
     }
@@ -947,10 +892,7 @@ export class MainActivitySession {
       const rows = this.snapshot.entries
       if (rows) {
         this.update({ entries: this.withRegistryActivity(rows) })
-        liveSessions.setInterest(
-          this,
-          listInterests([...rows, ...(this.snapshot.localEntries ?? [])]),
-        )
+        this.updateListInterests()
       }
       if (listChanged) this.refreshList()
     }
@@ -988,19 +930,14 @@ export class MainActivitySession {
   }
 
   dispose = (): void => {
+    this.resetListReads()
+    this.resetDetailReads()
+    this.cancelAllocationRead()
     this.generation += 1
     this.applyCloudAccount(null)
     this.workVersion += 1
     this.listWorkVersion += 1
-    this.analysisVersion += 1
-    this.analysisRun += 1
-    this.analysisTask = null
-    this.sessionQuotaVersion += 1
-    this.sessionQuotaRun += 1
-    this.sessionQuotaTask = null
-    this.sessionMemoriesVersion += 1
-    this.sessionMemoriesRun += 1
-    this.sessionMemoriesTask = null
+    this.invalidateDetailRequests()
     this.initialized = false
     this.visible = false
     this.listRunning = false
@@ -1014,12 +951,38 @@ export class MainActivitySession {
   }
 
   refreshList = (): void => {
+    this.resetListReads()
     this.retryLocalEntries()
     this.refreshActivityStream()
   }
 
+  /** Bound repeated misses without delaying navigation or explicit retries. */
+  private scheduleListRead(local: boolean): void {
+    this.localReadPending ||= local
+    if (this.listTimer !== null) return
+    const delay = this.nextListRead - Date.now()
+    if (delay > 0) this.listTimer = setTimeout(this.readChangedLists, delay)
+    else this.readChangedLists()
+  }
+
+  private readChangedLists = (): void => {
+    this.listTimer = null
+    this.nextListRead = Date.now() + LIST_REFRESH_MIN_MS
+    const local = this.localReadPending
+    this.localReadPending = false
+    if (local) this.retryLocalEntries()
+    this.refreshActivityStream()
+  }
+
+  private resetListReads(): void {
+    if (this.listTimer !== null) clearTimeout(this.listTimer)
+    this.listTimer = null
+    this.nextListRead = 0
+    this.localReadPending = false
+  }
+
   private refreshActivityStream(): void {
-    this.listVersion += 1
+    // A queued refresh does not invalidate the current read or its row patches.
     this.listDirty = true
     this.startListRefresh()
   }
@@ -1034,7 +997,7 @@ export class MainActivitySession {
       return
     this.listTask = this.loadList().finally(() => {
       this.listTask = null
-      this.startListRefresh()
+      if (!this.appendTask) this.startListRefresh()
     })
   }
 
@@ -1058,8 +1021,8 @@ export class MainActivitySession {
       this.localPatches = patches
       try {
         const rows = await listOverviewSessions(days)
-        if (!this.localEntriesRunning || version !== this.listWorkVersion || this.overviewDirty)
-          continue
+        if (this.localPatches !== patches || version !== this.listWorkVersion) continue
+        if (!this.snapshot.localEntries) this.overviewDirty ||= hasUnlistedPatch(rows, patches)
         const localRows = rows.map((row) => patches.get(activityEntryKey(row)) ?? row)
         this.update({
           localEntries: this.withRegistryActivity(toActivityEntries(localRows)),
@@ -1085,14 +1048,17 @@ export class MainActivitySession {
   }
 
   private updateListInterests(): void {
+    if (!this.listRunning) return
     const { entries, localEntries } = this.snapshot
-    liveSessions.setInterest(this, listInterests([...(entries ?? []), ...(localEntries ?? [])]))
+    const local = this.localEntriesRunning ? localEntries : null
+    liveSessions.setInterest(this, listInterests([...(entries ?? []), ...(local ?? [])]))
   }
 
   /** Request more rows for the current stream. Keep the list visible on failure. */
   loadMoreSessions = (): Promise<void> => {
     this.appendTask ??= this.appendActivity().finally(() => {
       this.appendTask = null
+      this.startListRefresh()
     })
     return this.appendTask
   }
@@ -1118,7 +1084,7 @@ export class MainActivitySession {
     this.update({ loadingMoreSessions: true, loadMoreSessionsError: false })
     try {
       const batch = await stream.read()
-      if (stream !== this.activityStream) return
+      if (stream !== this.activityStream || this.invalidated) return
       this.appendPatches = null
       // Account for an append that settles while the window is hidden. The native
       // stream has advanced, so publish these rows before the next visible refresh.
@@ -1137,7 +1103,8 @@ export class MainActivitySession {
       this.update({ entries, hasMoreSessions: !batch.exhausted, now: Date.now() })
       if (version === this.listWorkVersion && this.listRunning) this.updateListInterests()
     } catch {
-      if (stream === this.activityStream) this.update({ loadMoreSessionsError: true })
+      if (stream === this.activityStream && !this.invalidated)
+        this.update({ loadMoreSessionsError: true })
     } finally {
       this.update({ loadingMoreSessions: false })
       this.startListRefresh()
@@ -1164,7 +1131,6 @@ export class MainActivitySession {
     while (this.listDirty && this.listRunning) {
       this.listDirty = false
       const version = this.listWorkVersion
-      const listVersion = this.listVersion
       const { activityWindowDays: days } = this.snapshot.settings
       const appendFailed = this.snapshot.loadMoreSessionsError
       const reset =
@@ -1178,8 +1144,7 @@ export class MainActivitySession {
       const stream = this.activityStream!
       const patches = new Map<string, ActivityEntryPayload>()
       this.listPatches = patches
-      const isCurrent = () =>
-        version === this.listWorkVersion && listVersion === this.listVersion
+      const isCurrent = () => version === this.listWorkVersion
       try {
         const totalDay = new Date().toDateString()
         const batch = await (reset ? stream.read() : stream.refresh(this.reconcileOnResume))
@@ -1203,6 +1168,7 @@ export class MainActivitySession {
         // A failed append can still have a replayable batch beyond the displayed rows.
         const retryAppend = appendFailed && !reset && !batch.reset
         this.sessionTotalDay = batch.total == null ? null : totalDay
+        if (!this.snapshot.entries) this.listDirty ||= hasUnlistedPatch(batch.entries, patches)
         this.update({
           entries: this.mergeActivityRows(
             batch.entries,
@@ -1218,6 +1184,8 @@ export class MainActivitySession {
         })
         this.updateListInterests()
         if (this.snapshot.active) this.selectDefaultEntry()
+        // Let a waiting append use this cursor before the next routine head refresh.
+        if (this.appendTask && !this.invalidated && stream === this.activityStream) break
       } catch {
         if (reset && stream === this.activityStream) this.closeActivityStream()
         if (isCurrent()) this.update({ listError: true })
@@ -1280,15 +1248,8 @@ export class MainActivitySession {
       this.open(previous, this.snapshot.history.slice(0, -1), "user", { route: "history" })
   }
 
-  private open(
-    subject: SessionSubject,
-    history: SessionSubject[],
-    origin: SurfaceOrigin,
-    hint: SessionNavigationHint = { route: "return" },
-  ): void {
-    this.exposureOrigin = origin
-    this.pendingVisit = { key: sessionKey(subject), hint }
-    this.defaultSelectionPending = false
+  /** Ignore late replies and let the next selection start its own reads immediately. */
+  private invalidateDetailRequests(): void {
     this.analysisVersion += 1
     this.analysisRun += 1
     this.analysisTask = null
@@ -1298,6 +1259,19 @@ export class MainActivitySession {
     this.sessionMemoriesVersion += 1
     this.sessionMemoriesRun += 1
     this.sessionMemoriesTask = null
+  }
+
+  private open(
+    subject: SessionSubject,
+    history: SessionSubject[],
+    origin: SurfaceOrigin,
+    hint: SessionNavigationHint = { route: "return" },
+  ): void {
+    this.resetDetailReads()
+    this.exposureOrigin = origin
+    this.pendingVisit = { key: sessionKey(subject), hint }
+    this.defaultSelectionPending = false
+    this.invalidateDetailRequests()
     this.update({
       subject,
       history,
@@ -1314,17 +1288,10 @@ export class MainActivitySession {
   }
 
   clearSelection = (): void => {
+    this.resetDetailReads()
     this.pendingVisit = null
     this.defaultSelectionPending = false
-    this.analysisVersion += 1
-    this.analysisRun += 1
-    this.analysisTask = null
-    this.sessionQuotaVersion += 1
-    this.sessionQuotaRun += 1
-    this.sessionQuotaTask = null
-    this.sessionMemoriesVersion += 1
-    this.sessionMemoriesRun += 1
-    this.sessionMemoriesTask = null
+    this.invalidateDetailRequests()
     this.update({
       subject: null,
       history: [],
@@ -1350,6 +1317,7 @@ export class MainActivitySession {
   deleted = (): void => {
     const subject = this.snapshot.subject
     if (subject) this.removeSubject(subject)
+    this.listWorkVersion += 1
     this.invalidated = true
     this.refreshList()
     this.refreshUsage()
@@ -1382,6 +1350,7 @@ export class MainActivitySession {
       const work = this.workVersion
       this.update({ loading: !this.snapshot.analysis, refreshing: !!this.snapshot.analysis })
       try {
+        this.noteDetailReadStart()
         const payload = await loadSessionAnalysis(subject)
         if (version !== this.analysisVersion || work !== this.workVersion) continue
         this.update({
@@ -1433,6 +1402,7 @@ export class MainActivitySession {
           this.update({ sessionQuota: null })
           continue
         }
+        this.noteDetailReadStart()
         const sessionQuota = await getSessionQuota({
           agent: subject.agent,
           sessionId: subject.subagent?.parentSessionId ?? subject.sessionId,
@@ -1478,6 +1448,7 @@ export class MainActivitySession {
           this.update({ sessionMemories: null })
           continue
         }
+        this.noteDetailReadStart()
         const sessionMemories = await getSessionMemories({
           agent: subject.agent,
           sessionId: subject.subagent?.parentSessionId ?? subject.sessionId,
@@ -1492,7 +1463,21 @@ export class MainActivitySession {
     }
   }
 
+  private cancelAllocationRead(): void {
+    if (this.allocationTimer !== null) clearTimeout(this.allocationTimer)
+    this.allocationTimer = null
+  }
+
+  /** Coalesce row and meter events without postponing the next read on each event. */
+  private scheduleAllocationRead(): void {
+    if (!this.snapshot.active || this.usageDirty || this.allocationTimer !== null) return
+    const delay = this.nextAllocationRead - Date.now()
+    if (delay <= 0) this.refreshUsage(false)
+    else this.allocationTimer = setTimeout(() => this.refreshUsage(false), delay)
+  }
+
   private refreshUsage(readLive = true): void {
+    this.cancelAllocationRead()
     this.usageDirty = true
     this.liveUsageDirty ||= readLive
     if (!this.snapshot.active || this.usageTask) return
@@ -1507,6 +1492,7 @@ export class MainActivitySession {
       this.usageDirty = false
       const version = this.workVersion
       const revision = this.usageRevision
+      this.nextAllocationRead = Date.now() + ALLOCATION_REFRESH_MIN_MS
       const readLive = this.liveUsageDirty
       this.liveUsageDirty = false
       const [liveUsage, allocations] = await Promise.all([

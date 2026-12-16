@@ -115,10 +115,12 @@ const update = (
 })
 function deferred<T>() {
   let resolve!: (value: T) => void
-  const promise = new Promise<T>((done) => {
+  let reject!: (error: Error) => void
+  const promise = new Promise<T>((done, fail) => {
     resolve = done
+    reject = fail
   })
-  return { promise, resolve }
+  return { promise, resolve, reject }
 }
 let sessions: MainActivitySession[]
 function start(active = true) {
@@ -792,6 +794,57 @@ describe("MainActivitySession", () => {
       "older",
     ])
     expect(close).not.toHaveBeenCalled()
+  })
+
+  it.each(["success", "failure"])(
+    "rejects an invalidated append %s before a replacement arrives",
+    async (outcome) => {
+      const pending = deferred<IpcModule.SessionActivityBatch>()
+      const replacement = deferred<IpcModule.SessionActivityBatch>()
+      const read = vi
+        .fn()
+        .mockResolvedValueOnce({ entries: [entry("first")], exhausted: false })
+        .mockReturnValueOnce(pending.promise)
+      mocks.openSessionActivityStream
+        .mockReturnValueOnce({ read, close: vi.fn() })
+        .mockReturnValueOnce({ read: () => replacement.promise, close: vi.fn() })
+      const { session } = start()
+      await ready(session)
+      const append = session.loadMoreSessions()
+      mocks.events.get("index")!({ seq: 2, cause: "removed", removal: "deleted" })
+      if (outcome === "failure") pending.reject(new Error("Obsolete cursor"))
+      else pending.resolve({ entries: [entry("deleted")], exhausted: true })
+      await append
+      expect(session.getSnapshot().entries?.map((row) => row.sessionId)).toEqual(["first"])
+      expect(session.getSnapshot().loadMoreSessionsError).toBe(false)
+      expect(session.getSnapshot().loadingMoreSessions).toBe(false)
+      replacement.resolve({ entries: [entry("current")], exhausted: true })
+      await vi.waitFor(() =>
+        expect(session.getSnapshot().entries?.[0]?.sessionId).toBe("current"),
+      )
+    },
+  )
+
+  it("keeps a valid append that finishes hidden and reconciles its cursor on resume", async () => {
+    const pending = deferred<IpcModule.SessionActivityBatch>()
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce({ entries: [entry("first")], exhausted: false })
+      .mockReturnValueOnce(pending.promise)
+    const refresh = vi.fn().mockResolvedValue({ entries: [entry("first")], exhausted: true })
+    mocks.openSessionActivityStream.mockReturnValueOnce({ read, refresh, close: vi.fn() })
+    const { session } = start()
+    await ready(session)
+    const append = session.loadMoreSessions()
+    mocks.events.get("visibility")!(false)
+    pending.resolve({ entries: [entry("older")], exhausted: true })
+    await append
+    mocks.events.get("visibility")!(true)
+    await vi.waitFor(() => expect(refresh).toHaveBeenCalledExactlyOnceWith(true))
+    expect(session.getSnapshot().entries?.map((row) => row.sessionId)).toEqual([
+      "first",
+      "older",
+    ])
   })
 
   it("reconciles retained rows after a hidden window missed a session update", async () => {
@@ -2233,7 +2286,7 @@ describe("MainActivitySession", () => {
     await ready(session)
     await vi.waitFor(() => expect(session.getSnapshot().sessionMemories).not.toBeNull())
     mocks.getSessionMemories.mockRejectedValueOnce(new Error("no"))
-    mocks.events.get("update")!(update(entry("one")))
+    mocks.events.get("update")!(update(entry("one"), { analysis: true }))
     await vi.waitFor(() => expect(mocks.getSessionMemories).toHaveBeenCalledTimes(2))
     expect(session.getSnapshot().sessionMemories).toEqual({ entries: [] })
   })
@@ -2244,7 +2297,7 @@ describe("MainActivitySession", () => {
     await vi.waitFor(() => expect(session.getSnapshot().sessionQuota?.generatedAt).toBe("g"))
 
     mocks.getSessionQuota.mockRejectedValueOnce(new Error("no"))
-    mocks.events.get("update")!(update(entry("one")))
+    mocks.events.get("update")!(update(entry("one"), { limits: true }))
     await vi.waitFor(() => expect(mocks.getSessionQuota).toHaveBeenCalledTimes(2))
 
     expect(session.getSnapshot().sessionQuota?.generatedAt).toBe("g")
@@ -2278,11 +2331,17 @@ describe("MainActivitySession", () => {
     await ready(session)
     expect(session.getSnapshot().subject?.sessionId).toBe("one")
     await vi.waitFor(() => expect(mocks.getSessionQuota).toHaveBeenCalledTimes(1))
-    mocks.events.get("update")!(update(entry("one")))
+    mocks.events.get("update")!(update(entry("one"), { usage: true }))
     await vi.waitFor(() => expect(mocks.getSessionQuota).toHaveBeenCalledTimes(2))
     const reads = mocks.getLiveUsage.mock.calls.length
-    mocks.events.get("usage")!(null)
-    await vi.waitFor(() => expect(mocks.getSessionQuota).toHaveBeenCalledTimes(3))
+    vi.useFakeTimers()
+    try {
+      mocks.events.get("usage")!(null)
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(mocks.getSessionQuota).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
     expect(mocks.getLiveUsage).toHaveBeenCalledTimes(reads)
   })
 
@@ -2416,6 +2475,181 @@ describe("MainActivitySession incremental cost classification", () => {
 })
 
 describe("MainActivitySession event ordering", () => {
+  it("applies a first-page patch without reopening the stream", async () => {
+    const pending = deferred<ActivityEntryPayload[]>()
+    mocks.listRecentSessions.mockReturnValueOnce(pending.promise)
+    const { session } = startList()
+    await vi.waitFor(() => expect(mocks.listRecentSessions).toHaveBeenCalledOnce())
+    mocks.events.get("update")!(update(entry("one", { title: "Updated" }), { title: true }))
+    pending.resolve([entry("one")])
+    await ready(session)
+    expect(session.getSnapshot().entries?.[0]?.title).toBe("Updated")
+    expect(mocks.listRecentSessions).toHaveBeenCalledOnce()
+  })
+
+  it("serves a waiting append before another routine head refresh", async () => {
+    const first = deferred<IpcModule.SessionActivityBatch>()
+    const read = vi
+      .fn()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce({ entries: [entry("older")], exhausted: true })
+    const refresh = vi.fn().mockResolvedValue({ entries: [entry("one")], exhausted: true })
+    mocks.openSessionActivityStream.mockReturnValueOnce({ read, refresh, close: vi.fn() })
+    const { session } = start()
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce())
+    const append = session.loadMoreSessions()
+    mocks.events.get("index")!({ seq: 1, cause: "scan_pass" })
+    first.resolve({ entries: [entry("one")], exhausted: false })
+    await append
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(refresh).toHaveBeenCalledOnce()
+    expect(session.getSnapshot().entries?.map((row) => row.sessionId)).toEqual(["one", "older"])
+  })
+
+  it("publishes patched pages while the next scan waits for both lists", async () => {
+    const first = deferred<ActivityEntryPayload[]>()
+    const next = deferred<ActivityEntryPayload[]>()
+    mocks.listRecentSessions
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(next.promise)
+    mocks.listOverviewSessions
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(next.promise)
+    const { session } = startList()
+    const stop = session.subscribeLocalEntries(() => {})
+    await vi.waitFor(() => expect(mocks.listRecentSessions).toHaveBeenCalledOnce())
+    mocks.events.get("update")!(update(entry("one", { title: "Updated" }), { title: true }))
+    mocks.events.get("index")!({ seq: 2, cause: "scan_pass" })
+    first.resolve([entry("one")])
+    await vi.waitFor(() => expect(mocks.listRecentSessions).toHaveBeenCalledTimes(2))
+    expect(session.getSnapshot().entries?.[0]?.title).toBe("Updated")
+    expect(session.getSnapshot().localEntries?.[0]?.title).toBe("Updated")
+    next.resolve([entry("two")])
+    await vi.waitFor(() => expect(session.getSnapshot().entries?.[0]?.sessionId).toBe("two"))
+    stop()
+  })
+
+  it("bounds repeated list misses and cancels a queued read while hidden", async () => {
+    vi.useFakeTimers()
+    try {
+      startList()
+      await vi.advanceTimersByTimeAsync(0)
+      for (let i = 0; i < 10; i++) {
+        mocks.events.get("update")!(update(entry("unknown")))
+        await vi.advanceTimersByTimeAsync(99)
+      }
+      expect(mocks.listRecentSessions).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(10)
+      expect(mocks.listRecentSessions).toHaveBeenCalledTimes(3)
+      mocks.events.get("update")!(update(entry("unknown")))
+      mocks.events.get("visibility")!(false)
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(mocks.listRecentSessions).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("reads metadata promptly, merges trailing detail changes and resets on selection", async () => {
+    vi.useFakeTimers()
+    try {
+      const { session } = start()
+      await vi.advanceTimersByTimeAsync(0)
+      mocks.loadSessionAnalysis.mockResolvedValueOnce({
+        ...payload("Renamed"),
+        isActive: false,
+      })
+      mocks.events.get("update")!(update(entry("one", { title: "Renamed", isActive: false })))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(session.getSnapshot().analysis?.payload).toMatchObject({
+        title: "Renamed",
+        isActive: false,
+      })
+      expect(mocks.getSessionQuota).toHaveBeenCalledOnce()
+      expect(mocks.getSessionMemories).toHaveBeenCalledOnce()
+      for (let i = 0; i < 10; i++) {
+        mocks.events.get("update")!(update(entry("one"), { analysis: true }))
+        await vi.advanceTimersByTimeAsync(99)
+      }
+      expect(mocks.loadSessionAnalysis).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(10)
+      expect(mocks.loadSessionAnalysis).toHaveBeenCalledTimes(3)
+      expect(mocks.getSessionQuota).toHaveBeenCalledTimes(2)
+      expect(mocks.getSessionMemories).toHaveBeenCalledTimes(2)
+      mocks.events.get("update")!(update(entry("one"), { analysis: true }))
+      session.selectEntry(session.getSnapshot().entries![1]!)
+      await vi.advanceTimersByTimeAsync(0)
+      mocks.events.get("update")!(update(entry("two")))
+      expect(mocks.loadSessionAnalysis).toHaveBeenCalledTimes(5)
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(mocks.loadSessionAnalysis).toHaveBeenCalledTimes(5)
+      expect(mocks.getSessionMemories).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(["loadSessionAnalysis", "getSessionQuota", "getSessionMemories"] as const)(
+    "spaces successors from the actual start of a queued %s read",
+    async (name) => {
+      vi.useFakeTimers()
+      try {
+        const slow = deferred<void>()
+        const read = mocks[name]
+        read.mockReturnValueOnce(
+          slow.promise.then(() =>
+            name === "loadSessionAnalysis"
+              ? payload("Saved")
+              : { entries: [], generatedAt: "g" },
+          ),
+        )
+        start()
+        await vi.advanceTimersByTimeAsync(0)
+        const changed = () =>
+          mocks.events.get("update")!(update(entry("one"), { analysis: true }))
+        changed()
+        await vi.advanceTimersByTimeAsync(1_800)
+        expect(read).toHaveBeenCalledOnce()
+        slow.resolve()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(read).toHaveBeenCalledTimes(2)
+        changed()
+        await vi.advanceTimersByTimeAsync(999)
+        expect(read).toHaveBeenCalledTimes(2)
+        await vi.advanceTimersByTimeAsync(1)
+        expect(read).toHaveBeenCalledTimes(3)
+      } finally {
+        vi.useRealTimers()
+      }
+    },
+  )
+
+  it("limits allocation reads and skips unrelated detail work", async () => {
+    vi.useFakeTimers()
+    try {
+      const { session } = start()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(session.getSnapshot().subject?.sessionId).toBe("one")
+      mocks.events.get("update")!(update(entry("one"), { checks: true }))
+      mocks.events.get("update")!(update(entry("two"), { analysis: true }))
+      await vi.advanceTimersByTimeAsync(29_999)
+      expect(mocks.getSessionLimitAllocations).toHaveBeenCalledOnce()
+      expect(mocks.getSessionMemories).toHaveBeenCalledOnce()
+      expect(mocks.getSessionQuota).toHaveBeenCalledOnce()
+      expect(mocks.loadSessionAnalysis).toHaveBeenCalledOnce()
+      mocks.events.get("update")!(update(entry("two"), { limits: true }))
+      await vi.advanceTimersByTimeAsync(1)
+      expect(mocks.getSessionLimitAllocations).toHaveBeenCalledTimes(2)
+      expect(mocks.getLiveUsage).toHaveBeenCalledOnce()
+      mocks.events.get("update")!(update(entry("two"), { usage: true }))
+      mocks.events.get("visibility")!(false)
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(mocks.getSessionLimitAllocations).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("keeps a newer entry event when an older list response arrives", async () => {
     const pending = deferred<IpcModule.SessionActivityBatch>()
     const read = vi
@@ -2446,7 +2680,8 @@ describe("MainActivitySession event ordering", () => {
       .mockReturnValueOnce(second.promise)
     const { session } = start()
     await ready(session)
-    for (let i = 0; i < 5; i++) mocks.events.get("update")!(update(entry("one")))
+    for (let i = 0; i < 5; i++)
+      mocks.events.get("update")!(update(entry("one"), { analysis: true }))
     first.resolve(payload("First"))
     await vi.waitFor(() => expect(mocks.loadSessionAnalysis).toHaveBeenCalledTimes(2))
     expect(session.getSnapshot().analysis?.payload?.title).toBe("First")
