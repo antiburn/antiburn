@@ -3028,7 +3028,7 @@ fn member_directory_sends_only_the_selected_filter_and_opaque_page() {
             "200 OK",
             &next.to_string()
         )),
-        json!({"source":"cloud","workspace_id":OTHER,"items":[{"user_id":next["items"][0]["user_id"]}],"page":{"limit":1,"next_cursor":null,"previous_cursor":"b&?"}})
+        json!({"source":"cloud","workspace_id":OTHER,"items":next["items"],"page":{"limit":1,"next_cursor":null,"previous_cursor":"b&?"}})
     );
     assert_eq!(
         read_success(member_exchange(

@@ -29,10 +29,7 @@ struct MemberList {
 #[derive(Deserialize, Serialize)]
 struct Member {
     user_id: Uuid,
-    #[serde(
-        deserialize_with = "Deserialize::deserialize",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     display_name: Option<String>,
 }
 
