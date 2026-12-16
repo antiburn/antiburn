@@ -169,8 +169,10 @@ fn sparse_part_restores_only_the_validated_citation() {
 fn evidence_keeps_utf8_offsets_without_dumping_tool_fragments() {
     let mut page = evidence_page();
     page["content"]["document"]["messages"] = json!([{
-        "id":"m1","role":"assistant","recorded_at":"2026-01-01T00:00:00Z","parts":[]
+        "id":"m1","role":"assistant","recorded_at":"2026-01-01T00:00:00Z",
+        "parts":[{"id":"p1","type":"text"}]
     }]);
+    page["content"]["ranges"] = json!([{"path":"/messages/0/parts","start":1}]);
     page["content"]["fragments"] = json!([
         {"path":"/messages/0/parts/1/text","encoding":"utf8","offset_bytes":4,"data":"café","complete":false},
         {"path":"/messages/0/parts/2/output","encoding":"json","offset_bytes":0,"data":"payload","complete":false}
@@ -196,6 +198,63 @@ fn evidence_keeps_utf8_offsets_without_dumping_tool_fragments() {
     assert_eq!(result["fragments"][0], page["content"]["fragments"][0]);
     assert_eq!(result["fragments"][1]["data_omitted"], true);
     assert!(!result.to_string().contains("payload"));
+}
+
+#[test]
+fn fragments_require_a_speaker_and_a_typed_part_on_this_page() {
+    let mut page = evidence_page();
+    page["content"]["document"]["messages"] = json!([
+        {"parts":[{"type":"text"}]},
+        {"role":"user","parts":[{},{"type":"refusal"}]}
+    ]);
+    page["content"]["fragments"] = [(0, 0), (1, 0), (1, 2), (2, 0), (1, 1)]
+        .into_iter()
+        .map(|(m, p)| {
+            json!({
+                "path":format!("/messages/{m}/parts/{p}/text"),
+                "encoding":"utf8","offset_bytes":3,"data":"fragment","complete":true
+            })
+        })
+        .collect();
+    let (origin, server) = serve(http("200 OK", &page.to_string()));
+    let result = read_success(Fixture::new(&origin).run(&[
+        "get",
+        SESSION,
+        "--source",
+        "cloud",
+        "--evidence",
+        "--compact",
+    ]));
+    server.join().unwrap();
+    let fragments = result["fragments"].as_array().unwrap();
+    for fragment in &fragments[..4] {
+        assert_eq!(fragment["data_omitted"], true);
+        assert!(fragment.get("data").is_none());
+        assert_eq!(fragment["offset_bytes"], 3);
+    }
+    assert_eq!(fragments[4]["data"], "fragment");
+}
+
+#[test]
+fn text_read_explains_why_an_untyped_part_is_missing() {
+    let mut page = evidence_page();
+    page["content"]["document"]["messages"][0]["parts"] =
+        json!([{"id":"part:1","text":"unclassified content"}]);
+    let (origin, server) = serve(http("200 OK", &page.to_string()));
+    let fixture = Fixture::new(&origin);
+    let output = fixture.run_connected(fixture.command().args([
+        "get",
+        SESSION,
+        "--source",
+        "cloud",
+        "--evidence",
+    ]));
+    server.join().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("message:1 / part:1\nText omitted"));
+    assert!(text.contains("part type. Use --json"));
+    assert!(!text.contains("unclassified content"));
 }
 
 #[test]

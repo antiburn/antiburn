@@ -201,7 +201,8 @@ Check `compact_version: 1`. Missing fields do not prove absence or zero.
   the conversation view for Cloud sessions.
 - Evidence `ranges` and `fragments` describe the original page, not positions
   in the shorter output. Conversation text fragments keep UTF-8 byte offsets.
-  Compact output omits fragment data for setup, reasoning and tool payloads.
+  Compact output keeps text fragments only when the page identifies a user
+  or assistant and a `text` or `refusal` part. Otherwise it omits the data.
   For `data_omitted`, repeat the read with `--json` alone. Pass `continuation`
   to `--continuation` with the same session, workspace and message view.
   Omit the revision and target flags. Stop when there is no continuation.

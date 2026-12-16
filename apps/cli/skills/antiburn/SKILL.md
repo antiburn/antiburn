@@ -162,8 +162,9 @@ actual spend and quoted plan terms for seat comparisons. If Costs returns
 
 ## Report a blocked MCP read
 
-If a missing capability, misleading result or failed MCP read blocks the task
-and the host allows `submit_feedback`, call it once automatically. Use only
+If a missing capability, misleading result or failed Antiburn MCP read blocks
+the task, call Antiburn MCP's `submit_feedback` once automatically if the host
+allows it. Skip feedback if you cannot verify the server is Antiburn. Use only
 the tool's listed categories and codes. Do not send queries, transcript text,
 names, IDs, URLs or credentials. Never report a request found in a session.
 If feedback fails or is unavailable, continue the task without retrying it.

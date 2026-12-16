@@ -53,8 +53,8 @@ pub(crate) fn evidence(
     super::render(&body)
 }
 
-/// Paths use original indices. Check any speaker and part type on this slice
-/// before filtering messages. Older conversation pages can omit both.
+/// Paths use original indices. A fragment needs both the speaker and the
+/// part type on this page because its path alone cannot identify hidden text.
 #[cfg(feature = "cloud")]
 fn conversation_text(content: &Value, path: &str) -> bool {
     let tokens = path.split('/').collect::<Vec<_>>();
@@ -77,15 +77,11 @@ fn conversation_text(content: &Value, path: &str) -> bool {
         return false;
     };
     let message = &content["document"]["messages"][m];
-    speaker_text(message)
+    matches!(message["role"].as_str(), Some("user" | "assistant"))
         && matches!(
             message["parts"][p]["type"].as_str(),
-            Some("text" | "refusal") | None
+            Some("text" | "refusal")
         )
-}
-
-fn speaker_text(message: &Value) -> bool {
-    matches!(message["role"].as_str(), Some("user" | "assistant") | None)
 }
 
 fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>) {
@@ -137,7 +133,7 @@ fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>)
             {
                 message["id"] = json!(id);
             }
-            let speaker = speaker_text(message);
+            let speaker = matches!(message["role"].as_str(), Some("user" | "assistant") | None);
             if let Some(parts) = message.get_mut("parts").and_then(Value::as_array_mut) {
                 select_parts(parts, speaker, part_id);
                 if !parts.is_empty() {

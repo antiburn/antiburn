@@ -282,7 +282,8 @@ fn write_evidence_part(text: &mut String, message: &Value, part: &Value, args: &
     );
     let action = matches!(kind, "tool_call" | "tool_result" | "skill_use");
     let attachment = part["type"] == "artifact";
-    if body.is_none() && !attachment && !action && event.is_none() {
+    let untyped_text = kind.is_empty() && part["text"].is_string();
+    if body.is_none() && !attachment && !action && event.is_none() && !untyped_text {
         return;
     }
     match (
@@ -300,7 +301,11 @@ fn write_evidence_part(text: &mut String, message: &Value, part: &Value, args: &
         }
         (None, None) => {}
     }
-    if let Some(event) = event {
+    if untyped_text {
+        text.push_str(
+            "Text omitted because the page lacks a part type. Use --json to inspect it.\n",
+        );
+    } else if let Some(event) = event {
         let _ = writeln!(text, "{}", event.label(part["status"].as_str()));
     } else if action {
         let label = crate::document::action_label(
