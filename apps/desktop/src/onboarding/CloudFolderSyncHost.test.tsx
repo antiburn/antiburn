@@ -164,7 +164,7 @@ it("shows the empty folder editor while Settings waits for the first snapshot", 
   expect(folderSync.pick).not.toHaveBeenCalled()
 
   fireEvent.click(await screen.findByRole("button", { name: "Choose a folder" }))
-  expect(await screen.findByRole("dialog", { name: "Add Empty folder?" })).toBeVisible()
+  expect(await screen.findByRole("dialog", { name: "Add this folder to sync?" })).toBeVisible()
   expect(folderSync.pick).toHaveBeenCalledExactlyOnceWith(binding)
   expect(folderSync.save).not.toHaveBeenCalled()
 })
@@ -235,7 +235,7 @@ it.each([false, true])(
     expect(screen.queryByText(clone.name)).not.toBeInTheDocument()
     fireEvent.keyDown(workspace, { key: "ArrowDown" })
     fireEvent.click(await screen.findByRole("menuitemradio", { name: "Team" }))
-    fireEvent.click(screen.getByRole("button", { name: "Use Team" }))
+    fireEvent.click(screen.getByRole("button", { name: "Change workspace" }))
 
     await screen.findByRole("button", { name: "Workspace for Project, Team" })
     expect(screen.queryByText(clone.name)).not.toBeInTheDocument()
@@ -443,7 +443,7 @@ it("saves a Settings change only on confirmation and publishes one durable statu
   expect(add).toHaveFocus()
   expect(folderSync.save).not.toHaveBeenCalled()
   fireEvent.click(add)
-  const dialog = await screen.findByRole("dialog", { name: "Add Empty folder?" })
+  const dialog = await screen.findByRole("dialog", { name: "Add this folder to sync?" })
   fireEvent.keyDown(
     within(dialog).getByRole("button", { name: /Workspace for Empty folder/ }),
     {
@@ -451,7 +451,7 @@ it("saves a Settings change only on confirmation and publishes one durable statu
     },
   )
   fireEvent.click(await screen.findByRole("menuitemradio", { name: "Team" }))
-  const confirm = within(dialog).getByRole("button", { name: "Add Empty folder" })
+  const confirm = within(dialog).getByRole("button", { name: "Add folder" })
   expect(folderSync.save).not.toHaveBeenCalled()
   fireEvent.click(confirm)
   expect(await within(dialog).findByRole("alert")).toHaveTextContent(
@@ -968,7 +968,7 @@ it("keeps committed folder choices if the status refresh fails and an older read
   const { port, folderSync, publish } = fixture()
   render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
   fireEvent.click(await screen.findByRole("button", { name: "Add folder" }))
-  const dialog = await screen.findByRole("dialog", { name: "Add Empty folder?" })
+  const dialog = await screen.findByRole("dialog", { name: "Add this folder to sync?" })
   fireEvent.keyDown(
     within(dialog).getByRole("button", { name: /Workspace for Empty folder/ }),
     {
@@ -987,7 +987,7 @@ it("keeps committed folder choices if the status refresh fails and an older read
     )
     .mockRejectedValueOnce(new Error("Could not read status"))
   publish({})
-  fireEvent.click(within(dialog).getByRole("button", { name: "Add Empty folder" }))
+  fireEvent.click(within(dialog).getByRole("button", { name: "Add folder" }))
   expect(await screen.findByText("Could not check folders to sync.")).toBeVisible()
   expect(dialog).not.toBeInTheDocument()
   await act(async () => finishOldRead(oldSnapshot))
@@ -1031,7 +1031,7 @@ it("requires review after a stale Settings revision and reloads the confirmed ch
   const session = new CloudSession(port, cloudSettingsSessionOptions)
   render(<SettingsCloud session={session} />)
   fireEvent.click(await screen.findByRole("button", { name: "Add folder" }))
-  const dialog = await screen.findByRole("dialog", { name: "Add Empty folder?" })
+  const dialog = await screen.findByRole("dialog", { name: "Add this folder to sync?" })
   fireEvent.keyDown(
     within(dialog).getByRole("button", { name: /Workspace for Empty folder/ }),
     {
@@ -1046,7 +1046,7 @@ it("requires review after a stale Settings revision and reloads the confirmed ch
       reviewedIds: ["empty"],
     },
   })
-  const confirm = within(dialog).getByRole("button", { name: "Add Empty folder" })
+  const confirm = within(dialog).getByRole("button", { name: "Add folder" })
   fireEvent.click(confirm)
   expect(await within(dialog).findByRole("alert")).toHaveTextContent(
     "Saved folder choices changed",

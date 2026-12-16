@@ -351,8 +351,15 @@
   padding: 0;
 }
 .folder-sync-menu {
-  min-width: 170px;
+  --folder-sync-menu-width: var(
+    --radix-dropdown-menu-content-available-width,
+    calc(100vw - 16px)
+  );
+  min-width: min(170px, var(--folder-sync-menu-width));
+  max-width: min(360px, var(--folder-sync-menu-width));
   background: color-mix(in srgb, var(--color-onboarding-paper), var(--color-onboarding-ink) 6%);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
   animation: none;
 }
 .folder-sync-option {
@@ -361,26 +368,47 @@
   gap: 8px;
   align-items: center;
 }
-.folder-sync-option > span:nth-child(2) {
-  overflow-wrap: anywhere;
+.folder-sync-option-label {
+  --folder-sync-badge-min-width: calc(9ch + 12px);
+  --folder-sync-label-gap: 6px;
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--folder-sync-label-gap);
 }
-.folder-sync-option[data-highlighted] {
-  background: var(--color-accent-fill);
+.folder-sync-option-label > .truncate {
+  flex: none;
+  max-width: calc(100% - var(--folder-sync-badge-min-width) - var(--folder-sync-label-gap));
 }
-@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
-  .folder-sync-menu[data-state="open"][data-pointer-open="true"] {
-    animation: folder-sync-menu-reveal var(--duration-fast) var(--ease-out-quart);
-  }
+.folder-sync-follow-badge {
+  display: inline-flex;
+  min-width: var(--folder-sync-badge-min-width);
+  align-items: center;
+  padding-inline: 6px;
+  border-radius: var(--radius-control);
+  background: var(--color-surface-secondary);
+  color: var(--color-label-secondary);
+  white-space: nowrap;
 }
-@keyframes folder-sync-menu-reveal {
-  from {
-    opacity: 0;
-    transform: scale(0.97);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
+.folder-sync-follow-badge-text {
+  position: relative;
+  inset-block-start: -1px;
+  display: inline-flex;
+  min-width: 0;
+}
+.folder-sync-follow-badge-text > .truncate {
+  min-width: 0;
+}
+.folder-sync-menu .folder-sync-option[data-highlighted] {
+  background: var(--color-surface-selected);
+  color: var(--color-label) !important;
+}
+:where(html[data-keyboard]) .folder-sync-menu .folder-sync-option:focus-visible {
+  outline: 1px solid var(--color-label);
+  outline-offset: -1px;
+}
+.folder-sync-option[data-highlighted] .folder-sync-follow-badge {
+  color: inherit;
 }
 .folder-sync-dialog {
   margin: auto;
@@ -412,6 +440,71 @@
 .folder-sync-dialog-actions button {
   min-height: 36px;
   padding: 6px 12px;
+}
+.folder-sync-dialog[data-fixed-actions][open] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.folder-sync-dialog[data-fixed-actions] > :is(h2, .folder-sync-dialog-actions) {
+  flex: none;
+}
+.folder-sync-dialog[data-fixed-actions] > .folder-sync-dialog-actions {
+  flex-wrap: wrap;
+}
+.folder-sync-dialog-body {
+  min-height: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.folder-sync-dialog-body p {
+  overflow-wrap: anywhere;
+}
+.folder-sync-dialog-body > :last-child {
+  margin-block-end: 0;
+}
+.folder-sync-change-names {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 12px;
+}
+.folder-sync-change-names > div {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+.folder-sync-change-names dd {
+  min-width: 0;
+  margin: 0;
+}
+.folder-sync-change-name {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: var(--radius-full);
+  background: var(--color-surface-secondary);
+  outline-offset: -2px;
+}
+.folder-sync-change-name > svg {
+  flex: none;
+  color: var(--color-onboarding-muted);
+}
+.folder-sync-skip-prompt {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-height: 40px;
+  margin-top: 16px;
+  padding-block: 8px;
+}
+.folder-sync-skip-prompt input {
+  flex: none;
+  width: 1em;
+  height: 1em;
+  margin: 0.2em 0 0;
+  accent-color: var(--color-onboarding-action);
 }
 .folder-sync-confirm-list {
   list-style: none;
@@ -493,10 +586,10 @@
   );
 }
 @media (prefers-reduced-motion: no-preference) {
-  .folder-sync-step button {
+  .folder-sync-step button:not(.folder-sync-picker) {
     transition: scale var(--duration-fast) var(--ease-out-quart);
   }
-  .folder-sync-step button:active:not(:disabled) {
+  .folder-sync-step button:active:not(.folder-sync-picker, :disabled) {
     scale: 0.96;
   }
 }

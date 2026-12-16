@@ -9,6 +9,7 @@ export const folderSyncScenarios = [
   "removal",
   "access-parent",
   "nested-review",
+  "workspace-change",
 ] as const
 
 /** A scenario accepted by the folder editor preview. */
@@ -112,6 +113,29 @@ const root = (folderId: string, workspaceId = personalWorkspaceId) => ({
 /** Create deterministic preview data without sharing mutable draft state. */
 export function createFolderSyncFixture(scenario: FolderSyncScenario): FolderSyncFixture {
   const inputs = { folders, suggestionIds, workspaces }
+  if (scenario === "workspace-change") {
+    return {
+      inputs: {
+        ...inputs,
+        folders: folders.map((entry) => {
+          if (entry.id === "studio")
+            return {
+              ...entry,
+              name: "Studio Customer Platform Infrastructure and Developer Experience Projects",
+            }
+          if (entry.id === "studio-brand")
+            return { ...entry, name: "customer-platform-infrastructure" }
+          return entry
+        }),
+        workspaces: workspaces.map((workspace) =>
+          workspace.kind === "team"
+            ? { ...workspace, label: "Antiburn Research and Platform Engineering" }
+            : workspace,
+        ),
+      },
+      seed: { roots: [root("studio")] },
+    }
+  }
   if (scenario === "nested-review") {
     return { inputs, seed: { roots: [root("studio")], reviewedIds: ["studio"] } }
   }

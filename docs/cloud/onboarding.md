@@ -49,9 +49,17 @@ for client work.
 2. Choose **Personal** for your own workspace or a team workspace to share
    sessions with people who have access there.
 3. Review the subfolders under each parent. A subfolder can use the parent's
-   workspace, use a different workspace, or stay local.
+   workspace, use a different workspace, or stay local. In the workspace menu,
+   **Follows "folder name"** marks the option that moves with the parent if its
+   workspace changes.
 4. During setup, select **Start syncing** to approve all your choices.
    In Settings, confirm each folder or workspace change in its dialog.
+
+When switching a subfolder away from its parent's workspace during setup, select
+**Don’t ask again for this workspace** and then **Change workspace** to skip repeat
+prompts for that destination in this setup. This applies to Personal and team
+workspaces. Select **Start syncing** when you are ready to approve the folder
+choices.
 
 Installing or upgrading Antiburn, joining a workspace, and granting file
 access do not approve folders. Model-based Burn Checks have

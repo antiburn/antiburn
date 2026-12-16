@@ -5,6 +5,7 @@ import {
   isValidElement,
   useCallback,
   useContext,
+  useRef,
   useState,
   type ReactElement,
   type ReactNode,
@@ -20,6 +21,12 @@ export interface TooltipProps {
   side?: "top" | "right" | "bottom" | "left"
   /** Hover delay before opening, in milliseconds. */
   delayMs?: number
+  /** Check whether the tooltip has information to reveal before it opens. */
+  showWhen?: (() => boolean) | undefined
+  /** Let a containing control dismiss itself when the tooltip receives Escape. */
+  onEscapeKeyDown?: ((event: KeyboardEvent) => void) | undefined
+  /** Keep a keyboard-focused tooltip open when its trigger scrolls into view. */
+  keepOpenOnFocus?: boolean
   /**
    * Also toggle on click, not just hover and focus. For info affordances on
    * small or touch targets, where hover alone is undiscoverable.
@@ -85,15 +92,32 @@ function StandaloneTooltip({
   side,
   delayMs,
   interactive,
-}: Required<TooltipProps>) {
+  showWhen,
+  onEscapeKeyDown,
+  keepOpenOnFocus,
+}: Required<
+  Pick<
+    TooltipProps,
+    "label" | "children" | "side" | "delayMs" | "interactive" | "keepOpenOnFocus"
+  >
+> &
+  Pick<TooltipProps, "showWhen" | "onEscapeKeyDown">) {
   const [open, setOpen] = useState(false)
+  const keyboardFocus = useRef(false)
   const portalContainer = useContext(TooltipPortalContext)
 
-  const rootProps = interactive ? { open, onOpenChange: setOpen } : {}
+  const rootProps =
+    interactive || showWhen || keepOpenOnFocus
+      ? {
+          open,
+          onOpenChange: (next: boolean) =>
+            setOpen((next || keyboardFocus.current) && (showWhen?.() ?? true)),
+        }
+      : {}
 
   const triggerProps = interactive
     ? {
-        onClick: () => setOpen((o) => !o),
+        onClick: () => setOpen((o) => !o && (showWhen?.() ?? true)),
         onPointerDown: (event: React.PointerEvent) => event.preventDefault(),
       }
     : {}
@@ -101,7 +125,24 @@ function StandaloneTooltip({
   return (
     <TooltipPrimitive.Provider delayDuration={delayMs}>
       <TooltipPrimitive.Root {...rootProps}>
-        <TooltipPrimitive.Trigger asChild {...triggerProps}>
+        <TooltipPrimitive.Trigger
+          asChild
+          {...triggerProps}
+          onFocus={
+            keepOpenOnFocus
+              ? (event) => {
+                  keyboardFocus.current = event.currentTarget.matches(":focus-visible")
+                }
+              : undefined
+          }
+          onBlur={
+            keepOpenOnFocus
+              ? () => {
+                  keyboardFocus.current = false
+                }
+              : undefined
+          }
+        >
           {children}
         </TooltipPrimitive.Trigger>
         <TooltipPrimitive.Portal container={portalContainer ?? undefined}>
@@ -111,6 +152,14 @@ function StandaloneTooltip({
             collisionPadding={8}
             collisionBoundary={portalContainer ?? undefined}
             className="ui-tooltip max-w-[220px] whitespace-normal"
+            onEscapeKeyDown={
+              keepOpenOnFocus
+                ? (event) => {
+                    onEscapeKeyDown?.(event)
+                    if (!event.defaultPrevented) keyboardFocus.current = false
+                  }
+                : onEscapeKeyDown
+            }
           >
             {label}
           </TooltipPrimitive.Content>
@@ -123,10 +172,9 @@ function StandaloneTooltip({
 /**
  * A tooltip on the platform surface style (`.ui-tooltip`).
  *
- * Accessibility, dismissal, and collision handling come from Radix; the only
- * behavior added here is the optional click toggle, which has to suppress
- * Radix's pointer-down auto-dismiss or the click would open and immediately
- * close it.
+ * Radix handles positioning and dismissal. The click toggle suppresses
+ * pointer-down dismissal. With keyboard focus retention, blur and Escape
+ * still dismiss the tooltip.
  */
 export function Tooltip({
   label,
@@ -134,9 +182,12 @@ export function Tooltip({
   side = "top",
   delayMs = 600,
   interactive = false,
+  showWhen,
+  onEscapeKeyDown,
+  keepOpenOnFocus = false,
 }: TooltipProps) {
   const owner = useContext(SharedTooltipOwnerContext)
-  if (owner && !interactive) {
+  if (owner && !interactive && !showWhen && !onEscapeKeyDown && !keepOpenOnFocus) {
     return (
       <SharedTooltip owner={owner} label={label} side={side} delayMs={delayMs}>
         {children}
@@ -145,7 +196,15 @@ export function Tooltip({
   }
 
   return (
-    <StandaloneTooltip label={label} side={side} delayMs={delayMs} interactive={interactive}>
+    <StandaloneTooltip
+      label={label}
+      side={side}
+      delayMs={delayMs}
+      interactive={interactive}
+      showWhen={showWhen}
+      onEscapeKeyDown={onEscapeKeyDown}
+      keepOpenOnFocus={keepOpenOnFocus}
+    >
       {children}
     </StandaloneTooltip>
   )
