@@ -856,9 +856,7 @@ fn preserves_projected_sections_and_semantic_numbers() {
             "tool_call_part_id": "part:2",
             "output": [{"format": "text", "value": "Synthetic result."}],
         }));
-    body["document"]["native_only"] =
-        json!([{"id": "native:1", "native_type": "synthetic", "reason": "unsupported"}]);
-    body["document"]["usage"] = json!({"summaries": [{"id": "usage:1", "scope": {"kind": "session"}, "tokens": {"total": "42"}}]});
+    body["document"]["usage_evidence"] = json!({"summaries": [{"id": "usage:1", "scope": {"kind": "session"}, "tokens": {"total": "42"}}]});
     body["document"]["coverage"]["limitations"] =
         json!([{"area": "messages", "reason": "synthetic_gap"}]);
     let (origin, server) = serve(http("200 OK", &body.to_string()));
@@ -2708,6 +2706,10 @@ fn evidence_rejects_invalid_range_and_fragment_paths() {
         "",
         "messages/0/parts/0/text",
         "/unrecognized_section/0",
+        "/native_only/0",
+        "/header/native_ids/0",
+        "/artifacts/0",
+        "/usage/summaries",
         "/messages/first/parts/0/text",
         "/messages/0/parts/01/text",
         "/messages/0/parts/0/input/value/bad~2key",

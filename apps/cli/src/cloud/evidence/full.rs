@@ -84,10 +84,10 @@ impl Document {
             }
         }
         for (key, value) in std::mem::take(&mut page.document) {
-            let mut path = format!("/{}", escape(&key));
-            if !super::is_public_pointer(&path) {
+            if !super::is_public_section(&key) {
                 continue;
             }
+            let mut path = format!("/{key}");
             let field = self.fields.entry(key).or_insert(Value::Null);
             merge(field, value, &mut path, &mut starts, &mut self.indices)?;
         }
@@ -131,6 +131,9 @@ impl Document {
         let mut current = self.fields.entry(root).or_insert(Value::Null);
         let mut parent = format!("/{root}");
         while let Some(token) = tokens.next() {
+            if current.is_null() && parent == "/usage_evidence" && array_index(token).is_none() {
+                *current = Value::Object(Map::new());
+            }
             if current.is_null()
                 && (matches!(
                     parent.as_str(),
@@ -138,8 +141,8 @@ impl Document {
                         | "/requests"
                         | "/response_cycles"
                         | "/context"
-                        | "/native_only"
-                        | "/artifacts"
+                        | "/usage_evidence"
+                        | "/usage_evidence/summaries"
                 ) || matches!(
                     parent.split('/').collect::<Vec<_>>().as_slice(),
                     ["", "messages", _, "parts"]

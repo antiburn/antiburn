@@ -540,8 +540,8 @@ omit the rest of the message. Check `target` before quoting it.
 Cloud reads default to `--message-view conversation`. This view keeps user
 and assistant text, tool summaries, recorded events, and attachment markers.
 It leaves out setup text, reasoning, and bulk tool inputs and outputs. Read one
-exact tool part when you need its input or result. For the complete authorized
-public projection, use `--message-view original`:
+exact tool part when you need its input or result. To include setup text,
+reasoning and request details when available, use `--message-view original`:
 
 ```sh
 antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' \
@@ -550,7 +550,7 @@ antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' \
 
 `--full` follows pages up to the CLI output limit. It does not change the
 view. `--full` alone still gives you the conversation. Neither view downloads
-native provider records or attachment files. Cloud must confirm the requested
+native provider records, native header IDs or attachment files. Cloud must confirm the requested
 `message_view` on every read.
 
 Cloud `get` returns one page by default. Use `--evidence` to request

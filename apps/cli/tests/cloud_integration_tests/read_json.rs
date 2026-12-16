@@ -229,7 +229,7 @@ fn browsing_keeps_utf8_offsets_without_dumping_tool_fragments() {
 }
 
 #[test]
-fn exact_tool_output_survives_continuation_without_repeating_the_target() {
+fn exact_tool_output_uses_the_echoed_target_without_message_metadata() {
     let mut page = evidence_page();
     page["document"]["messages"][0]["parts"] =
         json!([{"part_id":"part:1","type":"tool_result","name":"read"}]);
@@ -257,14 +257,15 @@ fn exact_tool_output_survives_continuation_without_repeating_the_target() {
     );
     assert_eq!(result["target"]["part_id"], "part:1");
     page["target"] = result["target"].clone();
-    page["document"]["messages"][0]["parts"] = json!([]);
+    page["document"] = json!({"version":1});
+    page["page"]["ranges"] = json!([]);
     let mut joined = String::new();
     for (chunk, next) in [
         (r#"[{"format":"text","value":"café"#, Some("last")),
         (r#" done"}]"#, None),
     ] {
         page["page"]["fragments"] = json!([{
-            "path":"/messages/0/parts/0/output", "encoding":"json",
+            "path":"/messages/4/parts/9/output", "encoding":"json",
             "offset_bytes":joined.len(), "data":chunk, "complete":next.is_none()
         }]);
         page["page"]["next_cursor"] = json!(next);
@@ -279,6 +280,7 @@ fn exact_tool_output_survives_continuation_without_repeating_the_target() {
                 result["page"]["next_cursor"].as_str().unwrap(),
             ],
         );
+        assert_eq!(result["target"], page["target"]);
         assert_eq!(result["page"]["fragments"], page["page"]["fragments"]);
         joined.push_str(result["page"]["fragments"][0]["data"].as_str().unwrap());
     }

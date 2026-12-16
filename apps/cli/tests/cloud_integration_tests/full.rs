@@ -29,6 +29,10 @@ fn pages() -> (Value, Value) {
 }
 
 fn run(first: Value, last: String) -> Output {
+    run_view(first, last, "conversation")
+}
+
+fn run_view(first: Value, last: String, view: &'static str) -> Output {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
     let server = thread::spawn(move || {
@@ -38,7 +42,7 @@ fn run(first: Value, last: String) -> Output {
                 listener.try_clone().unwrap(),
                 http("200 OK", &first.to_string()),
             ),
-            &format!("{route}&revision={REVISION}&message_view=conversation"),
+            &format!("{route}&revision={REVISION}&message_view={view}"),
         );
         assert_cloud_request(
             serve_on(listener, last),
@@ -52,6 +56,8 @@ fn run(first: Value, last: String) -> Output {
         "cloud",
         "--revision",
         REVISION,
+        "--message-view",
+        view,
         "--full",
     ]);
     server.join().unwrap();
@@ -75,6 +81,36 @@ fn full_joins_overlapping_slices_and_counts_utf8_bytes() {
             ]},
             {"message_id":"message:2","role":"user","parts":[{"part_id":"p3","type":"text","text":"End"}]}
         ])
+    );
+}
+
+#[test]
+fn full_original_joins_usage_evidence_fragments() {
+    let (mut first, mut last) = pages();
+    let prefix = r#"{"id":"usage:1","scope":{"kind":"session"},"tokens":{"total":"4"#;
+    for (page, offset, data, complete) in [
+        (&mut first, 0, prefix, false),
+        (&mut last, prefix.len(), r#"2"}}"#, true),
+    ] {
+        page["message_view"] = json!("original");
+        page["page"]["fragments"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "path":"/usage_evidence/summaries/0","encoding":"json",
+                "offset_bytes":offset,"data":data,"complete":complete
+            }));
+    }
+    let result = read_success(run_view(
+        first,
+        http("200 OK", &last.to_string()),
+        "original",
+    ));
+    assert_eq!(
+        result["document"]["usage_evidence"],
+        json!({"summaries":[
+            {"id":"usage:1","scope":{"kind":"session"},"tokens":{"total":"42"}}
+        ]})
     );
 }
 
@@ -225,5 +261,14 @@ fn continuation_requires_a_matching_part_to_show_tool_data() {
     assert_eq!(result["page"]["fragments"][0]["data_omitted"], true);
     assert!(!result.to_string().contains("private-synthetic-body"));
     page["target"] = json!({"kind":"part","message_id":"message:1","part_id":"part:1"});
+    failed(read(&page), "evidence_unavailable");
+    page["document"] = json!({"version":1});
+    page["page"]["ranges"] = json!([]);
+    let mut other = page["page"]["fragments"][0].clone();
+    other["path"] = json!("/messages/0/parts/2/input");
+    page["page"]["fragments"]
+        .as_array_mut()
+        .unwrap()
+        .push(other);
     failed(read(&page), "evidence_unavailable");
 }

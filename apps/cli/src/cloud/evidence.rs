@@ -168,11 +168,16 @@ pub(crate) async fn get(args: GetArgs, config: &Config) -> Result<String, String
         &args.evidence,
     )
     .await?;
-    let page = if args.evidence.full {
+    let mut page = if args.evidence.full {
         full::read(&client, first, bytes, view).await?
     } else {
         first
     };
+    // A whole header can arrive as a JSON fragment during a full read.
+    page.document.retain(|name, _| is_public_section(name));
+    if let Some(Value::Object(header)) = page.document.get_mut("header") {
+        header.remove("native_ids");
+    }
     if args.json {
         return crate::read_json::evidence(&page, &args.evidence, view);
     }
@@ -295,7 +300,12 @@ impl EvidencePage {
             return Err(wrong_response.into());
         }
         if let Some(message) = message_id
-            && !self.page.matches_target(&self.document, message, part_id)
+            && !self.page.matches_target(
+                &self.document,
+                message,
+                part_id,
+                args.continuation.is_some(),
+            )
         {
             return Err(wrong_response.into());
         }
@@ -455,6 +465,7 @@ impl Page {
         document: &Map<String, Value>,
         message_id: &str,
         part_id: Option<&str>,
+        continuing: bool,
     ) -> bool {
         let Ok(message) = selected_record(document.get("messages")) else {
             return false;
@@ -470,21 +481,33 @@ impl Page {
                         .is_some_and(|parts| parts.iter().all(Value::is_object))
                 });
         };
-        // Matching IDs in the document do not authorize a fragment from
-        // another part. Unranged slices start at zero.
-        let index = message_start.unwrap_or(0);
-        let part_start = self
-            .range_start(&format!("/messages/{index}/parts"))
-            .unwrap_or(0);
+        // A fragment-only continuation can omit both arrays and their ranges.
+        // All fragments must still refer to one message and one part.
+        let mut index = message_start.or((!continuing || message.is_some()).then_some(0));
+        let mut part_index = None;
         for fragment in &self.fragments {
             let mut tokens = fragment.path.split('/').skip(1);
-            if tokens.next() == Some("messages")
-                && (tokens.next().is_some_and(|m| array_index(m) != Some(index))
-                    || (tokens.next() == Some("parts")
-                        && tokens
-                            .next()
-                            .is_some_and(|p| array_index(p) != Some(part_start))))
-            {
+            if tokens.next() != Some("messages") {
+                continue;
+            }
+            let Some(m) = tokens.next().and_then(array_index) else {
+                continue;
+            };
+            if *index.get_or_insert(m) != m {
+                return false;
+            }
+            if tokens.next() != Some("parts") {
+                continue;
+            }
+            let Some(p) = tokens.next().and_then(array_index) else {
+                continue;
+            };
+            let expected = part_index.get_or_insert_with(|| {
+                let start = if continuing && parts.is_none() { p } else { 0 };
+                self.range_start(&format!("/messages/{m}/parts"))
+                    .unwrap_or(start)
+            });
+            if *expected != p {
                 return false;
             }
         }
@@ -589,12 +612,25 @@ fn is_public_pointer(path: &str) -> bool {
                         .next()
                         .is_none_or(|index| array_index(index).is_some()))
         }
-        Some(
-            "version" | "header" | "coverage" | "context" | "requests" | "response_cycles"
-            | "usage" | "billing" | "artifacts" | "native_only",
-        ) => true,
-        _ => false,
+        Some("header") => tokens.next() != Some("native_ids"),
+        Some(section) => is_public_section(section),
+        None => false,
     }
+}
+
+fn is_public_section(name: &str) -> bool {
+    matches!(
+        name,
+        "version"
+            | "header"
+            | "messages"
+            | "coverage"
+            | "context"
+            | "requests"
+            | "response_cycles"
+            | "usage_evidence"
+            | "billing"
+    )
 }
 
 fn array_index(token: &str) -> Option<u32> {
