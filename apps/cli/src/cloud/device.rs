@@ -10,7 +10,6 @@ mod windows;
 
 pub(super) enum ReadScope {
     Sessions,
-    AuthorSearch,
     Members,
 }
 
@@ -108,7 +107,6 @@ pub(super) async fn current(
         stream
             .write_all(match scope {
                 ReadScope::Sessions => b"device-read-session-v1\n",
-                ReadScope::AuthorSearch => b"device-read-authors-v1\n",
                 ReadScope::Members => b"device-read-members-v1\n",
             })
             .await

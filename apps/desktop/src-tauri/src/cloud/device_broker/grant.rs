@@ -15,9 +15,7 @@ type DeviceGrant = (String, String, String);
 impl ReadScope {
     pub(in crate::cloud) fn actions(self) -> &'static [DeviceAction] {
         match self {
-            Self::Sessions | Self::AuthorSearch => {
-                &[DeviceAction::SessionList, DeviceAction::SessionRead]
-            }
+            Self::Sessions => &[DeviceAction::SessionList, DeviceAction::SessionRead],
             Self::Members => &[DeviceAction::MembersRead],
         }
     }
@@ -42,8 +40,6 @@ impl Engine {
         let request = self.access_request()?;
         let session = &request.access.session;
         // The shared grant must already include every action this read scope requires.
-        // `delegated_token` adds the optional `members:read` action only for
-        // `ReadScope::AuthorSearch` when the parent grant allows it.
         // Desktop never requests missing actions automatically.
         if !cli_scope_present(session, scope.actions())
             || session.workspace.kind != WorkspaceKind::Personal
@@ -124,17 +120,11 @@ fn cli_scope_present(session: &auth::Session, required: &[DeviceAction]) -> bool
 fn delegated_token(request: &AccessRequest, scope: ReadScope) -> Result<String, Failure> {
     let config = &request.config;
     let access = request.access.token.as_str();
-    let mut requested: std::collections::BTreeSet<&str> = scope
+    let requested: std::collections::BTreeSet<&str> = scope
         .actions()
         .iter()
         .map(|&action| action.name())
         .collect();
-    // A parent without directory access can still search. Cloud decides whether
-    // the requested author filter applies in the selected workspace.
-    if scope == ReadScope::AuthorSearch && request.access.session.allows(DeviceAction::MembersRead)
-    {
-        requested.insert(DeviceAction::MembersRead.name());
-    }
     let scope_field = requested.iter().copied().collect::<Vec<_>>().join(" ");
     let url = config
         .session

@@ -78,12 +78,11 @@ impl Context {
             command.push(format!("--workspace={workspace}"));
         }
         let filters = &self.args.filters;
-        for (field, value) in filters.selectors().into_iter().chain([
-            ("author_id", filters.author_id.as_deref()),
-            ("author_name", filters.author_name.as_deref()),
-            ("author_email", filters.author_email.as_deref()),
-            ("sort", self.args.page.sort.as_deref()),
-        ]) {
+        for (field, value) in filters
+            .selectors()
+            .into_iter()
+            .chain([("sort", self.args.page.sort.as_deref())])
+        {
             if let Some(value) = value {
                 let flag = match field {
                     "repository" => "--repo".into(),
@@ -147,11 +146,8 @@ mod tests {
                 truncated: true,
                 next_cursor: Some("synthetic-next".into()),
                 previous_cursor: Some("synthetic-previous".into()),
-                total: None,
             },
-            author_filter_applied: None,
-            schema_version: None,
-            index_incomplete: None,
+            index_coverage: None,
             catalog_coverage: None,
             event_coverage: None,
             summary: None,

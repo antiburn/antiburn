@@ -1,4 +1,4 @@
-use super::{AUTHOR_SCOPE, CLI_SCOPE, Engine, token_response};
+use super::{CLI_SCOPE, Engine, token_response};
 use crate::cloud::{
     auth::{
         CAPTURE_AND_SESSION_SCOPE, CAPTURE_SESSION_AND_MEMBERS_SCOPE, Config, Credential,
@@ -141,7 +141,7 @@ async fn cli_search_uses_only_the_requested_child_and_fails_closed_on_bad_echo()
     const PERSONAL: &str = "81000000-0000-4000-8000-000000000001";
     const TEAM: &str = "81000000-0000-4000-8000-000000000002";
     const AUTHOR: &str = "81000000-0000-4000-8000-000000000003";
-    for (parent, directory_allowed, bad_echo) in [
+    for (parent, by_name, bad_echo) in [
         (CAPTURE_SESSION_AND_MEMBERS_SCOPE, true, false),
         (CAPTURE_SESSION_AND_MEMBERS_SCOPE, false, false),
         (CAPTURE_AND_SESSION_SCOPE, true, false),
@@ -170,7 +170,7 @@ async fn cli_search_uses_only_the_requested_child_and_fails_closed_on_bad_echo()
         );
         let response: Value = serde_json::from_slice(&local.stdout).unwrap();
         assert_eq!(response["source"], "local");
-        assert_eq!(response["sessions"][0]["identity"]["session_id"], "needle");
+        assert_eq!(response["items"][0]["identity"]["session_id"], "needle");
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -181,8 +181,6 @@ async fn cli_search_uses_only_the_requested_child_and_fails_closed_on_bad_echo()
         access.session.workspace.id = PERSONAL.into();
         engine.config = Config::parse(&origin, &origin);
         let broker = serve_test_engine(&data, engine);
-        let has_members = parent == CAPTURE_SESSION_AND_MEMBERS_SCOPE;
-        let applied = directory_allowed && has_members;
         let http = std::thread::spawn(move || {
             let mint = |scope: &str, token: &str| {
                 let echo = if bad_echo { "capture:write" } else { scope };
@@ -204,50 +202,23 @@ async fn cli_search_uses_only_the_requested_child_and_fails_closed_on_bad_echo()
             if bad_echo {
                 return;
             }
-            if applied {
-                mint("members:read", "synthetic-members");
-                let page = json!({"items":[{"user_id":AUTHOR,"display_name":"Alex"}],
-                    "page":{"size":100,"next_cursor":null,"previous_cursor":null,"total_count":null}});
-                let members = serve_one(&listener, Some((200, page.to_string())));
-                assert_eq!(
-                    members.line,
-                    format!("POST /v1/workspaces/{TEAM}/members/search HTTP/1.1")
-                );
-                assert_eq!(
-                    members.header("authorization"),
-                    Some("Bearer synthetic-members")
-                );
-            }
-
-            // Only the older search API needs a new token for its author filter.
-            let route = format!("POST /v1/workspaces/{TEAM}/sessions/search HTTP/1.1");
-            let flat = serve_one(
-                &listener,
-                Some((400, json!({"code":"invalid_query"}).to_string())),
-            );
-            assert_eq!(flat.line, route);
-            assert_eq!(
-                flat.header("authorization"),
-                Some("Bearer synthetic-sessions")
-            );
-            assert_eq!(
-                serde_json::from_slice::<Value>(&flat.body).unwrap()["author_id"],
-                AUTHOR
-            );
-            mint(
-                if has_members { AUTHOR_SCOPE } else { CLI_SCOPE },
-                "synthetic-child",
-            );
-            let page = json!({"items":[],"page":{"size":20,"next_cursor":null,"previous_cursor":null,"total_count":null},"author_filter_applied":applied,"rank_version":1});
+            let page = json!({"schema_version":2,"items":[],"page":{"limit":20,"next_cursor":null,"previous_cursor":null}});
             let search = serve_one(&listener, Some((200, page.to_string())));
-            assert_eq!(search.line, route);
+            assert_eq!(
+                search.line,
+                format!("POST /v1/workspaces/{TEAM}/sessions/search HTTP/1.1")
+            );
             assert_eq!(
                 search.header("authorization"),
-                Some("Bearer synthetic-child")
+                Some("Bearer synthetic-sessions")
             );
             let search_body: Value = serde_json::from_slice(&search.body).unwrap();
-            assert_eq!(search_body["page"]["size"], 20);
-            assert_eq!(search_body["filter"]["author"], json!({"id":AUTHOR}));
+            assert_eq!(search_body["limit"], 20);
+            if by_name {
+                assert_eq!(search_body["author_name"], "Alex");
+            } else {
+                assert_eq!(search_body["author_id"], AUTHOR);
+            }
         });
         if bad_echo {
             let result = command(&["search", "needle", "--json"]);
@@ -258,36 +229,22 @@ async fn cli_search_uses_only_the_requested_child_and_fails_closed_on_bad_echo()
                     .unwrap()
                     .contains("temporarily_unavailable")
             );
-        } else if applied {
-            let result = command(&[
-                "search",
-                "--workspace",
-                TEAM,
-                "--author-name",
-                "Alex",
-                "--json",
-            ]);
+        } else {
+            let (flag, value) = if by_name {
+                ("--author-name", "Alex")
+            } else {
+                ("--author-id", AUTHOR)
+            };
+            let result = command(&["search", "--workspace", TEAM, flag, value, "--json"]);
             assert!(
                 result.status.success(),
                 "{}",
                 String::from_utf8_lossy(&result.stderr)
             );
             assert_eq!(
-                serde_json::from_slice::<Value>(&result.stdout).unwrap()["author_filter_applied"],
-                true
+                serde_json::from_slice::<Value>(&result.stdout).unwrap()["items"],
+                json!([])
             );
-        } else {
-            let result = command(&[
-                "search",
-                "--workspace",
-                TEAM,
-                "--author-id",
-                AUTHOR,
-                "--json",
-            ]);
-            assert!(!result.status.success());
-            assert!(result.stdout.is_empty());
-            assert!(String::from_utf8_lossy(&result.stderr).contains("author_filter_unavailable"));
         }
         http.join().unwrap();
         broker.abort();

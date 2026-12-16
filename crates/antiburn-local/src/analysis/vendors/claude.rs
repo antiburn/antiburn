@@ -685,6 +685,17 @@ impl SessionReader for ClaudeSessionReader {
 }
 
 impl ClaudeSessionReader {
+    /// Return the same replay key as the transcript reader. A paged caller
+    /// can check earlier records without retaining their message bodies.
+    pub fn replay_uuid(record: &str) -> Option<u128> {
+        #[derive(Deserialize)]
+        struct Identity {
+            uuid: String,
+        }
+        let identity = serde_json::from_str::<Identity>(record).ok()?;
+        parse_uuid_u128(identity.uuid.trim())
+    }
+
     /// A fresh [`ClaudeStreamState`], serialized. A caller starting the
     /// first resumable pass over a source (no snapshot from a prior pass
     /// exists yet) uses this to build a [`StreamSnapshot`] with

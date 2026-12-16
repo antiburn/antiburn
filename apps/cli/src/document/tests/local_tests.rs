@@ -1,6 +1,268 @@
-use std::fs;
+use std::{
+    fs,
+    io::{BufWriter, Seek, SeekFrom, Write},
+    path::Path,
+};
 
-use super::read_snapshot;
+use super::{LocalSource, MessageView, SessionIdentity, read_local, read_snapshot};
+
+fn claude(path: &Path) -> LocalSource {
+    LocalSource {
+        identity: SessionIdentity {
+            environment_key: "native".into(),
+            agent: "claude-code".into(),
+            session_id: "synthetic".into(),
+        },
+        kind: "file".into(),
+        label: path.to_str().unwrap().into(),
+        format: Some(r#""claude_jsonl""#.into()),
+        title: None,
+        database: None,
+    }
+}
+
+fn write_messages(path: &Path, count: usize, padding: usize) {
+    let mut file = BufWriter::new(fs::File::create(path).unwrap());
+    let text = "a".repeat(padding);
+    for index in 0..count {
+        writeln!(file, r#"{{"type":"user","sessionId":"synthetic","uuid":"item-{index}","message":{{"role":"user","content":"{index}:{text}"}}}}"#).unwrap();
+    }
+    file.flush().unwrap();
+}
+
+#[test]
+fn pages_151_mb_in_source_order_with_stable_ids() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("synthetic.jsonl");
+    write_messages(&path, 604, 250_000);
+    assert!((151_000_000..152_000_000).contains(&path.metadata().unwrap().len()));
+    let mut cursor = None;
+    let mut index = 0;
+    loop {
+        let response = read_local(
+            claude(&path),
+            MessageView::Conversation,
+            cursor.as_deref(),
+            false,
+        )
+        .unwrap();
+        let page = response.page.unwrap();
+        assert_eq!(page.kind, "segment");
+        assert_eq!(
+            serde_json::to_value(&page).unwrap()["ranges"][0]["start"],
+            index
+        );
+        assert!((1..=5).contains(&response.document.messages.len()));
+        for message in response.document.messages {
+            assert_eq!(message.id, format!("message:{index}"));
+            assert_eq!(message.parts[0].id, format!("message:{index}:0"));
+            let text = message.parts[0].text.as_deref().unwrap();
+            assert!(text.starts_with(&format!("{index}:")));
+            assert_eq!(text.split_once(':').unwrap().1.len(), 250_000);
+            index += 1;
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(index, 604);
+    let error = read_local(claude(&path), MessageView::Conversation, None, true)
+        .err()
+        .unwrap();
+    assert!(error.contains("without --full"));
+}
+
+#[test]
+fn continuation_rejects_wrong_session_view_tampering_and_file_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("synthetic.jsonl");
+    write_messages(&path, 300, 4);
+    let cursor = read_local(claude(&path), MessageView::Conversation, None, false)
+        .unwrap()
+        .page
+        .unwrap()
+        .next_cursor
+        .unwrap();
+    assert!(!cursor.contains("synthetic"));
+    let reject = |source, view, token: &str| {
+        let error = read_local(source, view, Some(token), false).err().unwrap();
+        assert!(error.starts_with("source_changed:"));
+        assert!(error.contains("restart get without --continuation"));
+    };
+    let mut other = claude(&path);
+    other.identity.session_id = "other".into();
+    reject(other, MessageView::Conversation, &cursor);
+    reject(claude(&path), MessageView::Original, &cursor);
+    reject(
+        claude(&path),
+        MessageView::Conversation,
+        &format!("{cursor}a"),
+    );
+    reject(claude(&path), MessageView::Conversation, "invalid");
+    let modified = path.metadata().unwrap().modified().unwrap();
+    {
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::End(-6)).unwrap();
+        file.write_all(b"b").unwrap();
+        file.set_modified(modified).unwrap();
+    }
+    assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+    reject(claude(&path), MessageView::Conversation, &cursor);
+    let replacement = directory.path().join("replacement.jsonl");
+    write_messages(&replacement, 300, 4);
+    fs::rename(&replacement, &path).unwrap();
+    reject(claude(&path), MessageView::Conversation, &cursor);
+    write_messages(&path, 301, 4);
+    reject(claude(&path), MessageView::Conversation, &cursor);
+}
+
+#[test]
+fn oversized_record_preserves_the_following_message_and_coverage() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("synthetic.jsonl");
+    let mut file = fs::File::create(&path).unwrap();
+    let block = "x".repeat(1024 * 1024);
+    for _ in 0..25 {
+        file.write_all(block.as_bytes()).unwrap();
+    }
+    writeln!(
+        file,
+        r#"{{"type":"user","message":{{"content":"invalid suffix"}}}}"#
+    )
+    .unwrap();
+    drop(file);
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    write!(
+        file,
+        r#"{{"type":"user","message":{{"role":"user","content":"after"}}}}"#
+    )
+    .unwrap();
+    let first = read_local(claude(&path), MessageView::Conversation, None, false).unwrap();
+    assert!(first.document.messages.is_empty());
+    assert_eq!(first.document.coverage.source.label(), "partial");
+    let mut cursor = first.page.unwrap().next_cursor;
+    let mut messages = Vec::new();
+    let mut pages = 1;
+    while let Some(token) = cursor {
+        let next = read_local(
+            claude(&path),
+            MessageView::Conversation,
+            Some(&token),
+            false,
+        )
+        .unwrap();
+        messages.extend(next.document.messages);
+        cursor = next.page.unwrap().next_cursor;
+        pages += 1;
+        assert!(pages <= 5);
+    }
+    assert!(pages >= 4);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].parts[0].text.as_deref(), Some("after"));
+}
+
+#[test]
+fn replayed_claude_uuids_do_not_advance_message_ids_across_batches() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("synthetic.jsonl");
+    let mut file = BufWriter::new(fs::File::create(&path).unwrap());
+    for i in (0..256).chain([255, 0, 256]) {
+        writeln!(file, r#"{{"type":"user","sessionId":"synthetic","uuid":"d340bbc0-7e56-4bb9-aa1a-{i:012x}","message":{{"role":"user","content":"question {i}"}}}}"#).unwrap();
+    }
+    drop(file);
+    let first = read_local(claude(&path), MessageView::Conversation, None, false).unwrap();
+    assert_eq!(first.document.messages.len(), 256);
+    let cursor = first.page.unwrap().next_cursor.unwrap();
+    let last = read_local(
+        claude(&path),
+        MessageView::Conversation,
+        Some(&cursor),
+        false,
+    )
+    .unwrap();
+    assert_eq!(last.document.messages.len(), 1);
+    assert_eq!(last.document.messages[0].id, "message:256");
+    assert_eq!(
+        last.document.messages[0].parts[0].text.as_deref(),
+        Some("question 256")
+    );
+    let full = read_local(claude(&path), MessageView::Conversation, None, true).unwrap();
+    assert_eq!(full.document.messages.len(), 257);
+    assert_eq!(full.document.messages[256].id, "message:256");
+    assert_eq!(
+        full.document.messages[256].parts[0].text.as_deref(),
+        Some("question 256")
+    );
+}
+
+#[test]
+fn prefix_check_resumes_without_losing_an_earlier_replay_match() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("synthetic.jsonl");
+    let mut file = fs::File::create(&path).unwrap();
+    let first = r#"{"type":"user","uuid":"2d84fbf8-8852-4282-842f-cad88ae98c23","message":{"role":"user","content":"first"}}"#;
+    writeln!(file, "{first}").unwrap();
+    file.seek(SeekFrom::Current(24 * 1024 * 1024 + 32)).unwrap();
+    writeln!(file, "\n{first}").unwrap();
+    writeln!(file, r#"{{"type":"user","uuid":"7188538d-fdb2-47fc-83ac-127bd17aa86c","message":{{"role":"user","content":"last"}}}}"#).unwrap();
+    drop(file);
+    let mut cursor = None;
+    let mut messages = Vec::new();
+    for page in 0..5 {
+        let response = read_local(
+            claude(&path),
+            MessageView::Original,
+            cursor.as_deref(),
+            false,
+        )
+        .unwrap();
+        cursor = response.page.unwrap().next_cursor;
+        if page < 4 {
+            assert!(cursor.is_some());
+        }
+        messages.extend(response.document.messages);
+    }
+    assert!(cursor.is_none());
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].parts[0].text.as_deref(), Some("first"));
+    assert_eq!(messages[1].parts[0].text.as_deref(), Some("last"));
+    assert_eq!(messages[1].id, "message:1");
+}
+
+#[test]
+fn small_page_matches_full_and_preserves_part_ids_across_views() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("synthetic.jsonl");
+    fs::write(&path, r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"reply"}]}}"#).unwrap();
+    for view in [MessageView::Conversation, MessageView::Original] {
+        let page = read_local(claude(&path), view, None, false).unwrap();
+        let full = read_local(claude(&path), view, None, true).unwrap();
+        assert_eq!(page.message_view, Some(view));
+        assert!(page.page.as_ref().unwrap().next_cursor.is_none());
+        assert_eq!(
+            page.document.messages[0].parts.last().unwrap().id,
+            "message:0:1"
+        );
+        let json = crate::read_json::document(&page).unwrap();
+        assert_eq!(json, crate::read_json::document(&full).unwrap());
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert!(value.get("schema_version").is_none());
+        assert_eq!(value["source"], "local");
+        assert_eq!(value["environment_key"], "native");
+        assert_eq!(value["session_id"], "synthetic");
+        assert_eq!(value["message_view"], serde_json::to_value(view).unwrap());
+        let message = &value["document"]["messages"][0];
+        assert_eq!(message["message_id"], "message:0");
+        let parts = message["parts"].as_array().unwrap();
+        assert_eq!(parts.last().unwrap()["part_id"], "message:0:1");
+        assert_eq!(parts.last().unwrap()["text"], "reply");
+        assert_eq!(
+            value.to_string().contains("private"),
+            view == MessageView::Original
+        );
+    }
+}
 
 #[test]
 fn read_snapshot_accepts_regular_file() {

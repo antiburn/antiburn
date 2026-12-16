@@ -9,7 +9,7 @@ fn only_adjacent_successful_results_with_call_ids_share_a_summary() {
     let mut page = evidence_page();
     let result = |id: u8, status: &str| {
         json!({
-            "id":format!("p{id}"),"name":"read","type":"tool_result",
+            "part_id":format!("p{id}"),"name":"read","type":"tool_result",
             "tool_call_part_id":format!("call{id}"),"outcome":{"status":status},
             "output":[{"format":"text","value":format!("result {id}")}]
         })
@@ -19,7 +19,7 @@ fn only_adjacent_successful_results_with_call_ids_share_a_summary() {
         .as_object_mut()
         .unwrap()
         .remove("tool_call_part_id");
-    page["content"]["document"]["messages"][0]["parts"] = json!([
+    page["document"]["messages"][0]["parts"] = json!([
         result(1, "succeeded"),
         result(2, "succeeded"),
         result(3, "failed"),
@@ -40,17 +40,17 @@ fn only_adjacent_successful_results_with_call_ids_share_a_summary() {
     assert!(parts[0].get("output").is_none());
     assert_eq!(
         parts[0]["additional_results"][0],
-        json!({"id":"p2","tool_call_part_id":"call2"})
+        json!({"part_id":"p2","tool_call_part_id":"call2"})
     );
     assert_eq!(parts[1]["outcome"]["status"], "failed");
-    assert_eq!(parts[2]["id"], "p4");
-    assert_eq!(parts[3]["id"], "p5");
+    assert_eq!(parts[2]["part_id"], "p4");
+    assert_eq!(parts[3]["part_id"], "p5");
 }
 
 #[test]
 fn repeated_continuation_stops_the_read() {
     let mut page = evidence_page();
-    page["continuation"] = json!("same");
+    page["page"]["next_cursor"] = json!("same");
     let (origin, server) = serve(http("200 OK", &page.to_string()));
     assert_private_error(
         Fixture::new(&origin).run(&[
@@ -74,10 +74,9 @@ fn search_keeps_separate_text_and_event_targets_and_one_cursor() {
     hit["execution_origin"] = json!("hosted");
     hit["match"] =
         json!({"field":"text","target":{"kind":"part","message_id":"m1","part_id":"p1"}});
-    hit["matched_event"] =
-        json!({"message_id":"m2","part_id":"p2","tool":"bash","outcome":"failed"});
+    hit["matched_event"] = json!({"event_id":"example-event","message_id":"m2","part_id":"p2","tool":"bash","outcome":"failed"});
     let mut reply = search_page(vec![hit], 20, Some("next"));
-    reply["event_coverage"] = json!({"missing_index":false,"legacy_index":false,"missing_event_time":true,"unknown_outcome":false});
+    reply["event_coverage"] = json!({"missing_index":false,"outdated_index":false,"missing_event_time":true,"unknown_outcome":false});
     let result = expect_search(
         &listener,
         &fixture,
@@ -96,7 +95,7 @@ fn search_keeps_separate_text_and_event_targets_and_one_cursor() {
     assert_eq!(result["page"]["next_cursor"], "next");
     assert!(result.get("next_cursor").is_none());
     assert_eq!(result["event_coverage"]["missing_event_time"], true);
-    let row = &result["sessions"][0];
+    let row = &result["items"][0];
     assert_eq!(row["execution_origin"], "hosted");
     assert_eq!(row["match"]["target"]["part_id"], "p1");
     assert_eq!(row["matched_event"]["part_id"], "p2");
@@ -121,7 +120,7 @@ fn mixed_search_keeps_both_identities_and_source_coverage() {
             None,
         ),
     );
-    let pair = &result["sessions"][0];
+    let pair = &result["items"][0];
     assert_eq!(pair["cloud"]["workspace_id"], WORKSPACE);
     assert_eq!(pair["local"]["identity"]["session_id"], "sample-one");
     assert_eq!(result["sources"]["cloud"]["truncated"], false);
@@ -132,17 +131,17 @@ fn mixed_search_keeps_both_identities_and_source_coverage() {
 fn only_an_exact_part_read_includes_tool_output_in_the_conversation() {
     let mut page = evidence_page();
     let part = json!({
-        "id":"part:1","type":"tool_result","name":"bash",
+        "part_id":"part:1","type":"tool_result","name":"bash",
         "outcome":{"status":"failed","exit_code":"1"},
         "output":[{"format":"text","value":"synthetic failure details"}]
     });
-    page["content"]["document"]["messages"][0]["parts"] = json!([part]);
+    page["document"]["messages"][0]["parts"] = json!([part]);
     let mut args = vec![
         "get",
         SESSION,
         "--source",
         "cloud",
-        "--matched-revision",
+        "--revision",
         REVISION,
         "--message-id",
         "message:1",
@@ -167,17 +166,17 @@ fn only_an_exact_part_read_includes_tool_output_in_the_conversation() {
 #[test]
 fn sparse_part_restores_only_the_validated_citation() {
     let mut page = evidence_page();
-    page["content"]["document"]["messages"] = json!([
-        {"parts":[{"id":"part:1","type":"text","text":"Evidence"}]}
+    page["document"]["messages"] = json!([
+        {"parts":[{"part_id":"part:1","type":"text","text":"Evidence"}]}
     ]);
-    page["content"]["ranges"] =
+    page["page"]["ranges"] =
         json!([{"path":"/messages","start":4},{"path":"/messages/4/parts","start":8}]);
     let args = [
         "get",
         SESSION,
         "--source",
         "cloud",
-        "--matched-revision",
+        "--revision",
         REVISION,
         "--message-id",
         "message:1",
@@ -188,12 +187,12 @@ fn sparse_part_restores_only_the_validated_citation() {
     let result = read_success(Fixture::new(&origin).run(&args));
     server.join().unwrap();
     assert_eq!(result["target"]["message_id"], "message:1");
-    assert_eq!(result["ranges"], page["content"]["ranges"]);
+    assert_eq!(result["page"]["ranges"], page["page"]["ranges"]);
     let message = &result["document"]["messages"][0];
-    assert_eq!(message["id"], "message:1");
+    assert_eq!(message["message_id"], "message:1");
     assert!(message.get("role").is_none());
     assert_eq!(message["parts"][0]["text"], "Evidence");
-    page["content"]["document"]["messages"][0]["id"] = json!("other");
+    page["document"]["messages"][0]["message_id"] = json!("other");
     let (origin, server) = serve(http("200 OK", &page.to_string()));
     assert_private_error(Fixture::new(&origin).run(&args), "does not match");
     server.join().unwrap();
@@ -202,16 +201,16 @@ fn sparse_part_restores_only_the_validated_citation() {
 #[test]
 fn browsing_keeps_utf8_offsets_without_dumping_tool_fragments() {
     let mut page = evidence_page();
-    page["content"]["document"]["messages"] = json!([{
-        "id":"m1","role":"assistant","recorded_at":"2026-01-01T00:00:00Z",
-        "parts":[{"id":"p1","type":"text"}]
+    page["document"]["messages"] = json!([{
+        "message_id":"m1","role":"assistant","recorded_at":"2026-01-01T00:00:00Z",
+        "parts":[{"part_id":"p1","type":"text"}]
     }]);
-    page["content"]["ranges"] = json!([{"path":"/messages/0/parts","start":1}]);
-    page["content"]["fragments"] = json!([
+    page["page"]["ranges"] = json!([{"path":"/messages/0/parts","start":1}]);
+    page["page"]["fragments"] = json!([
         {"path":"/messages/0/parts/1/text","encoding":"utf8","offset_bytes":4,"data":"café","complete":false},
         {"path":"/messages/0/parts/2/output","encoding":"json","offset_bytes":0,"data":"payload","complete":false}
     ]);
-    page["continuation"] = json!("next");
+    page["page"]["next_cursor"] = json!("next");
     let (origin, server) = serve(http("200 OK", &page.to_string()));
     let result = read_success(Fixture::new(&origin).run(&[
         "get",
@@ -221,23 +220,20 @@ fn browsing_keeps_utf8_offsets_without_dumping_tool_fragments() {
         "--evidence",
     ]));
     server.join().unwrap();
-    assert_eq!(result["continuation"], "next");
-    assert_eq!(
-        result["document"]["messages"],
-        page["content"]["document"]["messages"]
-    );
+    assert_eq!(result["page"]["next_cursor"], "next");
+    assert_eq!(result["document"]["messages"], page["document"]["messages"]);
     assert!(result["document"].get("notice").is_none());
-    assert_eq!(result["fragments"][0], page["content"]["fragments"][0]);
-    assert_eq!(result["fragments"][1]["data_omitted"], true);
+    assert_eq!(result["page"]["fragments"][0], page["page"]["fragments"][0]);
+    assert_eq!(result["page"]["fragments"][1]["data_omitted"], true);
     assert!(!result.to_string().contains("payload"));
 }
 
 #[test]
 fn exact_tool_output_survives_continuation_without_repeating_the_target() {
     let mut page = evidence_page();
-    page["content"]["document"]["messages"][0]["parts"] =
-        json!([{"id":"part:1","type":"tool_result","name":"read"}]);
-    page["continuation"] = json!("first");
+    page["document"]["messages"][0]["parts"] =
+        json!([{"part_id":"part:1","type":"tool_result","name":"read"}]);
+    page["page"]["next_cursor"] = json!("first");
     let read = |page: &serde_json::Value, args: &[&str]| {
         let (origin, server) = serve(http("200 OK", &page.to_string()));
         let result = read_success(Fixture::new(&origin).run(args));
@@ -251,7 +247,7 @@ fn exact_tool_output_survives_continuation_without_repeating_the_target() {
             SESSION,
             "--source",
             "cloud",
-            "--matched-revision",
+            "--revision",
             REVISION,
             "--message-id",
             "message:1",
@@ -260,17 +256,18 @@ fn exact_tool_output_survives_continuation_without_repeating_the_target() {
         ],
     );
     assert_eq!(result["target"]["part_id"], "part:1");
-    page["content"]["document"]["messages"][0]["parts"] = json!([]);
+    page["target"] = result["target"].clone();
+    page["document"]["messages"][0]["parts"] = json!([]);
     let mut joined = String::new();
     for (chunk, next) in [
         (r#"[{"format":"text","value":"café"#, Some("last")),
         (r#" done"}]"#, None),
     ] {
-        page["content"]["fragments"] = json!([{
+        page["page"]["fragments"] = json!([{
             "path":"/messages/0/parts/0/output", "encoding":"json",
             "offset_bytes":joined.len(), "data":chunk, "complete":next.is_none()
         }]);
-        page["continuation"] = json!(next);
+        page["page"]["next_cursor"] = json!(next);
         result = read(
             &page,
             &[
@@ -279,11 +276,11 @@ fn exact_tool_output_survives_continuation_without_repeating_the_target() {
                 "--source",
                 "cloud",
                 "--continuation",
-                result["continuation"].as_str().unwrap(),
+                result["page"]["next_cursor"].as_str().unwrap(),
             ],
         );
-        assert_eq!(result["fragments"], page["content"]["fragments"]);
-        joined.push_str(result["fragments"][0]["data"].as_str().unwrap());
+        assert_eq!(result["page"]["fragments"], page["page"]["fragments"]);
+        joined.push_str(result["page"]["fragments"][0]["data"].as_str().unwrap());
     }
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&joined).unwrap()[0]["value"],
@@ -294,11 +291,11 @@ fn exact_tool_output_survives_continuation_without_repeating_the_target() {
 #[test]
 fn fragments_require_a_speaker_and_a_typed_part_on_this_page() {
     let mut page = evidence_page();
-    page["content"]["document"]["messages"] = json!([
+    page["document"]["messages"] = json!([
         {"parts":[{"type":"text"}]},
         {"role":"user","parts":[{},{"type":"refusal"}]}
     ]);
-    page["content"]["fragments"] = [(0, 0), (1, 0), (1, 2), (2, 0), (1, 1)]
+    page["page"]["fragments"] = [(0, 0), (1, 0), (1, 2), (2, 0), (1, 1)]
         .into_iter()
         .map(|(m, p)| {
             json!({
@@ -316,7 +313,7 @@ fn fragments_require_a_speaker_and_a_typed_part_on_this_page() {
         "--evidence",
     ]));
     server.join().unwrap();
-    let fragments = result["fragments"].as_array().unwrap();
+    let fragments = result["page"]["fragments"].as_array().unwrap();
     for fragment in &fragments[..4] {
         assert_eq!(fragment["data_omitted"], true);
         assert!(fragment.get("data").is_none());
@@ -328,7 +325,7 @@ fn fragments_require_a_speaker_and_a_typed_part_on_this_page() {
 #[test]
 fn explicit_null_role_is_not_a_sparse_speaker() {
     let mut page = evidence_page();
-    page["content"]["document"]["messages"] = json!([
+    page["document"]["messages"] = json!([
         {"role":null,"parts":[{"type":"text","text":"Unclassified text"}]},
         {"role":"assistant","parts":[{"type":"text","text":"Visible answer"}]}
     ]);
@@ -352,13 +349,13 @@ fn text_reads_filter_setup_by_view_and_suggest_only_missing_options() {
         .as_array_mut()
         .unwrap()
         .push(json!({
-            "id":"setup","role":"developer","parts":[
-                {"id":"p1","type":"text","content_state":"complete","text":"Setup instructions"},
-                {"id":"p2","type":"thinking","content_state":"complete","text":"Hidden reasoning"}
+            "message_id":"setup","role":"developer","parts":[
+                {"part_id":"p1","type":"text","content_state":"complete","text":"Setup instructions"},
+                {"part_id":"p2","type":"thinking","content_state":"complete","text":"Hidden reasoning"}
             ]
         }));
     let mut page = evidence_page();
-    page["content"]["document"] = full["document"].clone();
+    page["document"] = full["document"].clone();
     for (flag, mut reply) in [("--full", full), ("--evidence", page)] {
         for view in ["conversation", "original"] {
             reply["message_view"] = json!(view);
@@ -393,8 +390,8 @@ fn text_reads_filter_setup_by_view_and_suggest_only_missing_options() {
 #[test]
 fn text_read_explains_why_an_untyped_part_is_missing() {
     let mut page = evidence_page();
-    page["content"]["document"]["messages"][0]["parts"] =
-        json!([{"id":"part:1","text":"unclassified content"}]);
+    page["document"]["messages"][0]["parts"] =
+        json!([{"part_id":"part:1","text":"unclassified content"}]);
     let (origin, server) = serve(http("200 OK", &page.to_string()));
     let fixture = Fixture::new(&origin);
     let output = fixture.run_connected(fixture.command().args([
@@ -415,8 +412,8 @@ fn text_read_explains_why_an_untyped_part_is_missing() {
 #[test]
 fn sparse_fragments_follow_the_speaker_and_part_at_the_original_offsets() {
     let mut page = evidence_page();
-    let content = &mut page["content"];
-    content["ranges"] = json!([
+    let content = &mut page;
+    content["page"]["ranges"] = json!([
         {"path":"/messages","start":4},
         {"path":"/messages/4/parts","start":8}
     ]);
@@ -425,7 +422,7 @@ fn sparse_fragments_follow_the_speaker_and_part_at_the_original_offsets() {
         {"role":"system","parts":[{"type":"text"}]}
     ]);
     let fragment = |path: &str, data: &str| json!({"path":path,"encoding":"utf8","offset_bytes":0,"data":data,"complete":true});
-    content["fragments"] = json!([
+    content["page"]["fragments"] = json!([
         fragment("/messages/4/parts/8/text", "hidden reasoning"),
         fragment("/messages/4/parts/9/text", "visible answer"),
         fragment("/messages/5/parts/0/text", "hidden setup")
@@ -439,23 +436,23 @@ fn sparse_fragments_follow_the_speaker_and_part_at_the_original_offsets() {
         "--evidence",
     ]));
     server.join().unwrap();
-    assert_eq!(result["fragments"][0]["data_omitted"], true);
-    assert_eq!(result["fragments"][1]["data"], "visible answer");
-    assert_eq!(result["fragments"][2]["data_omitted"], true);
+    assert_eq!(result["page"]["fragments"][0]["data_omitted"], true);
+    assert_eq!(result["page"]["fragments"][1]["data"], "visible answer");
+    assert_eq!(result["page"]["fragments"][2]["data_omitted"], true);
     assert!(!result.to_string().contains("hidden"));
 }
 
 #[test]
 fn empty_page_explains_the_message_gap_and_how_to_continue() {
     let mut page = evidence_page();
-    page["content"]["document"] = json!({
-        "messages":[],
+    page["document"] = json!({
+        "version":1,"messages":[],
         "coverage":{"limitations":[
             {"area":"billing","reason":"unknown_rate"},
             {"area":"messages","reason":"missing_history"}
         ]}
     });
-    page["continuation"] = json!("next");
+    page["page"]["next_cursor"] = json!("next");
     let (origin, server) = serve(http("200 OK", &page.to_string()));
     let result = read_success(Fixture::new(&origin).run(&[
         "get",
@@ -481,15 +478,15 @@ fn full_and_paged_reads_keep_failed_actions_and_group_gaps() {
             {"area":"messages","reason":"missing","note":"gap","start":"c","end":"d"},
             {"area":"messages","reason":"missing","note":"other","start":"c","end":"d"}]);
     doc["messages"][0]["parts"].as_array_mut().unwrap().extend([
-        json!({"type":"thinking","id":"hidden","content_state":"complete","text":"omit"}),
-        json!({"type":"tool_result","content_state":"complete","id":"p3","name":"bash","tool_call_part_id":"p2",
+        json!({"type":"thinking","part_id":"hidden","content_state":"complete","text":"omit"}),
+        json!({"type":"tool_result","content_state":"complete","part_id":"p3","name":"bash","tool_call_part_id":"p2",
             "outcome":{"status":"failed","exit_code":"1"},"output":[{"format":"text","value":"omit"}]}),
-        json!({"type":"skill_use","id":"p4","content_state":"complete","name":"review","status":"loaded","text":"omit"}),
-        json!({"type":"structured","id":"p5","content_state":"complete","semantic_type":"antiburn.codex_event",
+        json!({"type":"skill_use","part_id":"p4","content_state":"complete","name":"review","status":"loaded","text":"omit"}),
+        json!({"type":"structured","part_id":"p5","content_state":"complete","semantic_type":"antiburn.codex_event",
             "value":{"format":"json","value":{"code":"rate_limit","status":"failed","detail":"omit"}}})
     ]);
     let mut page = evidence_page();
-    page["content"]["document"] = doc.clone();
+    page["document"] = doc.clone();
     for (flag, reply) in [("--full", full), ("--evidence", page)] {
         let args = ["get", SESSION, "--source", "cloud", flag];
         let (origin, server) = serve(http("200 OK", &reply.to_string()));
@@ -508,9 +505,9 @@ fn full_and_paged_reads_keep_failed_actions_and_group_gaps() {
         assert_eq!(parts[0]["text"], "Decision");
         assert_eq!(parts[1]["tool_call_part_id"], "p2");
         assert_eq!(parts[1]["outcome"]["exit_code"], "1");
-        assert_eq!(parts[2]["id"], "p4");
+        assert_eq!(parts[2]["part_id"], "p4");
         assert_eq!(parts[2]["status"], "loaded");
-        assert_eq!(parts[3]["id"], "p5");
+        assert_eq!(parts[3]["part_id"], "p5");
         assert_eq!(parts[3]["code"], "rate_limit");
         assert_eq!(parts[3]["status"], "failed");
         assert!(!doc.to_string().contains("omit"));

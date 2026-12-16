@@ -277,15 +277,15 @@ fn member_lookup_requires_the_parent_action_and_mints_only_member_read() {
 
 #[test]
 #[cfg(debug_assertions)]
-fn author_search_delegates_member_read_only_when_the_parent_allows_it() {
+fn session_reads_never_request_member_access() {
     use crate::cloud::http_tests::server;
 
-    let token = "synthetic-author-search-child";
+    let token = "synthetic-session-child";
     for (parent, requested, echoed, expected) in [
         (
             CAPTURE_SESSION_AND_MEMBERS_SCOPE,
-            AUTHOR_SCOPE,
-            AUTHOR_SCOPE,
+            CLI_SCOPE,
+            CLI_SCOPE,
             Ok(token.to_owned()),
         ),
         (CLI_SCOPE, CLI_SCOPE, CLI_SCOPE, Ok(token.to_owned())),
@@ -304,7 +304,7 @@ fn author_search_delegates_member_read_only_when_the_parent_allows_it() {
 
         assert_eq!(
             engine
-                .cli_device_session(ReadScope::AuthorSearch, &|| true)
+                .cli_device_session(ReadScope::Sessions, &|| true)
                 .map(|(_, token, _)| token),
             expected
         );

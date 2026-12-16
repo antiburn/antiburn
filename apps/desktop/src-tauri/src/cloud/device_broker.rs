@@ -17,7 +17,6 @@ use socket::{BrokerReply, DeviceSession};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReadScope {
     Sessions,
-    AuthorSearch,
     Members,
 }
 
