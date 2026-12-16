@@ -12,6 +12,69 @@ fn read(args: &[&str], page: &Value) -> Output {
     output
 }
 
+fn query_text(command: &str, args: &[&str], page: &Value) -> String {
+    let (origin, server) = serve(http("200 OK", &page.to_string()));
+    let fixture = Fixture::new(&origin);
+    let output = fixture.run_connected(
+        fixture
+            .command()
+            .args([command, "--workspace", WORKSPACE])
+            .args(args),
+    );
+    server.join().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn empty_results_report_event_gaps_without_a_summary() {
+    let mut page = search_page(vec![], 20, None);
+    let args = [
+        "--tool",
+        "example",
+        "--outcome",
+        "failed",
+        "--event-from",
+        "2026-01-01T00:00:00Z",
+    ];
+    for missing_time in [true, false] {
+        page["event_coverage"] = json!({
+            "missing_index":false, "outdated_index":false,
+            "missing_event_time":missing_time, "unknown_outcome":!missing_time
+        });
+        for command in ["list", "search"] {
+            let text = query_text(command, &args, &page);
+            assert_eq!(text.contains("missing event times"), missing_time);
+            assert_eq!(text.contains("unknown outcomes"), !missing_time);
+        }
+    }
+}
+
+#[test]
+fn session_usage_coverage_survives_a_server_group_limit() {
+    let mut page = search_page(vec![item(SESSION, "Example", None)], 20, None);
+    page["event_coverage"] = json!({
+        "missing_index":false, "outdated_index":false,
+        "missing_event_time":false, "unknown_outcome":false
+    });
+    page["summary"] = json!({
+        "status":"available", "matched_sessions":"6", "distinct_authors":"1",
+        "sessions_missing_index":"0",
+        "token_usage":{
+            "total_tokens":"12", "tokens_by_source":{"session":"12"},
+            "sessions_by_coverage":{"complete":"1","partial":"2","unknown":"3"}
+        },
+        "events":{"status":"limit_exceeded","limit":100}
+    });
+    for command in ["list", "search"] {
+        let text = query_text(command, &["--tool", "example", "--summary"], &page);
+        assert!(text.contains("Sessions with partial usage: 2."));
+        assert!(text.contains("Sessions with unknown usage: 3."));
+        assert!(text.contains("Event totals unavailable"));
+        assert!(!text.contains("100 events"));
+    }
+}
+
 #[test]
 fn only_the_selected_measurement_keeps_an_explicit_unknown() {
     for (sort, selected, omitted) in [

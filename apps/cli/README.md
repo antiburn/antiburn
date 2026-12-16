@@ -508,14 +508,14 @@ paging. Read the summary once, even when you fetch several pages.
 - For event queries, `summary.events.matched_events` counts attempts or
   occurrences. A call and its linked result count once. A retry counts again.
   Use `events_by_outcome` to separate unknown results from known outcomes.
-  `events_by_mcp_server` counts calls by server. A null `mcp_server` means
+  `events_by_mcp_server` counts MCP calls by server. A null `mcp_server` means
   the record does not identify a server. Check `matched_event.skill` and
   `matched_event.mcp_server` for the specific match.
 - Check `summary.status` and `summary.events.status` separately. `available`
   means Cloud computed the result. It does not guarantee complete evidence.
   Event totals can still be available when the session count exceeds its
   limit. On `limit_exceeded`, narrow the query. The limits are 10,000
-  sessions and 100,000 events.
+  sessions, 100,000 events and 100 server groups.
 - `index_coverage` reports whether eligible sessions have a current search
   index. Check `event_coverage` for missing or outdated indexes, missing
   event times, and unknown outcomes. An empty search with gaps cannot rule

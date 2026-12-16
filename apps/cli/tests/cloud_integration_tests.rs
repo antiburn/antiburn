@@ -2620,7 +2620,14 @@ fn tool_search_returns_a_target_for_a_revision_pinned_evidence_read() {
     assert_eq!(hit["matched_event"], event);
     let mut reply = evidence_page();
     reply["page"]["next_cursor"] = Value::Null;
-    reply["summary"] = json!({"token_usage":{"source":"session","total_tokens":"0","coverage":"complete"},"source_key":"private-synthetic-body"});
+    reply["summary"] = json!({
+        "token_usage":{"source":"session","total_tokens":"0","coverage":"complete",
+            "input_tokens":"0","output_tokens":"0","uncached_input_tokens":"0",
+            "cache_read_tokens":"0","cache_write_tokens":"0","reasoning_tokens":"0"},
+        "cost_estimate":{"estimated_api_cost_usd":"0","coverage":"complete",
+            "rate_coverage":"complete","cost_by_usage_source_usd":{"session_remainder":"0"}},
+        "source_key":"private-synthetic-body"
+    });
     reply["document"]["messages"][0]["turn_id"] = json!("turn:1");
     reply["document"]["messages"][0]["parts"][0]["input"] =
         json!({"format":"json_text","value":"{\"arg\":1,\"arg\":2}","validity":"valid"});
@@ -2651,6 +2658,14 @@ fn tool_search_returns_a_target_for_a_revision_pinned_evidence_read() {
     assert_eq!(evidence["page"]["ranges"], reply["page"]["ranges"]);
     assert!(evidence.get("content").is_none());
     assert!(evidence["summary"].get("source_key").is_none());
+    assert_eq!(
+        evidence["summary"]["token_usage"],
+        reply["summary"]["token_usage"]
+    );
+    assert_eq!(
+        evidence["summary"]["cost_estimate"],
+        reply["summary"]["cost_estimate"]
+    );
 }
 
 #[test]

@@ -6,7 +6,11 @@ use super::{
 #[test]
 fn default_and_explicit_evidence_stop_after_one_page_with_summary() {
     let mut page = evidence_page();
-    page["summary"] = json!({"project_label":"Synthetic project","token_usage":{"total_tokens":"42","coverage":"complete","source":"session"}});
+    page["summary"] = json!({
+        "project_label":"Synthetic project","token_usage":null,
+        "cost_estimate":{"estimated_api_cost_usd":null,"coverage":"unknown",
+            "rate_coverage":"unknown","cost_by_usage_source_usd":{}}
+    });
     page["page"]["next_cursor"] = json!("next+/=");
     let target = format!(
         "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?view=evidence&message_view=conversation"
@@ -209,10 +213,13 @@ fn original_read_keeps_request_costs_separate_from_session_totals() {
         "pricing":{"kind":"single","source":"example","version":"test-edition","effective_on":"2026-01-01","calculation_id":"test"},
         "cost_estimate":{"estimated_api_cost_usd":"0.006000","coverage":"partial","rate_coverage":"complete",
             "cost_by_usage_source_usd":{"measured_requests":"0.005000","session_remainder":"0.001000"}},
-        "model_usage":{"coverage":"partial","items":[
+        "model_usage":{"coverage":"partial","truncated":false,"items":[
             {"provider":"example","model":"alpha","request_count":"1","token_usage":{"total_tokens":"50"},
-             "cost_estimate":{"estimated_api_cost_usd":"0.005000","coverage":"partial"}}
-        ],"unattributed":{"token_usage":{"total_tokens":"10"},"cost_estimate":{"estimated_api_cost_usd":"0.001000","coverage":"partial"}}}
+             "cost_estimate":{"estimated_api_cost_usd":"0.005000","coverage":"partial","rate_coverage":"complete",
+                "cost_by_usage_source_usd":{"measured_requests":"0.005000"}}}
+        ],"unattributed":{"request_count":null,"token_usage":{"total_tokens":"10"},
+            "cost_estimate":{"estimated_api_cost_usd":"0.001000","coverage":"partial","rate_coverage":"complete",
+                "cost_by_usage_source_usd":{"session_remainder":"0.001000"}}}}
     });
     body["document"]["requests"] = json!([{
         "request_id":"request:1","provider":"example","resolved_model":"alpha",

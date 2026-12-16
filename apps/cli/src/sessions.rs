@@ -211,9 +211,11 @@ impl SessionOutput {
                     if let Some(summary) = &response.summary {
                         summary.write_text(&mut text);
                     }
-                    if response.index_coverage.as_deref() == Some("partial") {
-                        text.push_str("Some matching sessions lack a current search index.\n");
-                    }
+                    cloud::query::write_coverage(
+                        &mut text,
+                        response.index_coverage.as_deref(),
+                        response.event_coverage.as_ref(),
+                    );
                 }
                 if response.page.truncated {
                     text.push_str("More matches may exist. Narrow the query or raise --limit.\n");

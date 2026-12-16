@@ -380,11 +380,13 @@ impl SelectionSummary {
                 if let Some(authors) = &totals.distinct_authors {
                     let _ = writeln!(text, "Recorded authors: {}.", safe_text(authors));
                 }
-                let complete = &tokens.sessions_by_coverage.complete;
+                let coverage = &tokens.sessions_by_coverage;
                 let _ = writeln!(
                     text,
-                    "Sessions with complete usage: {}.",
-                    safe_text(complete)
+                    "Sessions with complete usage: {}. Sessions with partial usage: {}. Sessions with unknown usage: {}.",
+                    safe_text(&coverage.complete),
+                    safe_text(&coverage.partial),
+                    safe_text(&coverage.unknown)
                 );
                 let _ = writeln!(
                     text,
@@ -449,13 +451,33 @@ impl SelectionSummary {
                     ),
                 );
             }
-            Some(EventTotals::LimitExceeded { limit }) => {
-                let _ = writeln!(
-                    text,
-                    "Event totals unavailable for more than {limit} events. Narrow the filters."
+            Some(EventTotals::LimitExceeded { .. }) => {
+                text.push_str(
+                    "Event totals unavailable. The query exceeded a limit. Narrow the filters.\n",
                 );
             }
             None => {}
+        }
+    }
+}
+
+/// Report gaps across eligible sessions even when no rows match.
+pub(crate) fn write_coverage(
+    text: &mut String,
+    index_coverage: Option<&str>,
+    events: Option<&EventCoverage>,
+) {
+    if index_coverage == Some("partial")
+        || events.is_some_and(|coverage| coverage.missing_index || coverage.outdated_index)
+    {
+        text.push_str("Some eligible sessions lack a current search index.\n");
+    }
+    if let Some(events) = events {
+        if events.missing_event_time {
+            text.push_str("The time filter excluded some events with missing event times.\n");
+        }
+        if events.unknown_outcome {
+            text.push_str("Some calls have unknown outcomes.\n");
         }
     }
 }
@@ -610,9 +632,11 @@ pub(crate) async fn list(mut args: ListArgs, config: &Config) -> Result<String, 
     if let Some(summary) = &page.summary {
         summary.write_text(&mut text);
     }
-    if page.index_coverage == "partial" {
-        text.push_str("Some matching sessions lack a current search index.\n");
-    }
+    write_coverage(
+        &mut text,
+        Some(&page.index_coverage),
+        page.event_coverage.as_ref(),
+    );
     for (flag, cursor) in [
         ("--after", page.page.next_cursor),
         ("--before", page.page.previous_cursor),
