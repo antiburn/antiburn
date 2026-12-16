@@ -25,7 +25,11 @@ fn write_messages(path: &Path, count: usize, padding: usize) {
     let mut file = BufWriter::new(fs::File::create(path).unwrap());
     let text = "a".repeat(padding);
     for index in 0..count {
-        writeln!(file, r#"{{"type":"user","sessionId":"synthetic","uuid":"item-{index}","message":{{"role":"user","content":"{index}:{text}"}}}}"#).unwrap();
+        let parent = index
+            .checked_sub(1)
+            .map(|i| format!("d340bbc0-7e56-4bb9-aa1a-{i:012x}"));
+        let parent = serde_json::to_string(&parent).unwrap();
+        writeln!(file, r#"{{"type":"user","version":"2.1.278","entrypoint":"cli","isSidechain":false,"sessionId":"synthetic","parentUuid":{parent},"uuid":"d340bbc0-7e56-4bb9-aa1a-{index:012x}","message":{{"role":"user","content":"{index}:{text}"}}}}"#).unwrap();
     }
     file.flush().unwrap();
 }
@@ -38,7 +42,9 @@ fn pages_151_mb_in_source_order_with_stable_ids() {
     assert!((151_000_000..152_000_000).contains(&path.metadata().unwrap().len()));
     let mut cursor = None;
     let mut index = 0;
+    let mut calls = 0;
     loop {
+        calls += 1;
         let response = read_local(
             claude(&path),
             MessageView::Conversation,
@@ -62,11 +68,16 @@ fn pages_151_mb_in_source_order_with_stable_ids() {
             index += 1;
         }
         cursor = page.next_cursor;
+        if let Some(token) = &cursor {
+            crate::cli::validate_evidence_cursor(token).unwrap();
+            assert!(!token.contains("d340bbc0-7e56"));
+        }
         if cursor.is_none() {
             break;
         }
     }
     assert_eq!(index, 604);
+    assert_eq!(calls, 121);
     let error = read_local(claude(&path), MessageView::Conversation, None, true)
         .err()
         .unwrap();
@@ -197,6 +208,73 @@ fn replayed_claude_uuids_do_not_advance_message_ids_across_batches() {
 }
 
 #[test]
+fn exact_replays_with_non_uuid_ids_require_matching_content_across_batches() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("synthetic.jsonl");
+    let record = r#"{"type":"user","version":"2.1.278","entrypoint":"cli","isSidechain":false,"sessionId":"synthetic","uuid":"item-1","parentUuid":null,"message":{"role":"user","content":"first"}}"#;
+    let changed = record.replace("first", "changed");
+    fs::write(
+        &path,
+        format!(
+            "{} {record}\n{changed}\n",
+            format!("{record}\n").repeat(256)
+        ),
+    )
+    .unwrap();
+    let view = MessageView::Original;
+    let first = read_local(claude(&path), view, None, false).unwrap();
+    assert_eq!(first.document.messages.len(), 1);
+    let cursor = first.page.unwrap().next_cursor.unwrap();
+    let last = read_local(claude(&path), view, Some(&cursor), false).unwrap();
+    assert_eq!(last.document.messages.len(), 1);
+    assert_eq!(last.document.messages[0].id, "message:1");
+    assert_eq!(
+        last.document.messages[0].parts[0].text.as_deref(),
+        Some("changed")
+    );
+    let full = read_local(claude(&path), view, None, true).unwrap();
+    assert_eq!(full.document.messages.len(), 2);
+    assert_eq!(
+        full.document.messages[1].parts[0].text.as_deref(),
+        Some("changed")
+    );
+}
+
+#[test]
+fn non_uuid_replay_does_not_need_its_parent_in_the_new_batch() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("synthetic.jsonl");
+    let root = r#"{"type":"user","version":"2.1.278","entrypoint":"cli","isSidechain":false,"sessionId":"synthetic","uuid":"a","parentUuid":null,"message":{"role":"user","content":"first"}}"#;
+    let child = root
+        .replace(
+            r#""uuid":"a","parentUuid":null"#,
+            r#""uuid":"b","parentUuid":"a""#,
+        )
+        .replace("first", "second");
+    let other = root
+        .replace(r#""uuid":"a""#, r#""uuid":"c""#)
+        .replace("first", "third");
+    let padding = "{}\n".repeat(254);
+    fs::write(
+        &path,
+        format!("{root}\n{child}\n{padding}{other}\n{child}\n"),
+    )
+    .unwrap();
+    let view = MessageView::Original;
+    let first = read_local(claude(&path), view, None, false).unwrap();
+    assert_eq!(first.document.messages.len(), 2);
+    let cursor = first.page.unwrap().next_cursor.unwrap();
+    let last = read_local(claude(&path), view, Some(&cursor), false).unwrap();
+    assert_eq!(last.document.messages.len(), 1);
+    assert_eq!(
+        last.document.messages[0].parts[0].text.as_deref(),
+        Some("third")
+    );
+    let full = read_local(claude(&path), view, None, true).unwrap();
+    assert_eq!(full.document.messages.len(), 3);
+}
+
+#[test]
 fn prefix_check_resumes_without_losing_an_earlier_replay_match() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("synthetic.jsonl");
@@ -204,12 +282,19 @@ fn prefix_check_resumes_without_losing_an_earlier_replay_match() {
     let first = r#"{"type":"user","uuid":"2d84fbf8-8852-4282-842f-cad88ae98c23","message":{"role":"user","content":"first"}}"#;
     writeln!(file, "{first}").unwrap();
     file.seek(SeekFrom::Current(24 * 1024 * 1024 + 32)).unwrap();
-    writeln!(file, "\n{first}").unwrap();
+    let middle = first
+        .replace("2d84fbf8", "2d84fbf9")
+        .replace("first", "middle");
+    writeln!(file, "\n{middle}").unwrap();
+    for _ in 0..254 {
+        writeln!(file, "{{}}").unwrap();
+    }
+    writeln!(file, "{first}\n{middle}").unwrap();
     writeln!(file, r#"{{"type":"user","uuid":"7188538d-fdb2-47fc-83ac-127bd17aa86c","message":{{"role":"user","content":"last"}}}}"#).unwrap();
     drop(file);
     let mut cursor = None;
     let mut messages = Vec::new();
-    for page in 0..5 {
+    for page in 0..6 {
         let response = read_local(
             claude(&path),
             MessageView::Original,
@@ -218,16 +303,17 @@ fn prefix_check_resumes_without_losing_an_earlier_replay_match() {
         )
         .unwrap();
         cursor = response.page.unwrap().next_cursor;
-        if page < 4 {
+        if page < 5 {
             assert!(cursor.is_some());
         }
         messages.extend(response.document.messages);
     }
     assert!(cursor.is_none());
-    assert_eq!(messages.len(), 2);
+    assert_eq!(messages.len(), 3);
     assert_eq!(messages[0].parts[0].text.as_deref(), Some("first"));
-    assert_eq!(messages[1].parts[0].text.as_deref(), Some("last"));
-    assert_eq!(messages[1].id, "message:1");
+    assert_eq!(messages[1].parts[0].text.as_deref(), Some("middle"));
+    assert_eq!(messages[2].parts[0].text.as_deref(), Some("last"));
+    assert_eq!(messages[2].id, "message:2");
 }
 
 #[test]

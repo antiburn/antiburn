@@ -22,7 +22,10 @@ use super::{
 const BATCH_BYTES: usize = 1024 * 1024;
 const BATCH_RECORDS: usize = 256;
 const PREFIX_BYTES: u64 = 16 * 1024 * 1024;
-const FULL_UUID_LIMIT: usize = 65_536;
+const FULL_KEY_LIMIT: usize = 65_536;
+// Leave room for the position and checksum in the 5,500-byte cursor.
+const FILTER_WORDS: usize = 160;
+type ReplayKey = [u8; 32];
 pub(super) const RESTART: &str = "source_changed: the local source changed or the continuation is invalid for this session and message view; restart get without --continuation";
 const READ_ERROR: &str =
     "could not read the local session file; restart get without --continuation";
@@ -66,20 +69,50 @@ struct Boundary {
     draining: bool,
 }
 
-/// A prefix check can span requests. Store only line numbers of confirmed
-/// replays, never the UUIDs or text. Each bit corresponds to one batch line.
+/// The Bloom filter rules out unseen keys. A hit always needs an exact
+/// prefix check. Commit new keys only after the entire batch passes.
+struct ReplayFilter([u128; FILTER_WORDS]);
+
+impl Default for ReplayFilter {
+    fn default() -> Self {
+        Self([0; FILTER_WORDS])
+    }
+}
+
+impl ReplayFilter {
+    fn bits(key: &ReplayKey) -> impl Iterator<Item = (usize, u128)> + '_ {
+        key.as_chunks::<4>().0.iter().map(|bytes| {
+            let bit = u32::from_le_bytes(*bytes) as usize % (FILTER_WORDS * 128);
+            (bit / 128, 1 << (bit % 128))
+        })
+    }
+
+    fn contains(&self, key: &ReplayKey) -> bool {
+        Self::bits(key).all(|(word, mask)| self.0[word] & mask != 0)
+    }
+
+    fn insert(&mut self, key: &ReplayKey) {
+        for (word, mask) in Self::bits(key) {
+            self.0[word] |= mask;
+        }
+    }
+}
+
+/// A prefix check can span requests. Each replay bit marks a confirmed
+/// match in the pending batch. The cursor contains no UUIDs or text.
 #[derive(Default)]
 struct Position {
     source: Boundary,
     message: u64,
     prefix: Boundary,
     replays: [u128; BATCH_RECORDS / 128],
+    seen: ReplayFilter,
 }
 
 impl Position {
     fn encode(&self, binding: &[u8]) -> String {
-        let prefix = format!(
-            "local2.{}.{}.{}.{}.{}.{:x}.{:x}",
+        let mut prefix = format!(
+            "local3.{}.{}.{}.{}.{}.{:x}.{:x}",
             self.source.offset,
             self.source.draining,
             self.message,
@@ -88,6 +121,10 @@ impl Position {
             self.replays[0],
             self.replays[1],
         );
+        for word in self.seen.0 {
+            use std::fmt::Write;
+            write!(prefix, ".{word:x}").expect("writing to a String cannot fail");
+        }
         let digest = Sha256::new()
             .chain_update(binding)
             .chain_update(&prefix)
@@ -99,7 +136,7 @@ impl Position {
     fn decode(cursor: &str, binding: &[u8], length: u64) -> Result<Self, String> {
         let mut fields = cursor.split('.').skip(1);
         let mut next = || fields.next().ok_or(RESTART);
-        let position = Self {
+        let mut position = Self {
             source: Boundary {
                 offset: next()?.parse().map_err(|_| RESTART)?,
                 draining: next()?.parse().map_err(|_| RESTART)?,
@@ -113,7 +150,11 @@ impl Position {
                 u128::from_str_radix(next()?, 16).map_err(|_| RESTART)?,
                 u128::from_str_radix(next()?, 16).map_err(|_| RESTART)?,
             ],
+            seen: ReplayFilter::default(),
         };
+        for word in &mut position.seen.0 {
+            *word = u128::from_str_radix(next()?, 16).map_err(|_| RESTART)?;
+        }
         let offset = position.source.offset;
         if offset == 0
             || offset >= length
@@ -194,7 +235,7 @@ pub(super) fn read_claude(
         ..Projection::default()
     };
     let mut incomplete = false;
-    let mut seen = HashSet::new();
+    let mut seen = full.then(HashSet::new);
     while position.source.offset < before.len() {
         let mut end = position.source;
         let mut batch = read_batch(
@@ -202,17 +243,13 @@ pub(super) fn read_claude(
             &mut end,
             before.len(),
         )?;
-        // A full read can keep a bounded UUID set in this process. Once it
-        // fills, use the same exact prefix check as a separate CLI request.
-        if full && seen.len() <= FULL_UUID_LIMIT - BATCH_RECORDS {
-            batch.content = batch
-                .content
-                .split_inclusive('\n')
-                .filter(|line| {
-                    ClaudeSessionReader::replay_uuid(line).is_none_or(|uuid| seen.insert(uuid))
-                })
-                .collect();
-        } else if !remove_replays(&mut file, &mut batch.content, &mut position, full)? {
+        if !remove_replays(
+            &mut file,
+            &mut batch.content,
+            &mut position,
+            full,
+            &mut seen,
+        )? {
             break;
         }
         position.source = end;
@@ -265,44 +302,49 @@ fn reader_at(file: &mut File, offset: u64, end: u64) -> Result<impl BufRead + '_
     Ok(BufReader::new(file.take(end - offset)))
 }
 
-/// Check only UUIDs from this batch. A bounded prefix scan can return an
-/// empty page with a continuation; do not emit a message until its first
-/// occurrence is known. The engine handles repeats within the batch.
+/// A full read keeps exact keys in memory until the set fills. Pages and
+/// larger reads check possible matches against the source. A prefix scan
+/// can return an empty page before it confirms the first occurrence.
 fn remove_replays(
     file: &mut File,
     content: &mut String,
     position: &mut Position,
     full: bool,
+    seen: &mut Option<HashSet<ReplayKey>>,
 ) -> Result<bool, String> {
     let end = position.source.offset;
-    if end == 0 || content.is_empty() {
-        return Ok(true);
+    let keys: Vec<_> = ClaudeSessionReader::replay_keys(content, end != 0).collect();
+    let mut candidates = HashMap::<ReplayKey, Vec<usize>>::new();
+    if seen
+        .as_ref()
+        .is_some_and(|set| set.len() > FULL_KEY_LIMIT - BATCH_RECORDS)
+    {
+        *seen = None;
     }
-    let mut candidates = HashMap::<u128, Vec<usize>>::new();
-    for (index, record) in content.lines().enumerate() {
-        if position.replays[index / 128] & (1 << (index % 128)) == 0
-            && let Some(uuid) = ClaudeSessionReader::replay_uuid(record)
-        {
-            candidates.entry(uuid).or_default().push(index);
+    let check_prefix = seen.is_none();
+    let mut batch_keys = HashSet::new();
+    let exact = seen.as_mut().unwrap_or(&mut batch_keys);
+    for (index, entry) in keys.iter().enumerate() {
+        let Some((key, retained)) = entry else {
+            continue;
+        };
+        let word = &mut position.replays[index / 128];
+        let mask = 1 << (index % 128);
+        if exact.contains(key) {
+            *word |= mask;
+        } else if check_prefix && *word & mask == 0 && position.seen.contains(key) {
+            candidates.entry(*key).or_default().push(index);
+        }
+        if *retained {
+            exact.insert(*key);
         }
     }
-    let start = position.prefix.offset;
-    let mut reader = reader_at(file, start, end)?;
-    while !candidates.is_empty() && position.prefix.offset < end {
-        if !full && position.prefix.offset - start >= PREFIX_BYTES {
-            return Ok(false);
-        }
-        let earlier = read_batch(&mut reader, &mut position.prefix, end)?;
-        for uuid in earlier
-            .content
-            .lines()
-            .filter_map(ClaudeSessionReader::replay_uuid)
-        {
-            if let Some(indices) = candidates.remove(&uuid) {
-                for index in indices {
-                    position.replays[index / 128] |= 1 << (index % 128);
-                }
-            }
+    if !candidates.is_empty() && !check_matches(file, position, full, candidates)? {
+        return Ok(false);
+    }
+    for (key, retained) in keys.iter().flatten() {
+        if *retained {
+            position.seen.insert(key);
         }
     }
     if position.replays.iter().any(|word| *word != 0) {
@@ -313,6 +355,34 @@ fn remove_replays(
                 (position.replays[index / 128] & (1 << (index % 128)) == 0).then_some(line)
             })
             .collect();
+    }
+    Ok(true)
+}
+
+fn check_matches(
+    file: &mut File,
+    position: &mut Position,
+    full: bool,
+    mut candidates: HashMap<ReplayKey, Vec<usize>>,
+) -> Result<bool, String> {
+    let start = position.prefix.offset;
+    let end = position.source.offset;
+    let mut reader = reader_at(file, start, end)?;
+    while !candidates.is_empty() && position.prefix.offset < end {
+        if !full && position.prefix.offset - start >= PREFIX_BYTES {
+            return Ok(false);
+        }
+        let continued = position.prefix.offset != 0;
+        let earlier = read_batch(&mut reader, &mut position.prefix, end)?;
+        for (key, retained) in
+            ClaudeSessionReader::replay_keys(&earlier.content, continued).flatten()
+        {
+            if retained && let Some(indices) = candidates.remove(&key) {
+                for index in indices {
+                    position.replays[index / 128] |= 1 << (index % 128);
+                }
+            }
+        }
     }
     Ok(true)
 }
