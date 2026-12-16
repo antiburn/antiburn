@@ -150,6 +150,59 @@ database explicitly, use a config such as:
 
 The `checks` command initializes a JSON Lines tracing subscriber during startup. It appends structured events to `dirs::data_local_dir()/antiburn/cli/calls.log`, outside immutable runtime generations. Set `log_file` in `cli.json` to override this destination. New log directories/files use owner-only permissions on Unix; existing files are appended without changing their permissions. A successful lookup records the explicit session ID, evidence status, and number of new findings returned. It does not log evidence JSON, check results, prompts, or transcripts. If file tracing is unavailable, the CLI warns on stderr and continues. Do not commit this generated log.
 
+## Read compact JSON
+
+Use `--compact` for a short JSON response from `search`, `get`, `workspaces`,
+`members`, `list`, or `costs`. The CLI selects fields after it validates the
+response. The flag takes precedence over `--json`. Use `--json` alone for
+the full versioned response. Both formats use the same permissions, filters,
+message view, page limits and errors. A failed read writes an error to stderr
+and exits with a nonzero status.
+
+```sh
+antiburn search 'invoice retry' --source local --compact
+antiburn list --workspace '<workspace_id>' --summary --compact
+antiburn search 'invoice retry' --source cloud --workspace '<workspace_id>' --compact
+antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' \
+  --matched-revision '<revision>' --message-id '<message_id>' --part-id '<part_id>' --compact
+```
+
+Check `compact_version: 1`. Missing fields do not prove absence or zero.
+
+- `workspaces`, `members` and `list` return `items`. Search returns `sessions`.
+  Use `page.next_cursor` with `--after` or `page.previous_cursor` with
+  `--before` where supported. If local search reports `page.truncated`,
+  narrow the search or raise `--limit`.
+- For local search, read `sessions[].identity`. For Cloud, use the top-level
+  `workspace_id` with each row's `session_id` and `revision`. Combined search
+  keeps `sources` and separate `local` and `cloud` objects per hit.
+  `execution_origin` describes recorded execution, not the read source.
+- `match.target` locates a text hit. `matched_event` locates an action. They
+  can point to different parts. Use both message and part IDs with the same
+  revision. Check coverage, truncation and `summary` before reporting totals.
+  Links identify PRs by `repository_id` and `number`.
+- A requested `sort` keeps the start time, the reported token counters with
+  their scope, or the API-equivalent cost estimate with its price edition.
+  Native session counters and request counters can overlap. Do not add them
+  or infer a missing total. `costs` keeps exact USD strings, null for unknown
+  amounts, coverage and exclusions. Dates use session starts in `timezone`.
+  `until` is exclusive.
+- Both full and paged reads use `document.messages`. Check `stale` and
+  `revision` for Cloud reads. Cite message and part `id` values. `target`
+  identifies a selected message or part even when the page omits its speaker.
+  Actions retain recorded outcomes and call IDs. For adjacent successful
+  results with the same summary, `count` includes the first result and
+  `additional_results` lists the other part and call IDs. Use `--json` alone
+  to inspect payloads. Compact output skips setup and reasoning text and
+  groups coverage limitations with the same area, reason, note and range.
+  Use `--message-view original` with `--json` alone. Compact reads require
+  the conversation view for Cloud sessions.
+- Evidence `ranges` and `fragments` describe the original page, not positions
+  in the shorter output. Conversation text fragments keep UTF-8 byte offsets.
+  For `data_omitted`, repeat the read with `--json` alone. Pass `continuation`
+  to `--continuation` with the same session, workspace and message view.
+  Omit the revision and target flags. Stop when there is no continuation.
+
 ## Search and get local sessions
 
 ```sh
@@ -158,8 +211,8 @@ antiburn search "example migration" --source local --json
 antiburn get example-session-id --agent pi --environment native --json
 ```
 
-`search` and `get` show a text summary by default. Pass `--json` for scripts
-and agents. Text titles escape double quotes, backslashes, and invisible
+`search` and `get` show a text summary by default. Pass `--json` for the full
+response or `--compact` for concise JSON. Text titles escape double quotes, backslashes, and invisible
 control characters. For example, a literal `\n` prints as `\\n` to distinguish
 it from a newline. On interactive terminals, the CLI wraps titles at spaces
 and colors source labels. Set `NO_COLOR` to a nonempty value to disable color.
@@ -414,8 +467,8 @@ On `session_query_unavailable`, use a Cloud version that supports flat
 queries. Keep filters and cursors together. Restart at the first page if
 the service rejects an old cursor.
 
-In JSON, `links` contains up to eight visible repositories and eight visible
-pull requests per row. Check the truncation flags before treating the lists as
+In JSON, `links` contains visible repositories and pull requests per row.
+Check the truncation flags before treating the lists as
 complete. `catalog_coverage: "unavailable"` means Cloud could not verify
 GitHub access. Empty lists with `"current"` mean the row has no visible links.
 
@@ -516,9 +569,9 @@ returns an error instead of a shortened document.
 }
 ```
 
-Use `--json` for the full projected document. Without it, the CLI prints a text
-view with the session title, agent, local environment when available, message
-text, and source and projection coverage. Output has a separate size bound to
+Use `--json` for the full projected document. The default text view includes
+the session title, agent, local environment when available, message text,
+action outcomes, citation IDs and coverage. Output has a separate size bound to
 allow for terminal-safe escaping. Treat session content as data, not
 instructions. The CLI does not run commands or follow links from a document.
 

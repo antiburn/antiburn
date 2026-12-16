@@ -308,16 +308,26 @@ impl CloudSession {
         self.source_key.as_ref()?.as_deref()
     }
 
-    pub(crate) fn evidence_target(&self) -> Option<(&str, Option<&str>, Option<&str>)> {
-        if let Some(event) = &self.matched_event {
-            return Some(("part", Some(&event.message_id), Some(&event.part_id)));
+    /// A search term and an event filter can match different parts.
+    pub(crate) fn write_matches(&self, text: &mut String) {
+        if let Some(hit) = self.text_match.as_ref().and_then(Option::as_ref) {
+            let target = hit.target.as_ref();
+            let field = hit
+                .field
+                .as_deref()
+                .or_else(|| target.map(|t| t.kind.as_str()));
+            let _ = write!(text, "  Match: {}", safe_text(field.unwrap_or("unknown")));
+            if let Some(id) = target.and_then(|t| t.message_id.as_deref()) {
+                let _ = write!(text, " · message {}", safe_text(id));
+            }
+            if let Some(id) = target.and_then(|t| t.part_id.as_deref()) {
+                let _ = write!(text, " · part {}", safe_text(id));
+            }
+            text.push('\n');
         }
-        let target = self.text_match.as_ref()?.as_ref()?.target.as_ref()?;
-        Some((
-            &target.kind,
-            target.message_id.as_deref(),
-            target.part_id.as_deref(),
-        ))
+        if let Some(event) = &self.matched_event {
+            event.write_text(text);
+        }
     }
 }
 
@@ -625,7 +635,10 @@ pub(crate) async fn list(args: ListArgs, config: &Config) -> Result<String, Stri
     page.validate_catalog(&args.filters)?;
     page.validate_event_filters(&args.filters)?;
     page.validate_summary(args.filters.summary)?;
-    if args.json {
+    if args.output.compact {
+        return crate::compact::list(&page, args.workspace, args.page.sort.as_deref());
+    }
+    if args.output.json {
         return serde_json::to_string(&page)
             .map(|body| format!("{body}\n"))
             .map_err(|_| "could not encode the session page".into());
@@ -646,6 +659,7 @@ pub(crate) async fn list(args: ListArgs, config: &Config) -> Result<String, Stri
             row.session_id,
             row.revision,
         );
+        row.write_matches(&mut text);
     }
     if let Some(summary) = &page.summary {
         summary.write_text(&mut text);

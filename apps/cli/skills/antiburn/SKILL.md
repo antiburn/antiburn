@@ -18,16 +18,20 @@ Use this skill when earlier or shared work can answer the question, even if the 
 | Read a session from the results | `get` | `get_session` |
 | Get authorized cost totals | `costs` | `get_workspace_costs` |
 
-Use these commands only when the task calls for session lookup. Search returns candidate sessions. Pass the query as one argument. Use an argument list when possible; otherwise quote the value for the shell.
+Start with `--compact` for concise CLI JSON. Check for `compact_version: 1`.
+If the installed CLI lacks this flag, use `--json`. Search returns candidates.
+Pass the query as one argument. Quote values for the shell.
 
 ```sh
-antiburn search 'invoice retry' --source local --json
+antiburn search 'invoice retry' --source local --compact
 ```
 
-Use `local.identity` from a search result to read one local document. Omit agent and environment if the ID is unique. `--source local` makes no network requests.
+Use `sessions[].identity` for compact local results or `sessions[].local.identity`
+for full JSON. Omit agent and environment only if the ID is unique. Local
+search matches IDs and titles. `--source local` makes no network requests.
 
 ```sh
-antiburn get '<session_id>' --source local --agent '<agent>' --environment '<environment_key>' --json
+antiburn get '<session_id>' --source local --agent '<agent>' --environment '<environment_key>' --compact
 ```
 
 For workspace search, use the bundled CLI with Desktop running and signed in.
@@ -35,9 +39,13 @@ You can read a workspace without uploading local sessions. If device access is
 missing, ask the user to open Antiburn Desktop Settings and choose **Update
 device access**. Never ask for a token. Check command help if a flag is missing.
 
-Use `cloud.workspace_id`, `cloud.session_id`, and `cloud.revision` from the
-same result. Use `--source all` only when the user needs both local sessions
-and one workspace. Keep the results separate unless Antiburn paired them.
+Use the compact response's `workspace_id` with `session_id` and `revision`
+from one row in `items` for list or `sessions` for search. Full search JSON
+puts workspace rows under `sessions[].cloud`. Use `--source all` only when
+the user needs both sources. It keeps the `cloud` and `local` objects.
+Keep the results separate unless Antiburn paired them. Structured filters,
+sorting, summaries and `--workspace` require Cloud. Never substitute a local
+query for a failed workspace read.
 
 For workspace search, choose a few distinctive words, a file path, a symbol,
 or a recorded error. All terms must match one author name, title, or indexed
@@ -48,40 +56,65 @@ filters. Quoting the query for the shell does not require an exact phrase match.
 List readable workspaces and choose the workspace the requester means. Follow the next cursor if needed:
 
 ```sh
-antiburn workspaces --json
-antiburn list --workspace '<workspace_id>' --started-from '<timestamp>' --json
-antiburn search 'invoice retry' --source cloud --workspace '<workspace_id>' --json
-antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' --matched-revision '<revision>' --evidence --json
+antiburn workspaces --compact
+antiburn list --workspace '<workspace_id>' --started-from '<timestamp>' --compact
+antiburn search 'invoice retry' --source cloud --workspace '<workspace_id>' --compact
+antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' --matched-revision '<revision>' --message-id '<message_id>' --part-id '<part_id>' --compact
 ```
 
-Replace each placeholder with a value from the preceding output. For an
-evidence page, read `content.document.messages`. For a complete CLI response
-or a local read, use `document.messages`. Cite the workspace, session, revision,
-and recorded message and part IDs. Do not use array positions as IDs.
+Open `matched_event.message_id` and `matched_event.part_id` first for an
+action. For a passage, use `match.target`. If both matched, check both.
+A keyword in one message does not explain an action in another. A title or
+author hit only identifies a candidate. If there is no exact target, replace
+the ID flags for the message and part with `--evidence` to browse.
+
+Read `document.messages` in compact output. Full JSON evidence pages use
+`content.document.messages`. Cite the workspace, session, revision, message
+and part IDs. For local work, cite the local identity and message and part IDs.
+Check `target` for a sparse selection. Never infer a missing speaker or use
+an array position as an ID.
 
 Workspace reads default to the `conversation` message view. Start there for user and
-assistant text and tool summaries. Read the exact tool part to check its input
-or result. Use `--message-view original` in the CLI or `message_view: "original"`
+assistant text and tool summaries. Repeat an exact part read with `--json`
+instead of `--compact` for input, output or omitted fragments. Use
+`--message-view original --json` without `--compact` in the CLI or `message_view: "original"`
 in MCP when you need the full authorized projection. This includes more
 recorded details and does not provide native records or attachment bytes.
 `--full` selects a complete CLI response for either message view.
 
-To explain a change in a linked PR, combine the PR filter with a file or topic.
-To investigate recurring failures, select the recorded outcome and time window.
+## Verify the claim
 
 ```sh
-antiburn search 'retry policy' --source cloud --workspace '<workspace_id>' --pr 'example/widgets#42' --json
-antiburn search --source cloud --workspace '<workspace_id>' --outcome failed --event-from '<timestamp>' --summary --json
-antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' --matched-revision '<revision>' --message-id '<message_id>' --part-id '<part_id>' --json
+antiburn list --workspace '<workspace_id>' --pr 'example/widgets#42' --summary --compact
+antiburn search --source cloud --workspace '<workspace_id>' --outcome failed --event-from '<start>' --event-before '<end>' --summary --compact
+antiburn search timeout --source cloud --workspace '<workspace_id>' --repo example/widgets --outcome failed --compact
+antiburn search skill --source cloud --workspace '<workspace_id>' --tool skill --compact
 ```
 
-Use exact IDs from `match.target`, `matched_event`, or a document. A title or
-author match points to the summary. Use the continuation for evidence from the same
-revision. In the CLI, keep the same workspace, session, and message view. Omit
-the revision, message, and part selectors. In MCP, pass only the continuation
-and session ID. Check `event_coverage` before treating an
-empty page as evidence. `summary.events` counts recorded matching events.
-Token totals cover the whole matched sessions.
+- For a PR, verify the base repository and number. Read the recorded rationale.
+  If no link is visible, search by repo and topic or ask for a session ID.
+  Report the missing link. A similar session does not prove intent.
+- For repeated failures, compare `summary.sessions` with
+  `summary.events.matched_events`. Count a linked call and result once.
+  Cite a later successful attempt before claiming recovery. Describe the
+  workflow problem. Do not rank people by failure counts.
+- For limits, query `--outcome rate_limit`, `usage_limit` and `overload`
+  separately. Report only recorded reset times. A mention is not a limit.
+- For tool use, run `list --tool '<name>'` with a workspace and activity bounds.
+  Report observed names. Compare with a supplied inventory before calling
+  a tool unused. For a skill, verify the call, its result and a comparable
+  success before recommending it. Unknown availability is not absence.
+- For changes to an agent, repeat the same `--agent` and outcome filters in
+  adjacent event windows. Compare counts for similar work. A failure rate
+  needs the total known attempts. Note unknown versions and outcomes.
+- For a timeout, verify the failed action, time and environment. Separate
+  local failures from CI. Report duration only when recorded.
+
+Check `event_coverage`, `index_incomplete`, catalog coverage and truncation.
+Missing evidence or `limit_exceeded` is not zero. Token totals cover whole
+sessions. To continue a CLI evidence page, pass `--continuation` with the same
+workspace, session and message view. Omit revision, message and part selectors.
+In MCP, pass `session_id` and `cursor`. Stop if a cursor repeats.
 
 If the revision changed, read the current document and find the evidence again.
 For a team question, search the team's workspace. Use local midnight
@@ -97,10 +130,10 @@ of that Team. Pass its workspace ID. The device connection needs `members:read`.
 Use the returned `user_id` with `--author-id` only after identifying the person.
 
 ```sh
-antiburn members --workspace '<workspace_id>' --name-prefix 'Alex' --json
+antiburn members --workspace '<workspace_id>' --name-prefix 'Alex' --compact
 ```
 
-Check `schema_version`, `source`, `message_view` for workspace reads, and the document's
+Check `schema_version` when present, `source`, the workspace `message_view`, and the document's
 `coverage` before using the result. A page may omit repeated headers, coverage,
 and the summary. An omitted field gives no proof that the source lacked it.
 A workspace can return an older publication with `stale: true`. Treat captured
@@ -116,8 +149,8 @@ linked PRs with a verified merge time in the period. Use an inventory supplied
 by the requester before drawing a conclusion about unused tools.
 
 ```sh
-antiburn list --workspace '<workspace_id>' --active-from '<start>' --active-before '<end>' --summary --json
-antiburn costs --workspace '<workspace_id>' --group-by repo --from '<first_date>' --until '<day_after_last_date>' --json
+antiburn list --workspace '<workspace_id>' --active-from '<start>' --active-before '<end>' --summary --compact
+antiburn costs --workspace '<workspace_id>' --group-by repo --from '<first_date>' --until '<day_after_last_date>' --compact
 ```
 
 Costs selects whole sessions by local start date. Give the known API-equivalent

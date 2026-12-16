@@ -118,7 +118,10 @@ pub(crate) async fn get(args: CostsArgs, config: &Config) -> Result<String, Stri
     {
         return Err("Cloud Costs report does not match the request".into());
     }
-    if args.json {
+    if args.output.compact {
+        return crate::compact::costs(&report);
+    }
+    if args.output.json {
         return serde_json::to_string(&report)
             .map(|body| format!("{body}\n"))
             .map_err(|_| "could not encode the Costs report".into());

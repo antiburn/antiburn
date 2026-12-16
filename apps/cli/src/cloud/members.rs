@@ -66,7 +66,10 @@ pub(crate) async fn list(args: MembersArgs, config: &Config) -> Result<String, S
         page,
     };
     let result = fetch(&client, args.workspace, query).await?;
-    if args.json {
+    if args.output.compact {
+        return crate::compact::directory(&result, Some(args.workspace));
+    }
+    if args.output.json {
         return serde_json::to_string(&result)
             .map(|json| format!("{json}\n"))
             .map_err(|e| e.to_string());

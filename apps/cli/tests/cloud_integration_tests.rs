@@ -18,6 +18,8 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "cloud_integration_tests/compact.rs"]
+mod compact;
 #[path = "cloud_integration_tests/document_views.rs"]
 mod document_views;
 
@@ -1124,6 +1126,9 @@ fn readable_workspaces_uses_the_broker_and_preserves_paging_metadata() {
     default["page"]["size"] = json!(10);
     let path = "/v1/me/workspaces?page%5Bsize%5D=10";
     assert_eq!(workspace_request(&["workspaces"], &default, path), default);
+    let compact = workspace_request(&["workspaces", "--compact"], &default, path);
+    assert_eq!(compact["items"], default["items"]);
+    assert_eq!(compact["page"], json!({"size":10}));
     let mut first = default.clone();
     first["page"] = json!({"size":1,"next_cursor":"a+/=","previous_cursor":null,"total_count":"2"});
     let options = [
@@ -2041,6 +2046,50 @@ fn flat_reads_keep_public_metadata_and_omit_unknown_nested_fields() {
     assert_eq!(result["schema_version"], 1);
     assert_eq!(result["page"], reply["page"]);
     assert_eq!(result["items"][0], expected);
+    let (origin, server) = serve(http("200 OK", &reply.to_string()));
+    let compact = read_success(Fixture::new(&origin).run(&[
+        "list",
+        "--workspace",
+        WORKSPACE,
+        "--limit",
+        "2",
+        "--compact",
+    ]));
+    assert_cloud_request(
+        server,
+        &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions?view=flat&limit=2"),
+    );
+    assert_eq!(compact["workspace_id"], WORKSPACE);
+    assert_eq!(compact["page"], reply["page"]);
+    let short = &compact["items"][0];
+    assert_eq!(short["links"]["pull_requests"][0]["number"], 42);
+    assert_eq!(short["links"]["pull_requests_truncated"], true);
+    assert_eq!(short["relationships"]["parent_session_id"], OTHER);
+    assert!(short.get("usage").is_none());
+    assert!(short.get("cost").is_none());
+    assert!(!short.to_string().contains("private"));
+    assert!(compact.to_string().len() * 2 < result.to_string().len());
+    for (sort, field) in [("-cost", "cost"), ("-total_tokens", "usage")] {
+        let (origin, server) = serve(http("200 OK", &reply.to_string()));
+        let sorted = read_success(Fixture::new(&origin).run(&[
+            "search",
+            "--source",
+            "cloud",
+            "--sort",
+            sort,
+            "--limit",
+            "2",
+            "--compact",
+        ]));
+        assert_cloud_post(
+            server,
+            &format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/search"),
+        );
+        assert_eq!(sorted["sort"], sort);
+        let mut counters = expected[field].clone();
+        counters.as_object_mut().unwrap().remove("coverage_reasons");
+        assert_eq!(sorted["sessions"][0][field], counters);
+    }
 
     let (origin, server) = serve(http("200 OK", &reply.to_string()));
     let search =
@@ -2287,6 +2336,16 @@ fn costs_keeps_exact_amounts_and_distinguishes_unknown_from_zero() {
     );
     assert_eq!(result, reply);
     reply["known_usd"] = json!("1.000000000000000000001");
+    let (origin, server) = serve(http("200 OK", &reply.to_string()));
+    let mut compact_args = args.to_vec();
+    compact_args.push("--compact");
+    let compact = read_success(Fixture::new(&origin).run(&compact_args));
+    server.join().unwrap();
+    assert_eq!(compact["known_usd"], reply["known_usd"]);
+    assert_eq!(compact["price"], reply["price"]);
+    assert_eq!(compact["coverage"], reply["coverage"]);
+    assert_eq!(compact["buckets"][0].get("known_usd"), Some(&Value::Null));
+    assert!(compact["buckets"][0].get("url").is_none());
     let (origin, server) = serve(http("200 OK", &reply.to_string()));
     let fixture = Fixture::new(&origin);
     let output = fixture.run_connected(fixture.command().args(args));
@@ -2816,6 +2875,15 @@ fn member_exchange(args: &[&str], query: Value, status: &str, response: &str) ->
 #[test]
 fn member_directory_sends_only_the_selected_filter_and_opaque_page() {
     let page = json!({"items":[{"user_id":"74000000-0000-4000-8000-000000000004","display_name":"Robin Sample"}],"page":{"size":10,"next_cursor":null,"previous_cursor":null,"total_count":null}});
+    let compact = read_success(member_exchange(
+        &["--compact"],
+        json!({}),
+        "200 OK",
+        &page.to_string(),
+    ));
+    assert_eq!(compact["workspace_id"], OTHER);
+    assert_eq!(compact["items"], page["items"]);
+    assert_eq!(compact["page"], json!({"size":10}));
     for (args, query) in [
         (vec![], json!({})),
         (

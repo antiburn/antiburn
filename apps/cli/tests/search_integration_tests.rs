@@ -99,6 +99,15 @@ fn searches_local_metadata_with_a_bound_and_full_session_identity() {
     let fixture = Fixture::new();
     fixture.create_database();
     let before = fs::read(&fixture.database).unwrap();
+    let compact = fixture.search(&["EXAMPLE-shared", "--compact"]);
+    assert_eq!(compact["source"], "local");
+    assert_eq!(
+        compact["sessions"][0]["identity"]["session_id"],
+        "example-shared"
+    );
+    assert_eq!(compact["sessions"][0]["identity"]["agent"], "codex");
+    assert_eq!(compact["page"]["truncated"], true);
+    assert!(compact.get("sources").is_none());
 
     assert_eq!(
         fixture.search(&["  EXAMPLE-shared  "]),
@@ -227,6 +236,26 @@ fn local_get_uses_the_exact_indexed_source_and_escapes_captured_text() {
         "thinking"
     );
     let text = get(&["--agent", "claude-code", "--environment", "native"]);
+    let compact = get(&[
+        "--agent",
+        "claude-code",
+        "--environment",
+        "native",
+        "--compact",
+    ]);
+    let body: Value = serde_json::from_slice(&compact.stdout).unwrap();
+    assert_eq!(body["compact_version"], 1);
+    assert_eq!(body["environment_key"], "native");
+    assert_eq!(
+        body["document"]["messages"][1]["parts"][0],
+        result["document"]["messages"][1]["parts"][1]
+    );
+    assert!(!body.to_string().contains("Synthetic private reasoning"));
+    assert!(
+        !String::from_utf8(compact.stdout)
+            .unwrap()
+            .contains('\u{202e}')
+    );
     assert!(text.status.success(), "{:?}", text.stderr);
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.starts_with("Example migration\n"));

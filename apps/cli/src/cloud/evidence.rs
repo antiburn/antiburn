@@ -94,6 +94,19 @@ struct Events {
     items: Vec<Event>,
 }
 
+impl Event {
+    pub(super) fn write_text(&self, text: &mut String) {
+        let _ = writeln!(
+            text,
+            "{} / {}: {} ({})",
+            safe_text(&self.message_id),
+            safe_text(&self.part_id),
+            safe_text(&self.outcome),
+            safe_text(self.tool.as_deref().unwrap_or("unknown tool")),
+        );
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Event {
     pub(super) message_id: String,
@@ -147,11 +160,14 @@ pub(crate) async fn get(args: GetArgs, config: &Config) -> Result<String, String
     if page.message_view.is_none() && (page.title.is_none() || page.events.is_none()) {
         return Err("message_view_unavailable: Cloud did not confirm the original view".into());
     }
-    if args.json {
+    if args.output.compact {
+        return crate::compact::evidence(&page, &args.evidence);
+    }
+    if args.output.json {
         return String::from_utf8(encode_json(&page)?)
             .map_err(|_| "invalid evidence encoding".into());
     }
-    Ok(page.to_text(continuing))
+    Ok(page.to_text(&args.evidence))
 }
 
 impl EvidencePage {
@@ -180,6 +196,9 @@ impl EvidencePage {
             return Err(REVISION_CHANGED.into());
         }
         if let Some(cursor) = &self.continuation {
+            if args.continuation.as_ref() == Some(cursor) {
+                return Err("Cloud repeated the evidence continuation. Restart the read.".into());
+            }
             validate_evidence_cursor(cursor)
                 .map_err(|_| "Cloud returned an invalid evidence continuation")?;
         }
@@ -204,7 +223,8 @@ impl EvidencePage {
         Ok(())
     }
 
-    fn to_text(&self, continuing: bool) -> String {
+    fn to_text(&self, args: &EvidenceArgs) -> String {
+        let continuing = args.continuation.is_some();
         let mut text = String::new();
         if let Some(title) = self
             .title
@@ -230,20 +250,13 @@ impl EvidencePage {
         {
             for message in messages {
                 for part in message["parts"].as_array().into_iter().flatten() {
-                    write_evidence_part(&mut text, &message["id"], part);
+                    write_evidence_part(&mut text, message, part, args);
                 }
             }
         }
         if let Some(Some(events)) = &self.events {
             for event in &events.items {
-                let _ = writeln!(
-                    text,
-                    "{} / {}: {} ({})",
-                    safe_text(&event.message_id),
-                    safe_text(&event.part_id),
-                    safe_text(&event.outcome),
-                    safe_text(event.tool.as_deref().unwrap_or("unknown tool")),
-                );
+                event.write_text(&mut text);
             }
             if !events.indexed || events.truncated {
                 text.push_str("Recorded event coverage is incomplete.\n");
@@ -257,13 +270,25 @@ impl EvidencePage {
     }
 }
 
-fn write_evidence_part(text: &mut String, message_id: &Value, part: &Value) {
-    let body = part["text"].as_str();
+fn write_evidence_part(text: &mut String, message: &Value, part: &Value, args: &EvidenceArgs) {
+    let kind = part["type"].as_str().unwrap_or_default();
+    let body = matches!(kind, "text" | "refusal")
+        .then(|| part["text"].as_str())
+        .flatten();
+    let event = crate::document::codex_event(
+        kind,
+        part["semantic_type"].as_str(),
+        &part["value"]["value"],
+    );
+    let action = matches!(kind, "tool_call" | "tool_result" | "skill_use");
     let attachment = part["type"] == "artifact";
-    if body.is_none() && !attachment {
+    if body.is_none() && !attachment && !action && event.is_none() {
         return;
     }
-    match (message_id.as_str(), part["id"].as_str()) {
+    match (
+        message["id"].as_str().or(args.message_id.as_deref()),
+        part["id"].as_str().or(args.part_id.as_deref()),
+    ) {
         (Some(message), Some(part)) => {
             let _ = writeln!(text, "{} / {}", safe_text(message), safe_text(part));
         }
@@ -275,13 +300,30 @@ fn write_evidence_part(text: &mut String, message_id: &Value, part: &Value) {
         }
         (None, None) => {}
     }
-    if attachment {
+    if let Some(event) = event {
+        let _ = writeln!(text, "{}", event.label(part["status"].as_str()));
+    } else if action {
+        let label = crate::document::action_label(
+            kind,
+            part["name"].as_str(),
+            part["semantics"]["operation"].as_str(),
+            part["outcome"]["status"]
+                .as_str()
+                .or(part["status"].as_str()),
+            part["outcome"]["exit_code"].as_str(),
+            part["tool_call_part_id"].as_str(),
+        );
+        let _ = writeln!(text, "{label}");
+    } else if attachment {
         let label = attachment_label(
             part["display_filename"].as_str(),
             part["display_file_type"].as_str(),
         );
         let _ = writeln!(text, "{label}");
     } else if let Some(body) = body {
+        if let Some(role) = message["role"].as_str() {
+            let _ = write!(text, "{}: ", safe_text(role));
+        }
         let _ = writeln!(text, "{}", safe_text(body));
     }
 }

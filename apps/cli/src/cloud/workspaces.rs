@@ -72,7 +72,10 @@ pub(crate) async fn list(args: WorkspacesArgs, config: &Config) -> Result<String
     if list.page.size != args.limit || list.items.len() > usize::from(args.limit) {
         return Err(INVALID_PAGE.into());
     }
-    if args.json {
+    if args.output.compact {
+        return crate::compact::directory(&list, None);
+    }
+    if args.output.json {
         return serde_json::to_string(&list)
             .map(|json| format!("{json}\n"))
             .map_err(|e| e.to_string());

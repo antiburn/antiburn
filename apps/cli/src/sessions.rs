@@ -70,16 +70,7 @@ impl SessionMatch {
                 cloud.workspace_id,
                 cloud.revision
             );
-            if let Some((kind, message_id, part_id)) = cloud.evidence_target() {
-                let _ = write!(text, "  Match: {}", safe_text(kind));
-                if let Some(id) = message_id {
-                    let _ = write!(text, " · message {}", safe_text(id));
-                }
-                if let Some(id) = part_id {
-                    let _ = write!(text, " · part {}", safe_text(id));
-                }
-                text.push('\n');
-            }
+            cloud.write_matches(text);
         }
     }
 }
@@ -142,13 +133,14 @@ pub(crate) struct SearchResponse {
 
 /// Keep the requested display mode with the typed session result.
 pub struct SessionOutput {
-    json: bool,
+    output: crate::cli::ReadOutput,
     result: SessionResult,
 }
 
 enum SessionResult {
     Search {
         response: Box<SearchResponse>,
+        sort: Option<String>,
         #[cfg(feature = "cloud")]
         paging: Option<Box<paging::Context>>,
     },
@@ -164,12 +156,17 @@ impl SessionOutput {
         #[cfg(feature = "cloud")] config_path: Option<std::path::PathBuf>,
         #[cfg(feature = "cloud")] debug_terminal: bool,
     ) -> Self {
-        let json = args.json;
+        let output = args.output;
         Self {
-            json,
+            output,
             result: SessionResult::Search {
                 #[cfg(feature = "cloud")]
-                paging: (!json
+                sort: args.page.sort.clone(),
+                #[cfg(not(feature = "cloud"))]
+                sort: None,
+                #[cfg(feature = "cloud")]
+                paging: (!output.json
+                    && !output.compact
                     && (response.next_cursor.is_some() || response.previous_cursor.is_some()))
                 .then(|| {
                     Box::new(paging::Context {
@@ -189,7 +186,16 @@ impl SessionOutput {
         writer: &mut (impl tokio::io::AsyncWrite + Unpin),
         terminal: crate::terminal::Terminal,
     ) -> Result<(), String> {
-        if self.json {
+        if self.output.compact {
+            let bytes = match self.result {
+                SessionResult::Search { response, sort, .. } => {
+                    crate::compact::search(&response, sort.as_deref())?
+                }
+                SessionResult::Get(response) => crate::compact::document(&response)?,
+            };
+            return super::write_output(writer, &bytes).await;
+        }
+        if self.output.json {
             return match self.result {
                 SessionResult::Search { response, .. } => {
                     super::write_response(writer, &response).await
@@ -205,6 +211,7 @@ impl SessionOutput {
                 response,
                 #[cfg(feature = "cloud")]
                 paging,
+                ..
             } => {
                 let count = response.sessions.len();
                 let _ = writeln!(
@@ -368,7 +375,7 @@ pub(crate) async fn get(args: GetArgs, config: Config) -> Result<SessionOutput, 
         message_view,
         #[cfg(feature = "cloud")]
             evidence: _,
-        json,
+        output,
     } = args;
     let response = match source {
         GetSource::Local => {
@@ -392,7 +399,7 @@ pub(crate) async fn get(args: GetArgs, config: Config) -> Result<SessionOutput, 
         }
     };
     Ok(SessionOutput {
-        json,
+        output,
         result: SessionResult::Get(Box::new(response)),
     })
 }
