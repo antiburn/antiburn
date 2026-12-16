@@ -685,37 +685,19 @@ impl SessionReader for ClaudeSessionReader {
 }
 
 impl ClaudeSessionReader {
-    /// Return a replay key and a retention flag for each eligible line in
-    /// a bounded JSONL batch. Check all keys against prior batches, but
-    /// remember only retained keys. A replay can lack its original parent
-    /// in the current batch. Set `continued` only for a transcript suffix.
-    pub fn replay_keys(
-        content: &str,
-        continued: bool,
-    ) -> impl Iterator<Item = Option<([u8; 32], bool)>> + '_ {
+    /// Identify a record independently of batch boundaries. A prefix scan can
+    /// resume without its earlier parents, so check each non-UUID record as
+    /// a retained start and require an exact match of the entire record.
+    pub fn replay_key(record: &str) -> Option<[u8; 32]> {
         use sha2::{Digest, Sha256};
 
-        let mut root = retained_root::ClaudeRetainedRoot::for_user_slot();
-        content.lines().map(move |record| {
-            let value = serde_json::from_str::<Value>(record).ok()?;
-            let uuid = thread_identity_field(&value, "uuid").and_then(|id| parse_uuid_u128(&id));
-            if continued
-                && root.is_pristine_user_slot()
-                && retained_root::retained_parent(&value).is_some()
-            {
-                root.observe_retained_start(&value);
-            } else if !root.exact_record_replay(&value) {
-                root.observe_user_slot(&value);
-            }
-            if let Some(uuid) = uuid {
-                return Some((Sha256::digest(uuid.to_be_bytes()).into(), true));
-            }
-            if !retained_root::is_characterized_cli(&value) || !value["uuid"].is_string() {
-                return None;
-            }
-            let key = Sha256::digest(value.to_string().as_bytes()).into();
-            Some((key, root.exact_record_replay(&value)))
-        })
+        let value = serde_json::from_str::<Value>(record).ok()?;
+        if let Some(uuid) =
+            thread_identity_field(&value, "uuid").and_then(|id| parse_uuid_u128(&id))
+        {
+            return Some(Sha256::digest(uuid.to_be_bytes()).into());
+        }
+        retained_root::ClaudeRetainedRoot::replay_fingerprint(&value)
     }
 
     /// A fresh [`ClaudeStreamState`], serialized. A caller starting the

@@ -275,6 +275,58 @@ fn non_uuid_replay_does_not_need_its_parent_in_the_new_batch() {
 }
 
 #[test]
+fn replayed_root_does_not_displace_the_parent_of_a_later_replay() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("synthetic.jsonl");
+    let record = |id: &str, parent: Option<&str>| {
+        serde_json::json!({
+            "type": "user", "version": "2.1.278", "entrypoint": "cli",
+            "isSidechain": false, "sessionId": "synthetic",
+            "uuid": id, "parentUuid": parent, "message": {"role": "user", "content": id}
+        })
+        .to_string()
+    };
+    let a = record("A", None);
+    let b = record("B", Some("A"));
+    let c = record("C", Some("B"));
+    let padding = "{}\n".repeat(254);
+    for gap in [0, 24 * 1024 * 1024 + 32] {
+        let mut file = fs::File::create(&path).unwrap();
+        write!(file, "{a}\n{b}\n{padding}").unwrap();
+        if gap > 0 {
+            file.seek(SeekFrom::Current(gap)).unwrap();
+            writeln!(file).unwrap();
+        }
+        writeln!(file, "{a}\n{c}\n{padding}{c}").unwrap();
+        drop(file);
+        let view = MessageView::Original;
+        let mut cursor = None;
+        let mut pages = Vec::new();
+        for _ in 0..12 {
+            let page = read_local(claude(&path), view, cursor.as_deref(), false).unwrap();
+            pages.push(page.document.messages);
+            cursor = page.page.unwrap().next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(cursor.is_none());
+        let full = read_local(claude(&path), view, None, true).unwrap();
+        assert_eq!(pages.iter().map(Vec::len).sum::<usize>(), 3, "gap {gap}");
+        assert_eq!(full.document.messages.len(), 3);
+        for messages in [
+            pages.into_iter().flatten().collect::<Vec<_>>(),
+            full.document.messages,
+        ] {
+            for (index, id) in ["A", "B", "C"].into_iter().enumerate() {
+                assert_eq!(messages[index].id, format!("message:{index}"));
+                assert_eq!(messages[index].parts[0].text.as_deref(), Some(id));
+            }
+        }
+    }
+}
+
+#[test]
 fn prefix_check_resumes_without_losing_an_earlier_replay_match() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("synthetic.jsonl");

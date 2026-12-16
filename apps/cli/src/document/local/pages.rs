@@ -312,40 +312,38 @@ fn remove_replays(
     full: bool,
     seen: &mut Option<HashSet<ReplayKey>>,
 ) -> Result<bool, String> {
-    let end = position.source.offset;
-    let keys: Vec<_> = ClaudeSessionReader::replay_keys(content, end != 0).collect();
-    let mut candidates = HashMap::<ReplayKey, Vec<usize>>::new();
     if seen
         .as_ref()
         .is_some_and(|set| set.len() > FULL_KEY_LIMIT - BATCH_RECORDS)
     {
         *seen = None;
     }
-    let check_prefix = seen.is_none();
     let mut batch_keys = HashSet::new();
+    let mut candidates = HashMap::new();
+    let check_prefix = seen.is_none();
     let exact = seen.as_mut().unwrap_or(&mut batch_keys);
-    for (index, entry) in keys.iter().enumerate() {
-        let Some((key, retained)) = entry else {
+    let mut new_keys = Vec::new();
+    for (index, line) in content.lines().enumerate() {
+        let Some(key) = ClaudeSessionReader::replay_key(line) else {
             continue;
         };
         let word = &mut position.replays[index / 128];
         let mask = 1 << (index % 128);
-        if exact.contains(key) {
+        if !exact.insert(key) {
             *word |= mask;
-        } else if check_prefix && *word & mask == 0 && position.seen.contains(key) {
-            candidates.entry(*key).or_default().push(index);
-        }
-        if *retained {
-            exact.insert(*key);
+        } else if check_prefix && position.seen.contains(&key) {
+            if *word & mask == 0 {
+                candidates.insert(key, index);
+            }
+        } else {
+            new_keys.push(key);
         }
     }
     if !candidates.is_empty() && !check_matches(file, position, full, candidates)? {
         return Ok(false);
     }
-    for (key, retained) in keys.iter().flatten() {
-        if *retained {
-            position.seen.insert(key);
-        }
+    for key in new_keys {
+        position.seen.insert(&key);
     }
     if position.replays.iter().any(|word| *word != 0) {
         *content = content
@@ -363,7 +361,7 @@ fn check_matches(
     file: &mut File,
     position: &mut Position,
     full: bool,
-    mut candidates: HashMap<ReplayKey, Vec<usize>>,
+    mut candidates: HashMap<ReplayKey, usize>,
 ) -> Result<bool, String> {
     let start = position.prefix.offset;
     let end = position.source.offset;
@@ -372,15 +370,14 @@ fn check_matches(
         if !full && position.prefix.offset - start >= PREFIX_BYTES {
             return Ok(false);
         }
-        let continued = position.prefix.offset != 0;
         let earlier = read_batch(&mut reader, &mut position.prefix, end)?;
-        for (key, retained) in
-            ClaudeSessionReader::replay_keys(&earlier.content, continued).flatten()
+        for key in earlier
+            .content
+            .lines()
+            .filter_map(ClaudeSessionReader::replay_key)
         {
-            if retained && let Some(indices) = candidates.remove(&key) {
-                for index in indices {
-                    position.replays[index / 128] |= 1 << (index % 128);
-                }
+            if let Some(index) = candidates.remove(&key) {
+                position.replays[index / 128] |= 1 << (index % 128);
             }
         }
     }

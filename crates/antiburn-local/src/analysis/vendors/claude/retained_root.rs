@@ -102,6 +102,19 @@ impl ClaudeRetainedRoot {
             .is_some_and(|id| self.fingerprints.contains_key(id))
     }
 
+    /// A resumed page can start after an omitted parent. Only use the
+    /// fingerprint if this record qualifies as a retained start on its own.
+    pub(super) fn replay_fingerprint(record: &Value) -> Option<[u8; 32]> {
+        let id = bounded_id(&record["uuid"])?;
+        let mut root = Self::for_user_slot();
+        if retained_parent(record).is_some() {
+            root.observe_retained_start(record);
+        } else {
+            root.observe_user_slot(record);
+        }
+        root.fingerprints.remove(id)
+    }
+
     pub(super) fn exact_record_replay(&self, record: &Value) -> bool {
         record["uuid"]
             .as_str()
