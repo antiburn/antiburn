@@ -818,10 +818,9 @@ fn reads_one_document_and_drops_unknown_fields() {
     );
     assert!(!result.to_string().contains("synthetic"));
     assert!(result.get("title").is_none());
-    assert!(
-        result["document"]["header"]["agent"]
-            .get("version")
-            .is_none()
+    assert_eq!(
+        result["document"]["header"]["agent"],
+        json!({"name":"claude-code","version":null})
     );
     assert_cloud_request(
         server,

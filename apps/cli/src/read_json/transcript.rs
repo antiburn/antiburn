@@ -126,7 +126,7 @@ fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>)
                 "outcome",
             ],
         );
-        if let Some(agent) = header.get_mut("agent") {
+        if local && let Some(agent) = header.get_mut("agent") {
             omit_nulls(agent);
         }
     }
