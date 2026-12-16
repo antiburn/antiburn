@@ -2062,6 +2062,8 @@ fn flat_reads_keep_public_metadata_and_omit_unknown_nested_fields() {
     assert_eq!(compact["workspace_id"], WORKSPACE);
     assert_eq!(compact["page"], reply["page"]);
     let short = &compact["items"][0];
+    assert_eq!(compact["catalog_coverage"], "current");
+    assert!(short.get("catalog_coverage").is_none());
     assert_eq!(short["links"]["pull_requests"][0]["number"], 42);
     assert_eq!(short["links"]["pull_requests_truncated"], true);
     assert_eq!(short["relationships"]["parent_session_id"], OTHER);

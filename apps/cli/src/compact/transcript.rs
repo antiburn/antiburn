@@ -27,42 +27,71 @@ pub(crate) fn evidence(
         omit_nulls(&mut body["target"]);
     }
     let mut content = body["content"].take();
-    body["document"] = content["document"].take();
     body["page_kind"] = content["kind"].take();
-    for key in ["ranges", "fragments"] {
-        if content[key].as_array().is_some_and(|a| !a.is_empty()) {
-            body[key] = content[key].take();
-        }
-    }
     // A fragment can split an arbitrary JSON payload. Keep its original byte
     // coordinates, but never print an unclassified payload as speaker text.
-    let conversation = body["message_view"] == "conversation";
-    for fragment in body
-        .get_mut("fragments")
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-    {
+    let mut fragments = content["fragments"].take();
+    for fragment in fragments.as_array_mut().into_iter().flatten() {
         let path = fragment["path"].as_str().unwrap_or_default();
-        let text = matches!(
-            path.split('/').collect::<Vec<_>>().as_slice(),
-            ["", "messages", _, "parts", _, "text"]
-        );
-        if !(conversation && text && fragment["encoding"] == "utf8")
+        if !(body["message_view"] == "conversation"
+            && fragment["encoding"] == "utf8"
+            && conversation_text(&content, path))
             && let Some(fields) = fragment.as_object_mut()
         {
             fields.remove("data");
             fields.insert("data_omitted".into(), json!(true));
         }
     }
+    if fragments.as_array().is_some_and(|a| !a.is_empty()) {
+        body["fragments"] = fragments;
+    }
+    if content["ranges"].as_array().is_some_and(|a| !a.is_empty()) {
+        body["ranges"] = content["ranges"].take();
+    }
+    body["document"] = content["document"].take();
     transcript(&mut body, message_id, part_id);
     super::render(&body)
+}
+
+/// Paths use original indices. Check any speaker and part type on this slice
+/// before filtering messages. Older conversation pages can omit both.
+#[cfg(feature = "cloud")]
+fn conversation_text(content: &Value, path: &str) -> bool {
+    let tokens = path.split('/').collect::<Vec<_>>();
+    let ["", "messages", message, "parts", part, "text"] = tokens.as_slice() else {
+        return false;
+    };
+    let index = |array: &str, position: &str| {
+        let start = content["ranges"]
+            .as_array()?
+            .iter()
+            .find(|range| range["path"] == array)
+            .and_then(|range| range["start"].as_u64())
+            .unwrap_or(0);
+        usize::try_from(position.parse::<u64>().ok()?.checked_sub(start)?).ok()
+    };
+    let Some(m) = index("/messages", message) else {
+        return false;
+    };
+    let Some(p) = index(&format!("/messages/{message}/parts"), part) else {
+        return false;
+    };
+    let message = &content["document"]["messages"][m];
+    speaker_text(message)
+        && matches!(
+            message["parts"][p]["type"].as_str(),
+            Some("text" | "refusal") | None
+        )
+}
+
+fn speaker_text(message: &Value) -> bool {
+    matches!(message["role"].as_str(), Some("user" | "assistant") | None)
 }
 
 fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>) {
     omit_nulls(body);
     if let Some(summary) = body.get_mut("summary") {
-        session(summary, None, false);
+        session(summary, None, false, None);
         if let Some(fields) = summary.as_object_mut() {
             for key in ["session_id", "revision", "title"] {
                 fields.remove(key);
@@ -70,6 +99,7 @@ fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>)
         }
     }
     let has_fragments = body.get("fragments").is_some();
+    let has_more = body.get("continuation").is_some();
     let document = &mut body["document"];
     keep(document, &["header", "messages", "coverage"]);
     if let Some(header) = document.get_mut("header") {
@@ -107,7 +137,7 @@ fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>)
             {
                 message["id"] = json!(id);
             }
-            let speaker = matches!(message["role"].as_str(), Some("user" | "assistant") | None);
+            let speaker = speaker_text(message);
             if let Some(parts) = message.get_mut("parts").and_then(Value::as_array_mut) {
                 select_parts(parts, speaker, part_id);
                 if !parts.is_empty() {
@@ -117,9 +147,21 @@ fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>)
             message["outcome"].is_object() || message_id.is_some() || has_fragments
         });
         if messages.is_empty() && !has_fragments {
-            document["notice"] = json!(
-                "No readable messages in this selection. Check coverage and any continuation. Use --json without --compact for details."
-            );
+            let reason = document["coverage"]["limitations"]
+                .as_array()
+                .and_then(|items| items.iter().find(|item| item["area"] == "messages"))
+                .and_then(|item| item["reason"].as_str());
+            let next = if has_more {
+                "Use --continuation to read the next page."
+            } else {
+                "Use --json without --compact for details."
+            };
+            let reason = reason
+                .map(|r| format!(" Recorded message gap: {r}."))
+                .unwrap_or_default();
+            document["notice"] = json!(format!(
+                "No readable messages in this selection.{reason} {next}"
+            ));
         }
     }
 }

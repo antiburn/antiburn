@@ -199,6 +199,67 @@ fn evidence_keeps_utf8_offsets_without_dumping_tool_fragments() {
 }
 
 #[test]
+fn sparse_fragments_follow_the_speaker_and_part_at_the_original_offsets() {
+    let mut page = evidence_page();
+    let content = &mut page["content"];
+    content["ranges"] = json!([
+        {"path":"/messages","start":4},
+        {"path":"/messages/4/parts","start":8}
+    ]);
+    content["document"]["messages"] = json!([
+        {"role":"assistant","parts":[{"type":"thinking"},{"type":"text"}]},
+        {"role":"system","parts":[{"type":"text"}]}
+    ]);
+    let fragment = |path: &str, data: &str| json!({"path":path,"encoding":"utf8","offset_bytes":0,"data":data,"complete":true});
+    content["fragments"] = json!([
+        fragment("/messages/4/parts/8/text", "hidden reasoning"),
+        fragment("/messages/4/parts/9/text", "visible answer"),
+        fragment("/messages/5/parts/0/text", "hidden setup")
+    ]);
+    let (origin, server) = serve(http("200 OK", &page.to_string()));
+    let result = read_success(Fixture::new(&origin).run(&[
+        "get",
+        SESSION,
+        "--source",
+        "cloud",
+        "--evidence",
+        "--compact",
+    ]));
+    server.join().unwrap();
+    assert_eq!(result["fragments"][0]["data_omitted"], true);
+    assert_eq!(result["fragments"][1]["data"], "visible answer");
+    assert_eq!(result["fragments"][2]["data_omitted"], true);
+    assert!(!result.to_string().contains("hidden"));
+}
+
+#[test]
+fn empty_page_explains_the_message_gap_and_how_to_continue() {
+    let mut page = evidence_page();
+    page["content"]["document"] = json!({
+        "messages":[],
+        "coverage":{"limitations":[
+            {"area":"billing","reason":"unknown_rate"},
+            {"area":"messages","reason":"missing_history"}
+        ]}
+    });
+    page["continuation"] = json!("next");
+    let (origin, server) = serve(http("200 OK", &page.to_string()));
+    let result = read_success(Fixture::new(&origin).run(&[
+        "get",
+        SESSION,
+        "--source",
+        "cloud",
+        "--evidence",
+        "--compact",
+    ]));
+    server.join().unwrap();
+    let notice = result["document"]["notice"].as_str().unwrap();
+    assert!(notice.contains("missing_history"));
+    assert!(!notice.contains("unknown_rate"));
+    assert!(notice.contains("--continuation"));
+}
+
+#[test]
 fn compact_original_is_rejected_before_accessing_a_document() {
     for flag in ["--full", "--evidence"] {
         let output = Fixture::new("http://127.0.0.1:1")

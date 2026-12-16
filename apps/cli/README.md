@@ -176,7 +176,9 @@ Check `compact_version: 1`. Missing fields do not prove absence or zero.
 - For local search, read `sessions[].identity`. For Cloud, use the top-level
   `workspace_id` with each row's `session_id` and `revision`. Combined search
   keeps `sources` and separate `local` and `cloud` objects per hit.
-  `execution_origin` describes recorded execution, not the read source.
+  `execution_origin` is the service's classification. It can reflect a capture
+  default. It does not prove where a machine ran. Check `catalog_coverage`
+  on the page unless a row gives a different value.
 - `match.target` locates a text hit. `matched_event` locates an action. They
   can point to different parts. Use both message and part IDs with the same
   revision. Check coverage, truncation and `summary` before reporting totals.
@@ -199,6 +201,7 @@ Check `compact_version: 1`. Missing fields do not prove absence or zero.
   the conversation view for Cloud sessions.
 - Evidence `ranges` and `fragments` describe the original page, not positions
   in the shorter output. Conversation text fragments keep UTF-8 byte offsets.
+  Compact output omits fragment data for setup, reasoning and tool payloads.
   For `data_omitted`, repeat the read with `--json` alone. Pass `continuation`
   to `--continuation` with the same session, workspace and message view.
   Omit the revision and target flags. Stop when there is no continuation.

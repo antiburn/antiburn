@@ -46,10 +46,11 @@ pub(crate) fn search(response: &SearchResponse, sort: Option<&str>) -> Result<Ve
         fields.remove("sources");
     }
     body["page"] = page;
+    let catalog = body.get("catalog_coverage").cloned();
     for row in body["sessions"].as_array_mut().into_iter().flatten() {
         if source == "all" {
             if let Some(cloud) = row.get_mut("cloud") {
-                session(cloud, sort, true);
+                session(cloud, sort, true, catalog.as_ref());
             }
             if let Some(local) = row.get_mut("local") {
                 omit_nulls(local);
@@ -57,7 +58,7 @@ pub(crate) fn search(response: &SearchResponse, sort: Option<&str>) -> Result<Ve
         } else {
             *row = row[source].take();
             if source == "cloud" {
-                session(row, sort, false);
+                session(row, sort, false, catalog.as_ref());
             } else {
                 omit_nulls(row);
             }
@@ -85,20 +86,24 @@ pub(crate) fn list(
         fields.remove("rank_version");
     }
     omit_nulls(&mut body["page"]);
+    let catalog = body.get("catalog_coverage").cloned();
     for row in body["items"].as_array_mut().into_iter().flatten() {
-        session(row, sort, false);
+        session(row, sort, false, catalog.as_ref());
     }
     render(&body)
 }
 
 /// Keep the reported counters for token sorts. Native and request counts can
 /// overlap. Never add them or invent a missing sort key.
-fn session(row: &mut Value, sort: Option<&str>, mixed: bool) {
+fn session(row: &mut Value, sort: Option<&str>, mixed: bool, catalog: Option<&Value>) {
     let Some(fields) = row.as_object_mut() else {
         return;
     };
     if !mixed {
         fields.remove("workspace_id");
+    }
+    if fields.get("catalog_coverage") == catalog {
+        fields.remove("catalog_coverage");
     }
     let key = sort.unwrap_or_default().trim_start_matches('-');
     if key != "cost" {
