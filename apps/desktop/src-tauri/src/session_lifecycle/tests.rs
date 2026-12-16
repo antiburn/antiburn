@@ -457,6 +457,29 @@ fn live(events: &SessionEvents) -> Vec<LiveSession> {
 
 const BASE: i64 = 1_000_000;
 
+#[test]
+fn first_snapshot_includes_all_seed_pages_before_the_actor_starts() {
+    let source = Scripted::default();
+    let page = (0..RECONCILE_PAGE)
+        .map(|index| presence(&format!("active-{index}"), 1, BASE))
+        .collect::<Vec<_>>();
+    let cursor = ActiveCursor::after(page.last().unwrap());
+    source.active_pages.lock().unwrap().extend([
+        Ok((page, Revision(1))),
+        Ok((vec![presence("last", 1, BASE - 1)], Revision(1))),
+    ]);
+    let events = SessionEvents::seeded(&source, BASE);
+    let snapshot = events.snapshot(usize::MAX);
+    assert_eq!(snapshot.seq, 0);
+    assert_eq!(snapshot.sessions.len(), RECONCILE_PAGE + 1);
+    assert_eq!(
+        snapshot.sessions.last().unwrap().session,
+        session_ref("last")
+    );
+    assert_eq!(source.active_requests.lock().unwrap()[1].1, Some(cursor));
+    assert!(events.claim_actor().is_some());
+}
+
 #[tokio::test(start_paused = true)]
 async fn touched_publishes_activity_with_the_same_key_and_time() {
     let harness = start(BASE, Vec::new());

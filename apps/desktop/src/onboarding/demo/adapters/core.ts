@@ -328,6 +328,7 @@ const hudDetail = {
 }
 
 const nudge = {
+  generation: 1,
   id: "fixture-usage-milestone",
   kind: "usageMilestone",
   tone: "warning",

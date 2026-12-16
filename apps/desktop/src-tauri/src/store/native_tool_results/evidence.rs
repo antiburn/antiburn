@@ -227,7 +227,7 @@ fn read_in(
         p.claim_fence, p.live_eligible, p.gap_reason, p.event_kind, p.first_eligible_publication,
         p.dependency_binding_json, p.session_selection_json, p.gap_kind FROM native_tool_result_publication p
         WHERE p.publication_sequence > ?1 AND {target}
-          AND (?3 IS NULL OR (p.environment_key = ?3 AND EXISTS(SELECT 1 FROM session s
+          AND (?3 IS NULL OR (p.environment_key = ?3 AND EXISTS(SELECT 1 FROM current_session s
             WHERE s.environment_key = p.environment_key AND s.agent = p.agent AND s.session_id = p.session_id
               AND s.cwd = ?4 AND (p.session_incarnation IS NULL OR
                 (p.session_incarnation = s.incarnation AND p.project_cwd = ?4)))))
@@ -1000,7 +1000,7 @@ pub(crate) fn current_binding_in(
     }
     let binding = connection.query_row("SELECT c.event_kind, c.source_format, c.native_revision, c.publication_sequence, c.payload_json
         FROM native_tool_result_current c JOIN native_tool_result_publication p USING(publication_sequence)
-        JOIN session s ON s.environment_key = c.environment_key AND s.agent = c.agent AND s.session_id = c.session_id
+        JOIN current_session s ON s.environment_key = c.environment_key AND s.agent = c.agent AND s.session_id = c.session_id
         WHERE c.environment_key = ?1 AND c.agent = ?2 AND c.session_id = ?3 AND c.native_identity = ?4 AND c.is_removed = 0
           AND p.session_incarnation = s.incarnation AND p.project_cwd IS s.cwd",
         params![session.environment_key, session.agent, session.session_id, identity], |r| {

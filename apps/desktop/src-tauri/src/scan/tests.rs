@@ -4,6 +4,9 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::sync::Mutex;
 
+#[path = "tests/opencode_schedule_integration_tests.rs"]
+mod opencode_schedule_tests;
+
 /// A synthetic Claude store: `<home>/.claude/projects/<encoded>/<id>.jsonl`.
 /// Every value is fictional; the shapes are what the engine's scanner reads.
 fn write_claude_session(home: &std::path::Path, session_id: &str) -> std::path::PathBuf {
@@ -271,6 +274,29 @@ async fn opencode_probe_coalesces_newer_snapshots_and_keeps_new_sessions_first()
     ));
     assert_eq!(pending.len(), 2);
     assert_eq!(pending[0].log.updated_at, Some(40));
+}
+
+#[test]
+fn opencode_failed_probe_keeps_a_retry_while_history_advances() {
+    let mut schedule = OpenCodeSchedule::default();
+    let now = tokio::time::Instant::now();
+    assert!(schedule.admit_hint(now));
+    assert!(!schedule.admit_hint(now + Duration::from_secs(1)));
+    assert!(schedule.admit_hint(now + Duration::from_secs(2)));
+    let now = now + Duration::from_secs(3);
+    schedule.commit(OpenCodeResult::Probe(false), now);
+    assert!(!schedule.admit_hint(now + Duration::from_secs(9)));
+    assert_eq!(schedule.retry_probe, Some(now + Duration::from_secs(10)));
+    let resume = schedule.resume.unwrap();
+    assert!(resume < schedule.retry_probe.unwrap());
+    schedule.commit(OpenCodeResult::History(Default::default(), None), resume);
+    assert_eq!(schedule.resume, None);
+    assert_eq!(schedule.retry_probe, Some(now + Duration::from_secs(10)));
+    schedule.commit(OpenCodeResult::Probe(true), now + Duration::from_secs(10));
+    let due = schedule.resume;
+    schedule.commit(OpenCodeResult::Probe(true), now + Duration::from_secs(12));
+    assert_eq!(schedule.retry_probe, None);
+    assert_eq!(schedule.resume, due);
 }
 
 #[test]
@@ -2331,6 +2357,7 @@ fn incomplete_source_refresh_requeues_replay_keys_at_the_agent_deadline() {
         project_deferral_replays: Arc::new(HashSet::from([key.clone()])),
     };
     let summary = || PassSummary {
+        opencode: None,
         sessions: 0,
         list_changed: false,
         re_described: 0,
@@ -2790,6 +2817,7 @@ fn anonymous_generations_increase_and_the_ledger_keeps_the_highest_per_agent() {
 #[test]
 fn an_exhausted_generation_counter_issues_nothing_rather_than_wrapping() {
     let mut ledger = AnonymousLedger {
+        opencode_start: None,
         next: u64::MAX,
         outstanding: BTreeMap::new(),
     };
@@ -3078,7 +3106,7 @@ fn assert_scheduler_source_contract(source: &str) {
 
     // Complete discovery passes use the covered helper. A retry pass checks
     // selected sessions and cannot cover anonymous agent activity.
-    assert_eq!(production.matches("run_covered_pass(").count(), 4);
+    assert_eq!(production.matches("run_covered_pass(").count(), 5);
     let retry_dispatch = production
         .split_once("if !source_refreshes.is_empty() {")
         .unwrap()

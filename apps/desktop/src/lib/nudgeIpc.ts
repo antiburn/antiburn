@@ -18,7 +18,7 @@ const noShellUnlisten: UnlistenFn = () => undefined
  * so a new trigger is a new variant here and a new payload builder in Rust,
  * with no change to the notification UI.
  */
-export type NudgeKind =
+type NudgeKind =
   "updateAvailable" | "diskSpaceLow" | "usageMilestone" | "menuBarLocation" | "test"
 
 /** Visual tone — informational, positive, or attention. Mirrors Rust `NudgeTone`. */
@@ -44,7 +44,7 @@ export interface NudgeAction {
 }
 
 /**
- * Payload of the `nudge:show` event. Mirrors Rust `Nudge`.
+ * Notification content. Mirrors Rust `Nudge`.
  *
  * Empty optionals are omitted on the wire (`skip_serializing_if` in Rust), so
  * `recommendations` arrives absent rather than as `[]`.
@@ -67,6 +67,11 @@ export interface Nudge {
   timeoutMs?: number
 }
 
+/** The shell assigns a generation on show and keeps it on every ready replay. */
+export interface NudgeDelivery extends Nudge {
+  generation: number
+}
+
 /* -------------------------------------------------------------------------
  * Nudge commands
  *
@@ -79,22 +84,21 @@ export interface Nudge {
 /**
  * Report a clicked CTA back to the crate.
  *
- * The crate hands `(kind, actionId, target)` to the shell's `on_action`
- * callback and then dismisses the notification, so this both acts and closes.
+ * The shell runs the clicked action but dismisses only the card that sent it.
  */
 export async function nudgeAction(
-  kind: NudgeKind,
+  nudge: Pick<Nudge, "id" | "kind">,
   actionId: string,
   target?: NudgeActionTarget,
 ): Promise<void> {
   if (!isTauri()) return
-  await invoke("nudge_action", { kind, actionId, target })
+  await invoke("nudge_action", { nudgeId: nudge.id, kind: nudge.kind, actionId, target })
 }
 
 /** Hide the notification without acting (close button, or the auto-dismiss timeout). */
-export async function dismissNudge(): Promise<void> {
+export async function dismissNudge(nudgeId: string): Promise<void> {
   if (!isTauri()) return
-  await invoke("nudge_dismiss")
+  await invoke("nudge_dismiss", { nudgeId })
 }
 
 /**
@@ -104,9 +108,9 @@ export async function dismissNudge(): Promise<void> {
  * shows it in one step — which is what stops the notification from visibly
  * resizing on screen as it appears.
  */
-export async function revealNudge(height: number): Promise<void> {
+export async function revealNudge(height: number, generation: number): Promise<void> {
   if (!isTauri()) return
-  await invoke("nudge_reveal", { height })
+  await invoke("nudge_reveal", { height, generation })
 }
 
 /**
@@ -114,9 +118,9 @@ export async function revealNudge(height: number): Promise<void> {
  * expanded or collapsed on hover). On macOS the native frame animates with the
  * system's resize ease, anchored at its top edge; elsewhere it snaps.
  */
-export async function resizeNudge(height: number): Promise<void> {
+export async function resizeNudge(height: number, generation: number): Promise<void> {
   if (!isTauri()) return
-  await invoke("nudge_resize", { height })
+  await invoke("nudge_resize", { height, generation })
 }
 
 /**
@@ -148,15 +152,17 @@ export async function setNudgeHovered(hovered: boolean): Promise<void> {
 
 /**
  * Event the nudge crate emits to the notification window, carrying the
- * {@link Nudge} to draw. Mirrors `NUDGE_SHOW_EVENT` in
+ * {@link NudgeDelivery} to draw. Mirrors `NUDGE_SHOW_EVENT` in
  * `src-tauri/crates/nudge/src/lib.rs`.
  */
 const NUDGE_SHOW_EVENT = "nudge:show"
 
 /** Subscribe to incoming nudges. The returned function unsubscribes. */
-export async function onNudgeShow(handler: (nudge: Nudge) => void): Promise<UnlistenFn> {
+export async function onNudgeShow(
+  handler: (nudge: NudgeDelivery) => void,
+): Promise<UnlistenFn> {
   if (!isTauri()) return noShellUnlisten
-  return listen<Nudge>(NUDGE_SHOW_EVENT, (event) => handler(event.payload))
+  return listen<NudgeDelivery>(NUDGE_SHOW_EVENT, (event) => handler(event.payload))
 }
 
 /**

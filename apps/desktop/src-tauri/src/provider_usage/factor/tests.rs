@@ -305,7 +305,7 @@ fn learn_names_every_touched_provider_account_and_lane() {
     push_observation(&store, period_id, 100, 10.0, None);
     push_observation(&store, period_id, 200, 15.0, None);
 
-    let (_learned, touched) = learn(&store, 300);
+    let touched = learn(&store, 300).touched;
 
     assert_eq!(
         touched,
@@ -486,6 +486,72 @@ fn the_weighted_median_is_not_pulled_by_one_outlier() {
 }
 
 #[test]
+fn a_busy_store_and_failed_point_or_residual_writes_leave_backfill_eligible_for_retry() {
+    let store = memory_store();
+    observe_account(&store);
+    let key = insert_session(&store, "s1");
+    insert_turn(&store, &key, 150_000, 200_000, MODEL);
+    let period = insert_period(&store, 0, 18_000);
+    push_observation(&store, period, 100, 10.0, None);
+    push_observation(&store, period, 200, 15.0, None);
+    let guard = store.try_begin_limit_factor_learn().unwrap();
+    assert!(!learn(&store, 20_000).complete);
+    drop(guard);
+    store
+        .lock()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_point BEFORE INSERT ON provider_limit_factor_point
+         BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+        )
+        .unwrap();
+    let failed = learn(&store, 20_000);
+    assert!(!failed.complete);
+    assert!(!failed.changed);
+    store
+        .lock()
+        .execute_batch("DROP TRIGGER fail_point")
+        .unwrap();
+    store
+        .lock()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_residual BEFORE INSERT ON provider_limit_residual
+         BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+        )
+        .unwrap();
+    let failed = learn(&store, 20_001);
+    assert!(!failed.complete);
+    assert!(failed.changed);
+    assert!(failed.learned.is_empty());
+    store
+        .lock()
+        .execute_batch("DROP TRIGGER fail_residual")
+        .unwrap();
+    let retry = learn(&store, 20_002);
+    assert!(retry.complete);
+    assert!(!retry.changed);
+    assert!(retry.learned[0].residual.is_some());
+    assert_eq!(count_points(&store), 1);
+}
+
+#[cfg(feature = "analytics")]
+#[test]
+fn a_quiet_window_remains_visible_after_learning_catches_up() {
+    let store = memory_store();
+    let period = insert_period(&store, 0, 18_000);
+    push_observation(&store, period, 100, 10.0, None);
+    let pass = learn(&store, 300);
+    assert!(pass.complete);
+    assert_eq!(pass.touched.len(), 1);
+    assert!(
+        store
+            .provider_limit_candidate_periods(18_001 - RECOMPUTE_WINDOW_SECS)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(recent_quota_lanes(&store, 18_001).unwrap(), pass.touched);
+}
+
+#[test]
 fn a_point_is_appended_only_when_the_factor_actually_changes() {
     let store = memory_store();
     observe_account(&store);
@@ -495,11 +561,14 @@ fn a_point_is_appended_only_when_the_factor_actually_changes() {
     push_observation(&store, period_id, 100, 10.0, None);
     push_observation(&store, period_id, 200, 15.0, None);
 
-    learn(&store, 300);
+    assert!(learn(&store, 300).changed);
     assert_eq!(count_points(&store), 1);
 
     // Recomputing the same pair with nothing new changes nothing.
-    learn(&store, 400);
+    let repeated = learn(&store, 400);
+    assert!(repeated.complete);
+    assert!(!repeated.changed);
+    assert!(!repeated.learned.is_empty());
     assert_eq!(
         count_points(&store),
         1,
@@ -508,7 +577,7 @@ fn a_point_is_appended_only_when_the_factor_actually_changes() {
 
     // A late turn changes the same interval, so the point is replaced.
     insert_turn(&store, &key, 180_000, 400_000, MODEL); // +$2.00
-    learn(&store, 500);
+    assert!(learn(&store, 500).changed);
     assert_eq!(
         count_points(&store),
         1,
@@ -726,7 +795,7 @@ fn a_plan_tier_change_with_the_same_plan_drops_earlier_samples_and_appends_a_poi
     insert_turn(&store, &key, 150_000, 200_000, MODEL); // $1.00
     insert_turn(&store, &key, 250_000, 200_000, MODEL); // $1.00
     insert_turn(&store, &key, 350_000, 200_000, MODEL); // $1.00
-    let (learned, _touched) = learn(&store, 450);
+    let learned = learn(&store, 450).learned;
     assert_eq!(learned.len(), 1);
     assert_eq!(learned[0].plan.as_deref(), Some("max"));
     assert_eq!(
@@ -756,7 +825,7 @@ fn a_plan_tier_change_with_the_same_plan_drops_earlier_samples_and_appends_a_poi
         Some("default_claude_max_20x"),
     );
     insert_turn(&store, &key, 450_000, 400_000, MODEL); // $2.00
-    let (learned, _touched) = learn(&store, 600);
+    let learned = learn(&store, 600).learned;
     assert_eq!(learned.len(), 1);
     assert_eq!(learned[0].plan.as_deref(), Some("max"));
     assert_eq!(

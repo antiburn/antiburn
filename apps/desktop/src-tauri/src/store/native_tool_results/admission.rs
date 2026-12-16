@@ -5,6 +5,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::store::SessionKey;
+use crate::store::burn_checks::VISIBLE_CANDIDATE_SQL;
 
 pub(crate) const UNSAFE_REASONS_SQL: &str =
     "'native-unsafe-identity', 'native-unsafe-order', 'native-unsafe-ownership'";
@@ -114,15 +115,20 @@ pub(crate) fn invalidate_in(
 }
 
 pub(crate) fn candidate_current_in(connection: &Connection, candidate: &str) -> Result<bool> {
-    let session: Option<String> = connection
+    let session: Option<(String, bool)> = connection
         .query_row(
-            "SELECT session_key_json FROM burn_check_candidate
-        WHERE candidate_id = ?1",
+            &format!(
+                "SELECT c.session_key_json, {VISIBLE_CANDIDATE_SQL}
+              FROM burn_check_candidate c WHERE c.candidate_id = ?1"
+            ),
             [candidate],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if let Some(session) = session {
+    if let Some((session, visible)) = session {
+        if !visible {
+            return Ok(false);
+        }
         let (environment, agent, session): (String, String, String) =
             serde_json::from_str(&session)?;
         if source_reason_in(connection, &SessionKey::new(environment, agent, session))?.is_some() {

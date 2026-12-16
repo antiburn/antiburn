@@ -410,6 +410,7 @@ enum ComputedAnalysis {
 
 /// One session's analysis, before it is split between the wire payload and
 /// the store.
+#[derive(Clone)]
 pub struct SessionAnalysis {
     /// The parent session's own metrics.
     pub metrics: Option<SessionMetrics>,
@@ -473,7 +474,7 @@ pub struct SessionAnalysis {
 
 /// Keep the original summary fields readable by older Desktop builds.
 /// Turn rows omit the text weights and request context used to allocate prices.
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 struct PublishedSource {
     #[serde(flatten)]
     summary: SessionSummary,
@@ -2971,6 +2972,27 @@ fn published_sources(
         .collect()
 }
 
+/// Keep one published analysis per store. Do not retain turn rows or hold the
+/// cache lock during database reads, copies, or metrics reconstruction.
+#[derive(Default)]
+pub(crate) struct ReplayCache(Mutex<Option<Arc<CachedReplay>>>);
+
+impl ReplayCache {
+    /// Release the retained summary when the user removes session data.
+    pub(crate) fn clear(&self) {
+        let removed = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(removed);
+    }
+}
+
+struct CachedReplay {
+    version: crate::store::ReplayVersion,
+    record: AnalysisRecord,
+    relations: Vec<crate::store::RelationRecord>,
+    agent: AgentKind,
+    analysis: SessionAnalysis,
+}
+
 /// Restore allocations before computing the parent, roster and child costs.
 /// Older multi-source publications have only the inclusive allocation.
 fn replay_sources(
@@ -3022,7 +3044,31 @@ pub fn analysis_from_rows(
     }
     let session_id = key.provider_session_id();
     let metrics_agent = vendor_label(agent);
-    let published = store.published_replay(key).ok().flatten()?;
+    let previous = store
+        .replay_cache
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut hit = None;
+    let published = store
+        .read_replay(key, |current| {
+            hit = previous.as_ref().filter(|entry| {
+                entry.agent == agent
+                    && entry.version == current.version
+                    && entry.record == current.record
+                    && entry.relations == current.relations
+            });
+            hit.is_some()
+        })
+        .ok()
+        .flatten()?;
+    if let Some(entry) = hit {
+        let mut analysis = entry.analysis.clone();
+        analysis.replay_stale = published.stale;
+        analysis.refresh_failed = published.refresh_failed;
+        return Some(analysis);
+    }
     let rows = published.rows;
     let record = published.record;
     let (source_summaries, mut by_source) =
@@ -3069,7 +3115,7 @@ pub fn analysis_from_rows(
     // that publishes these turn rows, so the two are never out of step.
     let roster = published
         .relations
-        .into_iter()
+        .iter()
         .filter(|relation| relation.kind == RelationKind::Subagent)
         .map(|relation| {
             let source = key.provider_id_for(&relation.related_id);
@@ -3078,8 +3124,11 @@ pub fn analysis_from_rows(
             {
                 by_id.insert(relation.related_id.clone(), metrics);
             }
-            let label = relation.label.unwrap_or_else(|| "Sub-agent".to_string());
-            (relation.related_id, label)
+            let label = relation
+                .label
+                .clone()
+                .unwrap_or_else(|| "Sub-agent".to_string());
+            (relation.related_id.clone(), label)
         })
         .collect();
 
@@ -3099,7 +3148,7 @@ pub fn analysis_from_rows(
         // derives the reveal path straight from the stored session record
         // instead of reading this field for a replayed view.
         source_path: None,
-        fingerprint: record.source_fingerprint,
+        fingerprint: record.source_fingerprint.clone(),
         analyzed_generation: record.analyzed_generation,
         started_at_epoch,
         // Nothing new to persist: this call replays the worker's own
@@ -3108,6 +3157,20 @@ pub fn analysis_from_rows(
     });
     replay.replay_stale = published.stale;
     replay.refresh_failed = published.refresh_failed;
+    let cached = Arc::new(CachedReplay {
+        version: published.version,
+        record,
+        relations: published.relations,
+        agent,
+        analysis: replay.clone(),
+    });
+    let replaced = store
+        .replay_cache
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(cached);
+    drop(replaced);
     Some(replay)
 }
 

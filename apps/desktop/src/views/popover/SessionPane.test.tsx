@@ -114,6 +114,20 @@ beforeEach(() => {
   mocks.writeClipboardText.mockResolvedValue(undefined)
 })
 
+it("keeps a saved empty result when a refresh fails", () => {
+  const props = paneProps(null)
+  const { rerender } = render(<SessionPane {...props} error />)
+  expect(screen.getByText("No session analysis available")).toBeVisible()
+  rerender(
+    <SessionPane
+      {...props}
+      payload={{ ...analysisPayload(null), analysisRefreshFailed: true }}
+    />,
+  )
+  expect(screen.getByText("No session analysis available")).toBeVisible()
+  expect(screen.queryByText("Couldn't read this session.")).toBeNull()
+})
+
 it("shows the last published analysis during a refresh and drops it when unavailable", () => {
   const props = paneProps(null)
   const payload: SessionAnalysisPayload = {
@@ -133,14 +147,21 @@ it("shows the last published analysis during a refresh and drops it when unavail
     },
   }
   const { rerender } = render(<SessionPane {...props} payload={payload} />)
+  expect(screen.queryByText("Refreshing session analysis")).toBeNull()
+  rerender(<SessionPane {...props} refreshing payload={payload} />)
   expect(screen.getByText("Refreshing session analysis")).toBeInTheDocument()
   expect(screen.getByRole("tab", { name: /^Cost/ })).toBeVisible()
   rerender(
     <SessionPane {...props} refreshing payload={{ ...payload, analysisRefreshFailed: true }} />,
   )
   expect(screen.queryByText("Refreshing session analysis")).toBeNull()
-  expect(screen.getByText("Refresh failed. Showing the last saved analysis.")).toBeVisible()
+  expect(screen.queryByText(/Refresh failed/)).toBeNull()
   expect(screen.getByRole("tab", { name: /^Cost/ })).toBeVisible()
+  rerender(<SessionPane {...props} error payload={payload} />)
+  expect(screen.queryByText("Couldn't read this session.")).toBeNull()
+  expect(screen.getByRole("tab", { name: /^Cost/ })).toBeVisible()
+  rerender(<SessionPane {...props} error payload={null} />)
+  expect(screen.getByText("Couldn't read this session.")).toBeVisible()
   rerender(<SessionPane {...props} />)
   expect(screen.queryByText(/Refresh failed/)).toBeNull()
   expect(screen.queryByText("Refreshing session analysis")).toBeNull()

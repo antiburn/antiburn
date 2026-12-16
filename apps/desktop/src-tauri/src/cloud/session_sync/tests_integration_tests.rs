@@ -226,6 +226,95 @@ async fn retained_receipt_needs_the_same_indexed_source_snapshot_and_service() {
 }
 
 #[tokio::test]
+async fn opencode_receipt_repair_requires_the_original_key_and_incarnation() {
+    let (directory, store, account) = fixture().await;
+    let mut session = row(
+        &store,
+        "opencode",
+        &opencode_v2_source_label(ID),
+        "providerDb",
+    );
+    let set_locator = |identity: &str| {
+        let cursor = format!(
+            "opencode-admission-v2:{}",
+            serde_json::json!([
+                directory.path().join("opencode.db"),
+                ID,
+                identity,
+                "revision"
+            ])
+        );
+        let db = store.lock();
+        db.execute(
+            "UPDATE session SET activity_cursor = ?1 WHERE session_id = ?2",
+            params![cursor, ID],
+        )
+        .unwrap();
+        local_source(&db, "opencode", ID).unwrap().unwrap()
+    };
+    let old = set_locator("1:42");
+    session.source_revision = Some(local_source_revision(&old, ID));
+    delivery(&store, &account, "accepted", &account.workspace.id, "one");
+    store
+        .lock()
+        .execute(
+            "UPDATE sync_deliveries SET selection = CAST(json_set(CAST(selection AS TEXT),
+             '$.locator.format', 'OpenCodeSqliteV2') AS BLOB) WHERE capture_id = 'accepted'",
+            [],
+        )
+        .unwrap();
+    bind(&store, &account, &session, "one");
+    let current = set_locator("mac-volume:synthetic:42");
+    session.source_revision = Some(local_source_revision(&current, ID));
+    let status = |account: &auth::Session, session: &SessionIdentity| {
+        classify(
+            &store.lock(),
+            account,
+            &TeamAccess::Unchecked,
+            &BTreeSet::from(["accepted".into()]),
+            session,
+        )
+        .unwrap()
+    };
+    let stable = OpenCodeDatabaseBinding::from_activity_cursor(&current.cursor, ID)
+        .unwrap()
+        .session_key(ID);
+    store
+        .lock()
+        .execute(
+            "INSERT INTO opencode_database_alias VALUES (?1, ?2, ?1)",
+            params![ID, stable.session_id],
+        )
+        .unwrap();
+    store
+        .lock()
+        .execute(
+            "INSERT INTO opencode_previous_locator VALUES (?1, 1, '1:42')",
+            [ID],
+        )
+        .unwrap();
+    assert!(!status(&account, &session).uploading);
+    accept(&store, "accepted");
+    assert_eq!(status(&account, &session).copy, CopyStatus::Synced);
+    let mut other = account.clone();
+    other.user.id = "different-account".into();
+    assert_eq!(status(&other, &session).copy, CopyStatus::Local);
+    for identity in ["mac-volume:other:42", "mac-volume:synthetic:43"] {
+        session.source_revision = Some(local_source_revision(&set_locator(identity), ID));
+        assert_eq!(status(&account, &session).copy, CopyStatus::Unknown);
+    }
+    store
+        .lock()
+        .execute("UPDATE session SET incarnation = 2", [])
+        .unwrap();
+    session.source_revision = Some(local_source_revision(
+        &set_locator("mac-volume:synthetic:42"),
+        ID,
+    ));
+    assert_eq!(status(&account, &session).copy, CopyStatus::Unknown);
+}
+
+#[tokio::test]
 async fn team_timeout_preserves_last_verified_proof_but_denial_survives_a_failed_write() {
     let (_directory, store, account) = fixture().await;
     let row = row(&store, "claude-code", "/tmp/claude/session.jsonl", "file");

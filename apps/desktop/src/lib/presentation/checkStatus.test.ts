@@ -122,7 +122,7 @@ describe("sessionBurnCheckPresentation", () => {
   it.each([
     ["pending", "Running Burn Checks…"],
     ["processing", "Running Burn Checks…"],
-    ["stale", "Refreshing Burn Checks…"],
+    ["stale", "Burn Checks not assessed"],
     ["activelyGrowing", "Burn Checks awaiting session data"],
     ["unsupported", "Burn Checks not supported"],
     ["failed", "Burn Checks unavailable"],
@@ -139,17 +139,16 @@ describe("sessionBurnCheckPresentation", () => {
 
   it("does not count stale passes with or without a previous finding", () => {
     const stale = sessionBurnCheckPresentation(sessionStatuses("clean", "notAssessed"), "stale")
-    expect(stale.compactPhrase.text).toBe("Refreshing Burn Checks…")
-    expect(stale.indicator.kind).toBe("running")
+    expect(stale.compactPhrase.text).toBe("Burn Checks not assessed")
+    expect(stale.indicator.kind).toBe("neutral")
     const mixed = sessionBurnCheckPresentation(sessionStatuses("finding", "clean"), "stale")
     expect(mixed.counts).toEqual({ failed: 1, passed: 0, unassessed: 1 })
     expect(mixed.accessibleDescription).not.toContain("passed")
   })
 
-  it("preserves results and discloses stale, growing, and failed refreshes", () => {
+  it("keeps saved results without refresh messages", () => {
     const checks = sessionStatuses("finding", "clean")
     expect(sessionBurnCheckPresentation(checks, "stale").contextPhrases).toEqual([
-      "Refreshing",
       "Evidence incomplete",
     ])
     expect(sessionBurnCheckPresentation(checks, "activelyGrowing").contextPhrases).toEqual([
@@ -157,7 +156,6 @@ describe("sessionBurnCheckPresentation", () => {
       "Evidence incomplete",
     ])
     expect(sessionBurnCheckPresentation(checks, "failed").contextPhrases).toEqual([
-      "Refresh unavailable",
       "Evidence incomplete",
     ])
   })
@@ -172,7 +170,7 @@ describe("sessionBurnCheckPresentation", () => {
       "stale",
     )
     expect(value.accessibleDescription).toBe(
-      "2 session burn checks. 2 failed: session overdepth detected, MCP setup issue. Unknown. Refreshing. Evidence incomplete.",
+      "2 session burn checks. 2 failed: session overdepth detected, MCP setup issue. Unknown. Evidence incomplete.",
     )
   })
 

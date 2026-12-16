@@ -100,7 +100,7 @@ impl StoreCheckStore {
         let connection = self.store.lock();
         let mut statement = connection.prepare(&format!(
             "WITH source_sessions AS MATERIALIZED (
-               SELECT s.*, ({v2}) AS v2 FROM session s
+               SELECT s.*, ({v2}) AS v2 FROM current_session s
                 WHERE s.environment_key = ?1 AND s.cwd = ?2 AND s.wsl_distro IS NULL
                   AND s.agent IN ('claude-code', 'codex', 'pi', 'opencode', 'cursor')
              ), eligible AS (
@@ -299,7 +299,7 @@ impl StoreCheckStore {
         let origin_ready = crate::store::native_tool_results::request_origin::source_ready_sql("s");
         let origin_boundary = crate::store::native_tool_results::request_origin::boundary_sql("s");
         let current: bool = tx.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM burn_check_activation a JOIN session s
+            &format!("SELECT EXISTS(SELECT 1 FROM burn_check_activation a JOIN current_session s
                 ON s.environment_key = ?4 AND s.agent = ?5 AND s.session_id = ?6
               WHERE a.check_id = ?1 AND a.activation_scope_key = ?2 AND a.generation = ?3 AND a.enabled = 1
                  AND a.checkpoint_json = ?7 AND s.incarnation = ?8 AND s.cwd = ?9
@@ -501,7 +501,7 @@ impl StoreCheckStore {
         let connection = self.store.lock();
         let mut statement = connection.prepare(&format!(
             "SELECT t.branch_key FROM burn_check_session_attachment t
-             JOIN session s ON s.environment_key = json_extract(t.branch_key, '$[0]')
+             JOIN current_session s ON s.environment_key = json_extract(t.branch_key, '$[0]')
                AND s.agent = json_extract(t.branch_key, '$[1]') AND s.session_id = json_extract(t.branch_key, '$[2]')
               LEFT JOIN session_evidence e USING(environment_key, agent, session_id)
               LEFT JOIN opencode_v2_capture d USING(environment_key, agent, session_id)

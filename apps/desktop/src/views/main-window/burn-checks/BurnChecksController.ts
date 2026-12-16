@@ -28,7 +28,7 @@ export interface BurnChecksControllerAdapter {
   cancelReport(consumerId: string): Promise<void>
   getVisible(): Promise<boolean>
   onVisible(handler: (visible: boolean) => void): Promise<() => void>
-  onChanged(handler: () => void): Promise<() => void>
+  onChanged(handler: (change?: "summaryOnly" | null) => void): Promise<() => void>
   getSnoozedDetectors?(): Promise<ReadonlySet<BurnCheckDetectorId>>
   onSnoozesChanged?(handler: () => void): Promise<() => void>
 }
@@ -67,6 +67,9 @@ export interface BurnChecksControllerSnapshot {
 }
 
 let nextConsumer = 0
+const progressDelayMs = 2_000
+const changeDelayMs = 250
+const maxRetryDelayMs = 30_000
 
 /** Own the main window's Checks reads without sharing the popover consumer. */
 export class BurnChecksController {
@@ -93,6 +96,10 @@ export class BurnChecksController {
   private initialized = false
   private refreshTask: Promise<void> | null = null
   private refreshDirty = false
+  private pendingChange: "summaryOnly" | "full" | null = null
+  private changeTimer: ReturnType<typeof setTimeout> | null = null
+  private retryDelayMs = 0
+  private nextChangeAt = 0
   private targetTasks = new Map<BurnCheckDetectorId, Promise<void>>()
   private targetVersions = new Map<BurnCheckDetectorId, number>()
   private readonly exposure = new SurfaceExposureTracker()
@@ -152,10 +159,15 @@ export class BurnChecksController {
       ),
       this.listen(
         generation,
-        this.adapter.onChanged(() => {
-          if (generation !== this.generation) return
-          this.reloadSnoozes()
-          this.refresh()
+        this.adapter.onChanged((change) => {
+          if (generation !== this.generation || !this.snapshot.active) return
+          if (change === "summaryOnly") {
+            this.pendingChange ??= change
+          } else if (this.pendingChange !== "full") {
+            if (!this.retryDelayMs) this.clearChangeTimer()
+            this.pendingChange = "full"
+          }
+          this.scheduleChange()
         }),
       ),
       ...(this.adapter.onSnoozesChanged
@@ -163,7 +175,7 @@ export class BurnChecksController {
             this.listen(
               generation,
               this.adapter.onSnoozesChanged(() => {
-                if (generation === this.generation) this.reloadSnoozes()
+                if (generation === this.generation && this.snapshot.active) this.reloadSnoozes()
               }),
             ),
           ]
@@ -186,6 +198,7 @@ export class BurnChecksController {
       this.exposure.conceal("burn_checks", this.exposureGeneration ?? undefined)
       this.exposureGeneration = null
       this.observedOutcomes.clear()
+      this.resetChanges()
       this.refreshTask = null
       this.targetTasks.clear()
       const consumerId = this.consumerId
@@ -207,13 +220,40 @@ export class BurnChecksController {
     }
   }
 
+  private clearChangeTimer(): void {
+    if (this.changeTimer !== null) clearTimeout(this.changeTimer)
+    this.changeTimer = null
+  }
+
+  private resetChanges(): void {
+    this.clearChangeTimer()
+    this.pendingChange = null
+    this.retryDelayMs = 0
+    this.nextChangeAt = 0
+    this.refreshDirty = false
+  }
+
+  /** Wait after a slow read, so continuous progress cannot keep the report busy. */
+  private scheduleChange(): void {
+    if (!this.pendingChange || this.refreshTask || this.changeTimer !== null) return
+    const delay = Math.max(
+      this.pendingChange === "summaryOnly" ? progressDelayMs : 0,
+      this.nextChangeAt - performance.now(),
+    )
+    if (delay > 0) this.changeTimer = setTimeout(this.refresh, delay)
+    else this.refresh()
+  }
+
+  /** Explicit reads take priority and include all changes received before they start. */
   refresh = (): void => {
+    this.clearChangeTimer()
     this.refreshDirty = true
     if (!this.snapshot.active || this.refreshTask) return
     const task = this.runRefresh().finally(() => {
       if (this.refreshTask !== task) return
       this.refreshTask = null
       if (this.refreshDirty && this.snapshot.active) this.refresh()
+      else this.scheduleChange()
     })
     this.refreshTask = task
   }
@@ -225,6 +265,9 @@ export class BurnChecksController {
       const version = ++this.refreshVersion
       const consumerId = this.consumerId
       if (!consumerId) return
+      const background = this.pendingChange !== null
+      if (this.pendingChange === "full") this.reloadSnoozes()
+      this.pendingChange = null
       this.update({
         loading: !this.snapshot.report,
         refreshing: !!this.snapshot.report,
@@ -234,6 +277,9 @@ export class BurnChecksController {
         const report = await this.adapter.getReport(consumerId)
         if (work !== this.workVersion || consumerId !== this.consumerId) return
         if (!report) throw new Error("Checks are unavailable")
+        this.retryDelayMs = 0
+        this.nextChangeAt =
+          background || this.pendingChange ? performance.now() + changeDelayMs : 0
         this.reportVersion = version
         this.update({ report, loading: false, refreshing: false, error: false })
         this.exposure.observe(
@@ -247,6 +293,8 @@ export class BurnChecksController {
         }
       } catch {
         if (work !== this.workVersion || consumerId !== this.consumerId) return
+        this.retryDelayMs = Math.min(maxRetryDelayMs, this.retryDelayMs * 2 || progressDelayMs)
+        this.nextChangeAt = performance.now() + this.retryDelayMs
         this.update({ loading: false, refreshing: false, error: true })
         this.exposure.observe("error", this.exposureGeneration ?? undefined)
       }
@@ -396,6 +444,7 @@ export class BurnChecksController {
   }
 
   dispose = (): void => {
+    this.resetChanges()
     this.generation += 1
     this.workVersion += 1
     this.initialized = false

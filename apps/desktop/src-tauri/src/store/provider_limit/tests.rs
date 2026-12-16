@@ -5,6 +5,8 @@ use rusqlite::params;
 use super::*;
 use crate::store::{SessionRecord, model::RETAIN_SESSION_DATA_FOREVER};
 
+mod alias_integration_tests;
+
 const PROVIDER: &str = "anthropic";
 const AGENT: &str = "claude-code";
 const MODEL: &str = "claude-opus-4-6";
@@ -2314,8 +2316,18 @@ fn quota_history_index_upgrade_preserves_timed_usage() {
             params![AGENT, PROVIDER, account('a')],
         )
         .unwrap();
+    // Version 80 has no aliases. Expose every row to the current quota reader.
+    connection
+        .execute_batch(
+            "CREATE TEMP VIEW current_session AS SELECT * FROM main.session;
+             CREATE TEMP TABLE opencode_database_alias (session_id TEXT, canonical_id TEXT);",
+        )
+        .unwrap();
     let before = read_quota_turn_input(&connection, 0, 1_000, MAX_QUOTA_TURNS)
         .unwrap()
+        .unwrap();
+    connection
+        .execute_batch("DROP VIEW temp.current_session; DROP TABLE temp.opencode_database_alias;")
         .unwrap();
     assert_eq!(before.rows.len(), 1);
     assert!(!before.rows[0].timed_tokens.is_empty());

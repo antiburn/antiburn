@@ -14,11 +14,32 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
-    EvidenceClaim, EvidenceFailure, SessionKey, Store, delete_turn_rows_for_fence,
-    read_published_fence, turn_session_key,
+    EvidenceBacklogCounts, EvidenceClaim, EvidenceFailure, NOT_PARKED_SQL, SessionKey, Store,
+    delete_turn_rows_for_fence, read_published_fence, turn_session_key,
 };
 
 impl Store {
+    /// Count visible work for the Insights pane in one environment.
+    pub fn evidence_backlog_counts(&self, environment_key: &str) -> Result<EvidenceBacklogCounts> {
+        Ok(self.lock().query_row(
+            &format!(
+                "SELECT COUNT(*) FILTER (WHERE status = 'pending'),
+                        COUNT(*) FILTER (WHERE status = 'processing')
+                   FROM session_evidence
+                   JOIN current_session AS session USING (environment_key, agent, session_id)
+                  WHERE environment_key = ?1 AND status IN ('pending', 'processing')
+                    AND {NOT_PARKED_SQL}"
+            ),
+            [environment_key],
+            |row| {
+                Ok(EvidenceBacklogCounts {
+                    pending: row.get(0)?,
+                    processing: row.get(1)?,
+                })
+            },
+        )?)
+    }
+
     /// Claim the next eligible evidence row for an enabled agent.
     pub fn claim_next_evidence(
         &self,
@@ -67,10 +88,11 @@ impl Store {
         let unassigned = transaction.query_row(
             &format!(
                 "SELECT COUNT(*) FROM session_evidence AS evidence
-                   JOIN session ON session.environment_key = evidence.environment_key
+                   JOIN current_session AS session ON session.environment_key = evidence.environment_key
                     AND session.agent = evidence.agent AND session.session_id = evidence.session_id
                   WHERE evidence.agent IN ({agent_placeholders})
                     AND evidence.service_ticket IS NULL
+                    AND {NOT_PARKED_SQL}
                     AND evidence.status IN ('pending', 'processing')"
             ),
             rusqlite::params_from_iter(agents.iter().copied()),
@@ -84,10 +106,11 @@ impl Store {
                              ORDER BY session.first_seen_at, session.environment_key,
                                       session.agent, session.session_id) AS row_number
                            FROM session_evidence AS evidence
-                           JOIN session ON session.environment_key = evidence.environment_key
+                           JOIN current_session AS session ON session.environment_key = evidence.environment_key
                             AND session.agent = evidence.agent AND session.session_id = evidence.session_id
                           WHERE evidence.agent IN ({agent_placeholders})
                             AND evidence.service_ticket IS NULL
+                            AND {NOT_PARKED_SQL}
                             AND evidence.status IN ('pending', 'processing')
                      )
                      UPDATE session_evidence
@@ -121,7 +144,7 @@ impl Store {
                 &format!(
                     "SELECT evidence.environment_key, evidence.agent, evidence.session_id
                        FROM session_evidence AS evidence
-                       JOIN session
+                       JOIN current_session AS session
                          ON session.environment_key = evidence.environment_key
                         AND session.agent = evidence.agent
                         AND session.session_id = evidence.session_id
@@ -208,7 +231,7 @@ impl Store {
         }))
     }
 
-    /// Extend a claim when its fence and source generation remain current.
+    /// Extend a claim only while its key stays visible and its fence and generation match.
     /// Read the clock under the Store lock. The clock must not use the Store.
     pub fn renew_evidence_lease(
         &self,
@@ -225,7 +248,7 @@ impl Store {
                 AND evidence.agent = ?2 AND evidence.session_id = ?3
                 AND evidence.status = 'processing' AND evidence.claim_fence = ?4
                 AND EXISTS (
-                    SELECT 1 FROM session
+                    SELECT 1 FROM current_session AS session
                      WHERE session.environment_key = evidence.environment_key
                        AND session.agent = evidence.agent
                         AND session.session_id = evidence.session_id
@@ -268,7 +291,7 @@ impl Store {
                     AND evidence.agent = ?2 AND evidence.session_id = ?3
                     AND evidence.status = 'processing' AND evidence.claim_fence = ?4
                     AND EXISTS (
-                        SELECT 1 FROM session
+                        SELECT 1 FROM current_session AS session
                          WHERE session.environment_key = evidence.environment_key
                            AND session.agent = evidence.agent
                            AND session.session_id = evidence.session_id
@@ -297,7 +320,7 @@ impl Store {
                     AND evidence.agent = ?2 AND evidence.session_id = ?3
                     AND evidence.status = 'processing' AND evidence.claim_fence = ?4
                     AND EXISTS (
-                        SELECT 1 FROM session
+                        SELECT 1 FROM current_session AS session
                          WHERE session.environment_key = evidence.environment_key
                            AND session.agent = evidence.agent
                            AND session.session_id = evidence.session_id

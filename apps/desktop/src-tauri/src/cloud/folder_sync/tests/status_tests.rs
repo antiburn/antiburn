@@ -1,5 +1,28 @@
 use super::*;
 
+#[test]
+fn discovery_retries_incomplete_pages_gaps_and_pending_uploads() {
+    let mut progress = SyncProgress {
+        coverage: Default::default(),
+        routing_pending: false,
+        sessions_left: 0,
+        uploads_left: 0,
+        bytes_left: BytesLeft::Exact(0),
+    };
+    assert!(!discovery_idle(&progress));
+    progress.coverage.discovering = false;
+    assert!(discovery_idle(&progress));
+    progress.coverage.gaps.insert(CoverageGap::SourceAccess);
+    assert!(!discovery_idle(&progress));
+    progress.coverage.gaps.clear();
+    progress.routing_pending = true;
+    assert!(!discovery_idle(&progress));
+    progress.routing_pending = false;
+    progress.uploads_left = 1;
+    progress.sessions_left = 1;
+    assert!(!discovery_idle(&progress));
+}
+
 fn scope() -> Scope {
     Scope {
         owner: PolicyOwner {

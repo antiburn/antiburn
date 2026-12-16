@@ -189,10 +189,15 @@ export interface MainOverviewSnapshot {
 }
 
 function overviewRecentEntries(entries: readonly SessionListEntry[]): SessionListEntry[] {
-  return entries
-    .filter((entry) => !entry.remoteHostId)
-    .sort((left, right) => right.timestamp.localeCompare(left.timestamp))
-    .slice(0, OVERVIEW_RECENT_SESSION_COUNT)
+  const recent: SessionListEntry[] = []
+  for (const entry of entries) {
+    if (entry.remoteHostId) continue
+    const index = recent.findIndex((row) => entry.timestamp.localeCompare(row.timestamp) > 0)
+    if (index >= 0) recent.splice(index, 0, entry)
+    else if (recent.length < OVERVIEW_RECENT_SESSION_COUNT) recent.push(entry)
+    if (recent.length > OVERVIEW_RECENT_SESSION_COUNT) recent.pop()
+  }
+  return recent
 }
 
 // The shared list supplies recent sessions. This store reads usage only while Overview is visible.
@@ -230,7 +235,8 @@ export class MainOverviewSession {
   private initialized = false
   private refreshTask: Promise<void> | null = null
   private refreshDirty = false
-  private readonly sessionList: MainOverviewSessionListSource
+  /** The sidebar needs only allowance and live limits. It has no recent rows or totals. */
+  private readonly sessionList: MainOverviewSessionListSource | null
   /** Whether the local usage and allowance reads have each settled once,
    *  success or error. `main_window_content_ready` fires once both have,
    *  timing when the Overview's first paint had something to show. */
@@ -263,7 +269,7 @@ export class MainOverviewSession {
   private rememberedPlan: boolean | undefined
 
   constructor(
-    sessionList: MainOverviewSessionListSource,
+    sessionList: MainOverviewSessionListSource | null,
     adapter: MainOverviewAdapter = productionAdapter,
     options: MainOverviewSessionOptions = {},
   ) {
@@ -313,7 +319,8 @@ export class MainOverviewSession {
   /** Reports once both reads have settled. Takes the renderer generation
    *  the same way `PopoverSession.reportContentReady` does. */
   private reportContentReadyOnceSettled(): void {
-    if (this.contentReadyReported || !this.usageSettled || !this.allowanceSettled) return
+    const settled = this.sessionList ? this.usageSettled : this.snapshot.liveUsageSettled
+    if (this.contentReadyReported || !settled || !this.allowanceSettled) return
     const generation = window.__ANTIBURN_WINDOW_GENERATION__
     if (typeof generation !== "number" || !Number.isSafeInteger(generation)) return
     this.contentReadyReported = true
@@ -356,15 +363,16 @@ export class MainOverviewSession {
           this.syncActive()
         }),
       ),
-      this.listen(
-        generation,
-        Promise.resolve(
-          this.sessionList.subscribeList(() => {
-            if (generation !== this.generation || !this.snapshot.active) return
-            this.refreshRecentSessions()
-          }),
+      this.sessionList &&
+        this.listen(
+          generation,
+          Promise.resolve(
+            this.sessionList.subscribeList(() => {
+              if (generation !== this.generation || !this.snapshot.active) return
+              this.refreshRecentSessions()
+            }),
+          ),
         ),
-      ),
       this.listen(
         generation,
         Promise.resolve(
@@ -393,6 +401,7 @@ export class MainOverviewSession {
           // Published straight away: the push is the figures, not a hint to
           // go and read them. Only the two reads it prompts are deferred.
           this.update({ liveUsage, liveUsageSettled: true })
+          this.reportContentReadyOnceSettled()
           this.notePlanObservation()
           this.scheduleRead("allowance")
           this.scheduleRead("allocations")
@@ -436,7 +445,11 @@ export class MainOverviewSession {
     const active = this.initialized && this.visible && this.activeListeners.size > 0
     if (active === this.snapshot.active) return
     this.workVersion += 1
-    this.update({ active, loading: active && !this.snapshot.usage, refreshing: false })
+    this.update({
+      active,
+      loading: active && !!this.sessionList && !this.snapshot.usage,
+      refreshing: false,
+    })
     this.clearScheduledReads()
     if (!active) return
     // The first read of an activation is the one the reader is waiting for.
@@ -455,6 +468,11 @@ export class MainOverviewSession {
    * finishes means reading a figure that is about to change again.
    */
   private scheduleRead(kind: OverviewReadKind): void {
+    if (!this.sessionList) {
+      if (kind === "allocations") return
+      // A session change can affect quota, but live readings arrive by push.
+      kind = "allowance"
+    }
     // Inactive, the reads are dirty flags and no IO. Let them through, so a
     // resume still finds the page marked stale.
     if (!this.snapshot.active) {
@@ -579,6 +597,13 @@ export class MainOverviewSession {
 
   refresh = (): void => {
     this.refreshVersion += 1
+    if (!this.sessionList) {
+      if (this.snapshot.active) {
+        this.refreshAllowance()
+        void this.loadLiveUsage(this.workVersion, this.refreshVersion, ++this.liveUsageVersion)
+      }
+      return
+    }
     this.refreshDirty = true
     if (!this.snapshot.active || this.refreshTask) return
     this.refreshTask = this.runRefresh().finally(() => {
@@ -630,6 +655,7 @@ export class MainOverviewSession {
       const liveUsage = await this.adapter.getLiveUsage()
       if (current()) {
         this.update({ liveUsage, liveUsageSettled: true })
+        this.reportContentReadyOnceSettled()
         this.notePlanObservation()
       }
     } catch {
@@ -637,6 +663,7 @@ export class MainOverviewSession {
       // hide the local totals, so liveUsage stays as it was.
       if (current()) {
         this.update({ liveUsageSettled: true })
+        this.reportContentReadyOnceSettled()
         this.notePlanObservation()
       }
     }
@@ -709,11 +736,14 @@ export class MainOverviewSession {
 
   /** Refresh the newest sessions from the shared main-window list. */
   refreshRecentSessions = (): void => {
-    if (!this.snapshot.active) return
+    if (!this.snapshot.active || !this.sessionList) return
     const source = this.sessionList.getSnapshot()
     const entries = source.localEntries === undefined ? source.entries : source.localEntries
     if (entries) {
       const rows = overviewRecentEntries(entries)
+      const previous = this.snapshot.recentSessions
+      if (previous?.length === rows.length && rows.every((row, i) => row === previous[i]))
+        return
       this.update({ recentSessions: rows })
     }
   }

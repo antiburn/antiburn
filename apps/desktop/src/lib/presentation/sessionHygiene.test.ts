@@ -237,7 +237,7 @@ describe("sessionHygieneChecks", () => {
 
   it("names every non-ready state and leaves ready evidence unlabeled", () => {
     expect(sessionHygieneStateLabel("processing")).toBe("Computing")
-    expect(sessionHygieneStateLabel("stale")).toBe("Refreshing")
+    expect(sessionHygieneStateLabel("stale")).toBeNull()
     expect(sessionHygieneStateLabel("activelyGrowing")).toBe("Still writing")
     expect(sessionHygieneStateLabel("unsupported")).toBe("Unsupported")
     expect(sessionHygieneStateLabel("failed")).toBe("Unavailable")

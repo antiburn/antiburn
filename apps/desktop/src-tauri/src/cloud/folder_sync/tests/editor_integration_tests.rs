@@ -2,6 +2,33 @@ use super::*;
 use antiburn_cloud_sync::policy::FolderRoutes;
 
 #[test]
+fn hint_queries_skip_unchanged_scan_events() {
+    let mut status = crate::dto::ScanStatus::default();
+    assert!(!scan_affects_hints(
+        &serde_json::to_string(&status).unwrap()
+    ));
+    status.re_described = 1;
+    assert!(scan_affects_hints(&serde_json::to_string(&status).unwrap()));
+    status.re_described = 0;
+    status.list_changed = true;
+    assert!(scan_affects_hints(&serde_json::to_string(&status).unwrap()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn hint_notifications_coalesce_without_delaying_the_folder_recheck() {
+    let changed = Notify::new();
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(7);
+    changed.notify_one();
+    changed.notify_one();
+    assert!(!wait_for_hints(&changed, deadline).await);
+    assert!((Duration::from_secs(5)..Duration::from_secs(6)).contains(&start.elapsed()));
+    changed.notify_one();
+    assert!(wait_for_hints(&changed, deadline).await);
+    assert!(Instant::now() >= deadline);
+}
+
+#[test]
 fn editor_availability_preserves_access_reasons_without_capture() {
     for worker_ready in [false, true] {
         for (access, expected) in [

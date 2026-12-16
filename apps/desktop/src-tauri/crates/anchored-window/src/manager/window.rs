@@ -54,7 +54,9 @@ where
                 handler,
                 move || {
                     if let Some(inner) = manager.upgrade() {
-                        Self { inner }.native_renderer_failed(&failure_app, renderer_generation);
+                        Self { inner }.dispatch_frame(&failure_app, move |manager, app| {
+                            manager.native_renderer_failed(app, renderer_generation);
+                        });
                     }
                 },
             )?;

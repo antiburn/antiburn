@@ -11,7 +11,7 @@ import {
   useVirtualizer,
   type VirtualItem,
 } from "@tanstack/react-virtual"
-import { useCallback, useId, useRef, useState, type ReactNode } from "react"
+import { useCallback, useId, useMemo, useRef, useState, type ReactNode } from "react"
 import type { SessionCloudSyncStatus } from "../../lib/cloud"
 
 import { pluralize } from "../../lib/presentation/text"
@@ -55,7 +55,7 @@ import { roundedLimitPercent, type SessionLimitBadgeInfo } from "./metrics/Sessi
 import { CountPill } from "../ui/CountPill"
 import { ScrollPane } from "../ui/ScrollPane"
 import { ListDisplayToolbar } from "../ui/ListDisplayToolbar"
-import { countGroupedItems, groupActivityByDay } from "../activity/activityFeedGrouping"
+import { groupActivityByDay } from "../activity/activityFeedGrouping"
 import { useActivityGroupPinning, type ViewportRef } from "../activity/useActivityGroupPinning"
 import type {
   LiveUsageSummaryPayload,
@@ -466,6 +466,63 @@ type VirtualSessionItem =
       item: GroupedSessionItem
     }
 
+/** Build the keyboard and scroll indexes once per list, not for each scroll event. */
+function indexSessions(entries: SessionListEntry[], days: number, nowMs: number | undefined) {
+  const items = entries.map((entry, index) => ({
+    entry,
+    at: entry.timestamp,
+    isActive: entry.isActive,
+    key: entry.sessionId
+      ? localSessionKey(entry.agent, entry.sessionId, entry.wslDistro, entry.remoteHostId)
+      : `${entry.agent}|${index}`,
+  }))
+  const groups = groupActivityByDay(items, {
+    days,
+    ...(nowMs !== undefined && { now: new Date(nowMs) }),
+  })
+  const virtualItems: VirtualSessionItem[] = []
+  const rowIndexes: number[] = []
+  const headingIndexes: number[] = []
+  const selectableRowIndexes: number[] = []
+  const byKey = new Map<string, number>()
+  const repositories = new Set<string>()
+  groups.forEach((group, groupIndex) => {
+    const groupLabel = group.label
+    headingIndexes.push(virtualItems.length)
+    virtualItems.push({ type: "heading", key: `heading:${groupLabel}`, groupIndex, groupLabel })
+    group.items.forEach((item, itemIndex) => {
+      const { entry } = item
+      if (repositories.size < 2) {
+        if (entry.repo) repositories.add(entry.repo)
+        for (const repo of entry.additionalRepos ?? []) repositories.add(repo)
+      }
+      if (entry.sessionId) {
+        selectableRowIndexes.push(virtualItems.length)
+        byKey.set(item.key, virtualItems.length)
+      }
+      rowIndexes.push(virtualItems.length)
+      virtualItems.push({
+        type: "row",
+        key: `row:${item.key}`,
+        groupIndex,
+        groupLabel,
+        itemIndex,
+        rowPosition: rowIndexes.length,
+        item,
+      })
+    })
+  })
+  return {
+    groups,
+    virtualItems,
+    headingIndexes,
+    rowIndexes,
+    selectableRowIndexes,
+    byKey,
+    showRepositories: repositories.size > 1,
+  }
+}
+
 function groupHeadingId(label: string): string {
   return `activity-${label.replaceAll(" ", "-").toLowerCase()}`
 }
@@ -866,66 +923,38 @@ export function SessionList({
     ) ??
       false)
   const selectedMetric = badgeMetric
-  const allocationBySession = new Map(
-    (sessionLimitAllocations?.allocations ?? []).map((allocation) => [
-      sessionLimitAllocationKey(
-        allocation.agent,
-        allocation.sessionId,
-        allocation.wslDistro,
-        allocation.metric,
+  const allocationBySession = useMemo(
+    () =>
+      new Map(
+        (sessionLimitAllocations?.allocations ?? []).map((allocation) => [
+          sessionLimitAllocationKey(
+            allocation.agent,
+            allocation.sessionId,
+            allocation.wslDistro,
+            allocation.metric,
+          ),
+          allocation,
+        ]),
       ),
-      allocation,
-    ]),
+    [sessionLimitAllocations],
   )
-  const items = entries.map((entry, index) => ({
-    entry,
-    at: entry.timestamp,
-    isActive: entry.isActive,
-    key: entry.sessionId
-      ? localSessionKey(entry.agent, entry.sessionId, entry.wslDistro, entry.remoteHostId)
-      : `${entry.agent}|${index}`,
-  }))
-
-  const groups = groupActivityByDay(items, { days, ...(now ? { now } : {}) })
-  const visibleRepositories = new Set<string>()
-  for (const group of groups) {
-    for (const { entry } of group.items) {
-      if (entry.repo) visibleRepositories.add(entry.repo)
-      for (const repo of entry.additionalRepos ?? []) visibleRepositories.add(repo)
-    }
-  }
-  const showRepositories = visibleRepositories.size > 1
-  const visibleCount = countGroupedItems(groups)
-  let rowPosition = 0
-  const virtualItems: VirtualSessionItem[] = groups.flatMap((group, groupIndex) => [
-    {
-      type: "heading" as const,
-      key: `heading:${group.label}`,
-      groupIndex,
-      groupLabel: group.label,
-    },
-    ...group.items.map((item, itemIndex) => ({
-      type: "row" as const,
-      key: `row:${item.key}`,
-      groupIndex,
-      groupLabel: group.label,
-      itemIndex,
-      rowPosition: ++rowPosition,
-      item,
-    })),
-  ])
-  const rowIndexes = virtualItems.flatMap((item, index) => (item.type === "row" ? [index] : []))
-  const selectableRowIndexes = virtualItems.flatMap((item, index) =>
-    item.type === "row" && item.item.entry.sessionId ? [index] : [],
+  const nowMs = now?.getTime()
+  const {
+    groups,
+    virtualItems,
+    headingIndexes,
+    rowIndexes,
+    selectableRowIndexes,
+    byKey,
+    showRepositories,
+  } = useMemo(() => indexSessions(entries, days, nowMs), [entries, days, nowMs])
+  const visibleCount = rowIndexes.length
+  const tabStopIndex =
+    (selectedKey ? byKey.get(selectedKey) : undefined) ?? selectableRowIndexes[0]
+  const getItemKey = useCallback(
+    (index: number) => virtualItems[index]?.key ?? index,
+    [virtualItems],
   )
-  const firstSelectableKey = groups
-    .flatMap((group) => group.items)
-    .find((item) => item.entry.sessionId)?.key
-  const rovingKey = groups.some((group) =>
-    group.items.some((item) => item.entry.sessionId && item.key === selectedKey),
-  )
-    ? selectedKey
-    : firstSelectableKey
 
   const { assignViewportRef, registerHeading, pinnedLabel } = useActivityGroupPinning(
     groups.map((group) => group.label),
@@ -952,7 +981,7 @@ export function SessionList({
   const virtualizer = useVirtualizer({
     count: virtualItems.length,
     getScrollElement: () => scrollElementRef.current,
-    getItemKey: (index) => virtualItems[index]?.key ?? index,
+    getItemKey,
     estimateSize: (index) => (virtualItems[index]?.type === "heading" ? 28 : 88),
     // Mount the initial overscan before the viewport ref attaches.
     initialRect: { width: 0, height: 1 },
@@ -966,16 +995,9 @@ export function SessionList({
       const indexes = new Set(defaultRangeExtractor(range))
 
       // Keep the few group headings mounted for semantic grouping and pinning.
-      virtualItems.forEach((item, index) => {
-        if (item.type === "heading") indexes.add(index)
-      })
+      for (const index of headingIndexes) indexes.add(index)
       if (pendingFocusIndex !== null) indexes.add(pendingFocusIndex)
-      if (onSelect && rovingKey) {
-        const tabStopIndex = virtualItems.findIndex(
-          (item) => item.type === "row" && item.item.key === rovingKey,
-        )
-        if (tabStopIndex >= 0) indexes.add(tabStopIndex)
-      }
+      if (onSelect && tabStopIndex !== undefined) indexes.add(tabStopIndex)
 
       const activeElement = document.activeElement
       if (activeElement && scrollElementRef.current?.contains(activeElement)) {
@@ -1306,7 +1328,7 @@ export function SessionList({
                                 selected={virtualItem.item.key === selectedKey}
                                 {...(onSelect && virtualItem.item.entry.sessionId
                                   ? {
-                                      tabIndex: virtualItem.item.key === rovingKey ? 0 : -1,
+                                      tabIndex: measuredItem.index === tabStopIndex ? 0 : -1,
                                       onSelect: () => onSelect(virtualItem.item.entry),
                                       ...(onOpenDetail
                                         ? {

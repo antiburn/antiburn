@@ -77,9 +77,20 @@ export function reportBootstrapFailure(
 
 /** Install diagnostic-only global handlers. They never mark the renderer fatal. */
 export function installBootstrapDiagnostics(): () => void {
-  const onError = (event: ErrorEvent) => reportBootstrapFailure("window_error", event.error)
+  // A burst of identical errors must not use the whole generation's report budget.
+  const sent = new Set<string>()
+  function reportOnce(kind: "window_error" | "unhandled_rejection", value: unknown) {
+    const current = generation()
+    if (current === null) return
+    const report = classifyMainWindowFailure(kind, value)
+    const key = `${current}:${kind}:${report.category}:${report.errorName}`
+    if (sent.has(key)) return
+    sent.add(key)
+    void reportMainWindowRenderFailure(current, report).catch(() => undefined)
+  }
+  const onError = (event: ErrorEvent) => reportOnce("window_error", event.error)
   const onRejection = (event: PromiseRejectionEvent) =>
-    reportBootstrapFailure("unhandled_rejection", event.reason)
+    reportOnce("unhandled_rejection", event.reason)
   window.addEventListener("error", onError)
   window.addEventListener("unhandledrejection", onRejection)
   return () => {

@@ -1,6 +1,6 @@
 use super::*;
 
-fn record(id: &str, format: SourceFormat) -> SessionRecord {
+pub(super) fn record(id: &str, format: SourceFormat) -> SessionRecord {
     SessionRecord {
         key: SessionKey::new("native", "opencode", id),
         source_kind: "providerDb".into(),

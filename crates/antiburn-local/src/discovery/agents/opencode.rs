@@ -37,8 +37,11 @@ use tokio::io::AsyncReadExt;
 use crate::platform::environment::{DiscoveryEnvironment, WslEnvironmentInfo};
 
 mod native_database;
+mod reconciliation;
 mod wsl_v2;
 
+pub use native_database::{DbFingerprintAttempt, db_session_fingerprint_attempt_with_identity};
+pub use reconciliation::DatabaseReconciliation;
 use wsl_v2::discover_recent_v2_api;
 
 pub use native_database::page::{

@@ -146,18 +146,20 @@ export function withRegistryActivity<T extends ListedSession>(
   live: LiveSessionsSnapshot,
   entries: T[],
 ): T[] {
-  if (!live.ready && entries.every((entry) => !entry.remoteHostId || !entry.isActive))
-    return entries
-  return entries.map((entry) => {
-    if (entry.remoteHostId) return entry.isActive ? { ...entry, isActive: false } : entry
-    if (!live.ready) return entry
-    const isActive = registryActivity(
-      live,
-      sessionRefKey(sessionInterest(entry.agent, entry.sessionId ?? "", entry.wslDistro)),
-    )
-    if (isActive === null || entry.isActive === isActive) return entry
-    return { ...entry, isActive }
+  let next: T[] | undefined
+  entries.forEach((entry, index) => {
+    if (!entry.remoteHostId && !live.ready) return
+    const isActive = entry.remoteHostId
+      ? false
+      : registryActivity(
+          live,
+          sessionRefKey(sessionInterest(entry.agent, entry.sessionId ?? "", entry.wslDistro)),
+        )
+    if (isActive === null || entry.isActive === isActive) return
+    next ??= entries.slice()
+    next[index] = { ...entry, isActive }
   })
+  return next ?? entries
 }
 
 /** List consumers depend on this external-store interface. */
@@ -176,6 +178,7 @@ export class LiveSessionsTracker implements LiveSessionsSource {
   private stopListening: (() => void) | null = null
   /** The buffer retains events during snapshot reads. */
   private buffered: SessionLifecycleEventPayload[] = []
+  private replaying = false
   private syncing = false
   private retryTimer: ReturnType<typeof setTimeout> | null = null
   /** The accepted base sequence rejects older deltas and presence evidence. */
@@ -312,15 +315,25 @@ export class LiveSessionsTracker implements LiveSessionsSource {
     const buffered = this.buffered
     this.buffered = []
     if (failed) this.scheduleRetry(generation)
+    // Subscribers need only the final state after we replay the buffered events.
+    const previous = this.snapshot
+    this.replaying = true
     let accepted = false
-    if (snapshot && snapshot.seq >= this.snapshot.seq) {
-      this.applySnapshot(snapshot)
-      accepted = true
-    } else if (snapshot) {
-      // Newer event-derived state takes precedence over a stale snapshot.
-      this.publish({ ready: true })
+    try {
+      if (snapshot && snapshot.seq >= this.snapshot.seq) {
+        this.applySnapshot(snapshot)
+        accepted = true
+      } else if (snapshot) {
+        // Newer event-derived state takes precedence over a stale snapshot.
+        this.publish({ ready: true })
+      }
+      for (const event of buffered) this.apply(event)
+    } finally {
+      this.replaying = false
     }
-    for (const event of buffered) this.apply(event)
+    if (previous !== this.snapshot) {
+      for (const listener of this.listeners) listener()
+    }
     // An accepted truncated snapshot leaves omitted interests unknown until the
     // registry answers them.
     if (accepted && !this.snapshot.complete) this.requestPresence()
@@ -633,6 +646,7 @@ export class LiveSessionsTracker implements LiveSessionsSource {
 
   private publish(change: Partial<LiveSessionsSnapshot>): void {
     this.snapshot = { ...this.snapshot, ...change }
+    if (this.replaying) return
     for (const listener of this.listeners) listener()
   }
 }

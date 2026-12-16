@@ -53,6 +53,10 @@ const MAX_EDITOR_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Refresh open folder views and upload status after Cloud access changes.
 pub(super) fn notify_access_changed(app: &AppHandle) {
+    app.state::<Controller>()
+        .folder_sync
+        .access_changed
+        .notify_one();
     let _ = app.emit(EVENT_CHANGED, ());
     status::notify(app);
 }
@@ -68,6 +72,8 @@ pub(super) struct Host {
     suggestions: Mutex<Suggestions>,
     catalog_started: AtomicBool,
     local_scan_changed: Notify,
+    sources_changed: Notify,
+    access_changed: Notify,
     editor_access: std::sync::Mutex<EditorAccess>,
     editor_check_done: Notify,
     sequence: AtomicU64,
@@ -124,6 +130,8 @@ impl Host {
             suggestions: Mutex::default(),
             catalog_started: AtomicBool::new(false),
             local_scan_changed: Notify::new(),
+            sources_changed: Notify::new(),
+            access_changed: Notify::new(),
             editor_access: std::sync::Mutex::default(),
             editor_check_done: Notify::new(),
             sequence: AtomicU64::new(0),
@@ -179,6 +187,20 @@ pub(super) fn session_transfers(
         .collect()
 }
 
+/// A scan can change the hint order even if it only updates existing rows.
+fn scan_affects_hints(payload: &str) -> bool {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Changes {
+        list_changed: bool,
+        re_described: usize,
+    }
+    match serde_json::from_str::<Changes>(payload) {
+        Ok(changes) => changes.list_changed || changes.re_described > 0,
+        Err(_) => true,
+    }
+}
+
 /// Start the one device-local suggestion task after Desktop registers the
 /// local scanner. This path never opens the Cloud queue or checks an account.
 pub(crate) fn preload(app: &AppHandle) {
@@ -191,14 +213,27 @@ pub(crate) fn preload(app: &AppHandle) {
         return;
     }
     let handle = app.clone();
-    app.listen(crate::scan::EVENT_FINISHED, move |_| {
-        handle
-            .state::<Controller>()
-            .folder_sync
-            .local_scan_changed
-            .notify_one();
+    app.listen(crate::scan::EVENT_FINISHED, move |event| {
+        if !scan_affects_hints(event.payload()) {
+            return;
+        }
+        let controller = handle.state::<Controller>();
+        let host = &controller.folder_sync;
+        host.local_scan_changed.notify_one();
+        host.sources_changed.notify_one();
     });
     tauri::async_runtime::spawn(crawl_folders(app.clone()));
+}
+
+/// Coalesce productive scans without moving the deadline for new folders
+/// that have no indexed sessions.
+async fn wait_for_hints(changed: &Notify, recheck: Instant) -> bool {
+    let earliest = Instant::now() + Duration::from_secs(5);
+    tokio::time::sleep_until(earliest.min(recheck)).await;
+    Instant::now() >= recheck
+        || tokio::time::timeout_at(recheck, changed.notified())
+            .await
+            .is_err()
 }
 
 async fn crawl_folders(app: AppHandle) {
@@ -206,6 +241,7 @@ async fn crawl_folders(app: AppHandle) {
     let host = &controller.folder_sync;
     let mut roots = host.roots(&app).await.clone();
     let mut previous = None;
+    let mut recheck = Instant::now();
     loop {
         let store = app.state::<crate::store::Store>().inner().clone();
         let hints = tokio::task::spawn_blocking(move || store.cloud_recent_worktree_cwds())
@@ -234,6 +270,14 @@ async fn crawl_folders(app: AppHandle) {
                     page.status = CatalogStatus::Incomplete;
                 }
                 let done = page.status != CatalogStatus::More;
+                if done {
+                    let delay = if page.status == CatalogStatus::Incomplete || roots.retry_config {
+                        Duration::from_secs(120)
+                    } else {
+                        Duration::from_secs(600)
+                    };
+                    recheck = Instant::now() + delay;
+                }
                 if host.suggestions.lock().await.merge(page) {
                     let _ = app.emit(EVENT_CHANGED, ());
                 }
@@ -242,14 +286,8 @@ async fn crawl_folders(app: AppHandle) {
                 }
             }
         }
-        if tokio::time::timeout(Duration::from_secs(120), host.local_scan_changed.notified())
-            .await
-            .is_err()
-        {
+        if wait_for_hints(&host.local_scan_changed, recheck).await {
             previous = None;
-        } else {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            let _ = app.emit(EVENT_CHANGED, ());
         }
         if roots.retry_config {
             let retry = FolderRoots::from_desktop(&app).await;

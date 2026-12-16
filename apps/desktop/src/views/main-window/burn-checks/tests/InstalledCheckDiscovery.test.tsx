@@ -294,7 +294,7 @@ it.each([false, true])(
 
     currentReport = { ...currentReport, installedChecks: [installedCheckFixture] }
     await act(async () => emit("checks:report-changed"))
-    expect(screen.getByRole("button", { name: /Failed retry loop, / })).toHaveAttribute(
+    expect(await screen.findByRole("button", { name: /Failed retry loop, / })).toHaveAttribute(
       "aria-pressed",
       "true",
     )
@@ -307,7 +307,7 @@ it.each([false, true])(
     currentReport = { ...currentReport, installedChecks: [] }
     await act(async () => emit("checks:report-changed"))
 
-    expect(detail).not.toBeInTheDocument()
+    await waitFor(() => expect(detail).not.toBeInTheDocument())
     expect(
       screen.queryByRole("button", { name: /Failed retry loop, / }),
     ).not.toBeInTheDocument()

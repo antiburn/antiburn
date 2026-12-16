@@ -101,10 +101,7 @@ fn database() -> (tempfile::TempDir, std::path::PathBuf) {
 
 fn parent_cursor(path: &std::path::Path, revision: &str) -> String {
     let file = std::fs::File::open(path).unwrap();
-    let identity = SourceStat::from_open_std_file(&file)
-        .unwrap()
-        .identity
-        .unwrap();
+    let identity = SourceStat::opencode_database_identity(&file).unwrap();
     format!(
         "{OPENCODE_DATABASE_CURSOR_PREFIX}{}",
         serde_json::json!([path, "ses_parent", identity, revision])
@@ -293,6 +290,33 @@ async fn publish_database(
             .unwrap()
     );
     (store, key, pass.analysis)
+}
+
+#[tokio::test]
+async fn replay_reuses_published_metrics_but_rechecks_status_and_roster() {
+    let (directory, path) = database();
+    let (store, key, _) =
+        publish_database(directory.path(), path, PublishedEvidence::Ready, &[], true).await;
+    let read = || analysis_from_rows(&store, &key, &key.session_id, AgentKind::OpenCode).unwrap();
+    let first = read();
+    assert!(first.orchestration.is_some());
+    let cached = store.replay_cache.0.lock().unwrap().clone().unwrap();
+    store.requeue_session_evidence(&key).unwrap();
+    let next = read();
+    assert!(next.replay_stale);
+    assert!(Arc::ptr_eq(
+        &cached,
+        store.replay_cache.0.lock().unwrap().as_ref().unwrap()
+    ));
+    store
+        .lock()
+        .execute("UPDATE session_relation SET label = 'Updated'", [])
+        .unwrap();
+    let changed = read();
+    assert_eq!(changed.orchestration.unwrap().members[0].label, "Updated");
+    store.delete_session(&key).unwrap();
+    assert!(store.replay_cache.0.lock().unwrap().is_none());
+    assert!(analysis_from_rows(&store, &key, &key.session_id, AgentKind::OpenCode).is_none());
 }
 
 #[tokio::test]

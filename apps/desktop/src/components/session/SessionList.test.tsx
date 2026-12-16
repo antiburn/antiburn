@@ -1171,7 +1171,7 @@ describe("SessionList — rows", () => {
     ).toBeNull()
   })
 
-  it("marks a stale verdict while a live session recomputes", () => {
+  it("keeps stale findings without implying a refresh is running", () => {
     const session = entry({ sessionId: "synthetic-hygiene-stale" })
     list({
       entries: [session],
@@ -1194,8 +1194,10 @@ describe("SessionList — rows", () => {
       ]),
     })
 
-    expect(screen.getByLabelText(/Refreshing/)).toHaveTextContent("1 failed · Refreshing")
-    expect(screen.queryByText("Refreshing Burn Checks…")).toBeNull()
+    expect(screen.getByLabelText(/Evidence incomplete/)).toHaveTextContent(
+      "1 failed · 5 not assessed",
+    )
+    expect(screen.queryByText(/Refreshing/)).toBeNull()
   })
 
   it("states the last-activity time", () => {

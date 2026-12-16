@@ -238,8 +238,8 @@ pub struct SessionAnalysis {
     /// unlike [`Self::analysis_pending`], which means there is nothing to
     /// show yet.
     pub analysis_stale: bool,
-    /// The worker stopped refreshing an older analysis. Show the saved metrics
-    /// with a failure notice instead of a progress indicator.
+    /// The worker stopped refreshing an older analysis. Keep the saved metrics
+    /// visible and stop the progress indicator.
     pub analysis_refresh_failed: bool,
     /// The tools this session called, most-called first, capped at
     /// [`MAX_CALLED_TOOLS`]. `None` when the session has no tool evidence.

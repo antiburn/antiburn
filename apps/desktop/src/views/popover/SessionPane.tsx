@@ -291,7 +291,7 @@ export function SessionPane({
     wslDistro: subject.wslDistro ?? null,
     remoteHostId: subject.remoteHostId ?? null,
   }
-  const hygieneBySession = useSessionHygiene(active ? [hygieneIdentity] : [])
+  const hygieneBySession = useSessionHygiene([hygieneIdentity], active)
   const hygiene = sessionHygieneFor(hygieneBySession, hygieneIdentity)
   const snoozes = useSnoozedBurnChecks()
   const snoozedDetectors = snoozedDetectorIds(snoozes.records)
@@ -383,12 +383,8 @@ export function SessionPane({
       summary={payload?.summary ?? null}
       loading={loading}
       hygiene={hygiene}
-      refreshing={
-        !payload?.analysisRefreshFailed &&
-        (refreshing || (payload?.analysisStale === true && !error))
-      }
-      refreshFailed={payload?.analysisRefreshFailed ?? false}
-      error={error}
+      refreshing={refreshing && !error && !payload?.analysisRefreshFailed}
+      error={error && !payload}
       session={{
         agent: subject.agent,
         sessionId: subject.sessionId,

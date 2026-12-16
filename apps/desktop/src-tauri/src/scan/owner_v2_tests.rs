@@ -99,6 +99,69 @@ fn key(id: &str) -> SessionKey {
 }
 
 #[tokio::test]
+async fn backed_up_opencode_probe_does_not_block_another_agent() {
+    let mut inbox = ProbeInbox::new();
+    let mut queue = ScanQueue::new();
+    let path = std::path::Path::new("opencode.db");
+    let opencode = inbox.sender(AgentKind::OpenCode);
+    let page = |start: usize| DiscoveryBatch {
+        agent: AgentKind::OpenCode,
+        candidates: (start..start + BATCH_SIZE)
+            .map(|index| {
+                source(
+                    path,
+                    &format!("ses_{index}"),
+                    SourceFormat::OpenCodeSqliteV2,
+                )
+            })
+            .collect(),
+        complete: false,
+    };
+    for start in (0..OPENCODE_PENDING_LIMIT).step_by(BATCH_SIZE) {
+        opencode.try_send(page(start)).unwrap();
+        for log in inbox.recv(&queue).await.unwrap().candidates {
+            enqueue(&mut queue, log, WorkOrigin::Live);
+        }
+    }
+    while queue.dispatch().is_some() {}
+    assert_eq!(queue.running_len(), 3);
+    opencode.try_send(page(OPENCODE_PENDING_LIMIT)).unwrap();
+    opencode
+        .try_send(page(OPENCODE_PENDING_LIMIT + BATCH_SIZE))
+        .unwrap();
+    assert!(
+        opencode
+            .try_send(page(OPENCODE_PENDING_LIMIT + 2 * BATCH_SIZE))
+            .is_err()
+    );
+
+    let agent = AgentKind::Claude;
+    inbox
+        .sender(agent)
+        .try_send(DiscoveryBatch {
+            agent,
+            candidates: vec![SessionLog {
+                agent_type: agent,
+                source: SessionSource::File("active.jsonl".into()),
+                updated_at: Some(1),
+                environment: DiscoveryEnvironment::Native,
+            }],
+            complete: false,
+        })
+        .unwrap();
+    let batch = tokio::time::timeout(Duration::from_secs(1), inbox.recv(&queue))
+        .await
+        .expect("the other agent has capacity")
+        .unwrap();
+    assert_eq!(batch.agent, agent);
+    for log in batch.candidates {
+        enqueue(&mut queue, log, WorkOrigin::Live);
+    }
+    assert_eq!(queue.dispatch().unwrap().work.payload.agent_type, agent);
+    assert_eq!(opencode.capacity(), 0);
+}
+
+#[tokio::test]
 async fn repeated_opencode_pages_leave_unchanged_metadata_and_hash_schedule_intact() {
     use antiburn_local::discovery::agents::opencode::read_database_page;
 
@@ -168,6 +231,30 @@ async fn repeated_opencode_pages_leave_unchanged_metadata_and_hash_schedule_inta
     assert_eq!(updated.title.as_deref(), Some("Renamed session"));
     assert_ne!(updated.activity_cursor, saved.activity_cursor);
     assert_ne!(updated.source_fingerprint, saved.source_fingerprint);
+}
+
+#[test]
+fn admitted_pages_skip_only_older_activity_from_the_same_database_and_format() {
+    let path = std::path::Path::new("opencode.db");
+    let mut log = source(path, "ses_selected", SourceFormat::OpenCodeSqliteV2);
+    let mut pages = AdmittedPages::default();
+    assert!(!pages.covers(&log));
+    pages.remember(&identity(&log), 2);
+    assert!(pages.covers(&log));
+    log.updated_at = Some(2);
+    assert!(pages.covers(&log));
+    log.updated_at = Some(3);
+    assert!(!pages.covers(&log));
+    assert!(!pages.covers(&source(
+        path,
+        "ses_selected",
+        SourceFormat::OpenCodeSqliteV1
+    )));
+    assert!(!pages.covers(&source(
+        std::path::Path::new("opencode-beta.db"),
+        "ses_selected",
+        SourceFormat::OpenCodeSqliteV2,
+    )));
 }
 
 #[tokio::test]
@@ -278,6 +365,95 @@ async fn opencode_absent_cwd_is_checked_once_and_repairs_older_metadata() {
     let revision = store.revision();
     scan_at(&store, home.path(), vec![log], 1003).await;
     assert_eq!(store.revision(), revision);
+}
+
+#[tokio::test]
+async fn oversized_hash_waits_for_a_new_revision_and_then_resumes_evidence() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("opencode.db");
+    let native = fixture(&path, home.path());
+    migrate(&native, home.path());
+    native
+        .execute_batch("UPDATE session_message SET data = zeroblob(8388609)")
+        .unwrap();
+    let log = source(&path, "ses_selected", SourceFormat::OpenCodeSqliteV2);
+    let key = opencode_database_test_key(&path, "ses_selected");
+    let store = Store::open_in_memory(home.path()).unwrap();
+    for epoch in [1000, 2000] {
+        scan_at(&store, home.path(), vec![log.clone()], epoch).await;
+        assert_eq!(
+            store.next_source_fingerprint_attempt().unwrap(),
+            Some(87_400)
+        );
+        assert_eq!(
+            store.evidence(&key).unwrap().unwrap().last_error.as_deref(),
+            Some("source-unreadable:fingerprint-size-limit")
+        );
+        assert!(
+            store
+                .claim_next_evidence(&["opencode"], epoch, 60)
+                .unwrap()
+                .is_none()
+        );
+    }
+    native
+        .execute_batch(
+            "UPDATE session_message SET data = '{}', time_updated = 3000;
+        UPDATE session_v2 SET time_updated = 3000",
+        )
+        .unwrap();
+    scan_at(&store, home.path(), vec![log], 3000).await;
+    assert!(
+        store
+            .session(&key)
+            .unwrap()
+            .unwrap()
+            .source_fingerprint
+            .is_some()
+    );
+    assert_eq!(
+        store
+            .claim_next_evidence(&["opencode"], 3000, 60)
+            .unwrap()
+            .unwrap()
+            .key,
+        key
+    );
+}
+
+#[tokio::test]
+async fn a_payload_only_repair_recovers_at_the_daily_size_check() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("opencode.db");
+    let native = fixture(&path, home.path());
+    migrate(&native, home.path());
+    native
+        .execute_batch("UPDATE session_message SET data = zeroblob(8388609)")
+        .unwrap();
+    let log = source(&path, "ses_selected", SourceFormat::OpenCodeSqliteV2);
+    let key = opencode_database_test_key(&path, "ses_selected");
+    let store = Store::open_in_memory(home.path()).unwrap();
+    scan_at(&store, home.path(), vec![log], 1000).await;
+    native
+        .execute_batch("UPDATE session_message SET data = '{}'")
+        .unwrap();
+    scan_at(&store, home.path(), vec![], 87_400).await;
+    assert!(
+        store
+            .session(&key)
+            .unwrap()
+            .unwrap()
+            .source_fingerprint
+            .is_some()
+    );
+    assert_eq!(
+        store
+            .claim_next_evidence(&["opencode"], 87_400, 60)
+            .unwrap()
+            .unwrap()
+            .key,
+        key
+    );
 }
 
 #[tokio::test]

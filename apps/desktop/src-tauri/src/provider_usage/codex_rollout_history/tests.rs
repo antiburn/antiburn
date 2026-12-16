@@ -442,6 +442,28 @@ fn resumes_a_large_rollout_without_losing_the_tail_reading() {
 }
 
 #[test]
+fn an_incomplete_record_backs_off_until_the_cursor_advances() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("partial.jsonl");
+    let now = 1_800_000_001;
+    fs::write(&source, "{").unwrap();
+    let store = candidate_store(directory.path(), &source, "partial", &"a".repeat(64));
+    for (attempt, retry) in [(0, 60), (60, 180), (180, 420)] {
+        let batch = import_rollout_batch(&store, now + attempt).unwrap();
+        assert_eq!(batch.next_retry_epoch, Some(now + retry));
+        assert!(!batch.continue_soon);
+    }
+    fs::write(&source, "{}\n{").unwrap();
+    assert!(
+        import_rollout_batch(&store, now + 420)
+            .unwrap()
+            .continue_soon
+    );
+    let stalled = import_rollout_batch(&store, now + 421).unwrap();
+    assert_eq!(stalled.next_retry_epoch, Some(now + 481));
+}
+
+#[test]
 fn defers_unavailable_and_incomplete_sources_while_importing_others() {
     let directory = tempfile::tempdir().expect("tempdir");
     let missing = directory.path().join("missing.jsonl");
@@ -488,6 +510,32 @@ fn defers_unavailable_and_incomplete_sources_while_importing_others() {
     let recovered = import_rollout_batch(&store, 1_800_000_061).expect("recovery import");
     assert_eq!(recovered.imported_observations, 2);
     assert_eq!(observation_count(&store), 3);
+}
+
+#[test]
+fn exhausted_budget_advances_one_file_and_stops_when_only_complete_files_remain() {
+    let directory = tempfile::tempdir().unwrap();
+    let account = "a".repeat(64);
+    let first = directory.path().join("first.jsonl");
+    let second = directory.path().join("second.jsonl");
+    fs::write(&first, "{}\n").unwrap();
+    fs::write(&second, "{}\n").unwrap();
+    let store = candidate_store(directory.path(), &first, "first", &account);
+    drop(candidate_store(
+        directory.path(),
+        &second,
+        "second",
+        &account,
+    ));
+
+    let batch = import_with_budget(&store, 1_800_000_001, Duration::ZERO).unwrap();
+    assert_eq!(batch.completed_sources, 1);
+    assert!(batch.continue_soon);
+    let batch = import_with_budget(&store, 1_800_000_002, Duration::ZERO).unwrap();
+    assert_eq!(batch.completed_sources, 1);
+    assert!(!batch.continue_soon);
+    let batch = import_with_budget(&store, 1_800_000_003, Duration::ZERO).unwrap();
+    assert!(!batch.continue_soon);
 }
 
 #[test]

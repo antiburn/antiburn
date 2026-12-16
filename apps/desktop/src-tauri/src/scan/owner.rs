@@ -19,6 +19,7 @@ const BATCH_SIZE: usize = 64;
 const TICK_PREPARATION_LIMIT: usize = 2;
 const PASS_PENDING_LIMIT: usize = 1024;
 const LIVE_PENDING_LIMIT: usize = 256;
+const OPENCODE_PENDING_LIMIT: usize = LIVE_PENDING_LIMIT / 2;
 const EVENT_FOLDER_PERMISSIONS_CHANGED: &str = "folder-permissions:changed";
 
 /// Keep one owner's committed folder updates until the store can publish them.
@@ -252,6 +253,8 @@ enum TitleInput {
 }
 
 pub(super) struct PassInputs {
+    pub initial_probe: bool,
+    pub history: Option<DatabaseReconciliation>,
     pub now: i64,
     pub since_secs: i64,
     pub progress: bool,
@@ -375,8 +378,10 @@ pub(super) async fn discover_and_run(
     scope: &PassScope,
     inputs: PassInputs,
     writer: &mut IncrementalAdmission<'_>,
-) -> anyhow::Result<Described> {
+) -> anyhow::Result<(Described, Option<OpenCodeResult>)> {
     let PassInputs {
+        initial_probe,
+        history,
         now,
         since_secs,
         progress,
@@ -390,26 +395,78 @@ pub(super) async fn discover_and_run(
     let scope = scope.clone();
     let mut discovery = JoinSet::new();
     let access = project_access_snapshot(writer.store, &repository_policy);
+    let probe_app = app.clone();
     discovery.spawn(async move {
+        if let Some(mut history) = history {
+            let agents = AgentKind::ALL
+                .iter()
+                .copied()
+                .filter(|agent| *agent != AgentKind::OpenCode)
+                .collect::<Vec<_>>();
+            let full = matches!(scope, PassScope::Full);
+            let other_sender = sender.clone();
+            let other = async move {
+                if full {
+                    tokio::join!(
+                        Explorers::DISK.discover_recent_batches_for_agents_with_project_access(
+                            &agents,
+                            now,
+                            since_secs,
+                            BATCH_SIZE,
+                            access,
+                            other_sender.clone(),
+                        ),
+                        Explorers::DISK.discover_wsl_batches(
+                            now,
+                            since_secs,
+                            BATCH_SIZE,
+                            other_sender
+                        ),
+                    );
+                }
+            };
+            let probe_sender = sender.clone();
+            let (_, delay, _) = tokio::join!(
+                other,
+                history.advance(now, since_secs, full, BATCH_SIZE, sender),
+                async {
+                    if initial_probe {
+                        scheduled_probe(&probe_app, now, None, probe_sender).await;
+                    }
+                }
+            );
+            return Some(OpenCodeResult::History(history, delay));
+        }
         match scope {
             PassScope::Full => {
                 Explorers::DISK
                     .discover_recent_batches_with_project_access(
                         now, since_secs, BATCH_SIZE, access, sender,
                     )
-                    .await
+                    .await;
+                None
             }
-            PassScope::Agents(agents) => {
-                Explorers::DISK
-                    .discover_recent_batches_for_agents_with_project_access(
-                        &agents.into_iter().collect::<Vec<_>>(),
-                        now,
-                        since_secs,
-                        BATCH_SIZE,
-                        access,
-                        sender,
-                    )
-                    .await
+            PassScope::Agents(mut agents) => {
+                // A source refresh filters candidates to its retry keys. The
+                // following history sweep also visits older updated rows.
+                let probe = agents.remove(&AgentKind::OpenCode);
+                let agents = agents.into_iter().collect::<Vec<_>>();
+                let other = Explorers::DISK.discover_recent_batches_for_agents_with_project_access(
+                    &agents,
+                    now,
+                    since_secs,
+                    BATCH_SIZE,
+                    access,
+                    sender.clone(),
+                );
+                let (_, result) = tokio::join!(other, async {
+                    if probe {
+                        Some(scheduled_probe(&probe_app, now, Some(since_secs), sender).await)
+                    } else {
+                        None
+                    }
+                });
+                result
             }
         }
     });
@@ -426,10 +483,14 @@ pub(super) async fn discover_and_run(
         hooks: None,
     };
     let described = run(receiver, live_receiver, Some(app), &policy, writer).await;
-    if let Some(Err(error)) = discovery.try_join_next() {
-        writer.fail(anyhow::anyhow!("Session discovery task failed: {error}"));
+    if writer.io.cancelled() || writer.error.is_some() {
+        return Ok((described, None));
     }
-    Ok(described)
+    let result = discovery
+        .join_next()
+        .await
+        .context("Missing discovery task")??;
+    Ok((described, result))
 }
 
 pub(super) async fn refresh_logs(
@@ -492,6 +553,81 @@ fn identity(log: &SessionLog) -> String {
     serde_json::json!([log.environment.key(), log.agent_type.slug(), binding]).to_string()
 }
 
+/// A database sweep can return a root on many message pages. Only reuse
+/// successful reads in this pass. Live hints always get a fresh read.
+#[derive(Default)]
+struct AdmittedPages(HashMap<String, i64>);
+
+impl AdmittedPages {
+    fn remember(&mut self, key: &str, activity: i64) {
+        if self.0.len() >= PASS_PENDING_LIMIT {
+            self.0.clear();
+        }
+        self.0.insert(key.to_owned(), activity);
+    }
+
+    fn covers(&self, log: &SessionLog) -> bool {
+        log.agent_type == AgentKind::OpenCode
+            && log
+                .updated_at
+                .is_some_and(|at| self.0.get(&identity(log)).is_some_and(|seen| *seen >= at))
+    }
+}
+
+/// Keep OpenCode pages out of the channel for file hints and other agents.
+/// Each channel can back up independently when its pending slots fill.
+struct ProbeInbox {
+    opencode_sender: mpsc::Sender<DiscoveryBatch>,
+    opencode_receiver: mpsc::Receiver<DiscoveryBatch>,
+    other_sender: mpsc::Sender<DiscoveryBatch>,
+    other_receiver: mpsc::Receiver<DiscoveryBatch>,
+}
+
+impl ProbeInbox {
+    fn new() -> Self {
+        let (opencode_sender, opencode_receiver) = mpsc::channel(2);
+        let (other_sender, other_receiver) = mpsc::channel(2);
+        Self {
+            opencode_sender,
+            opencode_receiver,
+            other_sender,
+            other_receiver,
+        }
+    }
+
+    fn sender(&self, agent: AgentKind) -> mpsc::Sender<DiscoveryBatch> {
+        if agent == AgentKind::OpenCode {
+            self.opencode_sender.clone()
+        } else {
+            self.other_sender.clone()
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.opencode_receiver.is_empty() && self.other_receiver.is_empty()
+    }
+
+    async fn recv(&mut self, queue: &ScanQueue<SessionLog>) -> Option<DiscoveryBatch> {
+        let mut opencode = 0;
+        let mut other = 0;
+        for log in queue.pending_live() {
+            if log.agent_type == AgentKind::OpenCode
+                && !matches!(log.source, SessionSource::File(_))
+            {
+                opencode += 1;
+            } else {
+                other += 1;
+            }
+        }
+        tokio::select! {
+            batch = self.opencode_receiver.recv(), if opencode + BATCH_SIZE <= OPENCODE_PENDING_LIMIT => batch,
+            batch = self.other_receiver.recv(), if other + BATCH_SIZE <= LIVE_PENDING_LIMIT - OPENCODE_PENDING_LIMIT => batch,
+            // The owner checks capacity again after a preparation finishes.
+            else => std::future::pending().await,
+        }
+    }
+}
+
 fn enqueue(queue: &mut ScanQueue<SessionLog>, log: SessionLog, origin: WorkOrigin) {
     let keep_newest_activity = origin == WorkOrigin::Pass
         && log.agent_type == AgentKind::OpenCode
@@ -499,6 +635,7 @@ fn enqueue(queue: &mut ScanQueue<SessionLog>, log: SessionLog, origin: WorkOrigi
     queue.enqueue(QueueInput {
         key: identity(&log),
         activity: log.updated_at,
+        opencode_database: fingerprint::uses_bounded_admission(&log),
         payload: log,
         observed_at_epoch: unix_now(),
         observed_at: Instant::now(),
@@ -678,17 +815,20 @@ async fn run_with_titles(
     let mut owners: HashMap<Id, TaskOwner> = HashMap::new();
     let mut finite_closed = false;
     let mut finite_keys = HashSet::new();
+    let mut admitted_pages = AdmittedPages::default();
     let mut selected: HashMap<SessionKey, (Option<i64>, String, bool)> = HashMap::new();
     let mut gate = GateCounts::default();
     let repository_policy = Arc::new(policy.repository_policy.clone());
     let mut project_deferrals = HashMap::new();
     let project_access = project_access_snapshot(writer.store, &repository_policy);
     let mut probes = JoinSet::new();
+    let mut stamp_reads = JoinSet::new();
+    let mut opencode_poll = live_poll::OpenCodePoll::default();
     let mut hints = JoinSet::new();
     let mut probing = BTreeSet::new();
     let mut probe_agents = HashMap::new();
     let mut dirty_agents = BTreeSet::new();
-    let (probe_sender, mut probe_receiver) = mpsc::channel::<DiscoveryBatch>(2);
+    let mut inbox = ProbeInbox::new();
     let mut last_burst = None;
     let mut overflow = false;
     let mut completed = 0;
@@ -699,12 +839,14 @@ async fn run_with_titles(
     let mut last_progress = Instant::now();
     let mut finalizers = JoinSet::new();
     let mut finalizing = false;
+    let mut draining_poll = false;
     let mut fingerprints = JoinSet::new();
     let mut attempted_fingerprints = Arc::new(HashSet::new());
     let mut deferred_fingerprints = Vec::new();
     let fingerprint_pass_started_at = writer.io.now();
     let mut fingerprint_keys: HashMap<Id, crate::store::PendingSourceFingerprint> = HashMap::new();
     let mut fingerprints_ready = true;
+    let mut check_fingerprints = true;
     if let Some(controller) = controller
         && !writer.storage_busy()
         && controller
@@ -728,14 +870,22 @@ async fn run_with_titles(
         }
     }
     let mut claims_interrupted = false;
+    // The scheduler resumes due work in a separate turn. Stop claiming new
+    // snapshots after the budget, but let an admitted hash finish.
+    let hash_deadline = Instant::now() + Duration::from_secs(1);
 
     loop {
         if writer.io.cancelled() || writer.storage_busy() {
             break;
         }
-        if fingerprints_ready && fingerprints.len() < 2 {
+        if fingerprints_ready
+            && check_fingerprints
+            && fingerprints.is_empty()
+            && attempted_fingerprints.len() < 16
+            && (attempted_fingerprints.is_empty() || Instant::now() < hash_deadline)
+        {
             let attempted = Arc::clone(&attempted_fingerprints);
-            let limit = 2 - fingerprints.len();
+            let limit = 1;
             let io = writer.io.clone();
             match writer
                 .store_operation("claim_fingerprints", move |store| {
@@ -750,6 +900,8 @@ async fn run_with_titles(
                 .await
             {
                 Ok(work) => {
+                    // Once drained, wait for a database admission or the next due check.
+                    check_fingerprints = work.len() == limit;
                     for pending in work {
                         let key = pending.key.clone();
                         Arc::make_mut(&mut attempted_fingerprints).insert(key.clone());
@@ -781,7 +933,7 @@ async fn run_with_titles(
                                     .await;
                             }
                             let fingerprint =
-                                fingerprint::strict_fingerprint(&log, &revision).await;
+                                fingerprint::fingerprint_attempt(&log, &revision).await;
                             #[cfg(test)]
                             if let Some(hooks) = &hooks {
                                 hooks
@@ -889,7 +1041,16 @@ async fn run_with_titles(
                 }
             }
             if finalizers.is_empty() && fingerprints.is_empty() {
-                break;
+                // A timer probe has no watcher burst to replay. Finish its bounded
+                // work instead of scheduling another full scan on every long pass.
+                if app.is_some()
+                    && controller.is_some_and(|owner| owner.peek_burst().is_none())
+                    && (!probes.is_empty() || !inbox.is_empty() || !queue.is_empty())
+                {
+                    draining_poll = true;
+                } else {
+                    break;
+                }
             }
         }
         tokio::select! {
@@ -914,7 +1075,13 @@ async fn run_with_titles(
                                 {
                                     return Ok(false);
                                 }
-                                store.complete_source_fingerprint(&work, &fingerprint, io.now(), || io.cancelled())
+                                use antiburn_local::discovery::agents::opencode::DbFingerprintAttempt;
+                                match fingerprint {
+                                    DbFingerprintAttempt::Complete((hash, rows)) =>
+                                        store.complete_source_fingerprint(&work, &format!("sv1:db:{hash}:{rows}"), io.now(), || io.cancelled()),
+                                    DbFingerprintAttempt::TooLarge =>
+                                        store.stop_oversized_fingerprint(&work, io.now(), || io.cancelled()),
+                                }
                             }).await;
                             match writer.io.checked(StorageOperation::SessionIndex, result) {
                                 Ok(true) => {
@@ -1037,7 +1204,8 @@ async fn run_with_titles(
             }
             batch = finite.recv(), if !finite_closed && queue.pending_len() <= PASS_PENDING_LIMIT - BATCH_SIZE => {
                 match batch {
-                    Some(batch) => {
+                    Some(mut batch) => {
+                        batch.candidates.retain(|log| !admitted_pages.covers(log));
                         found += batch.candidates.len();
                         if let Some(app) = app {
                             let status = app.state::<ScanController>().update(|status| {
@@ -1073,17 +1241,27 @@ async fn run_with_titles(
             batch = live.recv(), if !live.is_closed() || !live.is_empty() => {
                 if let Some(batch) = batch {
                     for log in batch.candidates {
-                        if queue.pending_live_len() < LIVE_PENDING_LIMIT || queue.contains_pending(&identity(&log)) { enqueue(&mut queue, log, WorkOrigin::Live); }
+                        if queue.pending_live().count() < LIVE_PENDING_LIMIT || queue.contains_pending(&identity(&log)) { enqueue(&mut queue, log, WorkOrigin::Live); }
                         else { overflow = true; }
                     }
                 }
             }
-            batch = probe_receiver.recv(), if !probes.is_empty() || !hints.is_empty() || !probe_receiver.is_empty() => {
+            batch = inbox.recv(&queue), if !probes.is_empty() || !hints.is_empty() || !inbox.is_empty() => {
                 if let Some(batch) = batch {
                     for log in batch.candidates {
-                        if queue.pending_live_len() < LIVE_PENDING_LIMIT || queue.contains_pending(&identity(&log)) { enqueue(&mut queue, log, WorkOrigin::Live); }
-                        else { overflow = true; }
+                        enqueue(&mut queue, log, WorkOrigin::Live);
                     }
+                }
+            }
+            result = stamp_reads.join_next(), if !stamp_reads.is_empty() => {
+                let stamps = result.and_then(Result::ok).flatten();
+                let now = tokio::time::Instant::now();
+                if !probing.contains(&AgentKind::OpenCode)
+                    && controller.is_some_and(|controller| controller.opencode_schedule().admit_hint(now))
+                    && opencode_poll.begin(stamps, now)
+                {
+                    dirty_agents.remove(&AgentKind::OpenCode);
+                    spawn_agent_probe(&mut probes, &mut probing, &mut probe_agents, AgentKind::OpenCode, project_access.clone(), &inbox);
                 }
             }
             result = probes.join_next_with_id(), if !probes.is_empty() => {
@@ -1091,10 +1269,19 @@ async fn run_with_titles(
                 let id = match &result { Ok((id, _)) => *id, Err(error) => error.id() };
                 let agent = probe_agents.remove(&id).expect("each discovery probe has an owner");
                 probing.remove(&agent);
+                if agent == AgentKind::OpenCode {
+                    let success = matches!(&result, Ok((_, true)));
+                    opencode_poll.finish(success, tokio::time::Instant::now());
+                    if !success && let Some(controller) = controller {
+                        controller.opencode_schedule().retry_probe = Some(tokio::time::Instant::now() + Duration::from_secs(10));
+                        controller.kick.notify_one();
+                        dirty_agents.insert(agent);
+                    }
+                }
                 match result {
                     Ok(_) => {
-                        if dirty_agents.remove(&agent) {
-                            spawn_agent_probe(&mut probes, &mut probing, &mut probe_agents, agent, project_access.clone(), probe_sender.clone());
+                        if agent != AgentKind::OpenCode && dirty_agents.remove(&agent) {
+                            spawn_agent_probe(&mut probes, &mut probing, &mut probe_agents, agent, project_access.clone(), &inbox);
                         }
                     }
                     Err(error) => {
@@ -1107,8 +1294,8 @@ async fn run_with_titles(
                 let Some(result) = result else { continue; };
                 match result.map_err(anyhow::Error::from).and_then(|result| result) {
                     Ok(agents) => for agent in agents {
-                        if probing.contains(&agent) { dirty_agents.insert(agent); }
-                        else { spawn_agent_probe(&mut probes, &mut probing, &mut probe_agents, agent, project_access.clone(), probe_sender.clone()); }
+                        if agent == AgentKind::OpenCode || probing.contains(&agent) { dirty_agents.insert(agent); }
+                        else { spawn_agent_probe(&mut probes, &mut probing, &mut probe_agents, agent, project_access.clone(), &inbox); }
                     },
                     Err(error) => {
                         ::tracing::warn!(event = "scan_live_hint_failed", error = %error);
@@ -1234,6 +1421,17 @@ async fn run_with_titles(
                                     let committed = writer.commit_with_incarnation(
                                         &guard, &record, changed, Some(&prepared.log.source), checkout,
                                     ).await;
+                                    if committed.is_some() && owner.origin == WorkOrigin::Pass
+                                        && fingerprint::uses_bounded_admission(&prepared.log)
+                                        && let Some(at) = owner.activity
+                                    {
+                                        admitted_pages.remember(&owner.key, at);
+                                    }
+                                    if committed.is_some() && fingerprint::uses_bounded_admission(&prepared.log)
+                                        && (changed || record.source_fingerprint.is_none())
+                                    {
+                                        check_fingerprints = true;
+                                    }
                                     if let (Some(incarnation), Some(deferral)) = (committed, deferral)
                                         && record.key.environment_key == "native"
                                     {
@@ -1277,18 +1475,24 @@ async fn run_with_titles(
             }
             _ = poll.tick() => {
                 if let Some(app) = app {
-                    if scheduled_scanning_allowed(app) {
+                    if !draining_poll && scheduled_scanning_allowed(app) {
                         let burst = app.state::<ScanController>().peek_burst();
                         let signature = burst.as_ref().map(|burst| (burst.events, burst.paths.clone()));
                         let now = tokio::time::Instant::now();
+                        if dirty_agents.contains(&AgentKind::OpenCode) && !probing.contains(&AgentKind::OpenCode)
+                            && app.state::<ScanController>().opencode_schedule().admit_hint(now) {
+                            dirty_agents.remove(&AgentKind::OpenCode);
+                            spawn_agent_probe(&mut probes, &mut probing, &mut probe_agents, AgentKind::OpenCode, project_access.clone(), &inbox);
+                        }
                         if signature != last_burst && hints.is_empty() {
                             last_burst = signature;
-                            spawn_live_hints(&mut hints, app.clone(), burst, probe_sender.clone());
+                            spawn_live_hints(&mut hints, app.clone(), burst, inbox.other_sender.clone());
                         }
                         if now >= next_probe {
+                            check_fingerprints = true;
                             next_probe = now + Duration::from_secs(10);
-                            if !probing.contains(&AgentKind::OpenCode) {
-                                spawn_agent_probe(&mut probes, &mut probing, &mut probe_agents, AgentKind::OpenCode, project_access.clone(), probe_sender.clone());
+                            if stamp_reads.is_empty() && !probing.contains(&AgentKind::OpenCode) {
+                                stamp_reads.spawn_blocking(live_poll::opencode_stamps);
                             }
                         }
                     }
@@ -1308,10 +1512,7 @@ async fn run_with_titles(
     // reconciliation if the finite owner stops before it commits.
     if let Some(controller) = controller {
         let needs_reconciliation = overflow
-            || (!queue.is_empty()
-                || !probes.is_empty()
-                || !hints.is_empty()
-                || !probe_receiver.is_empty())
+            || (!queue.is_empty() || !probes.is_empty() || !hints.is_empty() || !inbox.is_empty())
                 && controller.peek_burst().is_none();
         if writer.storage_busy() && !writer.io.cancelled() {
             // A later scan can see already-saved sessions as unchanged.
@@ -1522,16 +1723,62 @@ fn project_access_snapshot(
     })
 }
 
+/// Watcher bursts and live polls need active sessions. The scheduled pass
+/// checks the full retention window, including edits to older rows.
+async fn scheduled_probe(
+    app: &AppHandle,
+    now: i64,
+    legacy_window: Option<i64>,
+    sender: mpsc::Sender<DiscoveryBatch>,
+) -> OpenCodeResult {
+    let controller = app.state::<ScanController>();
+    if !controller
+        .opencode_schedule()
+        .admit_hint(tokio::time::Instant::now())
+    {
+        controller.kick.notify_one();
+        return OpenCodeResult::Deferred;
+    }
+    let success = probe_opencode(now, legacy_window, sender).await;
+    if !success {
+        controller.opencode_schedule().retry_probe =
+            Some(tokio::time::Instant::now() + Duration::from_secs(10));
+        controller.kick.notify_one();
+    }
+    OpenCodeResult::Probe(success)
+}
+
+async fn probe_opencode(
+    now: i64,
+    legacy_window: Option<i64>,
+    sender: mpsc::Sender<DiscoveryBatch>,
+) -> bool {
+    let explorer = antiburn_local::discovery::agents::opencode::OpenCodeExplorer;
+    explorer
+        .probe_recent_batches(
+            now,
+            ACTIVE_SESSION_WINDOW_SECS,
+            legacy_window,
+            BATCH_SIZE,
+            sender,
+        )
+        .await
+}
+
 fn spawn_agent_probe(
-    probes: &mut JoinSet<AgentKind>,
+    probes: &mut JoinSet<bool>,
     probing: &mut BTreeSet<AgentKind>,
     probe_agents: &mut HashMap<Id, AgentKind>,
     agent: AgentKind,
     access: ProjectAccessSnapshot,
-    sender: mpsc::Sender<DiscoveryBatch>,
+    inbox: &ProbeInbox,
 ) {
     probing.insert(agent);
+    let sender = inbox.sender(agent);
     let handle = probes.spawn(async move {
+        if agent == AgentKind::OpenCode {
+            return probe_opencode(unix_now(), Some(CURRENT_WINDOW_SECS), sender).await;
+        }
         Explorers::DISK
             .discover_recent_batches_for_agents_with_project_access(
                 &[agent],
@@ -1542,7 +1789,7 @@ fn spawn_agent_probe(
                 sender,
             )
             .await;
-        agent
+        true
     });
     probe_agents.insert(handle.id(), agent);
 }

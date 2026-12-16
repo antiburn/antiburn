@@ -13,21 +13,11 @@ for (const theme of ["light", "dark"] as const) {
       await page.clock.setFixedTime(new Date("2026-09-15T00:00:00Z"))
       await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" })
       await page.goto(
-        `/tests/visual/?surface=main&onboarding=complete&checks=installed&theme=${theme}&scale=${scale}`,
+        `/tests/visual/?surface=main&onboarding=complete&promoAge=0&checks=installed&theme=${theme}&scale=${scale}`,
       )
-      const overview = page.getByRole("tabpanel", { name: "Overview", exact: true })
-      await expect(overview).toBeVisible({ timeout: 30_000 })
-      await expect(
-        overview.getByRole("button", { name: "First check, Not assessed · Checking" }),
-      ).toBeVisible()
-      await expect(
-        overview.getByRole("button", { name: "First check, Passed · Checking" }),
-      ).toHaveCount(0)
-      await expect(
-        overview.getByRole("button", {
-          name: "Connection unavailable, Not assessed",
-        }),
-      ).toBeVisible()
+      await expect(page.getByRole("tabpanel", { name: "Sessions", exact: true })).toBeVisible({
+        timeout: 30_000,
+      })
 
       const navigation = page.getByRole("button", { name: "Open Main navigation" })
       if (await navigation.isVisible()) await navigation.click()
@@ -54,6 +44,13 @@ for (const theme of ["light", "dark"] as const) {
         name: "First check, Not assessed · Checking",
       })
       await expect(first).toBeFocused()
+      await expect(first).toBeVisible()
+      await expect(
+        collection.getByRole("button", { name: "First check, Passed · Checking" }),
+      ).toHaveCount(0)
+      await expect(
+        collection.getByRole("button", { name: "Connection unavailable, Not assessed" }),
+      ).toBeVisible()
       await expect(first).toHaveAttribute("data-outcome", "unassessed")
       await expect(first).not.toContainText("Passed")
       await first.press("Enter")

@@ -114,9 +114,11 @@ const updateAvailable: Nudge = {
   timeoutMs: 10_000,
 }
 
-/** Push a nudge at the view, the way the crate's `nudge:show` event does. */
-function showNudge(payload: Nudge) {
-  act(() => listeners.get("nudge:show")?.({ payload }))
+let nextGeneration = 1
+
+/** Supply the original generation to simulate a ready replay. */
+function showNudge(nudge: Nudge, generation = nextGeneration++) {
+  act(() => listeners.get("nudge:show")?.({ payload: { ...nudge, generation } }))
 }
 
 /** The crate's native cursor sample (macOS), which bypasses pointer events. */
@@ -146,6 +148,7 @@ function finishAnimation(element: Element) {
 }
 
 beforeEach(() => {
+  nextGeneration = 1
   invoke.mockReset()
   invoke.mockResolvedValue(null)
   listeners.clear()
@@ -296,16 +299,29 @@ describe("NudgeView", () => {
     // Expanding remeasures the same nudge → resize (animated), not another reveal.
     expect(callsTo("nudge_reveal")).toBe(1)
     expect(callsTo("nudge_resize")).toBeGreaterThanOrEqual(1)
+    expect(invoke).toHaveBeenCalledWith("nudge_reveal", { height: 0, generation: 1 })
+    expect(invoke).toHaveBeenCalledWith("nudge_resize", { height: 0, generation: 1 })
   })
 
-  it("reveals once, ignoring a re-delivered event with the same id", () => {
+  it("reveals once when the shell replays the same generation", () => {
     render(<NudgeView />)
-    showNudge(usageMilestone)
-    // Re-delivery of the same id: the crate re-emits its pending payload when
-    // the webview reports that its listener is attached.
-    showNudge(usageMilestone)
+    showNudge(usageMilestone, 1)
+    showNudge(usageMilestone, 1)
 
     expect(callsTo("nudge_reveal")).toBe(1)
+  })
+
+  it("ignores an older ready replay during the replacement's exit", () => {
+    const { container } = render(<NudgeView />)
+    showNudge(diskSpaceLow, 2)
+    fireEvent.click(screen.getByText(diskSpaceLow.title))
+    showNudge(usageMilestone, 1)
+
+    expect(screen.getByText(diskSpaceLow.title)).toBeInTheDocument()
+    expect(callsTo("nudge_reveal")).toBe(1)
+    expect(callsTo("nudge_action")).toBe(0)
+    finishAnimation(notificationCard(container))
+    expect(callsTo("nudge_action")).toBe(1)
   })
 
   it("asks the crate to re-deliver anything emitted before the listener attached", async () => {
@@ -339,7 +355,7 @@ describe("NudgeView", () => {
     expect(screen.queryByRole("button", { name: "Got it" })).not.toBeInTheDocument()
   })
 
-  it("sends a CTA target through to the shell", () => {
+  it("sends the clicked card ID and target even if a replacement interrupts its exit", () => {
     const { container } = render(<NudgeView />)
     showNudge(targeted)
 
@@ -352,6 +368,7 @@ describe("NudgeView", () => {
     showNudge(diskSpaceLow)
 
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
+      nudgeId: targeted.id,
       kind: "usageMilestone",
       actionId: "view_session",
       target: { type: "session", agent: "claude", sessionId: "session-9", environment: null },
@@ -371,6 +388,7 @@ describe("NudgeView", () => {
     showNudge(diskSpaceLow)
 
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
+      nudgeId: usageMilestone.id,
       kind: "usageMilestone",
       actionId: "notification_settings",
       target: undefined,
@@ -387,6 +405,7 @@ describe("NudgeView", () => {
     showNudge(diskSpaceLow)
 
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
+      nudgeId: usageMilestone.id,
       kind: "usageMilestone",
       actionId: "view_session",
       target: undefined,
@@ -403,6 +422,7 @@ describe("NudgeView", () => {
     showNudge(usageMilestone)
 
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
+      nudgeId: updateAvailable.id,
       kind: "updateAvailable",
       actionId: "open_app",
       target: undefined,
@@ -422,6 +442,7 @@ describe("NudgeView", () => {
     showNudge(usageMilestone)
 
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
+      nudgeId: updateAvailable.id,
       kind: "updateAvailable",
       actionId: "install",
       target: { type: "update", expectedVersion: "2.4.0" },
@@ -439,6 +460,7 @@ describe("NudgeView", () => {
     showNudge(diskSpaceLow)
 
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
+      nudgeId: targeted.id,
       kind: "usageMilestone",
       actionId: "view_session",
       target: { type: "session", agent: "claude", sessionId: "session-9", environment: null },
@@ -455,6 +477,7 @@ describe("NudgeView", () => {
     showNudge(usageMilestone)
 
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
+      nudgeId: actionlessNudge.id,
       kind: "test",
       actionId: "open_app",
       target: undefined,
@@ -471,6 +494,7 @@ describe("NudgeView", () => {
     showNudge(usageMilestone)
 
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
+      nudgeId: diskSpaceLow.id,
       kind: "diskSpaceLow",
       actionId: "notification_settings",
       target: undefined,
@@ -495,6 +519,7 @@ describe("NudgeView", () => {
     // never bubbles into it either.
     expect(callsTo("nudge_action")).toBe(1)
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
+      nudgeId: usageMilestone.id,
       kind: "usageMilestone",
       actionId: "view_session",
       target: undefined,
@@ -516,6 +541,7 @@ describe("NudgeView", () => {
     showNudge(diskSpaceLow)
 
     expect(callsTo("nudge_dismiss")).toBe(1)
+    expect(invoke).toHaveBeenCalledWith("nudge_dismiss", { nudgeId: usageMilestone.id })
     expect(callsTo("nudge_action")).toBe(0)
   })
 
@@ -533,6 +559,7 @@ describe("NudgeView", () => {
       })
 
       expect(callsTo("nudge_dismiss")).toBe(1)
+      expect(invoke).toHaveBeenCalledWith("nudge_dismiss", { nudgeId: usageMilestone.id })
     } finally {
       vi.useRealTimers()
     }
