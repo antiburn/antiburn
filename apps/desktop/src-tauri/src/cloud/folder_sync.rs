@@ -335,6 +335,8 @@ async fn open_queue(path: PathBuf) -> anyhow::Result<Queue> {
                     ids TEXT NOT NULL,
                     PRIMARY KEY(scope, page)
                 ) STRICT;
+                CREATE INDEX IF NOT EXISTS cloud_opencode_checkpoint
+                  ON cloud_opencode_inventory(scope, sweep + page);
                 CREATE INDEX IF NOT EXISTS cloud_session_receipt_locator
                   ON sync_deliveries (
                     issuer, resource, account_id,
@@ -880,6 +882,13 @@ impl FolderReview {
             .iter()
             .map(|approval| approval.source_scope.as_str())
             .collect();
+        if previous.revision != policy.revision {
+            // No inventory from the previous revision can resume, even if
+            // the last approval was removed and discovery will not run.
+            for approval in &previous.approvals {
+                opencode_inventory::retire_in(transaction, &approval.source_scope)?;
+            }
+        }
         saved
             .codex_title_homes
             .retain(|scope, _| approved_scopes.contains(scope.as_str()));

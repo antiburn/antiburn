@@ -28,7 +28,10 @@ For each upload check, Desktop reads one inventory of at most 65,536 IDs
 from a short SQLite snapshot. Each ID can contain up to 128 UTF-8 bytes.
 Desktop allows eight seconds for the inventory. It saves the ordered IDs in
 the private queue and checks eight at a time. A restart resumes the committed
-position for the same store and policy. Inserts wait for the next inventory.
+position for the same store and policy. Older readers can continue after
+the last visited session ID. Desktop removes staged IDs when the policy
+changes, a complete store list no longer includes the store, or the sweep
+finishes. Inserts wait for the next inventory.
 Missing or busy sessions do not hold up the other IDs. An incomplete check
 cannot prove that an older session was deleted.
 

@@ -103,9 +103,19 @@ async fn opencode_reopens_exact_ids_after_replacement_in_a_live_inventory() {
         .await
         .unwrap();
     let scope = root.source_scope_id.clone();
-    let batch = opencode_inventory::publish(&queue, scope.clone(), 2, 0, ids.clone())
+    let owner = PolicyOwner {
+        issuer: "https://auth.example.test".into(),
+        resource: "https://api.example.test".into(),
+        account_id: "account".into(),
+    };
+    let batch = opencode_inventory::publish(&queue, &owner, scope.clone(), 0, 0, ids.clone())
         .await
         .unwrap();
+    let legacy =
+        discover_opencode_page(Path::new(&root.path), batch.next.as_deref(), &limits).unwrap();
+    assert_eq!(batch.next.as_ref(), Some(&ids[7]));
+    assert_eq!(legacy.candidates.len(), 8);
+    assert!(legacy.next_cursor.is_none());
     let first = scan
         .read_opencode_page(&batch.ids, batch.next, &limits, &|| true, &|_, _| false)
         .unwrap();
@@ -125,7 +135,7 @@ async fn opencode_reopens_exact_ids_after_replacement_in_a_live_inventory() {
     writer
         .execute_batch("INSERT INTO session_v2(id) VALUES (NULL)")
         .unwrap();
-    let batch = opencode_inventory::resume(&queue, scope, 2, &first.next_cursor.unwrap())
+    let batch = opencode_inventory::resume(&queue, scope, 0, 1, &first.next_cursor.unwrap())
         .await
         .unwrap()
         .unwrap();

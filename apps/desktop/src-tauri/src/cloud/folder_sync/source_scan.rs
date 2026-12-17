@@ -195,6 +195,11 @@ pub(super) async fn scan_roots(
             Some(root) if root.source_kind.is_codex_or_pi() => pending_trees.push_back(root),
             Some(root) => ready.push_back((root, None)),
             None => {
+                if inventory.coverage.is_complete() {
+                    opencode_inventory::retire(queue, scope.to_owned())
+                        .await
+                        .map_err(|_| "Could not retire the missing store inventory.")?;
+                }
                 coverage.gaps.insert(CoverageGap::SourceAccess);
             }
         }
@@ -299,8 +304,14 @@ impl<'a> RootScan<'a> {
         }
         let scope = root.source_scope_id.clone();
         if let Some(position) = checkpoint.cursor.as_deref()
-            && let Some(page) =
-                opencode_inventory::resume(queue, scope.clone(), policy.revision, position).await?
+            && let Some(page) = opencode_inventory::resume(
+                queue,
+                scope.clone(),
+                policy.revision,
+                checkpoint.sequence,
+                position,
+            )
+            .await?
         {
             return Ok(Some(page));
         }
@@ -354,9 +365,16 @@ impl<'a> RootScan<'a> {
                 _ => CoverageGap::SourceAccess,
             })?;
         tracing::info!(event = "cloud_opencode_inventory", candidates = ids.len());
-        opencode_inventory::publish(queue, scope, policy.revision, checkpoint.sequence, ids)
-            .await
-            .map(Some)
+        opencode_inventory::publish(
+            queue,
+            &account.owner,
+            scope,
+            policy.revision,
+            checkpoint.sequence,
+            ids,
+        )
+        .await
+        .map(Some)
     }
 
     /// Keep each healthy sibling moving. A gap prevents this pass from
