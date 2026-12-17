@@ -6,6 +6,7 @@ use super::super::folder_catalog::{
     inspect_saved_folder,
 };
 use crate::store::{Store, folder_session_evidence::FolderSessionCounts};
+use antiburn_cloud_sync::policy::route_paths_equal;
 use antiburn_local::discovery::session_history::local_absolute_path;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -70,8 +71,7 @@ impl Suggestions {
             .collect()
     }
 
-    /// Merge a page in first-seen order. A new identity replaces an old
-    /// automatic row at the same path and requires its own review.
+    /// Merge a page in first-seen order.
     pub(super) fn merge(&mut self, page: FolderPage) -> bool {
         // A completed crawl can find Git metadata changes under the same IDs.
         let mut changed = self.status != page.status || page.status != CatalogStatus::More;
@@ -171,12 +171,10 @@ impl Suggestions {
     }
 }
 
-/// Keep the editor ID and directory identity separate. Access recovery can
-/// change the latter from unknown to verified without dropping a draft row.
+/// The map key identifies the editor row. Serde ignores legacy `directory_id`.
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct SavedFolder {
     pub(super) path: PathBuf,
-    pub(super) directory_id: Option<String>,
 }
 
 /// The editor can display labels and status. It cannot recover filesystem
@@ -202,6 +200,9 @@ pub(super) struct FolderRow {
     access: &'static str,
     /// The editor uses this state to choose the recovery action.
     access_state: &'static str,
+    /// The first no-prompt check has not returned yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    access_pending: bool,
     counts: Counts,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_count: Option<Count>,
@@ -331,7 +332,7 @@ pub(super) struct Catalog {
     picked: BTreeSet<String>,
     saved: BTreeSet<String>,
     saved_pending: BTreeSet<String>,
-    directory_ids: BTreeMap<String, FolderId>,
+    retry_saved_at: Option<Instant>,
     count_paths: Vec<PathBuf>,
     counts: Option<Arc<FolderSessionCounts>>,
     checkouts: Arc<Mutex<CheckoutCache>>,
@@ -353,9 +354,28 @@ impl Catalog {
             return;
         }
         self.saved = ids;
+        self.retry_saved_at = None;
+        self.suggestions_revision = None;
         self.saved_pending.retain(|id| self.saved.contains(id));
         for (id, saved) in saved {
             if !self.rows.contains_key(id) {
+                if let Some(old) = self
+                    .rows
+                    .values()
+                    .find(|row| route_paths_equal(&row.path, &saved.path))
+                    .map(|row| row.id.as_str().to_owned())
+                {
+                    let mut row = self.rows.remove(&old).expect("existing folder");
+                    row.id = FolderId::from_saved(id);
+                    self.rows.insert(id.clone(), row);
+                    for key in self.order.iter_mut().filter(|key| **key == old) {
+                        key.clone_from(id);
+                    }
+                    if self.picked.remove(&old) {
+                        self.picked.insert(id.clone());
+                    }
+                    continue;
+                }
                 self.order.push(id.clone());
                 self.rows.insert(
                     id.clone(),
@@ -371,18 +391,18 @@ impl Catalog {
                     self.saved_pending.insert(id.clone());
                 }
             }
-            if let Some(directory_id) = &saved.directory_id {
-                self.directory_ids
-                    .entry(id.clone())
-                    .or_insert_with(|| FolderId::from_saved(directory_id));
-            }
         }
         self.invalidate_checkouts();
         self.refresh_parents();
     }
 
     /// Return saved rows whose current directory still needs a no-prompt check.
-    pub(super) fn saved_checks(&self) -> Vec<(String, PathBuf)> {
+    pub(super) fn saved_checks(&mut self) -> Vec<(String, PathBuf)> {
+        let now = Instant::now();
+        if self.retry_saved_at.is_some_and(|retry| retry > now) {
+            return Vec::new();
+        }
+        self.retry_saved_at = Some(now + CHECKOUT_RECHECK_TIME);
         self.saved
             .iter()
             .filter_map(|id| {
@@ -399,10 +419,7 @@ impl Catalog {
         }
         let was_pending = self.saved_pending.remove(id);
         let previous = self.rows[id].access.clone();
-        if !self.directory_ids.contains_key(id) && checked.access == FolderAccess::Ready {
-            // Legacy choices need explicit review before adopting an identity.
-            self.rows.get_mut(id).expect("saved row exists").access = FolderAccess::Missing;
-        } else if self.recover_access(id, checked).is_err() {
+        if self.recover_access(id, checked).is_err() {
             return false;
         }
         was_pending || self.rows[id].access != previous
@@ -416,7 +433,6 @@ impl Catalog {
     pub(super) fn saved_folder(&self, id: &str) -> SavedFolder {
         SavedFolder {
             path: self.rows[id].path.clone(),
-            directory_id: self.directory_ids.get(id).map(|id| id.as_str().into()),
         }
     }
 
@@ -426,16 +442,20 @@ impl Catalog {
         roots: &FolderRoots,
         foreground: bool,
     ) -> bool {
-        let Some(expected) = self.directory_ids.get(id) else {
+        let Some(row) = self
+            .rows
+            .get(id)
+            .filter(|row| row.access == FolderAccess::Ready)
+        else {
             return false;
         };
-        let path = &self.rows[id].path;
+        let path = &row.path;
         let folder = if foreground && self.picked.contains(id) {
             inspect_folder_review(path, roots).await
         } else {
             inspect_saved_folder(path, roots).await
         };
-        folder.access == FolderAccess::Ready && &folder.id == expected
+        folder.access == FolderAccess::Ready && route_paths_equal(&folder.path, path)
     }
 
     /// Keep old automatic rows available to current drafts while removing
@@ -451,11 +471,13 @@ impl Catalog {
         self.suggestions_revision = Some(suggestions.revision);
         let mut editor_ids = BTreeMap::new();
         for id in &suggestions.order {
-            let editor_id = if self.picked.contains(id) {
-                id.clone()
-            } else {
-                self.insert(suggestions.rows[id].clone())
-            };
+            let folder = &suggestions.rows[id];
+            let editor_id = self
+                .picked
+                .iter()
+                .find(|picked| route_paths_equal(&self.rows[*picked].path, &folder.path))
+                .cloned()
+                .unwrap_or_else(|| self.insert(folder.clone()));
             editor_ids.insert(id, editor_id);
         }
         let automatic = editor_ids.values().cloned().collect::<BTreeSet<_>>();
@@ -486,7 +508,6 @@ impl Catalog {
         if !expired.is_empty() {
             for id in expired {
                 self.rows.remove(&id);
-                self.directory_ids.remove(&id);
             }
             self.order.retain(|id| self.rows.contains_key(id));
         }
@@ -524,8 +545,7 @@ impl Catalog {
         }
     }
 
-    /// Upgrade the same editor row only if the opened directory agrees with
-    /// its earlier identity. A replacement needs a new explicit choice.
+    /// A recovery check cannot move a saved choice to another location.
     pub(super) fn recover_access(&mut self, id: &str, checked: Folder) -> Result<(), String> {
         let old = self.rows.get_mut(id).ok_or("The folder list changed.")?;
         self.saved_pending.remove(id);
@@ -537,16 +557,11 @@ impl Catalog {
             }
             return Ok(());
         }
-        if self
-            .directory_ids
-            .get(id)
-            .is_some_and(|expected| expected != &checked.id)
-        {
+        if !route_paths_equal(&old.path, &checked.path) {
             old.access = FolderAccess::Missing;
             self.invalidate_checkouts();
             return Ok(());
         }
-        self.directory_ids.insert(id.into(), checked.id.clone());
         let mut checked = checked;
         checked.id = old.id.clone();
         checked.parent_id = old.parent_id.clone();
@@ -569,29 +584,20 @@ impl Catalog {
     }
 
     fn insert(&mut self, mut folder: Folder) -> String {
-        let verified = folder.access == FolderAccess::Ready;
-        let existing = self.rows.iter().find(|(id, row)| {
-            row.path == folder.path
-                && self
-                    .directory_ids
-                    .get(*id)
-                    .is_some_and(|known| known == &folder.id)
-        });
-        let editor_id = existing.map_or_else(|| folder.id.clone(), |(_, row)| row.id.clone());
-        let id = editor_id.as_str().to_owned();
-        if verified {
+        if let Some(row) = self
+            .rows
+            .values()
+            .find(|row| route_paths_equal(&row.path, &folder.path))
+        {
+            folder.id = row.id.clone();
+        }
+        let id = folder.id.as_str().to_owned();
+        if folder.access == FolderAccess::Ready {
             self.saved_pending.remove(&id);
-            self.directory_ids.insert(id.clone(), folder.id);
-            for (key, row) in &mut self.rows {
-                if key != &id && row.path == folder.path {
-                    row.access = FolderAccess::Missing;
-                }
-            }
         }
         if !self.rows.contains_key(&id) {
             self.order.push(id.clone());
         }
-        folder.id = editor_id;
         self.rows.insert(id.clone(), folder);
         id
     }
@@ -600,7 +606,7 @@ impl Catalog {
         let candidates: BTreeMap<_, _> = self
             .rows
             .values()
-            .filter(|row| row.access == FolderAccess::Ready)
+            .filter(|row| row.access == FolderAccess::Ready || self.saved.contains(row.id.as_str()))
             .map(|row| {
                 let id = row.id.as_str();
                 (
@@ -620,7 +626,15 @@ impl Catalog {
                         .skip(1)
                         .enumerate()
                         .find_map(|(depth, path)| {
-                            let (parent, explicit) = candidates.get(path)?;
+                            let candidate = candidates.get(path);
+                            #[cfg(windows)]
+                            let candidate = candidate.or_else(|| {
+                                candidates
+                                    .iter()
+                                    .find(|(candidate, _)| route_paths_equal(candidate, path))
+                                    .map(|(_, value)| value)
+                            });
+                            let (parent, explicit) = candidate?;
                             (depth == 0 || *explicit).then(|| (*parent).clone())
                         });
                 (id.clone(), parent)
@@ -806,7 +820,6 @@ impl Catalog {
                 }
                 Some(CheckoutCandidate {
                     editor_id: folder.id.clone(),
-                    directory_id: self.directory_ids.get(id)?.clone(),
                     path: folder.path.clone(),
                 })
             })
@@ -897,6 +910,7 @@ impl Catalog {
                         "folder"
                     },
                     access: if access { "ready" } else { "requires-access" },
+                    access_pending: self.saved_pending.contains(id),
                     access_state: match folder.access {
                         FolderAccess::Ready => "ready",
                         FolderAccess::RequiresGrant(_) => "requires-access",

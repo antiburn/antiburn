@@ -412,14 +412,7 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
             reviewed_ids: [id.clone()].into(),
             ..Selection::default()
         },
-        folders: [(
-            id.clone(),
-            SavedFolder {
-                path: row.path,
-                directory_id: Some(id.clone()),
-            },
-        )]
-        .into(),
+        folders: [(id.clone(), SavedFolder { path: row.path })].into(),
         choices: [(
             id.clone(),
             FolderChoice {

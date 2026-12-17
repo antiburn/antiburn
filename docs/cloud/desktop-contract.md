@@ -490,12 +490,16 @@ equivalent. A repository name, a push URL, or a fork's `upstream` does not
 prove the same origin. A checkout without a verified origin has only its
 exact-folder approval.
 
-Folder routing uses verified directory identities. For a recorded path,
+Folder approval follows the canonical folder path. Restarting the computer or
+recreating a folder at that path keeps its saved choice, including an exclusion.
+Moving a folder does not transfer approval to the new path. Desktop checks
+access again before it uses a saved location. For a recorded path,
 the nearest reviewed folder in the proved ancestry controls the match. A
 reviewed exclusion or blocked folder does not fall through to a parent rule.
-A path match cannot cross an unreviewed checkout boundary. Replacing a
-directory at the same path does not carry over its folder identity or
-approval.
+A path match cannot cross an unreviewed checkout boundary. Provider databases
+and the private upload directory still have separate replacement checks.
+On macOS a change in the mounted device number alone does not invalidate the
+same upload directory or provider store on that volume.
 
 An expanded folder or a folder without child rows counts sessions that touched
 that exact folder. A collapsed parent includes all descendants, even when the

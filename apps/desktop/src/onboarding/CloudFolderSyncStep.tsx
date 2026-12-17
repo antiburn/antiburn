@@ -1219,6 +1219,7 @@ export function CloudFolderSyncStep({
           child.reviewableChildren.length > 0),
     )
     const childCount = children.length + row.reviewableChildren.length
+    const blocker = row.blockedBy ? (byId.get(row.blockedBy) ?? row.folder) : null
     const parentWorkspace =
       parent && !draft.roots.some(({ folderId }) => folderId === row.folder.id)
         ? { id: parent.workspaceId, folderName: parent.folder.name }
@@ -1261,16 +1262,18 @@ export function CloudFolderSyncStep({
           )}
           <Identity
             folder={row.folder}
-            blocked={!!row.blockedBy}
+            blocked={!!blocker && !blocker.accessPending}
             childCount={!row.expanded ? childCount : 0}
             showWorktreeCount={
               !row.folder.primaryCheckoutId || !readyIds.has(row.folder.primaryCheckoutId)
             }
           />
           <div className="folder-sync-actions">
-            {row.blockedBy ? (
+            {blocker?.accessPending ? (
+              <span>Checking access...</span>
+            ) : blocker ? (
               <FolderAccessActions
-                folder={byId.get(row.blockedBy) ?? row.folder}
+                folder={blocker}
                 disabled={busy}
                 error={
                   !accessError?.dialog && accessError?.id === row.folder.id

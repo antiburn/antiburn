@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(windows)]
+use crate::cloud::folder_catalog::inspect_folder;
 use antiburn_cloud_capture::{CaptureIdentity, CaptureSourceKind, SourceLocator};
 use antiburn_cloud_sync::queue::Service;
 use antiburn_cloud_sync::{policy::RepositoryId, queue::LiveOriginProof};
@@ -40,7 +42,7 @@ fn delivery(path: &Path) -> Delivery {
 }
 
 #[tokio::test]
-async fn saved_delivery_checks_identity_and_checkout_boundaries() {
+async fn saved_delivery_checks_location_and_checkout_boundaries() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let path = root.join("project");
@@ -50,6 +52,8 @@ async fn saved_delivery_checks_identity_and_checkout_boundaries() {
     assert!(!verify_delivery_folders(&delivery, &grants));
 
     delivery.folder_proofs = inspect_route_folders(path.clone(), None).await.unwrap();
+    let original = delivery.folder_proofs.clone();
+    delivery.folder_proofs[0].directory_id = "legacy-device-key".into();
     assert!(verify_delivery_folders(&delivery, &grants));
     fs::create_dir(path.join(".git")).unwrap();
     assert!(!verify_delivery_folders(&delivery, &grants));
@@ -57,8 +61,16 @@ async fn saved_delivery_checks_identity_and_checkout_boundaries() {
     assert!(verify_delivery_folders(&delivery, &grants));
 
     fs::rename(&path, root.join("original")).unwrap();
-    fs::create_dir(&path).unwrap();
     assert!(!verify_delivery_folders(&delivery, &grants));
+    #[cfg(unix)]
+    {
+        symlink(root.join("original"), &path).unwrap();
+        assert!(!verify_delivery_folders(&delivery, &grants));
+        fs::remove_file(&path).unwrap();
+    }
+    fs::create_dir(&path).unwrap();
+    assert!(verify_delivery_folders(&delivery, &grants));
+    assert_eq!(inspect_route_folders(path, None).await.unwrap(), original);
 }
 
 #[cfg(unix)]
@@ -122,6 +134,7 @@ async fn live_origin_verifier_rejects_a_changed_fetch_url() {
         checkout: delivery.folder_proofs.last().unwrap().clone(),
         repository: RepositoryId("github.com/example/project".into()),
     });
+    delivery.live_origins[0].checkout.directory_id = "legacy-device-key".into();
     assert!(verify_delivery_live_origins(&delivery).await);
     git(&[
         "remote",
@@ -202,6 +215,7 @@ async fn ordinary_cwd_routes_with_canonical_proofs_and_rechecks_the_directory() 
     assert!(verify_delivery_folders(&delivery, &HashSet::new()));
 
     fs::rename(&cwd, checkout.join("original")).unwrap();
-    fs::create_dir(&cwd).unwrap();
     assert!(!verify_delivery_folders(&delivery, &HashSet::new()));
+    fs::create_dir(&cwd).unwrap();
+    assert!(verify_delivery_folders(&delivery, &HashSet::new()));
 }

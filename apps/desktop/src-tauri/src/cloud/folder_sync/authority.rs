@@ -12,7 +12,7 @@ use super::source_scan::{matches_open_store, matching_store};
 use crate::store::{Store, read_repository_policy_generation};
 use antiburn_cloud_capture::{Candidate, CaptureSourceKind, TransportError};
 use antiburn_cloud_sync::{
-    policy::{PolicyOwner, PolicyStore, route_path_is_under, route_paths_equal},
+    policy::{PolicyOwner, PolicyStore, route_path_is_under},
     queue::{Delivery, LiveOriginProof, Queue, Service},
     runtime::CaptureObservations,
     transport::{Authority, Operation, RequestAuthorization, RequestFence},
@@ -364,7 +364,7 @@ fn checkout_section<'a>(
     Err(failure)
 }
 
-/// Use the saved physical checkout boundary only if this delivery has a live
+/// Use the checkout boundary only if this delivery has a live
 /// folder approval that covers it. Approval for a subfolder alone grants no
 /// checkout observation.
 fn approved_checkout<'a>(
@@ -408,13 +408,8 @@ fn approved_checkout<'a>(
             && approval.workspace.id == delivery.identity.destination_id
             && approval.workspace.membership_generation == delivery.membership_generation
             && approval.source_scope == delivery.locator.source_scope_id
-            && saved.folders.get(folder_id).is_some_and(|folder| {
-                route_paths_equal(&folder.path, &root.path)
-                    && folder
-                        .directory_id
-                        .as_ref()
-                        .is_some_and(|id| id.as_str() == root.directory_id)
-            })
+            && super::selection::choice_at(&saved, &policy, &root.path)
+                .is_ok_and(|choice| choice.is_some_and(|choice| &choice.id == folder_id))
     });
     approved
         .then_some((root.path.as_path(), source))
@@ -434,6 +429,14 @@ fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, Transpor
         return Ok(false);
     }
     let policy = PolicyStore::load(&transaction, &owner).map_err(|_| TransportError::Offline)?;
+    let saved = super::read_saved(&transaction, &owner).map_err(|_| TransportError::Offline)?;
+    if delivery
+        .folder_proofs
+        .iter()
+        .any(|proof| super::selection::choice_at(&saved, &policy, &proof.path).is_err())
+    {
+        return Ok(false);
+    }
     Ok(policy.approvals.iter().any(|approval| {
         delivery.approval_ids.contains(&approval.id)
             && approval.workspace.owner == owner

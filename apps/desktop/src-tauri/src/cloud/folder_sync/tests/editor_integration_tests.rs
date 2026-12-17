@@ -95,7 +95,6 @@ async fn codex_title_home_needs_a_scope_without_previous_approvals() {
                 id.clone(),
                 SavedFolder {
                     path: root.join(folder_id),
-                    directory_id: Some(id.clone()),
                 },
             );
             review.choices.insert(
@@ -463,14 +462,7 @@ async fn editor_revision_and_folder_approval_commit_together() {
                 reviewed_ids: [id.clone()].into(),
                 ..Selection::default()
             },
-            folders: [(
-                id.clone(),
-                SavedFolder {
-                    path,
-                    directory_id: Some(id.clone()),
-                },
-            )]
-            .into(),
+            folders: [(id.clone(), SavedFolder { path })].into(),
             choices: [(
                 id.clone(),
                 FolderChoice {
@@ -506,7 +498,12 @@ async fn editor_revision_and_folder_approval_commit_together() {
     );
     assert!(load(&queue, &owner).await.unwrap().0.approvals.is_empty());
     let mut invalid = review(folder.clone());
-    invalid.folders.get_mut("folder").unwrap().directory_id = Some("x".repeat(512 * 1024));
+    invalid
+        .folders
+        .get_mut("folder")
+        .unwrap()
+        .path
+        .push("x".repeat(512 * 1024));
     let account = owner.clone();
     assert!(
         queue

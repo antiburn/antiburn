@@ -69,8 +69,14 @@ pub(in crate::cloud) fn start(app: AppHandle, config: Option<Config>) {
     tauri::async_runtime::spawn(async move {
         let controller = app.state::<Controller>();
         let host = &controller.folder_sync;
+        let mut failures = 0u64;
         loop {
-            let _ = run(&app, host, &config).await;
+            if let Err(error) = run(&app, host, &config, &mut failures).await {
+                failures = failures.saturating_add(1);
+                if failures.is_power_of_two() {
+                    tracing::warn!(event = "cloud_sync_worker_stopped", stage = error, failures);
+                }
+            }
             host.ready.store(false, Ordering::Release);
             let _ = app.emit(super::EVENT_CHANGED, ());
             super::status::reset(host, &app);
@@ -82,24 +88,43 @@ pub(in crate::cloud) fn start(app: AppHandle, config: Option<Config>) {
     });
 }
 
-async fn run(app: &AppHandle, host: &Host, config: &Config) -> anyhow::Result<()> {
-    let queue = host.queue().await.map_err(anyhow::Error::msg)?;
+async fn run(
+    app: &AppHandle,
+    host: &Host,
+    config: &Config,
+    failures: &mut u64,
+) -> Result<(), &'static str> {
+    let queue = host.queue().await.map_err(|_| "queue_open")?;
     let service = Service {
         issuer: config.issuer.clone(),
         resource: config.resource.clone(),
     };
     let authority = Arc::new(DesktopAuthority(app.clone()));
-    let transport = HttpTransportFactory::new(service, authority)
-        .map_err(|_| anyhow::anyhow!("Could not configure the Cloud transport."))?;
+    let transport =
+        HttpTransportFactory::new(service, authority).map_err(|_| "transport_config")?;
+    let spool = host.directory.join("cloud-folder-sync-v1");
+    #[cfg(target_os = "macos")]
+    if let Some(devices) = queue
+        .spool_devices(spool.clone())
+        .await
+        .map_err(|_| "spool_binding")?
+    {
+        super::SPOOL_DEVICES.get_or_init(|| devices);
+    }
     let runtime = Runtime::open(
         queue.clone(),
-        host.directory.join("cloud-folder-sync-v1"),
+        spool,
         Limits::default(),
         providers(),
         transport,
     )
-    .await?
+    .await
+    .map_err(|_| "runtime_open")?
     .with_observer(Arc::new(super::status::ObserveSync(app.clone())));
+    if *failures != 0 {
+        tracing::info!(event = "cloud_sync_worker_recovered", failures = *failures);
+        *failures = 0;
+    }
     host.ready.store(true, Ordering::Release);
     let _ = app.emit(super::EVENT_CHANGED, ());
     super::status::notify(app);
@@ -107,7 +132,7 @@ async fn run(app: &AppHandle, host: &Host, config: &Config) -> anyhow::Result<()
     let mut changes = queue.subscribe_changes();
     let status_queue = queue.clone();
     tokio::select! {
-        result = runtime.run(stop) => Ok(result?),
+        result = runtime.run(stop) => result.map_err(|_| "runtime"),
         () = discovery_loop(app, host, queue) => Ok(()),
         () = async {
             loop {

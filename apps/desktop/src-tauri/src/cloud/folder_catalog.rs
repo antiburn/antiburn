@@ -10,7 +10,7 @@ mod worktrees;
 
 pub use roots::FolderRoots;
 pub(super) use route::{
-    inspect_route_folders, missing_route_folder, verify_delivery_folders,
+    inspect_route_folders, missing_route_folder, route_directory, verify_delivery_folders,
     verify_delivery_live_origins,
 };
 pub use worktrees::WorktreeCount;
@@ -40,8 +40,7 @@ const STALL_TIME: Duration = Duration::from_secs(2);
 static FILESYSTEM_SLOTS: Semaphore = Semaphore::const_new(2);
 pub(super) const MAX_AUTOMATIC_ROWS: usize = 384;
 
-/// A device-local folder ID. A ready ID binds the canonical path and opened
-/// directory. A blocked ID identifies a display row and grants no authority.
+/// A ready ID names a canonical location. A display ID grants no access.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FolderId(String);
 
@@ -63,16 +62,17 @@ impl FolderId {
         ))
     }
 
-    fn verified(path: &Path, identity: &access::DirectoryIdentity) -> Self {
-        let mut hash = Sha256::new();
-        hash.update(identity.volume.to_le_bytes());
-        hash.update(identity.file.to_le_bytes());
-        hash.update(identity.created.as_secs().to_le_bytes());
-        hash.update(identity.created.subsec_nanos().to_le_bytes());
-        hash.update(path.as_os_str().as_encoded_bytes());
+    fn verified(path: &Path) -> Self {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        #[cfg(windows)]
+        let bytes = {
+            let mut drive_path = bytes.strip_prefix(br"\\?\").unwrap_or(bytes).to_vec();
+            drive_path[0].make_ascii_uppercase();
+            drive_path
+        };
         Self(format!(
             "folder-v2:{}",
-            URL_SAFE_NO_PAD.encode(hash.finalize())
+            URL_SAFE_NO_PAD.encode(Sha256::digest(bytes))
         ))
     }
 }
@@ -89,7 +89,7 @@ pub enum FolderAccess {
 }
 
 /// A folder suggestion or an explicit choice. `path` is canonical only when
-/// `access` is `Ready`. Recheck access and identity before using a saved choice.
+/// `access` is `Ready`. Recheck access before using a saved choice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
     pub id: FolderId,
@@ -114,7 +114,7 @@ impl Folder {
 }
 
 /// Verify one absolute local path without prompting for protected access.
-/// Approval callers must match a current `Ready` ID to the reviewed ID.
+/// Approval callers must match the current `Ready` path to the reviewed path.
 pub async fn inspect_folder(path: &Path, granted_dirs: &HashSet<String>) -> Folder {
     let policy = access::AccessPolicy::new(antiburn_local::paths::home_dir(), granted_dirs.clone());
     inspect(path, policy).await

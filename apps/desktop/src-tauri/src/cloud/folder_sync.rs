@@ -51,6 +51,16 @@ const EVENT_CHANGED: &str = "cloud:folder-sync-changed";
 const INITIAL_EDITOR_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAX_EDITOR_RETRY_DELAY: Duration = Duration::from_secs(30);
 
+// One desktop process owns one profile. Preserve the legacy source key across
+// remounts without using a saved device number for live file checks.
+#[cfg(target_os = "macos")]
+static SPOOL_DEVICES: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+pub(super) fn legacy_spool_device() -> Option<(u64, u64)> {
+    SPOOL_DEVICES.get().copied()
+}
+
 /// Refresh open folder views and upload status after Cloud access changes.
 pub(super) fn notify_access_changed(app: &AppHandle) {
     app.state::<Controller>()
@@ -900,8 +910,9 @@ async fn load(queue: &Queue, owner: &PolicyOwner) -> Result<(PolicySnapshot, Sav
     let owner = owner.clone();
     queue
         .read(move |transaction| {
-            let policy = PolicyStore::load(transaction, &owner)?;
-            let saved = read_saved(transaction, &owner)?;
+            let mut policy = PolicyStore::load(transaction, &owner)?;
+            let mut saved = read_saved(transaction, &owner)?;
+            selection::restore(&mut policy, &mut saved);
             Ok::<_, anyhow::Error>((policy, saved))
         })
         .await
@@ -1018,7 +1029,6 @@ async fn snapshot(
     {
         return Err("The folder list changed.".into());
     }
-    let revision_changed = state.saved_revision != Some(saved.revision);
     state.saved_revision = Some(saved.revision);
     let default_roots = FolderRoots {
         home: antiburn_local::paths::home_dir(),
@@ -1032,16 +1042,14 @@ async fn snapshot(
         state.catalog.merge_suggestions(&suggestions);
         suggestions.status
     };
-    if revision_changed {
-        let checks = state.catalog.saved_checks();
-        if !checks.is_empty() {
-            tauri::async_runtime::spawn(check_saved_folders(
-                app.clone(),
-                account.clone(),
-                saved.revision,
-                checks,
-            ));
-        }
+    let checks = state.catalog.saved_checks();
+    if !checks.is_empty() {
+        tauri::async_runtime::spawn(check_saved_folders(
+            app.clone(),
+            account.clone(),
+            saved.revision,
+            checks,
+        ));
     }
     let sequence = host.sequence.fetch_add(1, Ordering::AcqRel) + 1;
     let mut checked = state.catalog.clone();

@@ -3,6 +3,39 @@ use antiburn_cloud_capture::CaptureSourceKind;
 use rusqlite::Connection;
 use std::fs;
 
+#[test]
+fn spool_binding_recovers_the_original_scope_and_keeps_live_handle_ids() {
+    let owner = PolicyOwner {
+        account_id: "account".into(),
+        issuer: "https://example.test".into(),
+        resource: "https://example.test".into(),
+    };
+    let kind = SourceKind::CursorIdeComposer;
+    let path = Path::new("/synthetic/workspace");
+    let created = std::time::UNIX_EPOCH + Duration::from_secs(1234);
+    let components = |dev| vec![(dev, 11, created), (dev, 22, created), (dev, 33, created)];
+    let scope = |ids, binding| store_scope(&owner, kind, path, ids, binding).unwrap();
+    let original = serde_json::to_vec(&(&owner, kind, path, components(7))).unwrap();
+    let approved = format!(
+        "source-v2-{}",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(original))
+    );
+    for current in [7, 8, 9] {
+        let (recovered, handles) = scope(components(current), Some((7, current)));
+        assert_eq!(recovered, approved);
+        assert_eq!(handles, [(current, 11), (current, 22), (current, 33)]);
+    }
+    assert_ne!(scope(components(8), None).0, approved);
+    assert_ne!(scope(components(8), Some((7, 9))).0, approved);
+    assert_ne!(scope(components(7), Some((7, 9))).0, approved);
+    let mut mixed = components(8);
+    mixed[2].0 = 7;
+    assert_ne!(scope(mixed, Some((7, 8))).0, approved);
+    let mut replaced = components(8);
+    replaced[1].2 += Duration::from_secs(1);
+    assert_ne!(scope(replaced, Some((7, 8))).0, approved);
+}
+
 #[tokio::test(start_paused = true)]
 async fn discovery_shares_a_time_budget_across_pages_and_caps_the_pause() {
     let mut started = tokio::time::Instant::now();
@@ -62,7 +95,7 @@ fn codex_title_home_replacement_keeps_the_transcript_scope_but_loses_title_proof
     let index = home.join("session_index.jsonl");
     fs::write(&index, "{\"id\":\"synthetic-session\",\"thread_name\":\"Recorded title\",\"updated_at\":\"2026-01-01T00:00:00Z\"}\n").unwrap();
     let limits = Limits::default();
-    let read = |proof| {
+    let read = |proof: Option<&CodexTitleHome>| {
         antiburn_cloud_capture::reopen_codex(&rollout, id, &limits)
             .unwrap()
             .observe_title(
@@ -76,6 +109,22 @@ fn codex_title_home_replacement_keeps_the_transcript_scope_but_loses_title_proof
     };
     assert!(read(None).is_none());
     assert_eq!(read(Some(&proof)).unwrap().data["title"], "Recorded title");
+    #[cfg(target_os = "macos")]
+    let proof = {
+        let current = identities[0].0;
+        let saved = current + 1;
+        let binding = Some((saved, current));
+        let persisted = saved_title_home(proof.clone(), current, binding);
+        assert!(read(Some(&persisted)).is_none());
+        let recovered = live_title_home(&persisted, current, binding);
+        assert_eq!(
+            read(Some(&recovered)).unwrap().data["title"],
+            "Recorded title"
+        );
+        assert_eq!(live_title_home(&persisted, current, None), persisted);
+        assert_eq!(live_title_home(&persisted, current + 2, binding), persisted);
+        recovered
+    };
 
     let old_home = root.join("old-home");
     fs::rename(&home, &old_home).unwrap();

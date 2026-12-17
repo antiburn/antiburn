@@ -39,6 +39,110 @@ fn test_delivery(directory: &Path) -> Delivery {
     }
 }
 
+#[test]
+fn cached_and_queued_routes_accept_one_equivalent_legacy_choice_but_reject_conflicts() {
+    use crate::policy::{
+        Activity, Approval, ApprovalRule, FolderDecision, FolderEvidence, FolderRoutes,
+    };
+
+    let mut connection = Connection::open_in_memory().unwrap();
+    migrate(&mut connection).unwrap();
+    let tx = connection.transaction().unwrap();
+    let path = Path::new("/example/Work");
+    let mut delivery = test_delivery(path);
+    delivery.folder_proofs.push(FolderProof {
+        path: path.to_owned(),
+        directory_id: "old-device-key".into(),
+        checkout_root: false,
+    });
+    let owner = owner(&delivery);
+    let key = serde_json::to_string(&owner).unwrap();
+    let workspace = Workspace {
+        owner: owner.clone(),
+        id: delivery.identity.destination_id.clone(),
+        membership_generation: None,
+    };
+    let scope = delivery.locator.source_scope_id.clone();
+    let choice = |id: &str| FolderChoice {
+        id: id.into(),
+        parent: None,
+        decision: FolderDecision::Approved {
+            workspace: workspace.clone(),
+            inherited: false,
+            source_scopes: [scope.clone()].into(),
+            routes: FolderRoutes::Full { origin: None },
+        },
+    };
+    let mut policy = PolicySnapshot {
+        revision: 1,
+        choices: [
+            ("saved".into(), choice("saved")),
+            ("duplicate".into(), choice("duplicate")),
+            (
+                "sibling".into(),
+                FolderChoice {
+                    decision: FolderDecision::Excluded,
+                    ..choice("sibling")
+                },
+            ),
+        ]
+        .into(),
+        approvals: vec![Approval {
+            id: 1,
+            workspace: workspace.clone(),
+            source_scope: scope.clone(),
+            rule: ApprovalRule::OwnedCwd("saved".into()),
+            approved_at_ms: 10,
+            folders: ["saved".into()].into(),
+        }],
+    };
+    Queue::set_folder_paths_in(
+        &tx,
+        &owner,
+        &[
+            ("saved".into(), path.to_owned()),
+            ("duplicate".into(), path.to_owned()),
+            ("sibling".into(), PathBuf::from("/example/work")),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let evidence = SourceEvidence {
+        source_scope: scope.clone(),
+        read_at_ms: 10,
+        activity: Some(Activity {
+            id: "activity".into(),
+            unix_millis: 10,
+            first_read_at_ms: 10,
+        }),
+        routes: vec![RouteEvidence::OwnedCwd(FolderEvidence {
+            folders: vec!["saved".into()],
+            checkout_origin: None,
+        })],
+        routes_complete: true,
+    };
+    let check = |policy: &PolicySnapshot, expected| {
+        assert_eq!(
+            unknown_reviewed_folders(&tx, &key, policy, &delivery.folder_proofs, &evidence)
+                .unwrap(),
+            expected != RetryPermission::Send
+        );
+        assert_eq!(
+            permission(&tx, policy, &delivery, &evidence).unwrap(),
+            expected
+        );
+    };
+    check(&policy, RetryPermission::Send);
+    if let FolderDecision::Approved { workspace, .. } =
+        &mut policy.choices.get_mut("duplicate").unwrap().decision
+    {
+        workspace.id = "different".into();
+    }
+    check(&policy, RetryPermission::Revoked);
+    policy.choices.get_mut("duplicate").unwrap().decision = FolderDecision::Excluded;
+    check(&policy, RetryPermission::Revoked);
+}
+
 #[tokio::test]
 async fn pause_and_first_request_poll_share_the_writer_lock() {
     let temp = tempfile::tempdir().unwrap();

@@ -1,9 +1,11 @@
 use super::*;
+use crate::cloud::folder_catalog::inspect_folder;
 use crate::cloud::folder_sync::catalog::SavedFolder;
 use antiburn_cloud_sync::policy::{
     Approval, ApprovalRule, FolderChoice, FolderDecision, FolderRoutes, PolicyOwner, Workspace,
+    route_paths_equal,
 };
-use std::{fs, process::Command};
+use std::{collections::HashSet, fs, process::Command};
 
 const SOURCE_SCOPE: &str = "source";
 
@@ -37,13 +39,9 @@ async fn save_choice(
 ) {
     let folder = inspect_folder(path, &HashSet::new()).await;
     assert_eq!(folder.access, FolderAccess::Ready);
-    saved.folders.insert(
-        id.into(),
-        SavedFolder {
-            path: folder.path,
-            directory_id: Some(folder.id.as_str().into()),
-        },
-    );
+    saved
+        .folders
+        .insert(id.into(), SavedFolder { path: folder.path });
     policy.choices.insert(
         id.into(),
         FolderChoice {
@@ -133,6 +131,157 @@ async fn nested_cwd_routes_to_the_nearest_reviewed_folder_without_crossing_a_che
 }
 
 #[tokio::test]
+async fn legacy_editor_reopens_twice_without_changing_approvals_or_child_routes() {
+    use crate::cloud::folder_sync::selection::{Root, restore};
+    let temp = tempfile::tempdir().unwrap();
+    let home = crate::cloud::file_sources::provider_test_path(temp.path());
+    let parent = home.join("dev");
+    let mut policy = PolicySnapshot {
+        revision: 3,
+        ..Default::default()
+    };
+    let mut saved = SavedEditor {
+        revision: 7,
+        ..Default::default()
+    };
+    saved.selection.roots.push(Root {
+        folder_id: "dev".into(),
+        workspace_id: "personal".into(),
+    });
+    for index in 0..=10 {
+        let id = if index == 0 {
+            "dev".to_owned()
+        } else {
+            format!("child-{index}")
+        };
+        let path = if index == 0 {
+            parent.clone()
+        } else {
+            parent.join(&id)
+        };
+        fs::create_dir_all(&path).unwrap();
+        saved.selection.reviewed_ids.insert(id.clone());
+        let decision = if index == 10 {
+            saved.selection.excluded_ids.insert(id.clone());
+            FolderDecision::Excluded
+        } else {
+            let destination = if index == 1 {
+                saved
+                    .selection
+                    .assignments
+                    .insert(id.clone(), "team".into());
+                workspace("team")
+            } else {
+                workspace("personal")
+            };
+            policy.approvals.push(Approval {
+                id: index + 1,
+                workspace: destination.clone(),
+                source_scope: SOURCE_SCOPE.into(),
+                rule: ApprovalRule::OwnedCwd(id.clone()),
+                approved_at_ms: 10,
+                folders: [id.clone()].into(),
+            });
+            approved(destination)
+        };
+        save_choice(&mut saved, &mut policy, &path, &id, decision).await;
+    }
+    let mut legacy = serde_json::to_value(&saved).unwrap();
+    legacy["folders"]["dev"]["directory_id"] = "old-device-key".into();
+    let original = policy.clone();
+    fs::rename(&parent, home.join("moved")).unwrap();
+    assert!(cwd_route(&parent, &saved, &policy).await.unwrap().is_none());
+    let moved = cwd_route(&home.join("moved"), &saved, &policy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(resolve_routes(&policy, moved.routes).is_empty());
+    for entry in saved.folders.values() {
+        fs::create_dir_all(&entry.path).unwrap();
+    }
+    for _ in 0..2 {
+        let mut reopened: SavedEditor = serde_json::from_value(legacy.clone()).unwrap();
+        restore(&mut policy, &mut reopened);
+        assert_eq!(policy, original);
+        assert_eq!(
+            serde_json::to_value(&reopened).unwrap(),
+            serde_json::to_value(&saved).unwrap()
+        );
+        for (id, entry) in &reopened.folders {
+            let route = cwd_route(&entry.path, &reopened, &policy)
+                .await
+                .unwrap()
+                .unwrap();
+            let expected = match id.as_str() {
+                "child-10" => vec![],
+                "child-1" => vec![workspace("team")],
+                _ => vec![workspace("personal")],
+            };
+            assert_eq!(resolve_routes(&policy, route.routes), expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn equivalent_rows_collapse_but_a_conflict_needs_review_and_an_exclusion_wins() {
+    use crate::cloud::folder_sync::selection::{Root, restore};
+    let temp = tempfile::tempdir().unwrap();
+    let path = crate::cloud::file_sources::provider_test_path(temp.path());
+    let mut saved = SavedEditor::default();
+    let mut policy = PolicySnapshot::default();
+    for id in ["original", "duplicate"] {
+        save_choice(
+            &mut saved,
+            &mut policy,
+            &path,
+            id,
+            approved(workspace("personal")),
+        )
+        .await;
+        saved.selection.roots.push(Root {
+            folder_id: id.into(),
+            workspace_id: "personal".into(),
+        });
+        saved.selection.reviewed_ids.insert(id.into());
+        policy.approvals.push(Approval {
+            id: if id == "original" { 1 } else { 2 },
+            workspace: workspace("personal"),
+            source_scope: SOURCE_SCOPE.into(),
+            rule: ApprovalRule::OwnedCwd(id.into()),
+            approved_at_ms: if id == "original" { 5 } else { 10 },
+            folders: [id.into()].into(),
+        });
+    }
+    let route = cwd_route(&path, &saved, &policy).await.unwrap().unwrap();
+    assert_eq!(
+        resolve_routes(&policy, route.routes),
+        [workspace("personal")]
+    );
+    let mut editor = saved.clone();
+    let mut snapshot = policy.clone();
+    restore(&mut snapshot, &mut editor);
+    assert_eq!(editor.selection.roots.len(), 1);
+    assert_eq!(editor.selection.roots[0].folder_id, "original");
+    assert_eq!(snapshot.approvals, policy.approvals);
+    policy.choices.get_mut("duplicate").unwrap().decision = approved(workspace("team"));
+    assert!(cwd_route(&path, &saved, &policy).await.is_err());
+    let mut editor = saved.clone();
+    let mut snapshot = policy.clone();
+    restore(&mut snapshot, &mut editor);
+    assert!(matches!(
+        snapshot.choices["original"].decision,
+        FolderDecision::Blocked { .. }
+    ));
+    assert_eq!(editor.folders.len(), 1);
+    policy.choices.get_mut("duplicate").unwrap().decision = FolderDecision::Excluded;
+    let route = cwd_route(&path, &saved, &policy).await.unwrap().unwrap();
+    assert!(resolve_routes(&policy, route.routes).is_empty());
+    restore(&mut policy, &mut saved);
+    assert!(saved.selection.excluded_ids.contains("duplicate"));
+    assert_eq!(saved.folders.len(), 1);
+}
+
+#[tokio::test]
 async fn live_origin_matches_an_alternate_checkout_until_a_saved_child_controls_it() {
     let temp = tempfile::tempdir().unwrap();
     let root = crate::cloud::file_sources::provider_test_path(temp.path());
@@ -212,7 +361,12 @@ async fn replacement_ancestor_does_not_fall_back_to_an_enclosing_approval() {
     .await;
     fs::rename(&child, root.join("original")).unwrap();
     fs::create_dir_all(&cwd).unwrap();
-    assert!(cwd_route(&cwd, &saved, &policy).await.is_err());
+    let route = cwd_route(&cwd, &saved, &policy).await.unwrap().unwrap();
+    let RouteEvidence::OwnedCwd(evidence) = &route.routes[0] else {
+        panic!("expected CWD")
+    };
+    assert_eq!(evidence.folders[1], "private");
+    assert!(resolve_routes(&policy, route.routes).is_empty());
 }
 
 #[tokio::test]

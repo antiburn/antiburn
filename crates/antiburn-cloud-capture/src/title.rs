@@ -85,6 +85,17 @@ mod sources {
     const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 
     impl CodexTitleHome {
+        /// Translate a device number between the saved and live bindings for
+        /// the same macOS volume. The host must verify the sessions scope.
+        /// Title reads still check the live device, inode and birth time.
+        #[cfg(target_os = "macos")]
+        pub fn map_device(mut self, from: u64, to: u64) -> Self {
+            if self.device == from {
+                self.device = to;
+            }
+            self
+        }
+
         /// Bind the approval to the open directory and its creation time.
         fn from_handle(file: &File) -> Result<Self> {
             let metadata = file.metadata()?;

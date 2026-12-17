@@ -66,8 +66,7 @@ impl Fixture {
                 .map(|path| {
                     let folder = folder(&self.policy, path);
                     CheckoutCandidate {
-                        editor_id: folder.id.clone(),
-                        directory_id: folder.id,
+                        editor_id: folder.id,
                         path: folder.path,
                     }
                 })
@@ -325,7 +324,6 @@ fn unfinished_and_malformed_worktree_checks_are_not_zero() {
     let fixture = Fixture::new();
     let candidate = CheckoutCandidate {
         editor_id: fixture.main.id.clone(),
-        directory_id: fixture.main.id.clone(),
         path: fixture.main.path.clone(),
     };
     let scan = super::display(&fixture.policy, vec![candidate], Instant::now());
