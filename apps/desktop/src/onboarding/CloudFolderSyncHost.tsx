@@ -275,20 +275,19 @@ export function CloudFolderSyncHost({
     (!snapshot || upload.status.savedRevision >= savedFolderRevision(snapshot.revision))
       ? upload.status
       : undefined
-  const requestAwaitingRead =
-    request !== null &&
-    request.revision === uploadStatus?.savedRevision &&
-    !uploadStatus.paused &&
-    request.id > (uploadStatus?.check?.id ?? 0)
   const statusUnavailable = upload.failed && (!uploadStatus || !upload.recovering)
-  const syncPending =
-    startingSync ||
-    (!statusUnavailable &&
-      (upload.checkingAction || requestAwaitingRead || uploadStatus?.syncing === true))
+  // Trust the first fresh read even if the worker no longer has the requested check.
+  const startingCheck = startingSync || (request !== null && upload.checkingAction === true)
+  const syncPending = startingCheck || (!upload.failed && uploadStatus?.syncing === true)
   const uploadActionEnabled =
     uploadStatus?.hasApprovals && uploadStatus.workerReady && uploadStatus.deviceAccess
   const syncDisabled =
-    !uploadActionEnabled || uploadStatus.paused || syncPending || upload.failed || pausing
+    !uploadActionEnabled ||
+    uploadStatus.paused ||
+    syncPending ||
+    upload.checkingAction ||
+    upload.failed ||
+    pausing
 
   async function checkAgain() {
     if (checking.current) return
@@ -381,11 +380,7 @@ export function CloudFolderSyncHost({
   const message =
     statusNotice || !uploadStatus
       ? undefined
-      : cloudUploadMessage(
-          uploadStatus,
-          startingSync || requestAwaitingRead,
-          upload.measuredBytesLeft,
-        )
+      : cloudUploadMessage(uploadStatus, startingCheck, upload.measuredBytesLeft)
   const checkResult =
     uploadStatus && !startingSync && !upload.failed
       ? syncErrorRevision === uploadStatus.savedRevision
@@ -436,7 +431,9 @@ export function CloudFolderSyncHost({
           Retry sync status
         </PushButton>
       )}
-      {checkResult && <span role="status">{checkResult}</span>}
+      {checkResult && checkResult !== `${message?.announcement}.` && (
+        <span role="status">{checkResult}</span>
+      )}
       {uploadStatus && pauseErrorRevision === uploadStatus.savedRevision && (
         <span role="alert">Could not change the sync setting.</span>
       )}
