@@ -210,13 +210,8 @@ account grant. Desktop rejects an account session response that contains
 Desktop reads these claims so it can revoke a bounded refresh proof, but it
 rejects the grant before using the access token. Desktop gets destinations
 from the eligible workspace list.
-Desktop 0.13.0 requests compatible responses with these headers:
-
-- Workspace list: `Antiburn-Workspace-Metadata: github-organization`.
-- Account session: `Antiburn-Device-Metadata: github-avatar`.
 
 The workspace list returns `{workspaces:[{workspace_id,name,type,membership_generation,identities}]}`.
-Current Desktop builds request this response without a workspace metadata header.
 Each `workspace_id` is a UUID string and `type` is `personal` or `team`.
 `membership_generation` is an opaque string for Team and `null` for Personal.
 `identities` lists verified identities. Each entry has `provider`, `authority`,
@@ -237,10 +232,6 @@ only when a Team lists exactly one GitHub organization entry and that entry is
 valid. Missing, invalid, or ambiguous organization metadata leaves the
 workspace available without a suggestion. Personal has an empty array.
 The identities do not affect workspace access or folder consent.
-Current Desktop builds ignore the older `github_organization` field. When
-Desktop 0.13.0 requests workspace metadata with its header, the service sends the
-optional `github_organization` field instead of `identities`. This also applies
-to Personal workspaces.
 Desktop verifies that the list includes the signed-in account's Personal
 workspace. **Continue to folders** checks destinations for the same account
 and grant before it opens the editor. **Refresh workspaces** in
@@ -282,10 +273,10 @@ The CLI needs the `cloud` feature and a device connection with read access.
 Desktop handles sign-in and refresh. It requests a read-only token with `POST
 /v1/devices/grants/current/token`. It sends the device bearer and a JSON body
 with a nonempty `scope`. For session commands it requests `sessions:list
-sessions:read`. Author-filtered search also requests `members:read` if the parent
-grant has it. The service checks directory permission when it handles the search.
-Without that permission it can return ordinary hits with `author_filter_applied: false`.
-Member lookup requests only `members:read`. Desktop checks
+sessions:read`. Member lookup requests only `members:read`. A name or
+verified email lookup requires directory access. The CLI resolves the
+selector to one user ID before it queries sessions. If lookup fails, the
+query stops. An exact author ID does not require a directory lookup. Desktop checks
 that the response contains a distinct access token and exactly the requested
 actions. It sends no cookies or `Origin` header.
 The read token cannot upload or claim membership. It expires with the original
@@ -298,28 +289,33 @@ processes that run as that user. Desktop does not store the read token or
 give the CLI a refresh credential. If it cannot get a read token, it never
 substitutes the device bearer.
 
-The CLI starts with the Personal workspace. It can request another workspace
-by ID. The service checks current workspace and session permissions on every
+`search` and `get` default to the configured workspace or Personal.
+`members`, `list`, and `costs` require an explicit workspace ID.
+The service checks current workspace and session permissions on every
 search and document read. It uses the workspace session API, not a device-only
 or CLI-only endpoint. If the device grant lacks an action needed by the command, the CLI gives this
 instruction: Open Antiburn Desktop Settings, choose **Update device access**,
 then retry. Cancel or retry without signing out. A grant update does not change
 folder selections or workspace roles.
 
-| Request | Device scope | Response |
+| Request | Required scope | Response |
 | --- | --- | --- |
+| `GET /v1/me/workspaces` | `sessions:list` and `sessions:read` | Readable workspace IDs, display names, kinds, and page cursors |
 | `POST /v1/workspaces/{workspace_id}/members/search` | `members:read` | Active user IDs, display names, and page cursors for an authorized Team owner or admin |
+| `GET /v1/workspaces/{workspace_id}/sessions` | `sessions:list` and `sessions:read` | Readable sessions, including children, with optional totals for all matches |
 | `POST /v1/workspaces/{workspace_id}/sessions/search` with JSON filters and paging | `sessions:list` and `sessions:read` | Session metadata with `items` and `page.next_cursor` |
-| `GET /v1/workspaces/{workspace_id}/sessions/{session_id}/document` | `sessions:read` | One projected document or evidence page with `schema_version`, `source`, `workspace_id`, `session_id`, `revision`, `stale`, and `message_view` |
+| `GET /v1/workspaces/{workspace_id}/sessions/{session_id}/document` | `sessions:read` | Session content with its revision, message view, and paging information |
+| `GET /v1/workspaces/{workspace_id}/costs` | `sessions:read` | API-equivalent estimates for a Personal owner or Team owner or admin |
 
 Send the access token as `Authorization: Bearer <token>`. The default
 `message_view=conversation` omits setup text and bulk tool payloads. Use
-`message_view=original` for the full authorized public projection. Both views
-can return a complete response up to 20 MiB or use `view=evidence` for bounded
-pages. To resume an evidence page, send `view=evidence` and the opaque
-`continuation` with the same workspace and session. The server echoes the
-message view pinned by the continuation. A complete document that exceeds
-the limit returns an error. An older publication can return `stale: true`.
+`message_view=original` for the authorized public projection. Neither view
+returns native provider bytes. On continuation, send the opaque cursor for
+the same workspace and session. Omit the initial revision, target, and view
+selectors from the HTTP request. The CLI verifies the returned `message_view`
+on every page. An older publication can return `stale: true`.
+See the [CLI guide](../../apps/cli/README.md#list-search-and-read-cloud-sessions)
+for filters, paging, and revision checks.
 
 ### Device credentials
 
@@ -565,11 +561,8 @@ or native-row stream, any Claude companion, and the generated metadata. All
 workspaces share the same disk spool.
 
 The advertised limit must exceed 131,072 bytes and must not exceed the protocol
-maximum of 1 GiB (1,073,741,824 bytes). The chunk size stays at 8 MiB. A 1 GB
-advertisement uses the existing `enabled`, `max_expanded_bytes`, `chunk_expanded_bytes`, and
-`source_formats` fields. Desktop 0.13.0 accepts that response, rejects unknown
-capability fields, and still caps each primary source at 128 MiB. The current
-worker uses the capture library's 512 MiB source default, or the smaller
+maximum of 1 GiB (1,073,741,824 bytes). The chunk size stays at 8 MiB.
+The worker uses the capture library's 512 MiB source default, or the smaller
 advertised limit. Missing support blocks new capture and keeps saved bytes intact.
 
 ### Background sync and saved bytes

@@ -9,9 +9,10 @@ fn opencode_served_standard_and_unlinked_generation_use_session_rates_once() {
     let path = directory.path().join("session.db");
     Connection::open(&path)
         .unwrap()
-        .execute_batch(include_str!(
-            "../../../fixtures/cloud/six-routes/opencode/opencode.sql"
-        ))
+        .execute_batch(include_str!(concat!(
+            env!("ANTIBURN_TEST_FIXTURES"),
+            "/cloud/six-routes/opencode/opencode.sql"
+        )))
         .unwrap();
     let input = SessionInput {
         agent: "opencode".into(),

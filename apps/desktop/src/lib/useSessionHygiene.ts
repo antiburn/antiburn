@@ -1,4 +1,4 @@
-import { useCallback, useState, useSyncExternalStore } from "react"
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react"
 
 import type { SessionListEntry } from "../components/session/SessionList"
 import { onCheckAvailabilityChanged } from "./checkAvailability"
@@ -96,7 +96,7 @@ function createSessionHygieneStore() {
     sequence: number,
     retained: ReadonlyMap<string, LocalSessionIdentity>,
   ) {
-    const next = new Map(snapshot)
+    let next: Map<string, SessionHygienePayload> | undefined
     batch.forEach((session, index) => {
       const key = identityKey(session)
       if (!retained.has(key)) return
@@ -105,8 +105,22 @@ function createSessionHygieneStore() {
       if (sequence <= (publishedReads.get(key) ?? 0)) return
       publishedReads.set(key, sequence)
       // Only the backend can confirm that a previous result still applies.
-      next.set(key, payload ?? FAILED_HYGIENE_READ)
+      const result = payload ?? FAILED_HYGIENE_READ
+      const previous = snapshot.get(key)
+      if (previous === result) return
+      // Keep transport failures distinct. A later subscription retries those reads.
+      if (
+        previous &&
+        previous !== FAILED_HYGIENE_READ &&
+        result !== FAILED_HYGIENE_READ &&
+        previous.evidenceState === result.evidenceState &&
+        JSON.stringify(previous) === JSON.stringify(result)
+      )
+        return
+      next ??= new Map(snapshot)
+      next.set(key, result)
     })
+    if (!next) return
     snapshot = next
     notifyLatest?.()
   }
@@ -131,7 +145,14 @@ function createSessionHygieneStore() {
       )
       return payloads?.length === identities.length
     },
-    subscribe(requestKey: string, notify: () => void) {
+    subscribe(requestKey: string | null, notify: () => void) {
+      if (requestKey === null) {
+        // Keep the badges on screen. Recheck them after missed events on resume.
+        for (const key of snapshot.keys()) unfinished.add(key)
+        return () => {
+          // Paused views do not register listeners or start requests.
+        }
+      }
       notifyLatest = notify
       const sessions = identitiesFromKey(requestKey)
       const identities = new Map(sessions.map((session) => [identityKey(session), session]))
@@ -211,23 +232,30 @@ function createSessionHygieneStore() {
   }
 }
 
-/** Reuse resolved hygiene and provide targeted reads for the current inventory. */
+/** Pause subscriptions while inactive and retain badges until the next active read. */
 export function useSessionHygieneResource(
   requestedSessions: readonly LocalSessionIdentity[],
+  active = true,
 ): SessionHygieneResource {
-  const requestKey = JSON.stringify([
-    ...new Map(
-      requestedSessions.map((session) => [
-        identityKey(session),
-        [
-          session.agent,
-          session.sessionId,
-          session.wslDistro ?? null,
-          session.remoteHostId ?? null,
-        ] satisfies IdentityTuple,
-      ]),
-    ).values(),
-  ])
+  const requestKey = useMemo(
+    () =>
+      !active
+        ? null
+        : JSON.stringify([
+            ...new Map(
+              requestedSessions.map((session) => [
+                identityKey(session),
+                [
+                  session.agent,
+                  session.sessionId,
+                  session.wslDistro ?? null,
+                  session.remoteHostId ?? null,
+                ] satisfies IdentityTuple,
+              ]),
+            ).values(),
+          ]),
+    [requestedSessions, active],
+  )
   const [store] = useState(createSessionHygieneStore)
   const subscribe = useCallback(
     (notify: () => void) => store.subscribe(requestKey, notify),
@@ -240,8 +268,9 @@ export function useSessionHygieneResource(
 /** Reuse resolved hygiene for identities retained when the requested set changes. */
 export function useSessionHygiene(
   requestedSessions: readonly LocalSessionIdentity[],
+  active = true,
 ): SessionHygieneSnapshot {
-  return useSessionHygieneResource(requestedSessions).snapshot
+  return useSessionHygieneResource(requestedSessions, active).snapshot
 }
 
 /** Select one payload from a batched hygiene snapshot. */

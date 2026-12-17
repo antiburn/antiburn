@@ -9,8 +9,8 @@ import {
   resizeNudge,
   revealNudge,
   setNudgeHovered,
-  type Nudge,
   type NudgeAction,
+  type NudgeDelivery,
 } from "../../lib/ipc"
 
 const ENTER_ANIMATION_FAILSAFE_MS = 350
@@ -62,7 +62,7 @@ function formatElapsedLabel(elapsedMs: number): string {
 }
 
 export type NudgeSnapshot = {
-  nudge: Nudge | null
+  nudge: NudgeDelivery | null
   entering: boolean
   exiting: boolean
   // Collapsed by default (icon, title, and subtitle). Hovering reveals the
@@ -105,10 +105,10 @@ export class NudgeSession {
   private stopNudgeShow: (() => void) | null = null
   private stopNudgeHover: (() => void) | null = null
 
-  // Which nudge id has already been revealed (shown). The first measurement for
+  // Which generation has already been revealed. The first measurement for
   // a nudge sizes + shows the window instantly; later measurements (hover
   // expand / collapse) animate the already-visible window instead.
-  private shownId: string | null = null
+  private shownGeneration: number | null = null
   // Wall-clock time the current nudge was set (not when the window is later
   // measured/revealed), so the timestamp label reflects how long it's actually
   // been on screen — it can sit far past its nominal timeout while hovered,
@@ -216,7 +216,7 @@ export class NudgeSession {
     const nudge = this.snapshot.nudge
     if (!nudge || this.snapshot.exiting || this.pendingExit) return
     this.beginExit(() => {
-      void nudgeAction(nudge.kind, action.id, action.target).catch(() => {})
+      void nudgeAction(nudge, action.id, action.target).catch(() => {})
     })
   }
 
@@ -224,7 +224,7 @@ export class NudgeSession {
     const nudge = this.snapshot.nudge
     if (!nudge || this.snapshot.exiting || this.pendingExit) return
     this.beginExit(() => {
-      void dismissNudge().catch(() => {})
+      void dismissNudge(nudge.id).catch(() => {})
     })
   }
 
@@ -241,7 +241,7 @@ export class NudgeSession {
       nudge.kind === "updateAvailable" ? null : bodyClickAction(nudge.actions ?? [])
     const actionId = chosen?.id ?? NUDGE_OPEN_APP_ACTION_ID
     this.beginExit(() => {
-      void nudgeAction(nudge.kind, actionId, chosen?.target).catch(() => {})
+      void nudgeAction(nudge, actionId, chosen?.target).catch(() => {})
     })
   }
 
@@ -275,13 +275,13 @@ export class NudgeSession {
    * macOS animates the native frame in place like a real notification banner.
    */
   reportMeasuredHeight = (height: number): void => {
-    const id = this.snapshot.nudge?.id
-    if (id === undefined) return
-    if (this.shownId !== id) {
-      this.shownId = id
-      void revealNudge(height).catch(() => {})
+    const generation = this.snapshot.nudge?.generation
+    if (generation === undefined) return
+    if (this.shownGeneration !== generation) {
+      this.shownGeneration = generation
+      void revealNudge(height, generation).catch(() => {})
     } else {
-      void resizeNudge(height).catch(() => {})
+      void resizeNudge(height, generation).catch(() => {})
     }
   }
 
@@ -326,12 +326,10 @@ export class NudgeSession {
     this.clearElapsedInterval()
   }
 
-  private handleNudgeShow = (payload: Nudge): void => {
-    // Ignore a re-delivery of the nudge already on screen — the crate re-emits
-    // the pending payload on `nudgeReady` (above) to cover the case where it
-    // was emitted before this listener attached; once shown, skip the repeat so
-    // we don't reset the timer.
-    if (payload.id === this.shownId) return
+  private handleNudgeShow = (payload: NudgeDelivery): void => {
+    // A ready replay can arrive after a replacement. Ignore it before it can
+    // reset the timer or complete an exit for the newer card.
+    if (this.snapshot.nudge && payload.generation <= this.snapshot.nudge.generation) return
     // The nudge chime is off while Keith listens to the HUD without it.
     // playBwoop()
 
@@ -396,13 +394,15 @@ export class NudgeSession {
 
   private startTimer(ms: number): void {
     this.clearTimer()
-    if (ms <= 0) return
+    const nudgeId = this.snapshot.nudge?.id
+    if (ms <= 0 || nudgeId === undefined) return
     this.remaining = ms
     this.deadline = Date.now() + ms
     this.timerId = window.setTimeout(() => {
+      if (this.snapshot.nudge?.id !== nudgeId) return
       this.timerId = null
       this.beginExit(() => {
-        void dismissNudge().catch(() => {})
+        void dismissNudge(nudgeId).catch(() => {})
       })
     }, ms)
   }

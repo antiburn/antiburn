@@ -901,6 +901,67 @@ pub(super) fn delete_turn_rows_in(connection: &Connection, key: &SessionKey) -> 
     Ok(delete_turn_rows(connection, &turn_session_key(key))?)
 }
 
+/// Read the analysis in the same snapshot as its turn rows and roster.
+pub(super) fn analysis_in(
+    connection: &Connection,
+    key: &SessionKey,
+) -> Result<Option<AnalysisRecord>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT model_breakdown_json, pricing_breakdown_json, inclusive_models_json,
+                initial_context_json, source_summaries_json, provider_hints_json,
+                source_fingerprint, pricing_generation, analyzed_generation,
+                parser_revision, analyzer_revision, metrics_schema_revision
+           FROM session_analysis
+          WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3",
+    )?;
+    Ok(statement
+        .query_row(
+            params![key.environment_key, key.agent, key.session_id],
+            |row| {
+                Ok(AnalysisRecord {
+                    key: key.clone(),
+                    model_breakdown_json: row.get(0)?,
+                    pricing_breakdown_json: row.get(1)?,
+                    inclusive_models_json: row.get(2)?,
+                    initial_context_json: row.get(3)?,
+                    source_summaries_json: row.get(4)?,
+                    provider_hints_json: row.get(5)?,
+                    source_fingerprint: row.get(6)?,
+                    pricing_generation: row.get(7)?,
+                    analyzed_generation: row.get(8)?,
+                    parser_revision: row.get(9)?,
+                    analyzer_revision: row.get(10)?,
+                    metrics_schema_revision: row.get(11)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Keep a stable order so a replay can compare the roster with its last read.
+pub(super) fn relations_in(
+    connection: &Connection,
+    key: &SessionKey,
+) -> Result<Vec<RelationRecord>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT kind, related_id, label FROM session_relation
+          WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+          ORDER BY kind, related_id",
+    )?;
+    let mut rows = statement.query(params![key.environment_key, key.agent, key.session_id])?;
+    let mut relations = Vec::new();
+    while let Some(row) = rows.next()? {
+        if let Some(kind) = RelationKind::parse(&row.get::<_, String>(0)?) {
+            relations.push(RelationRecord {
+                kind,
+                related_id: row.get(1)?,
+                label: row.get(2)?,
+            });
+        }
+    }
+    Ok(relations)
+}
+
 pub(super) fn evidence_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvidenceRow> {
     let status: EvidenceStatus = row
         .get::<_, String>(3)?
@@ -1013,7 +1074,7 @@ impl FencedTurnRowStore {
         let active = connection.query_row(
             "SELECT EXISTS (
                  SELECT 1 FROM session_evidence AS evidence
-                 JOIN session USING (environment_key, agent, session_id)
+                 JOIN current_session USING (environment_key, agent, session_id)
                   WHERE evidence.environment_key = ?1 AND evidence.agent = ?2
                     AND evidence.session_id = ?3 AND evidence.claim_fence = ?4
                     AND evidence.status = 'processing'

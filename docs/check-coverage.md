@@ -355,7 +355,12 @@ journal delivery and saved YAML results use their own receipts and evidence
 bindings; pending metric hashing alone does not block them.
 
 Strict hashing reads one consistent SQLite snapshot, checks the scoped revision
-before and after hashing and before commit, and retries stale or failed work.
+before and after hashing and before commit. V1 and V2 strict hashes have limits
+of 500,000 rows, 256 MiB in total, and 8 MiB per row. If a read confirms that
+the source exceeds a limit, Desktop keeps the last published result and
+rechecks the source once a day. A changed admission revision permits an
+immediate retry. A repair that changes only payloads can remain undetected
+until the next daily check. Transient errors and timeouts use bounded retry delays.
 Restart recovers interrupted work. A changed admission revision clears prior
 retry backoff and becomes eligible immediately. Successful hashes schedule
 reconciliation after five minutes for sessions active within the last hour, one

@@ -8,7 +8,7 @@ fn db_session_admission_revision_connection(
         "" => "memory".to_owned(),
         path => {
             let file = std::fs::File::open(path).ok()?;
-            crate::discovery::SourceStat::from_open_std_file(&file)?.identity?
+            crate::discovery::SourceStat::opencode_database_identity(&file)?
         }
     };
     crate::discovery::agents::opencode::db_session_admission_revision_connection_with_identity(
@@ -24,7 +24,7 @@ fn db_session_fingerprint_connection(
         "" => "memory".to_owned(),
         path => {
             let file = std::fs::File::open(path).ok()?;
-            crate::discovery::SourceStat::from_open_std_file(&file)?.identity?
+            crate::discovery::SourceStat::opencode_database_identity(&file)?
         }
     };
     crate::discovery::agents::opencode::db_session_fingerprint_cancellable_with_identity(

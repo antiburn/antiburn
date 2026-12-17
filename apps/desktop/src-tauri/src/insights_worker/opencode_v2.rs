@@ -1781,8 +1781,7 @@ impl DatabaseIdentity {
     fn read(path: &std::path::Path) -> anyhow::Result<Self> {
         let file =
             std::fs::File::open(path).context("opening the OpenCode V2 database identity")?;
-        let identity = antiburn_local::discovery::SourceStat::from_open_std_file(&file)
-            .and_then(|stat| stat.identity)
+        let identity = antiburn_local::discovery::SourceStat::opencode_database_identity(&file)
             .context("OpenCode V2 database identity is unavailable")?;
         Ok(Self {
             path: path.to_path_buf(),
@@ -1794,8 +1793,7 @@ impl DatabaseIdentity {
 
     fn verify(&self) -> anyhow::Result<()> {
         let current = Self::read(&self.path)?;
-        let held = antiburn_local::discovery::SourceStat::from_open_std_file(&self.file)
-            .and_then(|stat| stat.identity);
+        let held = antiburn_local::discovery::SourceStat::opencode_database_identity(&self.file);
         if current.identity != self.identity || held.as_ref() != Some(&self.identity) {
             return Err(CaptureFailure(OpenCodeV2SourceStatus::SourceMismatch).into());
         }

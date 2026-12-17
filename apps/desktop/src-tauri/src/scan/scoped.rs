@@ -30,7 +30,7 @@ pub const AGENT_REDISCOVER_MIN_INTERVAL: Duration = Duration::from_secs(20);
 /// agent's root looks like a new session to the classifier.
 pub const DB_AGENT_REDISCOVER_MIN_INTERVAL: Duration = Duration::from_secs(30);
 
-const OPENCODE_DB_AGENT_REDISCOVER_MIN_INTERVAL: Duration = Duration::from_secs(2);
+pub(super) const OPENCODE_DB_AGENT_REDISCOVER_MIN_INTERVAL: Duration = Duration::from_secs(2);
 
 /// An indexed-title refresh runs at most this often for each agent.
 pub const TITLE_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(10);
@@ -90,6 +90,13 @@ pub fn has_opencode_database_change(paths: &[PathBuf]) -> bool {
 }
 
 impl ScopedWork {
+    pub(super) fn remove_opencode(&mut self) -> bool {
+        let agent = AgentKind::OpenCode;
+        let plain = self.agents.remove(&agent);
+        let quiet = self.quiet_agents.remove(&agent);
+        self.db_agents.remove(&agent) || plain || quiet
+    }
+
     pub fn is_empty(&self) -> bool {
         self.sessions.is_empty()
             && self.title_agents.is_empty()
@@ -457,8 +464,10 @@ impl Floors {
     }
 
     /// Settle agent discovery. A full pass only scans its own window, so
-    /// exact-session and title work still need their own reads.
+    /// exact-session and title work still need their own reads. The OpenCode
+    /// history slice can miss the changed row, so retain its live probe.
     pub(super) fn settle_full_pass(&mut self, work: &mut ScopedWork, now: Instant) {
+        let probe = work.remove_opencode();
         self.stamp(
             &ScopedWork {
                 agents: std::mem::take(&mut work.agents),
@@ -468,6 +477,9 @@ impl Floors {
             },
             now,
         );
+        if probe {
+            work.db_agents.insert(AgentKind::OpenCode);
+        }
     }
 
     /// Stamp every item in `work` as run at `now`, without deciding anything.
@@ -716,7 +728,7 @@ mod tests {
         };
         floors.settle_full_pass(&mut work, Instant::now());
 
-        assert!(work.db_agents.is_empty());
+        assert_eq!(work.db_agents, BTreeSet::from([AgentKind::OpenCode]));
         assert_eq!(work.sessions, BTreeSet::from([exact_session]));
         assert_eq!(work.title_agents, BTreeSet::from([AgentKind::Claude]));
     }

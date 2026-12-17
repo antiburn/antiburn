@@ -694,6 +694,31 @@ fn queue(store: &Store, definition: &InstalledCheckDefinition, id: &str, positio
 }
 
 #[test]
+fn installed_report_reads_committed_work_while_the_writer_is_busy() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(directory.path()).unwrap());
+    store
+        .set_internal_value_checked("internal:yamlBurnChecksDiscoveryEnabledV1", "true")
+        .unwrap();
+    let definition = definition("/workspace/demo");
+    activate(&store, &definition);
+    queue(&store, &definition, "first", 1);
+    let reader = store
+        .open_reader(std::time::Duration::from_secs(1))
+        .unwrap();
+    let _writer = store.lock();
+    let definitions = [definition];
+    let report =
+        aggregate_installed_checks(&reader, &definitions, &request(), &AtomicBool::new(false))
+            .unwrap();
+    assert_eq!(report[0].checking_count, 1);
+    let error =
+        aggregate_installed_checks(&reader, &definitions, &request(), &AtomicBool::new(true))
+            .unwrap_err();
+    assert!(crate::insights_report::is_cancelled(&error));
+}
+
+#[test]
 fn has_started_counts_first_queued_work_without_an_attempt_or_status() {
     let store = store();
     let definition = definition("/workspace/demo");

@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use super::{BurnCheckCandidateRecord, BurnCheckObservationRecord, payload_sha256};
+use super::{
+    BurnCheckCandidateRecord, BurnCheckObservationRecord, VISIBLE_CANDIDATE_SQL, payload_sha256,
+};
 use crate::store::Store;
 use crate::store::native_tool_results::trace_effects::InvalidationEffects;
 
@@ -104,7 +106,7 @@ impl Store {
                   WHERE p.publication_sequence > ?1 AND p.publication_sequence <= ?2
                     AND {target}
                     AND (?3 IS NULL OR (p.environment_key = ?3 AND EXISTS (
-                        SELECT 1 FROM session s WHERE s.environment_key = p.environment_key
+                        SELECT 1 FROM current_session s WHERE s.environment_key = p.environment_key
                           AND s.agent = p.agent AND s.session_id = p.session_id AND s.cwd = ?4
                           AND (p.session_incarnation IS NULL OR p.project_cwd = ?4)
                           AND (p.session_incarnation IS NULL OR p.session_incarnation = s.incarnation))))
@@ -511,7 +513,8 @@ impl Store {
                     )?;
                 }
                 let pending: usize = tx.query_row(
-                    "SELECT COUNT(*) FROM burn_check_candidate WHERE activation_scope_key = ?1 AND state = 'pending'",
+                    &format!("SELECT COUNT(*) FROM burn_check_candidate c
+                        WHERE c.activation_scope_key = ?1 AND c.state = 'pending' AND {VISIBLE_CANDIDATE_SQL}"),
                     [activation_scope_key], |row| row.get(0),
                 )?;
                 if pending > antiburn_checks::engine::MAX_PENDING_CANDIDATES {

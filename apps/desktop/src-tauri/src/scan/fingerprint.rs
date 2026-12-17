@@ -3,13 +3,13 @@ use antiburn_local::analysis::SourceFormat;
 #[cfg(test)]
 use antiburn_local::discovery::agents::opencode::db_session_fingerprint_snapshot;
 use antiburn_local::discovery::agents::opencode::{
-    db_session_admission_revision_connection_with_identity,
-    db_session_fingerprint_snapshot_with_identity, db_session_source_format_connection,
+    DbFingerprintAttempt, db_session_admission_revision_connection_with_identity,
+    db_session_fingerprint_attempt_with_identity, db_session_source_format_connection,
 };
 use antiburn_local::discovery::source_version::SourceStat;
 
 // A permit stays with the blocking work even if its async owner stops.
-static HASH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+static HASH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 struct HashCancellation(Arc<AtomicBool>);
 
@@ -78,7 +78,7 @@ pub(super) fn admission_revision_blocking(log: &SessionLog) -> Option<String> {
         return None;
     };
     let file = std::fs::File::open(db_path).ok()?;
-    let identity = SourceStat::from_open_std_file(&file)?.identity?;
+    let identity = SourceStat::opencode_database_identity(&file)?;
     let connection = rusqlite::Connection::open_with_flags(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -93,7 +93,21 @@ pub(super) fn admission_revision_blocking(log: &SessionLog) -> Option<String> {
     Some(revision_value(db_path, session_id, Some(identity), scope))
 }
 
+#[cfg(test)]
 pub(super) async fn strict_fingerprint(log: &SessionLog, revision: &str) -> Option<String> {
+    let DbFingerprintAttempt::Complete((hash, rows)) = fingerprint_attempt(log, revision).await?
+    else {
+        return None;
+    };
+    Some(format!("sv1:db:{hash}:{rows}"))
+}
+
+/// The owner rechecks the current revision before saving a hash or a size limit.
+pub(super) async fn fingerprint_attempt(
+    log: &SessionLog,
+    revision: &str,
+) -> Option<DbFingerprintAttempt> {
+    let permit = HASH_SLOTS.acquire().await.ok()?;
     if admission_revision(log).await.as_deref() != Some(revision) {
         return None;
     }
@@ -107,7 +121,6 @@ pub(super) async fn strict_fingerprint(log: &SessionLog, revision: &str) -> Opti
     };
     let path = db_path.clone();
     let session = session_id.clone();
-    let permit = HASH_SLOTS.acquire().await.ok()?;
     let cancellation = HashCancellation(Arc::new(AtomicBool::new(false)));
     let cancelled = cancellation.0.clone();
     let started = Instant::now();
@@ -118,29 +131,31 @@ pub(super) async fn strict_fingerprint(log: &SessionLog, revision: &str) -> Opti
     let snapshot = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let file = std::fs::File::open(&path).ok()?;
-        let identity = SourceStat::from_open_std_file(&file)?.identity?;
-        let (scope, (hash, rows)) =
-            db_session_fingerprint_snapshot_with_identity(&path, &session, &identity, &|| {
+        let identity = SourceStat::opencode_database_identity(&file)?;
+        let (scope, attempt) =
+            db_session_fingerprint_attempt_with_identity(&path, &session, &identity, &|| {
                 cancelled.load(Ordering::Acquire)
             })?;
         Some((
             revision_value(&path, &session, Some(identity), scope),
-            format!("sv1:db:{hash}:{rows}"),
+            attempt,
         ))
     })
     .await
     .ok()
     .flatten();
-    let unchanged = admission_revision(log).await.as_deref() == Some(revision);
+    let snapshot_matches = snapshot
+        .as_ref()
+        .is_some_and(|(scope, _)| scope == revision);
     ::tracing::debug!(
         event = "scan_strict_fingerprint_finished",
         agent = log.agent_type.slug(),
         elapsed_ms = started.elapsed().as_millis() as u64,
-        unchanged,
+        snapshot_matches,
         available = snapshot.is_some()
     );
-    let (snapshot_revision, fingerprint) = snapshot?;
-    (unchanged && snapshot_revision == revision).then_some(fingerprint)
+    let (_, fingerprint) = snapshot?;
+    snapshot_matches.then_some(fingerprint)
 }
 
 /// Check for a deleted provider row immediately before the owner updates its retry state.
@@ -225,6 +240,24 @@ mod tests {
             user: "test-user".into(),
         };
         assert!(!uses_bounded_admission(&v2));
+    }
+
+    #[tokio::test]
+    async fn oversized_v1_row_is_distinct_from_a_stale_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let (writer, log) = wal_source(&directory.path().join("opencode.db"));
+        writer
+            .execute_batch("UPDATE message SET data = zeroblob(8388609)")
+            .unwrap();
+        let revision = admission_revision(&log).await.unwrap();
+        assert_eq!(
+            fingerprint_attempt(&log, &revision).await,
+            Some(DbFingerprintAttempt::TooLarge)
+        );
+        writer
+            .execute_batch("UPDATE session SET time_updated = 2000")
+            .unwrap();
+        assert_eq!(fingerprint_attempt(&log, &revision).await, None);
     }
 
     #[tokio::test]

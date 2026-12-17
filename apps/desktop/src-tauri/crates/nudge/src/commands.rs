@@ -11,42 +11,59 @@ use tauri::State;
 use crate::NudgeManager;
 use crate::model::{NudgeActionEvent, NudgeActionTarget, NudgeKind};
 
-/// Invoked by the notification webview when a CTA is clicked.
+/// Leave the WebView2 callback before the host opens another window.
 #[tauri::command]
-pub fn nudge_action(
-    manager: State<'_, NudgeManager>,
+pub async fn nudge_action(
+    app: tauri::AppHandle,
+    nudge_id: String,
     kind: NudgeKind,
     action_id: String,
     target: Option<NudgeActionTarget>,
-) {
-    manager.handle_action(NudgeActionEvent {
-        kind,
-        action_id,
-        target,
-    });
+) -> Result<(), String> {
+    use tauri::Manager;
+
+    let (done, mut completion) = tauri::async_runtime::channel(1);
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let manager = handle.state::<NudgeManager>();
+        manager.handle_action(
+            NudgeActionEvent {
+                kind,
+                action_id,
+                target,
+            },
+            &nudge_id,
+        );
+        let _ = done.try_send(());
+    })
+    .map_err(|error| error.to_string())?;
+    completion
+        .recv()
+        .await
+        .ok_or_else(|| "The notification action stopped.".to_owned())
 }
 
 /// Invoked by the notification webview to dismiss without acting (close button /
 /// timeout).
 #[tauri::command]
-pub fn nudge_dismiss(manager: State<'_, NudgeManager>) {
-    manager.dismiss();
+pub fn nudge_dismiss(manager: State<'_, NudgeManager>, nudge_id: String) {
+    manager.dismiss_displayed(&nudge_id);
 }
 
 /// Invoked by the notification webview once it has measured its content
 /// `height`, so the crate can size + show the window at its final size instead
 /// of resizing on screen.
 #[tauri::command]
-pub fn nudge_reveal(manager: State<'_, NudgeManager>, height: f64) {
-    manager.reveal(height);
+pub fn nudge_reveal(manager: State<'_, NudgeManager>, height: f64, generation: u64) {
+    manager.reveal(height, generation);
 }
 
 /// Invoked by the notification webview when it remeasures after
 /// expanding/collapsing on hover, so the crate can animate the already-visible
 /// window to the new height.
 #[tauri::command]
-pub fn nudge_resize(manager: State<'_, NudgeManager>, height: f64) {
-    manager.resize(height);
+pub fn nudge_resize(manager: State<'_, NudgeManager>, height: f64, generation: u64) {
+    manager.resize(height, generation);
 }
 
 /// Invoked by the notification webview once its `nudge:show` listener is

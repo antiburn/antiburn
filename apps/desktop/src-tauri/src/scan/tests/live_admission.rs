@@ -123,44 +123,36 @@ async fn changing_revisions_do_not_repeat_hashes_or_hold_the_next_scan() {
             .await
             .unwrap()
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
-            .await
-            .unwrap()
-            .unwrap();
         queued_sender
             .send(batch(vec![fixture_log(home.path(), "queued-full-scan")]))
             .await
             .unwrap();
         drop(queued_sender);
-        for revision in 1..=4 {
-            let title = format!("Revision {revision}");
+        let revise = async |title: &str| {
             for (source, _) in &fixtures {
                 source
                     .connection
-                    .execute("UPDATE session SET title = ?1", [&title])
+                    .execute("UPDATE session SET title = ?1", [title])
                     .unwrap();
             }
             live_sender.send(batch(logs.clone())).await.unwrap();
             for key in &keys {
-                wait_for_title(&store, key, &title).await;
+                wait_for_title(&store, key, title).await;
             }
-        }
+        };
+        revise("Revision 1").await;
+        // The owner claims the next source only after the first hash finishes.
+        assert!(arrivals.try_recv().is_err());
         hooks.release.add_permits(1);
-        let first_index = logs
-            .iter()
-            .position(|log| log.source_label() == first)
-            .unwrap();
-        clock.store(1002, Ordering::Release);
-        fixtures[first_index]
-            .0
-            .connection
-            .execute("UPDATE session SET title = 'Still changing'", [])
-            .unwrap();
-        live_sender
-            .send(batch(vec![logs[first_index].clone()]))
+        let second = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
             .await
+            .expect("the owner must advance to the other source")
             .unwrap();
-        wait_for_title(&store, &keys[first_index], "Still changing").await;
+        assert_ne!(first, second);
+        clock.store(1002, Ordering::Release);
+        for revision in 2..=5 {
+            revise(&format!("Revision {revision}")).await;
+        }
         assert!(
             arrivals.try_recv().is_err(),
             "an expired retry does not start a second hash in this pass"

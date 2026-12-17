@@ -156,10 +156,8 @@ fn admitted_record_for_session(
     record.key.session_id = session.into();
     record.source_label = format!("opencode:{session}:open_code_v2_sqlite");
     let file = std::fs::File::open(path).unwrap();
-    let identity = antiburn_local::discovery::SourceStat::from_open_std_file(&file)
-        .unwrap()
-        .identity
-        .unwrap();
+    let identity =
+        antiburn_local::discovery::SourceStat::opencode_database_identity(&file).unwrap();
     let scope =
         antiburn_local::discovery::agents::opencode::db_session_admission_revision_connection_with_identity(
             database,

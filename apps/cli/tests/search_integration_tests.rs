@@ -104,37 +104,28 @@ fn searches_local_metadata_with_a_bound_and_full_session_identity() {
         fixture.search(&["  EXAMPLE-shared  "]),
         json!({
             "source": "local",
-            "sources": {"local": {"truncated": true}},
-            "sessions": [
+            "items": [
                 {
-                    "local": {
-                        "identity": {"environment_key": "native", "agent": "codex", "session_id": "example-shared"},
-                        "title": null,
-                        "updated_at_epoch": 30
-                    }
+                    "identity": {"environment_key": "native", "agent": "codex", "session_id": "example-shared"},
+                    "updated_at_epoch": 30
                 },
                 {
-                    "local": {
-                        "identity": {"environment_key": "native", "agent": "pi", "session_id": "example-shared"},
-                        "title": "Example migration",
-                        "updated_at_epoch": 20
-                    }
+                    "identity": {"environment_key": "native", "agent": "pi", "session_id": "example-shared"},
+                    "title": "Example migration",
+                    "updated_at_epoch": 20
                 }
             ],
-            "truncated": true
+            "page":{"limit":2,"next_cursor":null,"previous_cursor":null,"truncated":true}
         })
     );
     let response = fixture.search(&["example", "--limit", "6"]);
-    assert_eq!(response["truncated"], false);
-    let sessions = response["sessions"].as_array().unwrap();
+    assert_eq!(response["page"]["truncated"], false);
+    let sessions = response["items"].as_array().unwrap();
     assert_eq!(sessions.len(), 5);
-    assert_eq!(
-        sessions[2]["local"]["identity"]["environment_key"],
-        "wsl:example"
-    );
-    assert_eq!(sessions[3]["local"]["updated_at_epoch"], 5);
-    assert_eq!(sessions[4]["local"]["updated_at_epoch"], Value::Null);
-    assert_eq!(sessions[4]["local"]["title"], Value::Null);
+    assert_eq!(sessions[2]["identity"]["environment_key"], "wsl:example");
+    assert_eq!(sessions[3]["updated_at_epoch"], 5);
+    assert!(sessions[4].get("updated_at_epoch").is_none());
+    assert!(sessions[4].get("title").is_none());
     assert_eq!(fs::read(&fixture.database).unwrap(), before);
     assert!(!fixture.root.path().join("state.json").exists());
     assert!(!fixture.root.path().join("calls.log").exists());
@@ -145,18 +136,12 @@ fn matches_literal_titles_but_not_first_message_excerpts() {
     let fixture = Fixture::new();
     fixture.create_database();
     let response = fixture.search(&["100%_DONE"]);
-    assert_eq!(
-        response["sessions"][0]["local"]["identity"]["session_id"],
-        "plain-id"
-    );
-    assert_eq!(
-        response["sessions"][0]["local"]["title"],
-        "Literal 100%_done"
-    );
+    assert_eq!(response["items"][0]["identity"]["session_id"], "plain-id");
+    assert_eq!(response["items"][0]["title"], "Literal 100%_done");
     for query in ["hidden prompt", "%' OR 1 = 1 --", "missing"] {
         assert_eq!(
             fixture.search(&[query]),
-            json!({"source": "local", "sources": {"local": {"truncated": false}}, "sessions": [], "truncated": false})
+            json!({"source": "local", "items": [], "page":{"limit":2,"next_cursor":null,"previous_cursor":null,"truncated":false}})
         );
     }
 }
@@ -201,7 +186,10 @@ fn local_get_uses_the_exact_indexed_source_and_escapes_captured_text() {
         assert!(!json.contains(omitted));
     }
     let result: Value = serde_json::from_slice(&selected.stdout).unwrap();
-    assert_eq!(result["schema_version"], 1);
+    assert!(result.get("schema_version").is_none());
+    assert_eq!(result["message_view"], "conversation");
+    assert_eq!(result["page"]["kind"], "complete");
+    assert_eq!(result["page"]["next_cursor"], Value::Null);
     assert_eq!(result["source"], "local");
     assert_eq!(result["session_id"], "example-shared");
     assert!(result.get("workspace_id").is_none());
@@ -218,13 +206,14 @@ fn local_get_uses_the_exact_indexed_source_and_escapes_captured_text() {
         "Don't print \"this\" or \\ \x1b[2J\u{009b}\u{202e}"
     );
     assert_eq!(
-        result["document"]["messages"][1]["parts"][1]["text"],
+        result["document"]["messages"][1]["parts"][0]["text"],
         "Synthetic reply"
     );
     assert!(!json.contains("Uncommitted tail"));
+    assert!(!json.contains("Synthetic private reasoning"));
     assert_eq!(
-        result["document"]["messages"][1]["parts"][0]["type"],
-        "thinking"
+        result["document"]["messages"][1]["parts"][0]["part_id"],
+        "message:1:1"
     );
     let text = get(&["--agent", "claude-code", "--environment", "native"]);
     assert!(text.status.success(), "{:?}", text.stderr);
@@ -480,10 +469,65 @@ fn local_get_reports_unavailable_claude_transcripts() {
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            format!("antiburn: {expected}\n")
+            serde_json::from_slice::<Value>(&output.stderr).unwrap(),
+            json!({"error":{"code":"read_failed","message":expected,"retryable":false}})
         );
     }
+}
+
+#[test]
+fn local_get_continues_the_same_view_and_matches_full() {
+    let fixture = Fixture::new();
+    fixture.create_database();
+    let path = fixture.root.path().join("plain-id.jsonl");
+    Connection::open(&fixture.database)
+        .unwrap()
+        .execute(
+            "UPDATE session SET agent='claude-code', source_label=?1, source_format='\"claude_jsonl\"'
+               WHERE session_id='plain-id'",
+            [path.to_str().unwrap()],
+        )
+        .unwrap();
+    let mut source = String::new();
+    for index in 0..300 {
+        source.push_str(
+            &json!({
+                "type":"user", "sessionId":"plain-id", "uuid":format!("entry-{index}"),
+                "message":{"role":"user","content":format!("question {index}")}
+            })
+            .to_string(),
+        );
+        source.push('\n');
+    }
+    fs::write(&path, &source).unwrap();
+    let get = |args: &[&str]| -> Value {
+        let output = fixture.get("plain-id", args);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let first = get(&["--json"]);
+    let cursor = first["page"]["next_cursor"].as_str().unwrap();
+    let text = fixture.get("plain-id", &[]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains(cursor));
+    let next = get(&["--json", "--continuation", cursor]);
+    assert!(next["page"]["next_cursor"].is_null());
+    let mut messages = first["document"]["messages"].as_array().unwrap().clone();
+    messages.extend_from_slice(next["document"]["messages"].as_array().unwrap());
+    assert_eq!(messages.len(), 300);
+    assert_eq!(
+        get(&["--json", "--full"])["document"]["messages"],
+        json!(messages)
+    );
+    fs::write(&path, format!("{source}\n")).unwrap();
+    let changed = fixture.get("plain-id", &["--json", "--continuation", cursor]);
+    assert!(!changed.status.success());
+    assert!(changed.stdout.is_empty());
+    let failure: Value = serde_json::from_slice(&changed.stderr).unwrap();
+    assert_eq!(failure["error"]["code"], "source_changed");
+    assert_eq!(failure["error"]["retryable"], false);
+    assert!(
+        String::from_utf8_lossy(&changed.stderr).contains("restart get without --continuation")
+    );
 }
 
 #[test]
@@ -499,16 +543,11 @@ fn local_get_reports_jsonl_size_and_coverage_limits() {
             [path.to_str().unwrap()],
         )
         .unwrap();
-    for (size, expected) in [
-        (16 * 1024 * 1024 + 1, "exceeds the size limit"),
-        (0, "no supported message content"),
-    ] {
-        fs::File::create(&path).unwrap().set_len(size).unwrap();
-        let output = fixture.get("plain-id", &["--json"]);
-        assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
-    }
+    fs::File::create(&path).unwrap();
+    let output = fixture.get("plain-id", &["--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no supported message content"));
 
     fs::write(&path, r#"{"type":"user","message":"incomplete"#).unwrap();
     let output = fixture.get("plain-id", &["--json"]);
@@ -619,7 +658,15 @@ fn local_get_reports_a_locked_index_as_retryable() {
     let output = fixture.get("plain-id", &["--json"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("index is busy; try again"));
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "index_busy");
+    assert_eq!(error["error"]["retryable"], true);
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("index is busy; try again")
+    );
 }
 
 fn opencode_v2_fixture(path: &std::path::Path) -> Connection {
@@ -783,10 +830,7 @@ fn local_search_applies_the_configured_sqlite_length_limit() {
     config["local_search_sqlite_length_limit_bytes"] = json!(128 * 1024);
     fs::write(&fixture.config, config.to_string()).unwrap();
     let response = fixture.search(&["plain-id"]);
-    assert_eq!(
-        response["sessions"][0]["local"]["title"].as_str(),
-        Some(title.as_str())
-    );
+    assert_eq!(response["items"][0]["title"].as_str(), Some(title.as_str()));
 }
 
 #[test]

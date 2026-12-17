@@ -685,6 +685,21 @@ impl SessionReader for ClaudeSessionReader {
 }
 
 impl ClaudeSessionReader {
+    /// Identify a record independently of batch boundaries. A prefix scan can
+    /// resume without its earlier parents, so check each non-UUID record as
+    /// a retained start and require an exact match of the entire record.
+    pub fn replay_key(record: &str) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+
+        let value = serde_json::from_str::<Value>(record).ok()?;
+        if let Some(uuid) =
+            thread_identity_field(&value, "uuid").and_then(|id| parse_uuid_u128(&id))
+        {
+            return Some(Sha256::digest(uuid.to_be_bytes()).into());
+        }
+        retained_root::ClaudeRetainedRoot::replay_fingerprint(&value)
+    }
+
     /// A fresh [`ClaudeStreamState`], serialized. A caller starting the
     /// first resumable pass over a source (no snapshot from a prior pass
     /// exists yet) uses this to build a [`StreamSnapshot`] with

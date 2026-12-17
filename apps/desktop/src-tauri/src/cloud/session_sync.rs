@@ -439,10 +439,13 @@ fn locator_version(local: &LocalSource, id: &str) -> String {
 }
 
 fn local_source_revision(local: &LocalSource, id: &str) -> String {
+    revision_for_locator(local, &locator_version(local, id))
+}
+
+fn revision_for_locator(local: &LocalSource, locator: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(local.incarnation.to_le_bytes());
-    let locator = locator_version(local, id);
-    for component in [&local.kind, &local.label, &locator] {
+    for component in [local.kind.as_str(), local.label.as_str(), locator] {
         hash.update((component.len() as u64).to_le_bytes());
         hash.update(component.as_bytes());
     }
@@ -494,8 +497,7 @@ pub(super) fn indexed_binding(
         }
         let Some(file_identity) = std::fs::File::open(path)
             .ok()
-            .and_then(|file| SourceStat::from_open_std_file(&file))
-            .and_then(|stat| stat.identity)
+            .and_then(|file| SourceStat::opencode_database_identity(&file))
         else {
             return Ok(None);
         };
@@ -600,6 +602,41 @@ pub(super) fn bind_observation(
     Ok(())
 }
 
+/// Recover the exact pre-migration revision for accepted receipts only.
+/// A reboot can change the Cloud scope, so never move the original binding.
+fn previous_receipt_revision(
+    db: &Connection,
+    key: &SessionKey,
+    local: &LocalSource,
+) -> rusqlite::Result<Option<String>> {
+    if key.agent != "opencode"
+        || local.kind != "providerDb"
+        || local.label != opencode_v2_source_label(&key.session_id)
+    {
+        return Ok(None);
+    }
+    let id = key.provider_session_id();
+    let Some(binding) = OpenCodeDatabaseBinding::from_activity_cursor(&local.cursor, id) else {
+        return Ok(None);
+    };
+    if !binding.file_identity.starts_with("mac-volume:") {
+        return Ok(None);
+    }
+    db.query_row(
+        "SELECT p.file_identity FROM opencode_previous_locator p
+         JOIN opencode_database_alias a USING (session_id)
+         WHERE p.session_id = ?1 AND p.incarnation = ?2
+           AND a.canonical_id = p.session_id AND a.stable_id = ?3",
+        params![
+            key.session_id,
+            local.incarnation,
+            binding.session_key(id).session_id
+        ],
+        |row| Ok(revision_for_locator(local, &row.get::<_, String>(0)?)),
+    )
+    .optional()
+}
+
 fn classify(
     db: &Connection,
     account: &auth::Session,
@@ -628,9 +665,11 @@ fn classify(
         status.copy = CopyStatus::Unknown;
         return Ok(status);
     }
+    let previous = previous_receipt_revision(db, &key, &local)?;
     let mut query = db.prepare_cached(
         "SELECT delivery.destination_id, delivery.capture_id,
-                binding.source_revision = ?6,
+                binding.source_revision = ?6 OR
+                    (delivery.state = 'accepted' AND binding.source_revision IS ?7),
                 delivery.state = 'accepted' AND delivery.receipt IS NOT NULL,
                 delivery.state = 'frozen'
          FROM cloud_session_observation_binding AS binding
@@ -646,7 +685,8 @@ fn classify(
         account.user.id,
         session.agent,
         session.session_id,
-        revision
+        revision,
+        previous
     ])?;
     while let Some(row) = rows.next()? {
         let destination: String = row.get(0)?;

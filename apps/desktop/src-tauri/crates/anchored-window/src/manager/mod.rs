@@ -470,25 +470,27 @@ where
             let Some(inner) = manager.upgrade() else {
                 return;
             };
-            Self { inner }.retire_renderer_if_current(&app, generation);
+            Self { inner }.dispatch_frame(&app, move |manager, app| {
+                manager.retire_renderer_on_main_thread(app, generation);
+            });
         });
     }
 
-    #[cfg(target_os = "macos")]
-    fn retire_renderer_if_current(&self, app: &tauri::AppHandle, generation: u64) {
-        let manager = Self {
-            inner: Arc::clone(&self.inner),
-        };
-        let retirement_app = app.clone();
-        if let Err(error) = app.run_on_main_thread(move || {
-            manager.retire_renderer_on_main_thread(&retirement_app, generation);
-        }) {
-            tracing::warn!(%error, "failed to schedule anchored panel retirement");
+    /// Acquire the frame lock only after dispatch. The callback must check
+    /// its generation again because another request can arrive first.
+    fn dispatch_frame(
+        self,
+        app: &tauri::AppHandle,
+        apply: impl FnOnce(&Self, &tauri::AppHandle) + Send + 'static,
+    ) {
+        let handle = app.clone();
+        if let Err(error) = app.run_on_main_thread(move || apply(&self, &handle)) {
+            tracing::warn!(%error, "failed to dispatch an anchored window update");
         }
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn retire_renderer_if_current(&self, app: &tauri::AppHandle, generation: u64) {
+    fn retire_renderer_on_main_thread(&self, app: &tauri::AppHandle, generation: u64) {
         let _frame_update = self.lock_frame_update();
         if !self
             .lock_lifecycle()

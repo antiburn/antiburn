@@ -142,7 +142,8 @@ describe("LiveSessionsTracker", () => {
       }),
     )
     const tracker = new LiveSessionsTracker()
-    const stop = tracker.subscribe(() => undefined)
+    const notify = vi.fn()
+    const stop = tracker.subscribe(notify)
     await vi.waitFor(() => expect(lifecycleHandler).not.toBeNull())
 
     // Both events land while the snapshot is in flight. The first is
@@ -162,6 +163,7 @@ describe("LiveSessionsTracker", () => {
     const session = tracker.getSnapshot().sessions.get(sessionRefKey(ref("a")))
     expect(session?.quiet).toBe(true)
     expect(tracker.getSnapshot().seq).toBe(6)
+    expect(notify).toHaveBeenCalledOnce()
     stop()
   })
 
@@ -472,6 +474,11 @@ describe("LiveSessionsTracker", () => {
     ])
     const notReady = new LiveSessionsTracker().getSnapshot()
     expect(withRegistryActivity(notReady, rows)).toBe(rows)
+    const ready = { ...notReady, ready: true, complete: true }
+    const inactive = withRegistryActivity(ready, rows)
+    expect(inactive[0]?.isActive).toBe(false)
+    expect(inactive[1]).toBe(rows[1])
+    expect(withRegistryActivity(ready, inactive)).toBe(inactive)
     expect(registryActivity(notReady, sessionRefKey(ref("a")))).toBeNull()
   })
 })

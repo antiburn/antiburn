@@ -38,7 +38,6 @@ const SOCKET_NAME: &str = "cloud-device.sock";
 #[cfg(unix)]
 const OWNER_FILE: &str = ".cloud-device.lock";
 const REQUEST: &[u8] = b"device-read-session-v1\n";
-const AUTHOR_REQUEST: &[u8; REQUEST.len()] = b"device-read-authors-v1\n";
 const MEMBER_REQUEST: &[u8; REQUEST.len()] = b"device-read-members-v1\n";
 const UNAVAILABLE: &[u8] = b"{\"status\":\"unavailable\"}\n";
 const MAX_RESPONSE: usize = 32 * 1024;
@@ -185,7 +184,6 @@ async fn reply<Session>(
     }
     let scope = match request.as_slice() {
         REQUEST => Some(ReadScope::Sessions),
-        bytes if bytes == AUTHOR_REQUEST => Some(ReadScope::AuthorSearch),
         bytes if bytes == MEMBER_REQUEST => Some(ReadScope::Members),
         _ => None,
     };

@@ -5,6 +5,7 @@ use antiburn_checks::domain::{ActivationScope, Generation, RunScope};
 use antiburn_checks::source::{PublicationRead, PublishedEvidenceReader};
 use antiburn_local::analysis::*;
 
+mod alias_integration_tests;
 mod session_selection;
 
 fn fixture() -> (Store, SessionKey, ActivationId) {

@@ -1,4 +1,6 @@
-//! Revision-pinned evidence pages. A full-document response cannot satisfy this read.
+//! Read one evidence page or join all pages at the same revision and view.
+
+mod full;
 
 use std::fmt::Write;
 
@@ -9,16 +11,19 @@ use uuid::Uuid;
 use crate::{
     cli::{EvidenceArgs, GetArgs, MessageView, validate_evidence_cursor},
     config::Config,
-    document::{encode_json, read_nullable},
+    document::read_nullable,
     terminal::{Terminal, attachment_label, safe_text},
 };
 
-use super::{CloudClient, CloudSession, Endpoint, REVISION_CHANGED, SIGNED_OUT, parse_session_id};
+use super::{
+    CloudClient, Endpoint, REVISION_CHANGED, SIGNED_OUT, parse_session_id, query::SessionMetadata,
+};
 
 const MAX_EVIDENCE_BYTES: usize = 128 * 1024;
 
 #[derive(Deserialize, Serialize)]
 struct EvidencePage {
+    #[serde(skip_serializing)]
     schema_version: u32,
     source: String,
     workspace_id: Uuid,
@@ -31,30 +36,38 @@ struct EvidencePage {
     )]
     title: Option<Option<String>>,
     stale: bool,
-    #[serde(
-        default,
-        deserialize_with = "MessageView::read_echo",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     message_view: Option<MessageView>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    summary: Option<CloudSession>,
-    content: Content,
+    summary: Option<SessionMetadata>,
+    document: Map<String, Value>,
+    page: Page,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<Target>,
     #[serde(
         default,
         deserialize_with = "read_nullable",
         skip_serializing_if = "Option::is_none"
     )]
     events: Option<Option<Events>>,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    continuation: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
-struct Content {
+struct Target {
+    kind: String,
+    message_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    part_id: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Page {
     kind: PageKind,
-    document: Map<String, Value>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    next_cursor: Option<String>,
+    #[serde(default)]
     ranges: Vec<Range>,
+    #[serde(default)]
     fragments: Vec<Fragment>,
 }
 
@@ -80,7 +93,7 @@ struct Fragment {
     complete: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Encoding {
     Json,
@@ -89,22 +102,55 @@ enum Encoding {
 
 #[derive(Deserialize, Serialize)]
 struct Events {
-    indexed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    indexed: Option<bool>,
     truncated: bool,
     items: Vec<Event>,
 }
 
+impl Event {
+    fn matches(&self, message: &str, part: Option<&str>) -> bool {
+        let selected = |m: &str, p: &str| m == message && part.is_none_or(|id| id == p);
+        selected(&self.message_id, &self.part_id)
+            || self
+                .result_message_id
+                .as_deref()
+                .zip(self.result_part_id.as_deref())
+                .is_some_and(|(m, p)| selected(m, p))
+    }
+
+    pub(super) fn write_text(&self, text: &mut String) {
+        let _ = writeln!(
+            text,
+            "{} / {}: {} ({})",
+            safe_text(&self.message_id),
+            safe_text(&self.part_id),
+            safe_text(&self.outcome),
+            safe_text(self.tool.as_deref().unwrap_or("unknown tool")),
+        );
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Event {
+    event_id: String,
     pub(super) message_id: String,
     pub(super) part_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result_part_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skill: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mcp_server: Option<String>,
     tool: Option<String>,
     operation: Option<String>,
     outcome: String,
     event_at: Option<String>,
 }
 
-/// Read one page. Keep the service's opaque continuation and byte offsets unchanged.
+/// Never write a partial result when a later page fails.
 pub(crate) async fn get(args: GetArgs, config: &Config) -> Result<String, String> {
     if args.agent.is_some() || args.environment.is_some() {
         return Err("--agent and --environment select a local session only".into());
@@ -112,46 +158,73 @@ pub(crate) async fn get(args: GetArgs, config: &Config) -> Result<String, String
     let session = parse_session_id(&args.session_id)?;
     let client = CloudClient::connect(config).await?.ok_or(SIGNED_OUT)?;
     let workspace = args.workspace.unwrap_or_else(|| client.workspace_id());
+    let view = args.message_view.unwrap_or_default();
+    let (first, bytes) = fetch(
+        &client,
+        workspace,
+        session,
+        view,
+        args.revision,
+        &args.evidence,
+    )
+    .await?;
+    let mut page = if args.evidence.full {
+        full::read(&client, first, bytes, view).await?
+    } else {
+        first
+    };
+    // A whole header can arrive as a JSON fragment during a full read.
+    page.document.retain(|name, _| is_public_section(name));
+    if let Some(Value::Object(header)) = page.document.get_mut("header") {
+        header.remove("native_ids");
+    }
+    if args.json {
+        return crate::read_json::evidence(&page, &args.evidence, view);
+    }
+    let text = page.to_text(&args.evidence);
+    if text.len() > crate::document::MAX_DOCUMENT_OUTPUT_BYTES {
+        return Err(full::LIMIT.into());
+    }
+    Ok(text)
+}
+
+/// Continuations carry the initial selectors. Verify the pinned revision and
+/// view on every response, even though subsequent URLs omit those fields.
+async fn fetch(
+    client: &CloudClient,
+    workspace: Uuid,
+    session: Uuid,
+    message_view: MessageView,
+    revision: Option<Uuid>,
+    args: &EvidenceArgs,
+) -> Result<(EvidencePage, usize), String> {
     let mut url = client.document_url(workspace, session);
     {
         let mut query = url.query_pairs_mut();
         query.append_pair("view", "evidence");
-        if let Some(revision) = args.matched_revision {
-            query.append_pair("expected_revision", &revision.to_string());
+        if let Some(revision) = revision.filter(|_| args.continuation.is_none()) {
+            query.append_pair("revision", &revision.to_string());
         }
         for (key, value) in [
-            ("message_id", args.evidence.message_id.as_deref()),
-            ("part_id", args.evidence.part_id.as_deref()),
-            ("continuation", args.evidence.continuation.as_deref()),
+            ("message_id", args.message_id.as_deref()),
+            ("part_id", args.part_id.as_deref()),
+            ("continuation", args.continuation.as_deref()),
         ] {
             if let Some(value) = value {
                 query.append_pair(key, value);
             }
         }
+        if args.continuation.is_none() {
+            query.append_pair("message_view", message_view.as_str());
+        }
     }
-    let message_view = args.message_view.unwrap_or_default();
-    let continuing = args.evidence.continuation.is_some();
-    let body = client
-        .read_document_body(
-            url,
-            (!continuing).then_some(message_view),
-            MAX_EVIDENCE_BYTES,
-            Endpoint::Evidence,
-        )
-        .await?;
-    let page: EvidencePage = serde_json::from_slice(&body)
-        .map_err(|_| "evidence_unavailable: Cloud did not return a selected evidence page")?;
-    page.validate(&args.evidence, workspace, session, args.matched_revision)?;
+    let body = super::read_body(client.get(url), MAX_EVIDENCE_BYTES, Endpoint::Evidence).await?;
+    let page: EvidencePage = serde_json::from_slice(&body).map_err(
+        |_| "evidence_unavailable: Cloud returned an invalid response for the evidence page",
+    )?;
+    page.validate(args, workspace, session, revision)?;
     message_view.validate_echo(page.message_view)?;
-    // A legacy evidence envelope always includes both nullable fields.
-    if page.message_view.is_none() && (page.title.is_none() || page.events.is_none()) {
-        return Err("message_view_unavailable: Cloud did not confirm the original view".into());
-    }
-    if args.json {
-        return String::from_utf8(encode_json(&page)?)
-            .map_err(|_| "invalid evidence encoding".into());
-    }
-    Ok(page.to_text(continuing))
+    Ok((page, body.len()))
 }
 
 impl EvidencePage {
@@ -162,49 +235,85 @@ impl EvidencePage {
         session: Uuid,
         expected_revision: Option<Uuid>,
     ) -> Result<(), String> {
-        let wrong_response = "Cloud evidence does not match the request";
-        if self.schema_version != 1
-            || self.source != "cloud"
+        let wrong_response = "evidence_unavailable: Cloud evidence does not match the request";
+        if self.schema_version != super::READ_VERSION
+            || self.document.get("version").and_then(Value::as_u64) != Some(1)
+        {
+            return Err(
+                "evidence_unavailable: Cloud returned an unsupported document version".into(),
+            );
+        }
+        if self.source != "cloud"
             || self.workspace_id != workspace
             || self.session_id != session
             || self.revision.is_nil()
-            || self.summary.as_ref().is_some_and(|summary| {
-                summary.workspace_id != workspace
-                    || summary.session_id != session
-                    || summary.revision != self.revision
-            })
+            || self
+                .document
+                .get("coverage")
+                .is_some_and(|value| !value.is_object())
+            || (matches!(self.page.kind, PageKind::Complete) && self.page.next_cursor.is_some())
         {
             return Err(wrong_response.into());
         }
         if expected_revision.is_some_and(|revision| self.revision != revision) {
             return Err(REVISION_CHANGED.into());
         }
-        if let Some(cursor) = &self.continuation {
+        if args.continuation.is_some() && matches!(self.page.kind, PageKind::Complete) {
+            return Err("evidence_unavailable: Cloud did not return a continuation page".into());
+        }
+        if let Some(cursor) = &self.page.next_cursor {
+            if args.continuation.as_ref() == Some(cursor) {
+                return Err("invalid_continuation: Cloud repeated the evidence continuation. Restart the read.".into());
+            }
             validate_evidence_cursor(cursor)
                 .map_err(|_| "Cloud returned an invalid evidence continuation")?;
         }
-        if !self.content.has_valid_paths() {
+        if !self.page.has_valid_paths() {
             return Err("Cloud returned invalid evidence paths".into());
         }
+        let mut message_id = args.message_id.as_deref();
+        let mut part_id = args.part_id.as_deref();
+        if let Some(target) = &self.target {
+            if target.message_id.is_empty()
+                || target.part_id.as_ref().is_some_and(String::is_empty)
+                || target.kind
+                    != if target.part_id.is_some() {
+                        "part"
+                    } else {
+                        "message"
+                    }
+                || (args.continuation.is_none()
+                    && (message_id != Some(&target.message_id)
+                        || part_id != target.part_id.as_deref()))
+            {
+                return Err(wrong_response.into());
+            }
+            message_id = Some(&target.message_id);
+            part_id = target.part_id.as_deref();
+        }
         if let Some(Some(events)) = &self.events
-            && events.items.iter().any(|event| {
-                args.message_id.as_deref() != Some(event.message_id.as_str())
-                    || args.part_id.as_ref().is_some_and(|id| id != &event.part_id)
-            })
+            && events
+                .items
+                .iter()
+                .any(|event| message_id.is_none_or(|message| !event.matches(message, part_id)))
         {
             return Err(wrong_response.into());
         }
-        if let Some(message) = args.message_id.as_deref()
-            && !self
-                .content
-                .matches_target(message, args.part_id.as_deref())
+        if let Some(message) = message_id
+            && !self.page.matches_target(
+                &self.document,
+                message,
+                part_id,
+                args.continuation.is_some(),
+            )
         {
             return Err(wrong_response.into());
         }
         Ok(())
     }
 
-    fn to_text(&self, continuing: bool) -> String {
+    fn to_text(&self, args: &EvidenceArgs) -> String {
+        let continuing = args.continuation.is_some();
         let mut text = String::new();
         if let Some(title) = self
             .title
@@ -222,48 +331,80 @@ impl EvidencePage {
         if self.stale {
             text.push_str("Cloud returned an older publication.\n");
         }
-        if let Some(messages) = self
-            .content
-            .document
-            .get("messages")
-            .and_then(Value::as_array)
+        if let Some(header) = self.document.get("header")
+            && let Some(agent) = header["agent"]["name"].as_str()
         {
+            let _ = writeln!(text, "Agent: {}", safe_text(agent));
+        }
+        if let Some(coverage) = self.document.get("coverage") {
+            if let Some(source) = coverage["source"].as_str() {
+                let _ = writeln!(text, "Source coverage: {}", safe_text(source));
+            }
+            if coverage["projection"] == "partial" {
+                text.push_str("Document projection is partial.\n");
+            }
+        }
+        if let Some(messages) = self.document.get("messages").and_then(Value::as_array) {
             for message in messages {
                 for part in message["parts"].as_array().into_iter().flatten() {
-                    write_evidence_part(&mut text, &message["id"], part);
+                    write_evidence_part(&mut text, message, part, args, self.message_view);
                 }
             }
         }
         if let Some(Some(events)) = &self.events {
             for event in &events.items {
-                let _ = writeln!(
-                    text,
-                    "{} / {}: {} ({})",
-                    safe_text(&event.message_id),
-                    safe_text(&event.part_id),
-                    safe_text(&event.outcome),
-                    safe_text(event.tool.as_deref().unwrap_or("unknown tool")),
-                );
+                event.write_text(&mut text);
             }
-            if !events.indexed || events.truncated {
+            if events.indexed == Some(false) || events.truncated {
                 text.push_str("Recorded event coverage is incomplete.\n");
             }
         }
-        text.push_str("Use --json for public document values, coverage, and any fragments.\n");
-        if let Some(continuation) = &self.continuation {
+        if args.full {
+            if self.message_view == Some(MessageView::Original) {
+                text.push_str("Use --json for recorded details.\n");
+            } else {
+                text.push_str("Use --message-view original --json for recorded details.\n");
+            }
+        } else {
+            text.push_str("Use --json for coverage and fragments.\n");
+        }
+        if let Some(continuation) = &self.page.next_cursor {
             let _ = writeln!(text, "Continuation: {}", safe_text(continuation));
         }
         text
     }
 }
 
-fn write_evidence_part(text: &mut String, message_id: &Value, part: &Value) {
-    let body = part["text"].as_str();
+fn write_evidence_part(
+    text: &mut String,
+    message: &Value,
+    part: &Value,
+    args: &EvidenceArgs,
+    view: Option<MessageView>,
+) {
+    let kind = part["type"].as_str().unwrap_or_default();
+    let body = (matches!(kind, "text" | "refusal")
+        && (view != Some(MessageView::Conversation)
+            || crate::document::conversation_speaker(message)))
+    .then(|| part["text"].as_str())
+    .flatten();
+    let event = crate::document::codex_event(
+        kind,
+        part["semantic_type"].as_str(),
+        &part["value"]["value"],
+    );
+    let action = matches!(kind, "tool_call" | "tool_result" | "skill_use");
     let attachment = part["type"] == "artifact";
-    if body.is_none() && !attachment {
+    let untyped_text = kind.is_empty() && part["text"].is_string();
+    if body.is_none() && !attachment && !action && event.is_none() && !untyped_text {
         return;
     }
-    match (message_id.as_str(), part["id"].as_str()) {
+    match (
+        message["message_id"]
+            .as_str()
+            .or(args.message_id.as_deref()),
+        part["part_id"].as_str().or(args.part_id.as_deref()),
+    ) {
         (Some(message), Some(part)) => {
             let _ = writeln!(text, "{} / {}", safe_text(message), safe_text(part));
         }
@@ -275,18 +416,39 @@ fn write_evidence_part(text: &mut String, message_id: &Value, part: &Value) {
         }
         (None, None) => {}
     }
-    if attachment {
+    if untyped_text {
+        text.push_str(
+            "Text omitted because the page lacks a part type. Restart with --message-view original --json to inspect it.\n",
+        );
+    } else if let Some(event) = event {
+        let _ = writeln!(text, "{}", event.label(part["status"].as_str()));
+    } else if action {
+        let label = crate::document::action_label(
+            kind,
+            part["name"].as_str(),
+            part["semantics"]["operation"].as_str(),
+            part["outcome"]["status"]
+                .as_str()
+                .or(part["status"].as_str()),
+            part["outcome"]["exit_code"].as_str(),
+            part["tool_call_part_id"].as_str(),
+        );
+        let _ = writeln!(text, "{label}");
+    } else if attachment {
         let label = attachment_label(
             part["display_filename"].as_str(),
             part["display_file_type"].as_str(),
         );
         let _ = writeln!(text, "{label}");
     } else if let Some(body) = body {
+        if let Some(role) = message["role"].as_str() {
+            let _ = write!(text, "{}: ", safe_text(role));
+        }
         let _ = writeln!(text, "{}", safe_text(body));
     }
 }
 
-impl Content {
+impl Page {
     fn has_valid_paths(&self) -> bool {
         self.ranges
             .iter()
@@ -298,8 +460,14 @@ impl Content {
     /// Fragments can cover an omitted ID. They never override a supplied ID.
     /// A part-only slice can omit the message ID if it gives the part ID and
     /// locates the parts array under the selected message slice.
-    fn matches_target(&self, message_id: &str, part_id: Option<&str>) -> bool {
-        let Ok(message) = selected_record(self.document.get("messages")) else {
+    fn matches_target(
+        &self,
+        document: &Map<String, Value>,
+        message_id: &str,
+        part_id: Option<&str>,
+        continuing: bool,
+    ) -> bool {
+        let Ok(message) = selected_record(document.get("messages")) else {
             return false;
         };
         let message_start = self.range_start("/messages");
@@ -313,14 +481,47 @@ impl Content {
                         .is_some_and(|parts| parts.iter().all(Value::is_object))
                 });
         };
+        // A fragment-only continuation can omit both arrays and their ranges.
+        // All fragments must still refer to one message and one part.
+        let mut index = message_start.or((!continuing || message.is_some()).then_some(0));
+        let mut part_index = None;
+        for fragment in &self.fragments {
+            let mut tokens = fragment.path.split('/').skip(1);
+            if tokens.next() != Some("messages") {
+                continue;
+            }
+            let Some(m) = tokens.next().and_then(array_index) else {
+                continue;
+            };
+            if *index.get_or_insert(m) != m {
+                return false;
+            }
+            if tokens.next() != Some("parts") {
+                continue;
+            }
+            let Some(p) = tokens.next().and_then(array_index) else {
+                continue;
+            };
+            let expected = part_index.get_or_insert_with(|| {
+                let start = if continuing && parts.is_none() { p } else { 0 };
+                self.range_start(&format!("/messages/{m}/parts"))
+                    .unwrap_or(start)
+            });
+            if *expected != p {
+                return false;
+            }
+        }
         let Ok(part) = selected_record(parts) else {
             return false;
         };
         if message_matches {
             return self.matches_record(part, part_id, message_start, true);
         }
-        message.is_some_and(|message| !message.contains_key("id"))
-            && part.and_then(|part| part.get("id")).and_then(Value::as_str) == Some(part_id)
+        message.is_some_and(|message| !message.contains_key("message_id"))
+            && part
+                .and_then(|part| part.get("part_id"))
+                .and_then(Value::as_str)
+                == Some(part_id)
             && message_start.is_some_and(|start| {
                 self.range_start(&format!("/messages/{start}/parts"))
                     .is_some()
@@ -334,7 +535,9 @@ impl Content {
         message_start: Option<u32>,
         select_part: bool,
     ) -> bool {
-        match record.and_then(|record| record.get("id")) {
+        match record
+            .and_then(|record| record.get(if select_part { "part_id" } else { "message_id" }))
+        {
             Some(value) => value.as_str() == Some(id),
             None => self.fragments.iter().any(|fragment| {
                 let Some(path) = fragment.path.strip_prefix("/messages/") else {
@@ -409,12 +612,25 @@ fn is_public_pointer(path: &str) -> bool {
                         .next()
                         .is_none_or(|index| array_index(index).is_some()))
         }
-        Some(
-            "version" | "header" | "coverage" | "context" | "requests" | "response_cycles"
-            | "usage" | "billing" | "artifacts",
-        ) => true,
-        _ => false,
+        Some("header") => tokens.next() != Some("native_ids"),
+        Some(section) => is_public_section(section),
+        None => false,
     }
+}
+
+fn is_public_section(name: &str) -> bool {
+    matches!(
+        name,
+        "version"
+            | "header"
+            | "messages"
+            | "coverage"
+            | "context"
+            | "requests"
+            | "response_cycles"
+            | "usage_evidence"
+            | "billing"
+    )
 }
 
 fn array_index(token: &str) -> Option<u32> {

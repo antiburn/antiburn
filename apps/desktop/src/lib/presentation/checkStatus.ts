@@ -21,7 +21,6 @@ type BurnCheckState =
   | "mixed"
   | "incomplete"
   | "running"
-  | "refreshing"
   | "awaitingSessionData"
   | "unsupported"
   | "unavailable"
@@ -95,8 +94,6 @@ function lifecycleState(lifecycle: BurnCheckLifecycle): {
     case "pending":
     case "processing":
       return { state: "running", headline: "Running Burn Checks…" }
-    case "stale":
-      return { state: "refreshing", headline: "Refreshing Burn Checks…" }
     case "activelyGrowing":
       return {
         state: "awaitingSessionData",
@@ -106,6 +103,7 @@ function lifecycleState(lifecycle: BurnCheckLifecycle): {
       return { state: "unsupported", headline: "Burn Checks not supported" }
     case "unavailable":
       return { state: "unavailable", headline: "Burn Checks unavailable" }
+    case "stale":
     case "ready":
       return { state: "notAssessed", headline: "Burn Checks not assessed" }
   }
@@ -114,7 +112,7 @@ function lifecycleState(lifecycle: BurnCheckLifecycle): {
 function indicatorFor(state: BurnCheckState, counts: BurnCheckCounts): BurnCheckIndicatorSpec {
   if (state === "allPassed" || state === "assessedPassed") return { kind: "pass" }
   if (state === "allFailed") return { kind: "fail" }
-  if (state === "running" || state === "refreshing") return { kind: "running" }
+  if (state === "running") return { kind: "running" }
   if (counts.failed + counts.passed > 0) {
     const segments = (["failed", "passed", "unassessed"] as const).flatMap((outcome) =>
       counts[outcome] > 0 ? [{ outcome, value: counts[outcome] }] : [],
@@ -130,9 +128,8 @@ function contextPhrases(facts: PresentationFacts, hasResults: boolean): string[]
   if (facts.lifecycle === "pending" || facts.lifecycle === "processing") {
     phrases.push("Running")
   }
-  if (facts.lifecycle === "stale") phrases.push("Refreshing")
   if (facts.lifecycle === "activelyGrowing") phrases.push("Session still growing")
-  if (facts.lifecycle === "unavailable" || facts.refreshFailed) {
+  if (facts.scope === "reportCategories" && facts.refreshFailed) {
     phrases.push("Refresh unavailable")
   }
   if (!facts.evidenceComplete) phrases.push("Evidence incomplete")
@@ -244,12 +241,12 @@ function sessionAccessibleDescription(
   return `${intro} ${outcomes.join(" ")}`.trim()
 }
 
-/** Describe visible session checks. Only settled, complete evidence can show a pass mark. */
-export function sessionBurnCheckPresentation(
+/** Count visible checks without formatting row labels for the entire session list. */
+export function sessionBurnCheckCounts(
   checks: readonly SessionCheck[],
   evidenceState: SessionHygieneEvidenceState,
-): BurnCheckPresentation {
-  const counts = checks.reduce<BurnCheckCounts>(
+): BurnCheckCounts {
+  return checks.reduce<BurnCheckCounts>(
     (result, check) => {
       if (check.status === "finding") result.failed += 1
       else if (check.status === "clean" && evidenceState !== "stale") result.passed += 1
@@ -258,6 +255,14 @@ export function sessionBurnCheckPresentation(
     },
     { failed: 0, passed: 0, unassessed: 0 },
   )
+}
+
+/** Describe visible session checks. Only settled, complete evidence can show a pass mark. */
+export function sessionBurnCheckPresentation(
+  checks: readonly SessionCheck[],
+  evidenceState: SessionHygieneEvidenceState,
+): BurnCheckPresentation {
+  const counts = sessionBurnCheckCounts(checks, evidenceState)
   const base = presentation({
     scope: "sessionChecks",
     counts,
@@ -287,12 +292,7 @@ export function sessionBurnCheckPresentation(
     }
   }
   const context = base.contextPhrases
-  const coverage =
-    evidenceState === "stale"
-      ? "Refreshing"
-      : counts.unassessed > 0
-        ? `${counts.unassessed} not assessed`
-        : null
+  const coverage = counts.unassessed > 0 ? `${counts.unassessed} not assessed` : null
   return {
     ...base,
     compactPhrase:

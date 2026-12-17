@@ -5,6 +5,7 @@ import { enableLiveUsage, useAppSettings } from "../../views/settings/useAppSett
 import { noteInteraction, openSettingsWindow, refreshLiveUsage } from "../../lib/ipc"
 import { Gauge, Pin, RotateCw, X } from "lucide-react"
 import { useRef, useState } from "react"
+import { flushSync } from "react-dom"
 import {
   accountDisplayName,
   ProviderGroup,
@@ -32,6 +33,7 @@ import {
 } from "../../lib/presentation/liveUsage"
 import { ConnectionDialog } from "../../views/settings/ConnectionDialog"
 
+/** Find a usage trigger after a pin edit removes the dialog opener. */
 function usageFocusTarget() {
   return (
     document.querySelector<HTMLButtonElement>("[data-usage-limits-trigger]") ??
@@ -117,6 +119,11 @@ export function SidebarUsage({
 }) {
   const { settings, loaded, updateSidebar: update } = useAppSettings()
   const [open, setOpen] = useState(false)
+  const usageRegion = useRef<HTMLDivElement | null>(null)
+  const usageFadeFrame = useRef<number | null>(null)
+  const usageFades = useRef<Animation[]>([])
+  const startedWithPins = useRef(false)
+  const editedHasPins = useRef<boolean | null>(null)
   const initialized = useRef(false)
   const refreshTask = useRef<Promise<RefreshOutcome> | null>(null)
   function refresh() {
@@ -160,14 +167,61 @@ export function SidebarUsage({
   }
   const toggle = (pin: UsagePin) => {
     const pinned = pins.some((entry) => pinId(entry) === pinId(pin))
+    const nextPins = pinned
+      ? pins.filter((entry) => pinId(entry) !== pinId(pin))
+      : [...pins, pin]
+    editedHasPins.current = nextPins.length > 0
     noteInteraction({
       kind: "usageLimitsInteraction",
       action: pinned ? "pin_removed" : "pin_added",
     })
-    void update({
-      sidebarUsagePins: pinned
-        ? pins.filter((entry) => pinId(entry) !== pinId(pin))
-        : [...pins, pin],
+    void update({ sidebarUsagePins: nextPins })
+  }
+  function openDialog() {
+    if (usageFadeFrame.current !== null) {
+      cancelAnimationFrame(usageFadeFrame.current)
+      usageFadeFrame.current = null
+    }
+    for (const fade of usageFades.current) fade.cancel()
+    usageFades.current = []
+    startedWithPins.current = pins.length > 0
+    editedHasPins.current = null
+    noteInteraction({ kind: "usageLimitsInteraction", action: "opened" })
+    setOpen(true)
+  }
+  /** Close the dialog before fading the content in the slot it reveals. */
+  function closeDialog(pointer = false) {
+    noteInteraction({ kind: "usageLimitsInteraction", action: "closed" })
+    const hasPins = pins.length > 0
+    const region = usageRegion.current
+    if (
+      !pointer ||
+      !region ||
+      typeof region.animate !== "function" ||
+      startedWithPins.current === hasPins ||
+      editedHasPins.current !== hasPins ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      setOpen(false)
+      return
+    }
+
+    flushSync(() => setOpen(false))
+    const faces = Array.from(region.querySelectorAll("[data-usage-limits-trigger] > *"))
+    // The dialog queues fallback focus on close. Read opacity after it runs.
+    usageFadeFrame.current = requestAnimationFrame(() => {
+      usageFadeFrame.current = null
+      if (usageRegion.current !== region) return
+
+      const style = getComputedStyle(region)
+      const duration = Number.parseFloat(style.getPropertyValue("--duration-quick"))
+      const easing = style.getPropertyValue("--ease-out-quart").trim()
+      usageFades.current = faces
+        .filter((face) => region.contains(face))
+        .map((face) => {
+          const opacity = Number(getComputedStyle(face).opacity)
+          return face.animate([{ opacity: 0.6 * opacity }, { opacity }], { duration, easing })
+        })
     })
   }
   return (
@@ -176,11 +230,11 @@ export function SidebarUsage({
         live={activeLive}
         pins={pins}
         appearance={appearance}
-        initialize={initialize}
-        onOpen={() => {
-          noteInteraction({ kind: "usageLimitsInteraction", action: "opened" })
-          setOpen(true)
+        attach={(node) => {
+          usageRegion.current = node
+          if (node) initialize()
         }}
+        onOpen={openDialog}
       />
       {open && (
         <UsageLimitsDialog
@@ -200,10 +254,7 @@ export function SidebarUsage({
           onEnable={enableLiveUsage}
           active={active}
           loading={!loaded || !settled}
-          onClose={() => {
-            noteInteraction({ kind: "usageLimitsInteraction", action: "closed" })
-            setOpen(false)
-          }}
+          onClose={closeDialog}
         />
       )}
     </>
@@ -213,34 +264,29 @@ function SidebarUsageLimits({
   live,
   pins,
   onOpen,
-  initialize,
+  attach,
   appearance,
 }: {
   appearance: UsageAppearance
   live: LiveUsageSummaryPayload | null
   pins: UsagePin[]
   onOpen: () => void
-  initialize: () => void
+  attach: (node: HTMLDivElement | null) => void
 }) {
   const accounts = live ? usageCandidates(live) : []
   const names = useAccountNames(accounts)
   return (
-    <div className="sidebar-usage-limits min-w-0 py-2" ref={initialize}>
+    <div className="sidebar-usage-limits min-w-0" ref={attach}>
       {pins.length === 0 && (
         <button
           type="button"
           data-usage-limits-trigger
-          aria-label="Pin usage limits"
           aria-haspopup="dialog"
-          className="sidebar-pin-usage mx-auto flex min-h-10 min-w-10 w-fit items-center justify-center rounded-control text-label-tertiary hover:text-label-secondary"
+          className="sidebar-pin-usage flex w-full items-center gap-2 rounded-control px-2 text-left type-body text-label-secondary"
           onClick={onOpen}
         >
-          <span className="flex items-center justify-center">
-            <Pin size={14} aria-hidden="true" className="shrink-0" />
-            <span className="sidebar-pin-usage-label type-footnote" aria-hidden="true">
-              <span className="pl-2">Pin usage limits</span>
-            </span>
-          </span>
+          <Pin size={14} aria-hidden="true" className="shrink-0" />
+          <span>Pin usage limits</span>
         </button>
       )}
       {pins.length > 0 && (
@@ -276,9 +322,10 @@ function SidebarUsageLimits({
                     aria-haspopup="dialog"
                     aria-label={`${pin.name}, ${pin.label}, unavailable`}
                     title={`${pin.name} · ${pin.label} · Unavailable`}
-                    className="flex min-h-10 w-full items-center justify-center gap-0.5 rounded-control type-footnote text-label-tertiary hover:bg-surface-hover"
+                    className="flex w-full items-center justify-center gap-0.5 rounded-control type-footnote text-label-tertiary hover:bg-surface-hover"
                   >
-                    <UsageRing percent={null} mark={providerMark(pin.provider)} size={20} />—
+                    <UsageRing percent={null} mark={providerMark(pin.provider)} size={20} />
+                    <span aria-hidden="true">—</span>
                   </button>
                 )}
               </div>
@@ -310,7 +357,7 @@ function UsageLimitsDialog({
   live: LiveUsageSummaryPayload | null
   pins: UsagePin[]
   toggle: (pin: UsagePin) => void
-  onClose: () => void
+  onClose: (pointer?: boolean) => void
 }) {
   const refreshBusy = useRef(false)
   const [refreshing, setRefreshing] = useState(false)
@@ -427,7 +474,7 @@ function UsageLimitsDialog({
             type="button"
             aria-label="Close usage limits"
             className="flex size-10 shrink-0 items-center justify-center rounded-control text-label-secondary hover:bg-surface-hover"
-            onClick={onClose}
+            onClick={(event) => onClose(event.detail > 0)}
           >
             <X size={16} aria-hidden="true" />
           </button>
@@ -537,7 +584,7 @@ function UsageLimitsDialog({
                 <Tooltip label={pressed ? "Unpin from sidebar" : "Pin to sidebar"}>
                   <button
                     type="button"
-                    className={pinButtonClass}
+                    className={`sidebar-usage-pin-toggle ${pinButtonClass}`}
                     aria-pressed={pressed}
                     aria-label={`${pressed ? "Unpin" : "Pin"} ${reading.displayName} ${liveWindowLabel(window)}${accounts.filter((entry) => entry.reading.provider === reading.provider).length > 1 ? ` (${reading.accountEmail ?? key})` : ""}`}
                     onClick={() => toggle(pin)}
@@ -569,7 +616,7 @@ function UsageLimitsDialog({
             </span>
             <Tooltip label="Unpin from sidebar">
               <button
-                className={pinButtonClass}
+                className={`sidebar-usage-pin-toggle ${pinButtonClass}`}
                 type="button"
                 aria-pressed="true"
                 aria-label={`Unpin ${pin.name} ${pin.label}`}

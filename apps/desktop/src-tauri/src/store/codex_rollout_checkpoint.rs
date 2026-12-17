@@ -208,7 +208,11 @@ impl Store {
                            source_modified_epoch = excluded.source_modified_epoch,
                            source_identity = excluded.source_identity,
                            status = excluded.status,
-                           retry_count = 0,
+                           retry_count = CASE
+                               WHEN excluded.status = 'pending'
+                                AND excluded.cursor_bytes = cursor_bytes
+                                AND excluded.source_identity = source_identity
+                               THEN retry_count ELSE 0 END,
                            next_attempt_epoch = 0,
                            updated_at_epoch = excluded.updated_at_epoch,
                            completed_at_epoch = excluded.completed_at_epoch",

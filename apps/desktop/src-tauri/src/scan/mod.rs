@@ -93,6 +93,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use antiburn_local::discovery::ACTIVE_SESSION_WINDOW_SECS;
 use antiburn_local::discovery::agents::claude::is_claude_desktop_manifest_label;
+use antiburn_local::discovery::agents::opencode::DatabaseReconciliation;
 use antiburn_local::discovery::scanner::{self, TitleSource};
 use antiburn_local::discovery::{
     Explorers, ResolvedTitle, SessionLog, SessionSource, SourceDescriptor, TitleLookupKind,
@@ -124,6 +125,12 @@ mod file_session_key;
 mod fingerprint;
 mod folder_evidence;
 pub mod live_poll;
+mod opencode_schedule;
+use opencode_schedule::{OpenCodeCoverage, OpenCodeResult, OpenCodeSchedule};
+mod progress;
+#[cfg(test)]
+use progress::{apply_admitted_agent_counts, per_agent_totals};
+use progress::{finish_scan_status, scan_report};
 pub mod scoped;
 mod store_retry;
 pub mod watch;
@@ -348,6 +355,7 @@ impl PassScope {
 /// task owns this ledger, so a pass a command asks for covers nothing.
 #[derive(Debug, Default)]
 pub(crate) struct AnonymousLedger {
+    opencode_start: Option<AnonymousCover>,
     next: u64,
     outstanding: BTreeMap<AgentKind, AnonymousGen>,
 }
@@ -398,6 +406,7 @@ impl AnonymousLedger {
 /// The scheduler's shared state, registered as Tauri managed state.
 #[derive(Default)]
 pub struct ScanController {
+    opencode: Mutex<OpenCodeSchedule>,
     running: AtomicBool,
     cancel: Arc<AtomicBool>,
     owner_generation: AtomicU64,
@@ -473,12 +482,22 @@ fn eligible_source_refresh_agents(
 }
 
 impl ScanController {
+    fn opencode_schedule(&self) -> std::sync::MutexGuard<'_, OpenCodeSchedule> {
+        self.opencode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Ask for a pass as soon as the scheduler can start one, naming why.
     ///
     /// If a trigger is already pending, the earlier one is kept: the pending
     /// trigger already means a pass is coming, so the second ask changes
     /// nothing about when that happens, only which label would explain it.
     pub fn request(&self, trigger: ScanTrigger) {
+        if matches!(trigger, ScanTrigger::IndexCleared) {
+            // A pass could have started between invalidation and the store clear.
+            self.reset_opencode_history();
+        }
         let mut pending = self
             .pending_trigger
             .lock()
@@ -510,6 +529,45 @@ impl ScanController {
         self.source_refreshes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Retain the exact folder replay keys if probe admission delayed OpenCode.
+    /// Other agents in the same pass keep their normal refresh deadline.
+    fn finish_source_refresh(
+        &self,
+        pass: Option<PassCompletion>,
+        eligible: BTreeSet<AgentKind>,
+        requests: BTreeMap<AgentKind, HashSet<SessionKey>>,
+    ) {
+        let now = tokio::time::Instant::now();
+        let retry = match &pass {
+            None => Some(now + scoped::SCOPED_RETRY),
+            Some(pass) if pass.storage_busy => Some(now + STORAGE_RETRY_DELAY),
+            Some(pass) if !pass.covered => Some(now + scoped::SCOPED_RETRY),
+            _ => None,
+        };
+        let probe = pass
+            .filter(|pass| matches!(pass.opencode, OpenCodeCoverage::Deferred))
+            .map(|_| {
+                self.opencode_schedule()
+                    .retry_probe
+                    .unwrap_or(now + scoped::SCOPED_RETRY)
+            });
+        let mut queue = self.source_refreshes();
+        for (agent, keys) in requests {
+            if !eligible.contains(&agent) {
+                continue;
+            }
+            let due = if agent == AgentKind::OpenCode {
+                probe.or(retry)
+            } else {
+                retry
+            };
+            if due.is_some() {
+                queue.pending.entry(agent).or_default().extend(keys);
+            }
+            queue.next_allowed.insert(agent, due.unwrap_or(now + TICK));
+        }
     }
 
     /// Take the pending trigger, if any, for the scheduler to run next.
@@ -643,7 +701,7 @@ impl ScanController {
 
     /// Require a new current-window pass and cancel the in-flight pass.
     pub(crate) fn invalidate_current_pass(&self) {
-        self.first_current_pass_done.store(false, Ordering::SeqCst);
+        self.reset_opencode_history();
         self.request_cancel();
         self.set_full_retry(None);
     }
@@ -701,6 +759,7 @@ impl Drop for ScanOwnership<'_> {
 /// retry-triggered wake, since only the tick (or an explicit request) runs a
 /// full pass; a plain burst or retry wake only advances scoped work.
 enum Wake {
+    OpenCodeHistory,
     Kick,
     Tick,
     Deferred,
@@ -737,6 +796,7 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
         let mut deferred_due: Option<tokio::time::Instant> = None;
         let mut scoped_retry_due = None;
         let mut fingerprint_retry_due: Option<tokio::time::Instant> = None;
+        let mut fingerprint_not_before = tokio::time::Instant::now();
         let mut last_full_pass = tokio::time::Instant::now();
         // The tick is a fixed deadline, not a sleep restarted on every
         // wake. A scoped wake every few seconds must not push the
@@ -753,6 +813,13 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
                 .project_deferral_retry_due()
                 .filter(|_| scanning_allowed);
             let now = tokio::time::Instant::now();
+            let (history_due, probe_due) = {
+                let schedule = controller.opencode_schedule();
+                (
+                    schedule.resume.filter(|_| scanning_allowed),
+                    schedule.retry_probe.filter(|_| scanning_allowed),
+                )
+            };
             let fingerprint_due = if scanning_allowed {
                 if let Some(due) = fingerprint_retry_due.filter(|due| *due > now) {
                     Some(due)
@@ -799,7 +866,9 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
                 () = sleep_until_due(deferred_due) => Wake::Deferred,
                 () = sleep_until_due(full_retry_due) => Wake::Deferred,
                 () = sleep_until_due(source_refresh_due) => Wake::Deferred,
-                () = sleep_until_due(fingerprint_due) => Wake::FingerprintRetry,
+                () = sleep_until_due(fingerprint_due.map(|due| due.max(fingerprint_not_before))) => Wake::FingerprintRetry,
+                () = sleep_until_due(history_due) => Wake::OpenCodeHistory,
+                () = sleep_until_due(probe_due) => Wake::Deferred,
                 () = sleep_until_due(project_deferral_retry_due) => Wake::ProjectDeferralRetry,
                 result = watcher_health.changed(), if watcher_health_open => {
                     let status = result
@@ -846,9 +915,22 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
                 continue;
             }
 
+            if matches!(woke, Wake::OpenCodeHistory) {
+                let scope = PassScope::Agents(BTreeSet::from([AgentKind::OpenCode]));
+                let pass = run_covered_pass(&app, &mut ledger, ScanTrigger::Tick, scope).await;
+                if !pass.is_some_and(|pass| pass.covered) {
+                    controller.opencode_schedule().resume =
+                        Some(tokio::time::Instant::now() + STORAGE_RETRY_DELAY);
+                }
+                continue;
+            }
             if matches!(woke, Wake::FingerprintRetry) {
                 fingerprint_retry_due = match owner::recover_fingerprints(&app).await {
-                    Ok(true) => None,
+                    Ok(true) => {
+                        fingerprint_not_before =
+                            tokio::time::Instant::now() + Duration::from_secs(1);
+                        None
+                    }
                     Ok(false) => Some(tokio::time::Instant::now() + scoped::SCOPED_RETRY),
                     Err(error) => {
                         ::tracing::warn!(event = "scan_fingerprint_recovery_failed", error = %error);
@@ -868,6 +950,10 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
                 continue;
             }
 
+            if probe_due.is_some_and(|due| due <= tokio::time::Instant::now()) {
+                controller.opencode_schedule().retry_probe = None;
+                pending_work.db_agents.insert(AgentKind::OpenCode);
+            }
             // Fold in any bursts queued since the last wake before deciding
             // what runs: a full pass below covers them for free, and a
             // scoped wake needs them for admission.
@@ -933,24 +1019,7 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
                     };
                     let pass =
                         try_run_pass(&app, None, trigger, source_refresh_scope(&eligible)).await;
-                    let (requeue, delay) = match pass {
-                        None => (true, scoped::SCOPED_RETRY),
-                        Some(pass) if pass.storage_busy => (true, STORAGE_RETRY_DELAY),
-                        Some(pass) if pass.status.cancelled => (true, scoped::SCOPED_RETRY),
-                        Some(_) => (false, TICK),
-                    };
-                    let next = tokio::time::Instant::now() + delay;
-                    let mut queue = controller.source_refreshes();
-                    if requeue {
-                        for (agent, keys) in source_refreshes {
-                            if eligible.contains(&agent) {
-                                queue.pending.entry(agent).or_default().extend(keys);
-                            }
-                        }
-                    }
-                    queue
-                        .next_allowed
-                        .extend(eligible.into_iter().map(|agent| (agent, next)));
+                    controller.finish_source_refresh(pass, eligible, source_refreshes);
                 }
             }
             let full_trigger = controller.take_pending_trigger();
@@ -980,6 +1049,11 @@ pub fn spawn_scheduler(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> 
                 }
             }
 
+            if probe_due.is_some_and(|due| due > tokio::time::Instant::now()) {
+                // The retry deadline owns these hints until the backoff ends.
+                pending_work.remove_opencode();
+                retry_work.remove_opencode();
+            }
             // T7: retry work a prior admission already stamped as run, but
             // that found a command's pass in the way, before admitting more
             // — it does not need to clear its floor again, only wait for
@@ -1048,9 +1122,10 @@ async fn run_covered_pass(
     trigger: ScanTrigger,
     scope: PassScope,
 ) -> Option<PassCompletion> {
-    let covers = ledger.capture(&scope);
+    let mut covers = ledger.capture(&scope);
     let pass = try_run_pass(app, None, trigger, scope).await?;
     if pass.covered {
+        ledger.restrict_opencode_cover(&mut covers, pass.opencode);
         ledger.settle(&covers);
         report_covered(app, covers).await;
     }
@@ -1181,6 +1256,7 @@ pub async fn run_pass(
 
 /// Keep the typed retry decision with this pass, outside the UI status.
 struct PassCompletion {
+    opencode: OpenCodeCoverage,
     status: ScanStatus,
     covered: bool,
     storage_busy: bool,
@@ -1198,6 +1274,7 @@ async fn try_run_pass(
     scope: PassScope,
 ) -> Option<PassCompletion> {
     log_scan_pass_requested(&trigger);
+    let generation = app.state::<ScanController>().opencode_schedule().generation;
     {
         let controller = app.state::<ScanController>();
         if !on_demand_start(&controller) {
@@ -1247,7 +1324,7 @@ async fn try_run_pass(
         .state::<crate::insights_worker::WorkerHandle>()
         .index_generation();
 
-    let outcome = pass(app, activity_window_days, &trigger, &scope).await;
+    let mut outcome = pass(app, activity_window_days, &trigger, &scope).await;
 
     let controller = app.state::<ScanController>();
     let cancelled = controller.cancelled();
@@ -1261,17 +1338,38 @@ async fn try_run_pass(
             .index_generation();
     let retry_busy = storage_busy && !cancelled && index_generation_unchanged;
     let retry_in_background = retry_busy && scheduled_scanning_allowed(app);
-    let finished = controller.update(|status| {
-        finish_scan_status(status, &outcome, cancelled, retry_in_background);
-    });
-    let covered = pass_covers_work(
+    let mut covered = pass_covers_work(
         outcome.is_ok(),
         cancelled,
         project_deferrals_superseded,
         index_generation_unchanged,
     );
+    let mut opencode = OpenCodeCoverage::Other;
+    let finished = {
+        let mut schedule = controller.opencode_schedule();
+        if covered && let Ok(summary) = &mut outcome {
+            let result = schedule.finish_pass(
+                &controller,
+                generation,
+                summary.opencode.take(),
+                progress_pass(&scope),
+            );
+            covered = result.is_some();
+            opencode = result.unwrap_or(OpenCodeCoverage::Other);
+        }
+        controller.update(|status| {
+            finish_scan_status(
+                status,
+                &outcome,
+                cancelled,
+                retry_in_background || schedule.full_pending,
+            );
+            if schedule.full_pending {
+                status.completed_agents = status.total_agents.saturating_sub(1);
+            }
+        })
+    };
     if covered && matches!(scope, PassScope::Full) {
-        controller.mark_current_pass_done();
         if trigger.refreshes_repositories() && controller.full_retry_due().is_some() {
             controller.set_full_retry(None);
         }
@@ -1305,10 +1403,12 @@ async fn try_run_pass(
     let _ = app.emit(EVENT_FINISHED, finished.clone());
     ownership.release();
     if !project_deferrals_superseded {
-        crate::usage_alerts::learn_after_data_settles(
+        crate::usage_alerts::learn_after_scan(
             app,
-            app.state::<crate::insights_worker::WorkerHandle>()
-                .index_generation(),
+            index_generation,
+            outcome
+                .as_ref()
+                .is_ok_and(|summary| summary.list_changed || summary.re_described > 0),
         );
     }
     // The outcome, not a shaped event: whether this pass is worth reporting at
@@ -1318,6 +1418,13 @@ async fn try_run_pass(
     // path. Only a full pass counts every session on the install, so only a
     // full pass may report. See [`scan_report`].
     if !(cancelled && storage_busy)
+        && !matches!(
+            opencode,
+            OpenCodeCoverage::History {
+                complete: false,
+                ..
+            }
+        )
         && let Some(report) = scan_report(
             &scope,
             outcome.as_ref().ok().map(|summary| summary.sessions as u64),
@@ -1326,63 +1433,11 @@ async fn try_run_pass(
         crate::analytics::record_scan(app, report);
     }
     Some(PassCompletion {
+        opencode,
         status: finished,
         covered,
         storage_busy: storage_busy && index_generation_unchanged,
     })
-}
-
-/// Keep the last scan time visible while the scheduler retries unfinished work.
-fn finish_scan_status(
-    status: &mut ScanStatus,
-    outcome: &anyhow::Result<PassSummary>,
-    cancelled: bool,
-    retry_busy: bool,
-) {
-    status.running = false;
-    status.cancelled = cancelled;
-    if !retry_busy {
-        status.finished_at = Some(crate::store::now_rfc3339());
-    }
-    match outcome {
-        Ok(summary) => {
-            status.sessions = summary.sessions;
-            status.list_changed = summary.list_changed;
-            status.re_described = summary.re_described;
-            if !cancelled {
-                status.completed_agents = status.total_agents;
-            }
-            status.error = None;
-        }
-        Err(error) => {
-            status.error = if retry_busy || (cancelled && sqlite_contention(error).is_some()) {
-                None
-            } else {
-                Some("The scan did not finish".into())
-            };
-            status.re_described = 0;
-        }
-    }
-}
-
-/// Decide whether a finished pass should reach analytics, and with what count.
-///
-/// A full pass counts every session on the install. A scoped pass (T3/T5, a
-/// watcher-burst retry of a handful of agents) counts only those agents, so
-/// its number is not comparable to a full pass's number. Reporting it made
-/// the bucket flap between the full total and a small scoped count on every
-/// burst, which produced about 90% of all analytics events. A scoped pass
-/// therefore reports nothing, on success or on failure: a scoped failure
-/// must not flip the last-reported outcome to `scan_failed` either.
-///
-/// `outcome` is the pass's session count, or `None` for a failed pass — the
-/// same shape [`crate::analytics::record_scan`] takes. The return value is
-/// `None` when nothing should be reported, or `Some(outcome)` to pass on.
-fn scan_report(scope: &PassScope, outcome: Option<u64>) -> Option<Option<u64>> {
-    match scope {
-        PassScope::Full => Some(outcome),
-        PassScope::Agents(_) => None,
-    }
 }
 
 /// Log `scan_pass_requested`. Every call to [`run_pass`] gets one, whether it
@@ -1408,6 +1463,7 @@ fn log_scan_pass_requested(trigger: &ScanTrigger) {
 
 /// What one pass persisted, for [`run_pass`] to fold into the reported status.
 struct PassSummary {
+    opencode: Option<OpenCodeResult>,
     sessions: usize,
     /// True when a reader's list needs a full refetch rather than a row
     /// patch: this pass indexed a session the list has never shown, or
@@ -1491,10 +1547,18 @@ async fn pass(
         #[cfg(feature = "cloud")]
         folder_counts_dirty: false,
     };
-    let described = owner::discover_and_run(
+    let history = controller.opencode_schedule().history_for(trigger);
+    let initial_probe = full_pass
+        && !controller.first_current_pass_done()
+        && history
+            .as_ref()
+            .is_some_and(DatabaseReconciliation::range_complete);
+    let (described, opencode) = owner::discover_and_run(
         app,
         scope,
         owner::PassInputs {
+            initial_probe,
+            history,
             now,
             since_secs,
             progress: full_pass,
@@ -1521,7 +1585,6 @@ async fn pass(
         rejected,
         changed,
         list_changed,
-        gate,
         ..
     } = &described;
     ::tracing::debug!(
@@ -1529,38 +1592,21 @@ async fn pass(
         accepted = records.len(),
         rejected = rejected.len()
     );
-    if full_pass {
-        let kept = records.len();
-        let gate_counts = read_gate_counts(gate, kept);
-        let controller = app.state::<ScanController>();
-        let status = controller.update(|status| {
-            status.phase = ScanPhase::Saving;
-            status.gate = Some(gate_counts);
-            apply_admitted_agent_counts(&mut status.found_by_agent, records);
-        });
-        let _ = app.emit(EVENT_PROGRESS, status);
-    }
     incremental.finish()?;
-
-    // Keep the last discovery totals when a retry pass checks a subset.
-    if !controller.cancelled() && !matches!(trigger, ScanTrigger::SourceRefresh { .. }) {
-        let totals = per_agent_totals(records);
-        // An empty batch does not prove that the store can write again.
-        if !totals.is_empty() {
-            let io = incremental.io.clone();
-            let saved = incremental
-                .store_operation("scan_bookkeeping", move |store| {
-                    store.record_scan_totals(&totals, || io.cancelled())
-                })
-                .await;
-            if storage_health::checked(app, StorageOperation::ScanResults, saved)? {
-                storage_health::note_ok(app, StorageOperation::ScanResults);
-            }
-        }
-    }
+    let sessions = progress::save_totals(
+        app,
+        &incremental,
+        &described,
+        trigger,
+        full_pass,
+        opencode.as_ref(),
+        now,
+    )
+    .await?;
 
     Ok(PassSummary {
-        sessions: records.len(),
+        opencode,
+        sessions,
         list_changed: *list_changed,
         re_described: changed.len(),
         superseded_project_deferrals: described.superseded_project_deferrals,
@@ -2397,10 +2443,8 @@ fn indexed_source_label(log: &SessionLog, key: &SessionKey) -> String {
 #[cfg(test)]
 fn opencode_database_test_key(path: &std::path::Path, native_id: &str) -> SessionKey {
     let file = std::fs::File::open(path).unwrap();
-    let file_identity = antiburn_local::discovery::SourceStat::from_open_std_file(&file)
-        .unwrap()
-        .identity
-        .unwrap();
+    let file_identity =
+        antiburn_local::discovery::SourceStat::opencode_database_identity(&file).unwrap();
     crate::store::selected_source::OpenCodeDatabaseBinding {
         database_path: path.to_path_buf(),
         file_identity,
@@ -4053,42 +4097,6 @@ fn source_kind(source: &SessionSource) -> &'static str {
         SessionSource::Inline { .. } => "inline",
         SessionSource::ProviderDb { .. } => "providerDb",
     }
-}
-
-/// Replace discovery's candidate-file count in every `found_by_agent` entry
-/// with the sessions this pass actually admits for that agent — 0 for an
-/// agent with none. `records` is the read stage's output, after it has
-/// dropped every sub-agent transcript and gate-rejected session, so this is
-/// the count the Agents list and its icon row must agree on. `done` was
-/// already true from discovery, and stays true.
-fn apply_admitted_agent_counts(found_by_agent: &mut [AgentFoundCount], records: &[SessionRecord]) {
-    let totals = per_agent_totals(records);
-    let admitted: std::collections::BTreeMap<&str, usize> = totals
-        .iter()
-        .map(|(agent, seen, _cursor)| (agent.as_str(), *seen as usize))
-        .collect();
-    for entry in found_by_agent.iter_mut() {
-        entry.sessions = admitted.get(entry.agent.as_str()).copied().unwrap_or(0);
-        entry.done = true;
-    }
-}
-
-/// Per-agent `(slug, sessions seen, newest activity)` for the scan-state table.
-fn per_agent_totals(records: &[SessionRecord]) -> Vec<(String, i64, Option<i64>)> {
-    let mut totals: std::collections::BTreeMap<String, (i64, Option<i64>)> =
-        std::collections::BTreeMap::new();
-    for record in records {
-        let entry = totals.entry(record.key.agent.clone()).or_insert((0, None));
-        entry.0 += 1;
-        entry.1 = match (entry.1, record.updated_at_epoch) {
-            (Some(seen), Some(candidate)) => Some(seen.max(candidate)),
-            (seen, candidate) => seen.or(candidate),
-        };
-    }
-    totals
-        .into_iter()
-        .map(|(agent, (seen, cursor))| (agent, seen, cursor))
-        .collect()
 }
 
 /// The current time in unix seconds.

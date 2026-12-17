@@ -620,12 +620,12 @@ pub(super) fn db_session_metadata_blocking(
         crate::analysis::SourceFormat::OpenCodeSqliteV2
             if valid_opencode_v2_session_id(root_session_id) =>
         {
-            let (selected, byte_length) = bounded_v2_columns(
+            let (selected, byte_length) = bounded_database_columns(
                 &conn,
                 "session_v2",
                 &["id", "directory", "title"],
                 MAX_V2_ADMISSION_BYTES as u64,
-            );
+            )?;
             conn.query_row(
                 &format!("SELECT {selected}, {byte_length} FROM session_v2 WHERE id = ?1 LIMIT 1"),
                 params![root_session_id],
@@ -1079,12 +1079,43 @@ pub fn db_session_fingerprint_snapshot(
     )
 }
 
+/// Return only a complete hash for the expected database file.
 pub fn db_session_fingerprint_snapshot_with_identity(
     db_path: &Path,
     root_session_id: &str,
     expected_identity: &str,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<(String, (u64, u64))> {
+    let (revision, DbFingerprintAttempt::Complete(hash)) =
+        db_session_fingerprint_attempt_with_identity(
+            db_path,
+            root_session_id,
+            expected_identity,
+            cancelled,
+        )?
+    else {
+        return None;
+    };
+    Some((revision, hash))
+}
+
+/// Only a verified size limit can stop retries for this admission revision.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DbFingerprintAttempt {
+    /// The hash and number of rows in the complete snapshot.
+    Complete((u64, u64)),
+    /// The snapshot exceeded a row count or byte limit.
+    TooLarge,
+}
+
+/// Keep size limits separate from cancellation, timeouts and transient read failures.
+/// Callers must recheck the returned revision before saving either outcome.
+pub fn db_session_fingerprint_attempt_with_identity(
+    db_path: &Path,
+    root_session_id: &str,
+    expected_identity: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<(String, DbFingerprintAttempt)> {
     verify_path_identity(db_path, expected_identity)?;
     let conn = crate::discovery::source_fs::open_database(
         db_path,
@@ -1098,60 +1129,77 @@ pub fn db_session_fingerprint_snapshot_with_identity(
         root_session_id,
         expected_identity,
     )?;
-    let fingerprint = db_session_fingerprint_cancellable_with_identity(
-        &snapshot,
-        root_session_id,
-        expected_identity,
-        cancelled,
-    )?;
+    let fingerprint =
+        fingerprint_attempt(&snapshot, root_session_id, expected_identity, cancelled)?;
     verify_database_identity(&conn, expected_identity)?;
     Some((revision, fingerprint))
 }
 
+/// Discard incomplete hashes, including snapshots that exceed the size limits.
 pub fn db_session_fingerprint_cancellable_with_identity(
     conn: &Connection,
     root_session_id: &str,
     expected_identity: &str,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<(u64, u64)> {
+    match fingerprint_attempt(conn, root_session_id, expected_identity, cancelled)? {
+        DbFingerprintAttempt::Complete(hash) => Some(hash),
+        DbFingerprintAttempt::TooLarge => None,
+    }
+}
+
+fn fingerprint_attempt(
+    conn: &Connection,
+    root_session_id: &str,
+    expected_identity: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<DbFingerprintAttempt> {
     verify_database_identity(conn, expected_identity)?;
-    match db_session_source_format_connection(conn, root_session_id)? {
+    let format = db_session_source_format_connection(conn, root_session_id)?;
+    let budget = if format == crate::analysis::SourceFormat::OpenCodeSqliteV1 {
+        // Allow the indexed joins and sort for narrow rows up to the row cap.
+        QueryBudget::with_limits(
+            conn,
+            Arc::new(AtomicBool::new(false)),
+            75_000_000,
+            Duration::from_secs(10),
+        )
+    } else {
+        QueryBudget::strict(conn)
+    };
+    let fingerprint = match format {
         crate::analysis::SourceFormat::OpenCodeSqliteV2 => {
-            let budget = QueryBudget::strict(conn);
-            let fingerprint = db_session_v2_fingerprint_cancellable_with_identity(
+            db_session_v2_fingerprint_cancellable_with_identity(
                 conn,
                 root_session_id,
                 expected_identity,
                 cancelled,
-            );
-            budget.check().ok()?;
-            verify_database_identity(conn, expected_identity)?;
-            fingerprint
+            )
         }
         crate::analysis::SourceFormat::OpenCodeSqliteV1 => {
-            let fingerprint =
-                db_session_fingerprint_v1_cancellable(conn, root_session_id, cancelled);
-            verify_database_identity(conn, expected_identity)?;
-            fingerprint
+            db_session_fingerprint_v1_cancellable(conn, root_session_id, cancelled)
         }
         _ => None,
-    }
+    };
+    budget.check().ok()?;
+    verify_database_identity(conn, expected_identity)?;
+    fingerprint
 }
 
 fn db_session_fingerprint_v1_cancellable(
     conn: &Connection,
     root_session_id: &str,
     cancelled: &dyn Fn() -> bool,
-) -> Option<(u64, u64)> {
+) -> Option<DbFingerprintAttempt> {
     let mut trace = DbFingerprintTrace::start("full");
     let cluster = db_v1_cluster_cte(conn, None)?;
     let mut hash = DbFingerprintHash::new();
     hash.write_bytes(root_session_id.as_bytes());
     let mut rows = 0_u64;
-    for (table, join, columns) in [
+    let tables = [
         (
             "session",
-            "session.id = cluster.id",
+            "JOIN cluster ON session.id = cluster.id",
             &[
                 "id",
                 "parent_id",
@@ -1164,12 +1212,12 @@ fn db_session_fingerprint_v1_cancellable(
         ),
         (
             "message",
-            "message.session_id = cluster.id",
+            "JOIN cluster ON message.session_id = cluster.id",
             &["id", "session_id", "time_created", "time_updated", "data"][..],
         ),
         (
             "part",
-            "part.session_id = cluster.id",
+            "JOIN cluster ON part.session_id = cluster.id",
             &[
                 "id",
                 "message_id",
@@ -1179,28 +1227,64 @@ fn db_session_fingerprint_v1_cancellable(
                 "data",
             ][..],
         ),
-    ] {
+    ];
+    let events = [
+        (
+            "event_sequence",
+            "WHERE aggregate_id IN (SELECT id FROM cluster)",
+            &["aggregate_id", "seq", "owner_id"][..],
+        ),
+        (
+            "event",
+            "WHERE aggregate_id IN (SELECT id FROM cluster)",
+            &["aggregate_id", "seq", "id", "type", "data"][..],
+        ),
+    ];
+    let has_events = events.iter().all(|(table, _, columns)| {
+        columns
+            .iter()
+            .all(|column| db_table_has_column(conn, table, column))
+    });
+    for (table, join, columns) in tables
+        .into_iter()
+        .chain(events.into_iter().filter(|_| has_events))
+    {
         let mut table_trace = DbFingerprintTrace::start(table);
         hash.write_bytes(table.as_bytes());
-        let selected = columns
-            .iter()
-            .map(|column| {
-                if db_table_has_column(conn, table, column) {
-                    format!("{table}.{column}")
-                } else {
-                    "NULL".to_owned()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let order = if db_table_has_column(conn, table, "id") {
-            format!("{table}.id")
-        } else {
-            format!("{table}.rowid")
+        let present = crate::analysis::opencode_v2_schema::table_columns(conn, table).ok()?;
+        // SQLite can sort all payloads before yielding the first row. Check
+        // sizes without an ORDER BY in this same snapshot before that sort.
+        let (values, byte_length) = database_columns(&present, table, columns);
+        let mut sizes = conn
+            .prepare(&format!(
+                "{cluster} SELECT {byte_length} FROM {table} {join}"
+            ))
+            .ok()?;
+        let mut sizes = sizes.query([root_session_id]).ok()?;
+        let mut bytes = trace.bytes;
+        let mut count = rows;
+        while let Some(row) = sizes.next().ok()? {
+            if cancelled() {
+                return None;
+            }
+            let size = row.get::<_, u64>(0).ok()?;
+            bytes = bytes.saturating_add(size);
+            count += 1;
+            if count > MAX_FINGERPRINT_ROWS
+                || size > MAX_FINGERPRINT_ROW_BYTES
+                || bytes > MAX_FINGERPRINT_BYTES
+            {
+                return Some(DbFingerprintAttempt::TooLarge);
+            }
+        }
+        let selected = values.join(", ");
+        let order = match table {
+            "event_sequence" => "aggregate_id".to_owned(),
+            "event" => "aggregate_id, seq".to_owned(),
+            _ if present.contains("id") => format!("{table}.id"),
+            _ => format!("{table}.rowid"),
         };
-        let sql = format!(
-            "{cluster} SELECT {selected} FROM {table} JOIN cluster ON {join} ORDER BY {order}"
-        );
+        let sql = format!("{cluster} SELECT {selected} FROM {table} {join} ORDER BY {order}");
         let mut statement = conn.prepare(&sql).ok()?;
         let mut query = statement.query(params![root_session_id]).ok()?;
         while let Some(row) = query.next().ok()? {
@@ -1219,61 +1303,13 @@ fn db_session_fingerprint_v1_cancellable(
         }
         table_trace.completed = true;
     }
-    if [
-        ("event_sequence", &["aggregate_id", "seq", "owner_id"][..]),
-        ("event", &["aggregate_id", "seq", "id", "type", "data"][..]),
-    ]
-    .iter()
-    .all(|(table, columns)| {
-        columns
-            .iter()
-            .all(|column| db_table_has_column(conn, table, column))
-    }) {
-        for (table, columns, order) in [
-            (
-                "event_sequence",
-                "aggregate_id, seq, owner_id",
-                "aggregate_id",
-            ),
-            (
-                "event",
-                "aggregate_id, seq, id, type, data",
-                "aggregate_id, seq",
-            ),
-        ] {
-            let mut table_trace = DbFingerprintTrace::start(table);
-            hash.write_bytes(table.as_bytes());
-            let mut statement = conn
-                .prepare(&format!(
-                    "{cluster} SELECT {columns} FROM {table}
-                 WHERE aggregate_id IN (SELECT id FROM cluster) ORDER BY {order}"
-                ))
-                .ok()?;
-            let mut query = statement.query([root_session_id]).ok()?;
-            while let Some(row) = query.next().ok()? {
-                if cancelled() {
-                    return None;
-                }
-                rows = rows.saturating_add(1);
-                trace.rows = rows;
-                table_trace.rows = table_trace.rows.saturating_add(1);
-                for index in 0..row.as_ref().column_count() {
-                    let value = row.get_ref(index).ok()?;
-                    table_trace.record_value(value);
-                    trace.record_value(value);
-                    hash.write_value_cancellable(value, cancelled)?;
-                }
-            }
-            table_trace.completed = true;
-        }
-    }
     trace.completed = true;
-    (rows > 0).then(|| (hash.finish(), rows))
+    (rows > 0).then(|| DbFingerprintAttempt::Complete((hash.finish(), rows)))
 }
 
-const MAX_V2_FINGERPRINT_ROWS: u64 = 500_000;
-const MAX_V2_FINGERPRINT_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_V2_FINGERPRINT_ROW_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_FINGERPRINT_ROWS: u64 = 500_000;
+const MAX_FINGERPRINT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_FINGERPRINT_ROW_BYTES: u64 = 8 * 1024 * 1024;
 pub(super) const MAX_V2_CLUSTER_SESSIONS: usize = 256;
 
 fn v2_cluster_ids(conn: &Connection, root_session_id: &str) -> Option<Vec<String>> {
@@ -1305,7 +1341,7 @@ fn database_identity(conn: &Connection) -> Option<String> {
 
 pub(crate) fn database_identity_at_path(path: &Path) -> Option<String> {
     let file = crate::discovery::source_fs::open(path).ok()?;
-    crate::discovery::SourceStat::from_open_std_file(&file)?.identity
+    crate::discovery::SourceStat::opencode_database_identity(&file)
 }
 
 fn verify_path_identity(path: &Path, expected_identity: &str) -> Option<()> {
@@ -1431,7 +1467,7 @@ fn db_session_v2_admission_revision(
             ),
         ].into_iter().map(|(table, predicate, columns, order, limit)| {
             let (selected, byte_length) =
-                bounded_v2_columns(conn, table, columns, MAX_V2_ADMISSION_BYTES as u64);
+                bounded_database_columns(conn, table, columns, MAX_V2_ADMISSION_BYTES as u64)?;
             let statement = conn.prepare(&format!(
                 "SELECT {selected}, {byte_length} FROM {table} WHERE {predicate} = ?1 ORDER BY {order} LIMIT {limit}"
             )).ok()?;
@@ -1493,7 +1529,7 @@ fn db_session_v2_fingerprint_cancellable_with_identity(
     root_session_id: &str,
     database_identity: &str,
     cancelled: &dyn Fn() -> bool,
-) -> Option<(u64, u64)> {
+) -> Option<DbFingerprintAttempt> {
     let ids = v2_cluster_ids(conn, root_session_id)?;
     let mut hash = DbFingerprintHash::new();
     hash_database_identity(&mut hash, database_identity);
@@ -1550,7 +1586,7 @@ fn db_session_v2_fingerprint_cancellable_with_identity(
             hash.write_bytes(column.as_bytes());
         }
         let (selected, byte_length) =
-            bounded_v2_columns(conn, table, columns, MAX_V2_FINGERPRINT_ROW_BYTES);
+            bounded_database_columns(conn, table, columns, MAX_FINGERPRINT_ROW_BYTES)?;
         let placeholders = sql_in_placeholders(ids.len());
         let sql = format!(
             "WITH cluster(id) AS (SELECT id FROM session_v2 WHERE id IN ({placeholders}))
@@ -1564,11 +1600,10 @@ fn db_session_v2_fingerprint_cancellable_with_identity(
                 return None;
             }
             rows_seen = rows_seen.saturating_add(1);
-            if rows_seen > MAX_V2_FINGERPRINT_ROWS {
-                return None;
-            }
-            if row.get::<_, u64>(columns.len()).ok()? > MAX_V2_FINGERPRINT_ROW_BYTES {
-                return None;
+            if rows_seen > MAX_FINGERPRINT_ROWS
+                || row.get::<_, u64>(columns.len()).ok()? > MAX_FINGERPRINT_ROW_BYTES
+            {
+                return Some(DbFingerprintAttempt::TooLarge);
             }
             let mut row_bytes = 0_u64;
             for index in 0..columns.len() {
@@ -1576,9 +1611,8 @@ fn db_session_v2_fingerprint_cancellable_with_identity(
                 let bytes = value_ref_bytes(value);
                 row_bytes = row_bytes.saturating_add(bytes);
                 bytes_seen = bytes_seen.saturating_add(bytes);
-                if row_bytes > MAX_V2_FINGERPRINT_ROW_BYTES || bytes_seen > MAX_V2_FINGERPRINT_BYTES
-                {
-                    return None;
+                if row_bytes > MAX_FINGERPRINT_ROW_BYTES || bytes_seen > MAX_FINGERPRINT_BYTES {
+                    return Some(DbFingerprintAttempt::TooLarge);
                 }
                 hash.write_value_cancellable(value, cancelled)?;
             }
@@ -1587,8 +1621,8 @@ fn db_session_v2_fingerprint_cancellable_with_identity(
                     hash_v2_fork_boundary_dependency(conn, row, &mut hash, cancelled)?;
                 rows_seen = rows_seen.saturating_add(dependency_rows);
                 bytes_seen = bytes_seen.saturating_add(dependency_bytes);
-                if rows_seen > MAX_V2_FINGERPRINT_ROWS || bytes_seen > MAX_V2_FINGERPRINT_BYTES {
-                    return None;
+                if rows_seen > MAX_FINGERPRINT_ROWS || bytes_seen > MAX_FINGERPRINT_BYTES {
+                    return Some(DbFingerprintAttempt::TooLarge);
                 }
             } else if has_parts
                 && row.get_ref(2).ok()?.as_str().ok() == Some("assistant")
@@ -1601,12 +1635,12 @@ fn db_session_v2_fingerprint_cancellable_with_identity(
                     row.get_ref(1).ok()?.as_str().ok()?,
                     row.get_ref(0).ok()?.as_str().ok()?,
                     cancelled,
-                    MAX_V2_FINGERPRINT_ROWS - rows_seen,
-                    MAX_V2_FINGERPRINT_BYTES - bytes_seen,
+                    MAX_FINGERPRINT_ROWS - rows_seen,
+                    MAX_FINGERPRINT_BYTES - bytes_seen,
                 )
                 .ok()?;
                 if parts.exhausted {
-                    return None;
+                    return Some(DbFingerprintAttempt::TooLarge);
                 }
                 rows_seen += parts.rows;
                 bytes_seen += parts.bytes;
@@ -1634,8 +1668,8 @@ fn db_session_v2_fingerprint_cancellable_with_identity(
                 conn,
                 id,
                 cancelled,
-                MAX_V2_FINGERPRINT_ROWS - rows_seen,
-                MAX_V2_FINGERPRINT_BYTES - bytes_seen,
+                MAX_FINGERPRINT_ROWS - rows_seen,
+                MAX_FINGERPRINT_BYTES - bytes_seen,
             )
             .ok()?;
             rows_seen += steps.rows;
@@ -1650,29 +1684,45 @@ fn db_session_v2_fingerprint_cancellable_with_identity(
                 hash.write_bytes(tier.as_bytes());
             }
             if steps.exhausted {
-                return None;
+                return Some(DbFingerprintAttempt::TooLarge);
             }
         }
     }
-    (rows_seen > 0).then(|| (hash.finish(), rows_seen))
+    (rows_seen > 0).then(|| DbFingerprintAttempt::Complete((hash.finish(), rows_seen)))
 }
 
-fn bounded_v2_columns(
+fn bounded_database_columns(
     conn: &Connection,
     table: &str,
     columns: &[&str],
     max_bytes: u64,
-) -> (String, String) {
+) -> Option<(String, String)> {
+    let present = crate::analysis::opencode_v2_schema::table_columns(conn, table).ok()?;
+    let (values, byte_length) = database_columns(&present, table, columns);
+    let selected = values
+        .into_iter()
+        .map(|value| format!("CASE WHEN ({byte_length}) <= {max_bytes} THEN {value} END"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some((selected, byte_length))
+}
+
+/// Preserve column positions across schema variants and count bytes before loading payloads.
+fn database_columns(
+    present: &std::collections::HashSet<String>,
+    table: &str,
+    columns: &[&str],
+) -> (Vec<String>, String) {
     let mut values = Vec::new();
     let mut sizes = Vec::new();
     for column in columns {
-        if !db_table_has_column(conn, table, column) {
+        if !present.contains(*column) {
             values.push("NULL".to_owned());
             continue;
         }
         let value = format!("{table}.{column}");
         let size = format!(
-            "CASE typeof({value}) WHEN 'null' THEN 0 WHEN 'integer' THEN 8 WHEN 'real' THEN 8 ELSE length(CAST({value} AS BLOB)) END"
+            "CASE typeof({value}) WHEN 'null' THEN 0 WHEN 'integer' THEN 8 WHEN 'real' THEN 8 ELSE octet_length({value}) END"
         );
         values.push(value);
         sizes.push(format!("({size})"));
@@ -1682,12 +1732,7 @@ fn bounded_v2_columns(
     } else {
         sizes.join(" + ")
     };
-    let selected = values
-        .into_iter()
-        .map(|value| format!("CASE WHEN ({byte_length}) <= {max_bytes} THEN {value} END"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    (selected, byte_length)
+    (values, byte_length)
 }
 
 fn hash_v2_fork_boundary_dependency(

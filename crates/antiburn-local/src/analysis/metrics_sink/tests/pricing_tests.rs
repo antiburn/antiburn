@@ -187,9 +187,10 @@ fn later_model_switches_keep_source_order_and_round_once_per_direction() {
 
 #[test]
 fn public_rate_cases() {
-    let vectors: Value = serde_json::from_str(include_str!(
-        "../../../../../../fixtures/pricing/rates.json"
-    ))
+    let vectors: Value = serde_json::from_str(include_str!(concat!(
+        env!("ANTIBURN_TEST_FIXTURES"),
+        "/pricing/rates.json"
+    )))
     .unwrap();
     for case in vectors["cases"].as_array().unwrap() {
         let mut request = event(
@@ -223,9 +224,10 @@ fn public_rate_cases() {
 
 #[test]
 fn mixed_models_split_only_missing_categories() {
-    let case: Value = serde_json::from_str(include_str!(
-        "../../../../../../fixtures/pricing/mixed-model.json"
-    ))
+    let case: Value = serde_json::from_str(include_str!(concat!(
+        env!("ANTIBURN_TEST_FIXTURES"),
+        "/pricing/mixed-model.json"
+    )))
     .unwrap();
     let mut metrics = SessionMetricsAccumulator::new("synthetic", "synthetic");
     let mut retained = TokenClasses::default();

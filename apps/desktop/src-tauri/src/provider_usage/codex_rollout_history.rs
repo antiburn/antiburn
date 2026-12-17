@@ -23,7 +23,7 @@
 //! multi-megabyte rollout is read in slices across many background ticks
 //! rather than all at once. [`import_rollout_batch`] is the per-pass entry
 //! point: it looks at up to [`MAX_CANDIDATES_PER_PASS`] rollout files, or
-//! stops early once [`MAX_PASS_DURATION`] has elapsed.
+//! stops after the first candidate that reaches [`MAX_PASS_DURATION`].
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -55,8 +55,7 @@ const MAX_BATCH_BYTES: usize = 256 * 1024;
 /// Rollout files one call to [`import_rollout_batch`] may open.
 const MAX_CANDIDATES_PER_PASS: usize = 8;
 
-/// How long one call to [`import_rollout_batch`] may run before it stops
-/// early and asks to be resumed on the next tick.
+/// Soft time limit. A slow candidate query must not prevent the first read.
 const MAX_PASS_DURATION: Duration = Duration::from_millis(500);
 
 /// A bounded read of complete rollout records, and the offset it is safe to
@@ -138,6 +137,14 @@ struct SourceFingerprint {
 /// cutoff is never imported, since a later retention pass would only delete
 /// it again. The forever setting has no cutoff, so every reading imports.
 pub(crate) fn import_rollout_batch(store: &Store, now_epoch: i64) -> Result<RolloutImportBatch> {
+    import_with_budget(store, now_epoch, MAX_PASS_DURATION)
+}
+
+fn import_with_budget(
+    store: &Store,
+    now_epoch: i64,
+    budget: Duration,
+) -> Result<RolloutImportBatch> {
     let started = Instant::now();
     let mut result = RolloutImportBatch::default();
     let cutoff = store
@@ -147,10 +154,14 @@ pub(crate) fn import_rollout_batch(store: &Store, now_epoch: i64) -> Result<Roll
     let candidates =
         store.provider_usage_rollout_candidates(cutoff, now_epoch, MAX_CANDIDATES_PER_PASS + 1)?;
     let has_more_ready = has_more_ready(&candidates);
-    for candidate in candidates.iter().take(MAX_CANDIDATES_PER_PASS) {
-        if started.elapsed() >= MAX_PASS_DURATION {
-            result.pending = true;
-            result.continue_soon = true;
+    for (index, candidate) in candidates.iter().take(MAX_CANDIDATES_PER_PASS).enumerate() {
+        if index > 0 && started.elapsed() >= budget {
+            // Completed checkpoints rotate on the regular tick. Only unfinished
+            // work needs a fast retry, even when the query uses the full budget.
+            if !candidate.complete {
+                result.pending = true;
+                result.continue_soon = true;
+            }
             break;
         }
         let path = Path::new(&candidate.source_label);
@@ -195,11 +206,16 @@ pub(crate) fn import_rollout_batch(store: &Store, now_epoch: i64) -> Result<Roll
             .filter(|reading| reading.observed_at.unix_timestamp() >= cutoff)
             .map(|reading| reading.snapshot(&candidate.account_key))
             .collect::<Vec<_>>();
-        store.record_provider_usage_snapshots(&snapshots)?;
-        result.imported_observations += snapshots
-            .iter()
-            .map(|snapshot| snapshot.windows.len())
-            .sum::<usize>();
+        if !snapshots.is_empty()
+            && !store
+                .record_provider_usage_snapshots(&snapshots)?
+                .is_empty()
+        {
+            result.imported_observations += snapshots
+                .iter()
+                .map(|snapshot| snapshot.windows.len())
+                .sum::<usize>();
+        }
 
         let checkpoint = RolloutCheckpoint {
             cursor_bytes: batch.next_offset,

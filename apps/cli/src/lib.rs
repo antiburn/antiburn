@@ -6,6 +6,7 @@ mod config;
 mod delivery;
 mod document;
 mod logging;
+mod read_json;
 pub mod search;
 mod sessions;
 mod terminal;
@@ -154,10 +155,10 @@ async fn run_command(
                 delivery_protocols: ["delivery-v1"],
             }));
         }
-        Command::Search(args) => {
+        Command::Search(mut args) => {
             let profile = load_config(config.as_deref(), debug_terminal).await?;
             let limit = args.limit.unwrap_or(profile.search_limit);
-            let response = sessions::search(&args, limit, profile).await?;
+            let response = sessions::search(&mut args, limit, profile).await?;
             return Ok(Response::Sessions(sessions::SessionOutput::from_search(
                 args,
                 response,
@@ -210,30 +211,23 @@ async fn run_command(
                 if args.workspace.is_some() {
                     return Err(CliError::usage("--workspace requires --source cloud"));
                 }
-                if args.matched_revision.is_some() {
-                    return Err(CliError::usage(
-                        "--matched-revision requires --source cloud",
-                    ));
+                if args.revision.is_some() {
+                    return Err(CliError::usage("--revision requires --source cloud"));
                 }
-                if args.message_view.is_some() {
-                    return Err(CliError::usage("--message-view requires --source cloud"));
-                }
-                if args.evidence.is_evidence() || args.evidence.full {
-                    return Err(CliError::usage(
-                        "document view options require --source cloud",
-                    ));
+                if args.evidence.evidence {
+                    return Err(CliError::usage("--evidence requires --source cloud"));
                 }
             }
             validate_id(&args.session_id).map_err(CliError::usage)?;
             let profile = load_config(config.as_deref(), debug_terminal).await?;
             #[cfg(feature = "cloud")]
-            if args.evidence.is_evidence() {
+            if matches!(args.source, cli::GetSource::Cloud) {
                 return cloud::evidence::get(args, &profile)
                     .await
                     .map(Response::CloudOutput)
                     .map_err(CliError::runtime);
             }
-            return sessions::get(args, profile)
+            return sessions::get_local(args, profile)
                 .await
                 .map(Response::Sessions)
                 .map_err(CliError::runtime);

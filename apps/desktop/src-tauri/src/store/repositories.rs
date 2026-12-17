@@ -206,7 +206,7 @@ impl Store {
     ) -> Result<Vec<(String, u32, bool)>> {
         let connection = self.lock();
         let mut statement = connection.prepare(
-            "SELECT cwd, project_root, COUNT(*), 1 FROM session
+            "SELECT cwd, project_root, COUNT(*), 1 FROM current_session
               WHERE environment_key = 'native' AND cwd <> ''
                 AND length(CAST(cwd AS BLOB)) <= 4096
                 AND NOT EXISTS (SELECT 1 FROM excluded_session_folder WHERE path = cwd)

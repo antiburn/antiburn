@@ -920,10 +920,9 @@ denominator. This supports decisions about factor-learning accuracy and the
 shared-meter model without sending dollar amounts, exact percentages, or
 account identifiers.
 
-The existing background factor-learning pass (`usage_alerts.rs`'s scheduled
-pass and `provider_usage/live/mod.rs`'s live pass) owns the trigger, the same
-pass that reports `antiburn.limit_factor_observed`. It also names
-every `(provider, account, lane)` pair it touched. For each touched pair, the
+The background factor-learning pass checks each `(provider, account, lane)`
+it touched. If no learning is due, the scheduled usage check in `usage_alerts.rs`
+checks recent lanes for resets without a new reading. For each lane, the
 event boundary looks for windows that closed within the last 14 days, carry
 an observed `period_id` (never a cadence-extrapolated or turn-gap-inferred
 one), and have no durable `quota_window_reported` marker yet. This records a

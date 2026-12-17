@@ -502,7 +502,7 @@ impl Store {
         let captured_revisions = super::revision_sql::captured_evidence_revisions("e");
         transaction.query_row(
         &format!("SELECT EXISTS (
-            SELECT 1 FROM session s JOIN session_evidence e USING (environment_key, agent, session_id)
+            SELECT 1 FROM current_session s JOIN session_evidence e USING (environment_key, agent, session_id)
               WHERE s.environment_key = :environment_key AND s.agent = :agent AND s.session_id = :session_id
                  AND s.source_generation = :source_generation AND e.published_fence = :published_fence
                  AND s.source_fingerprint IS :source_fingerprint AND e.processed_fingerprint IS :processed_fingerprint
@@ -1050,6 +1050,8 @@ impl Store {
     /// enabled agents. The insights worker logs this once when its backlog
     /// starts, as the size of the queue it is about to drain.
     pub fn pending_evidence_count(&self, agents: &[&str]) -> Result<usize> {
+        use super::NOT_PARKED_SQL;
+
         if agents.is_empty() {
             return Ok(0);
         }
@@ -1062,7 +1064,9 @@ impl Store {
         let count: i64 = connection.query_row(
             &format!(
                 "SELECT COUNT(*) FROM session_evidence
-                  WHERE status = 'pending' AND agent IN ({agent_placeholders})"
+                   JOIN current_session AS session USING (environment_key, agent, session_id)
+                  WHERE status = 'pending' AND agent IN ({agent_placeholders})
+                    AND {NOT_PARKED_SQL}"
             ),
             rusqlite::params_from_iter(agent_values.iter()),
             |row| row.get(0),

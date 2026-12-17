@@ -537,34 +537,40 @@ for (const input of ["pointer", "keyboard"] as const) {
   }) => {
     await page.setViewportSize({ width: 850, height: 640 })
     await page.goto(
-      `/tests/visual/?surface=main&state=populated&onboarding=complete&${input === "pointer" ? "theme=dark&claudeModInstalled=true" : "theme=light&promoAge=0"}`,
+      `/tests/visual/?surface=main&state=populated&onboarding=complete&${input === "pointer" ? "theme=dark&claudeModInstalled=true" : "theme=light&promoAge=0&usage=off"}`,
     )
+    const navigation = page.getByRole("tablist", { name: "Main sections" })
     const launcher = page.getByRole("button", { name: "Claude Mod, new", exact: true })
     const hide = page.getByRole("button", { name: "Hide Claude Mod promotion", exact: true })
+    const usage = page.locator(".sidebar-usage-limits")
+    const usageControl = usage.getByRole("button", {
+      name: input === "pointer" ? /^Codex/ : "Pin usage limits",
+    })
     const settings = page.getByRole("button", { name: "Settings", exact: true })
     await expect(launcher).toBeVisible()
+    await expect(usageControl).toBeVisible()
     await expect(hide).toHaveCSS("opacity", "0")
+    const [navigationBox, launcherBox, target, usageBox, settingsBox] = await Promise.all(
+      [navigation, launcher, hide, usage, settings].map((locator) => locator.boundingBox()),
+    )
+    expect(launcherBox!.y + launcherBox!.height).toBeLessThanOrEqual(usageBox!.y)
+    expect(usageBox!.y + usageBox!.height).toBeLessThan(settingsBox!.y)
+    expect(target).toMatchObject({ width: 40, height: 40 })
+    expect(target!.y + 0.1).toBeGreaterThanOrEqual(navigationBox!.y + navigationBox!.height)
+    expect(target!.y + target!.height).toBeLessThanOrEqual(usageBox!.y)
     if (input === "pointer") {
-      const original = await launcher.boundingBox()
       await launcher.hover()
       await expect(hide).toHaveCSS("opacity", "1")
       await hide.hover()
       await expect(hide).toHaveCSS("opacity", "1")
-      expect(await launcher.boundingBox()).toEqual(original)
-      const target = await hide.boundingBox()
-      expect(target).toMatchObject({ width: 40, height: 40 })
+      expect(await launcher.boundingBox()).toEqual(launcherBox)
       const centerX = target!.x + target!.width / 2
-      expect(target!.y + 1).toBeLessThan(original!.y)
+      expect(target!.y + 1).toBeLessThan(launcherBox!.y)
       await settings.hover()
       await expect(hide).toHaveCSS("opacity", "0")
       await page.mouse.move(centerX, target!.y + 1)
       await expect(hide).toHaveCSS("opacity", "1")
       const glyph = await hide.locator("svg").boundingBox()
-      const usage = await page
-        .locator(".sidebar-usage-limits [data-usage-limits-trigger]")
-        .first()
-        .boundingBox()
-      expect(target!.y + 0.1).toBeGreaterThanOrEqual(usage!.y + usage!.height)
       const headerCenters = await launcher
         .locator(
           ".promotion-launcher-header > span:not(:first-child), .promotion-launcher-header img:visible",
@@ -613,17 +619,25 @@ for (const input of ["pointer", "keyboard"] as const) {
       expect(copyHits).not.toContain(false)
       await page.mouse.click(centerX, target!.y + target!.height / 2)
     } else {
-      await launcher.focus()
-      await page.keyboard.press(
-        browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab",
-      )
+      const tab = browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab"
+      await navigation.getByRole("tab", { selected: true }).focus()
+      await page.keyboard.press(tab)
+      await expect(launcher).toBeFocused()
+      await page.keyboard.press(tab)
       await expect(hide).toBeFocused()
       await expect(hide).toHaveCSS("opacity", "1")
+      await page.keyboard.press(tab)
+      await expect(usageControl).toBeFocused()
+      await page.keyboard.press(tab)
+      await expect(settings).toBeFocused()
+      await hide.focus()
       await page.keyboard.press("Enter")
       await expect(settings).toBeFocused()
     }
     await expect(launcher).toHaveCount(0)
     await expect(page.locator(".promotion-panel")).toHaveCount(0)
+    expect(await usage.boundingBox()).toEqual(usageBox)
+    expect(await settings.boundingBox()).toEqual(settingsBox)
     await page.goto("/tests/visual/?surface=main&state=populated&onboarding=complete")
     await expect(settings).toBeVisible()
     await expect(launcher).toHaveCount(0)

@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::burn_checks::VISIBLE_CANDIDATE_SQL;
 
 #[derive(Debug)]
 struct RecoveryActivationMissing;
@@ -87,11 +88,12 @@ impl StoreCheckStore {
         loop {
             let connection = self.store.lock();
             let mut statement = connection.prepare(
-                "SELECT c.candidate_id, c.state, c.prior_status, c.claim_fence,
+                &format!("SELECT c.candidate_id, c.state, c.prior_status, c.claim_fence,
                     c.check_id, c.generation
                 FROM burn_check_candidate c JOIN burn_check_activation a USING(check_id, activation_scope_key)
                 WHERE c.activation_scope_key = ?1 AND c.candidate_id > ?2 AND c.state IN ('pending', 'answered')
-                  AND c.generation = a.generation AND a.enabled = 1 ORDER BY c.candidate_id LIMIT ?3",
+                  AND c.generation = a.generation AND a.enabled = 1 AND {VISIBLE_CANDIDATE_SQL}
+                ORDER BY c.candidate_id LIMIT ?3"),
             )?;
             let rows = statement
                 .query_map(
@@ -145,12 +147,14 @@ impl StoreCheckStore {
         // Keep saved inputs, decision progress, and rejection in one transaction.
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM burn_check_candidate c
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM burn_check_candidate c
              JOIN burn_check_activation a USING(check_id, activation_scope_key)
              WHERE c.candidate_id = ?1 AND c.activation_scope_key = ?2
                AND c.state = ?3 AND c.claim_fence = ?4 AND c.prior_status IS ?5
                AND c.check_id = ?6 AND c.generation = ?7
-               AND c.generation = a.generation AND a.enabled = 1)",
+               AND c.generation = a.generation AND a.enabled = 1 AND {VISIBLE_CANDIDATE_SQL})"
+            ),
             params![
                 row.id,
                 self.activation_scope_key,

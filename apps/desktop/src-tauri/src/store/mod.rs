@@ -74,6 +74,14 @@ pub enum SessionCommitOutcome {
 }
 mod source_fingerprint;
 pub(crate) use source_fingerprint::PendingSourceFingerprint;
+
+/// A new source revision must clear the size limit before evidence can run.
+pub(crate) const FINGERPRINT_SIZE_LIMIT_ERROR: &str = "source-unreadable:fingerprint-size-limit";
+
+// A stale evidence request can clear last_error without changing the parked fingerprint.
+const NOT_PARKED_SQL: &str = "(session.strict_fingerprint_pending = 0
+    OR session.fingerprint_next_attempt_at_epoch IS NOT 9223372036854775807)";
+
 mod settings;
 mod usage_accounting;
 pub use usage_accounting::BurnCheckUsageSummary;
@@ -144,11 +152,21 @@ pub struct EvidenceBacklogCounts {
 
 /// Replay inputs from one publication, read under one connection lock.
 pub(crate) struct PublishedReplay {
+    pub version: ReplayVersion,
     pub rows: Vec<TurnRow>,
     pub record: AnalysisRecord,
     pub relations: Vec<RelationRecord>,
     pub stale: bool,
     pub refresh_failed: bool,
+}
+
+/// Changes to the published rows, session identity or prices invalidate replay.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ReplayVersion {
+    incarnation: i64,
+    fence: i64,
+    pricing: u64,
+    epoch: u64,
 }
 
 /// Internal-scalar key holding the protected directories the last pass declined
@@ -356,6 +374,7 @@ pub fn open_read_only(data_dir: &Path, busy_timeout: Duration) -> Result<Connect
 /// without threading `Store` state through every call site as `Arc<Store>`.
 #[derive(Clone)]
 pub struct Store {
+    pub(crate) replay_cache: Arc<crate::analysis::ReplayCache>,
     connection: Arc<Mutex<Connection>>,
     onboarding: Arc<Mutex<onboarding::Progress>>,
     onboarding_writable: bool,
@@ -388,6 +407,9 @@ fn recent_sessions_sql(origin_filter: &str, exclusion_filter: &str, continuation
     format!(
         "{SESSION_SELECT_SQL}
           WHERE COALESCE(updated_at_epoch, 0) >= :since_epoch{origin_filter}{exclusion_filter}{continuation}
+            AND (s.environment_key <> 'native' OR s.agent <> 'opencode' OR NOT EXISTS (
+                SELECT 1 FROM opencode_database_alias a
+                 WHERE a.session_id = s.session_id AND a.session_id <> a.canonical_id))
           ORDER BY COALESCE(updated_at_epoch, 0) DESC, session_id DESC, environment_key DESC, agent DESC
           LIMIT :limit"
     )
@@ -399,7 +421,7 @@ fn recent_sessions_sql(origin_filter: &str, exclusion_filter: &str, continuation
 const SESSIONS_ACTIVE_PAGE_FIRST_SQL: &str =
     "SELECT environment_key, agent, session_id, incarnation,
             COALESCE(updated_at_epoch, 0)
-       FROM session
+       FROM current_session
       WHERE COALESCE(updated_at_epoch, 0) >= ?1
       ORDER BY COALESCE(updated_at_epoch, 0) DESC, session_id DESC,
                environment_key DESC, agent DESC
@@ -418,7 +440,7 @@ const SESSIONS_ACTIVE_PAGE_FIRST_SQL: &str =
 const SESSIONS_ACTIVE_PAGE_NEXT_SQL: &str =
     "SELECT environment_key, agent, session_id, incarnation,
             COALESCE(updated_at_epoch, 0)
-       FROM session
+       FROM current_session
       WHERE COALESCE(updated_at_epoch, 0) >= ?1
         AND COALESCE(updated_at_epoch, 0) <= ?3
         AND (COALESCE(updated_at_epoch, 0) < ?3
@@ -626,6 +648,7 @@ impl Store {
     pub fn open_reader(&self, busy_timeout: Duration) -> Result<Store> {
         let connection = open_read_only(&self.state_dir, busy_timeout)?;
         Ok(Store {
+            replay_cache: Arc::clone(&self.replay_cache),
             connection: Arc::new(Mutex::new(connection)),
             onboarding: Arc::clone(&self.onboarding),
             onboarding_writable: false,
@@ -654,6 +677,7 @@ impl Store {
         connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
         let store = Store {
+            replay_cache: Arc::default(),
             onboarding: Arc::new(Mutex::new(onboarding::Progress::default())),
             onboarding_writable: true,
             connection: Arc::new(Mutex::new(connection)),
@@ -667,6 +691,10 @@ impl Store {
             state_dir,
         };
         store.migrate()?;
+        #[cfg(any(target_os = "macos", test))]
+        store
+            .lock()
+            .execute_batch(include_str!("selected_source/retention.sql"))?;
         store.load_onboarding_progress()?;
         store.lock().execute(
             "WITH legacy AS (
@@ -828,7 +856,7 @@ impl Store {
     pub fn session_count(&self) -> Result<u32> {
         let connection = self.lock();
         let count: i64 =
-            connection.query_row("SELECT COUNT(*) FROM session", [], |row| row.get(0))?;
+            connection.query_row("SELECT COUNT(*) FROM current_session", [], |row| row.get(0))?;
         Ok(count.max(0) as u32)
     }
 
@@ -1657,7 +1685,7 @@ impl Store {
     ) -> Result<u64> {
         let excluded = serde_json::to_string(excluded_agents.slugs())?;
         Ok(self.lock().query_row(
-            "SELECT COUNT(*) FROM session
+            "SELECT COUNT(*) FROM current_session
              WHERE COALESCE(updated_at_epoch, 0) BETWEEN ?1 AND ?2
                AND agent NOT IN (SELECT value FROM json_each(?3))",
             params![since_epoch, through_epoch, excluded],
@@ -1674,6 +1702,18 @@ impl Store {
     ) -> Result<()> {
         let connection = self.lock();
         connection.execute_batch(include_str!("activity_changes.sql"))?;
+        connection.execute_batch(
+            "CREATE TEMP TRIGGER IF NOT EXISTS activity_opencode_alias
+               AFTER INSERT ON main.opencode_database_alias
+               WHEN NEW.session_id <> NEW.canonical_id
+             BEGIN
+               UPDATE activity_stream_changes SET newest_epoch = max(newest_epoch, coalesce((
+                 SELECT updated_at_epoch FROM main.session
+                  WHERE environment_key = 'native' AND agent = 'opencode'
+                    AND session_id = NEW.session_id), 0))
+                WHERE 'opencode' NOT IN (SELECT value FROM json_each(excluded));
+             END;",
+        )?;
         connection.execute(
             "INSERT OR REPLACE INTO activity_stream_changes VALUES (?1, ?2, -1)",
             params![staged, serde_json::to_string(excluded.slugs())?],
@@ -1739,7 +1779,7 @@ impl Store {
     ) -> Result<bool> {
         let connection = self.lock();
         let mut statement = connection.prepare(
-            "SELECT DISTINCT agent FROM session
+            "SELECT DISTINCT agent FROM current_session
              WHERE COALESCE(updated_at_epoch, 0) BETWEEN ?1 AND ?2 AND incarnation > ?3",
         )?;
         let mut rows = statement.query(params![oldest_epoch, newest_epoch, after_sequence])?;
@@ -1919,7 +1959,7 @@ impl Store {
             "SELECT COALESCE(e.status IN ('failed', 'unsupported')
                              OR ({current_ready}), 0),
                     CASE WHEN {current_ready} THEN e.evidence_json END
-               FROM session s
+               FROM current_session s
                LEFT JOIN session_evidence e
                  ON e.environment_key = s.environment_key
                 AND e.agent = s.agent
@@ -2048,7 +2088,7 @@ impl Store {
         let connection = self.lock();
         let mut statement = connection.prepare(
             "SELECT session_id
-               FROM session
+               FROM current_session
               WHERE environment_key = 'native' AND agent = ?1
               ORDER BY session_id",
         )?;
@@ -2198,6 +2238,7 @@ impl Store {
         let mut statement = connection.prepare_cached(
             "SELECT EXISTS (
                 SELECT 1 FROM session_evidence
+                JOIN current_session USING (environment_key, agent, session_id)
                 WHERE agent = ?1 AND environment_key NOT GLOB 'ssh:?*'
                   AND ((status IN ('pending', 'processing') AND last_error = ?2)
                     OR (status = 'failed' AND last_error = ?3))
@@ -2232,6 +2273,7 @@ impl Store {
         let mut statement = connection.prepare_cached(
             "SELECT last_error = ?4
              FROM session_evidence
+             JOIN current_session USING (environment_key, agent, session_id)
              WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
                AND ((status IN ('pending', 'processing') AND last_error = ?4)
                  OR (status = 'failed' AND last_error = ?5))",
@@ -2294,6 +2336,7 @@ impl Store {
             let mut statement = connection.prepare(&format!(
                 "SELECT environment_key, agent, session_id
                    FROM session_evidence
+                   JOIN current_session USING (environment_key, agent, session_id)
                   WHERE status = 'failed' AND last_error = ?1 AND ({predicates})"
             ))?;
             let rows = statement.query_map(params_from_iter(values.iter()), |row| {
@@ -2382,33 +2425,6 @@ impl Store {
             .collect()
     }
 
-    /// Count the evidence backlog for one environment.
-    ///
-    /// The counts feed the Insights pane's processing status. They are
-    /// scoped to one environment key so they describe the same population
-    /// as the report for that scope.
-    pub fn evidence_backlog_counts(&self, environment_key: &str) -> Result<EvidenceBacklogCounts> {
-        let connection = self.lock();
-        let mut statement = connection.prepare(
-            "SELECT status, COUNT(*)
-               FROM session_evidence
-              WHERE environment_key = ?1 AND status IN ('pending', 'processing')
-              GROUP BY status",
-        )?;
-        let mut rows = statement.query(params![environment_key])?;
-        let mut counts = EvidenceBacklogCounts::default();
-        while let Some(row) = rows.next()? {
-            let status: String = row.get(0)?;
-            let count = u64::try_from(row.get::<_, i64>(1)?)?;
-            match status.as_str() {
-                "pending" => counts.pending = count,
-                "processing" => counts.processing = count,
-                _ => {}
-            }
-        }
-        Ok(counts)
-    }
-
     /// Enroll missing evidence rows and requeue stale transcript projections.
     pub fn reconcile_evidence_revisions(
         &self,
@@ -2433,8 +2449,9 @@ impl Store {
         let enroll_sql = format!(
             "INSERT INTO session_evidence (environment_key, agent, session_id)
                  SELECT session.environment_key, session.agent, session.session_id
-                   FROM session
+                   FROM current_session AS session
                   WHERE session.agent IN ({agent_placeholders})
+                    AND {NOT_PARKED_SQL}
                     AND NOT EXISTS (
                         SELECT 1 FROM session_evidence
                          WHERE session_evidence.environment_key = session.environment_key
@@ -2469,10 +2486,11 @@ impl Store {
                     OR evidence.retry_count <> 0
                 )
                 AND EXISTS (
-                    SELECT 1 FROM session
+                    SELECT 1 FROM current_session AS session
                      WHERE session.environment_key = evidence.environment_key
                        AND session.agent = evidence.agent
                        AND session.session_id = evidence.session_id
+                       AND {NOT_PARKED_SQL}
                        AND (
                              evidence.analyzed_generation IS NOT session.source_generation
                             OR (evidence.status NOT IN ('failed', 'unsupported')
@@ -2577,6 +2595,8 @@ impl Store {
         tx.execute("DELETE FROM opencode_v2_capture", [])?;
         tx.execute("DELETE FROM opencode_v2_selection", [])?;
         tx.execute("DELETE FROM opencode_legacy_database_key", [])?;
+        tx.execute("DELETE FROM opencode_database_alias", [])?;
+        tx.execute("DELETE FROM opencode_retained_identity", [])?;
         // Clear bindings even when this build cannot create Cloud tables.
         let has_cloud_bindings: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema
@@ -2601,6 +2621,7 @@ impl Store {
         reconcile_project_deferrals(&tx)?;
         tx.commit()?;
         self.destructive_write_epoch.fetch_add(1, Ordering::Release);
+        self.replay_cache.clear();
         let mut state = self
             .session_write_state
             .lock()
@@ -2630,6 +2651,7 @@ impl Store {
         tx.commit()?;
         self.bump_session_key_fence(key);
         self.destructive_write_epoch.fetch_add(1, Ordering::Release);
+        self.replay_cache.clear();
         Ok(removed.map(|incarnation| (incarnation, revision_of(&connection))))
     }
 
@@ -2856,7 +2878,7 @@ impl Store {
                 AND evidence.agent = ?2 AND evidence.session_id = ?3
                 AND evidence.status = 'processing' AND evidence.claim_fence = ?13
                 AND EXISTS (
-                    SELECT 1 FROM session
+                    SELECT 1 FROM current_session AS session
                      WHERE session.environment_key = evidence.environment_key
                        AND session.agent = evidence.agent
                         AND session.session_id = evidence.session_id
@@ -3042,23 +3064,44 @@ impl Store {
         Ok(true)
     }
 
-    pub(crate) fn request_drilldown_evidence(&self, key: &SessionKey) -> Result<()> {
+    /// Return false when the source exceeds the size limit, even if another
+    /// request has cleared the evidence error since the last hash attempt.
+    pub(crate) fn request_drilldown_evidence(&self, key: &SessionKey) -> Result<bool> {
         let connection = self.lock();
-        connection.execute(
-            "INSERT INTO session_evidence (environment_key, agent, session_id)
-             VALUES (?1, ?2, ?3)
+        let queued = connection.execute(
+            &format!("INSERT INTO session_evidence (environment_key, agent, session_id)
+             SELECT environment_key, agent, session_id FROM current_session AS session
+              WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3 AND {NOT_PARKED_SQL}
              ON CONFLICT(environment_key, agent, session_id) DO UPDATE SET
                  status = 'pending', last_error = NULL, next_attempt_at_epoch = NULL, retry_count = 0
              WHERE status NOT IN ('pending', 'processing')
-               AND last_error IS NOT ?4",
+               AND last_error IS NOT ?4 AND last_error IS NOT ?5"),
             params![
                 key.environment_key,
                 key.agent,
                 key.session_id,
                 crate::insights_worker::EVIDENCE_ERROR_SOURCE_MISSING,
+                FINGERPRINT_SIZE_LIMIT_ERROR,
             ],
         )?;
-        Ok(())
+        if queued != 0 {
+            return Ok(true);
+        }
+        Ok(!connection.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM current_session AS session
+                LEFT JOIN session_evidence e USING (environment_key, agent, session_id)
+                WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+                  AND (NOT {NOT_PARKED_SQL} OR e.last_error = ?4))"
+            ),
+            params![
+                key.environment_key,
+                key.agent,
+                key.session_id,
+                FINGERPRINT_SIZE_LIMIT_ERROR
+            ],
+            |row| row.get::<_, bool>(0),
+        )?)
     }
 
     #[cfg(test)]
@@ -3172,10 +3215,21 @@ impl Store {
         published_turn_rows_in(&connection, key)
     }
 
-    /// Reads rows, analysis, and relations without mixing concurrent publications.
+    /// Read all replay inputs from one snapshot, including on a separate WAL reader.
     pub(crate) fn published_replay(&self, key: &SessionKey) -> Result<Option<PublishedReplay>> {
+        self.read_replay(key, |_| false)
+    }
+
+    /// Skip the turn query only when the caller already has a matching replay.
+    /// The predicate runs under the connection lock and must not call the store.
+    pub(crate) fn read_replay(
+        &self,
+        key: &SessionKey,
+        reuse: impl FnOnce(&PublishedReplay) -> bool,
+    ) -> Result<Option<PublishedReplay>> {
         let connection = self.lock();
-        let Some(rows) = published_turn_rows_in(&connection, key)? else {
+        let connection = connection.unchecked_transaction()?;
+        let Some(fence) = read_published_fence(&connection, key)? else {
             return Ok(None);
         };
         let Some(record) = analysis_in(&connection, key)? else {
@@ -3185,11 +3239,11 @@ impl Store {
         // published analysis. Check the same revision set as reconciliation.
         let current_analysis = revision_sql::current_analysis("a", "s");
         let revisions = crate::analysis::projection_revisions();
-        let (stale, failed, cursor) = connection.query_row(
+        let (stale, failed, cursor, incarnation) = connection.query_row(
             &format!(
                 "SELECT e.status IN ('pending', 'processing')
                     OR s.strict_fingerprint_pending = 1 OR NOT ({current_analysis}),
-                    e.status = 'failed', s.activity_cursor
+                    e.status = 'failed', s.activity_cursor, s.incarnation
                FROM session s JOIN session_evidence e USING (environment_key, agent, session_id)
                JOIN session_analysis a USING (environment_key, agent, session_id)
               WHERE s.environment_key = :environment AND s.agent = :agent AND s.session_id = :id"
@@ -3202,7 +3256,14 @@ impl Store {
                 ":analyzer_revision": revisions.analyzer_revision,
                 ":metrics_schema_revision": revisions.metrics_schema_revision,
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get(3)?,
+                ))
+            },
         )?;
         let mut relations = relations_in(&connection, key)?;
         if key.environment_key == "native" && key.agent == "opencode" {
@@ -3210,24 +3271,55 @@ impl Store {
                 &cursor,
                 key.provider_session_id(),
             );
-            // A legacy parent may have a scoped child. Match the admitted
-            // database before using any scoped ID as a provider row key.
-            relations.retain(|relation| {
+            // A parent and its child can use different generations of keys.
+            // Check both raw and scoped child IDs against the parent's database.
+            let mut matched = Vec::with_capacity(relations.len());
+            for relation in relations {
                 let id = key.provider_id_for(&relation.related_id);
-                relation.kind != RelationKind::Subagent
-                    || id == relation.related_id
-                    || binding.as_ref().is_some_and(|binding| {
-                        binding.session_key(id).session_id == relation.related_id
-                    })
-            });
+                if relation.kind == RelationKind::Subagent {
+                    let Some(binding) = binding.as_ref() else {
+                        if id == relation.related_id
+                            && key.provider_session_id() == key.session_id
+                            && !cursor.starts_with(selected_source::OPENCODE_DATABASE_CURSOR_PREFIX)
+                        {
+                            matched.push(relation);
+                        }
+                        continue;
+                    };
+                    let canonical = selected_source::opencode_database_session_key_in(
+                        &connection,
+                        binding,
+                        id,
+                    )?;
+                    if canonical.session_id != relation.related_id {
+                        continue;
+                    }
+                }
+                matched.push(relation);
+            }
+            relations = matched;
         }
-        Ok(Some(PublishedReplay {
-            rows,
+        let mut replay = PublishedReplay {
+            version: ReplayVersion {
+                incarnation,
+                fence,
+                pricing: antiburn_local::analysis::pricing_generation(),
+                epoch: self.destructive_write_epoch.load(Ordering::Acquire),
+            },
+            rows: Vec::new(),
             record,
             relations,
             stale,
             refresh_failed: stale && failed,
-        }))
+        };
+        if !reuse(&replay) {
+            replay.rows = query_turn_rows(
+                &connection,
+                &turn_session_key(key),
+                &FenceScope::single(fence),
+            )?;
+        }
+        Ok(Some(replay))
     }
 
     /// Reads bounded private content from a publication that matches the
@@ -3521,7 +3613,7 @@ impl Store {
                            AND spa.agent = s.agent
                            AND spa.session_id = s.session_id
                     ), '[]')
-               FROM session s
+               FROM current_session s
                LEFT JOIN session_analysis a
                  ON a.environment_key = s.environment_key
                 AND a.agent = s.agent
@@ -3609,7 +3701,7 @@ impl Store {
                 provenance, confidence, first_seen_at
              )
              SELECT environment_key, agent, session_id, ?2, ?3, ?7, 'direct', ?4
-              FROM session
+              FROM current_session AS session
               WHERE agent = ?1
                 AND environment_key NOT LIKE 'ssh:%'
                 AND unixepoch(first_seen_at) >= ?5
@@ -3895,75 +3987,6 @@ fn published_turn_rows_in(
         &turn_session_key(key),
         &FenceScope::single(published_fence),
     )?))
-}
-
-fn analysis_in(connection: &Connection, key: &SessionKey) -> Result<Option<AnalysisRecord>> {
-    let mut statement = connection.prepare(
-        "SELECT environment_key, agent, session_id, model_breakdown_json,
-                pricing_breakdown_json,
-                inclusive_models_json, initial_context_json, source_summaries_json,
-                provider_hints_json,
-                source_fingerprint, pricing_generation, analyzed_generation,
-                parser_revision, analyzer_revision, metrics_schema_revision
-           FROM session_analysis
-          WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3",
-    )?;
-    Ok(statement
-        .query_row(
-            params![key.environment_key, key.agent, key.session_id],
-            |row| {
-                Ok(AnalysisRecord {
-                    key: SessionKey::new(
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ),
-                    model_breakdown_json: row.get(3)?,
-                    pricing_breakdown_json: row.get(4)?,
-                    inclusive_models_json: row.get(5)?,
-                    initial_context_json: row.get(6)?,
-                    source_summaries_json: row.get(7)?,
-                    provider_hints_json: row.get(8)?,
-                    source_fingerprint: row.get(9)?,
-                    pricing_generation: row.get(10)?,
-                    analyzed_generation: row.get(11)?,
-                    parser_revision: row.get(12)?,
-                    analyzer_revision: row.get(13)?,
-                    metrics_schema_revision: row.get(14)?,
-                })
-            },
-        )
-        .optional()?)
-}
-
-fn relations_in(connection: &Connection, key: &SessionKey) -> Result<Vec<RelationRecord>> {
-    let mut statement = connection.prepare(
-        "SELECT kind, related_id, label FROM session_relation
-          WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
-          ORDER BY kind, related_id",
-    )?;
-    let rows = statement.query_map(
-        params![key.environment_key, key.agent, key.session_id],
-        |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        },
-    )?;
-    let mut relations = Vec::new();
-    for row in rows {
-        let (kind, related_id, label) = row?;
-        if let Some(kind) = RelationKind::parse(&kind) {
-            relations.push(RelationRecord {
-                kind,
-                related_id,
-                label,
-            });
-        }
-    }
-    Ok(relations)
 }
 
 pub(super) fn read_repository_policy_generation(connection: &Connection) -> Result<u64> {

@@ -1,7 +1,7 @@
 //! Project one indexed local session. Never follow attachments or links.
 
 use std::{
-    fs::OpenOptions,
+    fs::{File, Metadata, OpenOptions},
     io::Read,
     path::Path,
     time::{Duration, Instant},
@@ -15,11 +15,14 @@ use antiburn_local::analysis::{
 use antiburn_local::discovery::agents::claude::is_claude_desktop_manifest_label;
 
 use crate::checks::SessionIdentity;
+use crate::cli::MessageView;
+
+mod pages;
+pub(crate) use pages::LocalPage;
 
 use super::{
     Agent, Coverage, CoverageLevel, Document, Header, Limitation, MAX_DOCUMENT_BYTES, Message,
-    MessageDetails, Part, PartDetails, Payload, Role, SCHEMA_VERSION, Sections, SessionDocument,
-    Source,
+    MessageDetails, Part, PartDetails, Payload, Role, SCHEMA_VERSION, SessionDocument,
 };
 
 const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
@@ -56,7 +59,21 @@ impl LocalSource {
 }
 
 /// Read a bounded snapshot and project it with the local engine's reader.
-pub(crate) fn read_local(source: LocalSource) -> Result<SessionDocument, String> {
+pub(crate) fn read_local(
+    source: LocalSource,
+    view: MessageView,
+    continuation: Option<&str>,
+    full: bool,
+) -> Result<SessionDocument, String> {
+    if continuation.is_some()
+        && supported_file_format(&source).ok() != Some(SourceFormat::ClaudeJsonl)
+    {
+        return Err(pages::RESTART.into());
+    }
+    if source.identity.agent == "claude-code" {
+        supported_file_format(&source)?;
+        return pages::read_claude(source, view, continuation, full);
+    }
     let (format, raw, tail_incomplete, fingerprint) = if source.is_opencode_v2() {
         let binding = source.database.ok_or("the indexed OpenCode V2 database is not ready; refresh the session in Antiburn Desktop")?;
         let path = Path::new(&binding.path);
@@ -107,6 +124,8 @@ pub(crate) fn read_local(source: LocalSource) -> Result<SessionDocument, String>
         source.identity.environment_key,
         source.title,
         sink,
+        view,
+        LocalPage::new(0, false, None),
     ))
 }
 
@@ -148,20 +167,15 @@ fn local_document(
     environment_key: String,
     title: Option<String>,
     sink: Projection,
+    view: MessageView,
+    page: LocalPage,
 ) -> SessionDocument {
     SessionDocument {
-        schema_version: SCHEMA_VERSION,
-        source: Source::Local,
-        workspace_id: None,
+        source: "local",
         session_id: input.session_id,
-        title: None,
-        environment_key: Some(environment_key),
-        revision: None,
-        stale: None,
-        #[cfg(feature = "cloud")]
-        message_view: None,
-        #[cfg(feature = "cloud")]
-        summary: None,
+        environment_key,
+        message_view: Some(view),
+        page: Some(page),
         document: Document {
             version: SCHEMA_VERSION,
             header: Header {
@@ -200,7 +214,13 @@ fn local_document(
                     .into_iter()
                     .map(|area| Limitation {
                         area: area.into(),
-                        reason: "local_projection_limited".into(),
+                        reason: if area == "messages" && sink.record_oversized {
+                            "oversized_record"
+                        } else {
+                            "local_projection_limited"
+                        }
+                        .into(),
+                        count: None,
                         note: None,
                         start: None,
                         end: None,
@@ -209,7 +229,6 @@ fn local_document(
                 ),
             },
             messages: sink.messages,
-            sections: Sections::default(),
         },
     }
 }
@@ -245,8 +264,7 @@ fn supported_file_format(source: &LocalSource) -> Result<SourceFormat, String> {
     }
 }
 
-/// Copy at most one observed length. Reject changes instead of mixing file versions.
-fn read_snapshot(path: &Path) -> Result<(String, bool), String> {
+fn open_file(path: &Path) -> Result<(File, Metadata), String> {
     let unavailable = "the indexed local session file is missing or unreadable";
     if !path.is_absolute() {
         return Err(unavailable.into());
@@ -266,7 +284,7 @@ fn read_snapshot(path: &Path) -> Result<(String, bool), String> {
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let mut file = options.open(path).map_err(|_| unavailable)?;
+    let file = options.open(path).map_err(|_| unavailable)?;
     let before = file.metadata().map_err(|_| unavailable)?;
     #[cfg(windows)]
     {
@@ -280,6 +298,13 @@ fn read_snapshot(path: &Path) -> Result<(String, bool), String> {
     if !before.is_file() {
         return Err(unavailable.into());
     }
+    Ok((file, before))
+}
+
+/// Copy at most one observed length. Reject changes instead of mixing file versions.
+fn read_snapshot(path: &Path) -> Result<(String, bool), String> {
+    let unavailable = "the indexed local session file is missing or unreadable";
+    let (mut file, before) = open_file(path)?;
     if before.len() > MAX_SOURCE_BYTES {
         return Err("local session source exceeds the size limit".into());
     }
@@ -322,6 +347,7 @@ fn read_snapshot(path: &Path) -> Result<(String, bool), String> {
 #[derive(Default)]
 struct Projection {
     messages: Vec<Message>,
+    first_message: u64,
     role: Option<LocalRole>,
     bytes: usize,
     partial: bool,
@@ -378,7 +404,11 @@ impl Projection {
                 }
             };
             parts.push(Part {
-                id: format!("message:{}:{}", self.messages.len(), parts.len()),
+                id: format!(
+                    "message:{}:{}",
+                    self.first_message + self.messages.len() as u64,
+                    parts.len()
+                ),
                 kind: kind.into(),
                 content_state: if part.truncated {
                     "partial"
@@ -404,7 +434,10 @@ impl Projection {
             LocalRole::System => Role::System,
         };
         self.messages.push(Message {
-            id: format!("message:{}", self.messages.len()),
+            id: format!(
+                "message:{}",
+                self.first_message + self.messages.len() as u64
+            ),
             role,
             parts,
             recorded_at: None,

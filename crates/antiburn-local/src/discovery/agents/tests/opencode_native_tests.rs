@@ -9,7 +9,7 @@ fn db_session_admission_revision_connection(
         "" => "memory".to_owned(),
         path => {
             let file = std::fs::File::open(path).ok()?;
-            crate::discovery::SourceStat::from_open_std_file(&file)?.identity?
+            crate::discovery::SourceStat::opencode_database_identity(&file)?
         }
     };
     crate::discovery::agents::opencode::db_session_admission_revision_connection_with_identity(
@@ -25,7 +25,7 @@ fn db_session_fingerprint_connection(
         "" => "memory".to_owned(),
         path => {
             let file = std::fs::File::open(path).ok()?;
-            crate::discovery::SourceStat::from_open_std_file(&file)?.identity?
+            crate::discovery::SourceStat::opencode_database_identity(&file)?
         }
     };
     crate::discovery::agents::opencode::db_session_fingerprint_cancellable_with_identity(
@@ -396,10 +396,8 @@ fn native_database_deletion_and_identical_recreation_change_source_identity() {
     drop(connection);
     let contents = std::fs::read(&path).unwrap();
     let original_file = std::fs::File::open(&path).unwrap();
-    let original_identity = crate::discovery::SourceStat::from_open_std_file(&original_file)
-        .unwrap()
-        .identity
-        .unwrap();
+    let original_identity =
+        crate::discovery::SourceStat::opencode_database_identity(&original_file).unwrap();
     std::fs::remove_file(&path).unwrap();
     assert!(matches!(
         query_recent_db_session_sources(directory.path(), 0),
@@ -585,10 +583,8 @@ fn native_v2_admission_rejects_a_database_replaced_after_sqlite_opened_it() {
     let path = directory.path().join("opencode.db");
     drop(pinned_mixed_db(&path));
     let file = std::fs::File::open(&path).unwrap();
-    let original_identity = crate::discovery::SourceStat::from_open_std_file(&file)
-        .unwrap()
-        .identity
-        .unwrap();
+    let original_identity =
+        crate::discovery::SourceStat::opencode_database_identity(&file).unwrap();
     let connection = rusqlite::Connection::open_with_flags(
         &path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -615,10 +611,8 @@ fn native_v2_claim_rejects_a_replacement_that_was_restored_after_sqlite_opened_i
     let path = directory.path().join("opencode.db");
     drop(pinned_mixed_db(&path));
     let file = std::fs::File::open(&path).unwrap();
-    let original_identity = crate::discovery::SourceStat::from_open_std_file(&file)
-        .unwrap()
-        .identity
-        .unwrap();
+    let original_identity =
+        crate::discovery::SourceStat::opencode_database_identity(&file).unwrap();
     let original = directory.path().join("original.db");
     std::fs::rename(&path, &original).unwrap();
     drop(pinned_mixed_db(&path));

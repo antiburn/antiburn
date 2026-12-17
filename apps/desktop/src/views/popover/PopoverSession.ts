@@ -38,10 +38,12 @@ import {
   type StorageHealthPayload,
 } from "../../lib/ipc"
 import { costOutlierThreshold } from "../../lib/presentation/sessionAnalysis"
+import { localSessionKey } from "../../lib/presentation/localIdentity"
 import {
   isLive,
   liveModels,
   liveProviders,
+  sameProviderModels,
   type ProviderModels,
 } from "../../lib/sessionLiveness"
 import { liveDisplayableProviders, liveWindows } from "../../lib/presentation/liveUsage"
@@ -66,6 +68,8 @@ import type { LocalRepositoryItem, LocalRepositoryStatus } from "../../lib/types
  */
 
 export interface PopoverSnapshot {
+  /** Subscribe to row details only while the shell shows this window. */
+  visible: boolean
   settings: AppSettings | null
   entries: SessionListEntry[] | null
   /** True when the initial activity-list read failed. */
@@ -138,6 +142,10 @@ function compareByRecency(a: SessionListEntry, b: SessionListEntry): number {
   return aId > bId ? -1 : aId < bId ? 1 : 0
 }
 
+function entryKey(entry: ActivityEntryPayload): string {
+  return localSessionKey(entry.agent, entry.sessionId, entry.wslDistro, entry.remoteHostId)
+}
+
 /** Narrow the shell's status string to the repository list's union. */
 function repositoryStatus(status: string): LocalRepositoryStatus {
   switch (status) {
@@ -155,18 +163,10 @@ export class PopoverSession {
   private listeners = new Set<() => void>()
   private started = false
   private generation = 0
-  private analyticsVisibilityRevision = 0
-  private analyticsVisible = false
+  private visibilityRevision = 0
   private readonly exposure = new SurfaceExposureTracker()
-  /**
-   * How many `refreshUsage` calls are currently in flight.
-   *
-   * A counter rather than a boolean: the popover-shown signal and an
-   * index-changed event can each trigger a refresh close together, and the
-   * first one to settle must not clear the spinner out from under the one
-   * still running. The snapshot's `usageRefreshing` is `count > 0`.
-   */
-  private usageRefreshCount = 0
+  private usageTask: Promise<void> | null = null
+  private usageQueued = false
   private liveUsageRevision = 0
   private sessionLimitAllocationRefresh: Promise<void> | null = null
   private sessionLimitAllocationRefreshPending = false
@@ -179,8 +179,9 @@ export class PopoverSession {
   private contentReadyRetryGeneration: number | null = null
 
   /** Set while a coalesced `refreshEntries` call is in flight. */
-  private entriesRefreshInFlight = false
+  private entriesRefreshInFlight: Promise<void> | null = null
   private entriesRefreshQueued = false
+  private entryPatches: Map<string, ActivityEntryPayload> | null = null
 
   /**
    * When a usage refresh last ran from lifecycle activity. Read against
@@ -189,16 +190,9 @@ export class PopoverSession {
    */
   private lastUsageRefreshAt = 0
 
-  /**
-   * Whether the popover is currently on screen. R6: gates the lifecycle
-   * activity usage refresh and whether the visible-only poll is running.
-   *
-   * Defaults `true` rather than `false`: the session can start after the
-   * shell's first `popover:shown` already fired, before this class's own
-   * listener was registered to hear it, and a wrongly-`false` default would
-   * then never start the poll until the popover cycled hidden and shown again.
-   */
-  private visible = true
+  private get visible(): boolean {
+    return this.snapshot.visible
+  }
 
   private nowTickTimer: ReturnType<typeof setInterval> | null = null
   /** The visible-only usage poll (R6); see `startUsagePolling`/`stopUsagePolling`. */
@@ -215,6 +209,7 @@ export class PopoverSession {
   private stopLiveUsageListening: (() => void) | null = null
 
   private snapshot: PopoverSnapshot = {
+    visible: false,
     settings: null,
     entries: null,
     entriesUnavailable: false,
@@ -261,7 +256,9 @@ export class PopoverSession {
     const next = { ...current, overviewLimitsExpanded: expanded }
     this.update({ settings: next })
     void setSettings(next)
-      .then((saved) => this.update({ settings: saved }))
+      .then((saved) => {
+        if (this.snapshot.settings === next) this.update({ settings: saved })
+      })
       .catch(() => {})
   }
 
@@ -271,7 +268,9 @@ export class PopoverSession {
     const next = { ...current, sessionBadgeMetric: metric }
     this.update({ settings: next })
     void setSettings(next)
-      .then((saved) => this.update({ settings: saved }))
+      .then((saved) => {
+        if (this.snapshot.settings === next) this.update({ settings: saved })
+      })
       .catch(() => {})
   }
 
@@ -301,19 +300,10 @@ export class PopoverSession {
     // The registry, not row data, decides which rows show as active. The
     // tracker subscribes to lifecycle deltas before it reads the versioned
     // snapshot, so this overlay never derives windows from timestamps.
-    const syncLiveness = () => {
-      if (generation !== this.generation) return
-      const entries = this.snapshot.entries
-      const live = liveSessions.getSnapshot()
-      this.update({
-        ...(entries ? { entries: this.withRegistryActivity(entries) } : {}),
-        sessionLive: isLive(live),
-        liveProviders: liveProviders(live),
-        liveModels: liveModels(live),
-      })
-    }
-    this.stopLiveSessionsListening = liveSessions.subscribe(syncLiveness)
-    syncLiveness()
+    this.stopLiveSessionsListening = liveSessions.subscribe(() => {
+      if (this.visible) this.syncLiveness()
+    })
+    this.syncLiveness()
 
     // The preferences shortcut opens Settings. The window listener supports
     // the nonactivating popover and platforms without an application menu.
@@ -321,21 +311,41 @@ export class PopoverSession {
     // event's propagation path, so every surface listening on `document` has
     // already had its chance to claim the key first.
     window.addEventListener("keydown", this.onWindowKeyDown)
+  }
 
-    // A visible activity list needs its clock running.
-    this.syncNowTicking()
+  private syncLiveness = (): void => {
+    const live = liveSessions.getSnapshot()
+    const { entries, liveModels: previousModels } = this.snapshot
+    const next = entries && this.withRegistryActivity(entries)
+    const sessionLive = isLive(live)
+    const models = liveModels(live)
+    const changed = !sameProviderModels(previousModels, models)
+    if (!changed && next === entries && sessionLive === this.snapshot.sessionLive) return
+    this.update({
+      entries: next,
+      sessionLive,
+      ...(changed ? { liveProviders: liveProviders(live), liveModels: models } : {}),
+    })
+  }
 
-    // R6: the session starts visible (see `visible`'s doc comment), so its
-    // usage poll starts immediately rather than waiting for a `popover:shown`
-    // that may already have fired.
+  private resume(): void {
+    this.update({ visible: true, now: Date.now() })
+    if (this.snapshot.entries)
+      liveSessions.setInterest(this, listInterests(this.snapshot.entries))
+    this.syncLiveness()
+    this.startNowTicking()
     this.startUsagePolling()
+    this.requestSessionLimitAllocationRefresh(true, true)
   }
 
   private stop(): void {
     this.started = false
+    this.snapshot = { ...this.snapshot, visible: false, usageRefreshing: false }
+    this.usageQueued = false
+    this.usageTask = null
+    this.invalidateEntryReads()
     this.generation += 1
-    this.analyticsVisibilityRevision += 1
-    this.analyticsVisible = false
+    this.visibilityRevision += 1
     this.exposure.suspend()
     this.stopSettingsListening?.()
     this.stopSettingsListening = null
@@ -365,14 +375,17 @@ export class PopoverSession {
   // First load: read independent shell state together, then list sessions for
   // the stored time window. The cached limits do not wait for either read.
   private loadInitial = async (generation: number): Promise<void> => {
+    const previousSettings = this.snapshot.settings
     const usage = this.loadCachedUsage(generation)
     const [stored, health] = await Promise.all([
       getSettings().catch(() => DEFAULT_SETTINGS),
       getStorageHealth().catch(() => HEALTHY_STORAGE),
     ])
     if (generation !== this.generation) return
-    applyTheme(stored.theme)
-    this.update({ settings: stored })
+    if (this.snapshot.settings === previousSettings) {
+      applyTheme(stored.theme)
+      this.update({ settings: stored })
+    }
     this.applyStorageHealth(health)
     // The repository list is read on first paint rather than waiting for a
     // scan to finish, because the source-access banner needs it — a blocked
@@ -381,11 +394,11 @@ export class PopoverSession {
     // depends on, and the activity list is what a reader opened the popover
     // for.
     void this.refreshRepositoryList()
-    await Promise.all([this.loadInitialEntries(stored.activityWindowDays, generation), usage])
+    await Promise.all([this.refreshEntries(this.windowDays(), generation), usage])
     if (generation !== this.generation) return
     this.initialContentReady = true
     this.reportContentReady()
-    void this.refreshUsage()
+    if (this.visible && !this.usageTask) void this.refreshUsage()
   }
 
   // Settings are written in the settings window but rendered here: the theme,
@@ -399,19 +412,28 @@ export class PopoverSession {
       const previousDays = this.windowDays()
       const previousDisabled = (this.snapshot.settings?.disabledAgents ?? []).join(",")
       const wasLiveUsageActive = liveUsageActive(this.snapshot.settings)
+      const scopeChanged =
+        settings.activityWindowDays !== previousDays ||
+        settings.disabledAgents.join(",") !== previousDisabled
       applyTheme(settings.theme)
-      this.update({ settings })
+      if (scopeChanged) {
+        this.invalidateEntryReads()
+        this.sessionLimitAllocationResultRevision += 1
+        liveSessions.clearInterest(this)
+        this.update({
+          settings,
+          entries: null,
+          entriesUnavailable: false,
+          sessionLimitAllocations: EMPTY_SESSION_LIMIT_ALLOCATIONS,
+        })
+      } else this.update({ settings })
       if (!liveUsageActive(settings)) {
         this.cancelSessionLimitAllocationRefresh()
       } else if (!wasLiveUsageActive && this.visible) {
         this.requestSessionLimitAllocationRefresh(true)
       }
-      if (
-        settings.activityWindowDays !== previousDays ||
-        settings.disabledAgents.join(",") !== previousDisabled
-      ) {
-        this.sessionLimitAllocationResultRevision += 1
-        void this.refreshEntries(settings.activityWindowDays).catch(() => {})
+      if (scopeChanged) {
+        if (this.visible) this.requestEntriesRefresh()
         this.requestSessionLimitAllocationRefresh(false, true)
       }
     })
@@ -431,13 +453,14 @@ export class PopoverSession {
   // usage when the popover opens again.
   private listenSessionIndexChanged = async (generation: number): Promise<void> => {
     const unlisten = await onSessionIndexChanged((change) => {
-      if (generation !== this.generation) return
+      if (generation !== this.generation || !this.visible) return
       this.requestEntriesRefresh()
       void this.refreshRepositoryList()
       this.requestSessionLimitAllocationRefresh(false, true)
-      if (change.cause !== "resync" && this.visible) {
+      if (change.cause !== "resync") {
         this.lastUsageRefreshAt = Date.now()
-        void this.refreshUsage()
+        if (this.usageTask) this.usageQueued = true
+        else void this.refreshUsage()
       }
     })
     if (generation !== this.generation) {
@@ -453,7 +476,7 @@ export class PopoverSession {
   // when their own facet is set, so a title-only change costs nothing.
   private listenSessionUpdated = async (generation: number): Promise<void> => {
     const unlisten = await onSessionUpdated((update) => {
-      if (generation !== this.generation) return
+      if (generation !== this.generation || !this.visible) return
       this.applySessionUpdate(update)
     })
     if (generation !== this.generation) {
@@ -464,6 +487,7 @@ export class PopoverSession {
   }
 
   private applySessionUpdate(update: SessionUpdatedPayload): void {
+    this.entryPatches?.set(entryKey(update.entry), update.entry)
     this.patchOrRefetchEntry(update.entry)
     const facets = update.facets
     if (facets.metadata || facets.analysis || facets.usage || facets.limits) {
@@ -512,23 +536,38 @@ export class PopoverSession {
       this.requestEntriesRefresh()
       return
     }
-    // The cohort for the high-cost flag is the list on screen, with the
-    // replaced row's own cost swapped in — the same set `toActivityEntries`
-    // would see on a full re-list.
-    const threshold = costOutlierThreshold(
-      entries
-        .map((row, i) => (i === index ? entry.cost?.totalUsd : row.cost?.totalUsd))
-        .filter((usd): usd is number => typeof usd === "number"),
-    )
+    const previous = entries[index]!
     const next = [...entries]
-    next[index] = toActivityEntry(entry, threshold)
-    next.sort(compareByRecency)
-    this.update({ entries: this.withRegistryActivity(next) })
+    const replacement = this.withRegistryActivity([toActivityEntry(entry)])[0]!
+    next[index] = replacement
+    if (previous.cost?.totalUsd === replacement.cost?.totalUsd) {
+      if (replacement.cost && previous.cost)
+        replacement.cost.isHighCost = previous.cost.isHighCost === true
+    } else {
+      const threshold = costOutlierThreshold(
+        next.flatMap((row) => (row.cost ? [row.cost.totalUsd] : [])),
+      )
+      next.forEach((row, i) => {
+        if (!row.cost) return
+        const isHighCost = threshold !== null && row.cost.totalUsd > threshold
+        if (isHighCost !== row.cost.isHighCost)
+          next[i] = { ...row, cost: { ...row.cost, isHighCost } }
+      })
+    }
+    if (previous.timestamp !== entry.timestamp) next.sort(compareByRecency)
+    this.update({ entries: next })
   }
 
   /** Active pills come from the lifecycle registry, never from row timestamps. */
   private withRegistryActivity(entries: SessionListEntry[]): SessionListEntry[] {
     return withRegistryActivity(liveSessions.getSnapshot(), entries)
+  }
+
+  /** Detach old reads so a new scope can load without waiting for the previous query. */
+  private invalidateEntryReads(): void {
+    this.entryPatches = null
+    this.entriesRefreshInFlight = null
+    this.entriesRefreshQueued = false
   }
 
   /**
@@ -538,20 +577,21 @@ export class PopoverSession {
    * a refetch per event.
    */
   private requestEntriesRefresh = (): void => {
+    if (!this.visible) return
     if (this.entriesRefreshInFlight) {
       this.entriesRefreshQueued = true
       return
     }
-    this.entriesRefreshInFlight = true
-    void this.refreshEntries(this.windowDays())
-      .catch(() => {})
-      .finally(() => {
-        this.entriesRefreshInFlight = false
-        if (this.entriesRefreshQueued) {
-          this.entriesRefreshQueued = false
-          this.requestEntriesRefresh()
-        }
-      })
+    const task = this.refreshEntries(this.windowDays())
+    this.entriesRefreshInFlight = task
+    void task.finally(() => {
+      if (this.entriesRefreshInFlight !== task) return
+      this.entriesRefreshInFlight = null
+      if (this.entriesRefreshQueued) {
+        this.entriesRefreshQueued = false
+        this.requestEntriesRefresh()
+      }
+    })
   }
 
   // Storage health changes rarely and matters immediately, so it is pushed
@@ -587,28 +627,18 @@ export class PopoverSession {
     })
   }
 
-  // The shell's own signal that the popover just reached the screen — no
-  // longer paired with a scan kick (R1: opening the popover does not ask for
-  // one).
-  //
-  // Entries are also refetched here, even though `session:index-changed`
-  // above is the primary path: this is a cheap defence against an event
-  // missed while the popover was hidden, so a reader never sees a stale
-  // list until the next membership change.
+  /** Reconcile changes that the hidden popover skipped. */
   private listenPopoverShown = async (generation: number): Promise<void> => {
     const unlisten = await onPopoverShown(() => {
       if (generation !== this.generation) return
-      this.analyticsVisibilityRevision += 1
-      this.analyticsVisible = true
-      this.visible = true
-      this.update({ now: Date.now() })
-      this.syncNowTicking()
-      this.startUsagePolling()
-      this.requestSessionLimitAllocationRefresh(true, true)
+      this.visibilityRevision += 1
+      this.resume()
       if (this.initialContentReady) this.reportContentReady(true)
       void this.restoreFloatingHud(generation)
-      void this.refreshEntries(this.windowDays()).catch(() => {})
-      void this.refreshUsage()
+      this.requestEntriesRefresh()
+      void this.refreshRepositoryList()
+      if (this.usageTask) this.usageQueued = true
+      else void this.refreshUsage()
     })
     if (generation !== this.generation) {
       unlisten()
@@ -623,12 +653,14 @@ export class PopoverSession {
   private listenPopoverHidden = async (generation: number): Promise<void> => {
     const unlisten = await onPopoverHidden(() => {
       if (generation !== this.generation) return
-      this.analyticsVisibilityRevision += 1
-      this.analyticsVisible = false
+      this.visibilityRevision += 1
       this.exposure.conceal()
-      this.visible = false
+      this.update({ visible: false })
+      liveSessions.clearInterest(this)
+      this.usageQueued = false
+      this.entriesRefreshQueued = false
       this.sessionLimitAllocationResultRevision += 1
-      this.syncNowTicking()
+      this.stopNowTicking()
       this.stopUsagePolling()
       this.cancelSessionLimitAllocationRefresh()
     })
@@ -644,19 +676,18 @@ export class PopoverSession {
       this.listenPopoverShown(generation),
       this.listenPopoverHidden(generation),
     ])
-    if (generation === this.generation) await this.bootstrapAnalyticsVisibility(generation)
-  }
-
-  private bootstrapAnalyticsVisibility = async (generation: number): Promise<void> => {
-    const revision = this.analyticsVisibilityRevision
+    if (generation !== this.generation || this.visible) return
+    const revision = this.visibilityRevision
     const visible = await isCurrentWindowVisible()
-    if (generation !== this.generation || revision !== this.analyticsVisibilityRevision) return
+    if (generation !== this.generation || revision !== this.visibilityRevision) return
     if (!visible) {
       this.exposure.conceal()
       return
     }
-    this.analyticsVisible = true
-    this.syncAnalyticsExposure()
+    this.resume()
+    if (this.snapshot.settings && this.snapshot.entries === null && !this.entryPatches)
+      this.requestEntriesRefresh()
+    if (this.initialContentReady) void this.refreshUsage()
   }
 
   private reportContentReady(retryAfterPendingFailure = false): void {
@@ -699,7 +730,7 @@ export class PopoverSession {
 
   private listenLiveUsage = async (generation: number): Promise<void> => {
     const unlisten = await onLiveUsageChanged((liveUsage) => {
-      if (generation !== this.generation) return
+      if (generation !== this.generation || !this.visible) return
       this.liveUsageRevision += 1
       this.update({ liveUsage })
       this.requestSessionLimitAllocationRefresh()
@@ -731,39 +762,41 @@ export class PopoverSession {
    * Refreshers
    * -------------------------------------------------------------------- */
 
-  private loadInitialEntries = async (days: number, generation: number): Promise<void> => {
-    try {
-      await this.refreshEntries(days, generation)
-    } catch {
-      if (generation === this.generation && this.snapshot.entries === null) {
-        this.update({ entries: [] })
-      }
-    }
-  }
-
   private refreshEntries = async (
     days: number,
     generation = this.generation,
   ): Promise<void> => {
+    const patches = new Map<string, ActivityEntryPayload>()
+    this.entryPatches = patches
     try {
       const payloads = await listRecentSessions(days)
-      if (generation !== this.generation) return
-      const entries = toActivityEntries(payloads)
+      if (generation !== this.generation || this.entryPatches !== patches) return
+      const initial = this.snapshot.entries === null
+      const entries = toActivityEntries(
+        patches.size ? payloads.map((row) => patches.get(entryKey(row)) ?? row) : payloads,
+      )
+      if (patches.size) entries.sort(compareByRecency)
       this.update({
         entries: this.withRegistryActivity(entries),
         entriesUnavailable: false,
       })
       // The listed rows are this surface's interest: the registry names
       // any of them the bounded snapshot omitted.
-      liveSessions.setInterest(this, listInterests(entries))
-    } catch (error) {
+      if (this.visible) liveSessions.setInterest(this, listInterests(entries))
+      if (initial && patches.size) {
+        for (const row of payloads) patches.delete(entryKey(row))
+        if (patches.size) this.requestEntriesRefresh()
+      }
+    } catch {
+      if (this.entryPatches !== patches) return
       if (
         generation === this.generation &&
         (this.snapshot.entries === null || this.snapshot.entries.length === 0)
       ) {
-        this.update({ entriesUnavailable: true })
+        this.update({ entries: [], entriesUnavailable: true })
       }
-      throw error
+    } finally {
+      if (this.entryPatches === patches) this.entryPatches = null
     }
   }
 
@@ -779,41 +812,42 @@ export class PopoverSession {
     } else {
       this.update({ usage })
     }
-    this.requestSessionLimitAllocationRefresh(true, true)
   }
 
   /** Refresh local usage and provider limits. This also retries saving provider usage history. */
-  refreshUsage = async (): Promise<void> => {
+  refreshUsage = (): Promise<void> => {
+    if (this.usageTask) return this.usageTask
     const generation = this.generation
-    // Counted rather than flagged directly, and flushed to the snapshot as
-    // `count > 0`: the popover-shown signal and an index-changed event can
-    // each start a refresh close together, and the first call to settle must
-    // not clear the spinner while a second one is still in flight.
-    this.usageRefreshCount += 1
-    this.update({ usageRefreshing: true })
-    try {
-      // Publish each half when it settles. Local spend does not wait for the
-      // provider refresh, and the cached limit remains visible meanwhile.
-      await Promise.all([
-        getProviderUsage()
-          .then((usage) => {
-            if (generation === this.generation) this.update({ usage })
-          })
-          .catch(() => undefined),
-        refreshLiveUsage()
-          .then((liveUsage) => {
-            if (generation !== this.generation) return
-            this.liveUsageRevision += 1
-            this.update({ liveUsage })
-          })
-          .catch(() => undefined),
-      ])
-    } finally {
-      this.usageRefreshCount -= 1
-      if (generation === this.generation) {
-        this.update({ usageRefreshing: this.usageRefreshCount > 0 })
+    this.usageTask = this.loadUsage(generation).finally(() => {
+      if (generation !== this.generation) return
+      this.usageTask = null
+      if (this.usageQueued && this.visible) {
+        this.usageQueued = false
+        return this.refreshUsage()
       }
-    }
+      this.update({ usageRefreshing: false })
+    })
+    if (!this.snapshot.usageRefreshing) this.update({ usageRefreshing: true })
+    return this.usageTask
+  }
+
+  private async loadUsage(generation: number): Promise<void> {
+    // Publish local spend without waiting for the provider refresh.
+    const revision = this.liveUsageRevision
+    await Promise.all([
+      getProviderUsage()
+        .then((usage) => {
+          if (generation === this.generation) this.update({ usage })
+        })
+        .catch(() => undefined),
+      refreshLiveUsage()
+        .then((liveUsage) => {
+          if (generation !== this.generation || revision !== this.liveUsageRevision) return
+          this.liveUsageRevision += 1
+          this.update({ liveUsage })
+        })
+        .catch(() => undefined),
+    ])
   }
 
   private requestSessionLimitAllocationRefresh(
@@ -899,15 +933,6 @@ export class PopoverSession {
     })
   }
 
-  /** Run the clock while the popover is visible. */
-  private syncNowTicking(): void {
-    if (this.visible) {
-      this.startNowTicking()
-    } else {
-      this.stopNowTicking()
-    }
-  }
-
   private startNowTicking(): void {
     if (this.nowTickTimer !== null) return
     this.nowTickTimer = setInterval(() => this.update({ now: Date.now() }), NOW_TICK_MS)
@@ -950,12 +975,14 @@ export class PopoverSession {
 
   private update(change: Partial<PopoverSnapshot>): void {
     this.snapshot = { ...this.snapshot, ...change }
+    // Prewarm needs the initial render. The next show publishes later changes.
+    if (!this.visible && this.initialContentReady && change.visible === undefined) return
     this.syncAnalyticsExposure()
     for (const listener of this.listeners) listener()
   }
 
   private syncAnalyticsExposure(): void {
-    if (!this.analyticsVisible) return
+    if (!this.visible) return
     const generation = this.exposure.expose({ surface: "activity", origin: "user" })
     const totals = this.snapshot.usage?.totals
     const hasLocalUsage =

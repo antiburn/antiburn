@@ -280,6 +280,19 @@ beforeEach(() => {
 })
 
 describe("MainOverviewSession", () => {
+  it("settles the sidebar without reading totals or allocations for a hidden overview", async () => {
+    const { adapter } = setup()
+    const sidebar = new MainOverviewSession(null, adapter)
+    sessions.push(sidebar)
+    const stop = sidebar.subscribe(() => undefined)
+    await vi.waitFor(() => expect(mainWindowContentReady).toHaveBeenCalledWith(7))
+    expect(adapter.getAllowanceUsage).toHaveBeenCalledOnce()
+    expect(adapter.getLiveUsage).toHaveBeenCalledOnce()
+    expect(adapter.getUsage).not.toHaveBeenCalled()
+    expect(adapter.getSessionLimitAllocations).not.toHaveBeenCalled()
+    stop()
+  })
+
   it("uses the main-window list source for recent sessions", async () => {
     const { adapter } = setup()
     let entries = [

@@ -135,7 +135,6 @@ mod window_readiness;
 include!("app_commands.rs");
 
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tauri::{Manager, RunEvent, WindowEvent};
@@ -152,9 +151,34 @@ pub(crate) struct Schedulers(Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>);
 struct WindowRebuildState(AtomicUsize);
 
 #[derive(Default)]
-struct RepeatedLaunch {
-    pending: AtomicBool,
-    setup_ready: AtomicBool,
+enum LaunchState {
+    #[default]
+    Preparing,
+    Pending,
+    Ready,
+}
+
+#[derive(Default)]
+struct RepeatedLaunch(Mutex<LaunchState>);
+
+impl RepeatedLaunch {
+    /// Coalesce opens until the store and all window state are ready.
+    fn open_now(&self) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if matches!(*state, LaunchState::Ready) {
+            return true;
+        }
+        *state = LaunchState::Pending;
+        false
+    }
+
+    fn finish_setup(&self) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        matches!(
+            std::mem::replace(&mut *state, LaunchState::Ready),
+            LaunchState::Pending
+        )
+    }
 }
 
 /// The Overview's own read-only store handle, managed apart from the
@@ -188,10 +212,8 @@ impl Schedulers {
 ///
 /// # Panics
 ///
-/// Panics if the webview runtime, tray item, or local database cannot be
-/// created. None has a meaningful degraded mode. The shell opens the main
-/// window at launch. Other windows load when the first interaction requests
-/// them.
+/// Panics if Tauri cannot build the application. A failed startup task
+/// logs the error and exits before the shell accepts launch requests.
 pub fn run() {
     macro_rules! command_handlers {
         ($( $(#[$meta:meta])* $handler:path => $name:literal, )*) => {
@@ -223,10 +245,7 @@ pub fn run() {
                 if launch_intent::from_args(&args) == launch_intent::LaunchIntent::Background {
                     return;
                 }
-                let repeated = app.state::<RepeatedLaunch>();
-                repeated.pending.store(true, Ordering::Release);
-                if repeated.setup_ready.load(Ordering::Acquire) {
-                    repeated.pending.store(false, Ordering::Release);
+                if app.state::<RepeatedLaunch>().open_now() {
                     main_window::on_main(app, |app| {
                         ::tracing::info!(
                             event = "main_window_open_source",
@@ -265,201 +284,13 @@ pub fn run() {
         // never chooses this location; the shell does, and hands it to the
         // engine's state helpers as an explicit argument.
         let data_dir = app.path().app_data_dir()?;
-        let store = tauri::async_runtime::block_on(retention::open_store(data_dir.clone()))?;
-        app.manage(store);
-        app.manage(remediation::RemediationController::new(data_dir.clone()));
-        let main_window_state = main_window::MainWindowState::load(&app.state::<store::Store>());
-        app.manage(main_window_state);
-        let onboarding =
-            onboarding_window::OnboardingWindowState::load(&app.state::<store::Store>());
-        app.manage(onboarding);
-        #[cfg(feature = "cloud")]
-        cloud::initialize(app.handle(), &data_dir)?;
-        app.manage(runtime_pricing::PricingState::load(&data_dir));
-        app.manage(insights_worker::WorkerHandle::default());
-        app.manage(jev::worker::WorkerHandle::default());
-        app.manage(installed_checks::InstalledChecks::default());
-        app.manage(insights_ipc::InsightsController::default());
-        jev::settings::restore_at_launch(app.handle());
-        let evidence_reconcile_started = std::time::Instant::now();
-        match app.state::<store::Store>().reconcile_evidence_revisions(
-            &agents::evidence_cohort(),
-            analysis::projection_revisions(),
-        ) {
-            Ok(requeued) => ::tracing::info!(
-                event = "evidence_reconciled",
-                requeued,
-                elapsed_ms = evidence_reconcile_started.elapsed().as_millis() as u64
-            ),
-            Err(error) => ::tracing::error!(event = "evidence_reconcile_failed", error = %error),
-        }
-        if let Err(error) = app
-            .state::<store::Store>()
-            .reconcile_remediations(time::OffsetDateTime::now_utc().unix_timestamp())
-        {
-            ::tracing::error!(event = "remediation_reconcile_failed", error = %error);
-        }
-        let source_resume_purge_started = std::time::Instant::now();
-        match app
-            .state::<store::Store>()
-            .purge_stale_source_resume(analysis::resume_revisions())
-        {
-            Ok(removed) => ::tracing::info!(
-                event = "source_resume_purged",
-                removed,
-                elapsed_ms = source_resume_purge_started.elapsed().as_millis() as u64
-            ),
-            Err(error) => ::tracing::error!(event = "source_resume_purge_failed", error = %error),
-        }
-
-        // The Overview's charts read through their own connection so they
-        // never queue behind the insights worker's writer-mutex bursts. Fall
-        // back to a writer clone on failure, so a reader that cannot open
-        // still leaves the app usable.
-        match app
-            .state::<store::Store>()
-            .open_reader(UI_READ_STORE_BUSY_TIMEOUT)
-        {
-            Ok(reader) => {
-                ::tracing::info!(event = "ui_read_store_opened");
-                app.manage(UiReadStore(reader));
+        let handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = start_desktop(&handle, data_dir, launch_intent).await {
+                ::tracing::error!(event = "desktop_startup_failed", error = %error);
+                handle.exit(1);
             }
-            Err(error) => {
-                ::tracing::warn!(event = "ui_read_store_fallback", error = %error);
-                app.manage(UiReadStore(app.state::<store::Store>().inner().clone()));
-            }
-        }
-
-        // Apply the persisted theme before any window shows, so the first
-        // paint is already in the reader's chosen appearance. "system" and
-        // anything unrecognized mean: follow the OS.
-        let settings = app.state::<store::Store>().settings_snapshot();
-        app.set_theme(match settings.theme.as_str() {
-            "light" => Some(tauri::Theme::Light),
-            "dark" => Some(tauri::Theme::Dark),
-            _ => None,
         });
-        startup_registration::reconcile(app.handle(), settings.launch_at_login);
-        app.manage(scan::ScanController::default());
-        #[cfg(feature = "cloud")]
-        cloud::folder_sync::preload(app.handle());
-        app.manage(commands::session_stream::ActivityStreamState::default());
-        app.manage(session_lifecycle::SessionEvents::default());
-        app.manage(Schedulers::default());
-        app.manage(popover::PopoverState::default());
-        app.manage(popover_peek::manager(
-            interface_scale::current(app.handle()).factor(),
-        ));
-        app.manage(updates::UpdaterState::default());
-        app.manage(notifications::NotificationState::default());
-        app.manage(storage_health::StorageHealth::default());
-        app.manage(settings::PendingPane::default());
-        app.manage(settings::SettingsWindowState::default());
-        app.manage(WindowRebuildState::default());
-        app.manage(antiburn_nudge::NotificationGate::default());
-
-        tray::create(app.handle())?;
-        tray::install_usage_meter(app.handle());
-        app_presence::apply_at_launch(app.handle(), &settings);
-        // After the tray, and on the main thread: the monitor reaches the
-        // menu-bar item to unlight it. The popover itself is lazy, and its
-        // dismissal path already treats a missing window as idle.
-        global_click::install(app.handle());
-        main_window::install_visibility_observers(app.handle());
-
-        // The HUD follows the desk it is on: a display that disconnects
-        // sends it to one still connected, and the display coming back
-        // takes it again. The watcher idles while the HUD is closed.
-        hud::spawn_display_watcher(app.handle());
-        #[cfg(target_os = "macos")]
-        hud::restore_if_enabled(app.handle());
-
-        // Registered before the update scheduler starts, so the first
-        // automatic check can see whether there is anything to check with.
-        install_updater(app.handle());
-
-        // Both calls are inert unless the build configuration is complete
-        // and the reader permits analytics. See `analytics::allowed`.
-        analytics::install(app.handle());
-        analytics::record(
-            app.handle(),
-            analytics::event::EventName::AppLaunched,
-            analytics::event::Facts::default(),
-        );
-
-        // The notification window's manager and the chime player. The
-        // webview itself is created only when policy delivers a nudge.
-        nudges::init(app.handle())?;
-        // Request Focus authorization only when the saved preferences permit it.
-        notifications::maybe_initialize_authorization(app.handle());
-        // The live-usage registry: the sources that can prove a
-        // provider's own limit figures, and the milestone ledger they
-        // feed. Registered before the schedulers so the first pass sees
-        // a populated registry rather than an empty one.
-        let live_usage = {
-            let store = app.state::<store::Store>();
-            usage_alerts::LiveUsage::from_store(&store)
-        };
-        app.manage(live_usage);
-        local_tools::start(app.handle());
-        cli_install::start(app.handle());
-        agent_integrations::desktop::start(app.handle(), |app, validation| {
-            let runtime = match validation {
-                agent_integrations::desktop::CliValidation::Fresh => cli_install::resolve_cli(app),
-                agent_integrations::desktop::CliValidation::Cached => {
-                    cli_install::inspect_cli(app).map_err(|error| error.to_string())
-                }
-            };
-            runtime.map(|runtime| agent_integrations::lifecycle::CliConnection {
-                executable: runtime.executable,
-                version: runtime.version,
-                sha256: runtime.sha256,
-                delivery_protocols: runtime.delivery_protocols,
-            })
-        });
-        // Only file metadata, but keep it off the launch path.
-        tauri::async_runtime::spawn_blocking(provider_usage::live::sources::log_cli_location);
-        let snapshot = app.state::<usage_alerts::LiveUsage>().snapshot();
-        tray::sync_usage(app.handle(), &snapshot, settings.live_usage_active(), true);
-        if let Some(schedulers) = app.try_state::<Schedulers>() {
-            analytics::install_schedulers(app.handle(), &schedulers);
-            schedulers.push(runtime_pricing::spawn_scheduler(app.handle()));
-            // Seed the registry before starting the projection bridge and scan
-            // scheduler.
-            schedulers.push(session_lifecycle::spawn(app.handle()));
-            schedulers.push(session_projection::spawn(app.handle()));
-            schedulers.push(scan::spawn_scheduler(app.handle()));
-            schedulers.push(scan::live_poll::spawn_live_poll(app.handle()));
-            schedulers.push(retention::spawn_scheduler(app.handle()));
-            schedulers.push(insights_worker::spawn(app.handle()));
-            installed_checks::start(app.handle());
-            schedulers.push(updates::spawn_scheduler(app.handle()));
-            schedulers.push(usage_alerts::spawn_scheduler(app.handle()));
-            schedulers.push(disk_monitor::spawn_disk_monitor(app.handle().clone()));
-        }
-
-        // Publish setup completion before consuming a launch queued by a
-        // second process. The callback can now use every managed state.
-        let repeated = app.state::<RepeatedLaunch>();
-        repeated.setup_ready.store(true, Ordering::Release);
-        popover::prewarm(app.handle());
-        let repeated_launch = repeated.pending.swap(false, Ordering::AcqRel);
-        if launch_intent == launch_intent::LaunchIntent::Explicit || repeated_launch {
-            let trigger =
-                if launch_intent == launch_intent::LaunchIntent::Explicit || !repeated_launch {
-                    main_window::OpenTrigger::ColdLaunch
-                } else {
-                    main_window::OpenTrigger::Interaction
-                };
-            if let Err(error) = open_launch_surface(app.handle(), trigger) {
-                ::tracing::warn!(
-                    event = "launch_surface_open_failed",
-                    trigger = "startup",
-                    error = %error
-                );
-            }
-        }
-
         Ok(())
     });
 
@@ -480,17 +311,12 @@ pub fn run() {
         RunEvent::ExitRequested { api, code, .. } if should_prevent_exit(code) => {
             api.prevent_exit();
         }
-        // A deliberate quit: stop the background tasks before the store
-        // they write to is dropped.
         RunEvent::Exit => {
             installed_checks::shutdown(app);
             #[cfg(target_os = "macos")]
             if let Some(manager) = app.try_state::<popover_peek::PopoverPeekManager>() {
                 manager.shutdown();
             }
-            // Ask a running report reduction to stop at its next probe.
-            // The reduction is read-only, so even a task that never sees
-            // the flag cannot corrupt durable evidence state.
             if let Some(insights) = app.try_state::<insights_ipc::InsightsController>() {
                 insights.cancel();
             }
@@ -500,12 +326,14 @@ pub fn run() {
                 guard.flush();
             }
         }
-        // Clicking the Dock icon restores the surface the current install owns.
         #[cfg(target_os = "macos")]
         RunEvent::Reopen {
             has_visible_windows,
             ..
         } => {
+            if !app.state::<RepeatedLaunch>().open_now() {
+                return;
+            }
             ::tracing::info!(
                 event = "main_window_open_source",
                 source = "dock_reopen",
@@ -521,6 +349,209 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+/// Finish retention and seed the registry before any window or scan can read sessions.
+async fn start_desktop(
+    app: &tauri::AppHandle,
+    data_dir: std::path::PathBuf,
+    intent: launch_intent::LaunchIntent,
+) -> Result<(), String> {
+    let store = retention::open_store(data_dir)
+        .await
+        .map_err(commands::fail)?;
+    let worker = app.clone();
+    tauri::async_runtime::spawn_blocking(move || prepare_desktop(&worker, store))
+        .await
+        .map_err(commands::fail)?;
+    main_window::on_main_value(app, move |app| {
+        finish_startup(app, intent).map_err(commands::fail)
+    })
+    .await?
+}
+
+/// Load persisted state on a blocking worker before the shell starts its schedulers.
+fn prepare_desktop(app: &tauri::AppHandle, store: Store) {
+    app.manage(runtime_pricing::PricingState::load(store.state_dir()));
+    app.manage(remediation::RemediationController::new(
+        store.state_dir().to_owned(),
+    ));
+    app.manage(main_window::MainWindowState::load(&store));
+    app.manage(onboarding_window::OnboardingWindowState::load(&store));
+    app.manage(insights_worker::WorkerHandle::default());
+    app.manage(jev::worker::WorkerHandle::default());
+    app.manage(installed_checks::InstalledChecks::default());
+    app.manage(insights_ipc::InsightsController::default());
+    let evidence_reconcile_started = std::time::Instant::now();
+    match store
+        .reconcile_evidence_revisions(&agents::evidence_cohort(), analysis::projection_revisions())
+    {
+        Ok(requeued) => ::tracing::info!(
+            event = "evidence_reconciled",
+            requeued,
+            elapsed_ms = evidence_reconcile_started.elapsed().as_millis() as u64
+        ),
+        Err(error) => ::tracing::error!(event = "evidence_reconcile_failed", error = %error),
+    }
+    if let Err(error) =
+        store.reconcile_remediations(time::OffsetDateTime::now_utc().unix_timestamp())
+    {
+        ::tracing::error!(event = "remediation_reconcile_failed", error = %error);
+    }
+    let source_resume_purge_started = std::time::Instant::now();
+    match store.purge_stale_source_resume(analysis::resume_revisions()) {
+        Ok(removed) => ::tracing::info!(
+            event = "source_resume_purged",
+            removed,
+            elapsed_ms = source_resume_purge_started.elapsed().as_millis() as u64
+        ),
+        Err(error) => ::tracing::error!(event = "source_resume_purge_failed", error = %error),
+    }
+
+    // The Overview's charts read through their own connection so they
+    // never queue behind the insights worker's writer-mutex bursts. Fall
+    // back to a writer clone on failure, so a reader that cannot open
+    // still leaves the app usable.
+    match store.open_reader(UI_READ_STORE_BUSY_TIMEOUT) {
+        Ok(reader) => {
+            ::tracing::info!(event = "ui_read_store_opened");
+            app.manage(UiReadStore(reader));
+        }
+        Err(error) => {
+            ::tracing::warn!(event = "ui_read_store_fallback", error = %error);
+            app.manage(UiReadStore(store.clone()));
+        }
+    }
+
+    app.manage(usage_alerts::LiveUsage::from_store(&store));
+    app.manage(session_lifecycle::SessionEvents::seeded(
+        &store,
+        scan::unix_now(),
+    ));
+    app.manage(store);
+    analytics::install(app);
+    analytics::record(
+        app,
+        analytics::event::EventName::AppLaunched,
+        analytics::event::Facts::default(),
+    );
+}
+
+/// Install native callbacks and open the requested surface on the event loop.
+fn finish_startup(
+    app: &tauri::AppHandle,
+    launch_intent: launch_intent::LaunchIntent,
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "cloud")]
+    cloud::initialize(app, app.state::<Store>().state_dir())?;
+    jev::settings::restore_at_launch(app);
+    // Apply the persisted theme before any window shows, so the first
+    // paint is already in the reader's chosen appearance. "system" and
+    // anything unrecognized mean: follow the OS.
+    let settings = app.state::<store::Store>().settings_snapshot();
+    app.set_theme(match settings.theme.as_str() {
+        "light" => Some(tauri::Theme::Light),
+        "dark" => Some(tauri::Theme::Dark),
+        _ => None,
+    });
+    startup_registration::reconcile(app, settings.launch_at_login);
+    app.manage(scan::ScanController::default());
+    #[cfg(feature = "cloud")]
+    cloud::folder_sync::preload(app);
+    app.manage(commands::session_stream::ActivityStreamState::default());
+    app.manage(Schedulers::default());
+    app.manage(popover::PopoverState::default());
+    app.manage(popover_peek::manager(
+        interface_scale::current(app).factor(),
+    ));
+    app.manage(updates::UpdaterState::default());
+    app.manage(notifications::NotificationState::default());
+    app.manage(storage_health::StorageHealth::default());
+    app.manage(settings::PendingPane::default());
+    app.manage(settings::SettingsWindowState::default());
+    app.manage(WindowRebuildState::default());
+    app.manage(antiburn_nudge::NotificationGate::default());
+
+    tray::create(app)?;
+    tray::install_usage_meter(app);
+    app_presence::apply_at_launch(app, &settings);
+    // After the tray, and on the main thread: the monitor reaches the
+    // menu-bar item to unlight it. The popover itself is lazy, and its
+    // dismissal path already treats a missing window as idle.
+    global_click::install(app);
+    main_window::install_visibility_observers(app);
+
+    // The HUD follows the desk it is on: a display that disconnects
+    // sends it to one still connected, and the display coming back
+    // takes it again. The watcher idles while the HUD is closed.
+    hud::spawn_display_watcher(app);
+    #[cfg(target_os = "macos")]
+    hud::restore_if_enabled(app);
+
+    // Registered before the update scheduler starts, so the first
+    // automatic check can see whether there is anything to check with.
+    install_updater(app);
+
+    // The notification window's manager and the chime player. The
+    // webview itself is created only when policy delivers a nudge.
+    nudges::init(app)?;
+    // Request Focus authorization only when the saved preferences permit it.
+    notifications::maybe_initialize_authorization(app);
+    local_tools::start(app);
+    cli_install::start(app);
+    agent_integrations::desktop::start(app, |app, validation| {
+        let runtime = match validation {
+            agent_integrations::desktop::CliValidation::Fresh => cli_install::resolve_cli(app),
+            agent_integrations::desktop::CliValidation::Cached => {
+                cli_install::inspect_cli(app).map_err(|error| error.to_string())
+            }
+        };
+        runtime.map(|runtime| agent_integrations::lifecycle::CliConnection {
+            executable: runtime.executable,
+            version: runtime.version,
+            sha256: runtime.sha256,
+            delivery_protocols: runtime.delivery_protocols,
+        })
+    });
+    // Only file metadata, but keep it off the launch path.
+    tauri::async_runtime::spawn_blocking(provider_usage::live::sources::log_cli_location);
+    let snapshot = app.state::<usage_alerts::LiveUsage>().snapshot();
+    tray::sync_usage(app, &snapshot, settings.live_usage_active(), true);
+    if let Some(schedulers) = app.try_state::<Schedulers>() {
+        analytics::install_schedulers(app, &schedulers);
+        schedulers.push(runtime_pricing::spawn_scheduler(app));
+        schedulers.push(session_lifecycle::spawn(app));
+        schedulers.push(session_projection::spawn(app));
+        schedulers.push(scan::spawn_scheduler(app));
+        schedulers.push(scan::live_poll::spawn_live_poll(app));
+        schedulers.push(retention::spawn_scheduler(app));
+        schedulers.push(insights_worker::spawn(app));
+        installed_checks::start(app);
+        schedulers.push(updates::spawn_scheduler(app));
+        schedulers.push(usage_alerts::spawn_scheduler(app));
+        schedulers.push(disk_monitor::spawn_disk_monitor(app.clone()));
+    }
+
+    // A Dock open or second launch during preparation needs only one window.
+    let repeated_launch = app.state::<RepeatedLaunch>().finish_setup();
+    if launch_intent == launch_intent::LaunchIntent::Explicit || repeated_launch {
+        let trigger = if launch_intent == launch_intent::LaunchIntent::Explicit {
+            main_window::OpenTrigger::ColdLaunch
+        } else {
+            main_window::OpenTrigger::Interaction
+        };
+        if let Err(error) = open_launch_surface(app, trigger) {
+            ::tracing::warn!(
+                event = "launch_surface_open_failed",
+                trigger = "startup",
+                error = %error
+            );
+        }
+    } else {
+        popover::prewarm(app);
+    }
+
+    Ok(())
 }
 
 /// Keep the tray process alive when a window is destroyed.
@@ -679,8 +710,7 @@ fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
             if manager.state().target.is_some() {
                 let app = window.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    tokio::task::yield_now().await;
-                    popover_peek::rebuild_if_targeted(&app);
+                    main_window::on_main(&app, popover_peek::rebuild_if_targeted);
                 });
             }
         }
@@ -803,6 +833,19 @@ mod tests {
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn launch_requests_wait_for_preparation_and_coalesce() {
+        let launch = super::RepeatedLaunch::default();
+        assert!(!launch.open_now());
+        assert!(!launch.open_now());
+        assert!(launch.finish_setup());
+        assert!(launch.open_now());
+
+        let background = super::RepeatedLaunch::default();
+        assert!(!background.finish_setup());
+        assert!(background.open_now());
+    }
 
     #[test]
     fn default_windows_can_request_session_limit_allocations() {

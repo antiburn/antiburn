@@ -299,7 +299,7 @@
 }
 
 .main-window-sidebar .sidebar-nav-footer > div:has(> .promotion-launcher) {
-  margin-block-end: var(--space-md);
+  padding-block-start: var(--space-md);
 }
 
 .promotion-launcher {

@@ -122,6 +122,7 @@ pub const MIGRATIONS: &[&str] = &[
     V104,
     V105,
     V106,
+    include_str!("selected_source_alias.sql"),
 ];
 
 /// Older rows without a checkout need one scan with the current grouping rules.

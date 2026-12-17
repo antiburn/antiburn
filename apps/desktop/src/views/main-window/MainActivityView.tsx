@@ -3,8 +3,8 @@ import {
   noteSessionMetric,
   sessionContext,
 } from "../../lib/sessionAnalytics"
-import { sessionHygieneFor } from "../../lib/useSessionHygiene"
-import { lazy, Suspense, useRef, useState, useSyncExternalStore } from "react"
+import { lazy, Suspense, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { SessionDetailBoundary } from "./SessionDetailBoundary"
 import { CalendarDays } from "lucide-react"
 
 import { SessionList, type SessionListEntry } from "../../components/session/SessionList"
@@ -27,7 +27,9 @@ import {
   useSnoozedBurnChecks,
 } from "../../lib/snoozedBurnChecks"
 import {
+  sessionHygieneFor,
   sessionHygieneIdentities,
+  useSessionHygieneResource,
   type SessionHygieneResource,
 } from "../../lib/useSessionHygiene"
 import { localSessionKey } from "../../lib/presentation/localIdentity"
@@ -49,6 +51,10 @@ const appendErrorMessage = "Could not load more sessions. Press Right Arrow to r
 const pendingCloudMessage = "Checking session sync status."
 const linkedSessionSearchLimit = 3
 
+function pauseSessionUpdates() {
+  return () => undefined
+}
+
 interface SessionItem extends CollectionItem {
   subject: SessionSubject
 }
@@ -64,7 +70,9 @@ function itemForSubject(subject: SessionSubject): SessionItem {
   }
 }
 
-function activityEntriesWithSpend(state: MainActivitySnapshot) {
+function activityEntriesWithSpend(
+  state: Pick<MainActivitySnapshot, "entries" | "settings" | "now" | "cloudSyncStatuses">,
+) {
   const calendarEntries = orderedActivityEntries(state)
   const highCostThresholdUsd = costOutlierThreshold(
     calendarEntries.flatMap((entry) => (entry.cost ? [entry.cost.totalUsd] : [])),
@@ -112,15 +120,15 @@ function effectiveSessionFilters(state: MainActivitySnapshot) {
 export function MainActivityView({
   active,
   session,
-  sessionHygiene,
+  sessionHygiene: sharedHygiene,
   onOpenQuota,
   onOpenMemory,
   onOpenRangeSettings,
 }: {
   active: boolean
   session: MainActivitySession
-  /** Fetched once above this view, pinned to the full unfiltered list. */
-  sessionHygiene: SessionHygieneResource
+  /** A host with an existing badge subscription can supply its cache. */
+  sessionHygiene?: SessionHygieneResource
   /** Open one quota window on the Quota screen. Omitted where there is no
    *  Quota screen to open. */
   onOpenQuota?: (target: SessionQuotaOpenTarget) => void
@@ -138,14 +146,25 @@ export function MainActivityView({
     (AdjacentScope & { append?: Promise<void>; loadMore?: true; direction?: "previous" }) | null
   >(null)
   const state = useSyncExternalStore(
-    active ? session.subscribe : session.subscribeInactive,
+    active ? session.subscribe : pauseSessionUpdates,
     session.getSnapshot,
     session.getSnapshot,
   )
+  const { entries, settings, now, cloudSyncStatuses } = state
+  const readBadges = !sharedHygiene && active && state.active
+  const identities = useMemo(
+    () => (readBadges ? sessionHygieneIdentities(entries ?? []) : []),
+    [entries, readBadges],
+  )
+  const localHygiene = useSessionHygieneResource(identities, readBadges)
+  const sessionHygiene = sharedHygiene ?? localHygiene
   const snoozes = useSnoozedBurnChecks()
-  const snoozedDetectors = snoozedDetectorIds(snoozes.records)
+  const snoozedDetectors = useMemo(() => snoozedDetectorIds(snoozes.records), [snoozes.records])
   const hygieneBySession = sessionHygiene.snapshot
-  const { entries: eligibleEntries, highCostThresholdUsd } = activityEntriesWithSpend(state)
+  const { entries: eligibleEntries, highCostThresholdUsd } = useMemo(
+    () => activityEntriesWithSpend({ entries, settings, now, cloudSyncStatuses }),
+    [entries, settings, now, cloudSyncStatuses],
+  )
   const filters = effectiveSessionFilters(state)
   const cloudCountsPending =
     state.cloudSyncAvailable &&
@@ -154,15 +173,21 @@ export function MainActivityView({
       eligibleEntries.some((entry) => entry.sessionId && !entry.cloudSync))
   const awaitingCloudFilter = !!filters.cloudSync && cloudCountsPending
   const cloudFilterError = !!filters.cloudSync && state.cloudSyncError
-  const filteredEntries =
-    snoozes.status === "ready"
-      ? filterSessionEntries(eligibleEntries, hygieneBySession, filters, snoozedDetectors)
-      : []
-  const counts = sessionFilterCounts(
-    eligibleEntries,
-    hygieneBySession,
-    filters,
-    snoozedDetectors,
+  const filteredEntries = useMemo(() => {
+    if (snoozes.status !== "ready") return []
+    // Badge results do not change the order or membership of the unfiltered list.
+    if (
+      !filters.agents.length &&
+      filters.result === "all" &&
+      filters.spend === "all" &&
+      !filters.cloudSync
+    )
+      return eligibleEntries
+    return filterSessionEntries(eligibleEntries, hygieneBySession, filters, snoozedDetectors)
+  }, [snoozes.status, eligibleEntries, hygieneBySession, filters, snoozedDetectors])
+  const counts = useMemo(
+    () => sessionFilterCounts(eligibleEntries, hygieneBySession, filters, snoozedDetectors),
+    [eligibleEntries, hygieneBySession, filters, snoozedDetectors],
   )
   const agents = [...new Set([...state.availableAgents, ...Object.keys(counts.agents)])].sort(
     (left, right) => agentDisplayName(left).localeCompare(agentDisplayName(right)),
@@ -179,8 +204,14 @@ export function MainActivityView({
   const awaitingResultRead = resultEvidenceStates.includes(undefined)
   const awaitingResultFilter =
     awaitingResultRead || resultEvidenceStates.some(hasUnresolvedCheckEvidence)
-  const ordered = filteredEntries.filter((entry) => entry.sessionId)
-  const items = ordered.map((entry) => itemForSubject(subjectForEntry(entry)))
+  const ordered = useMemo(
+    () => filteredEntries.filter((entry) => entry.sessionId),
+    [filteredEntries],
+  )
+  const items = useMemo(
+    () => ordered.map((entry) => itemForSubject(subjectForEntry(entry))),
+    [ordered],
+  )
   const selected = state.subject ? itemForSubject(state.subject) : null
   const loadedIndex = selected
     ? eligibleEntries.findIndex((entry) => sessionKey(subjectForEntry(entry)) === selected.id)
@@ -704,7 +735,7 @@ export function MainActivityView({
               onOpenDetail={(entry) => {
                 if (entry.sessionId) openDetail(itemForSubject(subjectForEntry(entry)))
               }}
-              active={state.active && visible}
+              active={active && state.active && visible}
               renderAgentIcon={renderAgentIcon}
               now={new Date(state.now)}
               badgeMetric={state.settings.sessionBadgeMetric}
@@ -729,7 +760,7 @@ export function MainActivityView({
           }
         >
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            {state.analysis?.error && (
+            {state.analysis?.error && !state.analysis.payload && (
               <div role="status" className="px-4 py-2 type-callout text-label-secondary">
                 Could not refresh this session.{" "}
                 <button className="text-label underline" onClick={session.refreshAnalysis}>
@@ -742,44 +773,51 @@ export function MainActivityView({
                 {detailStatus}
               </p>
             )}
-            <SessionPane
-              embedded
-              active={state.active}
-              subject={item.subject}
-              payload={state.analysis?.key === item.id ? state.analysis.payload : null}
-              loading={state.loading}
-              refreshing={state.refreshing}
-              error={state.analysis?.error ?? false}
-              {...(retryPreviousChecks ||
-              (!previous && canLocateSelection) ||
-              (requiresFilterEvidence && loadedIndex > 0)
-                ? { onPrev: () => void navigateAdjacent("previous") }
-                : previous
-                  ? { onPrev: () => session.selectEntry(previous, true) }
-                  : {})}
-              {...(retryChecks && !retryPreviousChecks
-                ? { onNext: () => void navigateAdjacent("next") }
-                : next && !requiresFilterEvidence
-                  ? { onNext: () => session.selectEntry(next, true) }
-                  : canLocateSelection
-                    ? { onNext: () => void navigateAdjacent("next") }
-                    : next || (loadedIndex >= 0 && state.hasMoreSessions)
-                      ? { onNext: () => void navigateAdjacent("next", !next) }
-                      : requiresFilterEvidence &&
-                          loadedIndex >= 0 &&
-                          loadedIndex < eligibleEntries.length - 1
-                        ? { onNext: () => void navigateAdjacent("next") }
-                        : {})}
-              onOpenSession={session.openRelated}
-              onDetailInteraction={(interaction, badge) =>
-                session.noteDetailAction(item.id, interaction, badge)
-              }
-              sessionQuota={state.sessionQuota}
-              {...(onOpenQuota ? { onOpenQuota } : {})}
-              sessionMemories={state.sessionMemories}
-              {...(onOpenMemory ? { onOpenMemory } : {})}
-              onDeleted={session.deleted}
-            />
+            <SessionDetailBoundary
+              key={item.id}
+              onRetry={session.refreshAnalysis}
+              analysis={state.analysis}
+              busy={state.loading || state.refreshing}
+            >
+              <SessionPane
+                embedded
+                active={active && state.active}
+                subject={item.subject}
+                payload={state.analysis?.key === item.id ? state.analysis.payload : null}
+                loading={state.loading}
+                refreshing={state.refreshing}
+                error={state.analysis?.error ?? false}
+                {...(retryPreviousChecks ||
+                (!previous && canLocateSelection) ||
+                (requiresFilterEvidence && loadedIndex > 0)
+                  ? { onPrev: () => void navigateAdjacent("previous") }
+                  : previous
+                    ? { onPrev: () => session.selectEntry(previous, true) }
+                    : {})}
+                {...(retryChecks && !retryPreviousChecks
+                  ? { onNext: () => void navigateAdjacent("next") }
+                  : next && !requiresFilterEvidence
+                    ? { onNext: () => session.selectEntry(next, true) }
+                    : canLocateSelection
+                      ? { onNext: () => void navigateAdjacent("next") }
+                      : next || (loadedIndex >= 0 && state.hasMoreSessions)
+                        ? { onNext: () => void navigateAdjacent("next", !next) }
+                        : requiresFilterEvidence &&
+                            loadedIndex >= 0 &&
+                            loadedIndex < eligibleEntries.length - 1
+                          ? { onNext: () => void navigateAdjacent("next") }
+                          : {})}
+                onOpenSession={session.openRelated}
+                onDetailInteraction={(interaction, badge) =>
+                  session.noteDetailAction(item.id, interaction, badge)
+                }
+                sessionQuota={state.sessionQuota}
+                {...(onOpenQuota ? { onOpenQuota } : {})}
+                sessionMemories={state.sessionMemories}
+                {...(onOpenMemory ? { onOpenMemory } : {})}
+                onDeleted={session.deleted}
+              />
+            </SessionDetailBoundary>
           </div>
         </Suspense>
       )}

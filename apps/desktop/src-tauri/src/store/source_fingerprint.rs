@@ -6,6 +6,13 @@
 use super::*;
 use antiburn_local::analysis::SourceFormat;
 
+// A payload repair can leave the admission revision unchanged. Check a size
+// failure once a day, without keeping the evidence queue active between checks.
+const DUE_EPOCH: &str = "CASE WHEN fingerprint_next_attempt_at_epoch = 9223372036854775807
+    THEN COALESCE(fingerprint_checked_at_epoch, 0) +
+        CASE WHEN fingerprint_retry_count = 0 THEN 86400 ELSE MIN(300, 1 << MIN(fingerprint_retry_count - 1, 9)) END
+    ELSE COALESCE(fingerprint_next_attempt_at_epoch, 0) END";
+
 fn reconciliation_delay(updated_at_epoch: Option<i64>, now: i64) -> i64 {
     match updated_at_epoch.map(|updated| now.saturating_sub(updated).max(0)) {
         None | Some(0..=3600) => 300,
@@ -25,6 +32,7 @@ pub(crate) struct PendingSourceFingerprint {
     pub(crate) admission_revision: String,
     pub(crate) source_path: Option<String>,
     pub(super) fingerprint: Option<String>,
+    oversized: bool,
     pub(crate) updated_at_epoch: Option<i64>,
     pub(super) global_fence: u64,
 }
@@ -57,8 +65,9 @@ impl Store {
         Ok(connection
             .query_row(
                 "SELECT incarnation, source_generation, source_label, admission_revision,
-                    fingerprint_source_path, source_fingerprint, updated_at_epoch, source_format
-                FROM session WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+                    fingerprint_source_path, source_fingerprint, updated_at_epoch, source_format,
+                    fingerprint_next_attempt_at_epoch IS 9223372036854775807
+                FROM current_session WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
                   AND admission_revision IS NOT NULL AND source_kind = 'providerDb'
                   AND environment_key = 'native' AND agent = 'opencode'
                    AND source_format IN ('\"open_code_sqlite_v2\"', '\"open_code_v2_sqlite\"')",
@@ -82,6 +91,7 @@ impl Store {
                         admission_revision: row.get(3)?,
                         source_path: row.get(4)?,
                         fingerprint: row.get(5)?,
+                        oversized: row.get(8)?,
                         updated_at_epoch: row.get(6)?,
                         global_fence: self.destructive_write_epoch.load(Ordering::Acquire),
                     })
@@ -97,7 +107,7 @@ impl Store {
         revision: &str,
     ) -> Result<bool> {
         Ok(self.lock().query_row(
-            "SELECT EXISTS(SELECT 1 FROM session
+            "SELECT EXISTS(SELECT 1 FROM current_session
               WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
                 AND admission_revision = ?4 AND fingerprint_source_path IS NULL)",
             params![key.environment_key, key.agent, key.session_id, revision],
@@ -135,16 +145,19 @@ impl Store {
               WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
                 AND incarnation = ?4 AND source_generation = ?5 AND source_label = ?6
                 AND source_kind = 'providerDb'
-                AND admission_revision = ?7 AND source_fingerprint IS ?9",
+                AND admission_revision = ?7 AND source_fingerprint IS ?9
+                AND EXISTS (SELECT 1 FROM current_session
+                    WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3)",
             params![pending.key.environment_key, pending.key.agent, pending.key.session_id,
                 pending.incarnation, pending.generation, pending.source_label,
                 pending.admission_revision, fingerprint, pending.fingerprint, now, next_attempt],
         )? == 1;
         if changed
-            && (pending
-                .fingerprint
-                .as_deref()
-                .is_some_and(|old| old != fingerprint)
+            && (pending.oversized
+                || pending
+                    .fingerprint
+                    .as_deref()
+                    .is_some_and(|old| old != fingerprint)
                 || evidence_source_missing_in(&transaction, &pending.key)?)
         {
             enroll_evidence_after_source_update_in(&transaction, &pending.key, now, true)?;
@@ -153,12 +166,70 @@ impl Store {
         Ok(changed)
     }
 
+    /// Keep the last publication, but stop rapid retries for this revision. A
+    /// changed admission revision resets the deadline in session persistence.
+    pub(crate) fn stop_oversized_fingerprint(
+        &self,
+        pending: &PendingSourceFingerprint,
+        now: i64,
+        stopped: impl Fn() -> bool,
+    ) -> Result<bool> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if stopped() || self.destructive_write_epoch.load(Ordering::Acquire) != pending.global_fence
+        {
+            return Ok(false);
+        }
+        let changed = transaction.execute(
+            "UPDATE session SET fingerprint_in_flight = 0, strict_fingerprint_pending = 1,
+                    fingerprint_next_attempt_at_epoch = ?9, fingerprint_retry_count = 0,
+                    fingerprint_checked_at_epoch = ?11
+              WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+                AND incarnation = ?4 AND source_generation = ?5 AND admission_revision = ?6
+                AND source_label = ?7 AND fingerprint_source_path IS ?8
+                AND fingerprint_in_flight = 1 AND source_fingerprint IS ?10
+                AND EXISTS (SELECT 1 FROM current_session
+                    WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3)",
+            params![
+                pending.key.environment_key,
+                pending.key.agent,
+                pending.key.session_id,
+                pending.incarnation,
+                pending.generation,
+                pending.admission_revision,
+                pending.source_label,
+                pending.source_path,
+                i64::MAX,
+                pending.fingerprint,
+                now
+            ],
+        )? == 1;
+        if changed {
+            transaction.execute(
+                "UPDATE session_evidence SET status = 'failed',
+                    last_error = ?4,
+                    lease_expires_at_epoch = NULL, next_attempt_at_epoch = NULL
+                 WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3",
+                params![
+                    pending.key.environment_key,
+                    pending.key.agent,
+                    pending.key.session_id,
+                    FINGERPRINT_SIZE_LIMIT_ERROR
+                ],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(changed)
+    }
+
     pub(crate) fn next_source_fingerprint_attempt(&self) -> Result<Option<i64>> {
         Ok(self.lock().query_row(
-            "SELECT MIN(COALESCE(fingerprint_next_attempt_at_epoch, 0)) FROM session
+            &format!(
+                "SELECT MIN({DUE_EPOCH}) FROM current_session
               WHERE fingerprint_source_path IS NOT NULL AND fingerprint_in_flight = 0
                 AND environment_key = 'native' AND agent = 'opencode' AND source_kind = 'providerDb'
-                 AND source_format IN ('\"open_code_sqlite_v2\"', '\"open_code_v2_sqlite\"')",
+                 AND source_format IN ('\"open_code_sqlite_v2\"', '\"open_code_v2_sqlite\"')"
+            ),
             [],
             |row| row.get(0),
         )?)
@@ -206,16 +277,16 @@ impl Store {
         }
         // An idle scan needs no writer. Recheck eligibility when claiming each candidate.
         let keys = {
-            let mut statement = connection.prepare(
-                "SELECT environment_key, agent, session_id FROM session
+            let mut statement = connection.prepare(&format!(
+                "SELECT environment_key, agent, session_id FROM current_session
                   WHERE fingerprint_source_path IS NOT NULL AND fingerprint_in_flight = 0
                     AND environment_key = 'native' AND agent = 'opencode' AND source_kind = 'providerDb'
                      AND source_format IN ('\"open_code_sqlite_v2\"', '\"open_code_v2_sqlite\"')
-                    AND COALESCE(fingerprint_next_attempt_at_epoch, 0) <= ?1
+                    AND ({DUE_EPOCH}) <= ?1
                     AND (strict_fingerprint_pending = 1 OR fingerprint_checked_at_epoch IS NULL
                          OR fingerprint_checked_at_epoch < ?3)
-                  ORDER BY COALESCE(fingerprint_next_attempt_at_epoch, 0), first_seen_at LIMIT ?2"
-            )?;
+                  ORDER BY {DUE_EPOCH}, first_seen_at LIMIT ?2"
+            ))?;
             statement
                 .query_map(
                     params![now, limit + excluded.len(), pass_started_at],
@@ -247,15 +318,15 @@ impl Store {
                 && pending.source_path.is_some()
             {
                 let claimed = transaction.execute(
-                    "UPDATE session SET fingerprint_in_flight = 1 WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
+                    &format!("UPDATE session SET fingerprint_in_flight = 1 WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3
                        AND incarnation = ?4 AND source_generation = ?5 AND admission_revision = ?6
                        AND source_fingerprint IS ?7 AND fingerprint_in_flight = 0
                        AND source_kind = 'providerDb' AND fingerprint_source_path IS ?9
                        AND source_label = ?10
-                       AND COALESCE(fingerprint_next_attempt_at_epoch, 0) <= ?8
+                       AND ({DUE_EPOCH}) <= ?8
                        AND source_format IN ('\"open_code_sqlite_v2\"', '\"open_code_v2_sqlite\"')
                        AND (strict_fingerprint_pending = 1 OR fingerprint_checked_at_epoch IS NULL
-                            OR fingerprint_checked_at_epoch < ?11)",
+                            OR fingerprint_checked_at_epoch < ?11)"),
                     params![key.environment_key, key.agent, key.session_id, pending.incarnation,
                         pending.generation, pending.admission_revision, pending.fingerprint, now,
                         pending.source_path, pending.source_label, pass_started_at],
@@ -282,6 +353,7 @@ impl Store {
         }
         connection.execute(
             "UPDATE session SET fingerprint_in_flight = 0,
+                    fingerprint_checked_at_epoch = CASE WHEN ?12 AND NOT ?5 THEN ?4 ELSE fingerprint_checked_at_epoch END,
                     fingerprint_next_attempt_at_epoch = MAX(COALESCE(fingerprint_next_attempt_at_epoch, 0),
                         ?4 + CASE WHEN ?5 THEN 0 ELSE MIN(300, 1 << MIN(fingerprint_retry_count, 9)) END),
                     fingerprint_retry_count = fingerprint_retry_count + CASE WHEN ?5 THEN 0 ELSE 1 END
@@ -291,7 +363,7 @@ impl Store {
                 AND admission_revision = ?10 AND source_fingerprint IS ?11",
             params![pending.key.environment_key, pending.key.agent, pending.key.session_id, now, cancelled,
                 pending.incarnation, pending.source_label, pending.source_path,
-                pending.generation, pending.admission_revision, pending.fingerprint],
+                pending.generation, pending.admission_revision, pending.fingerprint, pending.oversized],
         )?;
         Ok(())
     }

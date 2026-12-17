@@ -116,7 +116,8 @@ async fn packaged_debug_skill_finds_and_reads_a_local_session_after_reset() {
         .find(|line| line.contains(" search 'invoice retry'"))
         .unwrap();
     let results = run(search, &[]);
-    let identity = &results["sessions"][0]["local"]["identity"];
+    assert_eq!(results["source"], "local");
+    let identity = &results["items"][0]["identity"];
     let get = skill
         .lines()
         .find(|line| line.contains(" get '<session_id>'"))
@@ -132,6 +133,7 @@ async fn packaged_debug_skill_finds_and_reads_a_local_session_after_reset() {
             identity["environment_key"].as_str().unwrap(),
         ],
     );
+    assert_eq!(document["source"], "local");
     assert_eq!(document["session_id"], identity["session_id"]);
     assert_eq!(
         document["document"]["messages"][0]["parts"][0]["text"],

@@ -78,6 +78,36 @@ pub struct TouchedLane {
     pub lane: String,
 }
 
+/// Include a full weekly window before the reporter's 14-day reset cutoff.
+/// The reporter resolves actual boundaries and checks durable report markers.
+#[cfg(feature = "analytics")]
+pub(crate) fn recent_quota_lanes(store: &Store, now: i64) -> anyhow::Result<Vec<TouchedLane>> {
+    const PAGE_SIZE: usize = 128;
+    let since = now - 21 * 86_400;
+    let mut lanes = std::collections::BTreeSet::new();
+    let mut after = None;
+    loop {
+        let page = store.provider_usage_periods_changed_since(since, after, PAGE_SIZE)?;
+        for period in &page.periods {
+            if let Some(lane) = lane_for_period(period) {
+                lanes.insert((period.provider.clone(), period.account_key.clone(), lane));
+            }
+        }
+        if page.periods.len() < PAGE_SIZE {
+            break;
+        }
+        after = page.next_after_id;
+    }
+    Ok(lanes
+        .into_iter()
+        .map(|(provider, account_key, lane)| TouchedLane {
+            provider,
+            account_key,
+            lane,
+        })
+        .collect())
+}
+
 /// Whether a turn's model id belongs to a provider's named model scope, such
 /// as Anthropic's supplemental "Fable" weekly window.
 ///
@@ -108,25 +138,34 @@ pub(crate) fn model_matches_scope(model_id: &str, scope_label: &str) -> bool {
         .any(|window| window == label_segments.as_slice())
 }
 
-/// Learn the dollars-per-percent factor from durable meter readings.
-///
-/// Bounded the same way `ledger::reconcile` is: one shared gate across store
-/// clones skips a pass already running, and a fixed ceiling on observation
-/// pairs caps the work. Call this wherever `ledger::reconcile` runs today.
-///
-/// Returns the `(provider, account, lane)` groups this pass touched, with plan
-/// and tier values for analytics, without querying the store a second time,
-/// alongside the same groups named with their account key for the caller's
-/// own closed-window analytics pass.
-pub fn learn(store: &Store, now_epoch: i64) -> (Vec<LearnedFactor>, Vec<TouchedLane>) {
+/// A pass can commit a changed estimate before another lane fails.
+#[derive(Default)]
+pub(crate) struct LearningPass {
+    pub learned: Vec<LearnedFactor>,
+    pub touched: Vec<TouchedLane>,
+    pub changed: bool,
+    pub complete: bool,
+}
+
+/// Learn from durable readings. Retry on a later wake if the store is busy,
+/// the pass fails, or the pair budget runs out.
+pub(crate) fn learn(store: &Store, now_epoch: i64) -> LearningPass {
+    let mut result = LearningPass::default();
     let Some(_in_flight) = store.try_begin_limit_factor_learn() else {
-        return (Vec::new(), Vec::new());
+        return result;
     };
+    match learn_periods(store, now_epoch, &mut result) {
+        Ok(complete) => result.complete = complete,
+        Err(error) => ::tracing::warn!(event = "limit_factor_learning_failed", error = %error),
+    }
+    result
+}
+
+fn learn_periods(store: &Store, now_epoch: i64, result: &mut LearningPass) -> anyhow::Result<bool> {
     let recompute_since = now_epoch - RECOMPUTE_WINDOW_SECS;
-    let Ok(periods) = store.provider_limit_candidate_periods(recompute_since) else {
-        ::tracing::warn!(event = "limit_factor_candidate_periods_failed");
-        return (Vec::new(), Vec::new());
-    };
+    let periods = store.provider_limit_candidate_periods(recompute_since)?;
+    let mut finished = Vec::new();
+    let mut all_processed = true;
 
     let mut pairs_used = 0usize;
     // `periods` is ordered by `last_observed_epoch` descending, so the first
@@ -134,34 +173,29 @@ pub fn learn(store: &Store, now_epoch: i64) -> (Vec<LearnedFactor>, Vec<TouchedL
     let mut current_period: BTreeMap<(String, String, String), i64> = BTreeMap::new();
     for period in &periods {
         if pairs_used >= MAX_OBSERVATION_PAIRS {
+            all_processed = false;
             break;
         }
         let Some(lane) = lane_for_period(period) else {
             continue;
         };
-        let Ok(Some(history)) = store.provider_usage_period_history(period.id) else {
+        let Some(history) = store.provider_usage_period_history(period.id)? else {
             continue;
         };
-        let Ok(existing) = store.factor_samples_for_period(period.id) else {
-            continue;
-        };
+        let existing = store.factor_samples_for_period(period.id)?;
         // Scope "a delta sample already exists" to the account's current
         // plan and tier, so a fresh plan can still seed its own window-start
         // sample instead of being blocked by an older plan's delta history.
         let (plan, plan_tier) = store
-            .latest_observation_plan(&period.provider, &period.account_key, &lane)
-            .ok()
-            .flatten()
+            .latest_observation_plan(&period.provider, &period.account_key, &lane)?
             .unwrap_or((None, None));
-        let has_delta_before = store
-            .has_delta_factor_sample(
-                &period.provider,
-                &period.account_key,
-                &lane,
-                plan.as_deref(),
-                plan_tier.as_deref(),
-            )
-            .unwrap_or(true);
+        let has_delta_before = store.has_delta_factor_sample(
+            &period.provider,
+            &period.account_key,
+            &lane,
+            plan.as_deref(),
+            plan_tier.as_deref(),
+        )?;
         let pass = SamplePass {
             existing: &existing,
             recompute_since,
@@ -175,31 +209,31 @@ pub fn learn(store: &Store, now_epoch: i64) -> (Vec<LearnedFactor>, Vec<TouchedL
             &history.observations,
             has_delta_before,
             &pass,
-        );
+        )?;
         pairs_used += produced;
         // A pass that stopped mid-period on its budget must not advance the
         // cursor: the period stays a candidate so the next pass finishes it.
         if complete {
-            let _ = store.advance_learn_cursor(period.id, period.last_observed_epoch);
+            finished.push(period);
+        } else {
+            all_processed = false;
         }
         current_period
             .entry((period.provider.clone(), period.account_key.clone(), lane))
             .or_insert(period.id);
     }
 
-    let mut learned = Vec::new();
-    let mut touched = Vec::new();
     for ((provider, account_key, lane), period_id) in current_period {
-        recompute_point(store, &provider, &account_key, &lane, now_epoch);
+        result.changed |= recompute_point(store, &provider, &account_key, &lane, now_epoch)?;
         let residual =
-            compute_residual(store, &provider, &account_key, &lane, period_id, now_epoch);
-        touched.push(TouchedLane {
+            compute_residual(store, &provider, &account_key, &lane, period_id, now_epoch)?;
+        result.touched.push(TouchedLane {
             provider: provider.clone(),
             account_key: account_key.clone(),
             lane: lane.clone(),
         });
-        if let Ok(Some(point)) = store.latest_factor_point(&provider, &account_key, &lane) {
-            learned.push(LearnedFactor {
+        if let Some(point) = store.latest_factor_point(&provider, &account_key, &lane)? {
+            result.learned.push(LearnedFactor {
                 provider,
                 lane,
                 usd_per_percent: point.usd_per_percent,
@@ -209,7 +243,11 @@ pub fn learn(store: &Store, now_epoch: i64) -> (Vec<LearnedFactor>, Vec<TouchedL
             });
         }
     }
-    (learned, touched)
+    // Failed point or residual writes must leave old periods eligible for retry.
+    for period in finished {
+        store.advance_learn_cursor(period.id, period.last_observed_epoch)?;
+    }
+    Ok(all_processed)
 }
 
 /// The state one call to [`build_period_samples`] needs beyond the period
@@ -234,7 +272,7 @@ fn build_period_samples(
     observations: &[ProviderUsageObservation],
     has_delta_before: bool,
     pass: &SamplePass<'_>,
-) -> (usize, bool) {
+) -> anyhow::Result<(usize, bool)> {
     let model_scope = model_scope_for_period(period);
     let authoritative: Vec<&ProviderUsageObservation> = observations
         .iter()
@@ -264,13 +302,13 @@ fn build_period_samples(
             first_positive.observed_at_epoch,
             pass.recompute_since,
         )
-        && let Ok(Some(dollars)) = store.attributed_turn_dollars_between(
+        && let Some(dollars) = store.attributed_turn_dollars_between(
             &period.provider,
             &period.account_key,
             window_start,
             first_positive.observed_at_epoch,
             model_scope,
-        )
+        )?
     {
         let totals = sum_dollars(&dollars);
         let sample = FactorSample {
@@ -293,9 +331,8 @@ fn build_period_samples(
             source_id: first_positive.source_id.clone(),
             computed_at_epoch: pass.now_epoch,
         };
-        if store.upsert_factor_sample(&sample).is_ok() {
-            used += 1;
-        }
+        store.upsert_factor_sample(&sample)?;
+        used += 1;
     }
 
     // Delta samples: adjacent readings inside the period, as `delta_pairs`
@@ -315,13 +352,14 @@ fn build_period_samples(
         ) {
             continue;
         }
-        let Ok(Some(dollars)) = store.attributed_turn_dollars_between(
+        let Some(dollars) = store.attributed_turn_dollars_between(
             &period.provider,
             &period.account_key,
             base.observed_at_epoch,
             observation.observed_at_epoch,
             model_scope,
-        ) else {
+        )?
+        else {
             continue;
         };
         let totals = sum_dollars(&dollars);
@@ -359,11 +397,10 @@ fn build_period_samples(
             source_id: observation.source_id.clone(),
             computed_at_epoch: pass.now_epoch,
         };
-        if store.upsert_factor_sample(&sample).is_ok() {
-            used += 1;
-        }
+        store.upsert_factor_sample(&sample)?;
+        used += 1;
     }
-    (used, complete)
+    Ok((used, complete))
 }
 
 /// Pair adjacent readings inside one period into delta candidates.
@@ -434,15 +471,15 @@ fn sum_dollars(rows: &[AttributedSessionDollars]) -> (f64, f64, f64, f64, i64) {
 
 /// Recompute the factor for one account and lane, and append a point when it
 /// moved enough, the method changed, or the plan changed.
-fn recompute_point(store: &Store, provider: &str, account_key: &str, lane: &str, now_epoch: i64) {
-    let current_point = store
-        .latest_factor_point(provider, account_key, lane)
-        .ok()
-        .flatten();
-    let latest_plan = store
-        .latest_observation_plan(provider, account_key, lane)
-        .ok()
-        .flatten();
+fn recompute_point(
+    store: &Store,
+    provider: &str,
+    account_key: &str,
+    lane: &str,
+    now_epoch: i64,
+) -> anyhow::Result<bool> {
+    let current_point = store.latest_factor_point(provider, account_key, lane)?;
+    let latest_plan = store.latest_observation_plan(provider, account_key, lane)?;
     let plan_changed = match (&current_point, &latest_plan) {
         (Some(point), Some((plan, plan_tier))) => {
             point.plan.as_deref() != plan.as_deref()
@@ -451,9 +488,12 @@ fn recompute_point(store: &Store, provider: &str, account_key: &str, lane: &str,
         _ => false,
     };
 
-    let recent = store
-        .delta_factor_samples_since(provider, account_key, lane, now_epoch - FACTOR_WINDOW_SECS)
-        .unwrap_or_default();
+    let recent = store.delta_factor_samples_since(
+        provider,
+        account_key,
+        lane,
+        now_epoch - FACTOR_WINDOW_SECS,
+    )?;
     let recent = filter_by_plan(recent, plan_changed, latest_plan.as_ref());
 
     let computed = if recent.len() >= 3 {
@@ -467,9 +507,7 @@ fn recompute_point(store: &Store, provider: &str, account_key: &str, lane: &str,
             )
         })
     } else {
-        let all = store
-            .all_delta_factor_samples(provider, account_key, lane)
-            .unwrap_or_default();
+        let all = store.all_delta_factor_samples(provider, account_key, lane)?;
         let all = filter_by_plan(all, plan_changed, latest_plan.as_ref());
         if let Some(newest) = newest_sample(&all) {
             Some((
@@ -487,16 +525,16 @@ fn recompute_point(store: &Store, provider: &str, account_key: &str, lane: &str,
                 lane,
                 plan_changed,
                 latest_plan.as_ref(),
-            )
+            )?
         }
     };
 
     let Some((value, method, sample_count, (plan, plan_tier), effective_at_epoch)) = computed
     else {
-        return;
+        return Ok(false);
     };
     if !value.is_finite() || value <= 0.0 {
-        return;
+        return Ok(false);
     }
 
     let should_append = match &current_point {
@@ -508,9 +546,9 @@ fn recompute_point(store: &Store, provider: &str, account_key: &str, lane: &str,
         }
     };
     if !should_append {
-        return;
+        return Ok(false);
     }
-    let _ = store.upsert_factor_point(&FactorPoint {
+    store.upsert_factor_point(&FactorPoint {
         id: 0,
         provider: provider.to_string(),
         account_key: account_key.to_string(),
@@ -521,7 +559,8 @@ fn recompute_point(store: &Store, provider: &str, account_key: &str, lane: &str,
         sample_count: sample_count as i64,
         plan,
         plan_tier,
-    });
+    })?;
+    Ok(true)
 }
 
 fn window_start_factor(
@@ -531,29 +570,28 @@ fn window_start_factor(
     lane: &str,
     plan_changed: bool,
     latest_plan: Option<&(Option<String>, Option<String>)>,
-) -> Option<FactorEstimate> {
-    let sample = store
-        .latest_window_start_factor_sample(provider, account_key, lane)
-        .ok()
-        .flatten()?;
+) -> anyhow::Result<Option<FactorEstimate>> {
+    let Some(sample) = store.latest_window_start_factor_sample(provider, account_key, lane)? else {
+        return Ok(None);
+    };
     if plan_changed
         && let Some((plan, plan_tier)) = latest_plan
         && (sample.plan.as_deref() != plan.as_deref()
             || sample.plan_tier.as_deref() != plan_tier.as_deref())
     {
-        return None;
+        return Ok(None);
     }
     let delta = sample.percent_delta();
     if delta.is_nan() || delta <= 0.0 {
-        return None;
+        return Ok(None);
     }
-    Some((
+    Ok(Some((
         sample.total_usd() / delta,
         "window_start",
         1,
         (sample.plan.clone(), sample.plan_tier.clone()),
         sample.to_epoch,
-    ))
+    )))
 }
 
 fn relative_change(previous: f64, current: f64) -> f64 {
@@ -637,37 +675,48 @@ fn compute_residual(
     lane: &str,
     period_id: i64,
     now_epoch: i64,
-) -> Option<(f64, f64)> {
-    let history = store.provider_usage_period_history(period_id).ok()??;
-    let latest =
-        history.observations.iter().rev().find(|observation| {
-            observation.is_authoritative && observation.used_percent.is_some()
-        })?;
+) -> anyhow::Result<Option<(f64, f64)>> {
+    let Some(history) = store.provider_usage_period_history(period_id)? else {
+        return Ok(None);
+    };
+    let Some(latest) = history
+        .observations
+        .iter()
+        .rev()
+        .find(|observation| observation.is_authoritative && observation.used_percent.is_some())
+    else {
+        return Ok(None);
+    };
     // The point in effect when the meter took this reading, not necessarily
     // the newest point overall: a later plan change should not restate an
     // older period's residual under today's factor.
-    let point = store
-        .factor_point_at(provider, account_key, lane, latest.observed_at_epoch)
-        .ok()??;
+    let Some(point) =
+        store.factor_point_at(provider, account_key, lane, latest.observed_at_epoch)?
+    else {
+        return Ok(None);
+    };
     if point.usd_per_percent.is_nan() || point.usd_per_percent <= 0.0 {
-        return None;
+        return Ok(None);
     }
-    let window_start = window_start_epoch(&history.period, lane)?;
-    let dollars = store
-        .attributed_turn_dollars_between(
-            provider,
-            account_key,
-            window_start,
-            latest.observed_at_epoch,
-            model_scope_for_period(&history.period),
-        )
-        .ok()??;
+    let Some(window_start) = window_start_epoch(&history.period, lane) else {
+        return Ok(None);
+    };
+    let Some(dollars) = store.attributed_turn_dollars_between(
+        provider,
+        account_key,
+        window_start,
+        latest.observed_at_epoch,
+        model_scope_for_period(&history.period),
+    )?
+    else {
+        return Ok(None);
+    };
     let totals = sum_dollars(&dollars);
     let attributed_total = totals.0 + totals.1 + totals.2 + totals.3;
     let estimated_percent = attributed_total / point.usd_per_percent;
     let meter_percent = latest.used_percent.unwrap_or(0.0);
-    let _ = store.upsert_limit_residual(period_id, now_epoch, meter_percent, estimated_percent);
-    Some((meter_percent, estimated_percent))
+    store.upsert_limit_residual(period_id, now_epoch, meter_percent, estimated_percent)?;
+    Ok(Some((meter_percent, estimated_percent)))
 }
 
 #[cfg(test)]

@@ -19,7 +19,6 @@ import {
   type MainViewId,
 } from "../lib/navigation/mainViews"
 import { useGlobalKeydown } from "../lib/useGlobalKeydown"
-import { sessionHygieneIdentities, useSessionHygieneResource } from "../lib/useSessionHygiene"
 import { MainActivityView } from "./main-window/MainActivityView"
 import { MainActivitySession } from "./main-window/MainActivitySession"
 import { BurnChecksView } from "./main-window/BurnChecksView"
@@ -86,7 +85,7 @@ export function MainWindowView({ sections }: { sections?: readonly MainWindowSec
   const [navigationSession] = useState(
     () => new MainWindowNavigationSession(sections ? undefined : activitySession),
   )
-  const [overviewSession] = useState(() => new MainOverviewSession(activitySession))
+  const [overviewSession] = useState(() => new MainOverviewSession(null))
   const [quotaSession] = useState(() => new QuotaSession())
   const [memoriesSession] = useState(() => new MemoriesSession())
   const memoryCount = useSyncExternalStore(
@@ -99,20 +98,17 @@ export function MainWindowView({ sections }: { sections?: readonly MainWindowSec
     navigationSession.getSnapshot,
     navigationSession.getSnapshot,
   )
-  // Keep the shared Sessions list live for main-window navigation and hygiene.
-  // Detail analysis remains pane-scoped.
+  // Navigation keeps the list alive. Only Agents needs its data at this level.
+  const readAgents = () =>
+    navigation.selected === "agents" ? activitySession.getSnapshot() : null
   const activity = useSyncExternalStore(
     sections
       ? neverSubscribe
       : navigation.selected === "agents"
         ? activitySession.subscribeLocalEntries
         : activitySession.subscribeList,
-    activitySession.getSnapshot,
-    activitySession.getSnapshot,
-  )
-  // Use the full list so facet selection does not change the hygiene request key.
-  const sessionHygiene = useSessionHygieneResource(
-    sessionHygieneIdentities(activity.entries ?? []),
+    readAgents,
+    readAgents,
   )
   const usage = useSyncExternalStore(
     sections ? neverSubscribe : overviewSession.subscribe,
@@ -125,8 +121,8 @@ export function MainWindowView({ sections }: { sections?: readonly MainWindowSec
       render: ({ active }) => (
         <AgentsView
           active={active}
-          entries={activity.localEntries ?? []}
-          recentSessionsError={activity.localEntriesError}
+          entries={activity?.localEntries ?? []}
+          recentSessionsError={activity?.localEntriesError ?? false}
           onRetryRecentSessions={activitySession.retryLocalEntries}
           onSettings={() => void openSettings("agents")}
           onSessions={(agent) =>
@@ -176,7 +172,6 @@ export function MainWindowView({ sections }: { sections?: readonly MainWindowSec
         <MainActivityView
           active={active}
           session={activitySession}
-          sessionHygiene={sessionHygiene}
           onOpenRangeSettings={() => void openSettings("sessions", "recentDays")}
           onOpenQuota={(target) => {
             quotaSession.open(
@@ -303,7 +298,6 @@ export function MainWindowView({ sections }: { sections?: readonly MainWindowSec
             beforeFooter={
               !sections ? (
                 <>
-                  <SidebarUsage live={usage.liveUsage} settled={usage.liveUsageSettled} />
                   <PromotionLauncher
                     session={promotionSession}
                     onOpen={closeNavigation}
@@ -312,6 +306,7 @@ export function MainWindowView({ sections }: { sections?: readonly MainWindowSec
                     }
                     buttonRef={promotionLauncherRef}
                   />
+                  <SidebarUsage live={usage.liveUsage} settled={usage.liveUsageSettled} />
                 </>
               ) : null
             }
@@ -330,7 +325,7 @@ export function MainWindowView({ sections }: { sections?: readonly MainWindowSec
                     closeNavigation()
                     void openSettings()
                   }}
-                  className="flex h-7 w-full items-center gap-2 rounded-control px-2 type-body text-label enabled:hover:bg-surface-hover disabled:text-label-tertiary disabled:opacity-50"
+                  className="flex h-[var(--main-window-nav-row-height)] w-full items-center gap-2 rounded-control px-2 type-body text-label enabled:hover:bg-surface-hover disabled:text-label-tertiary disabled:opacity-50"
                 >
                   <Settings size={14} strokeWidth={2} aria-hidden="true" />
                   <span>Settings</span>

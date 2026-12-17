@@ -884,12 +884,13 @@ test("lists inputs not covered by workspace dependencies", () => {
       const [, variable, joined, relative] = match;
       // OUT_DIR holds build output, not a repository file.
       if (variable === "OUT_DIR") continue;
+      const base = variable === "ANTIBURN_TEST_FIXTURES" ? "fixtures" : dir;
       embeds += 1;
       record(
         path.posix.normalize(
           variable === undefined
             ? path.posix.join(path.posix.dirname(source), relative)
-            : path.posix.join(dir, joined),
+            : path.posix.join(base, joined),
         ),
         workspace,
       );

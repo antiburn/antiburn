@@ -31,7 +31,7 @@ pub struct Cli {
 pub enum Command {
     /// Search for sessions. Use --json for structured results.
     Search(SearchArgs),
-    /// Read one session document. Use --json for the versioned response.
+    /// Read one session document. Use --json for structured results.
     Get(GetArgs),
     /// Report the CLI version and check-delivery protocols without opening a profile.
     Capabilities {
@@ -88,7 +88,7 @@ pub struct SearchArgs {
         },
     )]
     pub(crate) source: Option<SearchMode>,
-    /// Print structured JSON instead of a text summary.
+    /// Print results as JSON.
     #[arg(long)]
     pub(crate) json: bool,
     /// Cloud workspace UUID to search. Defaults to cloud.workspace_id or your Personal workspace.
@@ -112,7 +112,7 @@ pub struct ListArgs {
     /// Maximum results (1 to 100).
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=i64::from(MAX_SEARCH_LIMIT)))]
     pub(crate) limit: Option<u16>,
-    /// Print the items and page metadata as JSON.
+    /// Print results as JSON.
     #[arg(long)]
     pub(crate) json: bool,
     #[command(flatten)]
@@ -149,6 +149,18 @@ pub(crate) struct SessionFilters {
     /// Keep sessions recorded by this agent.
     #[arg(long, hide = HIDE_CLOUD_HELP, value_parser = parse_selector)]
     pub(crate) agent: Option<String>,
+    /// Keep sessions recorded by this agent version.
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_parser = parse_selector)]
+    pub(crate) agent_version: Option<String>,
+    /// Keep sessions that used this model.
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_parser = parse_selector)]
+    pub(crate) model: Option<String>,
+    /// Keep sessions that used this MCP server.
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_parser = parse_selector)]
+    pub(crate) mcp_server: Option<String>,
+    /// Keep sessions that used this skill.
+    #[arg(long, hide = HIDE_CLOUD_HELP, value_parser = parse_selector)]
+    pub(crate) skill: Option<String>,
     /// Keep sessions linked to this visible repository.
     #[arg(long, hide = HIDE_CLOUD_HELP, value_parser = parse_selector)]
     pub(crate) repo: Option<String>,
@@ -225,21 +237,18 @@ pub struct GetArgs {
     /// Check the current Cloud document against the revision returned by search.
     #[cfg(feature = "cloud")]
     #[arg(long, hide = HIDE_CLOUD_HELP, value_parser = parse_workspace)]
-    pub(crate) matched_revision: Option<uuid::Uuid>,
-    /// Cloud message view: conversation (default) or original.
-    #[cfg(feature = "cloud")]
-    #[arg(long, hide = HIDE_CLOUD_HELP, value_enum)]
+    pub(crate) revision: Option<uuid::Uuid>,
+    /// Read conversation text or the original public document.
+    #[arg(long, value_enum)]
     pub(crate) message_view: Option<MessageView>,
-    #[cfg(feature = "cloud")]
     #[command(flatten)]
     pub(crate) evidence: EvidenceArgs,
-    /// Print structured JSON instead of a text summary.
+    /// Print the selected document or evidence page as JSON.
     #[arg(long)]
     pub(crate) json: bool,
 }
 
-/// Select the Cloud message projection independently of evidence paging.
-#[cfg(feature = "cloud")]
+/// Select the message projection independently of paging.
 #[derive(
     Debug,
     Default,
@@ -267,53 +276,39 @@ impl MessageView {
         }
     }
 
-    /// Only an absent field can identify a legacy response. Reject explicit nulls.
-    pub(crate) fn read_echo<'de, D: serde::Deserializer<'de>>(
-        decoder: D,
-    ) -> Result<Option<Self>, D::Error> {
-        serde::Deserialize::deserialize(decoder).map(Some)
-    }
-
-    /// Only explicit original reads can use a legacy response.
     pub(crate) fn validate_echo(self, echo: Option<Self>) -> Result<(), String> {
         match echo {
             Some(view) if view == self => Ok(()),
-            None if self == Self::Original => Ok(()),
-            None => Err("message_view_unavailable: Cloud did not confirm the conversation view; use a Cloud version that supports it or request --message-view original".into()),
+            None => Err(
+                "message_view_unavailable: Cloud did not confirm the requested message view".into(),
+            ),
             Some(_) => Err("Cloud returned a different message view than requested".into()),
         }
     }
 }
 
-/// Select public Cloud evidence or keep the full-document read.
-#[cfg(feature = "cloud")]
+/// Select a document page or a full read.
 #[derive(Debug, Args)]
 pub(crate) struct EvidenceArgs {
-    /// Read a bounded page of public evidence.
+    /// Read one page of Cloud evidence (the default for Cloud).
+    #[cfg(feature = "cloud")]
     #[arg(long, hide = HIDE_CLOUD_HELP, conflicts_with = "full")]
     pub(crate) evidence: bool,
-    /// Read the complete public document. This is the default.
-    #[arg(long, hide = HIDE_CLOUD_HELP)]
+    /// Follow pages until the document is complete or reaches the output limit.
+    #[arg(long)]
     pub(crate) full: bool,
     /// Read a message ID from the cited publication.
-    #[arg(long, hide = HIDE_CLOUD_HELP, conflicts_with_all = ["full", "continuation"], requires = "matched_revision", value_parser = parse_evidence_id)]
+    #[cfg(feature = "cloud")]
+    #[arg(long, hide = HIDE_CLOUD_HELP, conflicts_with_all = ["full", "continuation"], requires = "revision", value_parser = parse_evidence_id)]
     pub(crate) message_id: Option<String>,
     /// Read a part ID from the cited publication.
-    #[arg(long, hide = HIDE_CLOUD_HELP, conflicts_with_all = ["full", "continuation"], requires_all = ["matched_revision", "message_id"], value_parser = parse_evidence_id)]
+    #[cfg(feature = "cloud")]
+    #[arg(long, hide = HIDE_CLOUD_HELP, conflicts_with_all = ["full", "continuation"], requires_all = ["revision", "message_id"], value_parser = parse_evidence_id)]
     pub(crate) part_id: Option<String>,
     /// Continue an evidence page using its opaque continuation.
-    #[arg(long, hide = HIDE_CLOUD_HELP, conflicts_with_all = ["full", "matched_revision"], allow_hyphen_values = true, value_parser = parse_evidence_cursor)]
+    #[cfg_attr(feature = "cloud", arg(conflicts_with = "revision"))]
+    #[arg(long, conflicts_with = "full", allow_hyphen_values = true, value_parser = parse_evidence_cursor)]
     pub(crate) continuation: Option<String>,
-}
-
-#[cfg(feature = "cloud")]
-impl EvidenceArgs {
-    pub(crate) fn is_evidence(&self) -> bool {
-        self.evidence
-            || self.message_id.is_some()
-            || self.part_id.is_some()
-            || self.continuation.is_some()
-    }
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -338,13 +333,10 @@ pub struct WorkspacesArgs {
     /// Request the page before this cursor.
     #[arg(long, allow_hyphen_values = true)]
     pub(crate) before: Option<String>,
-    /// Include the total count.
-    #[arg(long)]
-    pub(crate) include_total: bool,
     /// Sort by workspace ID. The default order is ascending.
     #[arg(long, value_parser = ["workspace_id", "-workspace_id"], allow_hyphen_values = true)]
     pub(crate) sort: Option<String>,
-    /// Print the items and page metadata as JSON.
+    /// Print results as JSON.
     #[arg(long)]
     pub(crate) json: bool,
 }
@@ -368,7 +360,7 @@ pub struct MembersArgs {
     pub(crate) after: Option<String>,
     #[arg(long, allow_hyphen_values = true)]
     pub(crate) before: Option<String>,
-    /// Print member IDs, display names, and page metadata as JSON.
+    /// Print results as JSON.
     #[arg(long)]
     pub(crate) json: bool,
 }
@@ -387,7 +379,7 @@ pub struct CostsArgs {
     #[arg(long, value_name = "YYYY-MM-DD", value_parser = parse_date)]
     pub(crate) until: Option<String>,
     /// Return one breakdown of the selected start dates.
-    #[arg(long, default_value = "day", value_parser = ["day", "week", "month", "author", "agent", "repo"])]
+    #[arg(long, default_value = "day", value_parser = ["day", "week", "month", "author", "agent", "repo", "model"])]
     pub(crate) group_by: String,
     /// Keep sessions produced by this agent.
     #[arg(long, value_parser = parse_selector)]
@@ -398,7 +390,7 @@ pub struct CostsArgs {
     /// Keep sessions linked to a visible repository ID or owner/name.
     #[arg(long, value_parser = parse_selector)]
     pub(crate) repo: Option<String>,
-    /// Print the exact report fields as JSON.
+    /// Print results as JSON.
     #[arg(long)]
     pub(crate) json: bool,
 }
@@ -506,13 +498,11 @@ fn parse_evidence_id(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
-#[cfg(feature = "cloud")]
 fn parse_evidence_cursor(value: &str) -> Result<String, String> {
     validate_evidence_cursor(value)?;
     Ok(value.to_owned())
 }
 
-#[cfg(feature = "cloud")]
 pub(crate) fn validate_evidence_cursor(value: &str) -> Result<(), String> {
     if value.is_empty() || value.len() > 5500 || value.chars().any(char::is_control) {
         return Err("continuation must contain 1 to 5500 bytes without control characters".into());

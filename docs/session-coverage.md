@@ -107,10 +107,28 @@ present at that time.
 If folder access delays the first check, Desktop keeps it pending and checks the
 recorded working directory after access is granted.
 
-OpenCode's native SQLite batch reader pages by activity and native ID within
-each database. Desktop keeps separate rows for the same native ID in different
+OpenCode's native SQLite batch reader visits rows in descending SQLite rowid
+order within each table. Desktop keeps separate rows for the same native ID in different
 databases. A read uses the database path and file identity recorded at
 discovery. Selecting V2 hides the V1 copy of the same session in that database.
+During a live scan, Desktop probes up to 256 rows per database table.
+Scheduled history reads visit up to eight pages of 256 rows across all stores
+per pass. Desktop resumes each fixed range until it checks older rows that
+the live probe can miss. Restarting Desktop starts a new sweep.
+Desktop can skip a completed store for up to 30 minutes if the file identity,
+database and WAL stamps match. Watcher hints request another sweep.
+Legacy JSON discovery keeps the full scan window.
+
+On macOS, Desktop uses the volume UUID and inode when the filesystem reports
+a UUID. Otherwise it uses the device number and inode. For older records,
+Desktop accepts a changed device number only on the startup data volume.
+The database path, inode, and provider session ID must match, and the file
+must predate the first scan. Desktop keeps the earlier records and uses one
+session key for future scans.
+If retention removes a row before this scan, Desktop keeps the old file
+identity and first scan time with the V2 selection. For sessions removed
+before this update, Desktop requires an exact device and inode match.
+
 Cursor's local composer
 reader recognizes inline headers and the characterized v18 chunked headers
 used by Cursor IDE and Desktop. Cursor CLI uses separate transcript and store
@@ -654,7 +672,12 @@ native journal delivery and its receipts remain independent of that wait.
 Hash recovery reads one consistent SQLite snapshot and checks the scoped
 revision before and after the read and before publication. Unrelated database
 writes or WAL checkpoints do not by themselves invalidate the scoped revision.
-Stale or failed work retries with bounded backoff. Interrupted work becomes
+For V1 and V2, the strict hash covers at most 500,000 rows, 256 MiB in
+total, and 8 MiB per row. If a read confirms that the source exceeds a limit,
+Desktop keeps the last published result and rechecks the source once a day.
+A changed admission revision permits an immediate retry. A repair that changes
+only payloads can remain undetected until the next daily check.
+Transient errors and timeouts use bounded retry delays. Interrupted work becomes
 eligible again after restart. A changed admission revision clears prior retry
 backoff and becomes eligible immediately. Successful hashes schedule another
 reconciliation after five minutes for sessions active within the last hour, one

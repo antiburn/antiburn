@@ -25,6 +25,73 @@ pub const LIVE_POLL_IDLE: Duration = Duration::from_secs(15);
 
 /// One path's last-seen size and modification time.
 type FileStamp = (u64, SystemTime);
+type DatabaseStamps = HashMap<PathBuf, FileStamp>;
+
+/// Only a completed database probe can suppress a timer poll. Expire even
+/// successful stamps because a later metadata read can still fail.
+#[derive(Default)]
+pub(super) struct OpenCodePoll {
+    pending: Option<DatabaseStamps>,
+    successful: Option<(DatabaseStamps, tokio::time::Instant)>,
+}
+
+impl OpenCodePoll {
+    pub(super) fn begin(
+        &mut self,
+        stamps: Option<DatabaseStamps>,
+        now: tokio::time::Instant,
+    ) -> bool {
+        if let Some((last, expires)) = &self.successful
+            && now < *expires
+            && stamps.as_ref() == Some(last)
+        {
+            return false;
+        }
+        self.pending = stamps;
+        true
+    }
+
+    pub(super) fn finish(&mut self, complete: bool, now: tokio::time::Instant) {
+        self.successful = self
+            .pending
+            .take()
+            .filter(|_| complete)
+            .map(|stamps| (stamps, now + Duration::from_secs(60)));
+    }
+}
+
+/// Compare both files. A WAL commit does not have to touch the database.
+/// Unknown stamps must not suppress a poll. Watcher hints bypass this check.
+pub(super) fn opencode_stamps() -> Option<DatabaseStamps> {
+    let (paths, failed) =
+        antiburn_local::discovery::agents::opencode::native_database_paths_with_failures();
+    if failed {
+        return None;
+    }
+    database_stamps(paths)
+}
+
+fn database_stamps(paths: Vec<PathBuf>) -> Option<DatabaseStamps> {
+    let mut stamps = HashMap::new();
+    for path in paths {
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        for file in [path, PathBuf::from(wal)] {
+            if !super::watch::source_path_allowed(&file) {
+                return None;
+            }
+            match std::fs::metadata(&file) {
+                Ok(metadata) => {
+                    stamps.insert(file, (metadata.len(), metadata.modified().ok()?));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+    }
+    // Legacy JSON stores have no database stamp.
+    (!stamps.is_empty()).then_some(stamps)
+}
 
 /// Start the live poll. The returned handle is aborted when the app exits,
 /// alongside the other schedulers.
@@ -132,6 +199,43 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn unchanged_database_retries_after_probe_failure_and_stamp_expiry() {
+        let mut poll = OpenCodePoll::default();
+        let now = tokio::time::Instant::now();
+        let stamps = Some(HashMap::from([(
+            PathBuf::from("opencode.db"),
+            (1, SystemTime::UNIX_EPOCH),
+        )]));
+        assert!(poll.begin(stamps.clone(), now));
+        poll.finish(false, now);
+        assert!(poll.begin(stamps.clone(), now + Duration::from_secs(10)));
+        poll.finish(true, now + Duration::from_secs(10));
+        assert!(!poll.begin(stamps.clone(), now + Duration::from_secs(20)));
+        assert!(poll.begin(stamps.clone(), now + Duration::from_secs(70)));
+        poll.finish(false, now + Duration::from_secs(70));
+        assert!(poll.begin(stamps, now + Duration::from_secs(80)));
+    }
+
+    #[test]
+    fn opencode_poll_detects_wal_writes_and_checkpoints() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("opencode-beta.db");
+        let wal = dir.path().join("opencode-beta.db-wal");
+        let stamps = || database_stamps(vec![db.clone()]);
+        assert!(stamps().is_none());
+        fs::write(&db, b"db").unwrap();
+        let initial = stamps().unwrap();
+        assert_eq!(stamps().unwrap(), initial);
+        fs::write(&wal, b"write").unwrap();
+        let written = stamps().unwrap();
+        assert_ne!(written, initial);
+        fs::write(&wal, b"more writes").unwrap();
+        assert_ne!(stamps().unwrap(), written);
+        fs::remove_file(&wal).unwrap();
+        assert_eq!(stamps().unwrap(), initial);
+    }
     use crate::scan::watch::{MAX_BURST_PATH_BYTES, MAX_BURST_PATHS};
 
     #[test]

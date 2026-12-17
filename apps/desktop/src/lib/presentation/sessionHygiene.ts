@@ -295,14 +295,13 @@ export function sessionHygieneStateLabel(state: SessionHygieneEvidenceState): st
     case "pending":
     case "processing":
       return "Computing"
-    case "stale":
-      return "Refreshing"
     case "activelyGrowing":
       return "Still writing"
     case "unsupported":
       return "Unsupported"
     case "failed":
       return "Unavailable"
+    case "stale":
     case "ready":
       return null
   }

@@ -116,7 +116,9 @@ where
             let Some(inner) = manager.upgrade() else {
                 return;
             };
-            Self { inner }.finish_scheduled_conceal(&app, generation, task_token);
+            Self { inner }.dispatch_frame(&app, move |manager, app| {
+                manager.finish_scheduled_conceal(app, generation, task_token);
+            });
             return;
         };
 
@@ -130,7 +132,9 @@ where
         let Some(inner) = manager.upgrade() else {
             return;
         };
-        Self { inner }.finish_scheduled_conceal(&app, generation, task_token);
+        Self { inner }.dispatch_frame(&app, move |manager, app| {
+            manager.finish_scheduled_conceal(app, generation, task_token);
+        });
     }
 
     pub(super) async fn wait_for_cursor_policy(
@@ -263,7 +267,9 @@ where
             }
             tokio::time::sleep(delay).await;
             if let Some(inner) = manager.upgrade() {
-                Self { inner }.force_concealed(&app_handle, generation, task_token);
+                Self { inner }.dispatch_frame(&app_handle, move |manager, app| {
+                    manager.force_concealed(app, generation, task_token);
+                });
             }
         });
         let installed = self.install_task_when(task_token, task, |lifecycle| {

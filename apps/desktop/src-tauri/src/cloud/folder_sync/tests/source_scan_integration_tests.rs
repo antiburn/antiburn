@@ -3,6 +3,22 @@ use antiburn_cloud_capture::CaptureSourceKind;
 use rusqlite::Connection;
 use std::fs;
 
+#[tokio::test(start_paused = true)]
+async fn discovery_shares_a_time_budget_across_pages_and_caps_the_pause() {
+    let mut started = tokio::time::Instant::now();
+    let initial = started;
+    tokio::time::advance(SCAN_SLICE / 2).await;
+    pace_discovery(&mut started).await;
+    assert_eq!(started, initial);
+    tokio::time::advance(SCAN_SLICE / 2).await;
+    pace_discovery(&mut started).await;
+    assert!((SCAN_SLICE * 2..SCAN_SLICE * 3).contains(&(started - initial)));
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let before = tokio::time::Instant::now();
+    pace_discovery(&mut started).await;
+    assert!((Duration::from_secs(1)..Duration::from_secs(2)).contains(&(started - before)));
+}
+
 #[cfg(windows)]
 #[test]
 fn linked_databases_cannot_gain_approval() {

@@ -18,9 +18,44 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 const TURN_DELAY: Duration = Duration::from_secs(30);
+const RECONCILE_DELAY: Duration = Duration::from_secs(5 * 60);
+
+/// Local scans can miss companion files and stores outside the local index.
+/// Only a complete pass can set this deadline. Auth checks never extend it.
+struct IdleDiscovery {
+    generation: u64,
+    access_revision: u64,
+    finished_at: Instant,
+}
+
+impl IdleDiscovery {
+    fn can_wait(&self, generation: u64, access_revision: u64, now: Instant) -> bool {
+        self.generation == generation
+            && self.access_revision == access_revision
+            && now < self.finished_at + RECONCILE_DELAY
+    }
+}
+
+/// Return true to force discovery. Coalesce productive local scans at the
+/// normal worker rate. Manual requests and approval changes bypass this limit.
+async fn wait_for_discovery(host: &Host, idle: Option<&IdleDiscovery>) -> bool {
+    let next = Instant::now() + TURN_DELAY;
+    let deadline = idle.map_or(next, |last| next.min(last.finished_at + RECONCILE_DELAY));
+    tokio::select! {
+        _ = host.wake.notified() => true,
+        _ = host.access_changed.notified() => false,
+        _ = async {
+            if let Some(last) = idle {
+                tokio::time::sleep_until(last.finished_at + TURN_DELAY).await;
+            }
+            host.sources_changed.notified().await;
+        }, if idle.is_some() => true,
+        _ = tokio::time::sleep_until(deadline) => false,
+    }
+}
 
 /// Desktop exposes the editor on every Cloud build. Platforms that cannot
 /// export safely report that state through the editor instead of another worker.
@@ -115,13 +150,27 @@ pub(super) fn providers() -> Providers {
 }
 
 async fn discovery_loop(app: &AppHandle, host: &Host, queue: &Queue) {
+    let mut idle: Option<IdleDiscovery> = None;
     loop {
-        if let Ok(Some(account)) = connected_account(app).await {
-            let _ = scan(app, queue, &account).await;
+        match connected_account(app).await {
+            Ok(Some(account))
+                if idle.as_ref().is_some_and(|last| {
+                    last.can_wait(account.generation, account.access_revision, Instant::now())
+                }) => {}
+            Ok(Some(account)) => {
+                idle = match scan(app, queue, &account).await {
+                    Ok(true) => Some(IdleDiscovery {
+                        generation: account.generation,
+                        access_revision: account.access_revision,
+                        finished_at: Instant::now(),
+                    }),
+                    _ => None,
+                };
+            }
+            _ => idle = None,
         }
-        tokio::select! {
-            _ = host.wake.notified() => {},
-            _ = tokio::time::sleep(TURN_DELAY) => {},
+        if wait_for_discovery(host, idle.as_ref()).await {
+            idle = None;
         }
     }
 }
@@ -174,7 +223,7 @@ async fn connected_account(app: &AppHandle) -> Result<Option<Access>, String> {
         .await
 }
 
-async fn scan(app: &AppHandle, queue: &Queue, account: &Access) -> Result<(), String> {
+async fn scan(app: &AppHandle, queue: &Queue, account: &Access) -> Result<bool, String> {
     let owner = account.owner.clone();
     let handle = app.clone();
     let access = account.clone();
@@ -206,11 +255,11 @@ async fn scan(app: &AppHandle, queue: &Queue, account: &Access) -> Result<(), St
         .await
         .map_err(|_| "Could not read saved folder choices.")?;
     let Some((policy, saved, request)) = admitted else {
-        return Ok(());
+        return Ok(false);
     };
     let host = &app.state::<Controller>().folder_sync;
     let result = scan_approved(app, queue, account, &policy, &saved).await;
-    super::status::finish(
+    let idle = super::status::finish(
         host,
         app,
         queue,
@@ -220,7 +269,7 @@ async fn scan(app: &AppHandle, queue: &Queue, account: &Access) -> Result<(), St
         result.is_ok(),
     )
     .await;
-    result
+    result.map(|()| idle)
 }
 
 async fn scan_approved(
@@ -267,3 +316,7 @@ async fn scan_approved(
         .map_err(|_| "Could not save Cloud discovery status.")?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "tests/worker_tests.rs"]
+mod tests;

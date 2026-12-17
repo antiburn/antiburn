@@ -588,7 +588,14 @@ async fn automatic_update(app: &AppHandle) {
     let version = update.version.clone();
     ::tracing::info!(event = "auto_update_found", version = %version);
     let available = emit_status(app, UpdateStatus::available(version.clone(), true));
-    crate::notifications::note_automatic_update(app, &available);
+    let notification_app = app.clone();
+    if let Err(error) = tauri::async_runtime::spawn_blocking(move || {
+        crate::notifications::note_automatic_update(&notification_app, &available);
+    })
+    .await
+    {
+        ::tracing::warn!(event = "auto_update_notification_failed", %error);
+    }
 
     let status = download_and_install(app, update, true, operation).await;
     if status.kind == "installed" {

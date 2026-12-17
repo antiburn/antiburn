@@ -1,5 +1,56 @@
 use super::*;
 
+#[test]
+fn a_requeued_oversized_session_does_not_keep_report_progress_active() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store
+        .upsert_sessions(
+            &[session_for("opencode", "large", 150, "sv1:large")],
+            &["opencode"],
+        )
+        .unwrap();
+    store
+        .lock()
+        .execute(
+            "UPDATE session SET started_at_epoch = 150, strict_fingerprint_pending = 1,
+            fingerprint_next_attempt_at_epoch = ?1",
+            [i64::MAX],
+        )
+        .unwrap();
+    let report =
+        reduce_on_snapshot(dir.path(), request(), &mut || {}, &AtomicBool::new(false)).unwrap();
+    assert_eq!(report.context.coverage.failed, 1);
+    assert_eq!(report.context.coverage.pending, 0);
+}
+
+#[test]
+fn reports_count_only_the_current_opencode_key() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store
+        .upsert_sessions(
+            &[
+                session_for("opencode", "old", 150, "sv1:old"),
+                session_for("opencode", "current", 160, "sv1:current"),
+                session("old", 170, "sv1:other-agent"),
+            ],
+            &[],
+        )
+        .unwrap();
+    store
+        .lock()
+        .execute(
+            "INSERT INTO opencode_database_alias (session_id, stable_id, canonical_id)
+             VALUES ('old', 'stable', 'current'), ('current', 'stable', 'current')",
+            [],
+        )
+        .unwrap();
+    let report =
+        reduce_on_snapshot(dir.path(), request(), &mut || {}, &AtomicBool::new(false)).unwrap();
+    assert_eq!(report.context.coverage.discovered, 2);
+}
+
 // The evidence cohort now covers every AgentKind
 // (crate::agents::evidence_cohort), so a real scan never leaves a
 // session with no session_evidence row: `awaiting_provider_support`

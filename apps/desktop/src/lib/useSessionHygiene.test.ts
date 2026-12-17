@@ -145,6 +145,42 @@ afterEach(() => {
 })
 
 describe("useSessionHygiene", () => {
+  it("keeps badges during a pause and rechecks them on resume", async () => {
+    ipcMocks.invoke
+      .mockResolvedValueOnce([payload("clean")])
+      .mockResolvedValueOnce([payload("finding")])
+    const { result, rerender } = renderHook(
+      (active) => useSessionHygiene(active ? [FIRST] : [], active),
+      { initialProps: true },
+    )
+    await waitFor(() => expect(result.current.size).toBe(1))
+    const saved = result.current
+    rerender(false)
+    expect(result.current).toBe(saved)
+    expect(ipcMocks.invoke).toHaveBeenCalledOnce()
+    rerender(true)
+    expect(result.current).toBe(saved)
+    await waitFor(() =>
+      expect(sessionHygieneFor(result.current, FIRST).badges[0]?.status).toBe("finding"),
+    )
+  })
+
+  it("keeps the same snapshot when a fresh read returns identical badges", async () => {
+    const sessions = [FIRST]
+    ipcMocks.invoke
+      .mockResolvedValueOnce([payload("clean")])
+      .mockResolvedValueOnce([payload("clean")])
+    const { result } = renderHook(() => useSessionHygieneResource(sessions))
+    await waitFor(() => expect(result.current.snapshot.size).toBe(1))
+    const original = result.current.snapshot
+    await act(async () => {
+      expect(
+        await result.current.resolve(sessions, new AbortController().signal, () => sessions),
+      ).toBe(true)
+    })
+    expect(result.current.snapshot).toBe(original)
+  })
+
   it.each(["failed", "short", "canceled"] as const)(
     "handles a %s navigation read without keeping unverified passes",
     async (outcome) => {

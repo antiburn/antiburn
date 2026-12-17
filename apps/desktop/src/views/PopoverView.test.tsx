@@ -282,6 +282,7 @@ function mockCommands(overrides: Record<string, unknown> = {}) {
 
 describe("PopoverView", () => {
   beforeEach(() => {
+    hudPreference.popoverVisible = true
     invoke.mockReset()
     confirmDialog.mockReset()
     saveDialog.mockReset()
@@ -299,6 +300,7 @@ describe("PopoverView", () => {
   })
 
   it("reports content readiness after activity and cached usage settle", async () => {
+    hudPreference.popoverVisible = false
     let resolveEntries: ((entries: unknown[]) => void) | null = null
     let resolveUsage: ((usage: unknown) => void) | null = null
     const entries = new Promise<unknown[]>((resolve) => {
@@ -464,6 +466,7 @@ describe("PopoverView", () => {
   })
 
   it("retries a failed hidden content report when the popover appears", async () => {
+    hudPreference.popoverVisible = false
     Object.defineProperty(window, "__ANTIBURN_WINDOW_GENERATION__", {
       configurable: true,
       value: 7,
@@ -529,6 +532,28 @@ describe("PopoverView", () => {
     // The cost pill's wording is derived here from the payload's components;
     // the shell sends values, never copy.
     expect(screen.getByLabelText("Estimated cost $1.25")).toBeInTheDocument()
+  })
+
+  it("reads hygiene only while visible and refreshes it on return", async () => {
+    hudPreference.popoverVisible = false
+    mockCommands({ list_recent_sessions: [activityEntry({ isActive: true })] })
+    render(<PopoverView />)
+    const card = () => screen.getByText("Active session").closest(".session-card")
+    await screen.findByText("Active session")
+    expect(card()).not.toHaveClass("activity-row-active")
+    const reads = () =>
+      invoke.mock.calls.filter(([command]) => command === "get_session_hygiene")
+    expect(reads()).toHaveLength(0)
+    emit("popover:shown", undefined)
+    await waitFor(() => expect(reads()).toHaveLength(1))
+    expect(card()).toHaveClass("activity-row-active")
+    emit("popover:hidden", undefined)
+    emit("checks:report-changed", null)
+    await act(async () => Promise.resolve())
+    expect(reads()).toHaveLength(1)
+    expect(card()).not.toHaveClass("activity-row-active")
+    emit("popover:shown", undefined)
+    await waitFor(() => expect(reads()).toHaveLength(2))
   })
 
   it("keeps hygiene requests stable when a session ages out of the current list", async () => {
@@ -781,7 +806,9 @@ describe("PopoverView", () => {
   it("records coarse session context and passes the random visit to navigation", async () => {
     render(<PopoverView />)
 
-    fireEvent.click(await screen.findByText("Wire the tray popover"))
+    const row = await screen.findByText("Wire the tray popover")
+    invoke.mockClear()
+    fireEvent.click(row)
 
     const notes = invoke.mock.calls.filter(([name]) => name === "note_interaction")
     expect(notes).toHaveLength(1)
@@ -1082,6 +1109,7 @@ describe("PopoverView", () => {
  */
 describe("PopoverView — attention banners", () => {
   beforeEach(() => {
+    hudPreference.popoverVisible = true
     invoke.mockReset()
     confirmDialog.mockReset()
     saveDialog.mockReset()
