@@ -682,7 +682,6 @@ describe("MainWindowView", () => {
       render(<MainWindowView />)
       await openView("Limits")
       expect(screen.getByRole("tabpanel", { name: "Limits" })).toBeVisible()
-      expect(screen.getByRole("tabpanel", { name: "Limits" })).toBeVisible()
       await vi.waitFor(() => expect(ipcMocks.sectionTarget).not.toBeNull())
       act(() => {
         ipcMocks.sectionTarget!({

@@ -267,6 +267,15 @@ pnpm --filter @antiburn/desktop build        # frontend bundle only
 pnpm --filter @antiburn/desktop icons        # regenerate app and tray icons
 ```
 
+Vitest runs the suites in `nodeTests` in `vite.config.ts` under Node.js.
+The other suites use jsdom and React cleanup. Both projects use UTC and
+isolate test files.
+
+Run `pnpm --filter @antiburn/desktop test:visual interface-scale.spec.ts`
+to check layout and keyboard navigation in Chromium. Playwright saves
+screenshots and traces on failure. Set `ANTIBURN_SCALE_SCREENSHOTS=1` to
+save the full set of scale screenshots under `apps/desktop/test-results/visual`.
+
 On Linux, check the bundled onboarding demo in WebKitGTK with the shipping
 content security policy. On Debian or Ubuntu, install `gjs`, `gir1.2-gtk-3.0`,
 `gir1.2-soup-3.0`, and `gir1.2-webkit2-4.1`. Run from the repository root:

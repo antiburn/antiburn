@@ -112,6 +112,13 @@ function profileFiles(home, os, profile, config) {
   ];
 }
 
+const resetCommands = ["dirname", "ln", "mv", "readlink"].map((name) => ({
+  name,
+  path: execFileSync("/bin/sh", ["-c", `command -v ${name}`], {
+    encoding: "utf8",
+  }).trim(),
+}));
+
 function setup(t, os) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "antiburn reset-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -125,10 +132,7 @@ function setup(t, os) {
   writeFileSync(tccLog, "");
   // Only these real programs can run. Host credential and database tools stay off PATH.
   symlinkSync(process.execPath, join(bin, "node"));
-  for (const name of ["dirname", "ln", "mv", "readlink"]) {
-    const path = execFileSync("/bin/sh", ["-c", `command -v ${name}`], {
-      encoding: "utf8",
-    }).trim();
+  for (const { name, path } of resetCommands) {
     symlinkSync(path, join(bin, name));
   }
   const commands = {

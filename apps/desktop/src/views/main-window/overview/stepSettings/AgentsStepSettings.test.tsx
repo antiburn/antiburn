@@ -539,7 +539,6 @@ describe("Agents settings connections", () => {
       "true",
     )
     expect(screen.getByText("~/.codex/sessions")).toBeInTheDocument()
-    expect(screen.getByText("~/.codex/sessions")).toBeInTheDocument()
     expect(
       screen.queryByRole("button", { name: "Remove Codex integration" }),
     ).not.toBeInTheDocument()
@@ -609,7 +608,6 @@ describe("Agents settings connections", () => {
       })
       expect(badge).not.toBeInTheDocument()
       fireEvent.click(screen.getByRole("button", { name: "Expand Codex" }))
-      fireEvent.click(screen.getByRole("tab", { name: "Integration" }))
       fireEvent.click(screen.getByRole("tab", { name: "Integration" }))
       expect(
         screen.getByRole("region", { name: "Codex Antiburn integration" }),
