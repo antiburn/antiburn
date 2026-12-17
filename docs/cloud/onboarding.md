@@ -60,8 +60,9 @@ for client work.
 When switching a subfolder away from its parent's workspace during setup, select
 **Don’t ask again for this workspace** and then **Change workspace** to skip repeat
 prompts for that destination in this setup. This applies to Personal and team
-workspaces. Select **Start syncing** when you are ready to approve the folder
-choices.
+workspaces. Desktop still asks you to confirm a change that also moves subfolders
+using the current folder's workspace. Select **Start syncing** when you are ready
+to approve the folder choices.
 
 Installing or upgrading Antiburn, joining a workspace, and granting file
 access do not approve folders. Model-based Burn Checks have

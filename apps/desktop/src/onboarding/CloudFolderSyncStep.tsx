@@ -705,7 +705,8 @@ type Pending =
       workspaceId: string
       movingFromParentWorkspace: boolean
       returningToParentWorkspace: boolean
-      follows: boolean
+      movesSubfolders: boolean
+      offerWorkspacePromptOptOut: boolean
     }
 type FocusRequest =
   | { kind: "row"; id: string; reveal: boolean }
@@ -1121,13 +1122,21 @@ export function CloudFolderSyncStep({
     const movingFromParentWorkspace =
       row.assignment === "inherited" && parent !== null && parent.workspaceId !== workspaceId
     if (settings || (row.assignment === "inherited" && parent)) {
+      const movesSubfolders =
+        row.workspaceId !== workspaceId &&
+        row.children.some(
+          (child) =>
+            child.assignment === "inherited" && !primaryByWorktree.has(child.folder.id),
+        )
+      const rememberedDestination = skippedWorkspacePrompts.current.has(workspaceId)
       if (
         !settings &&
         movingFromParentWorkspace &&
+        rememberedDestination &&
+        !movesSubfolders &&
         available &&
         !busy &&
-        !saveError?.conflict &&
-        skippedWorkspacePrompts.current.has(workspace.id)
+        !saveError?.conflict
       ) {
         commitWorkspace(row.folder, workspace)
         return
@@ -1139,12 +1148,9 @@ export function CloudFolderSyncStep({
         movingFromParentWorkspace,
         returningToParentWorkspace:
           row.assignment === "explicit" && parent?.workspaceId === workspaceId,
-        follows:
-          row.workspaceId !== workspaceId &&
-          row.children.some(
-            (child) =>
-              child.assignment === "inherited" && !primaryByWorktree.has(child.folder.id),
-          ),
+        movesSubfolders,
+        offerWorkspacePromptOptOut:
+          !settings && movingFromParentWorkspace && !rememberedDestination,
       })
       return
     }
@@ -1392,8 +1398,8 @@ export function CloudFolderSyncStep({
     pending?.kind === "workspace" && pendingWorkspace && !pendingWorkspace.unavailableReason
       ? pendingWorkspace
       : null
-  const canSkipWorkspacePrompt =
-    !settings && pending?.kind === "workspace" && pending.movingFromParentWorkspace
+  const offerWorkspacePromptOptOut =
+    pending?.kind === "workspace" && pending.offerWorkspacePromptOptOut
   const addConfirmation =
     pending && (pending.kind === "overlap" || pending.kind === "add") && pendingWorkspace
       ? (pending.kind === "overlap" ? confirmFolderOverlap : addFolderToDraft)(
@@ -1753,7 +1759,7 @@ export function CloudFolderSyncStep({
                       commitWorkspace(
                         pending.folder,
                         workspaceChangeDestination,
-                        canSkipWorkspacePrompt && skipWorkspacePrompt.current?.checked,
+                        offerWorkspacePromptOptOut && skipWorkspacePrompt.current?.checked,
                       )
                     }
                   >
@@ -1950,10 +1956,10 @@ export function CloudFolderSyncStep({
                   {pending.returningToParentWorkspace && (
                     <p>This folder will use the same workspace as its parent.</p>
                   )}
-                  {pending.follows && (
+                  {pending.movesSubfolders && (
                     <p>Subfolders that use this folder’s workspace will also switch.</p>
                   )}
-                  {canSkipWorkspacePrompt && (
+                  {offerWorkspacePromptOptOut && (
                     <label className="folder-sync-skip-prompt type-body">
                       <input
                         ref={skipWorkspacePrompt}

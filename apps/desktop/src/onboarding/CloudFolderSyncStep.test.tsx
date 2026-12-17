@@ -717,6 +717,68 @@ it("skips repeat Personal confirmations while still prompting for another destin
   expect(checkbox()).not.toBeChecked()
 })
 
+it.each([
+  ["personal", "team", "Studio Team"],
+  ["team", "personal", "Personal"],
+])(
+  "still confirms moving subfolders to a remembered destination (%s to %s)",
+  async (parentWorkspaceId, destinationId, destinationLabel) => {
+    const actions = callbacks()
+    const catalog: FolderSyncInputs = {
+      ...inputs,
+      folders: [
+        ...inputs.folders,
+        {
+          id: "assets",
+          parentId: "campaigns",
+          name: "Assets",
+          displayPath: "~/Studio/Campaigns/Assets",
+          kind: "folder",
+          access: "ready",
+        },
+      ],
+    }
+    render(
+      <CloudFolderSyncStep
+        inputs={catalog}
+        actions={actions}
+        seed={{
+          roots: [{ folderId: "studio", workspaceId: parentWorkspaceId }],
+          reviewedIds: ["studio", "brand", "campaigns", "assets"],
+        }}
+      />,
+    )
+    const dialog = () => screen.getByRole("dialog", { name: "Change where this folder syncs?" })
+    const confirmChange = () =>
+      fireEvent.click(within(dialog()).getByRole("button", { name: "Change workspace" }))
+    await chooseWorkspace("Brand", destinationLabel)
+    fireEvent.click(
+      within(dialog()).getByRole("checkbox", { name: "Don’t ask again for this workspace" }),
+    )
+    confirmChange()
+
+    await chooseWorkspace("Campaigns", destinationLabel)
+    expect(dialog()).toHaveTextContent(
+      "Subfolders that use this folder’s workspace will also switch.",
+    )
+    expect(within(dialog()).queryByRole("checkbox")).not.toBeInTheDocument()
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel" }))
+    const parentLabel = inputs.workspaces.find(({ id }) => id === parentWorkspaceId)!.label
+    expect(
+      screen.getByRole("button", { name: `Workspace for Campaigns, ${parentLabel}` }),
+    ).toHaveFocus()
+    await chooseWorkspace("Campaigns", destinationLabel)
+    confirmChange()
+    expect(actions.startSync).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+    expect(actions.startSync).toHaveBeenCalledExactlyOnceWith(
+      expect.arrayContaining([
+        { folderId: "assets", workspaceId: destinationId, assignment: "inherited" },
+      ]),
+    )
+  },
+)
+
 it("clears an unconfirmed opt-out when the destination loses access", async () => {
   const actions = callbacks()
   const seed = { roots: [{ folderId: "studio", workspaceId: "personal" }] }
