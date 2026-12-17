@@ -229,10 +229,9 @@ scaling. The preset contract lives in `interface-scale.json`; native window owne
 apply it before reveal. See the [scaling QA runbook](../../docs/runbooks/interface-scale-qa.md)
 for the browser matrix, boundary checks, and required native-platform validation.
 
-`src-tauri` is a **standalone Cargo workspace** with its own `Cargo.lock`. It is
-deliberately not joined with the engine's workspace: the engine resolves under
-its own dependency boundary that keeps it free of any service of ours, and the
-shell's app-framework dependencies must not leak into that resolution.
+`src-tauri` belongs to the root Cargo workspace. Build the shell with
+`cargo build --locked -p antiburn --features cloud` from the repository root.
+Keep Tauri dependencies in the shell. The engine must build on its own.
 
 The desktop build also assembles the existing session-check adapters as a
 separate verified runtime payload. Automatic user-profile registration remains

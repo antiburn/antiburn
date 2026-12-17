@@ -1,7 +1,3 @@
-# Standalone package. The shell excludes this nested workspace and uses it as a
-# path dependency. This crate owns only the ordinary main window mechanism.
-[workspace]
-
 [package]
 name = "antiburn-main-window"
 version = "0.1.0"

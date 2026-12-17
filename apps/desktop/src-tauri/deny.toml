@@ -1,7 +1,7 @@
 # cargo-deny configuration for the antiburn desktop app crate.
 #
 # CI runs `cargo deny --locked check bans licenses` and
-# `cargo deny --locked check advisories` against this crate's own lockfile;
+# `cargo deny --locked check advisories` against the workspace lockfile;
 # every dependency must carry one of the allowed permissive licenses. The app's
 # small first-party client must not be replaced or supplemented by a telemetry,
 # analytics, or crash-reporting SDK.

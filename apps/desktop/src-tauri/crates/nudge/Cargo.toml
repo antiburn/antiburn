@@ -1,10 +1,3 @@
-# Standalone package. The shell (`src-tauri`) is its own workspace root and does
-# not list this crate as a member, so declaring an empty workspace table here
-# keeps `cargo check` inside this directory from claiming to belong to a
-# workspace that has never heard of it. The crate is a mechanism with no
-# app-specific dependencies, so it resolves on its own.
-[workspace]
-
 [package]
 name = "antiburn-nudge"
 version = "0.1.0"

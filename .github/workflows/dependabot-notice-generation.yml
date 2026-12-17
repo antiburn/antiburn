@@ -2,6 +2,14 @@ name: Dependabot notice generation
 
 on:
   pull_request:
+    branches: [main]
+    paths:
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - "**/package.json"
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - "patches/**"
     types: [opened, reopened, synchronize]
 
 permissions:
@@ -13,6 +21,7 @@ concurrency:
 
 jobs:
   generate:
+    name: Generate dependency notices
     if: >-
       github.repository == 'antiburn/antiburn' &&
       github.event.pull_request.user.login == 'dependabot[bot]' &&
@@ -31,7 +40,7 @@ jobs:
           submodules: false
           lfs: false
 
-      - name: Install Node
+      - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
@@ -48,10 +57,7 @@ jobs:
           tool: cargo-about@0.9.2
 
       - name: Fetch Rust dependencies
-        run: |
-          cargo fetch --locked --manifest-path crates/antiburn-local/Cargo.toml
-          cargo fetch --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
-          cargo fetch --locked --manifest-path apps/cli/Cargo.toml
+        run: cargo fetch --locked
 
       - name: Generate third-party notices
         id: notice

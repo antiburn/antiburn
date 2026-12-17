@@ -217,6 +217,14 @@ Keep test files focused:
 Run the relevant formatter, linter, type checks, and tests for every change. Use
 the commands in `CONTRIBUTING.md` and `apps/desktop/README.md`.
 
+Use the root Cargo workspace and lockfile for product crates. Keep the external
+SQLite consumer and vendored sources independent. Add regressions to existing
+suites unless they require another runtime. Run Cloud support in normal CI.
+Update [validation scope](docs/ci-release-efficiency.md) when shared inputs
+change. Use sentence case for jobs and steps. Name jobs by area, such as
+`Backend validation`, and steps by action, such as `Run Rust tests`. Keep
+`Select validation checks` and `Finalise validation` on every PR.
+
 Use `cargo nextest run` for Rust test execution. Select the changed package,
 test target, or test-name filter during implementation. Run the full affected
 workspace suite at final integration instead of repeating it after every edit.

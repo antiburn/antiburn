@@ -111,13 +111,26 @@ Always run the formatter and focused tests for the changed code. Run lint, type
 checks, and builds when the changed workspace has them. Run the full workspace
 checks when a change crosses workspace boundaries or changes a public interface.
 
+The root Cargo workspace owns the product crates, dependency patches and
+`Cargo.lock`. Run `cargo metadata --locked --no-deps --format-version 1`
+to list packages. Use `-p` for the changed package and each affected consumer.
+Keep the SQLx consumer in `crates/antiburn-local/tests/sqlite-compat` outside
+the workspace so it checks a downstream build. Run it with
+`cargo run --locked --manifest-path crates/antiburn-local/tests/sqlite-compat/Cargo.toml`.
+See [validation scope](docs/ci-release-efficiency.md) for shared inputs.
+
+Dependabot groups Cargo, npm and GitHub Actions updates by ecosystem each
+Monday. Security fixes have separate groups. Check the lockfile and notices
+after upgrades. Review SQLite updates manually against the consumer before
+changing the pinned versions.
+
 ### Engine checks
 
 ```bash
-cd crates/antiburn-local
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo nextest run
+cargo fmt -p antiburn-local --check
+cargo clippy --locked -p antiburn-local --all-targets -- -D warnings
+cargo nextest run --locked -p antiburn-local
+cargo test --locked -p antiburn-local --doc
 ```
 
 ### Desktop checks
@@ -154,20 +167,19 @@ tests for the changed contract; live eval scores remain diagnostics, not gates.
 ### Desktop backend checks
 
 ```bash
-cd apps/desktop/src-tauri
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo nextest run
+cargo fmt -p antiburn --check
+cargo clippy --locked -p antiburn --all-targets --features cloud -- -D warnings
+cargo nextest run --locked -p antiburn --features cloud
 ```
 
 For analytics changes, also run these shell checks with the feature enabled:
 
 ```bash
 cd apps/desktop/src-tauri
-cargo clippy --all-targets --features analytics -- -D warnings
+cargo clippy --locked --all-targets --features analytics,cloud -- -D warnings
 ANTIBURN_ANALYTICS_URL=http://127.0.0.1:8787 \
 ANTIBURN_ANALYTICS_OPERATOR="Local development" \
-cargo nextest run --features analytics
+cargo nextest run --locked --features analytics,cloud
 ```
 
 The endpoint and operator are build-time inputs. Use the loopback collector in

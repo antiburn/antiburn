@@ -67,7 +67,7 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_antiburn"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_antiburn-cli"));
         command.arg("--config").arg(&self.config).arg("search");
         command
     }
@@ -84,7 +84,7 @@ impl Fixture {
     }
 
     fn get(&self, session_id: &str, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_antiburn"))
+        Command::new(env!("CARGO_BIN_EXE_antiburn-cli"))
             .arg("--config")
             .arg(&self.config)
             .args(["get", session_id])
@@ -866,7 +866,7 @@ fn the_standard_build_does_not_offer_cloud_commands() {
         .unwrap();
     assert_eq!(cloud.status.code(), Some(2));
     assert!(cloud.stdout.is_empty());
-    let get = Command::new(env!("CARGO_BIN_EXE_antiburn"))
+    let get = Command::new(env!("CARGO_BIN_EXE_antiburn-cli"))
         .args(["get", "--help"])
         .output()
         .unwrap();

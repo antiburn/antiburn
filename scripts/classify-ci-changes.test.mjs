@@ -5,20 +5,23 @@ import path from "node:path";
 import test from "node:test";
 
 import {
-  BUNDLED_ROOT_FILES,
-  detectRelease,
-  isLegalFile,
-  isPureAppReleaseChange,
-  isPureEngineReleaseChange,
-  listChangedFiles,
-  CROSS_WORKSPACE_INPUTS,
+  classify,
+  membersFromMetadata,
+  ownerOf,
   planOutputs,
-  resolveDraft,
-  resolveStage,
+  readMembers,
   routeChanges,
-  withDependents,
+  withConsumers,
 } from "./classify-ci-changes.mjs";
-import { WORKSPACES, owningWorkspace } from "./ci-workspaces.mjs";
+
+const members = readMembers();
+const plan = (...files) => planOutputs(files, members);
+const matrix = (output) => JSON.parse(output.rust_platforms);
+function packages(output, host = "linux") {
+  const row = matrix(output).find((row) => row.name === host);
+  assert.ok(row, host);
+  return [...row.args.matchAll(/-p (\S+)/g)].map((match) => match[1]);
+}
 
 function json(version, extra = {}) {
   return `${JSON.stringify({ name: "antiburn", version, ...extra }, null, 2)}\n`;
@@ -35,7 +38,7 @@ function cargoLock(packageName, version, dependencyVersion = "1.0.0") {
 const APP_RELEASE_FILES = [
   "CHANGELOG.md",
   "apps/desktop/package.json",
-  "apps/desktop/src-tauri/Cargo.lock",
+  "Cargo.lock",
   "apps/desktop/src-tauri/Cargo.toml",
   "apps/desktop/src-tauri/tauri.conf.json",
 ];
@@ -53,777 +56,14 @@ function appReleaseValues(from, to) {
     }),
     "base:apps/desktop/src-tauri/Cargo.toml": cargoToml(from),
     "head:apps/desktop/src-tauri/Cargo.toml": cargoToml(to),
-    "base:apps/desktop/src-tauri/Cargo.lock": cargoLock("antiburn", from),
-    "head:apps/desktop/src-tauri/Cargo.lock": cargoLock("antiburn", to),
+    "base:Cargo.lock": cargoLock("antiburn", from),
+    "head:Cargo.lock": cargoLock("antiburn", to),
   };
 }
 
 function reader(values) {
   return (ref, file) => values[`${ref}:${file}`];
 }
-
-const ALL_WORKSPACES = {
-  engine: groupIds("engine"),
-  desktop: groupIds("desktop"),
-};
-
-function groupIds(group) {
-  return WORKSPACES.filter((workspace) => workspace.group === group)
-    .map((workspace) => workspace.id)
-    .join(",");
-}
-
-const OUTPUT_KEYS = [
-  "release_app",
-  "release_engine",
-  "rust_platforms",
-  "frontend_platforms",
-  "engine_workspaces",
-  "desktop_parts",
-  "run_engine",
-  "run_desktop",
-  "run_frontend",
-  "run_ci_scripts",
-  "run_validator",
-  "run_installers",
-  "run_licenses",
-  "run_advisories",
-  "run_no_analytics_check",
-  "run_release_metadata",
-  "run_warm_release_cache",
-];
-
-function plan(stage, files, release) {
-  return planOutputs({ stage, changes: routeChanges(files), release });
-}
-
-/** The desktop workspaces of every desktop_parts entry, in matrix order. */
-function desktopWorkspaces(outputs) {
-  return JSON.parse(outputs.desktop_parts)
-    .map((part) => part.workspaces)
-    .join(",");
-}
-
-/** Every run_* output that the plan selects. */
-function selectedJobs(outputs) {
-  return Object.entries(outputs)
-    .filter(([key, value]) => key.startsWith("run_") && value === "true")
-    .map(([key]) => key);
-}
-
-function platformNames(value) {
-  return JSON.parse(value).map((platform) => platform.name);
-}
-
-test("routes documentation without compiling application code", () => {
-  const outputs = plan("ready", ["README.md", "docs/runbooks/release.md"]);
-  assert.deepEqual(selectedJobs(outputs), []);
-  assert.equal(outputs.engine_workspaces, "");
-  assert.equal(outputs.desktop_parts, "[]");
-  assert.equal(outputs.release_app, "false");
-  assert.equal(outputs.release_engine, "false");
-});
-
-test("routes engine changes through both Rust matrices", () => {
-  const outputs = plan("ready", ["crates/antiburn-local/src/lib.rs"]);
-  assert.equal(outputs.run_engine, "true");
-  assert.equal(outputs.run_desktop, "true");
-  assert.equal(outputs.run_frontend, "false");
-});
-
-test("routes frontend changes without Rust matrices", () => {
-  const outputs = plan("ready", ["apps/desktop/src/App.tsx"]);
-  assert.equal(outputs.run_frontend, "true");
-  assert.equal(outputs.run_engine, "false");
-  assert.equal(outputs.run_desktop, "false");
-});
-
-test("routes capture inputs to capture, sync, and shell checks", () => {
-  for (const file of [
-    "crates/antiburn-cloud-capture/src/spool.rs",
-    "crates/antiburn-cloud-capture/tests/capture.rs",
-    "fixtures/cloud/capture-v1/manifest.json",
-    "fixtures/cloud/capture-v1/project/main.jsonl",
-    "fixtures/cloud/capture-v1/sections.json",
-    "fixtures/cloud/capture-v1/reference/main.transcript.chunk-00000.gz",
-    "fixtures/cloud/capture-v1/project/new-synthetic-source.jsonl",
-    "fixtures/cloud/cursor/cli-agent.jsonl",
-    "fixtures/cloud/cursor/cli-meta.json",
-    "fixtures/cloud/cursor/ide-chunked.sql",
-    "fixtures/cloud/cursor/ide-global.sql",
-    "fixtures/cloud/cursor/ide-workspace.sql",
-    "fixtures/cloud/six-routes/pi/2026-01-01T00-00-00-000Z_synthetic-pi-session.jsonl",
-    "fixtures/cloud/six-routes/cursor-ide/workspace.sql",
-    "fixtures/cloud/six-routes/claude/projects/synthetic-project/synthetic-main-session/subagents/agent-synthetic-worker.meta.json",
-    "fixtures/cloud/six-routes/materialize.rs",
-    "fixtures/cloud/opencode/manifest.json",
-    "fixtures/cloud/opencode/current.sql",
-    "fixtures/cloud/opencode/earlier.sql",
-    "docs/cloud/capture-metadata.md",
-    "docs/cloud/capture-metadata.schema.json",
-  ]) {
-    for (const stage of ["draft", "ready", "main"]) {
-      const outputs = plan(stage, [file]);
-      assert.equal(
-        outputs.engine_workspaces,
-        "cloud-capture,cloud-sync",
-        `${stage} ${file}`,
-      );
-      assert.equal(outputs.run_desktop, "true", file);
-      assert.equal(desktopWorkspaces(outputs), "shell", file);
-      assert.equal(outputs.run_frontend, "false", file);
-    }
-  }
-});
-
-test("routes standalone sync changes to the desktop shell", () => {
-  const outputs = plan("ready", ["crates/antiburn-cloud-sync/src/runtime.rs"]);
-  assert.equal(outputs.engine_workspaces, "cloud-sync");
-  assert.equal(outputs.run_desktop, "true");
-  assert.equal(desktopWorkspaces(outputs), "shell");
-});
-
-test("fails closed for workflow and unknown paths", () => {
-  for (const file of [
-    ".github/workflows/ci.yml",
-    "unclassified.config",
-    ".antiburn/checks/new-check.yml",
-    "crates/unknown-crate/src/lib.rs",
-    "apps/desktop/src-tauri/crates/new-crate/src/lib.rs",
-    "apps/desktop/src-tauri/vendor/foo/src/lib.rs",
-    "apps/desktop/src-tauri/vendor/foo/Cargo.toml",
-    "scripts/ci-rust.mjs",
-    "scripts/classify-ci-changes.mjs",
-    "scripts/test-windows-device-reads.sh",
-  ]) {
-    const outputs = plan("ready", [file]);
-    assert.equal(outputs.engine_workspaces, ALL_WORKSPACES.engine, file);
-    assert.equal(desktopWorkspaces(outputs), ALL_WORKSPACES.desktop, file);
-    for (const key of [
-      "run_engine",
-      "run_desktop",
-      "run_frontend",
-      "run_ci_scripts",
-      "run_installers",
-      "run_licenses",
-    ]) {
-      assert.equal(outputs[key], "true", `${file} ${key}`);
-    }
-  }
-});
-
-test("routes dependency manifests to their workspace instead of a full run", () => {
-  const lock = plan("ready", ["pnpm-lock.yaml"]);
-  assert.equal(lock.run_frontend, "true");
-  assert.equal(lock.run_engine, "false");
-  assert.equal(lock.run_desktop, "false");
-  assert.equal(lock.run_installers, "false");
-
-  const manifest = plan("ready", ["apps/desktop/src-tauri/Cargo.toml"]);
-  assert.equal(manifest.run_engine, "false");
-  assert.equal(manifest.run_desktop, "true");
-  assert.equal(desktopWorkspaces(manifest), "shell");
-  assert.equal(manifest.run_installers, "false");
-});
-
-test("routes both the old and new paths when a file changes owners", () => {
-  let receivedArguments;
-  const files = listChangedFiles("base", "head", (...arguments_) => {
-    receivedArguments = arguments_;
-    return "apps/desktop/src/removed.tsx\nfixtures/cloud/six-routes/materialize.rs\n";
-  });
-
-  assert.deepEqual(receivedArguments, [
-    "diff",
-    "--name-only",
-    "--no-renames",
-    "base",
-    "head",
-  ]);
-  const outputs = plan("ready", files);
-  assert.equal(outputs.run_frontend, "true");
-  assert.equal(outputs.run_engine, "true");
-});
-
-/** The ready-stage outputs for `files`, with release detection. */
-function planWithRelease(files, readAtRef) {
-  return plan("ready", files, detectRelease(files, readAtRef));
-}
-
-test("recognizes an app release when every executable manifest changes only version", () => {
-  const values = appReleaseValues("1.0.0", "1.0.1");
-  assert.equal(isPureAppReleaseChange(APP_RELEASE_FILES, reader(values)), true);
-  assert.equal(
-    planWithRelease(APP_RELEASE_FILES, reader(values)).release_app,
-    "true",
-  );
-});
-
-test("rejects an app release that smuggles a dependency change into Cargo files", () => {
-  const values = {
-    ...appReleaseValues("1.0.0", "1.0.1"),
-    "head:apps/desktop/src-tauri/Cargo.toml": cargoToml("1.0.1", "2"),
-    "head:apps/desktop/src-tauri/Cargo.lock": cargoLock(
-      "antiburn",
-      "1.0.1",
-      "2.0.0",
-    ),
-  };
-  assert.equal(
-    isPureAppReleaseChange(APP_RELEASE_FILES, reader(values)),
-    false,
-  );
-  const outputs = planWithRelease(APP_RELEASE_FILES, reader(values));
-  assert.equal(outputs.release_app, "false");
-  assert.equal(outputs.run_desktop, "true");
-});
-
-test("recognizes an engine release across both lockfiles", () => {
-  const files = [
-    "apps/desktop/src-tauri/Cargo.lock",
-    "crates/antiburn-local/CHANGELOG.md",
-    "crates/antiburn-local/Cargo.lock",
-    "crates/antiburn-local/Cargo.toml",
-  ];
-  const values = {
-    "base:crates/antiburn-local/Cargo.toml": cargoToml("1.0.0"),
-    "head:crates/antiburn-local/Cargo.toml": cargoToml("1.0.1"),
-    "base:crates/antiburn-local/Cargo.lock": cargoLock(
-      "antiburn-local",
-      "1.0.0",
-    ),
-    "head:crates/antiburn-local/Cargo.lock": cargoLock(
-      "antiburn-local",
-      "1.0.1",
-    ),
-    "base:apps/desktop/src-tauri/Cargo.lock": cargoLock(
-      "antiburn-local",
-      "1.0.0",
-    ),
-    "head:apps/desktop/src-tauri/Cargo.lock": cargoLock(
-      "antiburn-local",
-      "1.0.1",
-    ),
-  };
-  assert.equal(isPureEngineReleaseChange(files, reader(values)), true);
-  assert.equal(planWithRelease(files, reader(values)).release_engine, "true");
-});
-
-test("resolves the stage from the event, the draft flag, and live labels", () => {
-  const cases = [
-    [{ eventName: "pull_request", draft: true, labels: [] }, "draft"],
-    [{ eventName: "pull_request", draft: true, labels: ["ci:full"] }, "ready"],
-    [
-      { eventName: "pull_request", draft: true, labels: ["bug", "ci:full"] },
-      "ready",
-    ],
-    [{ eventName: "pull_request", draft: true, labels: ["bug"] }, "draft"],
-    [{ eventName: "pull_request", draft: false, labels: [] }, "ready"],
-    [{ eventName: "push", ref: "refs/heads/main" }, "main"],
-    [{ eventName: "schedule", ref: "refs/heads/main" }, "nightly"],
-    [{ eventName: "workflow_dispatch", ref: "refs/heads/main" }, "nightly"],
-  ];
-  for (const [input, expected] of cases) {
-    assert.equal(resolveStage(input), expected, JSON.stringify(input));
-  }
-});
-
-test("writes exactly the documented output keys as strings", () => {
-  for (const stage of ["draft", "ready", "main", "nightly"]) {
-    const outputs = plan(stage, ["apps/desktop/src/App.tsx"]);
-    assert.deepEqual(Object.keys(outputs), OUTPUT_KEYS);
-    for (const [key, value] of Object.entries(outputs)) {
-      assert.equal(typeof value, "string", key);
-      assert.equal(value.includes("\n"), false, key);
-    }
-  }
-});
-
-test("chooses platforms per stage", () => {
-  const expected = {
-    draft: { rust: ["linux"], frontend: ["linux"] },
-    ready: {
-      rust: ["linux", "windows", "macos"],
-      frontend: ["linux", "windows"],
-    },
-    main: {
-      rust: ["linux", "linux-arm64", "windows", "windows-arm64", "macos"],
-      frontend: ["linux", "windows"],
-    },
-    nightly: {
-      rust: ["linux", "linux-arm64", "windows", "windows-arm64", "macos"],
-      frontend: ["linux", "windows"],
-    },
-  };
-  for (const [stage, platforms] of Object.entries(expected)) {
-    const outputs = plan(stage, ["crates/antiburn-local/src/lib.rs"]);
-    assert.deepEqual(platformNames(outputs.rust_platforms), platforms.rust);
-    assert.deepEqual(
-      platformNames(outputs.frontend_platforms),
-      platforms.frontend,
-    );
-  }
-  assert.deepEqual(JSON.parse(plan("main", []).rust_platforms), [
-    { name: "linux", os: "ubuntu-24.04" },
-    { name: "linux-arm64", os: "ubuntu-24.04-arm" },
-    { name: "windows", os: "windows-latest" },
-    { name: "windows-arm64", os: "windows-11-arm" },
-    { name: "macos", os: "macos-latest" },
-  ]);
-});
-
-test("selects transitive dependents of a changed workspace", () => {
-  assert.deepEqual(withDependents(["engine"]), [
-    "engine",
-    "shell",
-    "checks-store",
-    "cli",
-    "cloud-capture",
-    "cloud-sync",
-  ]);
-  assert.deepEqual(withDependents(["hud"]), ["shell", "hud"]);
-  assert.deepEqual(withDependents(["tray-icon"]), ["shell", "tray-icon"]);
-  assert.deepEqual(withDependents(["shell"]), ["shell"]);
-});
-
-test("routes Rust paths to their workspaces", () => {
-  const cases = [
-    [
-      "crates/antiburn-local/src/lib.rs",
-      "engine,checks-store,cli,cloud-capture,cloud-sync",
-      "shell",
-    ],
-    ["apps/desktop/src-tauri/src/lib.rs", "", "shell"],
-    ["apps/desktop/src-tauri/tauri.conf.json", "", "shell"],
-    ["apps/desktop/src-tauri/crates/hud/src/lib.rs", "", "shell,hud"],
-    ["apps/desktop/src-tauri/crates/trace/src/lib.rs", "", "shell,trace"],
-    [
-      "apps/desktop/src-tauri/crates/main-window/src/lib.rs",
-      "",
-      "shell,main-window",
-    ],
-    [
-      "apps/desktop/src-tauri/crates/anchored-window/src/lib.rs",
-      "",
-      "shell,anchored-window",
-    ],
-    ["apps/desktop/src-tauri/crates/nudge/src/lib.rs", "", "shell,nudge"],
-    ["apps/desktop/src-tauri/crates/sound/src/lib.rs", "", "shell,sound"],
-    [
-      "apps/desktop/src-tauri/vendor/tray-icon/src/lib.rs",
-      "",
-      "shell,tray-icon",
-    ],
-  ];
-  for (const [file, engine, desktop] of cases) {
-    const outputs = plan("ready", [file]);
-    assert.equal(outputs.engine_workspaces, engine, file);
-    assert.equal(desktopWorkspaces(outputs), desktop, file);
-    assert.equal(outputs.run_engine, String(engine !== ""), file);
-    assert.equal(outputs.run_desktop, "true", file);
-    assert.equal(outputs.run_frontend, "false", file);
-    assert.equal(outputs.run_licenses, "false", file);
-    assert.equal(outputs.run_installers, "false", file);
-  }
-});
-
-test("routes a lockfile change to its workspace and the license checks", () => {
-  for (const [file, engine, desktop] of [
-    [
-      "crates/antiburn-local/Cargo.lock",
-      "engine,checks-store,cli,cloud-capture,cloud-sync",
-      "shell",
-    ],
-    [
-      "crates/antiburn-local/deny.toml",
-      "engine,checks-store,cli,cloud-capture,cloud-sync",
-      "shell",
-    ],
-    ["apps/desktop/src-tauri/Cargo.lock", "", "shell"],
-    ["apps/desktop/src-tauri/about.toml", "", "shell"],
-    ["apps/desktop/src-tauri/crates/hud/Cargo.lock", "", "shell,hud"],
-    [
-      "apps/desktop/src-tauri/vendor/tray-icon/Cargo.toml",
-      "",
-      "shell,tray-icon",
-    ],
-  ]) {
-    const outputs = plan("ready", [file]);
-    assert.equal(outputs.run_installers, "false", file);
-    assert.equal(outputs.engine_workspaces, engine, file);
-    assert.equal(desktopWorkspaces(outputs), desktop, file);
-    assert.equal(outputs.run_licenses, "true", file);
-    assert.equal(outputs.run_frontend, "false", file);
-  }
-});
-
-test("routes frontend, Node manifest, and license inputs", () => {
-  const frontend = plan("ready", ["apps/desktop/src/App.tsx"]);
-  assert.equal(frontend.run_frontend, "true");
-  assert.equal(frontend.run_licenses, "false");
-  assert.equal(frontend.run_ci_scripts, "false");
-  assert.equal(frontend.run_engine, "false");
-  assert.equal(frontend.run_desktop, "false");
-
-  const appManifest = plan("ready", ["apps/desktop/package.json"]);
-  assert.equal(appManifest.run_frontend, "true");
-  assert.equal(appManifest.run_licenses, "true");
-  assert.equal(appManifest.run_ci_scripts, "false");
-
-  for (const file of [
-    "package.json",
-    "pnpm-lock.yaml",
-    "pnpm-workspace.yaml",
-  ]) {
-    const outputs = plan("ready", [file]);
-    assert.equal(outputs.run_frontend, "true", file);
-    assert.equal(outputs.run_ci_scripts, "true", file);
-    assert.equal(outputs.run_licenses, "true", file);
-    assert.equal(outputs.run_installers, "false", file);
-    assert.equal(outputs.run_desktop, "false", file);
-  }
-
-  const notices = plan("ready", ["scripts/third-party-notices.mjs"]);
-  assert.equal(notices.run_licenses, "true");
-  assert.equal(notices.run_frontend, "false");
-  assert.equal(notices.run_desktop, "false");
-});
-
-test("routes the root legal files to the frontend and the shell", () => {
-  for (const [file, licenses] of [
-    ["LICENSE", "false"],
-    ["NOTICE", "false"],
-    ["THIRD_PARTY_NOTICES", "true"],
-  ]) {
-    const outputs = plan("ready", [file]);
-    assert.equal(outputs.run_frontend, "true", file);
-    assert.equal(outputs.run_desktop, "true", file);
-    assert.equal(desktopWorkspaces(outputs), "shell", file);
-    assert.equal(outputs.run_engine, "false", file);
-    assert.equal(outputs.run_licenses, licenses, file);
-    assert.equal(outputs.run_ci_scripts, "false", file);
-    assert.equal(outputs.run_installers, "false", file);
-  }
-  assert.deepEqual(Object.keys(BUNDLED_ROOT_FILES).sort(), [
-    "LICENSE",
-    "NOTICE",
-    "THIRD_PARTY_NOTICES",
-  ]);
-  // A diff with only a root legal file is not documentation-only.
-  assert.deepEqual(selectedJobs(plan("ready", ["LICENSE"])), [
-    "run_desktop",
-    "run_frontend",
-  ]);
-  const mixed = plan("ready", ["README.md", "NOTICE"]);
-  assert.equal(mixed.run_frontend, "true");
-  assert.equal(desktopWorkspaces(mixed), "shell");
-});
-
-test("routes installer files to the installer tests only", () => {
-  for (const file of [
-    "install.sh",
-    "install.ps1",
-    "scripts/install-sh.test.mjs",
-    "scripts/install-ps1.test.ps1",
-    "scripts/windows-signing.ps1",
-    "scripts/windows-signing.test.ps1",
-    "scripts/setup-windows-signing.ps1",
-  ]) {
-    const outputs = plan("ready", [file]);
-    assert.equal(outputs.run_installers, "true", file);
-    assert.equal(outputs.run_ci_scripts, "false", file);
-    assert.equal(outputs.run_licenses, "false", file);
-    assert.equal(outputs.run_frontend, "false", file);
-    assert.equal(outputs.run_engine, "false", file);
-    assert.equal(outputs.run_desktop, "false", file);
-  }
-});
-
-test("routes other scripts to the CI script tests only", () => {
-  const outputs = plan("ready", ["scripts/wait-for-main-ci.mjs"]);
-  assert.equal(outputs.run_ci_scripts, "true");
-  assert.equal(outputs.run_frontend, "false");
-  assert.equal(outputs.run_engine, "false");
-  assert.equal(outputs.run_desktop, "false");
-  assert.equal(outputs.run_installers, "false");
-  assert.equal(outputs.run_licenses, "false");
-});
-
-test("routes Burn Check documentation changes to the validator", () => {
-  for (const file of [
-    "docs/burn-check/README.md",
-    "docs/burn-check/tests/new-case.yml",
-    "docs/burn-check/scripts/validate-checks.mjs",
-    "docs/burn-check/package-lock.json",
-  ]) {
-    const outputs = plan("ready", [file]);
-    assert.equal(outputs.run_validator, "true", file);
-    assert.deepEqual(selectedJobs(outputs), ["run_validator"], file);
-  }
-
-  const unrelatedDocs = plan("ready", ["docs/session-coverage.md"]);
-  assert.equal(unrelatedDocs.run_validator, "false");
-});
-
-test("validates canonical repository checks as well as their Rust readers", () => {
-  const outputs = plan("ready", [".antiburn/checks/fast-mode-value.yml"]);
-  assert.equal(outputs.engine_workspaces, "checks,checks-store,cli");
-  assert.equal(desktopWorkspaces(outputs), "shell");
-  assert.equal(outputs.run_validator, "true");
-  assert.equal(outputs.run_frontend, "false");
-});
-
-test("selects every job for workflow changes", () => {
-  const outputs = plan("ready", [".github/workflows/ci.yml"]);
-  assert.equal(outputs.engine_workspaces, ALL_WORKSPACES.engine);
-  assert.equal(desktopWorkspaces(outputs), ALL_WORKSPACES.desktop);
-  for (const key of [
-    "run_frontend",
-    "run_ci_scripts",
-    "run_validator",
-    "run_installers",
-    "run_licenses",
-  ]) {
-    assert.equal(outputs[key], "true", key);
-  }
-  assert.equal(outputs.run_advisories, "false");
-  assert.equal(outputs.run_no_analytics_check, "false");
-});
-
-test("selects nothing for documentation", () => {
-  const outputs = plan("ready", ["README.md", "docs/runbooks/release.md"]);
-  for (const [key, value] of Object.entries(outputs)) {
-    if (key.startsWith("run_")) {
-      assert.equal(value, "false", key);
-    }
-  }
-  assert.equal(outputs.engine_workspaces, "");
-  assert.equal(desktopWorkspaces(outputs), "");
-});
-
-test("a draft keeps the selected workspaces but skips installers and licenses", () => {
-  const outputs = plan("draft", [".github/workflows/ci.yml"]);
-  assert.equal(outputs.engine_workspaces, ALL_WORKSPACES.engine);
-  assert.equal(desktopWorkspaces(outputs), ALL_WORKSPACES.desktop);
-  assert.equal(outputs.run_frontend, "true");
-  assert.equal(outputs.run_ci_scripts, "true");
-  assert.equal(outputs.run_installers, "false");
-  assert.equal(outputs.run_licenses, "false");
-  assert.equal(outputs.run_no_analytics_check, "false");
-  assert.equal(outputs.run_advisories, "false");
-});
-
-test("runs the shell Clippy pass without analytics only on main and nightly", () => {
-  const shell = ["apps/desktop/src-tauri/src/lib.rs"];
-  assert.equal(plan("draft", shell).run_no_analytics_check, "false");
-  assert.equal(plan("ready", shell).run_no_analytics_check, "false");
-  assert.equal(plan("main", shell).run_no_analytics_check, "true");
-  assert.equal(plan("nightly", []).run_no_analytics_check, "true");
-  assert.equal(
-    plan("main", ["apps/desktop/src/App.tsx"]).run_no_analytics_check,
-    "false",
-  );
-});
-
-test("nightly selects everything regardless of the diff", () => {
-  for (const files of [[], ["README.md"], ["apps/desktop/src/App.tsx"]]) {
-    const outputs = plan("nightly", files, { app: true });
-    assert.equal(JSON.parse(outputs.rust_platforms).length, 5);
-    assert.equal(outputs.engine_workspaces, ALL_WORKSPACES.engine);
-    assert.equal(desktopWorkspaces(outputs), ALL_WORKSPACES.desktop);
-    for (const [key, value] of Object.entries(outputs)) {
-      if (!key.startsWith("run_")) continue;
-      const expected = [
-        "run_release_metadata",
-        "run_warm_release_cache",
-      ].includes(key)
-        ? "false"
-        : "true";
-      assert.equal(value, expected, key);
-    }
-    assert.equal(outputs.release_app, "false");
-  }
-});
-
-test("a release bump selects only release metadata", () => {
-  const app = plan("main", APP_RELEASE_FILES, { app: true, engine: false });
-  assert.equal(app.release_app, "true");
-  assert.equal(app.run_release_metadata, "true");
-  assert.equal(app.run_warm_release_cache, "true");
-  assert.equal(app.engine_workspaces, "");
-  assert.equal(desktopWorkspaces(app), "");
-  for (const key of [
-    "run_engine",
-    "run_desktop",
-    "run_frontend",
-    "run_ci_scripts",
-    "run_installers",
-    "run_licenses",
-    "run_no_analytics_check",
-  ]) {
-    assert.equal(app[key], "false", key);
-  }
-
-  const readyApp = plan("ready", APP_RELEASE_FILES, { app: true });
-  assert.equal(readyApp.run_release_metadata, "true");
-  assert.equal(readyApp.run_warm_release_cache, "false");
-
-  const engine = plan("main", ["crates/antiburn-local/Cargo.toml"], {
-    app: false,
-    engine: true,
-  });
-  assert.equal(engine.release_engine, "true");
-  assert.equal(engine.run_release_metadata, "true");
-  assert.equal(engine.run_warm_release_cache, "false");
-  assert.equal(engine.run_engine, "false");
-});
-
-function routeWithWorkspaces(workspaces) {
-  return { ...routeChanges([]), workspaces };
-}
-
-test("splits the desktop workspaces into a shell part and a crates part", () => {
-  const cases = [
-    [["shell"], [{ name: "shell", workspaces: "shell", linux_deps: true }]],
-    [
-      ["hud", "sound"],
-      [{ name: "crates", workspaces: "hud,sound", linux_deps: true }],
-    ],
-    [
-      ["engine", "shell", "trace", "tray-icon"],
-      [
-        { name: "shell", workspaces: "shell", linux_deps: true },
-        { name: "crates", workspaces: "trace,tray-icon", linux_deps: true },
-      ],
-    ],
-    [["engine"], []],
-    [[], []],
-  ];
-  for (const [workspaces, expected] of cases) {
-    const outputs = planOutputs({
-      stage: "ready",
-      changes: routeWithWorkspaces(workspaces),
-    });
-    assert.ok(!outputs.desktop_parts.includes("\n"));
-    assert.deepEqual(JSON.parse(outputs.desktop_parts), expected, workspaces);
-  }
-});
-
-test("desktop_parts asks for the Linux system packages only when a part needs them", () => {
-  // The trace crate has no system dependencies.
-  assert.deepEqual(
-    JSON.parse(
-      plan("ready", ["apps/desktop/src-tauri/crates/trace/src/lib.rs"])
-        .desktop_parts,
-    ),
-    [
-      { name: "shell", workspaces: "shell", linux_deps: true },
-      { name: "crates", workspaces: "trace", linux_deps: false },
-    ],
-  );
-  assert.deepEqual(
-    JSON.parse(
-      planOutputs({
-        stage: "ready",
-        changes: routeWithWorkspaces(["trace"]),
-      }).desktop_parts,
-    ),
-    [{ name: "crates", workspaces: "trace", linux_deps: false }],
-  );
-  // A part needs the packages when one of its workspaces needs them.
-  for (const part of JSON.parse(plan("nightly", []).desktop_parts)) {
-    const expected = WORKSPACES.some(
-      (workspace) =>
-        part.workspaces.split(",").includes(workspace.id) &&
-        workspace.linuxSystemDeps === true,
-    );
-    assert.equal(part.linux_deps, expected, part.name);
-    assert.equal(typeof part.linux_deps, "boolean", part.name);
-  }
-});
-
-test("desktop_parts follows the routed workspaces", () => {
-  assert.deepEqual(
-    JSON.parse(
-      plan("ready", ["apps/desktop/src-tauri/src/lib.rs"]).desktop_parts,
-    ),
-    [{ name: "shell", workspaces: "shell", linux_deps: true }],
-  );
-  assert.deepEqual(
-    JSON.parse(
-      plan("ready", ["apps/desktop/src-tauri/crates/hud/src/lib.rs"])
-        .desktop_parts,
-    ),
-    [
-      { name: "shell", workspaces: "shell", linux_deps: true },
-      { name: "crates", workspaces: "hud", linux_deps: true },
-    ],
-  );
-  assert.equal(plan("ready", ["README.md"]).desktop_parts, "[]");
-  assert.equal(plan("ready", ["apps/desktop/src/App.tsx"]).desktop_parts, "[]");
-  assert.deepEqual(JSON.parse(plan("nightly", []).desktop_parts), [
-    { name: "shell", workspaces: "shell", linux_deps: true },
-    {
-      name: "crates",
-      workspaces: ALL_WORKSPACES.desktop.replace(/^shell,/, ""),
-      linux_deps: true,
-    },
-  ]);
-});
-
-test("routes files that only the shell reads from outside its workspace to the shell", () => {
-  for (const [file, frontend] of [
-    ["docs/analytics.md", false],
-    ["apps/desktop/interface-scale.json", true],
-    ["apps/desktop/src/views/SettingsView.tsx", true],
-  ]) {
-    const outputs = plan("ready", [file]);
-    assert.equal(outputs.run_desktop, "true", file);
-    assert.equal(outputs.run_installers, "false", file);
-    assert.equal(desktopWorkspaces(outputs), "shell", file);
-    assert.equal(outputs.engine_workspaces, "", file);
-    assert.equal(outputs.run_frontend, String(frontend), file);
-  }
-  const mixed = plan("ready", ["README.md", "docs/analytics.md"]);
-  assert.equal(mixed.run_desktop, "true");
-  assert.equal(desktopWorkspaces(mixed), "shell");
-});
-
-test("routes the demo CSP to the frontend without a Rust reader", () => {
-  const outputs = plan("ready", ["apps/desktop/src/onboarding/demo/csp.txt"]);
-  assert.equal(outputs.run_frontend, "true");
-  assert.equal(outputs.run_desktop, "false");
-  assert.equal(outputs.engine_workspaces, "");
-});
-
-test("routes engine fixtures that other workspaces embed to those workspaces", () => {
-  const outputs = plan("ready", [
-    "crates/antiburn-local/tests/fixtures/codex_characterization/task_complete_errors.jsonl",
-  ]);
-  assert.equal(
-    outputs.engine_workspaces,
-    "engine,checks-store,cli,cloud-capture,cloud-sync",
-  );
-  assert.equal(desktopWorkspaces(outputs), "shell");
-});
-
-test("routes legal files inside a workspace to the license checks", () => {
-  for (const [file, desktop] of [
-    ["apps/desktop/src-tauri/vendor/tray-icon/LICENSE-MIT", "shell,tray-icon"],
-    ["apps/desktop/src-tauri/vendor/tray-icon/LICENSE.spdx", "shell,tray-icon"],
-    ["apps/desktop/src-tauri/crates/sound/COPYING", "shell,sound"],
-  ]) {
-    const outputs = plan("ready", [file]);
-    assert.equal(outputs.run_installers, "false", file);
-    assert.equal(desktopWorkspaces(outputs), desktop, file);
-    assert.equal(outputs.run_licenses, "true", file);
-  }
-  assert.equal(
-    plan("draft", ["apps/desktop/src-tauri/vendor/tray-icon/LICENSE-MIT"])
-      .run_licenses,
-    "false",
-  );
-});
 
 // Engine test helpers that read a file from the repository docs/ directory.
 // The scan checks that each helper still resolves docs/ the same way.
@@ -835,11 +75,8 @@ const DOC_READERS = [
   },
 ];
 
-// Each workspace reads files with include_str! and include_bytes!, and its
-// tests read files from paths relative to CARGO_MANIFEST_DIR. A file outside
-// every workspace must be in CROSS_WORKSPACE_INPUTS with each reader, or a
-// change to it skips the tests that read it.
-test("lists inputs not covered by workspace dependencies", () => {
+// Catch new cross-package includes before an input change can skip its reader.
+test("routes files embedded by Rust to their readers", () => {
   const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
     encoding: "utf8",
   }).trim();
@@ -852,6 +89,7 @@ test("lists inputs not covered by workspace dependencies", () => {
       "--exclude-standard",
       "--",
       "crates/**/*.rs",
+      "apps/cli/**/*.rs",
       "apps/desktop/src-tauri/**/*.rs",
     ],
     { cwd: root, encoding: "utf8" },
@@ -865,19 +103,16 @@ test("lists inputs not covered by workspace dependencies", () => {
   const manifestRelative = /"(\/\.\.\/[^"]+)"/g;
   const readers = new Map();
   const record = (target, workspace) => {
-    const owner = owningWorkspace(target);
-    if (
-      owner &&
-      (owner.id === workspace.id || workspace.dependsOn.includes(owner.id))
-    )
-      return;
+    if (ownerOf(target, members)?.name === workspace.name) return;
     if (!readers.has(target)) readers.set(target, new Set());
-    readers.get(target).add(workspace.id);
+    readers.get(target).add(workspace.name);
   };
   let embeds = 0;
   let runtimeReads = 0;
   for (const source of sources) {
-    const workspace = owningWorkspace(source);
+    if (source.includes("/vendor/") || source.includes("/tests/sqlite-compat/"))
+      continue;
+    const workspace = ownerOf(source, members);
     const dir = workspace.directory;
     const text = readFileSync(path.join(root, source), "utf8");
     for (const match of text.matchAll(embed)) {
@@ -908,7 +143,7 @@ test("lists inputs not covered by workspace dependencies", () => {
       text.includes(reader.resolves),
       `${reader.source}: the docs directory changed; update DOC_READERS`,
     );
-    const workspace = owningWorkspace(reader.source);
+    const workspace = ownerOf(reader.source, members);
     for (const [, name] of text.matchAll(reader.call)) {
       runtimeReads += 1;
       record(`docs/${name}`, workspace);
@@ -916,191 +151,263 @@ test("lists inputs not covered by workspace dependencies", () => {
   }
   assert.ok(embeds > 100, `found only ${embeds} embeds`);
   assert.ok(runtimeReads > 10, `found only ${runtimeReads} runtime reads`);
-  const found = Object.fromEntries(
-    [...readers]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([target, ids]) => [target, [...ids].sort()]),
+  for (const [file, names] of readers) {
+    const changes = routeChanges([file], members);
+    for (const name of names)
+      assert.ok(changes.packages?.has(name), file + " must run " + name);
+  }
+});
+
+test("Cargo paths include renamed, target, optional, build and dev dependencies", () => {
+  const packages = ["library", "tool", "app"].map((name) => ({
+    name,
+    id: name,
+    manifest_path: path.resolve(name, "Cargo.toml"),
+    dependencies: [],
+  }));
+  packages[1].dependencies.push({
+    name: "library",
+    rename: "alias",
+    kind: "build",
+    target: "cfg(windows)",
+    optional: true,
+    path: path.resolve("library"),
+  });
+  packages[2].dependencies.push({
+    name: "tool",
+    kind: "dev",
+    path: path.resolve("tool"),
+  });
+  const graph = membersFromMetadata({
+    workspace_root: process.cwd(),
+    workspace_members: packages.map((pkg) => pkg.id),
+    packages,
+  });
+  assert.deepEqual(
+    [...withConsumers(["library"], graph)],
+    ["library", "tool", "app"],
   );
-  const listed = Object.fromEntries(
-    Object.entries(CROSS_WORKSPACE_INPUTS)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([target, ids]) => [target, [...ids].sort()]),
+});
+
+test("ordinary docs and templates only need repository checks", () => {
+  const checks = plan(
+    "docs/testing.md",
+    "README.md",
+    ".github/ISSUE_TEMPLATE/bug.yml",
+    ".github/PULL_REQUEST_TEMPLATE.md",
   );
-  assert.deepEqual(listed, found);
+  assert.deepEqual(matrix(checks), []);
+  for (const [key, flag] of Object.entries(checks))
+    if (key.startsWith("run_")) assert.equal(flag, "false", key);
 });
 
-test("runs the readers of files read outside the workspaces", () => {
-  for (const [file, engine, desktop] of [
-    ["apps/cli/skills/antiburn/SKILL.md", "cli", "shell"],
-    [
-      "docs/support.md",
-      "engine,checks-store,cli,cloud-capture,cloud-sync",
-      "shell",
-    ],
-    [
-      "docs/session-coverage.md",
-      "engine,checks-store,cli,cloud-capture,cloud-sync",
-      "shell",
-    ],
-    [
-      "docs/check-coverage.md",
-      "engine,checks-store,cli,cloud-capture,cloud-sync",
-      "shell",
-    ],
-    ["docs/privacy-policy.md", "", "shell"],
-    [
-      "plugins/antiburn-live/hooks/catalog.ts",
-      "engine,checks-store,cli,cloud-capture,cloud-sync",
-      "shell",
-    ],
-    ["apps/desktop/src/views/settings/PrivacyPane.tsx", "", "shell"],
-  ]) {
-    const outputs = plan("ready", [file]);
-    assert.equal(outputs.engine_workspaces, engine, file);
-    assert.equal(desktopWorkspaces(outputs), desktop, file);
-    assert.equal(outputs.run_validator, "false", file);
+test("frontend and plugin changes select their own checks", () => {
+  const ui = plan("apps/desktop/src/App.tsx");
+  assert.equal(ui.run_frontend, "true");
+  assert.equal(ui.run_plugin, "false");
+  assert.equal(ui.run_backend, "false");
+  const plugin = plan("packages/antiburn-plugin-core/core.mjs");
+  assert.equal(plugin.run_plugin, "true");
+  assert.equal(plugin.run_layout, "false");
+  assert.equal(plugin.run_frontend, "false");
+  assert.equal(plugin.run_backend, "false");
+  assert.equal(plan("plugins/antiburn-live/hooks/usage.ts").run_layout, "true");
+  const catalog = plan("plugins/antiburn-live/hooks/catalog.ts");
+  assert.equal(catalog.run_plugin, "true");
+  assert.ok(packages(catalog).includes("antiburn-local"));
+});
+
+test("CLI source runs its package and the Windows Desktop broker without retesting the engine", () => {
+  const cli = plan("apps/cli/src/main.rs");
+  assert.deepEqual(packages(cli), ["antiburn-cli"]);
+  for (const platform of ["windows", "windows-arm64"]) {
+    assert.deepEqual(packages(cli, platform), ["antiburn", "antiburn-cli"]);
+    assert.ok(matrix(cli).find((row) => row.name === platform).broker);
   }
+  assert.deepEqual(
+    packages(plan("apps/cli/tests/cloud_integration_tests/full.rs"), "windows"),
+    ["antiburn-cli"],
+  );
 });
 
-test("runs desktop readers and the validator for canonical V2 definitions", () => {
+test("local tests select the nearest member, shared source and fixtures include consumers", () => {
+  assert.deepEqual(
+    packages(plan("apps/desktop/src-tauri/crates/hud/src/tests.rs")),
+    ["antiburn-hud"],
+  );
+  assert.deepEqual(
+    packages(plan("apps/desktop/src-tauri/crates/hud/src/lib.rs")),
+    ["antiburn", "antiburn-hud"],
+  );
+  assert.deepEqual(
+    packages(plan("crates/antiburn-local/tests/claude_characterization.rs")),
+    ["antiburn-local"],
+  );
+  const engine = [
+    "antiburn",
+    "antiburn-checks-store",
+    "antiburn-cli",
+    "antiburn-local",
+  ];
   for (const file of [
-    ".antiburn/checks/fast-mode-value.yml",
-    ".antiburn/checks/over-exploring.yml",
-    ".antiburn/checks/scope-creep.yml",
-  ]) {
-    const outputs = plan("ready", [file]);
-    assert.equal(outputs.engine_workspaces, "checks,checks-store,cli", file);
-    assert.equal(desktopWorkspaces(outputs), "shell", file);
-    assert.equal(outputs.run_validator, "true", file);
-  }
-});
-
-test("runs new inventory definition readers and schema validation", () => {
-  for (const file of [
-    ".antiburn/checks/ignored-instructions.yml",
-    ".antiburn/checks/skill-opportunities.yml",
-  ]) {
-    const outputs = plan("ready", [file]);
-    assert.equal(outputs.engine_workspaces, "checks,checks-store,cli", file);
-    assert.equal(desktopWorkspaces(outputs), "shell", file);
-    assert.equal(outputs.run_validator, "true", file);
-  }
-});
-
-test("prefers the live draft state over the event payload", () => {
-  const eventSaysDraft = () => true;
-  const eventSaysReady = () => false;
-  assert.equal(resolveDraft("false", eventSaysDraft), false);
-  assert.equal(resolveDraft("true", eventSaysReady), true);
-  assert.equal(resolveDraft("", eventSaysDraft), true);
-  assert.equal(resolveDraft(undefined, eventSaysReady), false);
-});
-
-test("a change to the shared workspace registry runs every job", () => {
-  const outputs = plan("ready", ["scripts/ci-workspaces.mjs"]);
-  assert.equal(outputs.engine_workspaces, ALL_WORKSPACES.engine);
-  assert.equal(desktopWorkspaces(outputs), ALL_WORKSPACES.desktop);
-  assert.equal(outputs.run_ci_scripts, "true");
-});
-
-test("main and nightly use the same platform lists", () => {
-  const main = plan("main", ["crates/antiburn-local/src/lib.rs"]);
-  const nightly = plan("nightly", ["crates/antiburn-local/src/lib.rs"]);
-  assert.equal(main.rust_platforms, nightly.rust_platforms);
-  assert.equal(main.frontend_platforms, nightly.frontend_platforms);
-  assert.equal(JSON.parse(main.rust_platforms).length, 5);
-});
-
-test("uses one rule for legal files, in any case", () => {
-  for (const name of Object.keys(BUNDLED_ROOT_FILES)) {
-    assert.ok(isLegalFile(name), name);
-  }
-  for (const name of [
-    "LICENSE-APACHE",
-    "License.md",
-    "licence",
-    "COPYRIGHT",
-    "copying",
-    "NOTICE.txt",
-    "notice",
-    "THIRD_PARTY_NOTICES",
-    "x.SPDX",
-  ]) {
-    assert.ok(isLegalFile(name), name);
-  }
-  for (const name of ["Cargo.toml", "README.md", "licenses.rs"]) {
-    assert.equal(isLegalFile(name), false, name);
-  }
-  const outputs = plan("ready", [
-    "apps/desktop/src-tauri/crates/sound/Copyright",
+    "crates/antiburn-local/src/claude/reader.rs",
+    "crates/antiburn-local/tests/fixtures/tool_catalog.json",
+    "docs/support.md",
+    "scripts/build-tool-catalog.mjs",
+  ])
+    assert.deepEqual(packages(plan(file)), engine, file);
+  assert.deepEqual(packages(plan("fixtures/cloud/six-routes/materialize.rs")), [
+    "antiburn",
+    "antiburn-cloud-capture",
+    "antiburn-cloud-sync",
   ]);
-  assert.equal(outputs.run_licenses, "true");
+  assert.ok(
+    packages(
+      plan("crates/antiburn-cloud-sync/tests/support/loopback.rs"),
+    ).includes("antiburn"),
+  );
 });
 
-test("routes desktop files by workspace before the frontend rule", () => {
-  const shell = plan("ready", ["apps/desktop/src-tauri/src/lib.rs"]);
-  assert.equal(desktopWorkspaces(shell), "shell");
-  assert.equal(shell.run_frontend, "false");
-  const sound = plan("ready", [
-    "apps/desktop/src-tauri/crates/sound/src/lib.rs",
+test("native contracts run for the patched libraries and WSL inputs", () => {
+  const tray = plan("apps/desktop/src-tauri/vendor/tray-icon/src/lib.rs");
+  assert.equal(tray.run_tray, "true");
+  assert.deepEqual(packages(tray, "macos"), ["antiburn"]);
+  const sqlite = plan(
+    "crates/antiburn-local/vendor/libsqlite3-sys/sqlite3/sqlite3.c",
+  );
+  assert.equal(sqlite.run_sqlite, "true");
+  assert.deepEqual(packages(sqlite), [
+    "antiburn",
+    "antiburn-checks-store",
+    "antiburn-cli",
+    "antiburn-cloud-capture",
+    "antiburn-cloud-sync",
+    "antiburn-local",
   ]);
-  assert.equal(desktopWorkspaces(sound), "shell,sound");
-  const frontend = plan("ready", ["apps/desktop/src/App.tsx"]);
-  assert.equal(desktopWorkspaces(frontend), "");
-  assert.equal(frontend.run_frontend, "true");
+  assert.equal(
+    plan("crates/antiburn-local/tests/sqlite-compat/Cargo.toml").run_sqlite,
+    "true",
+  );
   for (const file of [
-    "apps/desktop/src-tauri/crates/new-crate/src/lib.rs",
-    "apps/desktop/src-tauri/vendor/new-crate/Cargo.toml",
+    "scripts/run-opencode-wsl-acceptance.ps1",
+    "scripts/opencode-wsl-acceptance.test.mjs",
+    "crates/antiburn-local/tests/fixtures/opencode_wsl_acceptance/server.mjs",
+    "crates/antiburn-local/src/lib.rs",
   ]) {
-    const outputs = plan("ready", [file]);
-    assert.equal(desktopWorkspaces(outputs), ALL_WORKSPACES.desktop, file);
+    const check = plan(file);
+    assert.ok(packages(check, "windows").includes("antiburn-local"));
+    assert.deepEqual(
+      matrix(check)
+        .filter((row) => row.wsl)
+        .map((row) => row.name),
+      ["windows"],
+    );
   }
 });
 
-test("checks advisories after draft when a pull request changes a Cargo.lock", () => {
+test("the full run enables only the normal Cloud and analytics features", () => {
+  const full = planOutputs(null, members);
+  assert.equal(members.size, 14);
+  assert.deepEqual(
+    matrix(full).map((row) => row.name),
+    ["linux", "linux-arm64", "windows", "windows-arm64", "macos"],
+  );
+  for (const row of matrix(full))
+    assert.equal(
+      row.args,
+      "--workspace --features antiburn-cli/cloud,antiburn-cloud-capture/cloud,antiburn-cloud-sync/cloud,antiburn/analytics,antiburn/cloud",
+    );
+  const capture = matrix(
+    plan("crates/antiburn-cloud-capture/tests/capture.rs"),
+  )[0];
+  assert.equal(
+    capture.args,
+    "-p antiburn-cloud-capture --features antiburn-cloud-capture/cloud",
+  );
+});
+
+test("missing history, unknown ownership and resolution changes select full coverage", () => {
+  const full = planOutputs(null, members);
+  assert.deepEqual(classify("base", "head", undefined), full);
   for (const file of [
-    "crates/antiburn-local/Cargo.lock",
-    "apps/desktop/src-tauri/Cargo.lock",
-    "apps/desktop/src-tauri/vendor/tray-icon/Cargo.lock",
-  ]) {
-    for (const stage of ["ready", "main"]) {
-      const outputs = plan(stage, [file]);
-      assert.equal(outputs.run_advisories, "true", `${stage} ${file}`);
-      // The advisories run in the licenses job.
-      assert.equal(outputs.run_licenses, "true", `${stage} ${file}`);
-    }
-    assert.equal(plan("draft", [file]).run_advisories, "false", file);
-  }
-  for (const file of [
-    "crates/antiburn-local/Cargo.toml",
-    "apps/desktop/src-tauri/src/lib.rs",
     ".github/workflows/ci.yml",
-    "pnpm-lock.yaml",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "crates/deleted/src/lib.rs",
+    "apps/desktop/src-tauri/crates/removed/src/lib.rs",
+    "crates/antiburn-checks/Cargo.toml",
+    "unknown/input",
   ]) {
-    assert.equal(plan("ready", [file]).run_advisories, "false", file);
+    assert.deepEqual(plan(file), full, file);
   }
+  for (const base of ["", "0000000", "unavailable"])
+    assert.deepEqual(
+      classify(base, "HEAD", members, () => {
+        throw new Error("no history");
+      }),
+      full,
+    );
 });
 
-test("routes the session check reader and CLI to their dependent workspaces", () => {
-  assert.deepEqual(withDependents(["checks-store"]), [
-    "shell",
-    "checks-store",
-    "cli",
-  ]);
-  const reader = plan("ready", ["crates/antiburn-checks-store/src/lib.rs"]);
-  assert.equal(reader.engine_workspaces, "checks-store,cli");
-  assert.equal(desktopWorkspaces(reader), "shell");
-  for (const file of ["src/cloud/device.rs", "Cargo.toml", "Cargo.lock"]) {
-    const cli = plan("ready", [`apps/cli/${file}`]);
-    assert.equal(cli.engine_workspaces, "cli");
-    assert.equal(desktopWorkspaces(cli), "shell");
-  }
+test("a move between owners runs both checks and preserves special characters", () => {
+  const scope = classify("base", "merge", members, (...args) => {
+    assert.deepEqual(args, [
+      "diff",
+      "--name-only",
+      "--no-renames",
+      "-z",
+      "base",
+      "merge",
+      "--",
+    ]);
+    return "apps/desktop/src/a\nb.tsx\0apps/cli/src/main.rs\0";
+  });
+  assert.equal(scope.run_frontend, "true");
+  assert.deepEqual(packages(scope), ["antiburn-cli"]);
 });
 
-test("runtime policy changes check the library and desktop", () => {
-  const runtime = plan("ready", [
-    "crates/antiburn-cli-runtime/src/lifecycle.rs",
-  ]);
-  assert.equal(runtime.engine_workspaces, "cli-runtime");
-  assert.equal(desktopWorkspaces(runtime), "shell");
+test("version bumps keep both Windows suites and reject dependency changes", () => {
+  const values = appReleaseValues("1.0.0", "1.0.1");
+  const output = planOutputs(APP_RELEASE_FILES, members, reader(values));
+  assert.equal(output.release_app, "true");
+  for (const host of ["windows", "windows-arm64"]) {
+    assert.deepEqual(packages(output, host), ["antiburn", "antiburn-cli"]);
+    assert.ok(matrix(output).find((row) => row.name === host).broker);
+  }
+  values["head:Cargo.lock"] = cargoLock("antiburn", "1.0.1", "2.0.0");
+  assert.deepEqual(
+    planOutputs(APP_RELEASE_FILES, members, reader(values)),
+    planOutputs(null, members),
+  );
+  const manifest = "crates/antiburn-local/Cargo.toml";
+  const engine = planOutputs(
+    [manifest, "crates/antiburn-local/CHANGELOG.md", "Cargo.lock"],
+    members,
+    (ref, file) => {
+      const version = ref === "base" ? "1.0.0" : "1.0.1";
+      return file === manifest
+        ? cargoToml(version)
+        : cargoLock("antiburn-local", version);
+    },
+  );
+  assert.equal(engine.release_engine, "true");
+  assert.ok(packages(engine).includes("antiburn-local"));
+});
+
+test("checks, installer scripts and bundled notices run their own contracts", () => {
+  const checks = plan(".antiburn/checks/fast-mode-value.yml");
+  assert.equal(checks.run_validator, "true");
+  assert.ok(packages(checks).includes("antiburn-checks"));
+  assert.equal(plan("docs/burn-check/specification.md").run_validator, "true");
+  for (const file of [
+    "install.ps1",
+    "install.sh",
+    "scripts/windows-signing.ps1",
+  ])
+    assert.equal(plan(file).run_installers, "true");
+  const notices = plan("THIRD_PARTY_NOTICES");
+  assert.equal(notices.run_licenses, "true");
+  assert.equal(notices.run_frontend, "true");
+  assert.deepEqual(packages(notices), ["antiburn"]);
 });

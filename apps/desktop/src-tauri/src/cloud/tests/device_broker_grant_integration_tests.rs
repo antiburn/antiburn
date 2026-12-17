@@ -135,9 +135,14 @@ async fn broker_distinguishes_a_rejected_grant_from_a_recoverable_mint_401() {
 /// Exercise the CLI process, local broker, grant engine and HTTP requests together.
 /// The HTTP peer simulates workspace permission.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Set ANTIBURN_TEST_CLI to the Cloud-enabled debug executable"]
 async fn cli_search_uses_only_the_requested_child_and_fails_closed_on_bad_echo() {
-    let binary = std::env::var_os("ANTIBURN_TEST_CLI").expect("set ANTIBURN_TEST_CLI");
+    let Some(binary) = std::env::var_os("ANTIBURN_TEST_CLI") else {
+        assert!(
+            !cfg!(windows) || std::env::var_os("GITHUB_ACTIONS").is_none(),
+            "Windows validation requires the Cloud CLI in ANTIBURN_TEST_CLI"
+        );
+        return;
+    };
     const PERSONAL: &str = "81000000-0000-4000-8000-000000000001";
     const TEAM: &str = "81000000-0000-4000-8000-000000000002";
     const AUTHOR: &str = "81000000-0000-4000-8000-000000000003";

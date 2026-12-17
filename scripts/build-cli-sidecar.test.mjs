@@ -41,19 +41,19 @@ test("sealing rejects a mismatched Cloud feature before updating either digest",
 test("build uses the public CLI artifact and stages the private payload name", () => {
   assert.match(
     artifactPaths("x86_64-unknown-linux-gnu").source,
-    /apps[\\/]cli[\\/]target-sidecar[\\/]x86_64-unknown-linux-gnu[\\/]release[\\/]antiburn$/,
+    /apps[\\/]cli[\\/]target-sidecar[\\/]x86_64-unknown-linux-gnu[\\/]release[\\/]antiburn-cli$/,
   );
   const targetDir = join("isolated", "target");
   const paths = artifactPaths("x86_64-unknown-linux-gnu", targetDir);
   assert.equal(
     paths.source,
-    join(targetDir, "x86_64-unknown-linux-gnu", "release", "antiburn"),
+    join(targetDir, "x86_64-unknown-linux-gnu", "release", "antiburn-cli"),
   );
   assert.match(paths.destination, /cli-payload[\\/]antiburn-cli$/);
   const windows = artifactPaths("aarch64-pc-windows-msvc", targetDir);
   assert.equal(
     windows.source,
-    join(targetDir, "aarch64-pc-windows-msvc", "release", "antiburn.exe"),
+    join(targetDir, "aarch64-pc-windows-msvc", "release", "antiburn-cli.exe"),
   );
   assert.match(windows.destination, /cli-payload[\\/]antiburn-cli\.exe$/);
   const cloud = artifactPaths("aarch64-pc-windows-msvc", targetDir, {
@@ -61,7 +61,7 @@ test("build uses the public CLI artifact and stages the private payload name", (
   });
   assert.equal(
     cloud.source,
-    join(targetDir, "aarch64-pc-windows-msvc", "debug", "antiburn.exe"),
+    join(targetDir, "aarch64-pc-windows-msvc", "debug", "antiburn-cli.exe"),
   );
   assert.equal(cloud.destination, windows.destination);
 });

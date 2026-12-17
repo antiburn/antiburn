@@ -10,19 +10,14 @@ updates:
       timezone: "Australia/Melbourne"
     open-pull-requests-limit: 5
     groups:
-      pnpm:
+      npm:
         patterns: ["*"]
-        update-types: ["minor", "patch"]
-      pnpm-security:
+      npm-security:
         applies-to: security-updates
         patterns: ["*"]
 
   - package-ecosystem: "cargo"
-    directories:
-      - "/crates/*"
-      - "/apps/cli"
-      - "/apps/desktop/src-tauri"
-      - "/apps/desktop/src-tauri/crates/*"
+    directory: "/"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -32,7 +27,6 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
-        update-types: ["minor", "patch"]
       cargo-security:
         applies-to: security-updates
         patterns: ["*"]
@@ -57,9 +51,8 @@ updates:
       timezone: "Australia/Melbourne"
     open-pull-requests-limit: 5
     groups:
-      actions:
+      github-actions:
         patterns: ["*"]
-        update-types: ["minor", "patch"]
-      actions-security:
+      github-actions-security:
         applies-to: security-updates
         patterns: ["*"]

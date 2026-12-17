@@ -14,7 +14,7 @@ env:
 
 jobs:
   installers:
-    name: installer scripts (${{ matrix.name }})
+    name: Installer validation (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
@@ -27,10 +27,10 @@ jobs:
             os: windows-11-arm
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Checkout
+      - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Node
+      - name: Set up Node.js
         if: runner.os == 'Linux'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:

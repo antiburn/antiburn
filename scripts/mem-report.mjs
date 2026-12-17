@@ -1108,8 +1108,14 @@ async function executableFor(options) {
     return options.app;
   }
   const profile = options.release ? "release" : "debug";
+  const { stdout } = await runCommand("cargo", [
+    "metadata",
+    "--locked",
+    "--no-deps",
+    "--format-version=1",
+  ]);
   const executable = resolve(
-    "apps/desktop/src-tauri/target",
+    JSON.parse(stdout).target_directory,
     profile,
     "bundle/macos/antiburn-memory-probe.app/Contents/MacOS/antiburn",
   );

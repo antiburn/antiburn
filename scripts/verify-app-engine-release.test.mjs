@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -16,18 +22,24 @@ function git(root, ...arguments_) {
 
 function writeFixture(root, engineVersion, lockedVersion = engineVersion) {
   mkdirSync(path.join(root, "crates/antiburn-local/src"), { recursive: true });
-  mkdirSync(path.join(root, "apps/desktop/src-tauri"), { recursive: true });
+  const sqlite = path.join(root, "crates/antiburn-local/vendor/libsqlite3-sys");
+  mkdirSync(path.join(sqlite, "src"), { recursive: true });
+  writeFileSync(path.join(sqlite, "src/lib.rs"), "");
+  writeFileSync(
+    path.join(sqlite, "Cargo.toml"),
+    '[package]\nname = "libsqlite3-sys"\nversion = "0.30.1"\n',
+  );
   writeFileSync(
     path.join(root, "crates/antiburn-local/Cargo.toml"),
-    `[package]\nname = "antiburn-local"\nversion = "${engineVersion}"\n`,
+    `[package]\nname = "antiburn-local"\nversion = "${engineVersion}"\n[dependencies]\nlibsqlite3-sys = { path = "vendor/libsqlite3-sys" }\n`,
   );
   writeFileSync(
     path.join(root, "crates/antiburn-local/src/lib.rs"),
     "pub fn released() {}\n",
   );
   writeFileSync(
-    path.join(root, "apps/desktop/src-tauri/Cargo.lock"),
-    `version = 4\n\n[[package]]\nname = "antiburn-local"\nversion = "${lockedVersion}"\n`,
+    path.join(root, "Cargo.lock"),
+    `version = 4\n\n[[package]]\nname = "antiburn-local"\nversion = "${lockedVersion}"\n\n[[package]]\nname = "libsqlite3-sys"\nversion = "0.30.1"\n`,
   );
 }
 
@@ -56,6 +68,24 @@ test("accepts an exact engine tree from an annotated ancestral tag", (t) => {
   assert.equal(result.engineVersion, "1.2.3");
   assert.equal(result.tag, "antiburn-local-v1.2.3");
   assert.equal(result.currentTree, result.releasedTree);
+});
+
+test("allows unrelated workspace changes but rejects an unreviewed engine dependency", (t) => {
+  const root = repository(t, { tag: "annotated" });
+  const lock = path.join(root, "Cargo.lock");
+  appendFileSync(lock, '\n[[package]]\nname = "desktop"\nversion = "1.0.0"\n');
+  git(root, "commit", "-qam", "change only desktop dependencies");
+  assert.deepEqual(verifyAppEngineRelease(root).errors, []);
+
+  writeFileSync(
+    lock,
+    'version = 4\n\n[[package]]\nname = "antiburn-local"\nversion = "1.2.3"\n',
+  );
+  git(root, "commit", "-qam", "remove SQLite from the workspace lock");
+  assert.match(
+    verifyAppEngineRelease(root).errors.join("\n"),
+    /Engine dependency absent from workspace lock:\nname = "libsqlite3-sys"/,
+  );
 });
 
 test("rejects engine changes made after the matching release tag", (t) => {
@@ -96,7 +126,7 @@ test("rejects a lightweight engine tag", (t) => {
   assert.match(result.errors.join("\n"), /is not an annotated tag/);
 });
 
-test("rejects a stale engine version in the desktop lockfile", (t) => {
+test("rejects a stale engine version in the workspace lockfile", (t) => {
   const root = repository(t, { tag: "annotated", lockedVersion: "1.2.2" });
   const result = verifyAppEngineRelease(root);
 

@@ -10,9 +10,8 @@
 // installed, so the cheapest possible failure catches the most common mistake
 // (bumping some of the manifests and tagging anyway).
 //
-// The lockfiles are checked too, and deliberately: both release builds run with
-// `--locked`, so a version bump that did not refresh `Cargo.lock` fails much
-// later, on a signing runner, with an error that says nothing about the tag.
+// Check each package in the root lockfile before the signing runners start.
+// Both release builds use `--locked`.
 //
 // Usage:
 //   node scripts/verify-release-version.mjs app    antiburn-v1.2.3
@@ -34,14 +33,14 @@ const COMPONENTS = {
       { file: 'apps/desktop/package.json', read: packageJsonVersion },
       { file: 'apps/desktop/src-tauri/tauri.conf.json', read: packageJsonVersion },
       { file: 'apps/desktop/src-tauri/Cargo.toml', read: cargoTomlVersion },
-      { file: 'apps/desktop/src-tauri/Cargo.lock', read: cargoLockVersion('antiburn') },
+      { file: 'Cargo.lock', read: cargoLockVersion('antiburn') },
     ],
   },
   engine: {
     prefix: 'antiburn-local-v',
     sources: [
       { file: 'crates/antiburn-local/Cargo.toml', read: cargoTomlVersion },
-      { file: 'crates/antiburn-local/Cargo.lock', read: cargoLockVersion('antiburn-local') },
+      { file: 'Cargo.lock', read: cargoLockVersion('antiburn-local') },
     ],
   },
 };

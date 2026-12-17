@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = [
+  "apps/cli",
+  "apps/desktop/src-tauri",
+  "apps/desktop/src-tauri/crates/*",
+  "crates/antiburn-*",
+]
+exclude = [
+  "apps/desktop/src-tauri/vendor/tray-icon",
+  "crates/antiburn-local/vendor/libsqlite3-sys",
+  "crates/antiburn-local/tests/sqlite-compat",
+]
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
+
+# Temporary vendoring for two macOS behavior fixes.
+#
+# The fork uses the tray-icon 0.25.1 dependency and feature surface required by
+# Tauri 2.12 while retaining the app's macOS menu-tracking and highlight fixes.
+# The source remains based on upstream 0.24.2; see `apps/desktop/src-tauri/vendor/tray-icon/README.antiburn.md`.
+#
+# Remove this path patch when a compatible release has equivalent highlight
+# control and retains the macOS 27 menu attachment fix. Keep its version on the
+# same line as Tauri's transitive requirement.
+[patch.crates-io]
+tray-icon = { path = "apps/desktop/src-tauri/vendor/tray-icon" }
+libsqlite3-sys = { path = "crates/antiburn-local/vendor/libsqlite3-sys" }

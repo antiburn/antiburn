@@ -8,13 +8,16 @@
 // ancestral antiburn-local tag whose complete crate tree must be byte-for-byte
 // identical to the one the application is about to ship.
 
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { prepareEngineArchive } from "./prepare-engine-archive.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ENGINE_MANIFEST = "crates/antiburn-local/Cargo.toml";
-const APP_LOCKFILE = "apps/desktop/src-tauri/Cargo.lock";
+const APP_LOCKFILE = "Cargo.lock";
 const ENGINE_TREE = "crates/antiburn-local";
 
 function git(root, ...arguments_) {
@@ -55,6 +58,20 @@ function cargoLockVersion(contents, packageName) {
 
 function show(root, ref, file) {
   return git(root, "show", `${ref}:${file}`);
+}
+
+function standaloneLock(root, ref, lock) {
+  const stage = mkdtempSync(path.join(tmpdir(), "antiburn-engine-"));
+  try {
+    const archive = path.join(stage, "engine.tar");
+    execFileSync("git", ["archive", "-o", archive, `${ref}:${ENGINE_TREE}`], {
+      cwd: root,
+    });
+    execFileSync("tar", ["-xf", archive, "-C", stage]);
+    return prepareEngineArchive(stage, lock);
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
 }
 
 export function verifyAppEngineRelease(root = ROOT, ref = "HEAD") {
@@ -143,6 +160,25 @@ export function verifyAppEngineRelease(root = ROOT, ref = "HEAD") {
       `${ENGINE_TREE} at ${ref} does not match ${tag}. ` +
         `Release the changed engine before releasing the application.${detail}`,
     );
+  } else if (errors.length === 0) {
+    const releasedLock = show(root, tagCommit.stdout, APP_LOCKFILE);
+    if (releasedLock.status !== 0) {
+      errors.push(`Could not read ${APP_LOCKFILE} at ${tag}`);
+    } else if (releasedLock.stdout !== lockfile.stdout) {
+      try {
+        const current = standaloneLock(root, ref, lockfile.stdout);
+        const released = standaloneLock(
+          root,
+          tagCommit.stdout,
+          releasedLock.stdout,
+        );
+        if (current !== released) {
+          errors.push(`Engine dependencies at ${ref} do not match ${tag}`);
+        }
+      } catch (error) {
+        errors.push(`Could not verify engine dependencies: ${error.message}`);
+      }
+    }
   }
 
   return {

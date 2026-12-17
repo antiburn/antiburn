@@ -1,4 +1,4 @@
-name: Release engine
+name: Release
 
 # Cuts a DRAFT GitHub Release for the `antiburn-local` engine crate from an
 # `antiburn-local-v<version>` tag.
@@ -36,10 +36,10 @@ jobs:
       prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       # Third-party actions are pinned by immutable commit SHA.
-      - name: Checkout
+      - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Node
+      - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -77,7 +77,7 @@ jobs:
           if-no-files-found: error
 
   trusted-main-ci:
-    name: Trust exact main CI
+    name: Verify the exact main validation run
     needs: verify
     runs-on: ubuntu-24.04
     permissions:
@@ -87,10 +87,10 @@ jobs:
       run_url: ${{ steps.ci.outputs.run_url }}
       sha: ${{ steps.ci.outputs.sha }}
     steps:
-      - name: Checkout
+      - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Node
+      - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -132,18 +132,26 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Checkout
+      - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Rust toolchain
+      - name: Set up Rust
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable branch
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Install cargo-cyclonedx
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install Nextest and cargo-cyclonedx
         uses: taiki-e/install-action@b20dedce73af6905cdc30d6611090c9b67557c8d # v2
         with:
-          tool: cargo-cyclonedx
+          tool: nextest,cargo-cyclonedx
+
+      - name: Fetch Rust dependencies
+        run: cargo fetch --locked
 
       - name: Download the release notes
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -151,11 +159,7 @@ jobs:
           name: engine-release-notes
           path: notes
 
-      # The tarball is built from the tagged tree through `git archive`, so it
-      # holds exactly what the tag points at and nothing a runner left behind.
-      # It is assembled deterministically — fixed order, fixed timestamps, no
-      # owner — so two runs of this tag produce the same bytes and the same
-      # checksum.
+      # Only the standalone manifest and lock differ from the tagged files.
       - name: Package the source tarball
         env:
           VERSION: ${{ needs.verify.outputs.version }}
@@ -176,8 +180,7 @@ jobs:
             | tar -x -C "$stage"
           # Include the project licence and notice in the source tarball.
           cp LICENSE NOTICE THIRD_PARTY_NOTICES "$stage/"
-          test -f "$stage/Cargo.toml"
-          test -f "$stage/Cargo.lock"
+          node scripts/prepare-engine-archive.mjs "$stage"
           tar --create --gzip \
             --sort=name \
             --mtime="$(git log -1 --format=%cI HEAD)" \
@@ -191,37 +194,41 @@ jobs:
           tar --list --file "dist/${name}.tar.gz" > "${RUNNER_TEMP}/tarball-listing.txt"
           head -n 20 "${RUNNER_TEMP}/tarball-listing.txt"
 
-      # Main CI tests the repository tree. This step proves that the packaged
-      # tarball builds and passes its tests without the rest of the tree.
-      - name: Test the extracted source archive
+      - name: Extract the archive outside the checkout
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
           archive_test=$(mktemp -d "${RUNNER_TEMP}/engine-archive-test.XXXXXX")
           tar -xzf "dist/antiburn-local-${VERSION}.tar.gz" -C "$archive_test"
-          cd "$archive_test/antiburn-local-${VERSION}"
-          cargo test --locked -- --test-threads=1
+          engine="$archive_test/antiburn-local-${VERSION}"
+          if grep -Eq '^name = "tauri(-[^"]+)?"$' "$engine/Cargo.lock"; then
+            echo "::error::The standalone engine cannot depend on Tauri."
+            exit 1
+          fi
+          echo "ENGINE_DIR=$engine" >> "$GITHUB_ENV"
+
+      - name: Run Rust tests
+        working-directory: ${{ env.ENGINE_DIR }}
+        run: |
+          cargo nextest run --locked --offline
+          cargo test --doc --locked --offline
 
       - name: Inventory the engine dependency tree
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          cargo cyclonedx \
-            --manifest-path crates/antiburn-local/Cargo.toml \
+          cd "$ENGINE_DIR"
+          CARGO_NET_OFFLINE=true cargo cyclonedx \
+            --manifest-path Cargo.toml \
             --format json \
             --all \
             --target all \
             --spec-version 1.5 \
             --override-filename "antiburn-local-${VERSION}"
-          produced=$(find crates/antiburn-local -maxdepth 1 -type f \
-            -name "antiburn-local-${VERSION}*.json" | sort | head -n 1)
-          if [[ -z "$produced" ]]; then
-            echo "::error::cargo-cyclonedx produced no inventory for the engine."
-            exit 1
-          fi
-          mv "$produced" "dist/antiburn-local-${VERSION}.cdx.json"
+          cmp Cargo.lock "$RUNNER_TEMP/stage/antiburn-local-${VERSION}/Cargo.lock"
+          mv "antiburn-local-${VERSION}"*.json "$GITHUB_WORKSPACE/dist/antiburn-local-${VERSION}.cdx.json"
 
       - name: Assemble the release directory
         run: |

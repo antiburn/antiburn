@@ -321,7 +321,7 @@ pnpm --filter @antiburn/desktop exec tauri build --features distribution,analyti
 ```
 
 The script supports macOS, Windows MSVC and Linux GNU on x64/ARM64. By default, it passes
-`cargo build --locked --release --target <triple> --bin antiburn`, validates
+`cargo build --locked --release --target <triple> --bin antiburn-cli`, validates
 Mach-O/PE/ELF architecture, and records native dependencies. macOS uses `otool`,
 Linux `readelf`, and Windows the installed Visual Studio `dumpbin`. Non-system
 unbundled dependencies fail packaging. Windows links the CRT statically so the

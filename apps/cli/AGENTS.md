@@ -35,7 +35,7 @@ These instructions apply to `apps/cli`.
 
 ## Rust and validation
 
-- This crate is a standalone Cargo workspace with its own `Cargo.lock`; do not add it to the desktop Tauri workspace.
+- Use the root Cargo workspace and lockfile. The build target is `antiburn-cli`. The installed command is `antiburn`.
 - Keep modules small: argument parsing, database discovery, read-only database access, response models, logging, and process output have separate boundaries.
 - Use the Tokio current-thread runtime for async command execution. Keep stdout/stderr async and run synchronous rusqlite work in `spawn_blocking`. The low-volume tracing subscriber is the deliberate synchronous file-writer exception. Keep small CPU-only work such as parsing, validation, JSON serialization, and process metadata synchronous.
 - Use `tracing` events for diagnostics; do not append manually formatted records to the trace file.
@@ -44,9 +44,9 @@ These instructions apply to `apps/cli`.
 
   ```sh
   cargo fmt --check
-  cargo clippy --all-targets -- -D warnings
-  cargo nextest run
-  cargo build
+  cargo clippy --locked --all-targets --features cloud -- -D warnings
+  cargo nextest run --locked --features cloud
+  cargo build --locked --features cloud
   ```
 
 - From the repository root, also run `pnpm exec aislop ci apps/cli` when validating this app's strict config.

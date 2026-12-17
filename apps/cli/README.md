@@ -677,18 +677,24 @@ prompts, assistant text, file paths, and tool data.
 
 ## Build and run
 
-`apps/cli` is a standalone Rust workspace. Run these commands there:
+Run these commands from the repository root. Cargo builds `antiburn-cli` so
+the desktop executable and CLI can share a target directory.
 
 ```sh
-cargo build
-./target/debug/antiburn capabilities --json
-cargo nextest run
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo build --locked -p antiburn-cli --features cloud
+./target/debug/antiburn-cli capabilities --json
+cargo nextest run --locked -p antiburn-cli --features cloud
+cargo fmt -p antiburn-cli --check
+cargo clippy --locked -p antiburn-cli --all-targets --features cloud -- -D warnings
 ```
 
-The build does not install a shell command. Use `cargo build --features cloud`
-to include workspace commands. They require a connected desktop app.
+The build does not install the `antiburn` shell command. Workspace commands
+require a connected desktop app. When changing feature defaults, check the
+local-only command set separately:
+
+```sh
+cargo nextest run --locked -p antiburn-cli --no-default-features -E 'test(the_standard_build_does_not_offer_cloud_commands)'
+```
 
 The CLI uses Tokio's current-thread runtime for async I/O, including stdout
 and stderr. It runs synchronous SQLite queries in `spawn_blocking`. The JSON

@@ -64,7 +64,7 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_antiburn"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_antiburn-cli"));
         command.arg("--config").arg(&self.config);
         command
     }
@@ -563,7 +563,7 @@ fn debug_command_uses_its_installed_cloud_broker_without_a_config() {
     let version = data.join("cli/versions").join("0".repeat(64));
     std::fs::create_dir_all(&version).unwrap();
     let runtime = version.join("antiburn-cli");
-    std::fs::copy(env!("CARGO_BIN_EXE_antiburn"), &runtime).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_antiburn-cli"), &runtime).unwrap();
     let debug = fixture.root.path().join("antiburn-dev");
     std::os::unix::fs::symlink(&runtime, &debug).unwrap();
     let release = fixture.root.path().join("ai.antiburn.desktop");
@@ -1402,8 +1402,11 @@ fn follow_search_hint(fixture: &Fixture, output: &Output, label: &str, request: 
         .find_map(|line| line.strip_prefix(label))
         .expect(text);
     let bin = tempfile::tempdir_in(fixture.root.path()).unwrap();
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_antiburn"), bin.path().join("antiburn"))
-        .unwrap();
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_antiburn-cli"),
+        bin.path().join("antiburn"),
+    )
+    .unwrap();
     Fixture::run_with_scope(
         Command::new("/bin/sh")
             .args(["-c", hint])

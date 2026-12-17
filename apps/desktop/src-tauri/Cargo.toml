@@ -1,25 +1,3 @@
-# Standalone workspace root. The shell is deliberately *not* a member of any
-# other workspace: the engine (`crates/antiburn-local`) resolves with its own
-# lockfile and its own local-dependence boundary (no service of ours; only
-# the network a feature needs), and joining the two would let the shell's
-# app-framework dependencies leak into that resolution.
-#
-# The in-tree crates below are path dependencies with their own `[workspace]`
-# roots and lockfiles, on the same reasoning. They sit inside this directory,
-# so cargo must be told they are not members — a nested workspace root that is
-# neither member nor excluded aborts resolution outright ("multiple workspace
-# roots found in the same workspace").
-[workspace]
-exclude = [
-  "crates/anchored-window",
-  "crates/hud",
-  "crates/main-window",
-  "crates/nudge",
-  "crates/sound",
-  "crates/trace",
-  "vendor/tray-icon",
-]
-
 [package]
 name = "antiburn"
 version = "0.14.0"
@@ -300,26 +278,3 @@ antiburn-local = { path = "../../../crates/antiburn-local", features = [
 # (`src/scan/watch.rs`). Test builds only: this feature never reaches the
 # release binary.
 tokio = { version = "1.53.3", features = ["test-util"] }
-
-[profile.dev]
-debug = "line-tables-only"
-
-[profile.release]
-codegen-units = 1
-lto = true
-opt-level = "s"
-panic = "abort"
-strip = true
-
-# Temporary vendoring for two macOS behavior fixes.
-#
-# The fork uses the tray-icon 0.25.1 dependency and feature surface required by
-# Tauri 2.12 while retaining the app's macOS menu-tracking and highlight fixes.
-# The source remains based on upstream 0.24.2; see `vendor/tray-icon/README.antiburn.md`.
-#
-# Remove this path patch when a compatible release has equivalent highlight
-# control and retains the macOS 27 menu attachment fix. Keep its version on the
-# same line as Tauri's transitive requirement.
-[patch.crates-io]
-tray-icon = { path = "vendor/tray-icon" }
-libsqlite3-sys = { path = "../../../crates/antiburn-local/vendor/libsqlite3-sys" }

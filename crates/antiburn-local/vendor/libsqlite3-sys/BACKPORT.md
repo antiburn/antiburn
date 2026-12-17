@@ -38,8 +38,7 @@ It must fail with the upstream change reversed. The checks remain active even wh
 
 ## Cargo and consumers
 
-All five SQLite workspace roots (engine, checks-store, remote helper, CLI, and
-desktop) patch crates.io to this directory. Cargo ignores
+The repository workspace root patches crates.io to this directory. Cargo ignores
 patches in dependencies. A downstream Git or path consumer MUST repeat the
 patch in its own workspace root; merely updating `antiburn-local` is insufficient.
 The engine is `publish = false`; there is no crates.io engine release. Its source
