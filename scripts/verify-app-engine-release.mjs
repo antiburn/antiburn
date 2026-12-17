@@ -13,7 +13,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { prepareEngineArchive } from "./prepare-engine-archive.mjs";
+import { prepareEngineArchive } from "./prepare-release-workspace.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ENGINE_MANIFEST = "crates/antiburn-local/Cargo.toml";

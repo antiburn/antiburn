@@ -2,14 +2,18 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
   appendFileSync,
+  copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { parse } from "yaml";
 
 import { verifyAppEngineRelease } from "./verify-app-engine-release.mjs";
 
@@ -68,6 +72,93 @@ test("accepts an exact engine tree from an annotated ancestral tag", (t) => {
   assert.equal(result.engineVersion, "1.2.3");
   assert.equal(result.tag, "antiburn-local-v1.2.3");
   assert.equal(result.currentTree, result.releasedTree);
+});
+
+test("engine staging is reproducible and includes only standalone inputs", (t) => {
+  const root = repository(t);
+  const inputs = [
+    "LICENSE",
+    "NOTICE",
+    "THIRD_PARTY_NOTICES",
+    "docs/check-coverage.md",
+    "docs/session-coverage.md",
+    "docs/support.md",
+    "fixtures/pricing/rates.json",
+    "fixtures/pricing/mixed-model.json",
+    "fixtures/cloud/six-routes/opencode/opencode.sql",
+  ];
+  for (const file of [
+    ...inputs,
+    "crates/antiburn-local/tests/live_catalog_drift.rs",
+  ]) {
+    mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    writeFileSync(path.join(root, file), file);
+  }
+  mkdirSync(path.join(root, "scripts"));
+  copyFileSync(
+    new URL("./prepare-release-workspace.mjs", import.meta.url),
+    path.join(root, "scripts/prepare-release-workspace.mjs"),
+  );
+  appendFileSync(
+    path.join(root, "Cargo.lock"),
+    '\n[[package]]\nname = "tauri"\nversion = "2.0.0"\n',
+  );
+  git(root, "add", ".");
+  git(root, "commit", "-qm", "add archive inputs");
+  const workflow = parse(
+    readFileSync(
+      new URL("../.github/workflows/release-engine.yml", import.meta.url),
+      "utf8",
+    ),
+  );
+  const steps = workflow.jobs.package.steps;
+  const run = (id, temp) =>
+    execFileSync("bash", ["-c", steps.find((step) => step.id === id).run], {
+      cwd: root,
+      stdio: "pipe",
+      env: {
+        ...process.env,
+        VERSION: "1.2.3",
+        RUNNER_TEMP: temp,
+        GITHUB_ENV: path.join(temp, "env"),
+      },
+    });
+  const name = "antiburn-local-1.2.3";
+  const stage = (attempt) => {
+    const temp = path.join(root, attempt);
+    run("stage", temp);
+    const directory = path.join(temp, "stage", name);
+    for (const file of inputs)
+      assert.equal(readFileSync(path.join(directory, file), "utf8"), file);
+    assert.equal(
+      existsSync(path.join(directory, "tests/live_catalog_drift.rs")),
+      false,
+    );
+    const lock = readFileSync(path.join(directory, "Cargo.lock"), "utf8");
+    assert.doesNotMatch(lock, /tauri/);
+    assert.match(lock, /libsqlite3-sys/);
+    // Release uses GNU tar on Ubuntu.
+    if (process.platform !== "linux") return lock;
+    run("archive", temp);
+    run("extract", temp);
+    const extracted = readFileSync(path.join(temp, "env"), "utf8")
+      .trim()
+      .slice("ENGINE_DIR=".length);
+    execFileSync(
+      "cargo",
+      ["metadata", "--locked", "--offline", "--format-version=1"],
+      { cwd: extracted },
+    );
+    assert.equal(
+      readFileSync(path.join(extracted, "Cargo.lock"), "utf8"),
+      lock,
+    );
+    return readFileSync(path.join(root, "dist", `${name}.tar.gz`));
+  };
+  assert.deepEqual(stage("first"), stage("second"));
+  git(root, "rm", "-q", "docs/support.md");
+  git(root, "commit", "-qm", "remove required input");
+  assert.throws(() => stage("missing"), /support\.md/);
 });
 
 test("allows unrelated workspace changes but rejects an unreviewed engine dependency", (t) => {

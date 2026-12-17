@@ -418,6 +418,9 @@ tag only after the commit is on `main`.
    A missing cache needs no repair. Cargo fetches the locked dependencies.
 3. In parallel, Release generates the Desktop, CLI, and frontend inventories,
    checks licenses, bans, advisories, and notices, and tests the installers.
+   The CLI inventory uses a separate workspace to exclude Desktop features.
+   Cargo trims the root lockfile offline. Release rejects unreviewed packages
+   and fails if CycloneDX changes either Rust lockfile.
 4. Assembly requires all six builds and all release checks to pass. It adds
    `install.sh` and `install.ps1`, merges the updater fragments, checks platform
    keys, immutable URLs, assets, signatures, signing modes, and `SHA256SUMS`,
@@ -550,7 +553,16 @@ moving the engine into the root workspace.
    resolves dependencies separately. Add a section to
    `crates/antiburn-local/CHANGELOG.md`. Check the result with
    `node scripts/verify-release-version.mjs engine antiburn-local-v<version>`.
-2. Review, merge, then tag `antiburn-local-v<version>` and push the tag.
+2. After review and merge, check out the release commit on `main`. Create an
+   annotated tag and push it. Replace `1.2.3` with the engine version.
+
+   ```sh
+   git tag -a antiburn-local-v1.2.3 -m "antiburn-local 1.2.3"
+   git push origin refs/tags/antiburn-local-v1.2.3
+   ```
+
+   Release rejects lightweight tags and tags that point to another commit.
+   If you pushed a lightweight tag, cut a new version. Never move a tag.
 3. The workflow requires the successful main push run for the exact tag SHA
    and passing `cargo deny` bans, licenses, and advisories checks for the
    engine and `pnpm notices:check`. It packages a deterministic source tarball
@@ -561,7 +573,9 @@ moving the engine into the root workspace.
    SQLite patch to the engine manifest. Cargo trims the reviewed root lockfile
    offline. Packaging rejects unreviewed dependencies and Tauri. Release tests
    the extracted archive outside the checkout, generates its CycloneDX inventory
-   there, verifies checksums, attests provenance, and creates the draft.
+   there, and uploads the assets with checksums. Packaging has read-only
+   repository access. A separate job verifies the downloaded assets, attests
+   provenance, and creates the draft.
    The catalog parity test runs in repository CI and depends on the plugin
    checkout. The source tarball excludes that test.
 4. Review the draft: verify its checksum and provenance, inspect its contents,
@@ -611,7 +625,7 @@ Use `brew install --cask antiburn/tap/antiburn`. The tap supports stable desktop
 releases only; an upstream `homebrew/cask` submission is not required.
 
 [`update-homebrew-tap.yml`](../../.github/workflows/update-homebrew-tap.yml)
-runs after a desktop release is published. It reads that exact release and its
+runs only when a stable desktop release is published. It reads that release and its
 `SHA256SUMS`, requires both macOS DMGs, updates only the cask version and two
 hashes, and runs Homebrew style and online strict audit before pushing a
 signed-off version-bump commit. The tap's push CI then tests both native macOS
@@ -638,20 +652,17 @@ Use the interactive prompt. Keep the token owner, expiration, and renewal
 reminder in the maintainer's private credential record. On rotation, replace the
 secret, verify tap access, and revoke the old token. Never log the value.
 
-Same-repository pull requests touching the updater run a non-writing preview
-against the current tap release. The preview checks the cask and performs a
-dry-run push to verify the credential; it does not commit a bump. Fork pull
-requests run the pure script tests through normal CI without the tap secret.
-Publication and manual recovery use updater code from the default branch.
+Validate runs the updater unit tests for pull requests that change the updater.
+These tests do not need the tap secret.
 
-### Retry or refresh the cask
+### Retry a failed cask update
 
-After the workflow is merged, dispatch it with an exact published stable tag:
+Find the failed **Update Homebrew tap** run for the original published stable
+desktop release. Fix the cause, then rerun its failed jobs. Replace `<run-id>`
+with the ID of that run.
 
 ```sh
-gh workflow run update-homebrew-tap.yml \
-  --repo antiburn/antiburn --ref main \
-  -f tag=antiburn-v<VERSION>
+gh run rerun <run-id> --failed --repo antiburn/antiburn
 ```
 
 Inspect the Actions result, the cask version/hashes, and the tap's CI result.
@@ -659,23 +670,8 @@ If access fails, check the token's expiration, approval, permissions, and tap
 branch rules. If a maintainer changed the tap concurrently, rerun against its
 latest state. Do not force-push or downgrade the tap.
 
-If Actions is unavailable, use a product checkout and the current, clean
-Homebrew tap checkout:
-
-```sh
-tap=$(brew --repository antiburn/tap)
-node scripts/update-homebrew-cask.mjs antiburn-v<VERSION> "$tap/Casks/antiburn.rb"
-brew style --cask antiburn/tap/antiburn
-brew audit --cask --strict --online antiburn/tap/antiburn
-```
-
-Review the diff in that tap checkout. Stage only `Casks/antiburn.rb`, then
-commit and push the validated change with Conventional Commits and DCO sign-off
-under the tap's rules. Do not validate an older installed tap while pushing a
-different checkout.
-
 A failed tap update leaves the desktop release available through curl and
-manual downloads. Fix the update and rerun the same tag. Do not rebuild or
+manual downloads. Do not rebuild or
 unpublish the product release to repair the tap.
 
 ## When a run fails

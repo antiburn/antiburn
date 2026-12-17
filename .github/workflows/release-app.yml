@@ -1,4 +1,5 @@
 name: Release
+run-name: Release application ${{ inputs.version || github.ref_name }}
 
 # Cuts a DRAFT GitHub Release for the desktop application from an
 # `antiburn-v<version>` tag. Nothing here publishes: a person reads the draft,
@@ -216,7 +217,7 @@ jobs:
           stage=$(mktemp -d)
           mkdir "$stage/apps"
           cp -R apps/cli "$stage/apps/"
-          cp -R crates Cargo.lock "$stage/"
+          cp -R crates "$stage/"
           (
             cd "$stage"
             cat > Cargo.toml <<'EOF'
@@ -226,9 +227,12 @@ jobs:
           [patch.crates-io]
           libsqlite3-sys = { path = "crates/antiburn-local/vendor/libsqlite3-sys" }
           EOF
+            node "$GITHUB_WORKSPACE/scripts/prepare-release-workspace.mjs" cli "$stage"
+            cp Cargo.lock "$RUNNER_TEMP/cli.lock"
             CARGO_NET_OFFLINE=true cargo cyclonedx \
               --features antiburn-cli/cloud --format json --all --target all \
               --spec-version 1.5 --override-filename release-inventory
+            cmp Cargo.lock "$RUNNER_TEMP/cli.lock"
           )
           mv "$stage"/apps/cli/release-inventory*.json "sbom/antiburn-${VERSION}-cli.cdx.json"
 

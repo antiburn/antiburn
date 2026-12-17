@@ -78,6 +78,16 @@ test("absent, pending, failed or canceled main validation cannot block app build
 
 test("release failures block assembly and drafts", () => {
   const { assemble, draft } = workflow.jobs;
+  assert.deepEqual(
+    new Set(assemble.needs),
+    new Set([
+      "verify",
+      "sbom",
+      "build",
+      "dependency-checks",
+      "installer-tests",
+    ]),
+  );
   assert.equal(assemble.if, undefined);
   assert.deepEqual(draft.needs, ["verify", "assemble"]);
   assert.equal(draft.if, "github.event_name == 'push'");
@@ -85,6 +95,24 @@ test("release failures block assembly and drafts", () => {
     assert.equal(workflow.jobs[name]["continue-on-error"], undefined);
   }
   assert.equal(matrix["continue-on-error"], undefined);
+  const { package: assets, draft: engineDraft } = engine.jobs;
+  assert.deepEqual(
+    new Set(assets.needs),
+    new Set(["verify", "trusted-main-ci", "dependency-checks"]),
+  );
+  assert.deepEqual(assets.permissions, { contents: "read" });
+  assert.equal(assets.if, undefined);
+  assert.equal(assets["continue-on-error"], undefined);
+  assert.deepEqual(engineDraft.needs, ["verify", "package"]);
+  assert.equal(engineDraft.if, undefined);
+  assert.equal(engineDraft.permissions.contents, "write");
+  const upload = assets.steps.find((step) =>
+    step.uses?.startsWith("actions/upload-artifact@"),
+  );
+  const download = engineDraft.steps.find((step) =>
+    step.uses?.startsWith("actions/download-artifact@"),
+  );
+  assert.equal(download.with.name, upload.with.name);
 });
 
 test("every installer and updater checks the CLI against the pre-bundle seal", () => {
@@ -153,13 +181,6 @@ test("Rust inventories and dependency checks use the packaged features", () => {
 test("manual builds use the complete desktop matrix", () => {
   assert.equal(workflow.on.workflow_dispatch.inputs.version.required, true);
   assert.equal(matrix.strategy.matrix.include.length, 6);
-  assert.deepEqual(workflow.jobs.assemble.needs, [
-    "verify",
-    "sbom",
-    "build",
-    "dependency-checks",
-    "installer-tests",
-  ]);
   for (const name of ["dependency-checks", "installer-tests"]) {
     assert.equal(workflow.jobs[name].needs, "verify");
   }
@@ -218,7 +239,6 @@ test("tag builds retain the engine source release gate", () => {
     (step) => step.run === "node scripts/verify-app-engine-release.mjs",
   );
   assert.equal(gate.if, "github.event_name == 'push'");
-  assert.ok(engine.jobs.package.needs.includes("trusted-main-ci"));
   assert.ok(
     engine.jobs["trusted-main-ci"].steps.some(({ run }) =>
       run?.includes("wait-for-main-ci.mjs"),
@@ -241,7 +261,20 @@ test("tag builds accept an older main commit and reject off-main commits", (t) =
     );
   git("init", "-q");
   git("commit", "--allow-empty", "--no-gpg-sign", "-qm", "base");
+  git("tag", "--no-sign", "lightweight");
+  git("tag", "--no-sign", "-a", "annotated", "-m", "engine release");
+  const annotation = engine.jobs.verify.steps.find(
+    ({ id }) => id === "annotation",
+  );
+  const verifyTag = (tag) =>
+    spawnSync("bash", ["-c", annotation.run], {
+      cwd,
+      env: { ...process.env, GITHUB_REF: `refs/tags/${tag}` },
+    }).status;
+  assert.equal(verifyTag("lightweight"), 1);
+  assert.equal(verifyTag("annotated"), 0);
   git("commit", "--allow-empty", "--no-gpg-sign", "-qm", "advance main");
+  assert.equal(verifyTag("annotated"), 1);
   git("update-ref", "refs/remotes/origin/main", "HEAD");
   git("checkout", "-q", "--detach", "HEAD^");
   assert.equal(spawnSync("bash", ["-c", guard.run], { cwd }).status, 0);

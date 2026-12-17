@@ -241,7 +241,7 @@ const bytes = Buffer.alloc(32)
 bytes.writeUInt32LE(0xfeedfacf)
 bytes.writeUInt32LE(0x100000c, 4)
 bytes.write(profile, 8)
-writeFileSync(join(directory, "antiburn"), bytes)
+writeFileSync(join(directory, "antiburn-cli"), bytes)
 writeFileSync("cargo-args.json", JSON.stringify(args))
 `,
     )
@@ -315,7 +315,7 @@ process.stdout.write(JSON.stringify({ args, stageCli, config }))
         "--target",
         target,
         "--bin",
-        "antiburn",
+        "antiburn-cli",
       ])
       const bytes = await readFile(join(directory, "antiburn-cli"))
       assert.equal(bytes.toString("ascii", 8, 8 + profile.length), profile)

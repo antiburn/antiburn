@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readdirSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -320,9 +320,35 @@ function localTest(relative) {
   );
 }
 
+function releaseScript(file) {
+  return /^scripts\/(build-cli-sidecar|cli-native-dependencies|dependabot-|manual-release-|prepare-|third-party-notices|update-homebrew-|verify-|wait-for-main-ci|windows-signing)/.test(
+    file,
+  );
+}
+
+/** Keep installer, plugin, reset and classifier tests with their dedicated steps. */
+function scriptTests(route) {
+  if (!route.scripts && !route.release_scripts) return [];
+  return readdirSync(new URL(".", import.meta.url))
+    .filter(
+      (name) =>
+        name.endsWith(".test.mjs") &&
+        !/^(artifact-files|assemble-claude-mod|classify-ci-changes|install-sh|reset)\.test\.mjs$/.test(
+          name,
+        ),
+    )
+    .map((name) => `scripts/${name}`)
+    .filter((file) =>
+      releaseScript(file) ? route.release_scripts : route.scripts,
+    )
+    .sort();
+}
+
 function fullRoute() {
   return {
     full: true,
+    reset: true,
+    release_scripts: true,
     frontend: true,
     scripts: true,
     validator: true,
@@ -343,7 +369,7 @@ export function routeChanges(files, members) {
   const shared = new Set();
   for (const file of files) {
     const name = path.posix.basename(file);
-    if (RESET_INPUTS.has(file)) route.scripts = true;
+    if (RESET_INPUTS.has(file)) route.reset = true;
     const readers = crossWorkspaceReaders(file);
     for (const reader of readers) shared.add(reader);
     if (file.startsWith("fixtures/cloud/")) route.native = true;
@@ -389,6 +415,7 @@ export function routeChanges(files, members) {
     ) {
       route.frontend = true;
       route.scripts = true;
+      route.release_scripts = route.reset = true;
       route.licenses = true;
       route.plugin = true;
       route.layout = true;
@@ -409,8 +436,12 @@ export function routeChanges(files, members) {
     ) {
       route.scripts = route.wsl = true;
       route.packages.add("antiburn-local");
+    } else if (/^scripts\/reset[.-]/.test(file)) {
+      route.reset = true;
     } else if (file.startsWith("scripts/")) {
-      route.scripts = true;
+      if (releaseScript(file)) route.release_scripts = true;
+      else route.scripts = true;
+      if (file === "scripts/build-cli-sidecar.mjs") route.frontend = true;
       if (file === "scripts/third-party-notices.mjs") route.licenses = true;
       if (
         [
@@ -468,7 +499,7 @@ export function routeChanges(files, members) {
       if (localTest(relative)) {
         route.packages.add(owner.name);
         // A parent module can gate a test by platform regardless of its filename.
-        route.native = true;
+        if (owner.name !== "antiburn-checks") route.native = true;
         if (relative.includes("wsl")) route.wsl = true;
       } else {
         route.native = true;
@@ -561,10 +592,14 @@ export function planOutputs(files, members, readAtRef) {
     release_app: String(Boolean(app)),
     release_engine: String(Boolean(engine)),
     run_backend: String(platforms.length > 0),
+    script_tests: JSON.stringify(scriptTests(route)),
+    reset_macos_only: String(
+      Boolean(route.reset) && !platforms.some((row) => row.name === "macos"),
+    ),
   };
   for (const key of [
     "frontend",
-    "scripts",
+    "reset",
     "validator",
     "installers",
     "licenses",

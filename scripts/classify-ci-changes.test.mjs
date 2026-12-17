@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { parse } from "yaml";
 
 import {
   classify,
@@ -422,6 +423,39 @@ test("version bumps keep both Windows suites and reject dependency changes", () 
         : read(ref, file),
     ),
     planOutputs(null, members),
+  );
+});
+
+test("only publishing a release triggers the tap workflow", () => {
+  const file = new URL(
+    "../.github/workflows/update-homebrew-tap.yml",
+    import.meta.url,
+  );
+  assert.deepEqual(parse(readFileSync(file, "utf8")).on, {
+    release: { types: ["published"] },
+  });
+});
+
+test("reset, release and tooling checks follow their own inputs", () => {
+  const reset = plan("scripts/reset.sh");
+  assert.equal(reset.run_reset, "true");
+  assert.equal(reset.reset_macos_only, "true");
+  assert.deepEqual(JSON.parse(reset.script_tests), []);
+  const desktop = plan("apps/desktop/src-tauri/tauri.conf.json");
+  assert.equal(desktop.run_reset, "true");
+  assert.equal(desktop.reset_macos_only, "false");
+  assert.ok(matrix(desktop).some(({ name }) => name === "macos"));
+  const builder = plan("scripts/build-cli-sidecar.mjs");
+  assert.equal(builder.run_frontend, "true");
+  assert.equal(builder.run_reset, "false");
+  const release = JSON.parse(builder.script_tests);
+  const tooling = JSON.parse(plan("scripts/mem-report.mjs").script_tests);
+  assert.ok(release.includes("scripts/update-homebrew-cask.test.mjs"));
+  assert.ok(tooling.includes("scripts/mem-report.test.mjs"));
+  assert.ok(tooling.every((file) => !release.includes(file)));
+  assert.deepEqual(
+    [...release, ...tooling].sort(),
+    JSON.parse(planOutputs(null, members).script_tests),
   );
 });
 

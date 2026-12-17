@@ -1041,7 +1041,7 @@ test("macOS debug reset verifies the onboarding database and sidecars are gone",
 });
 
 test(
-  "macOS reads all directory entries before removing them",
+  "macOS native helper reads all directory entries before removing them",
   {
     skip: process.platform !== "darwin" && "requires the macOS storage helper",
   },
@@ -1082,7 +1082,7 @@ walkTargets(remove: true)
 );
 
 test(
-  "macOS verifies the open directory before unlink and rmdir",
+  "macOS native helper verifies the open directory before unlink and rmdir",
   {
     skip: process.platform !== "darwin" && "requires the macOS storage helper",
   },
@@ -1601,7 +1601,7 @@ test("an interrupt after credential deletion reports partial progress and keeps 
 });
 
 test(
-  "macOS stops its storage helper before reporting an interrupt sent only to reset",
+  "macOS native helper stops before reset reports an interrupt",
   {
     skip: process.platform !== "darwin" && "requires the macOS storage helper",
   },

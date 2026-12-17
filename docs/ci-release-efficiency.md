@@ -34,6 +34,9 @@ full coverage. The `rust_platforms` output lists the Cargo arguments per host.
 - Repository validation checks sign-offs on pull requests, release credentials
   on main pushes, secrets, code quality, design drift and the classifier. It
   also runs selected script tests, Burn Check validation and version checks.
+  Reset, release and tooling tests have separate inputs. The native reset
+  tests share the macOS backend runner when selected together. Otherwise
+  a reset change uses a macOS runner without installing Rust.
   Most documentation and issue templates need only repository validation.
 - Cargo metadata supplies the 14 product members and their path dependencies.
   The closest member owns a changed file. A local test selects that package.

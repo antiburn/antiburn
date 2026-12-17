@@ -61,7 +61,7 @@ For an extracted engine archive used as a path dependency:
 libsqlite3-sys = { path = "path/to/antiburn-local/vendor/libsqlite3-sys" }
 ```
 
-Verify `cargo tree -i libsqlite3-sys` selects this source and exactly one
+Verify `cargo tree --locked -i libsqlite3-sys` selects this source and exactly one
 `links = "sqlite3"` package. `rusqlite 0.32.1` and SQLx 0.8 can share version
 0.30.1. Recheck after dependency updates; a newer matching registry version
 can displace a patch. A consumer's lockfile alone does not distribute this fix.
@@ -76,8 +76,9 @@ source-aware tools omit local patches from registry advisory matching; a clean
 SQLite result does not prove this backport is correct. No
 advisory ignore is added and no upstream version is fabricated. The source
 backport and regression evidence must accompany any security review.
-Remove this vendor and all five root patches once SQLx and rusqlite can resolve a
-shared upstream fixed binding version. Keep the root patches consistent until then.
+When SQLx and rusqlite can use the same fixed upstream binding, remove this
+vendored copy and the patches in the repository workspace, the external
+consumer fixture, and the engine archive generator.
 
 ## Provenance
 
@@ -100,10 +101,10 @@ intentional: deleting it selects the vulnerable registry source.
 
 ## Validation
 
-The engine CI matrix runs the C regression and external SQLx consumer on
-Linux, macOS, and Windows. The standard Rust checks also cover every affected
-workspace; the remote helper runs on Linux only. Dependency checks include all
-five SQLite roots. The third-party notices generator retains the vendored
+When Validate selects SQLite checks, it runs the C regression and external
+SQLx consumer on Linux, macOS, and Windows. Product crates share the repository
+workspace patch and lockfile. The external consumer has its own patch and
+lockfile. The third-party notices generator retains the vendored
 binding's MIT inventory entry and license text even when Cargo reports no
 registry source.
 
@@ -114,10 +115,6 @@ the original-source negative control fails on the nonzero unread suffix.
 The source-tree, extracted source archive, and same-revision Git consumer
 fixtures build and query through both SQL clients. Cargo metadata selects one
 `links = "sqlite3"` package from each intended patched source.
-All five roots pass cargo-deny advisories, bans, and licenses without adding
-advisory ignores. These source-aware results do not independently prove the
-backport; the source comparison and positive/negative regression provide that
-evidence.
 
 Linux and Windows executions and packaged application bundles remain CI or
 release checks, not local validation claims.
