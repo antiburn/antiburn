@@ -34,6 +34,8 @@ mod header_file;
 mod metadata;
 #[cfg(all(feature = "cloud", any(unix, windows)))]
 mod opencode;
+#[cfg(all(feature = "cloud", any(unix, windows)))]
+pub use opencode::{MAX_OPENCODE_INVENTORY_IDS, opencode_inventory};
 #[cfg(feature = "cloud")]
 mod pi;
 #[cfg(feature = "cloud")]
@@ -68,6 +70,8 @@ pub use cursor::{
 pub use directory::{
     EntryKind, SourceDirectoryEntries, SourceDirectoryEntry, SourceDirectoryGeneration,
 };
+#[cfg(all(feature = "cloud", any(unix, windows)))]
+pub use discovery::reopen_opencode_ids;
 #[cfg(feature = "cloud")]
 pub use discovery::{Candidate, CaptureSourceKind, discover_claude, discover_opencode};
 #[cfg(feature = "cloud")]

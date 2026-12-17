@@ -438,20 +438,40 @@ pub fn discover_opencode(database: &Path, limits: &Limits) -> Result<Vec<Candida
     {
         Ok(crate::opencode::discover(database, limits)?
             .into_iter()
-            .map(|source| Candidate {
-                source_id: source.native_key().into(),
-                source: CandidateSource::OpenCode(source),
-                source_scope: None,
-                project_paths: Vec::new(),
-                project_selection: None,
-                sqlite_export: None,
-            })
+            .map(opencode_candidate)
             .collect())
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = database;
         Err(Error::UnsupportedPlatform)
+    }
+}
+
+/// Reopen at most `limits.discovery_sessions` exact IDs from a private inventory.
+/// Authorize the store again and run on a blocking worker. Results preserve
+/// input order but omit missing sessions. A shorter result leaves a coverage gap.
+#[cfg(any(unix, windows))]
+pub fn reopen_opencode_ids(
+    database: &Path,
+    ids: &[String],
+    limits: &Limits,
+) -> Result<Vec<Candidate>> {
+    Ok(crate::opencode::reopen_ids(database, ids, limits)?
+        .into_iter()
+        .map(opencode_candidate)
+        .collect())
+}
+
+#[cfg(any(unix, windows))]
+fn opencode_candidate(source: crate::opencode::OpenCodeSource) -> Candidate {
+    Candidate {
+        source_id: source.native_key().into(),
+        source: CandidateSource::OpenCode(source),
+        source_scope: None,
+        project_paths: Vec::new(),
+        project_selection: None,
+        sqlite_export: None,
     }
 }
 
@@ -487,17 +507,7 @@ pub fn discover_opencode_page(
     {
         let (sources, next_cursor) = crate::opencode::discover_page(database, after, limits)?;
         Ok(OpenCodeDiscoveryPage {
-            candidates: sources
-                .into_iter()
-                .map(|source| Candidate {
-                    source_id: source.native_key().into(),
-                    source: CandidateSource::OpenCode(source),
-                    source_scope: None,
-                    project_paths: Vec::new(),
-                    project_selection: None,
-                    sqlite_export: None,
-                })
-                .collect(),
+            candidates: sources.into_iter().map(opencode_candidate).collect(),
             next_cursor,
         })
     }
@@ -604,14 +614,7 @@ pub fn reopen_opencode(
     #[cfg(any(unix, windows))]
     {
         let source = crate::opencode::reopen(database, native_session_id, limits)?;
-        Ok(Candidate {
-            source_id: source.native_key().into(),
-            source: CandidateSource::OpenCode(source),
-            source_scope: None,
-            project_paths: Vec::new(),
-            project_selection: None,
-            sqlite_export: None,
-        })
+        Ok(opencode_candidate(source))
     }
     #[cfg(not(any(unix, windows)))]
     {

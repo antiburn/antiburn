@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn discovery_retries_incomplete_pages_gaps_and_pending_uploads() {
+fn discovery_waits_after_enumeration_even_with_gaps_or_queued_uploads() {
     let mut progress = SyncProgress {
         coverage: Default::default(),
         routing_pending: false,
@@ -13,14 +13,15 @@ fn discovery_retries_incomplete_pages_gaps_and_pending_uploads() {
     progress.coverage.discovering = false;
     assert!(discovery_idle(&progress));
     progress.coverage.gaps.insert(CoverageGap::SourceAccess);
-    assert!(!discovery_idle(&progress));
+    assert!(discovery_idle(&progress));
+    assert!(!progress.coverage.is_complete());
     progress.coverage.gaps.clear();
     progress.routing_pending = true;
     assert!(!discovery_idle(&progress));
     progress.routing_pending = false;
     progress.uploads_left = 1;
     progress.sessions_left = 1;
-    assert!(!discovery_idle(&progress));
+    assert!(discovery_idle(&progress));
 }
 
 fn scope() -> Scope {

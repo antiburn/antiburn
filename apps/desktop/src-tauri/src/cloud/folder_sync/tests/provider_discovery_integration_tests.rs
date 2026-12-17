@@ -3,6 +3,156 @@ use crate::cloud::folder_sync::source_scan::{matches_open_store, scope_at};
 use antiburn_cloud_sync::policy::PolicyOwner;
 use std::fs;
 
+fn opencode_store(home: &Path, count: usize) -> (RootScope, rusqlite::Connection) {
+    let path = home.join("opencode.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE session_v2(
+            id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT, fork_session_id TEXT,
+            time_created INTEGER, time_archived INTEGER);
+         CREATE TABLE session_message(
+            id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL,
+            seq INTEGER NOT NULL, data TEXT NOT NULL, UNIQUE(session_id,seq));",
+    )
+    .unwrap();
+    db.execute(
+        "WITH RECURSIVE sessions(n) AS (
+            SELECT 0 WHERE ?1 > 0 UNION ALL SELECT n+1 FROM sessions WHERE n+1 < ?1
+         )
+         INSERT INTO session_v2
+         SELECT printf('ses_%06d',n), printf('%s/project-%03d',?2,n%297),
+                CASE WHEN n >= 190 THEN printf('ses_%06d',n%190) END,
+                CASE WHEN n BETWEEN 1 AND 20 THEN 'ses_000000' END,
+                1767225600000+n*1000,
+                CASE WHEN n < 21 THEN 1767312000000 END
+         FROM sessions",
+        rusqlite::params![count, home.to_str().unwrap()],
+    )
+    .unwrap();
+    (
+        RootScope {
+            path: path.to_str().unwrap().into(),
+            source_kind: SourceKind::OpenCodeSqliteV2,
+            source_scope_id: "synthetic-store".into(),
+        },
+        db,
+    )
+}
+
+#[test]
+fn opencode_pages_visit_each_inventoried_session_once() {
+    let limits = Limits {
+        discovery_sessions: 8,
+        ..Limits::default()
+    };
+    for count in [0, 1, 7, 8, 9, 512, 513, 1025, 5230] {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _db) = opencode_store(&file_sources::provider_test_path(temp.path()), count);
+        let scan = ProviderScan::new(root).unwrap();
+        let ids = scan.opencode_inventory(&limits, &|| true).unwrap();
+        let expected: Vec<_> = (0..count).map(|n| format!("ses_{n:06}")).collect();
+        assert_eq!(ids, expected);
+        let mut visited = Vec::new();
+        let mut pages = 0;
+        loop {
+            let start = visited.len();
+            let end = (start + 8).min(ids.len());
+            let next = (end < ids.len()).then(|| ids[end - 1].clone());
+            let page = scan
+                .read_opencode_page(
+                    &ids[start..end],
+                    next.clone(),
+                    &limits,
+                    &|| true,
+                    &|_, _| false,
+                )
+                .unwrap();
+            pages += 1;
+            assert!(!page.partial);
+            assert_eq!(page.next_cursor, next);
+            assert_eq!(page.visited, end - start);
+            assert_eq!(page.sources.len(), page.visited);
+            visited.extend(
+                page.sources
+                    .into_iter()
+                    .map(|source| source.locator.native_session_id),
+            );
+            if page.complete {
+                break;
+            }
+        }
+        assert_eq!(visited, expected);
+        assert_eq!(pages, count.div_ceil(8).max(1));
+    }
+}
+
+#[tokio::test]
+async fn opencode_reopens_exact_ids_after_replacement_in_a_live_inventory() {
+    use crate::cloud::folder_sync::{open_queue, opencode_inventory};
+    let temp = tempfile::tempdir().unwrap();
+    let (root, writer) = opencode_store(&file_sources::provider_test_path(temp.path()), 16);
+    let limits = Limits {
+        discovery_sessions: 8,
+        ..Limits::default()
+    };
+    let scan = ProviderScan::new(root.clone()).unwrap();
+    let ids = scan.opencode_inventory(&limits, &|| true).unwrap();
+    let profile = crate::cloud::tests::desktop_profile(&temp);
+    let queue = open_queue(crate::store::database_path(&profile))
+        .await
+        .unwrap();
+    let scope = root.source_scope_id.clone();
+    let batch = opencode_inventory::publish(&queue, scope.clone(), 2, 0, ids.clone())
+        .await
+        .unwrap();
+    let first = scan
+        .read_opencode_page(&batch.ids, batch.next, &limits, &|| true, &|_, _| false)
+        .unwrap();
+    assert_eq!(first.sources.len(), 8);
+    writer
+        .execute_batch(
+            "DELETE FROM session_v2 WHERE id='ses_000010';
+         INSERT INTO session_v2(id) VALUES ('ses_000009a');",
+        )
+        .unwrap();
+    let resumed = ProviderScan::new(root).unwrap();
+    let next = resumed.opencode_inventory(&limits, &|| true).unwrap();
+    assert_eq!(next.len(), ids.len());
+    assert_eq!(next.last(), ids.last());
+    assert_eq!(next[10], "ses_000009a");
+    // A bad later insert must not trigger another full validation on this page.
+    writer
+        .execute_batch("INSERT INTO session_v2(id) VALUES (NULL)")
+        .unwrap();
+    let batch = opencode_inventory::resume(&queue, scope, 2, &first.next_cursor.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let page = resumed
+        .read_opencode_page(&batch.ids, batch.next, &limits, &|| true, &|locator, _| {
+            locator.native_session_id == "ses_000011"
+        })
+        .unwrap();
+    assert!(page.complete && page.partial);
+    assert_eq!(page.visited, 8);
+    assert_eq!(
+        page.sources
+            .iter()
+            .map(|source| source.locator.native_session_id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "ses_000008",
+            "ses_000009",
+            "ses_000012",
+            "ses_000013",
+            "ses_000014",
+            "ses_000015"
+        ]
+    );
+    assert!(resumed.opencode_inventory(&limits, &|| true).is_err());
+}
+
 #[test]
 fn provider_paths_survive_root_discovery_and_scoped_reads() {
     let temp = tempfile::tempdir().unwrap();

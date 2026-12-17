@@ -54,6 +54,9 @@ claim another source's identity or runtime version. Unknown historical versions
 remain unknown. See the [native capture contract](cloud/capture.md) and its
 public synthetic fixtures for the accepted layout, bounds, and ownership rules.
 
+OpenCode V2 upload discovery checks a fixed inventory of up to 65,536 IDs
+per database. New sessions enter the next inventory. This limit applies to
+Cloud uploads only. See [OpenCode source selection](cloud/opencode.md#source-selection).
 OpenCode V2 capture exports session-owned SQLite rows and proved native
 dependencies from one read-only snapshot, including ordinary additive columns
 and known optional tables. It does not copy a database, follow external paths or
