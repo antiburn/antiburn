@@ -50,12 +50,12 @@ impl Fixture {
     }
 
     fn add_worktree(&self, name: &str) -> PathBuf {
-        let path = self.home.join(name);
+        // Git for Windows cannot use Rust's verbatim directory prefix here.
         git(
             &self.main.path,
-            &["worktree", "add", "--detach", path.to_str().unwrap()],
+            &["worktree", "add", "--detach", &format!("../{name}")],
         );
-        path
+        self.home.join(name)
     }
 
     fn display(&self, folders: &[&Path]) -> BTreeMap<FolderId, CheckoutDisplay> {
@@ -115,14 +115,7 @@ fn counts_live_linked_worktrees_and_excludes_stale_registrations_and_other_clone
     let live = fixture.add_worktree("live tree");
     fs::create_dir(fixture.main.path.join(".git/worktrees/interrupted")).unwrap();
     let clone = fixture.home.join("stale-0");
-    git(
-        &fixture.home,
-        &[
-            "clone",
-            fixture.main.path.to_str().unwrap(),
-            clone.to_str().unwrap(),
-        ],
-    );
+    git(&fixture.home, &["clone", "main", "stale-0"]);
     let copied_marker = fixture.home.join("copied-marker");
     fs::create_dir(&copied_marker).unwrap();
     fs::copy(live.join(".git"), copied_marker.join(".git")).unwrap();
@@ -156,14 +149,7 @@ fn a_named_checkout_represents_verified_clones_and_counts_their_worktrees_once()
     let stale = fixture.add_worktree("stale");
     fs::remove_dir_all(stale).unwrap();
     let clone = fixture.home.join("clone");
-    git(
-        &fixture.home,
-        &[
-            "clone",
-            fixture.main.path.to_str().unwrap(),
-            clone.to_str().unwrap(),
-        ],
-    );
+    git(&fixture.home, &["clone", "main", "clone"]);
     git(
         &clone,
         &[
@@ -176,12 +162,7 @@ fn a_named_checkout_represents_verified_clones_and_counts_their_worktrees_once()
     let clone_worktree = fixture.home.join("clone-worktree");
     git(
         &clone,
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            clone_worktree.to_str().unwrap(),
-        ],
+        &["worktree", "add", "--detach", "../clone-worktree"],
     );
 
     let display = fixture.display(&[&other, &clone, &fixture.main.path, &named, &clone_worktree]);

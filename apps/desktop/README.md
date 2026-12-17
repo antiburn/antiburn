@@ -247,8 +247,9 @@ for ownership, recovery, runtime requirements, and the native acceptance ledger.
 
 Windows ARM64 builds use the `aarch64-pc-windows-msvc` Rust target. Install the
 Visual Studio C++ ARM64 build tools and LLVM, and make `clang` available on
-`PATH`; the `ring` dependency needs Clang for this target. CI builds and tests
-on the native `windows-11-arm` runner, which includes LLVM.
+`PATH`; the `ring` dependency needs Clang for this target. Validate uses only
+Windows x64. [Application Release](../../docs/runbooks/release.md) also builds,
+signs and checks the ARM64 installer on `windows-11-arm`, which includes LLVM.
 
 ## Commands
 

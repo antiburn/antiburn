@@ -309,7 +309,7 @@ jobs:
       - name: Run Rust tests
         run: |
           read -ra args <<< "$PACKAGE_ARGS"
-          cargo nextest run --locked "${args[@]}"
+          cargo nextest run --locked --no-fail-fast "${args[@]}"
 
       - name: Run Rust doctests
         run: |

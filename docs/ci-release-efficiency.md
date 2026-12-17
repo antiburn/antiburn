@@ -45,15 +45,22 @@ full coverage. The `rust_platforms` output lists the Cargo arguments per host.
   `CROSS_WORKSPACE_INPUTS` when Rust reads a file outside this graph.
 - Backend validation runs Clippy, Nextest and doctests for the selected
   packages. Linux checks formatting. Native checks use Windows and macOS for
-  shared code and platform inputs. App version changes run Desktop and the CLI
-  on both Windows architectures. Full runs also include Linux ARM64.
+  shared code and platform inputs. Full runs also include Linux ARM64.
+  Validate uses Windows x64 only, including installer checks, version bumps,
+  scheduled runs and manual runs.
 - Desktop frontend validation runs formatting, lint, type checks, Knip, Vitest
   and the build once on Linux. [Plugin validation](../.github/workflows/plugin.yml)
   checks release and development packages. It starts Chromium for usage layout
   inputs and full runs. The plugin catalog also selects its Rust readers.
 - Installer and dependency workflows run for their own inputs and full runs.
-  A version-only change must leave dependencies intact. The app check fetches
-  locked dependencies before it compares the engine with its tag offline.
+  [Installer tests](../.github/workflows/installer-tests.yml) check the POSIX
+  script on Linux and the PowerShell installer and signing tools on Windows.
+- Keep each version bump to the product's version fields and changelog. Other
+  changes use the normal selection rules. An app bump selects Desktop and the
+  CLI on Linux, macOS and Windows x64. The app check fetches locked dependencies
+  before it compares the engine with its tag offline. An engine bump selects
+  the engine and its consumers, the SQLite checks and WSL acceptance. Update
+  the engine version in both the root and standalone SQLite consumer lockfiles.
 
 ## Run backend checks locally
 
@@ -93,8 +100,14 @@ Validate saves the root Cargo dependency cache only on `main`, with a separate
 key per platform. Pull requests can restore it. A miss causes a fresh build.
 If a cache is corrupt, delete the affected key and rerun the job.
 
-Application Release calls Build after it verifies the release inputs. It does
-not wait for Validate. Only engine releases require a successful Validate push
+[Application Release](../.github/workflows/release-app.yml) calls
+[Build](../.github/workflows/build.yml) after it verifies the release inputs.
+It does not wait for Validate. Both tag and manual release builds sign all six
+targets: macOS, Linux and Windows on x64 and ARM64. Release also enables
+`windows_arm64` in Installer tests to check both Windows architectures.
+Only a published stable desktop release updates the [Homebrew tap](runbooks/release.md#homebrew-publication).
+
+Only [engine releases](../.github/workflows/release-engine.yml) require a successful Validate push
 for the exact `main` SHA. If that run fails for a temporary reason, rerun it
 before retrying the engine release. Retry a temporary build failure at the
 same commit. For a code defect, fix it on `main` and cut a new version. Never

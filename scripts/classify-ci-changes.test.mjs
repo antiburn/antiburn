@@ -221,10 +221,13 @@ test("frontend and plugin changes select their own checks", () => {
 test("CLI source runs its package and the Windows Desktop broker without retesting the engine", () => {
   const cli = plan("apps/cli/src/main.rs");
   assert.deepEqual(packages(cli), ["antiburn-cli"]);
-  for (const platform of ["windows", "windows-arm64"]) {
-    assert.deepEqual(packages(cli, platform), ["antiburn", "antiburn-cli"]);
-    assert.ok(matrix(cli).find((row) => row.name === platform).broker);
-  }
+  assert.deepEqual(packages(cli, "windows"), ["antiburn", "antiburn-cli"]);
+  assert.deepEqual(
+    matrix(cli)
+      .filter((row) => row.broker)
+      .map((row) => row.os),
+    ["windows-latest"],
+  );
   assert.deepEqual(
     packages(plan("apps/cli/tests/cloud_integration_tests/full.rs"), "windows"),
     ["antiburn-cli"],
@@ -329,7 +332,7 @@ test("the full run enables only the normal Cloud and analytics features", () => 
   assert.equal(members.size, 14);
   assert.deepEqual(
     matrix(full).map((row) => row.name),
-    ["linux", "linux-arm64", "windows", "windows-arm64", "macos"],
+    ["linux", "linux-arm64", "windows", "macos"],
   );
   for (const row of matrix(full))
     assert.equal(
@@ -386,14 +389,12 @@ test("a move between owners runs both checks and preserves special characters", 
   assert.deepEqual(packages(scope), ["antiburn-cli"]);
 });
 
-test("version bumps keep both Windows suites and reject dependency changes", () => {
+test("version bumps check the Windows broker and reject dependency changes", () => {
   const values = appReleaseValues("1.0.0", "1.0.1");
   const output = planOutputs(APP_RELEASE_FILES, members, reader(values));
   assert.equal(output.release_app, "true");
-  for (const host of ["windows", "windows-arm64"]) {
-    assert.deepEqual(packages(output, host), ["antiburn", "antiburn-cli"]);
-    assert.ok(matrix(output).find((row) => row.name === host).broker);
-  }
+  assert.deepEqual(packages(output, "windows"), ["antiburn", "antiburn-cli"]);
+  assert.ok(matrix(output).find((row) => row.name === "windows").broker);
   values["head:Cargo.lock"] = cargoLock("antiburn", "1.0.1", "2.0.0");
   assert.deepEqual(
     planOutputs(APP_RELEASE_FILES, members, reader(values)),

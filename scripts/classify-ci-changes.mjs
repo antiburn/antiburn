@@ -240,7 +240,6 @@ const PLATFORMS = {
   linux: "ubuntu-24.04",
   "linux-arm64": "ubuntu-24.04-arm",
   windows: "windows-latest",
-  "windows-arm64": "windows-11-arm",
   macos: "macos-latest",
 };
 
@@ -522,18 +521,10 @@ function rustPlatforms(route, members) {
   const platforms = route.full ? Object.keys(PLATFORMS) : ["linux"];
   if (!route.full) {
     if (route.native || route.wsl || route.sqlite) platforms.push("windows");
-    if (
-      route.native &&
-      (route.packages.has("antiburn") ||
-        route.packages.has("antiburn-cli") ||
-        route.packages.has("antiburn-cloud-sync") ||
-        route.packages.has("antiburn-cloud-capture"))
-    )
-      platforms.push("windows-arm64");
     if (route.native || route.sqlite) platforms.push("macos");
   }
   return platforms.map((name) => {
-    const windows = name.startsWith("windows");
+    const windows = name === "windows";
     const packages = new Set(route.full ? members?.keys() : route.packages);
     if (windows && route.broker) packages.add("antiburn");
     // If Cargo cannot read the graph, still request the full product configuration.
@@ -565,7 +556,7 @@ function rustPlatforms(route, members) {
           members.get(pkg).directory.startsWith("apps/desktop/"),
         ),
       broker: windows && (route.full || packages.has("antiburn")),
-      wsl: name === "windows" && Boolean(route.wsl),
+      wsl: windows && Boolean(route.wsl),
     };
   });
 }

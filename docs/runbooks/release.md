@@ -192,8 +192,9 @@ x64 emulation on the existing `windows-11-arm` runner. The official Artifact
 Signing GitHub action does not support ARM runners, so this integration uses
 Microsoft's documented SignTool interface instead.
 
-CI exercises x64 runtime and SignTool execution on both Windows architectures
-without credentials. This smoke check does not prove live client authentication
+Validate checks the x64 runtime and SignTool on Windows x64 only. Both tagged
+and manual application releases run these installer checks on Windows x64 and
+ARM64 without credentials. This check does not prove live client authentication
 or signing: the signed prerelease must prove the full path on both targets before
 production acceptance. If ARM64 signing fails, stop the release and investigate;
 do not drop that target or publish an unsigned substitute.
@@ -283,9 +284,10 @@ and deletion. Repository rules are managed in GitHub rather than duplicated in
 the source tree. The aggregate check is deliberately stable while its platform
 jobs remain free to run or skip according to the semantic diff classifier.
 
-Only engine Release queries the Actions API. It requires a successful
+Only engine Release requires a successful
 `push` run of `.github/workflows/ci.yml` on `main` for the exact tag commit.
-A pull request run or a run for another commit cannot replace it.
+A pull request, scheduled run, manual run or run for another commit cannot
+replace it.
 
 ### 1.6 Attestations
 
@@ -394,8 +396,10 @@ nobody acts on stay out.
 ### 2.4 Open a pull request, get it reviewed, merge it
 
 Merge the reviewed version bump and changelog through the usual pull request
-checks. Validate runs the Windows Cloud tests on x64 and ARM64 for app version
-bumps. Release does not run these tests again.
+checks. For an app version bump, Validate runs Desktop and CLI Cloud tests on
+Linux, macOS and Windows x64. All Windows checks in Validate use x64 only,
+including installer checks and scheduled or manual runs. Release does not
+repeat the Cloud tests.
 
 ### 2.5 Tag the merged commit and push the tag
 
@@ -417,7 +421,8 @@ tag only after the commit is on `main`.
    fragment of `latest.json`. Signing jobs build without a shared Cargo cache.
    A missing cache needs no repair. Cargo fetches the locked dependencies.
 3. In parallel, Release generates the Desktop, CLI, and frontend inventories,
-   checks licenses, bans, advisories, and notices, and tests the installers.
+   checks licenses, bans, advisories, and notices, and tests the POSIX installer
+   on Linux and the PowerShell installer on both Windows x64 and ARM64.
    The CLI inventory uses a separate workspace to exclude Desktop features.
    Cargo trims the root lockfile offline. Release rejects unreviewed packages
    and fails if CycloneDX changes either Rust lockfile.
@@ -514,9 +519,12 @@ deliberately a person's action.
 
 ### 2.9 Verify after publishing
 
-Confirm that [Update Homebrew tap](../../.github/workflows/update-homebrew-tap.yml)
-succeeds for this stable desktop tag and that the tap's own native macOS CI
-passes. Engine releases and prereleases do not update the tap. A failed tap bump
+For a prerelease, verify that Latest still points to the previous stable
+desktop release. Skip the stable release checks below.
+
+For a stable desktop release, confirm that
+[Update Homebrew tap](../../.github/workflows/update-homebrew-tap.yml)
+succeeds and that the tap's own native macOS CI passes. A failed tap update
 does not unpublish the desktop release.
 
 ```bash
@@ -625,7 +633,9 @@ Use `brew install --cask antiburn/tap/antiburn`. The tap supports stable desktop
 releases only; an upstream `homebrew/cask` submission is not required.
 
 [`update-homebrew-tap.yml`](../../.github/workflows/update-homebrew-tap.yml)
-runs only when a stable desktop release is published. It reads that release and its
+updates the cask only when a stable desktop release is published. Drafts,
+prereleases, engine releases and manual builds do not update the tap. There
+is no manual dispatch for the tap workflow. It reads the published release and its
 `SHA256SUMS`, requires both macOS DMGs, updates only the cask version and two
 hashes, and runs Homebrew style and online strict audit before pushing a
 signed-off version-bump commit. The tap's push CI then tests both native macOS

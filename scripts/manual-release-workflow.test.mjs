@@ -181,6 +181,14 @@ test("Rust inventories and dependency checks use the packaged features", () => {
 test("manual builds use the complete desktop matrix", () => {
   assert.equal(workflow.on.workflow_dispatch.inputs.version.required, true);
   assert.equal(matrix.strategy.matrix.include.length, 6);
+  assert.deepEqual(
+    matrix.strategy.matrix.include
+      .map(({ target }) => target)
+      .filter((target) => target.endsWith("-pc-windows-msvc"))
+      .sort(),
+    ["aarch64-pc-windows-msvc", "x86_64-pc-windows-msvc"],
+  );
+  assert.equal(workflow.jobs["installer-tests"].with.windows_arm64, true);
   for (const name of ["dependency-checks", "installer-tests"]) {
     assert.equal(workflow.jobs[name].needs, "verify");
   }

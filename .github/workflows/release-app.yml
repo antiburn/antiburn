@@ -284,6 +284,8 @@ jobs:
     name: Installer tests
     needs: verify
     uses: ./.github/workflows/installer-tests.yml
+    with:
+      windows_arm64: true
 
   assemble:
     name: Assemble release assets
