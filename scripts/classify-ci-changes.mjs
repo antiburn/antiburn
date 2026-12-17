@@ -556,6 +556,7 @@ function rustPlatforms(route, members) {
           members.get(pkg).directory.startsWith("apps/desktop/"),
         ),
       broker: windows && (route.full || packages.has("antiburn")),
+      cli: route.full || packages.has("antiburn-cli"),
       wsl: windows && Boolean(route.wsl),
     };
   });

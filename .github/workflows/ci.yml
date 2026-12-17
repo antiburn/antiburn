@@ -227,6 +227,8 @@ jobs:
         shell: bash
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
       PACKAGE_ARGS: ${{ matrix.args }}
       ANTIBURN_ANALYTICS_URL: http://127.0.0.1:8787
       ANTIBURN_ANALYTICS_OPERATOR: Local development
@@ -278,9 +280,9 @@ jobs:
       - name: Restore the Cargo cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: validate-${{ matrix.name }}
+          shared-key: validate-${{ matrix.name }}-${{ hashFiles('Cargo.toml') }}
           cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && startsWith(matrix.args, '--workspace') }}
 
       - name: Install Nextest
         uses: taiki-e/install-action@b20dedce73af6905cdc30d6611090c9b67557c8d # v2
@@ -296,15 +298,19 @@ jobs:
           read -ra args <<< "$PACKAGE_ARGS"
           cargo clippy --locked --all-targets "${args[@]}" -- -D warnings
 
-      - name: Build the CLI for the Windows broker test
+      - name: Configure the CLI for the Windows broker test
         if: matrix.broker
         shell: pwsh
         run: |
-          cargo build --locked -p antiburn-cli --features antiburn-cli/cloud --bin antiburn-cli
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # CLI integration tests already build the executable before Nextest runs.
+          if (!$env:CLI_IN_TEST_BUILD) {
+            cargo build --locked -p antiburn-cli --features antiburn-cli/cloud --bin antiburn-cli
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
           $cli = Join-Path $env:CARGO_TARGET_DIR 'debug/antiburn-cli.exe'
-          if (!(Test-Path -PathType Leaf $cli)) { throw 'Missing CLI executable' }
           "ANTIBURN_TEST_CLI=$cli" >> $env:GITHUB_ENV
+        env:
+          CLI_IN_TEST_BUILD: ${{ matrix.cli && '1' || '' }}
 
       - name: Run Rust tests
         run: |

@@ -72,7 +72,9 @@ declares it and `analytics` for Desktop. It sets `ANTIBURN_ANALYTICS_URL` to
 `http://127.0.0.1:8787` and `ANTIBURN_ANALYTICS_OPERATOR` to `Local development`.
 See [the CLI guide](../apps/cli/AGENTS.md) for the local-only contract.
 
-The Windows broker test needs the Cloud CLI. For a local run in PowerShell:
+The Windows broker test needs the Cloud CLI. When Nextest selects the CLI
+integration tests, Cargo builds the executable in the same build. For a
+Desktop-only run in PowerShell:
 
 ```powershell
 cargo build --locked -p antiburn-cli --features antiburn-cli/cloud --bin antiburn-cli
@@ -96,8 +98,10 @@ TRAY_ICON_RUN_NATIVE_TEST=1 cargo test --locked --test macos_highlight_override
 
 ## Caches and releases
 
-Validate saves the root Cargo dependency cache only on `main`, with a separate
-key per platform. Pull requests can restore it. A miss causes a fresh build.
+Only full workspace runs on `main` save the Cargo dependency cache. Each
+platform has its own key, which includes the root manifest. Pull requests
+can restore it. Validate skips debug information for development and test
+builds. Debug assertions and overflow checks stay enabled.
 If a cache is corrupt, delete the affected key and rerun the job.
 
 [Application Release](../.github/workflows/release-app.yml) calls

@@ -222,6 +222,9 @@ test("CLI source runs its package and the Windows Desktop broker without retesti
   const cli = plan("apps/cli/src/main.rs");
   assert.deepEqual(packages(cli), ["antiburn-cli"]);
   assert.deepEqual(packages(cli, "windows"), ["antiburn", "antiburn-cli"]);
+  assert.ok(matrix(cli).find((row) => row.broker).cli);
+  const desktop = plan("apps/desktop/src-tauri/src/lib.rs");
+  assert.equal(matrix(desktop).find((row) => row.broker).cli, false);
   assert.deepEqual(
     matrix(cli)
       .filter((row) => row.broker)
