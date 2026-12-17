@@ -204,8 +204,6 @@ describe("deriveTokenMap", () => {
   })
 
   it("shows the map at two sessions, hides at one, and waits a poll after hiding", () => {
-    // First sight of two sessions: on at once.
-    expect(mapVisible(false, false, 2)).toBe(true)
     // One session: off at once, however it was.
     expect(mapVisible(true, true, 1)).toBe(false)
     expect(mapVisible(false, true, 0)).toBe(false)

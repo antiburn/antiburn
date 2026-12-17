@@ -343,51 +343,50 @@ it("keeps a declined discard draft, then clears it and restores the Edit opener"
   expect(screen.queryByLabelText("Jev API key")).not.toBeInTheDocument()
 })
 
-for (const os of ["macos", "windows", "linux"] as const) {
-  it.each([
-    ["jev", "typeSafeApiKey", "Jev API key"],
-    ["ollama", "ollamaUrl", "Ollama URL"],
-    ["ollama", "ollamaModel", "Ollama model"],
-    ["ollama", "ollamaApiKey", "Ollama API key (optional)"],
-    ["cloudflare", "cloudflareAccountId", "Cloudflare account ID"],
-    ["cloudflare", "cloudflareApiToken", "Cloudflare API token"],
-    ["cloudflare", "cloudflareModel", "Cloudflare model"],
-    ["custom", "customUrl", "Exact inference URL"],
-    ["custom", "customModel", "Custom model"],
-    ["custom", "customApiKey", "Custom API key (optional)"],
-    ["custom", "customResponseMode", "Response mode"],
-  ] as const)(
-    `focuses the %s field %s on ${os} without writes or provider requests`,
-    async (provider, control, label) => {
-      platform.mockReturnValue(os)
-      saved.profiles.target = configured(provider)
-      saved = providerSettingsFixture(saved)
-      const original = structuredClone(saved)
-      const { container, rerender } = render(
-        <CheckProviderSettings control={control} targetRevision={1} />,
-      )
-      const focus = new SettingsTargetFocus()
-      const stop = focus.attach(
-        container.firstElementChild as HTMLDivElement,
-        "checks",
-        control,
-        1,
-      )
-      await waitFor(() => expect(screen.getByLabelText(label)).toHaveFocus())
-      expect(screen.getByLabelText<HTMLInputElement>(label).labels).toHaveLength(1)
-      const cancel = screen.getByRole("button", { name: "Cancel" })
-      cancel.focus()
-      rerender(<CheckProviderSettings control={control} targetRevision={1} />)
-      expect(cancel).toHaveFocus()
-      rerender(<CheckProviderSettings control={control} targetRevision={2} />)
-      focus.attach(container.firstElementChild as HTMLDivElement, "checks", control, 2)()
-      expect(screen.getByLabelText(label)).toHaveFocus()
-      expect(saved).toEqual(original)
-      expect(invoke.mock.calls.map(([command]) => command)).toEqual(["get_system_one_settings"])
-      stop()
-    },
-  )
-}
+// settingsSearchTargets.test.ts checks every search destination on each platform.
+it.each([
+  ["macos", "jev", "typeSafeApiKey", "Jev API key"],
+  ["windows", "ollama", "ollamaUrl", "Ollama URL"],
+  ["linux", "ollama", "ollamaModel", "Ollama model"],
+  ["macos", "ollama", "ollamaApiKey", "Ollama API key (optional)"],
+  ["windows", "cloudflare", "cloudflareAccountId", "Cloudflare account ID"],
+  ["linux", "cloudflare", "cloudflareApiToken", "Cloudflare API token"],
+  ["macos", "cloudflare", "cloudflareModel", "Cloudflare model"],
+  ["windows", "custom", "customUrl", "Exact inference URL"],
+  ["linux", "custom", "customModel", "Custom model"],
+  ["macos", "custom", "customApiKey", "Custom API key (optional)"],
+  ["windows", "custom", "customResponseMode", "Response mode"],
+] as const)(
+  "on %s focuses the %s field %s without writes or provider requests",
+  async (os, provider, control, label) => {
+    platform.mockReturnValue(os)
+    saved.profiles.target = configured(provider)
+    saved = providerSettingsFixture(saved)
+    const original = structuredClone(saved)
+    const { container, rerender } = render(
+      <CheckProviderSettings control={control} targetRevision={1} />,
+    )
+    const focus = new SettingsTargetFocus()
+    const stop = focus.attach(
+      container.firstElementChild as HTMLDivElement,
+      "checks",
+      control,
+      1,
+    )
+    await waitFor(() => expect(screen.getByLabelText(label)).toHaveFocus())
+    expect(screen.getByLabelText<HTMLInputElement>(label).labels).toHaveLength(1)
+    const cancel = screen.getByRole("button", { name: "Cancel" })
+    cancel.focus()
+    rerender(<CheckProviderSettings control={control} targetRevision={1} />)
+    expect(cancel).toHaveFocus()
+    rerender(<CheckProviderSettings control={control} targetRevision={2} />)
+    focus.attach(container.firstElementChild as HTMLDivElement, "checks", control, 2)()
+    expect(screen.getByLabelText(label)).toHaveFocus()
+    expect(saved).toEqual(original)
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual(["get_system_one_settings"])
+    stop()
+  },
+)
 
 it("keeps a non-first search target through failed-read Retry", async () => {
   saved.profiles.custom = configured("custom")

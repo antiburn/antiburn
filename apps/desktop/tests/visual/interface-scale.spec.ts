@@ -11,14 +11,13 @@ const surfaces = [
   "hud-detail",
   "nudge",
 ] as const
-const states = ["populated", "empty", "loading", "error", "long"] as const
 const layouts = [
   { name: "normal", viewport: { width: 1280, height: 860 } },
   { name: "constrained", viewport: { width: 640, height: 480 } },
 ] as const
 
 type Surface = (typeof surfaces)[number]
-type State = (typeof states)[number]
+type State = "populated" | "empty" | "loading" | "long"
 type FixtureFault = "session-analysis" | "scale-save" | "peek-data"
 
 function fixtureUrl(
@@ -37,7 +36,10 @@ function fixtureUrl(
     theme: options.theme ?? "light",
     state: options.state ?? "populated",
   })
-  if (surface === "main") params.set("onboarding", "complete")
+  if (surface === "main") {
+    params.set("onboarding", "complete")
+    params.set("promoAge", "0")
+  }
   if (options.fault) params.set("fault", options.fault)
   if (options.platform) params.set("platform", options.platform)
   return `/tests/visual/?${params}`
@@ -62,6 +64,11 @@ async function openFixture(
   await expect(page.locator(".fixture-scale-root > *").first()).toBeVisible({
     timeout: 30_000,
   })
+  await page.evaluate(() => document.fonts.ready)
+  await expect(page.locator("html")).toHaveCSS(
+    "--interface-scale",
+    String((options.scale ?? 100) / 100),
+  )
 }
 
 async function expectNoHorizontalOverflow(page: Page) {
@@ -96,7 +103,7 @@ async function selectNavigationItem(page: Page, surface: "main" | "settings", na
 }
 
 async function capture(page: Page, name: string, testInfo: TestInfo) {
-  await page.evaluate(() => document.fonts.ready)
+  if (process.env.ANTIBURN_SCALE_SCREENSHOTS !== "1") return
   await page.screenshot({
     path: testInfo.outputPath(`${name}.png`),
     fullPage: false,
@@ -125,18 +132,14 @@ test.describe("horizontal overflow assertion", () => {
 })
 
 test.describe("interface-scale smoke", () => {
-  test("the main navigation reaches Sessions and settings", async ({ page }, testInfo) => {
+  test("the main navigation reaches Checks and Sessions", async ({ page }, testInfo) => {
     await openFixture(page, "main")
     await expect(page.getByRole("main", { name: "antiburn main window" })).toBeVisible()
-    await expect(
-      page.getByRole("group", { name: "Allowance for the past 30 days" }),
-    ).toBeVisible()
+    await selectNavigationItem(page, "main", "Checks")
+    await expect(page.getByRole("tabpanel", { name: "Checks" })).toBeVisible()
     await selectNavigationItem(page, "main", "Sessions")
     await expect(
-      page
-        .getByRole("tabpanel", { name: "Sessions", exact: true })
-        .locator("[data-session-row]")
-        .filter({ hasText: "Make every interface scale reachable" }),
+      page.getByRole("button", { name: /Make every interface scale reachable/ }),
     ).toBeVisible()
     await expectNoHorizontalOverflow(page)
     await expectControlsReachable(page)
@@ -611,43 +614,20 @@ test.describe("interface-scale matrix", () => {
             test("stays reachable", async ({ page }, testInfo) => {
               await openFixture(page, surface, { scale, theme })
               if (surface === "main") {
-                await expect(
-                  page.getByRole("group", { name: "Allowance for the past 30 days" }),
-                ).toBeVisible()
-                await expectNoHorizontalOverflow(page)
-                await expectControlsReachable(page)
-                await capture(page, `overview-${layout.name}-${scale}-${theme}`, testInfo)
+                const sessions = page.getByRole("tabpanel", { name: "Sessions" })
+                const first = sessions.getByRole("button", {
+                  name: /Make every interface scale reachable/,
+                })
+                await expect(first).toBeVisible()
                 if (scale === 200 && layout.name === "constrained") {
-                  const recentSessions = page.getByRole("region", {
-                    name: "Recent sessions",
+                  const last = sessions.getByRole("button", {
+                    name: /Review constrained window/,
                   })
-                  const allSessions = recentSessions.getByRole("button", {
-                    name: "All sessions",
-                    exact: true,
-                  })
-                  await allSessions.focus()
-                  await expect(allSessions).toBeFocused()
-                  await expect(allSessions).toBeInViewport()
-                  await expect
-                    .poll(() =>
-                      page
-                        .locator(".overview-viewport .ui-scroll-viewport")
-                        .evaluate((node) => node.scrollTop),
-                    )
-                    .toBeGreaterThan(0)
-                  await capture(page, `overview-sessions-scrolled-200-${theme}`, testInfo)
-                  const providers = page.getByRole("region", {
-                    name: "Provider limits card",
-                  })
-                  await providers.focus()
-                  await expect(providers).toBeFocused()
-                  await expect(providers).toBeInViewport()
-                  await providers.press("End")
-                  await expect
-                    .poll(() => providers.evaluate((node) => node.scrollTop))
-                    .toBeGreaterThan(0)
+                  await first.press("ArrowDown")
+                  await expect(last).toBeFocused()
+                  await expect(last).toBeInViewport()
+                  await capture(page, `sessions-scrolled-200-${theme}`, testInfo)
                 }
-                await selectNavigationItem(page, "main", "Sessions")
               }
               if (surface === "settings")
                 await selectNavigationItem(page, "settings", "Appearance")
@@ -663,18 +643,72 @@ test.describe("interface-scale matrix", () => {
 
   test.describe("state variants", () => {
     test.use({ viewport: { width: 320, height: 240 }, deviceScaleFactor: 2 })
-    for (const surface of surfaces) {
-      for (const state of states.filter((state) => state !== "populated")) {
-        test(`${surface} ${state} state stays bounded`, async ({ page }, testInfo) => {
-          await openFixture(page, surface, { scale: 200, theme: "dark", state })
-          if (surface === "main") await selectNavigationItem(page, "main", "Sessions")
-          if (surface === "settings") await selectNavigationItem(page, "settings", "Appearance")
-          await expect(page.getByTestId("fixture-surface")).toHaveText(surface)
-          await expectNoHorizontalOverflow(page)
-          await expectControlsReachable(page)
-          await capture(page, `${surface}-constrained-200-dark-${state}`, testInfo)
-        })
-      }
+    // Only include states the view renders. The recovery tests inject specific failures.
+    const variants: [Surface, State, (page: Page) => Promise<void>][] = [
+      [
+        "main",
+        "empty",
+        (page) =>
+          expect(page.getByText("No sessions in the last 7 days").first()).toBeVisible(),
+      ],
+      [
+        "main",
+        "loading",
+        (page) => expect(page.getByRole("status")).toHaveText("Loading sessions…"),
+      ],
+      [
+        "main",
+        "long",
+        (page) =>
+          expect(
+            page.getByRole("button", { name: /must wrap without hiding a reachable action/ }),
+          ).toBeVisible(),
+      ],
+      [
+        "settings",
+        "loading",
+        async (page) => {
+          await selectNavigationItem(page, "settings", "Appearance")
+          await expect(page.getByRole("combobox", { name: "Interface size" })).toBeDisabled()
+        },
+      ],
+      [
+        "popover",
+        "empty",
+        (page) => expect(page.getByText("No current sessions").first()).toBeVisible(),
+      ],
+      [
+        "popover",
+        "loading",
+        (page) => expect(page.getByTestId("activity-skeleton")).toBeVisible(),
+      ],
+      [
+        "preview",
+        "empty",
+        async (page) => {
+          await expect(page.getByRole("heading", { name: "Codex", exact: true })).toBeVisible()
+          await expect(page.getByRole("region", { name: "Codex plan limits" })).toHaveCount(0)
+        },
+      ],
+      [
+        "hud-detail",
+        "empty",
+        (page) => expect(page.getByText("No meter selected.")).toBeVisible(),
+      ],
+      [
+        "nudge",
+        "long",
+        (page) => expect(page.getByText(/deliberately long fixture title/)).toBeVisible(),
+      ],
+    ]
+    for (const [surface, state, expectState] of variants) {
+      test(`${surface} ${state} state stays bounded`, async ({ page }, testInfo) => {
+        await openFixture(page, surface, { scale: 200, theme: "dark", state })
+        await expectState(page)
+        await expectNoHorizontalOverflow(page)
+        await expectControlsReachable(page)
+        await capture(page, `${surface}-constrained-200-dark-${state}`, testInfo)
+      })
     }
   })
 })

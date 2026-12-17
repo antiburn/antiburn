@@ -47,8 +47,8 @@ function installed() {
   assert.ok(Array.isArray(listing), "Unexpected plugin list schema");
   return listing;
 }
-function record(id, scope = "user") {
-  return installed().find((entry) => entry.id === id && entry.scope === scope);
+function record(listing, id, scope = "user") {
+  return listing.find((entry) => entry.id === id && entry.scope === scope);
 }
 function catalog(directory, name, plugins) {
   mkdirSync(join(directory, ".claude-plugin"), { recursive: true });
@@ -91,7 +91,8 @@ function commit(directory, message) {
 }
 
 try {
-  assert.deepEqual(installed(), []);
+  let listing = installed();
+  assert.deepEqual(listing, []);
   const localCatalog = join(temporary, "local-catalog");
   cpSync(join(root, PUBLIC), join(localCatalog, "plugins/antiburn"), {
     recursive: true,
@@ -110,39 +111,46 @@ try {
     const identities = [release, dev];
     for (const id of identities) {
       run("plugin", "install", id, "--scope", scope, "--json");
-      assert.equal(record(id, scope)?.enabled, true);
+      listing = installed();
+      assert.equal(record(listing, id, scope)?.enabled, true);
     }
     for (const id of identities) {
       const other = identities.find((candidate) => candidate !== id);
       const retained = join(profile, "plugins/data", id, `${scope}.json`);
       const fixtureData = { fixture: scope, identity: id };
-      const version = record(id, scope).version;
+      const version = record(listing, id, scope).version;
       mkdirSync(dirname(retained), { recursive: true });
       writeFileSync(retained, JSON.stringify(fixtureData));
       run("plugin", "disable", id, "--scope", scope);
-      assert.equal(record(id, scope)?.enabled, false);
-      assert.equal(record(other, scope)?.enabled, true);
+      listing = installed();
+      assert.equal(record(listing, id, scope)?.enabled, false);
+      assert.equal(record(listing, other, scope)?.enabled, true);
       run("plugin", "enable", id, "--scope", scope);
-      assert.equal(record(id, scope)?.enabled, true);
+      listing = installed();
+      assert.equal(record(listing, id, scope)?.enabled, true);
       run("plugin", "update", id, "--scope", scope);
-      assert.equal(record(id, scope)?.version, version);
-      assert.equal(record(other, scope)?.enabled, true);
+      listing = installed();
+      assert.equal(record(listing, id, scope)?.version, version);
+      assert.equal(record(listing, other, scope)?.enabled, true);
       run("plugin", "uninstall", id, "--scope", scope, "--keep-data");
-      assert.equal(record(id, scope), undefined);
-      assert.equal(record(other, scope)?.enabled, true);
+      listing = installed();
+      assert.equal(record(listing, id, scope), undefined);
+      assert.equal(record(listing, other, scope)?.enabled, true);
       assert.deepEqual(JSON.parse(readFileSync(retained)), fixtureData);
       run("plugin", "install", id, "--scope", scope, "--json");
-      assert.equal(record(id, scope)?.enabled, true);
-      assert.equal(record(id, scope)?.version, version);
-      assert.equal(record(other, scope)?.enabled, true);
+      listing = installed();
+      assert.equal(record(listing, id, scope)?.enabled, true);
+      assert.equal(record(listing, id, scope)?.version, version);
+      assert.equal(record(listing, other, scope)?.enabled, true);
       assert.deepEqual(JSON.parse(readFileSync(retained)), fixtureData);
     }
     for (const id of identities) {
       run("plugin", "uninstall", id, "--scope", scope, "--keep-data");
-      assert.equal(record(id, scope), undefined);
+      listing = installed();
+      assert.equal(record(listing, id, scope), undefined);
     }
   }
-  assert.deepEqual(installed(), []);
+  assert.deepEqual(listing, []);
   run("plugin", "marketplace", "remove", "antiburn");
   console.log(
     "Local lifecycle passed in user/project/local scopes: independent public/dev install, disable, enable, update, uninstall with retained data and reinstall.",
@@ -161,7 +169,7 @@ try {
   ]);
   run("plugin", "marketplace", "add", localCatalog);
   run("plugin", "install", release, "--scope", "user", "--json");
-  const initial = record(release);
+  const initial = record(installed(), release);
   assert.equal(initial.version, candidateVersion);
   assert.ok(initial.installPath.startsWith(join(profile, "plugins/cache/")));
   checkTree(initial.installPath, candidateFiles);
@@ -179,7 +187,7 @@ try {
   checkTree(initial.installPath, candidateFiles);
   run("plugin", "marketplace", "update", "antiburn");
   run("plugin", "update", release, "--scope", "user");
-  const updated = record(release);
+  const updated = record(installed(), release);
   assert.equal(updated.version, updateVersion);
   assert.equal(
     readFileSync(join(updated.installPath, "README.md"), "utf8"),
@@ -187,7 +195,7 @@ try {
   );
   run("plugin", "uninstall", release, "--scope", "user", "--keep-data");
   run("plugin", "install", release, "--scope", "user", "--json");
-  assert.equal(record(release).version, updateVersion);
+  assert.equal(record(installed(), release).version, updateVersion);
   run("plugin", "uninstall", release, "--scope", "user", "--keep-data");
   assert.deepEqual(installed(), []);
   console.log(

@@ -11,6 +11,21 @@ import { promotionCatalogPlugin } from "./scripts/promotionCatalog"
 /** Port the Tauri shell expects for the dev server (see `tauri.conf.json`). */
 const DEV_SERVER_PORT = 1420
 
+// Keep new suites in jsdom until they run without browser globals or React cleanup.
+const nodeTests = [
+  "tests/*.{test,spec}.ts",
+  "src/components/{activity/activityFeedGrouping,session/tokensCard}.test.ts",
+  "src/lib/{activityEntries,agent*,anchoredTrigger,appSearch.types,brandMarks}.test.ts",
+  "src/lib/{checkAvailability,cloud,externalStore,hud*,ledPeriod,popoverHeight}.test.ts",
+  "src/lib/{navigation/mainViews,promotions/PromotionSession,rendererHealth,scopedSweep}.test.ts",
+  "src/lib/{sessionIpc,settings*,smartCheckProviders,tauriEvents,tokenMap,usageBars,viewTransition}.test.ts",
+  "src/lib/presentation/!(checkReport|checkRows|sessionDiscussionPrompt).test.ts",
+  "src/onboarding/folderSyncDraft.test.ts",
+  "src/views/main-window/{overview/agentsProgress,WindowChromeSession}.test.ts",
+  "src/views/main-window/quota/{quotaLayout,quotaPaths,quotaSeries}.test.ts",
+  "src/views/settings/ProviderSettingsSession.test.ts",
+]
+
 export default defineConfig(async ({ command, mode }) => {
   const developmentDirectory =
     mode === "test"
@@ -85,12 +100,28 @@ export default defineConfig(async ({ command, mode }) => {
     },
 
     test: {
-      environment: "jsdom",
       // The label helpers format wall-clock times. Keep their output equal on all CI hosts.
       env: { TZ: "UTC" },
-      setupFiles: ["./src/test/setup.ts"],
-      include: ["src/**/*.{test,spec}.{ts,tsx}", "tests/**/*.{test,spec}.ts"],
-      exclude: ["tests/visual/**"],
+      projects: [
+        {
+          extends: true,
+          test: {
+            name: "node",
+            environment: "node",
+            include: nodeTests,
+          },
+        },
+        {
+          extends: true,
+          test: {
+            name: "dom",
+            environment: "jsdom",
+            setupFiles: ["./src/test/setup.ts"],
+            include: ["src/**/*.{test,spec}.{ts,tsx}", "tests/**/*.{test,spec}.ts"],
+            exclude: ["tests/visual/**", ...nodeTests],
+          },
+        },
+      ],
     },
   }
 })

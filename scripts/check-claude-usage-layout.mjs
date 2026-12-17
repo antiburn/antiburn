@@ -43,6 +43,11 @@ try {
   for (const variant of ['inline', 'current']) {
     for (const cell of [6, 8, 8.85, 10, 12]) {
       for (const columns of [24, 40, 59, 60, 61, 80, 120]) {
+        const width = columns * cell
+        const inline = columns >= 60
+        await page.setContent(
+          `<style>*{box-sizing:border-box}body{margin:0}.row{display:flex;align-items:center;width:${width}px}.meters{display:flex;flex-direction:${inline ? 'row' : 'column'};gap:${inline ? 3 * cell : 1}px;flex:1 1 0;min-width:0}.slot{display:flex;flex:1 1 0;min-width:0;width:${inline ? '0' : '100%'}}iframe{border:0;display:block;max-width:100%;height:${variant === 'inline' ? 18 : 33.75}px}</style><div class="row"><div style="flex:none;width:${(PRESENTATION.brandInset / 8) * cell}px"></div><div style="flex:none;width:${((PRESENTATION.markSlotSize + PRESENTATION.brandGap) / 8) * cell}px"></div><div class="meters"><div class="slot"><iframe width="${RESPONSIVE_FRAME_WIDTH}"></iframe></div><div class="slot"><iframe width="${RESPONSIVE_FRAME_WIDTH}"></iframe></div></div><div style="flex:none;width:${(PRESENTATION.brandInset / 8) * cell}px"></div></div>`,
+        )
         for (const percent of [null, 0, 1, 2.5, 27, 55, 99.5, 100, 105]) {
           const window = {
             kind: 'five_hour',
@@ -52,23 +57,21 @@ try {
           }
           const svg = responsiveMeterSvg(window, now, { layout: variant })
           assert.ok(svg.length < 131072)
-          const width = columns * cell
-          const inline = columns >= 60
-          await page.setContent(
-            `<style>*{box-sizing:border-box}body{margin:0}.row{display:flex;align-items:center;width:${width}px}.meters{display:flex;flex-direction:${inline ? 'row' : 'column'};gap:${inline ? 3 * cell : 1}px;flex:1 1 0;min-width:0}.slot{display:flex;flex:1 1 0;min-width:0;width:${inline ? '0' : '100%'}}iframe{border:0;display:block;max-width:100%;height:${variant === 'inline' ? 18 : 33.75}px}</style><div class="row"><div style="flex:none;width:${(PRESENTATION.brandInset / 8) * cell}px"></div><div style="flex:none;width:${((PRESENTATION.markSlotSize + PRESENTATION.brandGap) / 8) * cell}px"></div><div class="meters"><div class="slot"><iframe width="${RESPONSIVE_FRAME_WIDTH}"></iframe></div><div class="slot"><iframe width="${RESPONSIVE_FRAME_WIDTH}"></iframe></div></div><div style="flex:none;width:${(PRESENTATION.brandInset / 8) * cell}px"></div></div>`,
-          )
-          await page.locator('iframe').evaluateAll((frames, source) => {
-            for (const frame of frames) frame.srcdoc = `<style>html,body{margin:0}</style>${source}`
-          }, svg)
-          for (const frame of page.frames().slice(1)) {
-            await frame.waitForSelector('.percent')
-            const geometry = await frame.evaluate(() => {
-              const svg = document.querySelector('svg')
-              const percent = document.querySelector('.percent')
-              const track = document.querySelector('.track-width')
-              const fill = document.querySelector('.fill-width')
+          const measurements = await page.evaluate((source) => {
+            return Array.from(document.querySelectorAll('.slot'), (slot) => {
+              const frame = slot.querySelector('iframe')
+              const doc = frame.contentDocument
+              doc.body.style.margin = '0'
+              doc.body.innerHTML = source
+              const svg = doc.querySelector('svg')
+              const percent = doc.querySelector('.percent')
+              const track = doc.querySelector('.track-width')
+              const fill = doc.querySelector('.fill-width')
+              const { right, y } = slot.getBoundingClientRect()
               return {
-                width: innerWidth,
+                right,
+                y,
+                width: frame.contentWindow.innerWidth,
                 scale: svg.getScreenCTM().a,
                 percentX: percent.getCTM().e,
                 percentRight: percent.getBoundingClientRect().right,
@@ -76,6 +79,9 @@ try {
                 fill: parseFloat(getComputedStyle(fill).width),
               }
             })
+          }, svg)
+          assert.equal(measurements.length, 2)
+          for (const geometry of measurements) {
             const expected = meterGeometry(window, geometry.width, now, variant)
             assert.equal(geometry.scale, 1, 'Glyphs and dots must retain their pixel size')
             assert.ok(geometry.percentRight <= geometry.width + 0.02, 'Percentage must fit the visible frame')
@@ -93,17 +99,11 @@ try {
               )
             }
           }
-          const bounds = await page.locator('.slot').evaluateAll((slots) =>
-            slots.map((slot) => {
-              const r = slot.getBoundingClientRect()
-              return { x: r.x, right: r.right, y: r.y }
-            }),
-          )
           assert.ok(
-            Math.abs(width - bounds[1].right - (PRESENTATION.brandInset / 8) * cell) < 0.02,
+            Math.abs(width - measurements[1].right - (PRESENTATION.brandInset / 8) * cell) < 0.02,
             'No trailing cell-to-pixel gap',
           )
-          assert.equal(bounds[0].y === bounds[1].y, inline)
+          assert.equal(measurements[0].y === measurements[1].y, inline)
           cases++
         }
       }

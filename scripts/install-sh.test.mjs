@@ -21,14 +21,14 @@ function executable(path, contents) {
   chmodSync(path, 0o755);
 }
 
-function linkCommands(bin, commands) {
-  for (const command of commands) {
-    const path = execFileSync("sh", ["-c", `command -v ${command}`], {
+const installerCommands = ["awk", "chmod", "id", "ln", "mkdir", "mktemp", "mv", "rm"].map(
+  (name) => ({
+    name,
+    path: execFileSync("sh", ["-c", `command -v ${name}`], {
       encoding: "utf8",
-    }).trim();
-    symlinkSync(path, join(bin, command));
-  }
-}
+    }).trim(),
+  }),
+);
 
 function harness({
   os = "Linux",
@@ -46,7 +46,9 @@ function harness({
   const log = join(directory, "commands.log");
   mkdirSync(bin);
   mkdirSync(home);
-  linkCommands(bin, ["awk", "chmod", "id", "ln", "mkdir", "mktemp", "mv", "rm"]);
+  for (const { name, path } of installerCommands) {
+    symlinkSync(path, join(bin, name));
+  }
 
   executable(
     join(bin, "uname"),
