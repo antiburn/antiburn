@@ -226,6 +226,7 @@ struct FakeTransport {
     returned_session: Mutex<Option<Session>>,
     returned_workspaces: Mutex<Option<Vec<Workspace>>>,
     workspace_failure: Mutex<Option<Failure>>,
+    workspace_401_calls: Vec<usize>,
     revocations: AtomicU64,
     revoked: Mutex<Vec<String>>,
     token_grant: Mutex<Option<String>>,
@@ -314,10 +315,14 @@ impl Transport for Arc<FakeTransport> {
         Ok(())
     }
     fn workspaces(&self, _: &Config, bearer: &str) -> Result<Vec<EligibleWorkspace>, Failure> {
-        self.workspace_bearers
-            .lock()
-            .unwrap()
-            .push(bearer.to_owned());
+        let call = {
+            let mut bearers = self.workspace_bearers.lock().unwrap();
+            bearers.push(bearer.to_owned());
+            bearers.len()
+        };
+        if self.workspace_401_calls.contains(&call) {
+            return Err(Failure::ReauthRequired);
+        }
         let failure = *self.workspace_failure.lock().unwrap();
         if let Some(action) = &self.on_workspaces {
             action();
@@ -429,7 +434,7 @@ fn superseded_workspace_read_keeps_the_account_connected() {
 }
 
 #[test]
-fn cloud_workspace_unauthorized_closes_cached_access_without_revoking_the_grant() {
+fn cloud_workspace_failures_keep_the_grant_and_back_off_only_temporary_errors() {
     let mut fixture = Fixture::new();
     fixture.sign_in();
     let original = fixture.vault.read().unwrap().unwrap();
@@ -437,7 +442,7 @@ fn cloud_workspace_unauthorized_closes_cached_access_without_revoking_the_grant(
         account_id: session().user.id,
         destination_id: session().workspace.id,
     };
-    for failure in [Failure::Offline, Failure::Rejected, Failure::ReauthRequired] {
+    for failure in [Failure::Rejected, Failure::Offline] {
         *fixture.transport.workspace_failure.lock().unwrap() = Some(failure);
         assert_eq!(
             fixture
@@ -446,10 +451,9 @@ fn cloud_workspace_unauthorized_closes_cached_access_without_revoking_the_grant(
                 .unwrap_err(),
             failure
         );
-        let unauthorized = failure == Failure::ReauthRequired;
-        assert_eq!(fixture.engine.session().is_none(), unauthorized);
+        assert!(fixture.engine.session().is_some());
         assert!(fixture.engine.status == AuthStatus::SignedIn);
-        assert_eq!(fixture.engine.reconnecting(), unauthorized);
+        assert!(!fixture.engine.reconnecting());
     }
     assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 1);
     assert_eq!(
@@ -459,11 +463,18 @@ fn cloud_workspace_unauthorized_closes_cached_access_without_revoking_the_grant(
     assert!(fixture.transport.revoked.lock().unwrap().is_empty());
 
     *fixture.transport.workspace_failure.lock().unwrap() = None;
+    assert_eq!(
+        fixture
+            .engine
+            .eligible_workspaces(&binding, &|| true, &|| true),
+        Err(Failure::Offline)
+    );
+    fixture.engine = fixture.engine.with_clock(|| 101);
     fixture
         .engine
         .eligible_workspaces(&binding, &|| true, &|| true)
         .unwrap();
-    assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 2);
+    assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 1);
     let active = fixture.engine.session().unwrap();
     assert_eq!(active.grant_id, session().grant_id);
     assert_eq!(active.scope, session().scope);
@@ -1919,11 +1930,10 @@ fn cloud_keyring_read_and_write_failures_are_fail_closed() {
     let mut fixture = Fixture::new();
     fixture.sign_in();
     fixture.vault.fail_read.store(true, Ordering::Release);
-    assert_eq!(
-        fixture.engine.refresh(200, || true),
-        Err(Failure::CredentialFailed)
-    );
+    assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
     assert!(fixture.engine.session().is_none());
+    assert!(fixture.engine.session_receipt_principal().is_some());
+    assert!(fixture.engine.reconnecting());
     fixture.vault.fail_read.store(false, Ordering::Release);
     fixture.restart();
     fixture.engine.refresh(201, || true).unwrap();

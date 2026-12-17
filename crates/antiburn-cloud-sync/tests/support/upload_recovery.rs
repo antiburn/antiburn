@@ -522,9 +522,11 @@ async fn unchanged_integrity_checks_back_off_without_losing_confirmed_bytes() {
     }
     assert!(elapsed >= 600_000);
     let pending_probes = server.state.lock().unwrap().status_reads.len() - initial_probes;
-    assert_eq!(
-        pending_probes, 8,
-        "status probes after the initial poll across ten minutes"
+    // The first eight waits total at most 510 seconds. With half-delay
+    // jitter, eleven waits take at least 705 seconds.
+    assert!(
+        (8..=10).contains(&pending_probes),
+        "{pending_probes} status probes after the initial poll across ten minutes"
     );
     server.accept_integrity("finalize");
     advance_retry(&queue, true).await;

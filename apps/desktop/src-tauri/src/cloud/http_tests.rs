@@ -51,6 +51,14 @@ fn server_listener() -> (Config, TcpListener) {
 }
 
 pub(super) fn serve_one(listener: &TcpListener, reply: Option<(u16, String)>) -> Request {
+    serve_with_headers(listener, reply, "")
+}
+
+fn serve_with_headers(
+    listener: &TcpListener,
+    reply: Option<(u16, String)>,
+    extra: &str,
+) -> Request {
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut stream = loop {
@@ -93,7 +101,7 @@ pub(super) fn serve_one(listener: &TcpListener, reply: Option<(u16, String)>) ->
     if let Some((status, body)) = reply {
         write!(
                 stream,
-                "HTTP/1.1 {status} Synthetic\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} Synthetic\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
             .unwrap();
@@ -102,6 +110,43 @@ pub(super) fn serve_one(listener: &TcpListener, reply: Option<(u16, String)>) ->
         line,
         headers,
         body: request_body,
+    }
+}
+
+#[test]
+fn retry_after_does_not_turn_a_dispatched_exchange_into_a_pre_send_failure() {
+    for status in [408, 429, 503] {
+        let (config, listener) = server_listener();
+        let worker = std::thread::spawn(move || {
+            serve_with_headers(
+                &listener,
+                Some((status, "{}".to_owned())),
+                if status == 429 {
+                    "Date: Wed, 21 Oct 2015 07:28:00 GMT\r\nRetry-After: Wed, 21 Oct 2015 07:38:00 GMT\r\n"
+                } else {
+                    "Retry-After: 600\r\n"
+                },
+            )
+        });
+        let failure = HttpTransport
+            .exchange(
+                &config,
+                &TokenRequest::RefreshToken {
+                    refresh_token: "synthetic-refresh",
+                },
+            )
+            .err();
+        assert_eq!(
+            failure,
+            Some(Failure::Temporary {
+                status,
+                retry_after: Some(600)
+            })
+        );
+        assert_eq!(
+            worker.join().unwrap().line,
+            "POST /v1/devices/token HTTP/1.1"
+        );
     }
 }
 
@@ -302,7 +347,13 @@ fn cloud_http_workspace_list_uses_only_the_current_bearer() {
         (401, Failure::ReauthRequired),
         (403, Failure::Rejected),
         (404, Failure::Unavailable),
-        (503, Failure::Offline),
+        (
+            503,
+            Failure::Temporary {
+                status: 503,
+                retry_after: None,
+            },
+        ),
     ] {
         let (config, worker) = server(status, "{}");
         assert_eq!(
