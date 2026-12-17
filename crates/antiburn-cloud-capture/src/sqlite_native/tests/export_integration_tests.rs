@@ -131,17 +131,24 @@ fn final_chunk_has_no_padding_or_empty_successor() {
     }
 }
 
+/// OpenCode records ordinary drive paths even when the approved path is verbatim.
+fn record_project(db: &Connection, project: &std::path::Path) {
+    #[cfg(windows)]
+    let project = crate::windows::normalized_drive_path(project).unwrap();
+    db.execute(
+        "UPDATE session_v2 SET directory=?1",
+        [project.to_str().unwrap()],
+    )
+    .unwrap();
+}
+
 #[test]
 fn inline_events_and_media_reconstruct_in_both_orders() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().canonicalize().unwrap();
     let path = project.join("opencode.db");
     let db = fixture(&path);
-    db.execute(
-        "UPDATE session_v2 SET directory=?1",
-        [project.to_str().unwrap()],
-    )
-    .unwrap();
+    record_project(&db, &project);
     append(&db, 0, 2, 0);
     db.execute_batch(
         "INSERT INTO event VALUES('e1','ses_test',1,'session.created.1','{}');
@@ -297,11 +304,7 @@ fn full_size_revision_cost() {
     let mut db = fixture(&path);
     // A stable admitted directory keeps the exported digest comparable across runs.
     let project = std::env::current_dir().unwrap().canonicalize().unwrap();
-    db.execute(
-        "UPDATE session_v2 SET directory=?1",
-        [project.to_str().unwrap()],
-    )
-    .unwrap();
+    record_project(&db, &project);
     let selection = crate::ProjectSelection::new(vec![project]).unwrap();
     let limits = Limits::default();
     let mut previous = [Vec::<Chunk>::new(), Vec::new()];
