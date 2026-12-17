@@ -363,10 +363,12 @@ export function cloudUploadMessage(
     ? "syncing"
     : complete
       ? "up to date"
-      : status.coverageGaps.length > 0 && !status.discovering
-        ? "check complete"
-        : status.lastCheckedAt !== null
-          ? "more sessions to check"
-          : "ready to check for sessions"
+      : status.coverageGaps.includes("SourceAccess")
+        ? "will check again"
+        : status.coverageGaps.length > 0 && !status.discovering
+          ? "check complete"
+          : status.lastCheckedAt !== null
+            ? "more sessions to check"
+            : "ready to check for sessions"
   return message(phase, phase, uploaded)
 }

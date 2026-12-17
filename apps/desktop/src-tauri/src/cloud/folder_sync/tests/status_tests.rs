@@ -85,6 +85,18 @@ fn a_manual_check_needs_idle_worker_and_keeps_its_own_result() {
 }
 
 #[test]
+fn refused_pass_cannot_fail_a_new_request_after_resume() {
+    let scope = scope();
+    let mut checks = Checks::default();
+    checks.request(scope.clone(), false).unwrap();
+    let before_pause = checks.pending().unwrap();
+    checks.pause_changed(&scope);
+    let id = checks.request(scope.clone(), false).unwrap();
+    assert!(!checks.fail_pending(&before_pause));
+    assert_eq!(checks.start(scope, false), Some(id));
+}
+
+#[test]
 fn pausing_cancels_the_queued_request_but_keeps_active_delivery() {
     let scope = scope();
     let mut checks = Checks::default();
