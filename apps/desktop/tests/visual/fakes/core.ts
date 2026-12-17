@@ -37,6 +37,7 @@ const promotionHistoryKey = "antiburn.fixture.native-promotion-history"
 const retiredPromotionsKey = "antiburn.fixture.retired-promotions"
 
 const now = "2026-09-15T00:00:00.000Z"
+let syncRequest = 0
 
 function fixtureState(): FixtureState {
   const value = new URLSearchParams(window.location.search).get("state")
@@ -563,30 +564,50 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
         workspaceCount: 2,
       } satisfies CloudFolderSyncSnapshot
     }
-    case "cloud_folder_sync_status":
+    case "cloud_folder_sync_now":
+      syncRequest += 1
+      document.body.dataset.syncRequest = String(syncRequest)
+      return syncRequest
+    case "cloud_folder_sync_status": {
+      const skipped = new URLSearchParams(window.location.search).get("sync") === "skipped"
+      const result = {
+        coveragePending: false,
+        coverageGaps: ["IncompleteEvidence"],
+        sessionsLeft: 0,
+      } as const
       return {
-        sequence: 1,
+        sequence: 1 + syncRequest,
         savedRevision: 1,
         hasApprovals: true,
         paused: false,
         workerReady: true,
         deviceAccess: true,
-        coverageComplete: fixtureState() !== "long",
+        coverageComplete: !skipped && fixtureState() !== "long",
         coveragePending: false,
-        coverageGaps: [],
+        coverageGaps: skipped ? result.coverageGaps : [],
         discovering: false,
-        syncing: true,
+        syncing: !skipped,
         sessionsUploaded: 42,
         preparing: false,
         waitingForCloud: false,
-        uploading: 2,
+        uploading: skipped ? 0 : 2,
         lastCheckedAt: 200,
-        check: null,
-        sessionsLeft: fixtureState() === "long" ? 12_345 : 3,
-        measuredBytesLeft: 8_000_000,
-        bytesComplete: fixtureState() !== "long",
+        check: syncRequest
+          ? {
+              id: syncRequest,
+              phase: "finished",
+              acceptedAt: 198,
+              startedAt: 199,
+              finishedAt: 200,
+              result,
+            }
+          : null,
+        sessionsLeft: skipped ? 0 : fixtureState() === "long" ? 12_345 : 3,
+        measuredBytesLeft: skipped ? 0 : 8_000_000,
+        bytesComplete: !skipped && fixtureState() !== "long",
         onboardingComplete: true,
       } satisfies CloudFolderSyncStatus
+    }
     case "cloud_begin":
       return new URLSearchParams(window.location.search).get("onboardingCloud") === "enabled"
         ? { ...emptyCloudSnapshot, authEnabled: true, status: "waiting" }
