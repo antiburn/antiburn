@@ -304,14 +304,23 @@ async function assertPaceCaption(frame, tag) {
   return geometry
 }
 
-export async function checkStripPaceResize({
-  browser,
-  responsiveMeterSvg,
-  meterLayer,
-  usageLayout,
-  PRESENTATION,
-  auditDirectory,
-}) {
+/** Each theme and layout needs its own pointer. Keep both resize sequences in that context. */
+export async function checkStripPaceResize(options) {
+  const checks = []
+  for (const colorScheme of ['light', 'dark']) {
+    for (const layout of ['inline', 'current']) {
+      checks.push(checkStripLayout(options, colorScheme, layout))
+    }
+  }
+  const counts = await Promise.all(checks)
+  return counts.reduce((total, count) => total + count, 0)
+}
+
+async function checkStripLayout(
+  { browser, responsiveMeterSvg, meterLayer, usageLayout, PRESENTATION, auditDirectory },
+  colorScheme,
+  layout,
+) {
   const context = await browser.newContext({ viewport: { width: 1100, height: 150 }, deviceScaleFactor: 2 })
   const page = await context.newPage()
   const now = Date.parse('2026-01-01T00:00:00Z')
@@ -321,133 +330,125 @@ export async function checkStripPaceResize({
   ]
   let cases = 0
   try {
-    for (const colorScheme of ['light', 'dark']) {
-      await page.emulateMedia({ colorScheme, reducedMotion: 'no-preference' })
-      for (const layout of ['inline', 'current']) {
-        for (const cell of [8, 8.85]) {
-          const height = layout === 'inline' ? 18 : 33.75
-          await page.setContent(
-            `<style>body{margin:0;background:${colorScheme === 'dark' ? '#212121' : '#f0efec'}}.band,.meters,.slot,.overlay{display:flex;align-items:center}.band{width:768px}.meters{flex:1;min-width:0}.slot{position:relative;flex:1;min-width:0;height:${height}px}.overlay{position:absolute;inset:0}img,iframe{display:block;border:0;max-width:100%;height:${height}px}</style><div class="band"><div style="flex:none;width:${((PRESENTATION.brandInset + PRESENTATION.markSlotSize + PRESENTATION.brandGap) * cell) / 8}px"></div><div class="meters">${readings.map(() => '<div class="slot"><img width="4096"><div class="overlay"><iframe width="4096"></iframe></div></div>').join('')}</div><div style="flex:none;width:${(PRESENTATION.brandInset * cell) / 8}px"></div></div>`,
+    await page.emulateMedia({ colorScheme, reducedMotion: 'no-preference' })
+    for (const cell of [8, 8.85]) {
+      const height = layout === 'inline' ? 18 : 33.75
+      await page.setContent(
+        `<style>body{margin:0;background:${colorScheme === 'dark' ? '#212121' : '#f0efec'}}.band,.meters,.slot,.overlay{display:flex;align-items:center}.band{width:768px}.meters{flex:1;min-width:0}.slot{position:relative;flex:1;min-width:0;height:${height}px}.overlay{position:absolute;inset:0}img,iframe{display:block;border:0;max-width:100%;height:${height}px}</style><div class="band"><div style="flex:none;width:${((PRESENTATION.brandInset + PRESENTATION.markSlotSize + PRESENTATION.brandGap) * cell) / 8}px"></div><div class="meters">${readings.map(() => '<div class="slot"><img width="4096"><div class="overlay"><iframe width="4096"></iframe></div></div>').join('')}</div><div style="flex:none;width:${(PRESENTATION.brandInset * cell) / 8}px"></div></div>`,
+      )
+      for (const [index, reading] of readings.entries()) {
+        const source = responsiveMeterSvg(reading, now, { layout })
+        await page
+          .locator('img')
+          .nth(index)
+          .evaluate(
+            (image, source) => {
+              image.src = `data:image/svg+xml,${encodeURIComponent(source)}`
+              return image.decode()
+            },
+            meterLayer(source, 'base'),
           )
-          for (const [index, reading] of readings.entries()) {
-            const source = responsiveMeterSvg(reading, now, { layout })
-            await page
-              .locator('img')
-              .nth(index)
-              .evaluate(
-                (image, source) => {
-                  image.src = `data:image/svg+xml,${encodeURIComponent(source)}`
-                  return image.decode()
-                },
-                meterLayer(source, 'base'),
-              )
-            await page
-              .locator('iframe')
-              .nth(index)
-              .evaluate(
-                (frame, source) => {
-                  frame.srcdoc = `<style>html,body{margin:0}</style>${source}`
-                },
-                meterLayer(source, 'interaction'),
-              )
-          }
-          const frames = page.frames().slice(1)
-          for (const frame of frames) await frame.waitForSelector('.pace')
-          const identities = await Promise.all(
-            frames.map((frame) =>
-              frame.evaluate(() => {
-                window.resizeIdentity = Math.random()
-                return window.resizeIdentity
-              }),
-            ),
+        await page
+          .locator('iframe')
+          .nth(index)
+          .evaluate(
+            (frame, source) => {
+              frame.srcdoc = `<style>html,body{margin:0}</style>${source}`
+            },
+            meterLayer(source, 'interaction'),
           )
-          const breakpoint = 60 * cell
-          for (const width of [
-            768,
-            641,
-            640,
-            639,
-            breakpoint + 1,
-            breakpoint + 0.01,
-            breakpoint,
-            breakpoint - 0.01,
-            breakpoint - 1,
-            400,
-            340,
-            768,
-          ]) {
-            await page.mouse.move(1050, 130)
-            const scene = usageLayout((width * 8) / cell, layout)
-            await page.locator('.band').evaluate((band, width) => {
-              band.style.width = `${width}px`
-            }, width)
-            await page.locator('.meters').evaluate(
-              (meters, scene) => {
-                meters.style.flexDirection = scene.inline ? 'row' : 'column'
-                meters.style.alignItems = 'stretch'
-                meters.style.gap = `${scene.gap}px`
-              },
-              {
-                inline: scene.inline,
-                gap: scene.inline ? (PRESENTATION.inlineGap * cell) / 8 : (scene.stackedGap * cell) / 16,
-              },
-            )
-            const boxes = await page.locator('.slot').evaluateAll((slots) =>
-              slots.map((slot) => {
-                const box = slot.getBoundingClientRect()
-                return { x: box.x, y: box.y, width: box.width }
-              }),
-            )
-            assert.equal(
-              Math.abs(boxes[0].y - boxes[1].y) < 0.01,
-              scene.inline,
-              'The strip must cross its inline/stacked breakpoint',
-            )
-            for (const [index, frame] of frames.entries()) {
-              const overlay = page.locator('.overlay').nth(index)
-              await overlay.evaluate((node) => {
-                node.style.visibility = 'hidden'
-              })
-              const visible = await markerPixels(
-                page,
-                await page.screenshot(),
-                Math.floor(boxes[index].y * 2) + (layout === 'inline' ? 1 : 63),
-                { left: boxes[index].x, width: boxes[index].width },
-              )
-              await overlay.evaluate((node) => {
-                node.style.visibility = 'visible'
-              })
-              const geometry = await frame.locator('.marker').evaluate((node) => {
-                const box = node.getBoundingClientRect()
-                return { x: box.x, y: box.y + box.height / 2 }
-              })
-              assert.ok(
-                Math.abs(visible - geometry.x) <= 0.5,
-                `The strip base and hover marker must align after resize: ${JSON.stringify({ colorScheme, layout, cell, width, index, visible, geometry, box: boxes[index] })}`,
-              )
-              assert.equal(
-                await frame.evaluate(() => window.resizeIdentity),
-                identities[index],
-                'Breakpoint resize must preserve the interaction document',
-              )
-              await page.mouse.move(boxes[index].x + visible, boxes[index].y + geometry.y)
-              await frame.waitForFunction(
-                () => getComputedStyle(document.querySelector('.pace-detail')).opacity === '1',
-              )
-              assert.equal(await frame.locator('.pace').evaluate((node) => node.matches(':hover')), true)
-              await assertPaceCaption(frame, `strip/${colorScheme}/${layout}/${cell}/${width}/${index}`)
-              if (auditDirectory && [breakpoint - 0.01, breakpoint, breakpoint + 0.01, 340, 400].includes(width))
-                await page.locator('.band').screenshot({
-                  path: join(auditDirectory, `strip-${colorScheme}-${layout}-${cell}-${width}-${index}-pace.png`),
-                  scale: 'css',
-                })
-              await page.mouse.move(1050, 130)
-              await frame.waitForFunction(
-                () => getComputedStyle(document.querySelector('.pace-detail')).opacity === '0',
-              )
-              cases++
-            }
-          }
+      }
+      const frames = page.frames().slice(1)
+      for (const frame of frames) await frame.waitForSelector('.pace')
+      const identities = await Promise.all(
+        frames.map((frame) =>
+          frame.evaluate(() => {
+            window.resizeIdentity = Math.random()
+            return window.resizeIdentity
+          }),
+        ),
+      )
+      const breakpoint = 60 * cell
+      for (const width of [
+        768,
+        641,
+        640,
+        639,
+        breakpoint + 1,
+        breakpoint + 0.01,
+        breakpoint,
+        breakpoint - 0.01,
+        breakpoint - 1,
+        400,
+        340,
+        768,
+      ]) {
+        await page.mouse.move(1050, 130)
+        const scene = usageLayout((width * 8) / cell, layout)
+        await page.locator('.band').evaluate((band, width) => {
+          band.style.width = `${width}px`
+        }, width)
+        await page.locator('.meters').evaluate(
+          (meters, scene) => {
+            meters.style.flexDirection = scene.inline ? 'row' : 'column'
+            meters.style.alignItems = 'stretch'
+            meters.style.gap = `${scene.gap}px`
+          },
+          {
+            inline: scene.inline,
+            gap: scene.inline ? (PRESENTATION.inlineGap * cell) / 8 : (scene.stackedGap * cell) / 16,
+          },
+        )
+        const boxes = await page.locator('.slot').evaluateAll((slots) =>
+          slots.map((slot) => {
+            const box = slot.getBoundingClientRect()
+            return { x: box.x, y: box.y, width: box.width }
+          }),
+        )
+        assert.equal(
+          Math.abs(boxes[0].y - boxes[1].y) < 0.01,
+          scene.inline,
+          'The strip must cross its inline/stacked breakpoint',
+        )
+        for (const [index, frame] of frames.entries()) {
+          const overlay = page.locator('.overlay').nth(index)
+          await overlay.evaluate((node) => {
+            node.style.visibility = 'hidden'
+          })
+          const visible = await markerPixels(
+            page,
+            await page.screenshot(),
+            Math.floor(boxes[index].y * 2) + (layout === 'inline' ? 1 : 63),
+            { left: boxes[index].x, width: boxes[index].width },
+          )
+          await overlay.evaluate((node) => {
+            node.style.visibility = 'visible'
+          })
+          const geometry = await frame.locator('.marker').evaluate((node) => {
+            const box = node.getBoundingClientRect()
+            return { x: box.x, y: box.y + box.height / 2 }
+          })
+          assert.ok(
+            Math.abs(visible - geometry.x) <= 0.5,
+            `The strip base and hover marker must align after resize: ${JSON.stringify({ colorScheme, layout, cell, width, index, visible, geometry, box: boxes[index] })}`,
+          )
+          assert.equal(
+            await frame.evaluate(() => window.resizeIdentity),
+            identities[index],
+            'Breakpoint resize must preserve the interaction document',
+          )
+          await page.mouse.move(boxes[index].x + visible, boxes[index].y + geometry.y)
+          await frame.waitForFunction(() => getComputedStyle(document.querySelector('.pace-detail')).opacity === '1')
+          assert.equal(await frame.locator('.pace').evaluate((node) => node.matches(':hover')), true)
+          await assertPaceCaption(frame, `strip/${colorScheme}/${layout}/${cell}/${width}/${index}`)
+          if (auditDirectory && [breakpoint - 0.01, breakpoint, breakpoint + 0.01, 340, 400].includes(width))
+            await page.locator('.band').screenshot({
+              path: join(auditDirectory, `strip-${colorScheme}-${layout}-${cell}-${width}-${index}-pace.png`),
+              scale: 'css',
+            })
+          await page.mouse.move(1050, 130)
+          await frame.waitForFunction(() => getComputedStyle(document.querySelector('.pace-detail')).opacity === '0')
+          cases++
         }
       }
     }

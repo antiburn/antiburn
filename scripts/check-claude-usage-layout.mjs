@@ -320,10 +320,11 @@ try {
   console.log(
     `Passed ${await checkPaceCaptionAnchoring({ browser, responsiveMeterSvg, auditDirectory })} pace caption anchoring cases.`,
   )
-  console.log(
-    `Passed ${await checkStripPaceResize({ browser, responsiveMeterSvg, meterLayer, usageLayout, PRESENTATION, auditDirectory })} full-strip breakpoint hover cases.`,
-  )
-  const paired = await checkPairedUsageHover({ browser, responsiveMeterSvg, meterSvg, meterLayer, auditDirectory })
+  const [stripCases, paired] = await Promise.all([
+    checkStripPaceResize({ browser, responsiveMeterSvg, meterLayer, usageLayout, PRESENTATION, auditDirectory }),
+    checkPairedUsageHover({ browser, responsiveMeterSvg, meterSvg, meterLayer, auditDirectory }),
+  ])
+  console.log(`Passed ${stripCases} full-strip breakpoint hover cases.`)
   console.log(
     `Passed ${paired.cases} paired image/frame resize cases; old overlay offset ${paired.negativeOffset.toFixed(2)}px rejected.`,
   )
