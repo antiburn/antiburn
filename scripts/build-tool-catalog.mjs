@@ -19,7 +19,7 @@
 //   node scripts/build-tool-catalog.mjs <systemprompts-checkout> [--out <path>]
 //     [--versions claude=<v>,<v>;codex=<v>,<v>]
 //
-// `--out` defaults to crates/antiburn-local/target/tool_catalog.json.
+// `--out` defaults to target/tool_catalog.json at the repository root.
 // `--versions` restricts which version directories are read, so the same
 // script cuts the small fixture catalogue from the real checkout. See
 // crates/antiburn-local/tests/fixtures/README.md for the exact command used.
@@ -32,7 +32,7 @@ import { fileURLToPath } from 'node:url';
 import { parse as parseYaml } from 'yaml';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const DEFAULT_OUT = join(REPO_ROOT, 'crates/antiburn-local/target/tool_catalog.json');
+const DEFAULT_OUT = join(REPO_ROOT, 'target/tool_catalog.json');
 
 // antiburn/systemprompts' two agent directories, and the catalogue key each
 // one compacts to.

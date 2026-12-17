@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "antiburn-cli-runtime"
 version = "0.1.0"

@@ -233,30 +233,26 @@ function main() {
     ),
   );
   const rustReports = [
-    ["crates/antiburn-local"],
-    ["apps/desktop/src-tauri", "--features", "distribution analytics cloud"],
-    ["apps/cli", "--features", "cloud"],
-  ].map(([directory, ...features]) =>
     JSON.parse(
       run(
         "cargo",
         [
           "about",
           "generate",
-          ...features,
+          "--workspace",
+          "--features",
+          "antiburn/distribution antiburn/analytics antiburn/cloud antiburn-cli/cloud",
           "--config",
-          resolve(ROOT, "apps/desktop/src-tauri/about.toml"),
+          "apps/desktop/src-tauri/about.toml",
           "--frozen",
           "--fail",
           "--format",
           "json",
-          "--manifest-path",
-          "Cargo.toml",
         ],
-        resolve(ROOT, directory),
+        ROOT,
       ),
     ),
-  );
+  ];
   const current = readFileSync(NOTICES_PATH, "utf8");
   const frontend = frontendPackages(frontendInventory);
   const expected = replaceGeneratedSection(

@@ -154,9 +154,15 @@ fn configure_cli_payload(target: &str) {
         for path in [
             PACKAGER,
             "../../cli/Cargo.toml",
-            "../../cli/Cargo.lock",
+            "../../../Cargo.toml",
+            "../../../Cargo.lock",
             "../../cli/src",
+            "../../../crates/antiburn-local/Cargo.toml",
+            "../../../crates/antiburn-local/build.rs",
             "../../../crates/antiburn-local/src",
+            "../../../crates/antiburn-local/tests/fixtures/tool_catalog.json",
+            "../../../crates/antiburn-local/vendor/libsqlite3-sys",
+            "../../../crates/antiburn-checks-store/Cargo.toml",
             "../../../crates/antiburn-checks-store/src",
         ] {
             println!("cargo:rerun-if-changed={path}");

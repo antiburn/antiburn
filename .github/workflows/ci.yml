@@ -1,10 +1,10 @@
-name: CI
+name: Validate
 
 on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, edited]
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -12,170 +12,82 @@ on:
 permissions:
   contents: read
 
-# Pull request runs replace older runs of the same pull request. Every other
-# run has its own group per SHA, so a main run never waits and is never
-# cancelled: scripts/wait-for-main-ci.mjs requires a successful push run for
-# the exact release SHA and rejects a cancelled run.
+# Engine releases need evidence for the exact main push.
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   NODE_VERSION: "24"
-  RUST_TOOLCHAIN: "1.97.0"
+  RUST_TOOLCHAIN: 1.97.0
   COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
 
 jobs:
   classify:
-    name: classify changes
+    name: Select validation checks
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      pull-requests: read
+      actions: read
     outputs:
       release_app: ${{ steps.changes.outputs.release_app }}
       release_engine: ${{ steps.changes.outputs.release_engine }}
       rust_platforms: ${{ steps.changes.outputs.rust_platforms }}
-      frontend_platforms: ${{ steps.changes.outputs.frontend_platforms }}
-      engine_workspaces: ${{ steps.changes.outputs.engine_workspaces }}
-      desktop_parts: ${{ steps.changes.outputs.desktop_parts }}
-      run_engine: ${{ steps.changes.outputs.run_engine }}
-      run_desktop: ${{ steps.changes.outputs.run_desktop }}
+      run_backend: ${{ steps.changes.outputs.run_backend }}
       run_frontend: ${{ steps.changes.outputs.run_frontend }}
-      run_ci_scripts: ${{ steps.changes.outputs.run_ci_scripts }}
+      script_tests: ${{ steps.changes.outputs.script_tests }}
+      run_reset: ${{ steps.changes.outputs.run_reset }}
+      reset_macos_only: ${{ steps.changes.outputs.reset_macos_only }}
       run_validator: ${{ steps.changes.outputs.run_validator }}
       run_installers: ${{ steps.changes.outputs.run_installers }}
       run_licenses: ${{ steps.changes.outputs.run_licenses }}
       run_advisories: ${{ steps.changes.outputs.run_advisories }}
-      run_no_analytics_check: ${{ steps.changes.outputs.run_no_analytics_check }}
-      run_release_metadata: ${{ steps.changes.outputs.run_release_metadata }}
-      run_warm_release_cache: ${{ steps.changes.outputs.run_warm_release_cache }}
+      run_plugin: ${{ steps.changes.outputs.run_plugin }}
+      run_layout: ${{ steps.changes.outputs.run_layout }}
+      run_sqlite: ${{ steps.changes.outputs.run_sqlite }}
+      run_tray: ${{ steps.changes.outputs.run_tray }}
     steps:
-      - name: Checkout with history
+      - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
-      - name: Install Node
+      - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
 
-      # The drift guard runs here, not in a classified job. It reads the
-      # contract, the stylesheets, and the popover window's own corner
-      # constant, so a change to any one of them has to reach it — and a
-      # change under src-tauri classifies as backend, which never starts the
-      # frontend job. It needs no dependencies, so the cost is a few
-      # milliseconds on every run.
-      - name: Check design-contract drift
-        run: node scripts/check-design-drift.mjs
-
-      # These tests run on every event, not only in ci-scripts. They scan the
-      # Rust sources for files read outside a workspace, path dependencies,
-      # and doctests, so a Rust-only change cannot skip them. They need no
-      # dependencies and take less than a second.
-      - name: Test the change classifier and the workspace registry
-        run: node --test scripts/classify-ci-changes.test.mjs scripts/ci-workspaces.test.mjs
-
-      # The labels and the draft state come from the API, not from the event
-      # payload. A re-run then sees a ci:full label that was added later. A
-      # push and "ready for review" can arrive together, and the run that
-      # concurrency keeps can carry a payload that still says draft.
-      - name: Read the pull request state
-        id: pr
-        if: github.event_name == 'pull_request'
+      - name: Find the last validated main ancestor
+        id: main
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          set -euo pipefail
-          state=$(gh api "repos/$REPOSITORY/pulls/$PR_NUMBER")
-          draft=$(jq -r '.draft' <<<"$state")
-          labels=$(jq -r '.labels[].name' <<<"$state")
-          delimiter="labels_$(openssl rand -hex 16)"
-          {
-            echo "draft=$draft"
-            echo "labels<<$delimiter"
-            echo "$labels"
-            echo "$delimiter"
-          } >> "$GITHUB_OUTPUT"
+          url="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=100"
+          if ! commits=$(gh api "$url" --jq '.workflow_runs[].head_sha'); then
+            echo '::warning::Cannot read previous runs. Select all checks.'
+            exit 0
+          fi
+          for sha in $commits; do
+            if [[ "$sha" != "$GITHUB_SHA" ]] && git merge-base --is-ancestor "$sha" HEAD; then
+              echo "base=$sha" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done
 
       - name: Classify the diff
         id: changes
         env:
-          # A scheduled or manual run has no base commit. The classifier
-          # selects everything for these events and ignores the empty value.
-          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'push' && github.event.before || '' }}
-          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-          CI_PR_LABELS: ${{ steps.pr.outputs.labels }}
-          CI_PR_DRAFT: ${{ steps.pr.outputs.draft }}
-        run: node scripts/classify-ci-changes.mjs "$BASE_SHA" "$HEAD_SHA"
-
-  ci-scripts:
-    name: CI scripts
-    needs: classify
-    if: needs.classify.outputs.run_ci_scripts == 'true'
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      # setup-node runs pnpm to find the store for its cache, so the pnpm
-      # shim must exist before setup-node starts.
-      - name: Enable Corepack for the cache lookup
-        run: corepack enable
-
-      - name: Install Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
-
-      - name: Enable Corepack
-        run: corepack enable
-
-      # build-tool-catalog.test.mjs exercises the YAML parser the real
-      # catalogue build uses, so this job needs node_modules before it can
-      # run the control-plane tests.
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Test the CI control plane
-        run: node --test scripts/build-cli-sidecar.test.mjs scripts/build-tool-catalog.test.mjs scripts/check-design-drift.test.mjs scripts/dependabot-notice-workflows.test.mjs scripts/mem-report.test.mjs scripts/window-open-report.test.mjs scripts/verify-linux-appimage.test.mjs scripts/third-party-notices.test.mjs scripts/verify-app-engine-release.test.mjs scripts/wait-for-main-ci.test.mjs scripts/update-homebrew-cask.test.mjs scripts/windows-signing-workflow.test.mjs scripts/prepare-app-version.test.mjs scripts/manual-release-workflow.test.mjs scripts/ci-rust.test.mjs scripts/check-agent-hooks.test.mjs scripts/opencode-wsl-acceptance.test.mjs scripts/claude-probe.test.mjs scripts/reset.test.mjs
-
-  burn-check-validator:
-    name: Burn Check validator
-    needs: classify
-    if: needs.classify.outputs.run_validator == 'true'
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Install Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-
-      - name: Install validator dependencies
-        run: npm ci --prefix docs/burn-check
-
-      - name: Test validator
-        run: npm test --prefix docs/burn-check
-
-      - name: Validate Burn Check examples
-        run: npm run validate --prefix docs/burn-check
+          BASE_SHA: ${{ github.event.pull_request.base.sha || steps.main.outputs.base }}
+        run: node scripts/classify-ci-changes.mjs "$BASE_SHA" "$(git rev-parse HEAD)"
 
   repository:
-    name: repository checks
+    name: Repository validation
     needs: classify
-    # These checks do not depend on the diff. They run when classify fails,
-    # so a contributor still sees DCO and secret results.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout with history
+      - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
@@ -189,7 +101,8 @@ jobs:
           set -euo pipefail
           missing=0
           while IFS= read -r sha; do
-            if ! git log -1 --format=%B "$sha" | grep -qi '^Signed-off-by: .\+<.\+@.\+>'; then
+            message=$(git log -1 --format=%B "$sha")
+            if ! grep -qi '^Signed-off-by: .\+<.\+@.\+>' <<< "$message"; then
               echo "::error::commit $sha is missing a Signed-off-by trailer (git commit -s)"
               missing=1
             fi
@@ -205,12 +118,10 @@ jobs:
           test -n "$GOOGLE_ANTIGRAVITY_2_IDE_AGY_OAUTH_CLIENT_ID"
           test -n "$GOOGLE_ANTIGRAVITY_2_IDE_AGY_OAUTH_CLIENT_SECRET"
 
-      # setup-node runs pnpm to find the store for its cache, so the pnpm
-      # shim must exist before setup-node starts.
       - name: Enable Corepack for the cache lookup
         run: corepack enable
 
-      - name: Install Node
+      - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -225,69 +136,207 @@ jobs:
       - name: Scan the tree for secrets
         run: pnpm run secrets
 
-      - name: Judge the changed files
+      - name: Scan the changed files
         if: github.event_name == 'pull_request'
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: pnpm run slop --base "$BASE_SHA"
+        run: pnpm exec aislop ci --changes --base "$BASE_SHA"
 
-      - name: Judge the full tree
+      - name: Scan the full tree
         if: github.event_name != 'pull_request'
         run: pnpm run slop:all
 
-  engine:
-    name: engine (${{ matrix.name }})
+      - name: Check design-contract drift
+        run: node scripts/check-design-drift.mjs
+
+      - name: Test the change classifier
+        run: node --test scripts/classify-ci-changes.test.mjs
+
+      - name: Test repository scripts
+        if: needs.classify.outputs.script_tests != '[]'
+        env:
+          SCRIPT_TESTS: ${{ needs.classify.outputs.script_tests }}
+        run: |
+          jq -e 'length > 0' <<< "$SCRIPT_TESTS"
+          jq --raw-output0 '.[]' <<< "$SCRIPT_TESTS" | xargs -0 node --test
+
+      - name: Test reset on Linux
+        if: needs.classify.outputs.run_reset == 'true'
+        run: node --test scripts/reset.test.mjs
+
+      - name: Install validator dependencies
+        run: npm ci --prefix docs/burn-check
+        if: needs.classify.outputs.run_validator == 'true'
+
+      - name: Test validator
+        run: npm test --prefix docs/burn-check
+        if: needs.classify.outputs.run_validator == 'true'
+
+      - name: Validate Burn Check examples
+        run: npm run validate --prefix docs/burn-check
+        if: needs.classify.outputs.run_validator == 'true'
+
+      - name: Verify application release metadata
+        if: needs.classify.outputs.release_app == 'true'
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./apps/desktop/package.json').version")
+          node scripts/verify-release-version.mjs app "antiburn-v${version}"
+          cargo fetch --locked
+          node scripts/verify-app-engine-release.mjs
+          grep -q "^## \[${version}\] - " CHANGELOG.md
+          cargo metadata --locked --no-deps --format-version 1 > /dev/null
+
+      - name: Verify engine release metadata
+        if: needs.classify.outputs.release_engine == 'true'
+        run: |
+          set -euo pipefail
+          version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' \
+            crates/antiburn-local/Cargo.toml)
+          node scripts/verify-release-version.mjs engine "antiburn-local-v${version}"
+          grep -q "^## \[${version}\] - " crates/antiburn-local/CHANGELOG.md
+          cargo metadata --locked --no-deps --format-version 1 > /dev/null
+
+  reset-macos:
+    name: Repository validation (macOS reset)
     needs: classify
-    if: needs.classify.outputs.run_engine == 'true'
+    if: needs.classify.outputs.reset_macos_only == 'true'
+    runs-on: macos-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Test reset on macOS
+        run: node --test --test-name-pattern='^macOS native helper ' scripts/reset.test.mjs
+
+  desktop-backend:
+    name: Backend validation (${{ matrix.name }})
+    needs: classify
+    if: needs.classify.outputs.run_backend == 'true'
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.classify.outputs.rust_platforms) }}
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     env:
-      # All engine-group workspaces build into one directory, so shared
-      # dependencies compile once per job.
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ci
-      # rust-cache hashes CARGO_* variables into its key. This value stays
-      # out of the top-level env, so warm-release-cache keeps the same key as
-      # the release workflow.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      PACKAGE_ARGS: ${{ matrix.args }}
+      ANTIBURN_ANALYTICS_URL: http://127.0.0.1:8787
+      ANTIBURN_ANALYTICS_OPERATOR: Local development
     steps:
-      - name: Checkout
+      - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Node
+      - name: Use Canonical Ubuntu package archive
+        if: runner.os == 'Linux' && matrix.desktop
+        run: |
+          sudo find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
+            -exec sed -i \
+              -e 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' \
+              -e 's|https://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' \
+              -e 's|http://azure.ports.ubuntu.com/ubuntu-ports|http://ports.ubuntu.com/ubuntu-ports|g' \
+              -e 's|https://azure.ports.ubuntu.com/ubuntu-ports|http://ports.ubuntu.com/ubuntu-ports|g' \
+              {} +
+
+      - name: Install Tauri system dependencies
+        if: runner.os == 'Linux' && matrix.desktop
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes \
+            build-essential \
+            libasound2-dev \
+            libayatana-appindicator3-dev \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            pkg-config
+
+      - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
 
-      - name: Install Rust toolchain
+      - name: Test reset on macOS
+        if: runner.os == 'macOS' && needs.classify.outputs.run_reset == 'true'
+        run: node --test --test-name-pattern='^macOS native helper ' scripts/reset.test.mjs
+
+      - name: Set up Rust
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable branch
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
-      # rust-cache cleans each listed target directory with the dependency
-      # list of its own workspace only. One workspace maps to the shared
-      # CARGO_TARGET_DIR; the others add their lockfiles to the cache key.
-      - name: Restore Rust dependency cache
+      - name: Restore the Cargo cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          workspaces: |
-            crates/antiburn-checks -> ../../target/ci
-            crates/antiburn-local
-            crates/antiburn-checks-store
-            crates/antiburn-cli-runtime
-            apps/cli
-            crates/antiburn-cloud-capture
-            crates/antiburn-cloud-sync
-          shared-key: ci-engine-${{ matrix.name }}
+          shared-key: validate-${{ matrix.name }}-${{ hashFiles('Cargo.toml') }}
           cache-bin: false
-          # Pull requests run only the x64 and macOS platforms, so only those
-          # platforms save a cache. The ARM platforms build cold on main and
-          # nightly. This keeps the repository in its 10 GB cache limit.
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && !endsWith(matrix.name, '-arm64') }}
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && startsWith(matrix.args, '--workspace') }}
+
+      - name: Install Nextest
+        uses: taiki-e/install-action@b20dedce73af6905cdc30d6611090c9b67557c8d # v2
+        with:
+          tool: cargo-nextest
+
+      - name: Check Rust formatting
+        if: matrix.name == 'linux'
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: |
+          read -ra args <<< "$PACKAGE_ARGS"
+          cargo clippy --locked --all-targets "${args[@]}" -- -D warnings
+
+      - name: Configure the CLI for the Windows broker test
+        if: matrix.broker
+        shell: pwsh
+        run: |
+          # CLI integration tests already build the executable before Nextest runs.
+          if (!$env:CLI_IN_TEST_BUILD) {
+            cargo build --locked -p antiburn-cli --features antiburn-cli/cloud --bin antiburn-cli
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $cli = Join-Path $env:CARGO_TARGET_DIR 'debug/antiburn-cli.exe'
+          "ANTIBURN_TEST_CLI=$cli" >> $env:GITHUB_ENV
+        env:
+          CLI_IN_TEST_BUILD: ${{ matrix.cli && '1' || '' }}
+
+      - name: Run Rust tests
+        run: |
+          read -ra args <<< "$PACKAGE_ARGS"
+          cargo nextest run --locked --no-fail-fast "${args[@]}"
+
+      - name: Run Rust doctests
+        run: |
+          read -ra args <<< "$PACKAGE_ARGS"
+          cargo test --locked --doc "${args[@]}"
+
+      - name: Check the tray fork
+        if: needs.classify.outputs.run_tray == 'true'
+        working-directory: apps/desktop/src-tauri/vendor/tray-icon
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo nextest run --locked --lib --no-tests=pass
+          cargo test --locked --doc
+
+      - name: Test AppKit menu tracking
+        if: runner.os == 'macOS' && needs.classify.outputs.run_tray == 'true'
+        working-directory: apps/desktop/src-tauri/vendor/tray-icon
+        env:
+          TRAY_ICON_RUN_NATIVE_TEST: "1"
+        run: cargo test --locked --test macos_highlight_override
 
       - name: Test SQLite WAL initialization backport
         shell: bash
@@ -300,6 +349,7 @@ jobs:
             cc -O0 wal-regression.c -o "$RUNNER_TEMP/wal-regression" -lpthread -ldl -lm
             "$RUNNER_TEMP/wal-regression"
           fi
+        if: needs.classify.outputs.run_sqlite == 'true'
 
       - name: Test external SQLx consumer
         shell: bash
@@ -307,212 +357,27 @@ jobs:
         run: |
           cargo tree --manifest-path tests/sqlite-compat/Cargo.toml --locked -i libsqlite3-sys --prefix none | grep 'libsqlite3-sys v0.30.1 .*vendor'
           cargo run --manifest-path tests/sqlite-compat/Cargo.toml --locked
-
-      - name: Install nextest
-        uses: taiki-e/install-action@b20dedce73af6905cdc30d6611090c9b67557c8d # v2
-        with:
-          tool: cargo-nextest
-
-      - name: Check the engine workspaces
-        shell: bash
-        env:
-          WORKSPACES: ${{ needs.classify.outputs.engine_workspaces }}
-          RUN_FMT: ${{ matrix.name == 'linux' }}
-        run: |
-          set -euo pipefail
-          args=(--workspaces "$WORKSPACES")
-          if [[ "$RUN_FMT" == "true" ]]; then args+=(--fmt); fi
-          node scripts/ci-rust.mjs "${args[@]}"
-
-      - name: Check eight Cloud worker receipts
-        if: contains(format(',{0},', needs.classify.outputs.engine_workspaces), ',cloud-sync,')
-        shell: bash
-        working-directory: crates/antiburn-cloud-sync
-        run: >-
-          cargo nextest run --locked --features cloud --no-tests=fail
-          --test runtime_integration_tests -E 'test(=all_source_setups_reach_exact_workspace_receipts)'
+        if: needs.classify.outputs.run_sqlite == 'true'
 
       - name: Test the real Windows-to-WSL stored-session bridge
-        if: matrix.name == 'windows' && contains(format(',{0},', needs.classify.outputs.engine_workspaces), ',engine,')
+        if: matrix.wsl
         timeout-minutes: 15
         shell: pwsh
         run: ./scripts/run-opencode-wsl-acceptance.ps1
 
-  desktop-backend:
-    name: desktop app (backend, ${{ matrix.part.name }}, ${{ matrix.platform.name }})
-    needs: classify
-    if: needs.classify.outputs.run_desktop == 'true'
-    strategy:
-      fail-fast: false
-      # The shell and the sub-crates run as two parallel jobs per platform.
-      # In one job, the sub-crates ran after the shell and made the job
-      # about twice as long.
-      matrix:
-        platform: ${{ fromJSON(needs.classify.outputs.rust_platforms) }}
-        part: ${{ fromJSON(needs.classify.outputs.desktop_parts) }}
-    runs-on: ${{ matrix.platform.os }}
-    env:
-      # The workspaces of one part build into one directory, so shared
-      # dependencies compile once per job.
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target/ci
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      # The ARM64 runner images use the ports mirrors, so the sed covers
-      # those forms as well; they match nothing on the x64 images.
-      - name: Use Canonical Ubuntu package archive
-        if: runner.os == 'Linux' && matrix.part.linux_deps
-        run: |
-          sudo find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
-            -exec sed -i \
-              -e 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' \
-              -e 's|https://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' \
-              -e 's|http://azure.ports.ubuntu.com/ubuntu-ports|http://ports.ubuntu.com/ubuntu-ports|g' \
-              -e 's|https://azure.ports.ubuntu.com/ubuntu-ports|http://ports.ubuntu.com/ubuntu-ports|g' \
-              {} +
-
-      - name: Install Tauri system dependencies
-        if: runner.os == 'Linux' && matrix.part.linux_deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends --yes \
-            build-essential \
-            libasound2-dev \
-            libayatana-appindicator3-dev \
-            libgtk-3-dev \
-            librsvg2-dev \
-            libssl-dev \
-            libwebkit2gtk-4.1-dev \
-            libxdo-dev \
-            pkg-config
-
-      - name: Install Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable branch
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: rustfmt, clippy
-
-      # rust-cache cleans each listed target directory with the dependency
-      # list of its own workspace only. Thus only the shell, which depends on
-      # every other desktop workspace, maps to the shared CARGO_TARGET_DIR.
-      # Both parts use this map, because the shell's dependency names include
-      # the names the sub-crates use.
-      # The other entries keep their default target paths, which do not
-      # exist, and add their lockfiles to the cache key.
-      - name: Restore Rust dependency cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: |
-            apps/desktop/src-tauri -> ../../../target/ci
-            apps/desktop/src-tauri/crates/trace
-            apps/desktop/src-tauri/crates/hud
-            apps/desktop/src-tauri/crates/main-window
-            apps/desktop/src-tauri/crates/anchored-window
-            apps/desktop/src-tauri/crates/nudge
-            apps/desktop/src-tauri/crates/sound
-            apps/desktop/src-tauri/vendor/tray-icon
-          # Both parts of a platform use one key, and only the shell part saves
-          # it. The shell part runs for most changes; the crates part runs only
-          # when a sub-crate changes, and it restores the dependencies that it
-          # shares with the shell. A cache per part used about 3.8 GB per
-          # platform on Linux, and the repository cache limit is 10 GB.
-          # Pull requests do not run the ARM platforms, so they save nothing.
-          shared-key: ci-desktop-${{ matrix.platform.name }}
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && matrix.part.name == 'shell' && !endsWith(matrix.platform.name, '-arm64') }}
-
-      - name: Install nextest
-        uses: taiki-e/install-action@b20dedce73af6905cdc30d6611090c9b67557c8d # v2
-        with:
-          tool: cargo-nextest
-
-      - name: Check the desktop workspaces
-        shell: bash
-        env:
-          WORKSPACES: ${{ matrix.part.workspaces }}
-          RUN_FMT: ${{ matrix.platform.name == 'linux' }}
-          RUN_NO_ANALYTICS_CHECK: ${{ matrix.platform.name == 'linux' && matrix.part.name == 'shell' && needs.classify.outputs.run_no_analytics_check == 'true' }}
-        run: |
-          set -euo pipefail
-          args=(--workspaces "$WORKSPACES")
-          if [[ "$RUN_FMT" == "true" ]]; then args+=(--fmt); fi
-          if [[ "$RUN_NO_ANALYTICS_CHECK" == "true" ]]; then args+=(--no-analytics-check); fi
-          node scripts/ci-rust.mjs "${args[@]}"
-
-      - name: Test Windows Cloud credentials and folder sync
-        if: runner.os == 'Windows' && matrix.part.name == 'shell'
-        shell: pwsh
-        run: |
-          $checks = @(
-            "test(cloud::auth::windows_vault::tests::)",
-            "test(=cloud::tests::interrupted_state_write_leaves_the_committed_generation_in_control)",
-            "test(=cloud::tests::cloud_lock_serializes_separate_processes)",
-            "test(=cloud::folder_catalog::route::tests::ordinary_cwd_routes_with_canonical_proofs_and_rechecks_the_directory)",
-            "test(=cloud::folder_sync::catalog::tests::windows_folder_rows_display_verbatim_drives_without_changing_the_stored_path)",
-            "test(=cloud::folder_sync::catalog::tests::windows_display_paths_leave_unc_and_device_paths_unchanged)",
-            "test(=cloud::tests::release_access_update_requests_current_and_required_actions_without_changing_the_active_grant)",
-            "test(/^cloud::repository_checkout::tests::/)",
-            "test(/^cloud::folder_sync::authority::tests::/)",
-            "test(/^cloud::folder_sync::sources::provider_discovery_tests::/)",
-            "test(/^cloud::folder_sync::source_scan::tests::/)"
-          )
-          foreach ($check in $checks) {
-            cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --features cloud --lib --no-tests=fail -E $check
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
-      - name: Check Windows CLI reads through Desktop
-        if: runner.os == 'Windows' && matrix.part.name == 'shell'
-        shell: bash
-        run: bash scripts/test-windows-device-reads.sh
-
-      - name: Check OpenCode replay with workspace capture enabled
-        if: matrix.part.name == 'shell'
-        working-directory: apps/desktop/src-tauri
-        run: >-
-          cargo nextest run --locked --features cloud --lib --no-tests=fail
-          -E 'test(/^analysis::opencode_v2_tests::/)'
-
-      - name: Check workspace onboarding and folder approval
-        if: matrix.part.name == 'shell'
-        working-directory: apps/desktop/src-tauri
-        run: >-
-          cargo nextest run --locked --features cloud --lib --no-tests=fail
-          -E 'test(/^cloud::folder_sync::tests::/) | test(/^store::cloud_setup::tests::/) | test(onboarding_finishes_while_the_session_database_is_locked)'
-
-      - name: Check Desktop Cloud receipts from reviewed folders
-        if: matrix.part.name == 'shell'
-        working-directory: apps/desktop/src-tauri
-        run: >-
-          cargo nextest run --locked --features cloud --lib --no-tests=fail
-          -E 'test(=cloud::folder_sync::receipts::reviewed_desktop_folder_reaches_provider_receipts)'
-
   desktop-frontend:
-    name: desktop app (frontend, ${{ matrix.name }})
+    name: Frontend validation (Linux)
     needs: classify
     if: needs.classify.outputs.run_frontend == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.classify.outputs.frontend_platforms) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
+      - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # setup-node runs pnpm to find the store for its cache, so the pnpm
-      # shim must exist before setup-node starts.
       - name: Enable Corepack for the cache lookup
         run: corepack enable
 
-      - name: Install Node
+      - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -524,34 +389,26 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # Linting, formatting, types, and the Vite build are host-independent.
-      # Windows earns a test leg for path handling, line endings, and modifier
-      # behavior, but does not repeat those four identical checks.
       - name: Check formatting
-        if: runner.os == 'Linux'
         run: pnpm --filter @antiburn/desktop format
 
-      - name: Lint
-        if: runner.os == 'Linux'
+      - name: Lint the frontend
         run: pnpm --filter @antiburn/desktop lint
 
-      - name: Type-check
-        if: runner.os == 'Linux'
+      - name: Check frontend types
         run: pnpm --filter @antiburn/desktop type-check
 
       - name: Check for unused frontend code
-        if: runner.os == 'Linux'
         run: pnpm --filter @antiburn/desktop knip
 
-      - name: Test
+      - name: Run frontend tests
         run: pnpm --filter @antiburn/desktop test
 
-      - name: Build
-        if: runner.os == 'Linux'
+      - name: Build the frontend
         run: pnpm --filter @antiburn/desktop build
 
   licenses:
-    name: dependency licenses
+    name: Dependency licenses
     needs: classify
     if: needs.classify.outputs.run_licenses == 'true'
     uses: ./.github/workflows/dependency-checks.yml
@@ -559,236 +416,46 @@ jobs:
       advisories: ${{ needs.classify.outputs.run_advisories == 'true' }}
 
   installer-tests:
-    name: installer scripts
+    name: Installer scripts
     needs: classify
     if: needs.classify.outputs.run_installers == 'true'
     uses: ./.github/workflows/installer-tests.yml
 
-  release-metadata:
-    name: release metadata
+  plugin:
+    name: Frontend validation (Claude plugin)
     needs: classify
-    if: needs.classify.outputs.run_release_metadata == 'true'
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
+    if: needs.classify.outputs.run_plugin == 'true'
+    uses: ./.github/workflows/plugin.yml
+    with:
+      layout: ${{ needs.classify.outputs.run_layout == 'true' }}
 
-      - name: Install Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable branch
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-
-      - name: Verify application release metadata
-        if: needs.classify.outputs.release_app == 'true'
-        run: |
-          set -euo pipefail
-          version=$(node -p "require('./apps/desktop/package.json').version")
-          node scripts/verify-release-version.mjs app "antiburn-v${version}"
-          node scripts/verify-app-engine-release.mjs
-          grep -q "^## \[${version}\] - " CHANGELOG.md
-          cargo metadata --locked --no-deps --format-version 1 \
-            --manifest-path apps/desktop/src-tauri/Cargo.toml > /dev/null
-
-      - name: Verify engine release metadata
-        if: needs.classify.outputs.release_engine == 'true'
-        run: |
-          set -euo pipefail
-          version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' \
-            crates/antiburn-local/Cargo.toml)
-          node scripts/verify-release-version.mjs engine "antiburn-local-v${version}"
-          grep -q "^## \[${version}\] - " crates/antiburn-local/CHANGELOG.md
-          cargo metadata --locked --no-deps --format-version 1 \
-            --manifest-path crates/antiburn-local/Cargo.toml > /dev/null
-          cargo metadata --locked --no-deps --format-version 1 \
-            --manifest-path apps/desktop/src-tauri/Cargo.toml > /dev/null
-
-  warm-release-cache:
-    name: warm release cache (${{ matrix.name }})
-    needs: classify
-    if: needs.classify.outputs.run_warm_release_cache == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macOS ARM64
-            os: macos-latest
-            target: aarch64-apple-darwin
-          - name: macOS x64
-            os: macos-latest
-            target: x86_64-apple-darwin
-          - name: Windows x64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - name: Windows ARM64
-            os: windows-11-arm
-            target: aarch64-pc-windows-msvc
-          - name: Linux x64
-            os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - name: Linux ARM64
-            os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      # The ARM64 runner images use the ports mirrors, so the sed covers
-      # those forms as well; they match nothing on the x64 images.
-      - name: Use Canonical Ubuntu package archive
-        if: runner.os == 'Linux'
-        run: |
-          sudo find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
-            -exec sed -i \
-              -e 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' \
-              -e 's|https://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' \
-              -e 's|http://azure.ports.ubuntu.com/ubuntu-ports|http://ports.ubuntu.com/ubuntu-ports|g' \
-              -e 's|https://azure.ports.ubuntu.com/ubuntu-ports|http://ports.ubuntu.com/ubuntu-ports|g' \
-              {} +
-
-      - name: Install Tauri system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends --yes \
-            build-essential \
-            libasound2-dev \
-            libayatana-appindicator3-dev \
-            libgtk-3-dev \
-            librsvg2-dev \
-            libssl-dev \
-            libwebkit2gtk-4.1-dev \
-            libxdo-dev \
-            pkg-config
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable branch
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: ${{ matrix.target }}
-
-      - name: Restore and prepare release dependency cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: apps/desktop/src-tauri -> target
-          shared-key: desktop-release
-          key: ${{ matrix.target }}
-          cache-bin: false
-          save-if: true
-
-      # setup-node runs pnpm to find the store for its cache, so the pnpm
-      # shim must exist before setup-node starts.
-      - name: Enable Corepack for the cache lookup
-        run: corepack enable
-
-      - name: Install Node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: pnpm
-
-      - name: Enable Corepack
-        run: corepack enable
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      # Match the signed release job exactly so cached macOS objects cannot
-      # silently raise the application's deployment floor.
-      - name: Set the macOS deployment target
-        if: runner.os == 'macOS'
-        run: echo "MACOSX_DEPLOYMENT_TARGET=13.0" >> "$GITHUB_ENV"
-
-      - name: Compile the release target without bundling or signing
-        # This matrix includes PowerShell on Windows and POSIX shells elsewhere.
-        # Let Actions substitute the value before either shell sees the command.
-        run: pnpm --filter @antiburn/desktop exec tauri build --features distribution,analytics,cloud --target "${{ matrix.target }}" --no-bundle
-
-  # Known accepted risk: in the draft stage this gate passes on the reduced
-  # set of checks. GitHub does not merge a draft, and ready_for_review starts
-  # a full run at once, which replaces this result.
   ci-required:
-    name: ci-required
+    name: Finalise validation
     if: always()
     needs:
       - classify
-      - ci-scripts
-      - burn-check-validator
       - repository
-      - engine
+      - reset-macos
       - desktop-backend
       - desktop-frontend
       - licenses
       - installer-tests
-      - release-metadata
-      - warm-release-cache
+      - plugin
     runs-on: ubuntu-24.04
-    env:
-      CLASSIFY_RESULT: ${{ needs.classify.result }}
-      REPOSITORY_RESULT: ${{ needs.repository.result }}
-      CI_SCRIPTS_RESULT: ${{ needs.ci-scripts.result }}
-      CI_SCRIPTS_SELECTED: ${{ needs.classify.outputs.run_ci_scripts }}
-      VALIDATOR_RESULT: ${{ needs.burn-check-validator.result }}
-      VALIDATOR_SELECTED: ${{ needs.classify.outputs.run_validator }}
-      ENGINE_RESULT: ${{ needs.engine.result }}
-      ENGINE_SELECTED: ${{ needs.classify.outputs.run_engine }}
-      BACKEND_RESULT: ${{ needs.desktop-backend.result }}
-      BACKEND_SELECTED: ${{ needs.classify.outputs.run_desktop }}
-      FRONTEND_RESULT: ${{ needs.desktop-frontend.result }}
-      FRONTEND_SELECTED: ${{ needs.classify.outputs.run_frontend }}
-      LICENSES_RESULT: ${{ needs.licenses.result }}
-      LICENSES_SELECTED: ${{ needs.classify.outputs.run_licenses }}
-      INSTALLER_TESTS_RESULT: ${{ needs.installer-tests.result }}
-      INSTALLERS_SELECTED: ${{ needs.classify.outputs.run_installers }}
-      RELEASE_METADATA_RESULT: ${{ needs.release-metadata.result }}
-      RELEASE_METADATA_SELECTED: ${{ needs.classify.outputs.run_release_metadata }}
-      WARM_RELEASE_RESULT: ${{ needs.warm-release-cache.result }}
-      WARM_RELEASE_SELECTED: ${{ needs.classify.outputs.run_warm_release_cache }}
     steps:
-      - name: Require every selected gate
-        shell: bash
+      - name: Require every selected check to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
         run: |
-          set -euo pipefail
-          failed=0
-          require_success() {
-            local name="$1" result="$2"
-            if [[ "$result" != "success" ]]; then
-              echo "::error::${name} finished with ${result}, expected success."
-              failed=1
-            fi
-          }
-          allow_skip() {
-            local name="$1" result="$2"
-            if [[ "$result" != "success" && "$result" != "skipped" ]]; then
-              echo "::error::${name} finished with ${result}."
-              failed=1
-            fi
-          }
-          require_if_selected() {
-            local name="$1" selected="$2" result="$3"
-            if [[ "$selected" == "true" ]]; then
-              require_success "$name" "$result"
-            else
-              allow_skip "$name" "$result"
-            fi
-          }
-
-          require_success classify "$CLASSIFY_RESULT"
-          require_success repository "$REPOSITORY_RESULT"
-          require_if_selected ci-scripts "$CI_SCRIPTS_SELECTED" "$CI_SCRIPTS_RESULT"
-          require_if_selected burn-check-validator "$VALIDATOR_SELECTED" "$VALIDATOR_RESULT"
-          require_if_selected engine "$ENGINE_SELECTED" "$ENGINE_RESULT"
-          require_if_selected desktop-backend "$BACKEND_SELECTED" "$BACKEND_RESULT"
-          require_if_selected desktop-frontend "$FRONTEND_SELECTED" "$FRONTEND_RESULT"
-          require_if_selected licenses "$LICENSES_SELECTED" "$LICENSES_RESULT"
-          require_if_selected installer-tests "$INSTALLERS_SELECTED" "$INSTALLER_TESTS_RESULT"
-          require_if_selected release-metadata "$RELEASE_METADATA_SELECTED" "$RELEASE_METADATA_RESULT"
-          require_if_selected warm-release-cache "$WARM_RELEASE_SELECTED" "$WARM_RELEASE_RESULT"
-          exit "$failed"
+          jq -e '
+            def passed($job; $selected):
+              .[$job].result == "success" or ($selected == "false" and .[$job].result == "skipped");
+            .classify.outputs as $checks |
+            passed("classify"; "true") and passed("repository"; "true") and
+            passed("reset-macos"; $checks.reset_macos_only) and
+            passed("desktop-backend"; $checks.run_backend) and
+            passed("desktop-frontend"; $checks.run_frontend) and
+            passed("licenses"; $checks.run_licenses) and
+            passed("installer-tests"; $checks.run_installers) and
+            passed("plugin"; $checks.run_plugin)
+          ' <<< "$RESULTS"

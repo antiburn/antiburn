@@ -13,7 +13,7 @@ use tempfile::tempdir;
 
 #[test]
 fn public_command_help_and_version_use_antiburn_name() {
-    let executable = env!("CARGO_BIN_EXE_antiburn");
+    let executable = env!("CARGO_BIN_EXE_antiburn-cli");
     let help = Command::new(executable).arg("--help").output().unwrap();
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout).unwrap();
@@ -36,7 +36,7 @@ fn public_command_help_and_version_use_antiburn_name() {
 fn debug_command_uses_its_installed_profile_and_allows_an_override() {
     let temp = tempdir().unwrap();
     let debug = temp.path().join("antiburn-dev");
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_antiburn"), &debug).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_antiburn-cli"), &debug).unwrap();
     let data_root = platform_data_root(temp.path());
     let call = |args: &[&str]| {
         let mut command = Command::new(&debug);
@@ -71,7 +71,7 @@ fn debug_command_uses_its_installed_profile_and_allows_an_override() {
     let version = debug_data.join("cli/versions").join("0".repeat(64));
     std::fs::create_dir_all(&version).unwrap();
     let runtime = version.join("antiburn-cli");
-    std::fs::copy(env!("CARGO_BIN_EXE_antiburn"), &runtime).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_antiburn-cli"), &runtime).unwrap();
     std::fs::remove_file(&debug).unwrap();
     std::os::unix::fs::symlink(&runtime, &debug).unwrap();
 
@@ -120,7 +120,7 @@ fn debug_command_uses_its_installed_profile_and_allows_an_override() {
 fn terminal_setup_commands_are_unavailable() {
     let temp = tempdir().unwrap();
     for operation in ["install", "status", "uninstall"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_antiburn"))
+        let output = Command::new(env!("CARGO_BIN_EXE_antiburn-cli"))
             .args(["terminal", operation])
             .env("HOME", temp.path())
             .env("USERPROFILE", temp.path())
@@ -151,7 +151,7 @@ fn checks_logs_use_configured_storage_and_logging_failure_is_nonfatal() {
     } else {
         "antiburn-cli"
     });
-    std::fs::copy(env!("CARGO_BIN_EXE_antiburn"), &executable).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_antiburn-cli"), &executable).unwrap();
     let config = temp.path().join("custom.json");
     let log = temp.path().join("diagnostics/calls.log");
     for (log_file, succeeds) in [(log.as_path(), true), (temp.path(), false)] {
@@ -525,7 +525,7 @@ fn config_file_can_override_the_release_database_location() {
     )
     .unwrap();
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_antiburn"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_antiburn-cli"));
     configure_data_directory(&mut command, temp.path(), &data_root);
     let output = command
         .arg("--config")
@@ -544,7 +544,7 @@ fn config_file_can_override_the_release_database_location() {
 }
 
 fn default_lookup_command(home: &std::path::Path, data_root: &std::path::Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_antiburn"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_antiburn-cli"));
     configure_data_directory(&mut command, home, data_root);
     #[cfg(target_os = "windows")]
     {
@@ -750,7 +750,7 @@ fn delivery_call(
     consumer: &str,
     receipt: Option<&str>,
 ) -> Value {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_antiburn"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_antiburn-cli"));
     configure_data_directory(&mut command, root, &platform_data_root(root));
     command.arg("--config").arg(config).args([
         "checks",
@@ -910,7 +910,7 @@ fn ordinary_yaml_reads_do_not_consume_native_delivery() {
         )
         .unwrap();
     let ordinary = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_antiburn"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_antiburn-cli"));
         configure_data_directory(&mut command, temp.path(), &platform_data_root(temp.path()));
         let output = command
             .arg("--config")
@@ -1052,7 +1052,7 @@ fn delivery_at_capacity_reclaims_legacy_state_without_database_writes() {
 #[test]
 fn capabilities_is_database_free_and_has_no_profile_side_effects() {
     let temp = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_antiburn"))
+    let output = Command::new(env!("CARGO_BIN_EXE_antiburn-cli"))
         .args(["--config", "missing-config.json", "capabilities", "--json"])
         .env("HOME", temp.path())
         .env("USERPROFILE", temp.path())

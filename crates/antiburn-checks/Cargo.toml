@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "antiburn-checks"
 version = "0.1.0"

@@ -1,3 +1,6 @@
+# Run the AppKit harness with the fork's own lockfile and example dependencies.
+[workspace]
+
 [package]
 name = "tray-icon"
 version = "0.25.1"

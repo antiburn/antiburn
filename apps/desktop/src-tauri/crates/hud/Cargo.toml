@@ -1,7 +1,3 @@
-# Standalone package. The shell excludes this nested workspace and uses it as a
-# path dependency. The crate owns only the floating HUD window mechanism.
-[workspace]
-
 [package]
 name = "antiburn-hud"
 version = "0.1.0"

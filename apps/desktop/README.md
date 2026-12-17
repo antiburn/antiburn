@@ -229,10 +229,9 @@ scaling. The preset contract lives in `interface-scale.json`; native window owne
 apply it before reveal. See the [scaling QA runbook](../../docs/runbooks/interface-scale-qa.md)
 for the browser matrix, boundary checks, and required native-platform validation.
 
-`src-tauri` is a **standalone Cargo workspace** with its own `Cargo.lock`. It is
-deliberately not joined with the engine's workspace: the engine resolves under
-its own dependency boundary that keeps it free of any service of ours, and the
-shell's app-framework dependencies must not leak into that resolution.
+`src-tauri` belongs to the root Cargo workspace. Build the shell with
+`cargo build --locked -p antiburn --features cloud` from the repository root.
+Keep Tauri dependencies in the shell. The engine must build on its own.
 
 The desktop build also assembles the existing session-check adapters as a
 separate verified runtime payload. Automatic user-profile registration remains
@@ -248,8 +247,9 @@ for ownership, recovery, runtime requirements, and the native acceptance ledger.
 
 Windows ARM64 builds use the `aarch64-pc-windows-msvc` Rust target. Install the
 Visual Studio C++ ARM64 build tools and LLVM, and make `clang` available on
-`PATH`; the `ring` dependency needs Clang for this target. CI builds and tests
-on the native `windows-11-arm` runner, which includes LLVM.
+`PATH`; the `ring` dependency needs Clang for this target. Validate uses only
+Windows x64. [Application Release](../../docs/runbooks/release.md) also builds,
+signs and checks the ARM64 installer on `windows-11-arm`, which includes LLVM.
 
 ## Commands
 
@@ -330,13 +330,15 @@ build-time origins to use a different HTTPS service.
 
 ### Rust shell checks
 
-Run these commands from the repository root:
+Run the full Rust checks from the repository root. These commands enable
+Cloud and desktop analytics as in CI:
 
 ```bash
-cd apps/desktop/src-tauri
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo nextest run
+features=antiburn-cli/cloud,antiburn-cloud-capture/cloud,antiburn-cloud-sync/cloud,antiburn/analytics,antiburn/cloud
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets --features "$features" -- -D warnings
+cargo nextest run --locked --workspace --features "$features"
+cargo test --locked --workspace --doc --features "$features"
 ```
 
 To inspect analytics requests locally, start the print-only loopback collector
@@ -358,13 +360,9 @@ documents the probe-enabled release measurement, Steve setup, and result
 interpretation.
 
 The [main-window validation runbook](../../docs/runbooks/main-window.md) covers
-native lifecycle checks, opening latency, and hidden-window resource use. Run
-Rust formatting, Clippy, and tests from `src-tauri/crates/main-window` as well
-as the shell when changing the main-window mechanism.
-
-For companion-window changes, run the same Rust checks from
-`src-tauri/crates/anchored-window`. CI runs its Clippy checks and tests on macOS,
-Windows, and Linux.
+native lifecycle checks, opening latency, and hidden-window resource use.
+The workspace checks include both `src-tauri/crates/main-window` and
+`src-tauri/crates/anchored-window`.
 
 `rusqlite` is compiled from bundled sources, so neither CI nor a checkout needs
 a system SQLite.
@@ -384,7 +382,7 @@ for bounded provider checks and native event probes. These manual checks are
 separate from automated validation.
 
 ```sh
-cargo nextest run --manifest-path apps/desktop/src-tauri/Cargo.toml --offline --test provider_validation
+cargo nextest run --locked --offline -p antiburn --features cloud --test provider_validation
 ```
 
 See [`docs/debugging.md`](../../docs/debugging.md) for development modes,
@@ -633,7 +631,7 @@ These build-level limits affect desktop development:
   main-app service, Windows uses the per-user Run key, and Linux writes an
   escaped Desktop Entry. New installs default it on without asking; General
   reflects the same preference, and development runs — including
-  `cargo run --release` — never change the machine's login items.
+  `cargo run --locked --release -p antiburn --features cloud` — never change the machine's login items.
 - Agent icons use three tiers, in `src/lib/agentIcon.tsx`: a brand mark for
   agents with a recorded vendor logo, a letter tile for known agents without
   one, and a neutral surface glyph only for `generic-agent`. Original

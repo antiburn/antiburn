@@ -278,7 +278,6 @@ anstyle-parse@1.0.0 | MIT OR Apache-2.0 | https://github.com/rust-cli/anstyle.gi
 anstyle-query@1.1.5 | MIT OR Apache-2.0 | https://github.com/rust-cli/anstyle.git
 anstyle-wincon@3.0.11 | MIT OR Apache-2.0 | https://github.com/rust-cli/anstyle.git
 anstyle@1.0.14 | MIT OR Apache-2.0 | https://github.com/rust-cli/anstyle.git
-anyhow@1.0.104 | MIT OR Apache-2.0 | https://github.com/dtolnay/anyhow
 anyhow@1.0.105 | MIT OR Apache-2.0 | https://github.com/dtolnay/anyhow
 arboard@3.6.1 | MIT OR Apache-2.0 | https://github.com/1Password/arboard
 arraydeque@0.5.1 | MIT OR Apache-2.0 | https://github.com/andylokandy/arraydeque
@@ -303,7 +302,6 @@ base64@0.23.1 | MIT OR Apache-2.0 | https://github.com/marshallpierce/rust-base6
 bit-set@0.8.0 | Apache-2.0 OR MIT | https://github.com/contain-rs/bit-set
 bit-vec@0.8.0 | Apache-2.0 OR MIT | https://github.com/contain-rs/bit-vec
 bitflags@1.3.2 | MIT OR Apache-2.0 | https://github.com/bitflags/bitflags
-bitflags@2.13.1 | MIT OR Apache-2.0 | https://github.com/bitflags/bitflags
 bitflags@2.13.2 | MIT OR Apache-2.0 | https://github.com/bitflags/bitflags
 block-buffer@0.10.4 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils
 block-buffer@0.12.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils
@@ -324,12 +322,10 @@ cargo_metadata@0.19.2 | MIT | https://github.com/oli-obk/cargo_metadata
 cargo_toml@1.0.1 | Apache-2.0 OR MIT | https://gitlab.com/lib.rs/cargo_toml
 cbc@0.1.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/block-modes
 cc@1.14.0 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs
-cc@1.8.0 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs
 cfb@0.14.0 | MIT | https://github.com/mdsteele/rust-cfb
 cfg-expr@0.15.8 | MIT OR Apache-2.0 | https://github.com/EmbarkStudios/cfg-expr
 cfg-expr@0.20.9 | MIT OR Apache-2.0 | https://github.com/EmbarkStudios/cfg-expr
 cfg-if@1.0.4 | MIT OR Apache-2.0 | https://github.com/rust-lang/cfg-if
-cfg-if@1.0.5 | MIT OR Apache-2.0 | https://github.com/rust-lang/cfg-if
 cfg_aliases@0.1.1 | MIT | https://github.com/katharostech/cfg_aliases
 cfg_aliases@0.2.2 | MIT | https://github.com/katharostech/cfg_aliases
 cipher@0.4.4 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits
@@ -369,7 +365,6 @@ dasp_sample@0.11.0 | MIT OR Apache-2.0 | https://github.com/rustaudio/sample.git
 dbus-secret-service@4.1.0 | MIT OR Apache-2.0 | https://github.com/brotskydotcom/dbus-secret-service.git
 dbus@0.9.12 | Apache-2.0 OR MIT | https://github.com/diwic/dbus-rs
 deranged@0.5.8 | MIT OR Apache-2.0 | https://github.com/jhpratt/deranged
-deranged@0.5.9 | MIT OR Apache-2.0 | https://github.com/jhpratt/deranged
 derive_more-impl@2.1.1 | MIT | https://github.com/JelteF/derive_more
 derive_more@2.1.1 | MIT | https://github.com/JelteF/derive_more
 digest@0.10.7 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits
@@ -396,7 +391,6 @@ enumflags2@0.7.12 | MIT OR Apache-2.0 | https://github.com/meithecatte/enumflags
 enumflags2_derive@0.7.12 | MIT OR Apache-2.0 | https://github.com/meithecatte/enumflags2
 equivalent@1.0.2 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/equivalent
 erased-serde@0.4.10 | MIT OR Apache-2.0 | https://github.com/dtolnay/erased-serde
-errno@0.3.14 | MIT OR Apache-2.0 | https://github.com/lambda-fairy/rust-errno
 errno@0.3.15 | MIT OR Apache-2.0 | https://github.com/lambda-fairy/rust-errno
 error-code@3.4.0 | BSL-1.0 | https://github.com/DoumanAsh/error-code
 event-listener-strategy@0.5.4 | Apache-2.0 OR MIT | https://github.com/smol-rs/event-listener-strategy
@@ -411,7 +405,6 @@ fft-convolver@0.3.0 | MIT | https://github.com/neodsp/fft-convolver
 field-offset@0.3.6 | MIT OR Apache-2.0 | https://github.com/Diggsey/rust-field-offset
 filedescriptor@0.8.3 | MIT | https://github.com/wezterm/wezterm
 filetime@0.2.30 | MIT OR Apache-2.0 | https://github.com/alexcrichton/filetime
-find-msvc-tools@0.1.14 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs
 find-msvc-tools@0.1.18 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs
 fixedbitset@0.5.7 | MIT OR Apache-2.0 | https://github.com/petgraph/fixedbitset
 flate2@1.1.11 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs
@@ -445,7 +438,6 @@ generic-array@1.4.5 | MIT | https://github.com/fizyk20/generic-array.git
 gethostname@1.1.0 | Apache-2.0 | https://codeberg.org/swsnr/gethostname.rs.git
 getrandom@0.2.17 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom
 getrandom@0.3.4 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom
-getrandom@0.4.3 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom
 getrandom@0.4.4 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom
 gio-sys@0.18.1 | MIT | https://github.com/gtk-rs/gtk-rs-core
 gio-sys@0.22.9 | MIT | https://github.com/gtk-rs/gtk-rs-core
@@ -484,28 +476,17 @@ http-body@1.1.0 | MIT | https://github.com/hyperium/http-body
 http@1.5.0 | MIT OR Apache-2.0 | https://github.com/hyperium/http
 httparse@1.10.1 | MIT OR Apache-2.0 | https://github.com/seanmonstar/httparse
 hybrid-array@0.4.14 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hybrid-array
-hybrid-array@0.4.15 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hybrid-array
-hyper-rustls@0.27.10 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/hyper-rustls
 hyper-rustls@0.27.9 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/hyper-rustls
 hyper-util@0.1.20 | MIT | https://github.com/hyperium/hyper-util
-hyper-util@0.1.21 | MIT | https://github.com/hyperium/hyper-util
 hyper@1.11.0 | MIT | https://github.com/hyperium/hyper
-hyper@1.12.0 | MIT | https://github.com/hyperium/hyper
 ico@0.6.0 | MIT | https://github.com/mdsteele/rust-ico
 icu_collections@2.2.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-icu_collections@2.4.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 icu_locale_core@2.2.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-icu_locale_core@2.4.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 icu_normalizer@2.2.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-icu_normalizer@2.4.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 icu_normalizer_data@2.2.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-icu_normalizer_data@2.4.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 icu_properties@2.2.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-icu_properties@2.4.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 icu_properties_data@2.2.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-icu_properties_data@2.4.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 icu_provider@2.2.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-icu_provider@2.4.0 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 ident_case@1.0.1 | MIT OR Apache-2.0 | https://github.com/TedDriggs/ident_case
 idna@1.1.0 | MIT OR Apache-2.0 | https://github.com/servo/rust-url/
 idna_adapter@1.2.2 | Apache-2.0 OR MIT | https://github.com/hsivonen/idna_adapter
@@ -517,7 +498,6 @@ inotify-sys@0.1.8 | ISC | https://github.com/hannobraun/inotify-sys
 inotify@0.11.5 | ISC | https://github.com/hannobraun/inotify-rs
 inout@0.1.4 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils
 ipnet@2.12.1 | MIT OR Apache-2.0 | https://github.com/krisprice/ipnet
-ipnet@2.12.2 | MIT OR Apache-2.0 | https://github.com/krisprice/ipnet
 is-docker@0.2.0 | MIT | https://github.com/TheLarkInn/is-docker
 is-wsl@0.4.0 | MIT | https://github.com/TheLarkInn/is-wsl
 is_terminal_polyfill@1.70.2 | MIT OR Apache-2.0 | https://github.com/polyfill-rs/is_terminal_polyfill
@@ -534,10 +514,8 @@ jsonptr@0.7.1 | MIT OR Apache-2.0 | https://github.com/chanced/jsonptr
 keyboard-types@0.8.3 | MIT OR Apache-2.0 | https://github.com/rust-windowing/keyboard-types
 keyring@3.6.3 | MIT OR Apache-2.0 | https://github.com/hwchen/keyring-rs.git
 lazy_static@1.5.0 | MIT OR Apache-2.0 | https://github.com/rust-lang-nursery/lazy-static.rs
-lazy_static@1.5.1 | MIT OR Apache-2.0 | https://github.com/rust-lang-nursery/lazy-static.rs
 libappindicator-sys@0.9.0 | Apache-2.0 OR MIT | https://crates.io/crates/libappindicator-sys/0.9.0
 libappindicator@0.9.0 | Apache-2.0 OR MIT | https://crates.io/crates/libappindicator/0.9.0
-libc@0.2.190 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc
 libc@0.2.191 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc
 libdbus-sys@0.2.7 | Apache-2.0 OR MIT | https://github.com/diwic/dbus-rs
 libloading@0.7.4 | ISC | https://github.com/nagisa/rust_libloading/
@@ -545,10 +523,8 @@ libm@0.2.16 | MIT | https://github.com/rust-lang/compiler-builtins
 libsqlite3-sys@0.30.1 | MIT | https://github.com/rusqlite/rusqlite
 linux-raw-sys@0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/sunfishcode/linux-raw-sys
 litemap@0.8.2 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-litemap@0.8.3 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 lock_api@0.4.14 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot
 log@0.4.33 | MIT OR Apache-2.0 | https://github.com/rust-lang/log
-log@0.4.35 | MIT OR Apache-2.0 | https://github.com/rust-lang/log
 mach2@0.6.0 | BSD-2-Clause OR MIT OR Apache-2.0 | https://github.com/JohnTitor/mach2
 markup5ever@0.39.0 | MIT OR Apache-2.0 | https://github.com/servo/html5ever
 matchers@0.2.0 | MIT | https://github.com/hawkw/matchers
@@ -561,7 +537,6 @@ minisign-verify@0.3.0 | MIT | https://github.com/jedisct1/rust-minisign-verify
 miniz_oxide@0.8.9 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
 miniz_oxide@0.9.1 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
 mio@1.2.2 | MIT | https://github.com/tokio-rs/mio
-mio@1.2.4 | MIT | https://github.com/tokio-rs/mio
 moxcms@0.8.1 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/moxcms.git
 muda@0.20.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/muda
 new_debug_unreachable@1.0.6 | MIT | https://github.com/mbrubeck/rust-debug-unreachable
@@ -634,12 +609,9 @@ plist@1.10.0 | MIT | https://github.com/ebarnard/rust-plist/
 png@0.18.1 | MIT OR Apache-2.0 | https://github.com/image-rs/image-png
 polling@3.11.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/polling
 portable-pty@0.9.0 | MIT | https://github.com/wezterm/wezterm
-postcard@1.1.3 | MIT OR Apache-2.0 | https://github.com/jamesmunns/postcard
 postcard@1.2.0 | MIT OR Apache-2.0 | https://github.com/jamesmunns/postcard
 potential_utf@0.1.5 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-potential_utf@0.1.6 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 powerfmt@0.2.0 | MIT OR Apache-2.0 | https://github.com/jhpratt/powerfmt
-powerfmt@0.2.1 | MIT OR Apache-2.0 | https://github.com/jhpratt/powerfmt
 precomputed-hash@0.1.1 | MIT | https://github.com/emilio/precomputed-hash
 primal-check@0.3.4 | MIT OR Apache-2.0 | https://github.com/huonw/primal
 proc-macro-crate@1.3.1 | MIT OR Apache-2.0 | https://github.com/bkchr/proc-macro-crate
@@ -671,15 +643,11 @@ rusqlite@0.32.1 | MIT | https://github.com/rusqlite/rusqlite
 rustc-hash@2.1.3 | Apache-2.0 OR MIT | https://github.com/rust-lang/rustc-hash
 rustc_version@0.4.1 | MIT OR Apache-2.0 | https://github.com/djc/rustc-version-rs
 rustfft@6.4.1 | MIT OR Apache-2.0 | https://github.com/ejmahler/RustFFT
-rustix@1.1.5 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/rustix
 rustix@1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/rustix
 rustls-native-certs@0.8.4 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls-native-certs
 rustls-pki-types@1.15.1 | MIT OR Apache-2.0 | https://github.com/rustls/pki-types
-rustls-pki-types@1.16.0 | MIT OR Apache-2.0 | https://github.com/rustls/pki-types
 rustls-platform-verifier@0.7.0 | MIT OR Apache-2.0 | https://github.com/rustls/rustls-platform-verifier
 rustls-webpki@0.103.16 | ISC | https://github.com/rustls/webpki
-rustls-webpki@0.103.17 | ISC | https://github.com/rustls/webpki
-rustls@0.23.46 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls
 rustls@0.23.47 | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls
 rustversion@1.0.23 | MIT OR Apache-2.0 | https://github.com/dtolnay/rustversion
 ryu@1.0.23 | Apache-2.0 OR BSL-1.0 | https://github.com/dtolnay/ryu
@@ -695,17 +663,13 @@ security-framework@3.7.0 | MIT OR Apache-2.0 | https://github.com/kornelski/rust
 selectors@0.38.0 | MPL-2.0 | https://github.com/servo/stylo
 semver@1.0.28 | MIT OR Apache-2.0 | https://github.com/dtolnay/semver
 serde-untagged@0.1.9 | MIT OR Apache-2.0 | https://github.com/dtolnay/serde-untagged
-serde@1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde
 serde@1.0.230 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde
-serde_core@1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde
 serde_core@1.0.230 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde
-serde_derive@1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde
 serde_derive@1.0.230 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde
 serde_derive_internals@0.29.1 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde
 serde_json@1.0.157 | MIT OR Apache-2.0 | https://github.com/serde-rs/json
 serde_repr@0.1.21 | MIT OR Apache-2.0 | https://github.com/dtolnay/serde-repr
 serde_spanned@0.6.9 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
-serde_spanned@1.1.2 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 serde_spanned@1.1.3 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 serde_urlencoded@0.7.1 | MIT OR Apache-2.0 | https://github.com/nox/serde_urlencoded
 serde_with@3.22.0 | MIT OR Apache-2.0 | https://github.com/jonasbb/serde_with/
@@ -716,7 +680,6 @@ serialize-to-javascript-impl@0.1.2 | MIT OR Apache-2.0 | https://github.com/chip
 serialize-to-javascript@0.1.2 | MIT OR Apache-2.0 | https://github.com/chippers/serialize-to-javascript
 servo_arc@0.4.3 | MIT OR Apache-2.0 | https://github.com/servo/stylo
 sha2@0.10.9 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes
-sha2@0.11.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes
 sha2@0.11.3 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes
 sharded-slab@0.1.7 | MIT | https://github.com/hawkw/sharded-slab
 shared_library@0.1.9 | Apache-2.0 OR MIT | https://github.com/tomaka/shared_library/
@@ -727,7 +690,6 @@ simd-adler32@0.3.10 | MIT | https://github.com/mcountryman/simd-adler32
 siphasher@1.0.3 | MIT OR Apache-2.0 | https://github.com/jedisct1/rust-siphash
 slab@0.4.12 | MIT | https://github.com/tokio-rs/slab
 smallvec@1.15.2 | MIT OR Apache-2.0 | https://github.com/servo/rust-smallvec
-smallvec@1.16.3 | MIT OR Apache-2.0 | https://github.com/servo/rust-smallvec
 smappservice-rs@0.1.3 | MIT | https://github.com/gethopp/smappservice-rs
 socket2@0.6.5 | MIT OR Apache-2.0 | https://github.com/rust-lang/socket2
 softbuffer@0.4.8 | MIT OR Apache-2.0 | https://github.com/rust-windowing/softbuffer
@@ -763,10 +725,8 @@ symphonia@0.5.5 | MPL-2.0 | https://github.com/pdeljanov/Symphonia
 syn@1.0.109 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn
 syn@2.0.119 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn
 syn@3.0.3 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn
-syn@3.0.9 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn
 sync_wrapper@1.0.2 | Apache-2.0 | https://github.com/Actyx/sync_wrapper
 synstructure@0.13.2 | MIT | https://github.com/mystor/synstructure
-synstructure@0.14.0 | MIT | https://github.com/mystor/synstructure
 system-configuration-sys@0.6.0 | MIT OR Apache-2.0 | https://github.com/mullvad/system-configuration-rs
 system-configuration@0.7.0 | MIT OR Apache-2.0 | https://github.com/mullvad/system-configuration-rs
 system-deps@6.2.2 | MIT OR Apache-2.0 | https://github.com/gdesmott/system-deps
@@ -807,27 +767,20 @@ time-core@0.1.9 | MIT OR Apache-2.0 | https://github.com/time-rs/time
 time-macros@0.2.32 | MIT OR Apache-2.0 | https://github.com/time-rs/time
 time@0.3.55 | MIT OR Apache-2.0 | https://github.com/time-rs/time
 tinystr@0.8.3 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-tinystr@0.8.5 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 tinyvec@1.12.0 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/tinyvec
 tinyvec_macros@0.1.1 | MIT OR Apache-2.0 OR Zlib | https://github.com/Soveu/tinyvec_macros
 tokio-macros@2.7.2 | MIT | https://github.com/tokio-rs/tokio
 tokio-rustls@0.26.4 | MIT OR Apache-2.0 | https://github.com/rustls/tokio-rustls
-tokio-rustls@0.26.6 | MIT OR Apache-2.0 | https://github.com/rustls/tokio-rustls
 tokio-util@0.7.20 | MIT | https://github.com/tokio-rs/tokio
-tokio@1.53.3 | MIT | https://github.com/tokio-rs/tokio
 tokio@1.54.2 | MIT | https://github.com/tokio-rs/tokio
 toml@0.8.2 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
-toml@1.1.8+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 toml@1.2.3+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 toml_datetime@0.6.3 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
-toml_datetime@1.1.2+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 toml_datetime@1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 toml_edit@0.19.15 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 toml_edit@0.20.2 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 toml_edit@0.25.17+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
-toml_parser@1.1.5+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 toml_parser@1.1.7+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
-toml_writer@1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 toml_writer@1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml
 tower-http@0.6.11 | MIT | https://github.com/tower-rs/tower-http
 tower-layer@0.3.3 | MIT | https://github.com/tower-rs/tower
@@ -849,7 +802,6 @@ uds_windows@1.2.1 | MIT | https://github.com/haraldh/rust_uds_windows
 unicase@2.10.0 | MIT OR Apache-2.0 | https://github.com/seanmonstar/unicase
 unicode-general-category@1.1.0 | Apache-2.0 | https://github.com/yeslogic/unicode-general-category
 unicode-ident@1.0.24 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/dtolnay/unicode-ident
-unicode-ident@1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/dtolnay/unicode-ident
 unicode-segmentation@1.13.3 | MIT OR Apache-2.0 | https://github.com/unicode-rs/unicode-segmentation
 unicode-width@0.2.3 | MIT OR Apache-2.0 | https://github.com/unicode-rs/unicode-width
 unsafe-libyaml@0.2.11 | MIT | https://github.com/dtolnay/unsafe-libyaml
@@ -858,7 +810,6 @@ url@2.5.9 | MIT OR Apache-2.0 | https://github.com/servo/rust-url
 urlpattern@0.6.0 | MIT | https://github.com/denoland/rust-urlpattern
 utf8_iter@1.0.4 | Apache-2.0 OR MIT | https://github.com/hsivonen/utf8_iter
 utf8parse@0.2.2 | Apache-2.0 OR MIT | https://github.com/alacritty/vte
-uuid@1.28.0 | Apache-2.0 OR MIT | https://github.com/uuid-rs/uuid
 uuid@1.29.3 | Apache-2.0 OR MIT | https://github.com/uuid-rs/uuid
 vcpkg@0.2.15 | MIT OR Apache-2.0 | https://github.com/mcgoo/vcpkg-rs
 version-compare@0.2.1 | MIT | https://gitlab.com/timvisee/version-compare
@@ -867,7 +818,6 @@ vswhom-sys@0.1.3 | MIT | https://github.com/nabijaczleweli/vswhom-sys.rs
 vswhom@0.1.0 | MIT | https://github.com/nabijaczleweli/vswhom.rs
 walkdir@2.5.0 | Unlicense OR MIT | https://github.com/BurntSushi/walkdir
 want@0.3.1 | MIT | https://github.com/seanmonstar/want
-want@0.3.2 | MIT | https://github.com/seanmonstar/want
 wayland-backend@0.3.17 | MIT | https://github.com/smithay/wayland-rs
 wayland-client@0.31.15 | MIT | https://github.com/smithay/wayland-rs
 wayland-protocols-wlr@0.3.12 | MIT | https://github.com/smithay/wayland-rs
@@ -919,7 +869,6 @@ winreg@0.55.0 | MIT | https://github.com/gentoo90/winreg-rs
 winreg@0.56.0 | MIT | https://github.com/gentoo90/winreg-rs
 wl-clipboard-rs@0.9.3 | MIT OR Apache-2.0 | https://github.com/YaLTeR/wl-clipboard-rs
 writeable@0.6.3 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-writeable@0.6.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 wry@0.57.0 | Apache-2.0 OR MIT | https://github.com/tauri-apps/wry
 x11-dl@2.21.0 | MIT | https://github.com/AltF02/x11-rs.git
 x11@2.21.0 | MIT | https://github.com/AltF02/x11-rs.git
@@ -927,9 +876,7 @@ x11rb-protocol@0.13.2 | MIT OR Apache-2.0 | https://github.com/psychon/x11rb
 x11rb@0.13.2 | MIT OR Apache-2.0 | https://github.com/psychon/x11rb
 xattr@1.6.1 | MIT OR Apache-2.0 | https://github.com/Stebalien/xattr
 yoke-derive@0.8.2 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-yoke-derive@0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 yoke@0.8.3 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-yoke@0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 zbus@5.19.0 | MIT | https://github.com/z-galaxy/zbus/
 zbus@6.6.0 | MIT | https://github.com/z-galaxy/zbus/
 zbus_macros@5.19.0 | MIT | https://github.com/z-galaxy/zbus/
@@ -939,19 +886,13 @@ zbus_utils@6.2.0 | MIT | https://github.com/z-galaxy/zbus/
 zcheapstr@1.4.0 | MIT | https://github.com/z-galaxy/zcheapstr/
 zerocopy-derive@0.8.56 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy
 zerocopy@0.8.56 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy
-zerocopy@0.8.63 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy
 zerofrom-derive@0.1.7 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-zerofrom-derive@0.1.8 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 zerofrom@0.1.8 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 zeroize@1.9.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils
-zeroize@1.9.2 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils
 zeroize_derive@1.5.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils
 zerotrie@0.2.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-zerotrie@0.2.5 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 zerovec-derive@0.11.3 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-zerovec-derive@0.11.7 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 zerovec@0.11.6 | Unicode-3.0 | https://github.com/unicode-org/icu4x
-zerovec@0.11.9 | Unicode-3.0 | https://github.com/unicode-org/icu4x
 zip@9.3.0 | MIT | https://github.com/zip-rs/zip2
 zmij@1.0.23 | MIT | https://github.com/dtolnay/zmij
 zruntime@0.2.1 | MIT | https://github.com/z-galaxy/zruntime
@@ -1565,7 +1506,6 @@ MIT License
 Used by:
   adler2@2.0.1
   allocator-api2@0.2.21
-  anyhow@1.0.104
   anyhow@1.0.105
   async-channel@2.5.0
   async-executor@1.14.0
@@ -1595,7 +1535,6 @@ Used by:
   futures-lite@2.6.1
   glam@0.28.0
   itoa@1.0.18
-  lazy_static@1.5.1
   linux-raw-sys@0.12.1
   once_cell@1.21.4
   ordered-stream@0.2.0
@@ -1612,16 +1551,12 @@ Used by:
   proc-macro2@1.0.107
   quote@1.0.47
   rustc-hash@2.1.3
-  rustix@1.1.5
   rustix@1.1.6
   rustversion@1.0.23
   semver@1.0.28
   serde-untagged@0.1.9
-  serde@1.0.229
   serde@1.0.230
-  serde_core@1.0.229
   serde_core@1.0.230
-  serde_derive@1.0.229
   serde_derive@1.0.230
   serde_derive_internals@0.29.1
   serde_json@1.0.157
@@ -1630,7 +1565,6 @@ Used by:
   syn@1.0.109
   syn@2.0.119
   syn@3.0.3
-  syn@3.0.9
   system-deps@6.2.2
   system-deps@9.0.0
   thiserror-impl@1.0.69
@@ -1640,7 +1574,6 @@ Used by:
   typed-path@0.13.0
   typeid@1.0.3
   unicode-ident@1.0.24
-  unicode-ident@1.0.27
   unsafe-libyaml@0.2.11
   x11-dl@2.21.0
   x11@2.21.0
@@ -1874,19 +1807,14 @@ Used by:
   is_terminal_polyfill@1.70.2
   once_cell_polyfill@1.70.2
   serde_spanned@0.6.9
-  serde_spanned@1.1.2
   serde_spanned@1.1.3
   toml@0.8.2
-  toml@1.1.8+spec-1.1.0
   toml@1.2.3+spec-1.1.0
-  toml_datetime@1.1.2+spec-1.1.0
   toml_datetime@1.1.3+spec-1.1.0
   toml_edit@0.19.15
   toml_edit@0.20.2
   toml_edit@0.25.17+spec-1.1.0
-  toml_parser@1.1.5+spec-1.1.0
   toml_parser@1.1.7+spec-1.1.0
-  toml_writer@1.1.3+spec-1.1.0
   toml_writer@1.2.0+spec-1.1.0
 
 Copyright (c) Individual contributors
@@ -2245,11 +2173,9 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
   bitflags@1.3.2
-  bitflags@2.13.1
   bitflags@2.13.2
   glob@0.3.4
   log@0.4.33
-  log@0.4.35
   num-bigint@0.4.8
   num-complex@0.4.6
   num-integer@0.1.47
@@ -2552,11 +2478,8 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
   cc@1.14.0
-  cc@1.8.0
   cfg-if@1.0.4
-  cfg-if@1.0.5
   filetime@0.2.30
-  find-msvc-tools@0.1.14
   find-msvc-tools@0.1.18
   openssl-probe@0.2.1
   pkg-config@0.3.34
@@ -2746,7 +2669,6 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 Used by:
   cmov@0.5.4
   hybrid-array@0.4.14
-  hybrid-array@0.4.15
 
 Copyright (c) 2022-2026 The RustCrypto Project Developers
 
@@ -3947,7 +3869,6 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 Used by:
   deranged@0.5.8
-  deranged@0.5.9
 
 Copyright (c) 2024 Jacob Pratt et al.
 
@@ -4744,7 +4665,6 @@ DEALINGS IN THE SOFTWARE.
 ========================================
 
 Used by:
-  errno@0.3.14
   errno@0.3.15
 
 Copyright (c) 2014 Chris Wong
@@ -5653,7 +5573,6 @@ DEALINGS IN THE SOFTWARE.
 ========================================
 
 Used by:
-  getrandom@0.4.3
   getrandom@0.4.4
 
 Copyright (c) 2018-2026 The rust-random Project Developers
@@ -6021,10 +5940,8 @@ THE SOFTWARE.
 ========================================
 
 Used by:
-  hyper-rustls@0.27.10
   hyper-rustls@0.27.9
   rustls-native-certs@0.8.4
-  rustls@0.23.46
   rustls@0.23.47
 
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
@@ -6057,7 +5974,6 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
   hyper-util@0.1.20
-  hyper-util@0.1.21
 
 Copyright (c) 2023-2025 Sean McArthur
 
@@ -6083,7 +5999,6 @@ THE SOFTWARE.
 
 Used by:
   hyper@1.11.0
-  hyper@1.12.0
   unicase@2.10.0
 
 Copyright (c) 2014-2026 Sean McArthur
@@ -6137,40 +6052,23 @@ SOFTWARE.
 
 Used by:
   icu_collections@2.2.0
-  icu_collections@2.4.0
   icu_locale_core@2.2.0
-  icu_locale_core@2.4.0
   icu_normalizer@2.2.0
-  icu_normalizer@2.4.0
   icu_normalizer_data@2.2.0
-  icu_normalizer_data@2.4.0
   icu_properties@2.2.0
-  icu_properties@2.4.0
   icu_properties_data@2.2.0
-  icu_properties_data@2.4.0
   icu_provider@2.2.0
-  icu_provider@2.4.0
   litemap@0.8.2
-  litemap@0.8.3
   potential_utf@0.1.5
-  potential_utf@0.1.6
   tinystr@0.8.3
-  tinystr@0.8.5
   writeable@0.6.3
-  writeable@0.6.4
   yoke-derive@0.8.2
-  yoke-derive@0.8.4
   yoke@0.8.3
-  yoke@0.8.4
   zerofrom-derive@0.1.7
-  zerofrom-derive@0.1.8
   zerofrom@0.1.8
   zerotrie@0.2.4
-  zerotrie@0.2.5
   zerovec-derive@0.11.3
-  zerovec-derive@0.11.7
   zerovec@0.11.6
-  zerovec@0.11.9
 
 UNICODE LICENSE V3
 
@@ -6445,7 +6343,6 @@ THIS SOFTWARE.
 
 Used by:
   ipnet@2.12.1
-  ipnet@2.12.2
 
 Copyright 2017 Juniper Networks, Inc.
 
@@ -6712,7 +6609,6 @@ SOFTWARE.
 ========================================
 
 Used by:
-  libc@0.2.190
   libc@0.2.191
 
 Copyright (c) The Rust Project Developers
@@ -6971,7 +6867,6 @@ SOFTWARE.
 
 Used by:
   md-5@0.11.0
-  sha2@0.11.1
   sha2@0.11.3
 
 Copyright (c) 2016-2026 The RustCrypto Project Developers
@@ -7147,7 +7042,6 @@ SOFTWARE.
 
 Used by:
   mio@1.2.2
-  mio@1.2.4
 
 Copyright (c) 2014 Carl Lerche and other MIO contributors
 
@@ -8218,7 +8112,6 @@ DEALINGS IN THE SOFTWARE.
 ========================================
 
 Used by:
-  postcard@1.1.3
   postcard@1.2.0
 
 Copyright (c) 2019 Anthony James Munns
@@ -8251,7 +8144,6 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
   powerfmt@0.2.0
-  powerfmt@0.2.1
 
 Copyright (c) 2023 Jacob Pratt et al.
 
@@ -9620,7 +9512,6 @@ SOFTWARE.
 
 Used by:
   rustls-pki-types@1.15.1
-  rustls-pki-types@1.16.0
 
 Copyright (c) 2023 Dirkjan Ochtman <dirkjan@ochtman.nl>
 
@@ -9679,7 +9570,6 @@ SOFTWARE.
 
 Used by:
   rustls-webpki@0.103.16
-  rustls-webpki@0.103.17
 
 Except as otherwise noted, this project is licensed under the following
 (ISC-style) terms:
@@ -10265,7 +10155,6 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
   smallvec@1.15.2
-  smallvec@1.16.3
 
 Copyright (c) 2018 The Servo Project Developers
 
@@ -10539,7 +10428,6 @@ SOFTWARE.
 
 Used by:
   synstructure@0.13.2
-  synstructure@0.14.0
 
 Copyright 2016 Nika Layzell
 
@@ -11207,7 +11095,6 @@ SOFTWARE.
 
 Used by:
   tokio-rustls@0.26.4
-  tokio-rustls@0.26.6
 
 Copyright (c) 2017 quininer kel
 
@@ -11239,7 +11126,6 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
   tokio-util@0.7.20
-  tokio@1.53.3
   tokio@1.54.2
 
 MIT License
@@ -11551,7 +11437,6 @@ MIT License
 
 Used by:
   unicode-ident@1.0.24
-  unicode-ident@1.0.27
 
 UNICODE LICENSE V3
 
@@ -11673,7 +11558,6 @@ DEALINGS IN THE SOFTWARE.
 ========================================
 
 Used by:
-  uuid@1.28.0
   uuid@1.29.3
 
 Copyright (c) 2014 The Rust Project Developers
@@ -12119,7 +12003,6 @@ SOFTWARE.
 
 Used by:
   want@0.3.1
-  want@0.3.2
 
 Copyright (c) 2018-2019 Sean McArthur
 
@@ -12676,7 +12559,6 @@ DEALINGS IN THE SOFTWARE.
 Used by:
   zerocopy-derive@0.8.56
   zerocopy@0.8.56
-  zerocopy@0.8.63
 
 Copyright 2023 The Fuchsia Authors
 
@@ -12708,7 +12590,6 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
   zeroize@1.9.0
-  zeroize@1.9.2
 
 Copyright (c) 2018-2026 The RustCrypto Project Developers
 

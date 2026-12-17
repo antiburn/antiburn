@@ -3,17 +3,6 @@ name: Update Homebrew tap
 on:
   release:
     types: [published]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Published stable desktop tag (antiburn-vX.Y.Z)"
-        required: true
-        type: string
-  pull_request:
-    paths:
-      - .github/workflows/update-homebrew-tap.yml
-      - scripts/update-homebrew-cask.mjs
-      - scripts/update-homebrew-cask.test.mjs
 
 permissions:
   contents: read
@@ -24,12 +13,11 @@ concurrency:
 
 jobs:
   update:
+    name: Update the Homebrew cask
     if: >-
       github.repository == 'antiburn/antiburn' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-       (github.event_name == 'release' && !github.event.release.prerelease &&
-        !github.event.release.draft && startsWith(github.event.release.tag_name, 'antiburn-v')))
+      !github.event.release.prerelease && !github.event.release.draft &&
+      startsWith(github.event.release.tag_name, 'antiburn-v')
     runs-on: macos-15
     timeout-minutes: 15
     env:
@@ -37,38 +25,27 @@ jobs:
       HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_ANALYTICS: "1"
-      REQUESTED_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
     steps:
-      - name: Checkout updater
+      - name: Check out the updater
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.repository.default_branch }}
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
-      - name: Install Node
+      - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
 
-      - name: Validate requested tag
-        if: github.event_name != 'pull_request'
+      - name: Verify the published tag
         run: |
           node --input-type=module -e '
             import { versionFromTag } from "./scripts/update-homebrew-cask.mjs";
-            versionFromTag(process.env.REQUESTED_TAG);
+            versionFromTag(process.env.RELEASE_TAG);
           '
 
-      - name: Checkout public tap for pull request validation
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: antiburn/homebrew-tap
-          ref: main
-          path: tap
-          persist-credentials: false
-
-      - name: Checkout tap for release update
-        if: github.event_name != 'pull_request'
+      - name: Check out the tap for the release update
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: antiburn/homebrew-tap
@@ -77,17 +54,7 @@ jobs:
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           persist-credentials: true
 
-      - name: Select release
-        id: release
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            REQUESTED_TAG=$(gh release view --repo antiburn/antiburn --json tagName --jq .tagName)
-          fi
-          printf 'tag=%s\n' "$REQUESTED_TAG" >> "$GITHUB_OUTPUT"
-
       - name: Update and validate cask
-        env:
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
           node --test scripts/update-homebrew-cask.test.mjs
           brew tap --custom-remote antiburn/tap "$GITHUB_WORKSPACE/tap"
@@ -99,15 +66,12 @@ jobs:
           cp "$CASK_PATH" tap/Casks/antiburn.rb
 
       - name: Verify tap write access without changing it
-        if: github.event_name != 'pull_request'
         working-directory: tap
         run: git push --dry-run origin HEAD:main
 
       - name: Commit and push version bump
-        if: github.event_name != 'pull_request'
         working-directory: tap
         env:
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
           GIT_AUTHOR_NAME: github-actions[bot]
           GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
           GIT_COMMITTER_NAME: github-actions[bot]

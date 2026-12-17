@@ -8,7 +8,7 @@ This test does not prove stock-producer behavior, WSL live checks, or WSL 1.
 
 ## Run in CI
 
-Run the existing **CI** workflow on the candidate branch:
+Run **Validate** on the candidate branch:
 
 ```sh
 gh workflow run ci.yml --ref <branch>
@@ -16,9 +16,8 @@ gh workflow run ci.yml --ref <branch>
 
 Manual dispatch selects all native Rust platforms, including Windows x64 and
 ARM64, Linux x64 and ARM64, and macOS. The WSL step runs on Windows x64 when the
-engine workspace is selected. A draft PR normally runs only Linux. A `ci:full`
-label adds native Windows and macOS, but not the full ARM64 matrix. Do not use
-a reduced draft run as final platform evidence.
+engine package is selected for a full run. Draft and ready PRs use the same
+change selection. Confirm the WSL step ran before using a PR as platform evidence.
 
 The WSL step calls `scripts/run-opencode-wsl-acceptance.ps1`. It fails if WSL 2,
 package setup, mounted discovery, authentication, transfer, parsing, or cleanup

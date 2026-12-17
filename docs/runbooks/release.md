@@ -36,9 +36,9 @@ repository cannot produce something that looks like a signed release.
 ### 1.1 The `release` environment
 
 Create an environment named exactly **`release`** (Settings → Environments).
-Every signing credential lives here rather than in repository secrets, so the
-only jobs that can reach them are the ones that ask for the environment by name
-— in this repository, the six `build` jobs of `release-app.yml`.
+Store signing credentials in this environment. Only the six jobs in
+[Build](../../.github/workflows/build.yml) request it. The application Release
+workflow calls Build after it verifies the source and version.
 
 Configure it as:
 
@@ -81,7 +81,7 @@ bundled CLI with `cloud` on every target. The local Cargo defaults omit Cloud.
 Keep both analytics secrets unset until the privacy policy is ready. A missing
 or invalid endpoint or operator leaves analytics unavailable.
 
-**The updater key is not optional.** `release-app.yml` fails immediately if
+**The updater key is not optional.** `build.yml` fails immediately if
 `TAURI_SIGNING_PRIVATE_KEY` is absent, and it fails _before that_ if
 `plugins.updater.pubkey` in `apps/desktop/src-tauri/tauri.conf.json` is still
 empty. Both halves have to exist for an update to be verifiable, and an update
@@ -173,10 +173,9 @@ Windows releases.
    the CLI. The
    signing client excludes all credential types except Azure CLI.
 
-The shared release build matrix has `id-token: write`; only the Windows signed
-legs execute Azure login. All legs remain behind the same protected environment
-and exact-SHA main CI gate. Installer-test CI has no signing identity and does
-not make signing requests.
+The build matrix has `id-token: write`. Only Windows builds log in to Azure.
+All six builds require source verification and the protected environment.
+Installer tests have no signing identity.
 
 Follow Microsoft's [setup guide](https://learn.microsoft.com/azure/artifact-signing/quickstart)
 and [role guide](https://learn.microsoft.com/azure/artifact-signing/tutorial-assign-roles)
@@ -193,8 +192,9 @@ x64 emulation on the existing `windows-11-arm` runner. The official Artifact
 Signing GitHub action does not support ARM runners, so this integration uses
 Microsoft's documented SignTool interface instead.
 
-CI exercises x64 runtime and SignTool execution on both Windows architectures
-without credentials. This smoke check does not prove live client authentication
+Validate checks the x64 runtime and SignTool on Windows x64 only. Both tagged
+and manual application releases run these installer checks on Windows x64 and
+ARM64 without credentials. This check does not prove live client authentication
 or signing: the signed prerelease must prove the full path on both targets before
 production acceptance. If ARM64 signing fails, stop the release and investigate;
 do not drop that target or publish an unsigned substitute.
@@ -273,20 +273,21 @@ Also confirm, under Settings → Actions → General:
 
 ### 1.5 Branch protection and required checks
 
-Releases are cut from `main`, and each release workflow accepts only a
-successful **push** run of `.github/workflows/ci.yml` whose SHA exactly equals
-the tag SHA. A pull-request check, a successful run for a neighboring commit,
-or an untested tag is refused before any signing job starts.
+Cut releases from `main`. Application Release checks that the tagged commit
+belongs to the history of protected `main`. Manual builds require the `main`
+branch. Both build the event commit even if `main` advances. Neither waits
+for Validate or reads its results, artifacts, or cache.
 
 `main` requires signed commits, a pull request with one approval, approval of
-the latest push, and an up-to-date `ci-required` check. It blocks force-pushes
+the latest push, and an up-to-date `Finalise validation` check. It blocks force-pushes
 and deletion. Repository rules are managed in GitHub rather than duplicated in
 the source tree. The aggregate check is deliberately stable while its platform
 jobs remain free to run or skip according to the semantic diff classifier.
 
-The exact-SHA main run is the release trust record, and the release jobs query
-it through the read-only Actions API. Administrator bypass is for exceptional
-repository maintenance, not routine contributions or releases.
+Only engine Release requires a successful
+`push` run of `.github/workflows/ci.yml` on `main` for the exact tag commit.
+A pull request, scheduled run, manual run or run for another commit cannot
+replace it.
 
 ### 1.6 Attestations
 
@@ -316,10 +317,10 @@ and provenance. Artifact and installer names are the
 same as tag builds. Download individual platform artifacts or the assembled
 `release` artifact from the Actions run.
 
-Manual builds require successful main CI for the dispatched SHA and the existing
-release credentials. They do not require a matching engine release tag or a
-changelog entry. `BUILD-INFO.json` records the source SHA, version, event, and
-engine tree identity. Tag builds retain engine-release and changelog checks.
+Manual builds require release credentials. They do not require a matching
+engine release tag or a changelog entry. `BUILD-INFO.json` records the source
+SHA, version, event, and engine tree identity. Tag builds retain engine-release
+and changelog checks.
 
 Only tag pushes can reach the GitHub Releases write job. A manual build cannot
 create or update a release or change Latest. The assembled `latest.json` retains
@@ -351,13 +352,13 @@ Four files state the version and all four must agree, or the tag is refused:
 apps/desktop/package.json                  "version"
 apps/desktop/src-tauri/tauri.conf.json     "version"
 apps/desktop/src-tauri/Cargo.toml          [package] version
-apps/desktop/src-tauri/Cargo.lock          the `antiburn` package entry
+Cargo.lock                                the `antiburn` package entry
 ```
 
-Refresh the desktop lockfile after editing the manifest:
+Refresh the root lockfile after editing the manifest:
 
 ```bash
-cargo update --manifest-path apps/desktop/src-tauri/Cargo.toml --package antiburn
+cargo update --package antiburn
 ```
 
 If `cargo update` also moves unrelated entries in a lockfile, edit only the
@@ -367,6 +368,7 @@ local cache and moves unrelated entries.
 Check the whole set locally before pushing anything:
 
 ```bash
+cargo fetch --locked
 node scripts/verify-release-version.mjs app antiburn-v<version>
 node scripts/verify-app-engine-release.mjs
 ```
@@ -374,9 +376,9 @@ node scripts/verify-app-engine-release.mjs
 The second check proves that the complete in-tree `antiburn-local` crate is
 identical to the annotated `antiburn-local-v<version>` tag named by its own
 manifest, that the tag is an ancestor of the application commit, and that the
-desktop lockfile records the same engine version. If it fails, cut the engine
-release first. Application releases never ship an unreleased engine tree under
-an older component version.
+root lockfile records the same engine version. The standalone engine must also
+resolve the same dependencies at both commits. If the engine source or its
+standalone dependencies changed, release the engine first.
 
 ### 2.3 Write the release notes
 
@@ -393,18 +395,11 @@ nobody acts on stay out.
 
 ### 2.4 Open a pull request, get it reviewed, merge it
 
-The version bump and the changelog entry go through the same review as anything
-else. A pure release bump gets the narrow release-metadata gate only when all
-four executable manifests changed **only** their package version, each lockfile
-changed only the package entries those manifests name, and the changelog is the
-only other changed file. Any dependency or other content change falls back to the full
-platform matrix. Merge to `main`.
-
-The resulting main run compiles all six release targets with `tauri build
---no-bundle`, in parallel with its required metadata and boundary checks. It has
-no release environment and no signing secret; its only durable output is a
-dependency cache that the tag build can restore. The cache is saved only by a
-trusted main push and release jobs are restore-only.
+Merge the reviewed version bump and changelog through the usual pull request
+checks. For an app version bump, Validate runs Desktop and CLI Cloud tests on
+Linux, macOS and Windows x64. All Windows checks in Validate use x64 only,
+including installer checks and scheduled or manual runs. Release does not
+repeat the Cloud tests.
 
 ### 2.5 Tag the merged commit and push the tag
 
@@ -419,50 +414,31 @@ tag only after the commit is on `main`.
 
 ### 2.6 What the workflow then does
 
-1. **verify** — the tag agrees with all four manifests and the lockfile; the
-   updater has a public key and produces artifacts; the changelog has a section
-   for this version.
-2. **trusted-main-ci** — waits for and verifies the successful main push run for
-   this exact tag SHA. It never substitutes a PR run and never re-runs the
-   matrix. In parallel, `windows-cloud` runs synthetic tests on Windows x64
-   and ARM64. Both must pass Desktop upload and CLI device read tests before
-   signing. The tests have no signing credentials.
-3. **sbom** produces separate CycloneDX inventories for Desktop and the CLI
-   with the release features on all targets, plus the frontend's production
-   dependencies. This job has no signing credentials.
-4. **build** — six jobs (macOS ARM64, macOS x64, Windows x64, Windows ARM64,
-   Linux x64, Linux ARM64), each
-   restoring the dependency cache prepared by main and then entering the
-   `release` environment to package and sign. Each produces an installer, an
-   updater bundle, a detached signature, and a fragment of `latest.json`. These
-   are the only jobs that can see a signing credential, and none may save a
-   cache after doing so.
-5. **dependency-checks** and **installer-tests** — run in parallel with the
-   builds and have no signing credentials. `dependency-checks` runs
-   `cargo deny` bans, licenses, and advisories for the engine, Cloud libraries,
-   Desktop and CLI, then `pnpm notices:check`. Both checks include the release
-   features. Main CI checks
-   advisories nightly and when a `Cargo.lock` changes. A new advisory needs
-   no code change, so the release checks them again. `installer-tests` tests and
-   lints `install.sh`, `install.ps1`, and the Windows signing scripts.
-6. **assemble** — waits for the two checks above, so a failed check
-   stops the release before anything is hashed, attested, or uploaded. It
-   adds the root `install.sh` and `install.ps1`, then merges the
-   fragments into `latest.json` with immutable
-   tag-specific URLs; verifies all six platform keys, asset presence, detached
-   signatures, reported signing modes, and `SHA256SUMS`; attests provenance over
-    every asset; and uploads the assembled `release` Actions artifact.
-7. **draft** — runs only for tag pushes and creates or updates the draft from
-   the assembled assets.
+1. Release verifies main ancestry, version files, engine source and dependencies,
+   updater configuration, and release notes.
+2. Build packages and signs macOS, Windows, and Linux for ARM64 and x64. Each
+   target produces installers, an updater bundle, a detached signature, and a
+   fragment of `latest.json`. Signing jobs build without a shared Cargo cache.
+   A missing cache needs no repair. Cargo fetches the locked dependencies.
+3. In parallel, Release generates the Desktop, CLI, and frontend inventories,
+   checks licenses, bans, advisories, and notices, and tests the POSIX installer
+   on Linux and the PowerShell installer on both Windows x64 and ARM64.
+   The CLI inventory uses a separate workspace to exclude Desktop features.
+   Cargo trims the root lockfile offline. Release rejects unreviewed packages
+   and fails if CycloneDX changes either Rust lockfile.
+4. Assembly requires all six builds and all release checks to pass. It adds
+   `install.sh` and `install.ps1`, merges the updater fragments, checks platform
+   keys, immutable URLs, assets, signatures, signing modes, and `SHA256SUMS`,
+   attests provenance, and uploads the `release` artifact.
+5. For a tag push, Release creates or updates the draft with those assets.
 
-The main run and its cache warming finish before the exact-SHA gate opens, so
-the tag's critical path is packaging and signing rather than another test
-matrix followed by a cold compile. Any failure still leaves nothing published.
+To measure release time, record the time from tag push to the first build and
+from tag push to the draft separately. Include runner queue time in both.
 
 ### 2.7 Review the draft
 
-The workflow summary contains the exact main CI run, the signing mode reported
-by each target, and the complete checksum table. Before the draft exists, the
+The workflow summary lists the signing mode for each target and the complete
+checksum table. Before the draft exists, the
 workflow has already required the six platform keys, immutable URLs, matching
 detached signatures, present assets, and a successful `sha256sum --check`.
 Those are machine gates, not boxes for a person to repeat.
@@ -543,9 +519,12 @@ deliberately a person's action.
 
 ### 2.9 Verify after publishing
 
-Confirm that [Update Homebrew tap](../../.github/workflows/update-homebrew-tap.yml)
-succeeds for this stable desktop tag and that the tap's own native macOS CI
-passes. Engine releases and prereleases do not update the tap. A failed tap bump
+For a prerelease, verify that Latest still points to the previous stable
+desktop release. Skip the stable release checks below.
+
+For a stable desktop release, confirm that
+[Update Homebrew tap](../../.github/workflows/update-homebrew-tap.yml)
+succeeds and that the tap's own native macOS CI passes. A failed tap update
 does not unpublish the desktop release.
 
 ```bash
@@ -571,48 +550,48 @@ crates.io publish. The release is a reviewable source snapshot with a checksum
 and a provenance record.
 
 The desktop path-depends on the in-tree engine while developing, but an
-application release is accepted only when that entire engine subtree exactly
-matches an annotated engine release tag. Any engine change since the last tag
-therefore makes an engine release the required first half of the next
-application release.
+application release requires an exact engine subtree match and the same
+standalone dependency resolution as the annotated engine tag. Release the
+changed engine before tagging the app, including the first app release after
+moving the engine into the root workspace.
 
-1. Bump `version` in `crates/antiburn-local/Cargo.toml`, refresh its lockfile
-   (`cargo update --manifest-path crates/antiburn-local/Cargo.toml --package antiburn-local`),
-   and add a section to `crates/antiburn-local/CHANGELOG.md`. Check it with
+1. Bump `version` in `crates/antiburn-local/Cargo.toml`. Update only the
+   `antiburn-local` version in both `Cargo.lock` and
+   `crates/antiburn-local/tests/sqlite-compat/Cargo.lock`. The SQLite consumer
+   resolves dependencies separately. Add a section to
+   `crates/antiburn-local/CHANGELOG.md`. Check the result with
    `node scripts/verify-release-version.mjs engine antiburn-local-v<version>`.
-   Refresh the app's lockfile too
-   (`cargo update --manifest-path apps/desktop/src-tauri/Cargo.toml --package antiburn-local`):
-   the shell path-depends on the engine, so its lockfile records the engine
-   version, and the locked desktop CI legs and the license check fail on the
-   mismatch otherwise.
-   If `cargo update` also moves unrelated entries in either lockfile, edit
-   only the `antiburn-local` version line by hand instead.
-2. Review, merge, then tag `antiburn-local-v<version>` and push the tag.
+2. After review and merge, check out the release commit on `main`. Create an
+   annotated tag and push it. Replace `1.2.3` with the engine version.
+
+   ```sh
+   git tag -a antiburn-local-v1.2.3 -m "antiburn-local 1.2.3"
+   git push origin refs/tags/antiburn-local-v1.2.3
+   ```
+
+   Release rejects lightweight tags and tags that point to another commit.
+   If you pushed a lightweight tag, cut a new version. Never move a tag.
 3. The workflow requires the successful main push run for the exact tag SHA
    and passing `cargo deny` bans, licenses, and advisories checks for the
-   engine workspaces plus `pnpm notices:check` (the shared
-   `dependency-checks` workflow with `desktop: false`; the desktop app
-   checks run only for app releases). It then
-   packages a deterministic source tarball with `LICENSE`, `NOTICE`,
+   engine and `pnpm notices:check`. It packages a deterministic source tarball
+   with `LICENSE`, `NOTICE`,
    `THIRD_PARTY_NOTICES`, the pricing and OpenCode test fixtures, and three
    coverage documents under `docs/`: `check-coverage.md`, `session-coverage.md`,
-   and `support.md`. It extracts
-   the archive into an isolated directory and requires `cargo test --locked`
-   to pass before it inventories the dependency tree, verifies its checksums,
-   attests provenance, and drafts the release. Main CI tests the repository
-   tree; this step proves that the tarball is complete on its own. The engine
-   release does not repeat the desktop platform matrix.
+   and `support.md`. The archive adds a standalone workspace and relative
+   SQLite patch to the engine manifest. Cargo trims the reviewed root lockfile
+   offline. Packaging rejects unreviewed dependencies and Tauri. Release tests
+   the extracted archive outside the checkout, generates its CycloneDX inventory
+   there, and uploads the assets with checksums. Packaging has read-only
+   repository access. A separate job verifies the downloaded assets, attests
+   provenance, and creates the draft.
    The catalog parity test runs in repository CI and depends on the plugin
    checkout. The source tarball excludes that test.
 4. Review the draft: verify its checksum and provenance, inspect its contents,
    and read the release notes. The workflow already tests the extracted archive.
    To reproduce that gate locally, extract into an empty directory, enter
-   `antiburn-local-<version>`, and run `cargo test --locked`. Coverage tests read
-   bundled `docs/` files in the archive and repository-level docs in a checkout;
-   missing inputs fail the tests. (While the repository is private, the
-   two provenance steps skip themselves — attestation persistence is plan-gated
-   on private repositories — and activate automatically once the repository is
-   public; a private-repository draft has no provenance bundle to verify.)
+   `antiburn-local-<version>`, then run `cargo fetch --locked`,
+   `cargo nextest run --locked --offline`, and `cargo test --doc --locked --offline`.
+   Coverage tests read the bundled `docs/` files and fail on missing inputs.
 
 5. Publish. **Leave "Set as the latest release" unchecked** — the workflow
    already sets `--latest=false`, and for good reason: "latest" is a property of
@@ -644,33 +623,6 @@ consumers exposed to RUSTSEC-2026-0459. See the
 [backport notes](../../crates/antiburn-local/vendor/libsqlite3-sys/BACKPORT.md)
 for source-archive consumers, verification, and external-library exceptions.
 
-While this repository is private, downstream consumers authenticate on their
-own side; nothing about this repository or its workflows changes, and the
-`GITHUB_TOKEN` rule above stands. The recipe, so that the manifest already has
-its final public form and going public later needs no consumer-side code
-change:
-
-1. A fine-grained access token, read-only on this repository's contents and
-   nothing else, stored as a secret in the consumer's CI.
-2. A URL rewrite in the consumer's CI, applied only when the secret is
-   present, so the same manifest works before and after the repository is
-   public:
-
-   ```bash
-   git config --global \
-     url."https://x-access-token:${TOKEN}@github.com/antiburn/antiburn".insteadOf \
-     "https://github.com/antiburn/antiburn"
-   ```
-
-3. `git-fetch-with-cli = true` under `[net]` in the consumer's cargo config,
-   so cargo fetches through the git CLI — which honors the rewrite in CI and
-   the developer's normal credential helper locally.
-
-The lockfile records the manifest URL, never the rewritten one, so the token
-cannot end up in a committed lockfile. When the repository becomes public,
-the consumer deletes the secret and revokes the token; the rewrite step
-becomes a no-op and everything else stays byte-identical.
-
 ---
 
 ## Homebrew publication
@@ -681,7 +633,9 @@ Use `brew install --cask antiburn/tap/antiburn`. The tap supports stable desktop
 releases only; an upstream `homebrew/cask` submission is not required.
 
 [`update-homebrew-tap.yml`](../../.github/workflows/update-homebrew-tap.yml)
-runs after a desktop release is published. It reads that exact release and its
+updates the cask only when a stable desktop release is published. Drafts,
+prereleases, engine releases and manual builds do not update the tap. There
+is no manual dispatch for the tap workflow. It reads the published release and its
 `SHA256SUMS`, requires both macOS DMGs, updates only the cask version and two
 hashes, and runs Homebrew style and online strict audit before pushing a
 signed-off version-bump commit. The tap's push CI then tests both native macOS
@@ -708,20 +662,17 @@ Use the interactive prompt. Keep the token owner, expiration, and renewal
 reminder in the maintainer's private credential record. On rotation, replace the
 secret, verify tap access, and revoke the old token. Never log the value.
 
-Same-repository pull requests touching the updater run a non-writing preview
-against the current tap release. The preview checks the cask and performs a
-dry-run push to verify the credential; it does not commit a bump. Fork pull
-requests run the pure script tests through normal CI without the tap secret.
-Publication and manual recovery use updater code from the default branch.
+Validate runs the updater unit tests for pull requests that change the updater.
+These tests do not need the tap secret.
 
-### Retry or refresh the cask
+### Retry a failed cask update
 
-After the workflow is merged, dispatch it with an exact published stable tag:
+Find the failed **Update Homebrew tap** run for the original published stable
+desktop release. Fix the cause, then rerun its failed jobs. Replace `<run-id>`
+with the ID of that run.
 
 ```sh
-gh workflow run update-homebrew-tap.yml \
-  --repo antiburn/antiburn --ref main \
-  -f tag=antiburn-v<VERSION>
+gh run rerun <run-id> --failed --repo antiburn/antiburn
 ```
 
 Inspect the Actions result, the cask version/hashes, and the tap's CI result.
@@ -729,23 +680,8 @@ If access fails, check the token's expiration, approval, permissions, and tap
 branch rules. If a maintainer changed the tap concurrently, rerun against its
 latest state. Do not force-push or downgrade the tap.
 
-If Actions is unavailable, use a product checkout and the current, clean
-Homebrew tap checkout:
-
-```sh
-tap=$(brew --repository antiburn/tap)
-node scripts/update-homebrew-cask.mjs antiburn-v<VERSION> "$tap/Casks/antiburn.rb"
-brew style --cask antiburn/tap/antiburn
-brew audit --cask --strict --online antiburn/tap/antiburn
-```
-
-Review the diff in that tap checkout. Stage only `Casks/antiburn.rb`, then
-commit and push the validated change with Conventional Commits and DCO sign-off
-under the tap's rules. Do not validate an older installed tap while pushing a
-different checkout.
-
 A failed tap update leaves the desktop release available through curl and
-manual downloads. Fix the update and rerun the same tag. Do not rebuild or
+manual downloads. Do not rebuild or
 unpublish the product release to repair the tap.
 
 ## When a run fails
@@ -753,7 +689,7 @@ unpublish the product release to repair the tap.
 | Failure                              | What it means                                                     | What to do                                                                                                                                                                                                                                                                                                                                         |
 | ------------------------------------ | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `verify` rejects the tag             | A manifest, the lockfile, or the changelog disagrees with the tag | Fix on `main`, delete the _unpublished_ tag, re-tag. Deleting a tag that was never published is fine; deleting a published one is not. Deleting any release tag requires an admin to temporarily disable the tag-immutability ruleset (Settings → Rules → Rulesets), then re-enable it immediately after re-tagging — that friction is deliberate. |
-| `trusted-main-ci` fails or times out | The exact tag SHA has no successful main push run                 | For a transient failure, re-run CI for that exact SHA, wait for success, then re-run the release workflow. For a code failure, fix it on `main` and cut a new version and tag; never move the failed tag to the corrected commit. Do not substitute a PR run.                                                                                      |
+| Engine `trusted-main-ci` fails or times out | The exact tag SHA has no successful main push run                 | For a transient failure, re-run CI for that exact SHA, wait for success, then re-run the release workflow. For a code failure, fix it on `main` and cut a new version and tag; never move the failed tag to the corrected commit. Do not substitute a PR run.                                                                                      |
 | A `build` job fails                  | Usually a credential or a platform toolchain                      | Fix, then re-run the failed jobs. The draft is rebuilt idempotently.                                                                                                                                                                                                                                                                               |
 | `dependency-checks` fails            | A banned crate, a license, a new RustSec advisory, or stale notices | Read the `cargo deny` output. Fix on `main` (update or replace the crate, or record a reviewed exception in `deny.toml`), then cut a new version and tag. Do not move the tag. |
 | `installer-tests` fails              | An installer script or a test runner image changed                | For a runner problem, re-run the failed job. For a script defect, fix it on `main`, then cut a new version and tag.                                                                                                                                                                              |

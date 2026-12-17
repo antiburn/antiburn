@@ -1,4 +1,5 @@
-name: Release engine
+name: Release
+run-name: Release engine ${{ github.ref_name }}
 
 # Cuts a DRAFT GitHub Release for the `antiburn-local` engine crate from an
 # `antiburn-local-v<version>` tag.
@@ -36,10 +37,20 @@ jobs:
       prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       # Third-party actions are pinned by immutable commit SHA.
-      - name: Checkout
+      - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
 
-      - name: Install Node
+      - name: Require an annotated engine tag at the checked-out commit
+        id: annotation
+        run: |
+          if [[ "$(git cat-file -t "$GITHUB_REF")" != tag || "$(git rev-parse "$GITHUB_REF^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::The engine release needs an annotated tag at the release commit."
+            exit 1
+          fi
+
+      - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -63,7 +74,7 @@ jobs:
             found { print }
           ' crates/antiburn-local/CHANGELOG.md)
           if [[ -z "$(printf '%s' "$notes" | tr -d '[:space:]')" ]]; then
-            echo "::error file=crates/antiburn-local/CHANGELOG.md::No changelog section found for ${VERSION}. Add '## [${VERSION}] - <date>' and re-tag."
+            echo "::error file=crates/antiburn-local/CHANGELOG.md::No changelog section found for ${VERSION}. Add the section and cut a new version."
             exit 1
           fi
           printf '%s\n' "$notes" > RELEASE-NOTES.md
@@ -77,7 +88,7 @@ jobs:
           if-no-files-found: error
 
   trusted-main-ci:
-    name: Trust exact main CI
+    name: Verify the exact main validation run
     needs: verify
     runs-on: ubuntu-24.04
     permissions:
@@ -87,10 +98,10 @@ jobs:
       run_url: ${{ steps.ci.outputs.run_url }}
       sha: ${{ steps.ci.outputs.sha }}
     steps:
-      - name: Checkout
+      - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Node
+      - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -124,26 +135,32 @@ jobs:
       desktop: false
 
   package:
-    name: Package and draft
+    name: Package the engine
     needs: [verify, trusted-main-ci, dependency-checks]
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: read
     steps:
-      - name: Checkout
+      - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Rust toolchain
+      - name: Set up Rust
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable branch
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Install cargo-cyclonedx
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install Nextest and cargo-cyclonedx
         uses: taiki-e/install-action@b20dedce73af6905cdc30d6611090c9b67557c8d # v2
         with:
-          tool: cargo-cyclonedx
+          tool: nextest,cargo-cyclonedx
+
+      - name: Fetch Rust dependencies
+        run: cargo fetch --locked
 
       - name: Download the release notes
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -151,12 +168,9 @@ jobs:
           name: engine-release-notes
           path: notes
 
-      # The tarball is built from the tagged tree through `git archive`, so it
-      # holds exactly what the tag points at and nothing a runner left behind.
-      # It is assembled deterministically — fixed order, fixed timestamps, no
-      # owner — so two runs of this tag produce the same bytes and the same
-      # checksum.
-      - name: Package the source tarball
+      # Only the standalone manifest and lock differ from the tagged files.
+      - name: Stage the engine sources
+        id: stage
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
@@ -170,14 +184,20 @@ jobs:
           git archive --format=tar HEAD:crates/antiburn-local -- \
             . ':(exclude)tests/live_catalog_drift.rs' | tar -x -C "$stage"
           git archive --format=tar HEAD -- \
+            LICENSE NOTICE THIRD_PARTY_NOTICES \
             docs/check-coverage.md docs/session-coverage.md docs/support.md \
             fixtures/pricing/rates.json fixtures/pricing/mixed-model.json \
             fixtures/cloud/six-routes/opencode/opencode.sql \
             | tar -x -C "$stage"
-          # Include the project licence and notice in the source tarball.
-          cp LICENSE NOTICE THIRD_PARTY_NOTICES "$stage/"
-          test -f "$stage/Cargo.toml"
-          test -f "$stage/Cargo.lock"
+          node scripts/prepare-release-workspace.mjs engine "$stage"
+
+      - name: Package the source tarball
+        id: archive
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          name="antiburn-local-${VERSION}"
           tar --create --gzip \
             --sort=name \
             --mtime="$(git log -1 --format=%cI HEAD)" \
@@ -191,52 +211,91 @@ jobs:
           tar --list --file "dist/${name}.tar.gz" > "${RUNNER_TEMP}/tarball-listing.txt"
           head -n 20 "${RUNNER_TEMP}/tarball-listing.txt"
 
-      # Main CI tests the repository tree. This step proves that the packaged
-      # tarball builds and passes its tests without the rest of the tree.
-      - name: Test the extracted source archive
+      - name: Extract the archive outside the checkout
+        id: extract
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
           archive_test=$(mktemp -d "${RUNNER_TEMP}/engine-archive-test.XXXXXX")
           tar -xzf "dist/antiburn-local-${VERSION}.tar.gz" -C "$archive_test"
-          cd "$archive_test/antiburn-local-${VERSION}"
-          cargo test --locked -- --test-threads=1
+          engine="$archive_test/antiburn-local-${VERSION}"
+          if grep -Eq '^name = "tauri(-[^"]+)?"$' "$engine/Cargo.lock"; then
+            echo "::error::The standalone engine cannot depend on Tauri."
+            exit 1
+          fi
+          echo "ENGINE_DIR=$engine" >> "$GITHUB_ENV"
+
+      - name: Run Rust tests
+        working-directory: ${{ env.ENGINE_DIR }}
+        run: |
+          cargo nextest run --locked --offline
+          cargo test --doc --locked --offline
 
       - name: Inventory the engine dependency tree
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          cargo cyclonedx \
-            --manifest-path crates/antiburn-local/Cargo.toml \
+          cd "$ENGINE_DIR"
+          CARGO_NET_OFFLINE=true cargo cyclonedx \
+            --manifest-path Cargo.toml \
             --format json \
             --all \
             --target all \
             --spec-version 1.5 \
             --override-filename "antiburn-local-${VERSION}"
-          produced=$(find crates/antiburn-local -maxdepth 1 -type f \
-            -name "antiburn-local-${VERSION}*.json" | sort | head -n 1)
-          if [[ -z "$produced" ]]; then
-            echo "::error::cargo-cyclonedx produced no inventory for the engine."
-            exit 1
-          fi
-          mv "$produced" "dist/antiburn-local-${VERSION}.cdx.json"
+          cmp Cargo.lock "$RUNNER_TEMP/stage/antiburn-local-${VERSION}/Cargo.lock"
+          jq -e --arg version "$VERSION" '
+            .metadata.component.name == "antiburn-local" and
+            .metadata.component.version == $version and
+            any(.components[]; .name == "libsqlite3-sys") and
+            all(.components[]; .name | test("^tauri(-|$)") | not)
+          ' "antiburn-local-${VERSION}"*.json > /dev/null
+          mv "antiburn-local-${VERSION}"*.json "$GITHUB_WORKSPACE/dist/antiburn-local-${VERSION}.cdx.json"
 
       - name: Assemble the release directory
         run: |
           set -euo pipefail
           cp notes/RELEASE-NOTES.md dist/
-          (cd dist && find . -maxdepth 1 -type f -printf '%f\0' | sort -z \
+          (cd dist && find . -maxdepth 1 -type f -printf '%f\0' | LC_ALL=C sort -z \
             | xargs -0 sha256sum) > "${RUNNER_TEMP}/SHA256SUMS"
           mv "${RUNNER_TEMP}/SHA256SUMS" dist/SHA256SUMS
           (cd dist && sha256sum --check SHA256SUMS)
           ls -l dist
 
-      # Attestation persistence is plan-gated on private repositories, so while
-      # the repository is private these two steps skip themselves; they activate
-      # automatically the day the repository becomes public. No other step
-      # consumes their outputs.
+      - name: Upload the engine assets
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: engine-release
+          path: dist
+          if-no-files-found: error
+
+  draft:
+    name: Draft the engine release
+    needs: [verify, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download the engine assets
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: engine-release
+          path: dist
+
+      - name: Verify release artifacts
+        working-directory: dist
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          sha256sum RELEASE-NOTES.md "antiburn-local-${VERSION}.cdx.json" \
+            "antiburn-local-${VERSION}.tar.gz" | cmp - SHA256SUMS
+          test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 4
+
       - name: Attest the build provenance
         id: attest
         if: ${{ !github.event.repository.private }}

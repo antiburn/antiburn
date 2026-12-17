@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { posix } from "node:path";
 import test from "node:test";
 import { parse } from "yaml";
 
@@ -74,27 +72,19 @@ test("notice generation runs only for same-repository Dependabot pull requests",
   assert.equal(job.permissions, undefined);
 });
 
-test("Dependabot covers each maintained Rust lockfile", () => {
+test("Dependabot updates the workspace and preserves SQLite compatibility", () => {
   const cargo = dependabot.updates.find(
     (update) => update["package-ecosystem"] === "cargo",
   );
-  const files = execFileSync(
-    "git",
-    ["ls-files", "-z", "--", "*Cargo.lock", ":!**/vendor/**", ":!**/tests/**"],
-    { cwd: new URL("../", import.meta.url), encoding: "utf8" },
-  );
-  for (const file of files.split("\0").filter(Boolean)) {
-    const root = posix.dirname(`/${file}`);
-    assert.equal(
-      cargo.directories.filter((pattern) => posix.matchesGlob(root, pattern))
-        .length,
-      1,
-      `Expected one Dependabot entry for ${root}`,
-    );
-  }
+  assert.equal(cargo.directory, "/");
+  assert.deepEqual(cargo.ignore.map((entry) => entry["dependency-name"]).sort(), [
+    "libsqlite3-sys",
+    "rusqlite",
+  ]);
+  assert.ok(generation.on.pull_request.paths.includes("Cargo.lock"));
 });
 
-test("generation fetches each Rust notice workspace before generating notices", () => {
+test("generation fetches the locked workspace before generating notices", () => {
   const steps = generation.jobs.generate.steps;
   const fetchIndex = steps.findIndex(
     (step) => step.name === "Fetch Rust dependencies",
@@ -104,13 +94,7 @@ test("generation fetches each Rust notice workspace before generating notices", 
   );
 
   assert.ok(fetchIndex >= 0 && fetchIndex < generationIndex);
-  assert.deepEqual(
-    steps[fetchIndex].run.trim().split("\n"),
-    ["crates/antiburn-local", "apps/desktop/src-tauri", "apps/cli"].map(
-      (directory) =>
-        `cargo fetch --locked --manifest-path ${directory}/Cargo.toml`,
-    ),
-  );
+  assert.equal(steps[fetchIndex].run, "cargo fetch --locked");
 });
 
 test("generation installs without lifecycle scripts and uploads only changed notices", () => {

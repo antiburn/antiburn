@@ -28,7 +28,7 @@ export function artifactPaths(
       targetDir,
       target,
       debug ? "debug" : "release",
-      windows ? "antiburn.exe" : "antiburn",
+      windows ? "antiburn-cli.exe" : "antiburn-cli",
     ),
     destination: join(output, windows ? "antiburn-cli.exe" : "antiburn-cli"),
   };
@@ -92,7 +92,7 @@ export function build(
       "--target",
       target,
       "--bin",
-      "antiburn",
+      "antiburn-cli",
     ],
     { stdio: "inherit", env },
   );

@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   prepare:
+    name: Verify the notice source
     if: >-
       github.repository == 'antiburn/antiburn' &&
       github.event.workflow_run.event == 'pull_request' &&
@@ -49,7 +50,7 @@ jobs:
           git check-ref-format --branch "$HEAD_BRANCH"
           pull_requests="$(gh api -X GET "repos/${GITHUB_REPOSITORY}/pulls" -f state=open -f head="${HEAD_OWNER}:${HEAD_BRANCH}" -f base=main -f per_page=100)"
           source="$(printf '%s' "$pull_requests" | node scripts/verify-dependabot-notice-run.mjs)"
-          if [[ "$(printf '%s' "$source" | jq -r '.eligible // true')" == "false" ]]; then
+          if [[ "$(printf '%s' "$source" | jq -r '.eligible != false')" == "false" ]]; then
             echo "No open Dependabot pull request remains for this workflow run."
             {
               echo "artifact_id="
@@ -83,6 +84,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   write:
+    name: Update dependency notices
     needs: prepare
     if: needs.prepare.outputs.artifact_id != ''
     runs-on: ubuntu-24.04

@@ -1,7 +1,3 @@
-# Standalone workspace root: the engine never joins the private workspace and
-# resolves with its own lockfile.
-[workspace]
-
 [package]
 name = "antiburn-local"
 version = "0.16.0"
@@ -21,10 +17,7 @@ path = "src/lib.rs"
 # A consumer's dev-dependency keeps them out of release runtime builds.
 test-instrumentation = []
 
-# Local-dependence contract: this crate needs no service of ours and depends
-# on no private workspace packages. It uses only the network a feature
-# actually needs — none, today. Every dependency added here must pass the
-# dependency-license check against the crate's own lockfile.
+# Keep the engine independent of workspace packages and network services.
 [dependencies]
 base64 = "0.23"
 anyhow = "1"
@@ -88,6 +81,3 @@ harness = false
 [[bench]]
 name = "memory_baseline"
 harness = false
-
-[patch.crates-io]
-libsqlite3-sys = { path = "vendor/libsqlite3-sys" }

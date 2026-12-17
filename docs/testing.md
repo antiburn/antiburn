@@ -4,6 +4,12 @@ Use Nextest for Rust tests and Vitest for TypeScript and React tests. Keep brows
 
 ## Rust test files
 
+Use the root Cargo workspace for product tests. Check shared behavior once in
+the library that owns it. Keep command, platform and filesystem tests where
+they can detect a failure that a library test cannot. Avoid mounting the same
+test module in several binaries. CI enables `cloud` in the normal package run.
+See [validation scope](ci-release-efficiency.md) for package selection.
+
 Keep a small test block inline when the full source file stays short and readable. Move larger blocks beside their feature:
 
 ```text

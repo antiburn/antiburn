@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "antiburn-anchored-window"
 version = "0.1.0"

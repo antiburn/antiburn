@@ -23,7 +23,7 @@ function fixture() {
       '{"version":"0.9.0","identifier":"synthetic.app"}\n',
     "apps/desktop/src-tauri/Cargo.toml":
       '[package]\nname = "antiburn"\nversion = "0.9.0"\n\n[dependencies]\nsynthetic = "0.9.0"\n',
-    "apps/desktop/src-tauri/Cargo.lock":
+    "Cargo.lock":
       'version = 4\n\n[[package]]\nname = "antiburn"\nversion = "0.9.0"\n\n[[package]]\nname = "synthetic"\nversion = "0.9.0"\nchecksum = "synthetic"\n',
   };
   for (const [file, content] of Object.entries(files)) {
@@ -52,14 +52,14 @@ test("changes application versions while preserving dependency versions", () => 
       data.read("apps/desktop/src-tauri/Cargo.toml"),
       /synthetic = "0.9.0"/,
     );
-    const lock = data.read("apps/desktop/src-tauri/Cargo.lock");
+    const lock = data.read("Cargo.lock");
     assert.equal((lock.match(/version = "0.10.0-rc.1"/g) ?? []).length, 1);
     assert.match(
       lock,
       /name = "synthetic"\nversion = "0.9.0"\nchecksum = "synthetic"/,
     );
     prepareAppVersion(data.root, "0.10.0-rc.1");
-    assert.equal(data.read("apps/desktop/src-tauri/Cargo.lock"), lock);
+    assert.equal(data.read("Cargo.lock"), lock);
   } finally {
     rmSync(data.root, { recursive: true, force: true });
   }
@@ -69,7 +69,7 @@ test("a missing application lock entry fails before any file is changed", () => 
   const data = fixture();
   try {
     writeFileSync(
-      join(data.root, "apps/desktop/src-tauri/Cargo.lock"),
+      join(data.root, "Cargo.lock"),
       "version = 4\n",
     );
     assert.throws(
@@ -102,7 +102,7 @@ test("supports CRLF manifests and lockfiles", () => {
       /version = "0.10.0"\r\n/,
     );
     assert.match(
-      data.read("apps/desktop/src-tauri/Cargo.lock"),
+      data.read("Cargo.lock"),
       /version = "0.10.0"\r\n/,
     );
   } finally {

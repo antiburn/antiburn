@@ -1,7 +1,7 @@
 # cargo-deny configuration for the antiburn-local engine.
 #
 # CI runs `cargo deny --locked check bans licenses` and
-# `cargo deny --locked check advisories` against the engine's own lockfile.
+# `cargo deny --locked check advisories` against the engine dependency graph.
 # Both halves matter and both are run: every dependency must carry an allowed
 # license. None of the telemetry/analytics SDKs in the `[bans]` block below may
 # appear at all —

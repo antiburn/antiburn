@@ -5,6 +5,11 @@ name: Installer tests
 
 on:
   workflow_call:
+    inputs:
+      windows_arm64:
+        description: Check the native ARM64 installer and signing tools for a release.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,23 +19,20 @@ env:
 
 jobs:
   installers:
-    name: installer scripts (${{ matrix.name }})
+    name: Installer validation (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: POSIX
-            os: ubuntu-24.04
-          - name: Windows
-            os: windows-latest
-          - name: Windows ARM64
-            os: windows-11-arm
+        os: >-
+          ${{ fromJSON(inputs.windows_arm64
+            && '["ubuntu-24.04","windows-latest","windows-11-arm"]'
+            || '["ubuntu-24.04","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Checkout
+      - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Node
+      - name: Set up Node.js
         if: runner.os == 'Linux'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -84,7 +86,7 @@ jobs:
             throw "PSScriptAnalyzer found $($findings.Count) issue(s)."
           }
 
-      - name: Check x64 signing tools on both Windows architectures
+      - name: Check x64 signing tools on Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |

@@ -217,6 +217,21 @@ Keep test files focused:
 Run the relevant formatter, linter, type checks, and tests for every change. Use
 the commands in `CONTRIBUTING.md` and `apps/desktop/README.md`.
 
+Use the root Cargo workspace and lockfile for product crates. Keep the external
+SQLite consumer and vendored sources independent. Add regressions to existing
+suites unless they require another runtime. Run Cloud support in normal CI.
+Update [validation scope](docs/ci-release-efficiency.md) when shared inputs
+change. Use sentence case for jobs and steps. Name jobs by area, such as
+`Backend validation`, and steps by action, such as `Run Rust tests`. Keep
+`Select validation checks` and `Finalise validation` on every PR.
+
+Use Windows x64 only in Validate, including installer checks, version bumps,
+scheduled runs and manual runs. Follow the [release runbook](docs/runbooks/release.md)
+for tags and manual builds. Application Release builds and signs all six targets
+and checks installers on Windows x64 and ARM64 without waiting for Validate.
+Engine Release requires a successful Validate push for the exact `main` commit.
+Only publication of a stable desktop release updates the Homebrew tap.
+
 Use `cargo nextest run` for Rust test execution. Select the changed package,
 test target, or test-name filter during implementation. Run the full affected
 workspace suite at final integration instead of repeating it after every edit.

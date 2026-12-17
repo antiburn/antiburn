@@ -21,12 +21,13 @@ the engine dependency alone does not apply the WAL initialization fix.
 Public modules and compatibility changes are documented in the
 [crate changelog](CHANGELOG.md). The [API support notes](API-SUPPORT.md)
 classify public surfaces that the desktop application does not call directly.
-Run the standalone checks with:
+Run these checks from the engine directory or the extracted source archive:
 
 ```bash
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --locked --all-targets -- -D warnings
+cargo nextest run --locked
+cargo test --locked --doc
 ```
 
 The project is licensed under the [MIT License](../../LICENSE).
