@@ -131,7 +131,21 @@ fn a_changed_child_directory_restarts_the_inventory() {
     assert!(scan.directories.is_empty());
     assert!(!turn.complete);
     journal(&child, "2026-11-02T00-00-00Z", SESSION);
-    fs::File::open(&child)
+    let mut directory = fs::File::options();
+    directory.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+        };
+        // Windows requires a directory handle with permission to change timestamps.
+        directory
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .access_mode(FILE_WRITE_ATTRIBUTES);
+    }
+    directory
+        .open(&child)
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH)
         .unwrap();
