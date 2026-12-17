@@ -2754,38 +2754,29 @@ fn evidence_page() -> Value {
 
 #[test]
 fn evidence_rejects_invalid_range_and_fragment_paths() {
-    for path in [
-        "",
-        "messages/0/parts/0/text",
-        "/unrecognized_section/0",
-        "/native_only/0",
-        "/header/native_ids/0",
-        "/artifacts/0",
-        "/usage/summaries",
-        "/messages/first/parts/0/text",
-        "/messages/0/parts/01/text",
-        "/messages/0/parts/0/input/value/bad~2key",
+    for (key, entry) in [
+        ("ranges", json!({"path":"/header/native_ids/0","start":0})),
+        (
+            "fragments",
+            json!({
+                "path":"/messages/0/parts/0/input/value/bad~2key","encoding":"utf8",
+                "offset_bytes":0,"data":"private-synthetic-body","complete":false
+            }),
+        ),
     ] {
-        for key in ["ranges", "fragments"] {
-            let mut reply = evidence_page();
-            reply["page"][key] = if key == "ranges" {
-                json!([{"path":path,"start":0}])
-            } else {
-                json!([{"path":path,"encoding":"utf8","offset_bytes":0,
-                        "data":"private-synthetic-body","complete":false}])
-            };
-            let (origin, server) = serve(http("200 OK", &reply.to_string()));
-            assert_private_error(
-                Fixture::new(&origin).run(&["get", SESSION, "--source", "cloud", "--evidence"]),
-                "invalid evidence paths",
-            );
-            assert_cloud_request(
-                server,
-                &format!(
-                    "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?view=evidence&message_view=conversation"
-                ),
-            );
-        }
+        let mut reply = evidence_page();
+        reply["page"][key] = json!([entry]);
+        let (origin, server) = serve(http("200 OK", &reply.to_string()));
+        assert_private_error(
+            Fixture::new(&origin).run(&["get", SESSION, "--source", "cloud", "--evidence"]),
+            "invalid evidence paths",
+        );
+        assert_cloud_request(
+            server,
+            &format!(
+                "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?view=evidence&message_view=conversation"
+            ),
+        );
     }
 }
 

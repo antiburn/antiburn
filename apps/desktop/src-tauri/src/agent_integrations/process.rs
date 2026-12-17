@@ -51,27 +51,19 @@ mod tests {
 
     #[test]
     fn successful_probe_does_not_leave_background_helpers_running() {
-        let temp = tempfile::tempdir().unwrap();
-        let marker = temp.path().join("marker");
-        let script = "(/bin/sleep 0.2; printf leaked > \"$1\") & printf ok";
+        // The runner drains stdout to EOF. A surviving helper would append to it.
+        let script = "(/bin/sleep 1; printf leaked) & printf ok";
         assert_eq!(
             NativeRunner
                 .run(
                     Path::new("/bin/sh"),
-                    &[
-                        "-c".into(),
-                        script.into(),
-                        "probe".into(),
-                        marker.to_string_lossy().into_owned()
-                    ],
+                    &["-c".into(), script.into()],
                     &BTreeMap::new(),
                     PROBE_TIMEOUT
                 )
                 .unwrap(),
             "ok"
         );
-        std::thread::sleep(Duration::from_millis(400));
-        assert!(!marker.exists());
     }
 
     #[test]
@@ -114,24 +106,53 @@ mod tests {
 
     #[test]
     fn probe_timeout_stops_descendants() {
+        use std::io::{ErrorKind, Read};
+        use std::os::unix::fs::OpenOptionsExt;
+
         let temp = tempfile::tempdir().unwrap();
-        let marker = temp.path().join("marker");
+        let pipe = temp.path().join("probe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut reader = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&pipe)
+            .unwrap();
+        // The helper inherits fd 3. Only its exit can close the last writer after timeout.
         assert_eq!(
             NativeRunner.run(
                 Path::new("/bin/sh"),
                 &[
                     "-c".into(),
-                    "(/bin/sleep 0.3; printf leaked > \"$1\") & wait".into(),
+                    "exec 3>\"$1\"; /bin/sleep 5 & printf started >&3; wait".into(),
                     "probe".into(),
-                    marker.to_string_lossy().into_owned(),
+                    pipe.to_string_lossy().into_owned(),
                 ],
                 &BTreeMap::new(),
-                Duration::from_millis(50),
+                Duration::from_millis(150),
             ),
             Err(ProcessError::Timeout)
         );
-        std::thread::sleep(Duration::from_millis(500));
-        assert!(!marker.exists());
+        let mut started = [0; 7];
+        reader.read_exact(&mut started).unwrap();
+        assert_eq!(&started, b"started");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match reader.read(&mut [0]) {
+                Ok(0) => break,
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::park_timeout(Duration::from_millis(5));
+                }
+                result => panic!("Expected the helper to close the pipe, got {result:?}"),
+            }
+        }
     }
 
     #[test]

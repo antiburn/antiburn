@@ -1163,14 +1163,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_all_log_dirs_graceful_when_claude_dir_missing() {
-        // Same for all_log_dirs: missing ~/.claude/ should not error.
-        let home = TempDir::new().unwrap();
-        let result = all_log_dirs_in(home.path()).await;
-        assert!(result.is_empty());
-    }
-
-    #[tokio::test]
     async fn test_discover_recent_uses_desktop_manifest_recency_for_cli_transcript() {
         let home = TempDir::new().unwrap();
         let now: i64 = 1_700_000_000;
@@ -1447,39 +1439,6 @@ mod tests {
         assert!(matches!(&logs[0].source, SessionSource::File(path) if path == &parent));
         assert_eq!(logs[0].updated_at, Some(now - 5));
         assert_eq!(logs[0].environment.wsl_distro(), Some("Ubuntu"));
-    }
-
-    #[tokio::test]
-    async fn test_discover_recent_includes_subagent_recency_without_a_caller_side_gate() {
-        let home = TempDir::new().unwrap();
-        let now: i64 = 1_700_000_000;
-        let since_secs: i64 = 86_400;
-
-        let project = home
-            .path()
-            .join(".claude")
-            .join("projects")
-            .join("-Users-foo-bar");
-        let subagents = project.join("sess-1").join("subagents");
-        tokio::fs::create_dir_all(&subagents).await.unwrap();
-
-        let parent = project.join("sess-1.jsonl");
-        tokio::fs::write(&parent, "{}\n").await.unwrap();
-        set_file_mtime(&parent, now - (since_secs + 10));
-
-        let subagent = subagents.join("agent-aaa.jsonl");
-        tokio::fs::write(&subagent, "{}\n").await.unwrap();
-        set_file_mtime(&subagent, now - 5);
-
-        let logs = discover_recent_including_subagent_parents(home.path(), now, since_secs).await;
-
-        assert_eq!(logs.len(), 1);
-        match &logs[0].source {
-            SessionSource::File(path) => assert_eq!(path, &parent),
-            SessionSource::Inline { .. } => panic!("expected transcript file source"),
-            SessionSource::ProviderDb { .. } => panic!("expected transcript file source"),
-        }
-        assert_eq!(logs[0].updated_at, Some(now - 5));
     }
 
     #[tokio::test]

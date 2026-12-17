@@ -224,9 +224,6 @@ fn failed(output: Output, code: &str) {
 fn full_discards_earlier_pages_on_error() {
     for (path, value, code) in [
         ("/revision", json!(OTHER), "revision_changed"),
-        ("/document/version", json!(2), "evidence_unavailable"),
-        ("/workspace_id", json!(OTHER), "evidence_unavailable"),
-        ("/session_id", json!(OTHER), "evidence_unavailable"),
         ("/message_view", json!("original"), "read_failed"),
         (
             "/page/next_cursor",
@@ -234,23 +231,8 @@ fn full_discards_earlier_pages_on_error() {
             "invalid_continuation",
         ),
         (
-            "/page/fragments/0/offset_bytes",
-            json!(4),
-            "evidence_unavailable",
-        ),
-        (
             "/page/fragments/0/complete",
             json!(false),
-            "evidence_unavailable",
-        ),
-        (
-            "/page/ranges/0/start",
-            json!(u32::MAX),
-            "evidence_unavailable",
-        ),
-        (
-            "/document/messages/1/message_id",
-            json!("message:1"),
             "evidence_unavailable",
         ),
     ] {

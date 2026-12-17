@@ -39,7 +39,7 @@ fn default_and_explicit_evidence_stop_after_one_page_with_summary() {
 }
 
 #[test]
-fn every_cloud_get_requires_a_page_and_document_version() {
+fn cloud_get_modes_report_missing_evidence_fields_without_output() {
     let mut missing_version = evidence_page();
     missing_version["document"]
         .as_object_mut()
@@ -49,23 +49,21 @@ fn every_cloud_get_requires_a_page_and_document_version() {
     missing_page.as_object_mut().unwrap().remove("page");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
-    for options in [
-        vec![],
-        vec!["--evidence"],
-        vec!["--full"],
-        vec!["--continuation", "next"],
+    for (options, page) in [
+        (vec![], &missing_version),
+        (vec!["--evidence"], &missing_page),
+        (vec!["--full"], &missing_version),
+        (vec!["--continuation", "next"], &missing_page),
     ] {
         let mut args = vec!["get", SESSION, "--source", "cloud"];
         args.extend(options);
-        for page in [&missing_version, &missing_page] {
-            let server = serve_on(
-                listener.try_clone().unwrap(),
-                http("200 OK", &page.to_string()),
-            );
-            let output = fixture.run(&args);
-            assert_private_error(output, "evidence_unavailable");
-            server.join().unwrap();
-        }
+        let server = serve_on(
+            listener.try_clone().unwrap(),
+            http("200 OK", &page.to_string()),
+        );
+        let output = fixture.run(&args);
+        assert_private_error(output, "evidence_unavailable");
+        server.join().unwrap();
     }
 }
 

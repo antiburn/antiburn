@@ -742,63 +742,29 @@ mod tests {
      * ------------------------------------------------------------------- */
 
     #[test]
-    fn a_zero_usage_reset_landing_on_the_projected_boundary_is_dropped() {
-        // Five-hour (18,000-second) window, currently unused, whose stated
-        // reset lands almost exactly 18,000 seconds from now: a rolling
-        // projection, not a commitment. This is the shared helper
-        // `codex.rs` also exercises against its own account-wide windows —
-        // covered here as well because `parse_bucket` calls it with a
-        // minutes-to-seconds conversion this test is also checking.
-        let observed_at = at(NOW);
-        let projected = observed_at + time::Duration::seconds(18_000);
-        assert!(is_sliding_reset_projection(
-            projected + time::Duration::seconds(30),
-            observed_at,
-            18_000,
-            0.0
-        ));
-    }
-
-    #[test]
-    fn a_zero_usage_reset_far_from_the_projected_boundary_is_kept() {
-        let observed_at = at(NOW);
-        let real_reset = observed_at + time::Duration::hours(2);
-        assert!(!is_sliding_reset_projection(
-            real_reset,
-            observed_at,
-            18_000,
-            0.0
-        ));
-    }
-
-    #[test]
-    fn a_nonzero_usage_reset_is_never_treated_as_a_projection() {
-        // Even one that lands exactly on the boundary: a window that has
-        // actually been used has a real reset, whatever its timing looks
-        // like.
-        let observed_at = at(NOW);
-        let projected = observed_at + time::Duration::seconds(18_000);
-        assert!(!is_sliding_reset_projection(
-            projected,
-            observed_at,
-            18_000,
-            4.0
-        ));
-    }
-
-    #[test]
-    fn the_discard_clears_only_the_timestamp_and_keeps_the_window() {
-        let mut windows = Vec::new();
-        let mut seen = HashSet::new();
-        let observed_at = at(NOW);
-        let projected_epoch = (observed_at + time::Duration::minutes(300)).unix_timestamp();
-        let bucket = serde_json::json!({
-            "primary": {"usedPercent": 0.0, "windowDurationMins": 300, "resetsAt": projected_epoch}
-        });
-        parse_bucket("default", &bucket, observed_at, &mut windows, &mut seen).unwrap();
-        assert_eq!(windows.len(), 1);
-        assert_eq!(windows[0].resets_at, None);
-        assert_eq!(windows[0].used_percent, Some(0.0));
+    fn bucket_discards_only_projected_resets_and_keeps_the_window() {
+        for (used, seconds, expected) in [
+            (0.0, 18_000, None),
+            (0.0, 18_030, None),
+            (0.0, 7_200, Some(at(NOW + 7_200))),
+            (4.0, 18_000, Some(at(NOW + 18_000))),
+        ] {
+            let mut windows = Vec::new();
+            let bucket = serde_json::json!({
+                "primary": {"usedPercent": used, "windowDurationMins": 300, "resetsAt": NOW + seconds}
+            });
+            parse_bucket(
+                "default",
+                &bucket,
+                at(NOW),
+                &mut windows,
+                &mut HashSet::new(),
+            )
+            .unwrap();
+            assert_eq!(windows.len(), 1);
+            assert_eq!(windows[0].resets_at, expected);
+            assert_eq!(windows[0].used_percent, Some(used));
+        }
     }
 
     /* ---------------------------------------------------------------------

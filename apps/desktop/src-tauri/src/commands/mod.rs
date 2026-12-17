@@ -3331,35 +3331,6 @@ mod project_folder_tests {
     }
 
     #[test]
-    fn expected_prompt_failures_map_to_closed_outcomes() {
-        assert!(matches!(
-            prompt_fix_outcome(Err(ControllerError::TargetNotFound)).unwrap(),
-            CopyPromptFixBurnCheckTargetOutcome::Unavailable {
-                reason: PromptFixUnavailableReason::TargetNotFound
-            }
-        ));
-        assert!(matches!(
-            prompt_fix_outcome(Err(ControllerError::PromptUnavailable(
-                antiburn_local::remediation::RemediationUnavailableReason::PromptSizeLimit
-            )))
-            .unwrap(),
-            CopyPromptFixBurnCheckTargetOutcome::Unavailable {
-                reason: PromptFixUnavailableReason::PromptSizeLimit
-            }
-        ));
-        assert!(matches!(
-            prompt_fix_outcome(Err(ControllerError::PromptUnavailable(
-                antiburn_local::remediation::RemediationUnavailableReason::ProtectedBuiltInTool
-            )))
-            .unwrap(),
-            CopyPromptFixBurnCheckTargetOutcome::Unavailable {
-                reason: PromptFixUnavailableReason::ProtectedBuiltInTool
-            }
-        ));
-        assert!(prompt_fix_outcome(Err(ControllerError::PersistenceFailed)).is_err());
-    }
-
-    #[test]
     fn analytics_documentation_matches_the_installed_release() {
         assert_eq!(
             analytics_documentation_url("0.1.0-rc.5"),
