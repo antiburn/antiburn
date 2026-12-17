@@ -28,7 +28,7 @@ async function pickFolder(page: Page, path: string | null) {
   await addFolder(page).click()
 }
 
-async function chooseWorkspace(page: Page, folder: string, label: "Personal" | "Studio Team") {
+async function chooseWorkspace(page: Page, folder: string, label: string) {
   await workspace(page, folder).click()
   await page.getByRole("menuitemradio", { name: label, exact: true }).click()
 }
@@ -36,7 +36,7 @@ async function chooseWorkspace(page: Page, folder: string, label: "Personal" | "
 async function addStudioWithWorkspaceOverride(page: Page) {
   await page.getByRole("button", { name: "Add Studio", exact: true }).click()
   await chooseWorkspace(page, "Brand", "Studio Team")
-  await page.getByRole("button", { name: "Use Studio Team" }).click()
+  await page.getByRole("button", { name: "Change workspace" }).click()
 }
 
 async function capture(page: Page, testInfo: TestInfo, name: string) {
@@ -228,13 +228,26 @@ test("keeps child removal reversible and confirms an all-or-nothing parent remov
   await expect(removeCampaigns).toBeVisible()
 
   await chooseWorkspace(page, "Brand", "Personal")
-  const workspaceDialog = page.getByRole("dialog", { name: /Change Brand/ })
+  const workspaceDialog = page.getByRole("dialog", { name: "Change where this folder syncs?" })
   await expect(workspaceDialog).toContainText("Personal")
-  await expect(workspaceDialog).toContainText("Studio")
-  await workspaceDialog.getByRole("button", { name: "Cancel" }).click()
+  await expect(workspaceDialog).toContainText(
+    "This folder will use a different workspace than its parent",
+  )
+  const optOut = workspaceDialog.getByRole("checkbox", {
+    name: "Don’t ask again for this workspace",
+  })
+  await expect(optOut).toBeVisible()
+  await expect(optOut).not.toBeChecked()
+  const cancelWorkspaceChange = workspaceDialog.getByRole("button", { name: "Cancel" })
+  const [optOutBottom, cancelBounds] = await Promise.all([
+    optOut.evaluate((input) => input.closest("label")!.getBoundingClientRect().bottom),
+    cancelWorkspaceChange.boundingBox(),
+  ])
+  expect(cancelBounds!.y - optOutBottom).toBe(20)
+  await cancelWorkspaceChange.click()
   await expect(workspace(page, "Brand")).toHaveAccessibleName(/Studio Team/)
   await chooseWorkspace(page, "Brand", "Personal")
-  await workspaceDialog.getByRole("button", { name: "Use Personal" }).click()
+  await workspaceDialog.getByRole("button", { name: "Change workspace" }).click()
 
   await removeStudio.click()
   const removal = page.getByRole("dialog", { name: "Remove Studio?" })
@@ -258,12 +271,139 @@ test("keeps child removal reversible and confirms an all-or-nothing parent remov
 
   await openFolders(page, "removal")
   await chooseWorkspace(page, "Brand", "Personal")
-  await workspaceDialog.getByRole("button", { name: "Use Personal" }).click()
+  await workspaceDialog.getByRole("button", { name: "Change workspace" }).click()
   await removeStudio.click()
   await removal.getByRole("button", { name: "Remove all" }).click()
   await expect(workspace(page, "Brand")).toHaveCount(0)
   await expect(workspace(page, "Campaigns")).toHaveCount(0)
   await expect(page.getByRole("button", { name: "Add Studio" })).toBeVisible()
+})
+
+test("keeps the follows badge inline and reveals a truncated parent name", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  await openFolders(page, "workspace-change")
+  const folder = workspace(page, "customer-platform-infrastructure")
+  await folder.focus()
+  await page.keyboard.press("ArrowDown")
+  const option = page.getByRole("menuitemradio", { name: "Personal", checked: true })
+  const relationship =
+    'Follows "Studio Customer Platform Infrastructure and Developer Experience Projects"'
+  const badge = option.locator(".folder-sync-follow-badge")
+  const badgeName = badge.locator(".truncate")
+  const destination = option.locator(".folder-sync-option-label > .truncate")
+
+  await expect(option).toBeFocused()
+  await expect(option).toHaveAccessibleDescription(relationship)
+  await expect(badge).toHaveCSS("white-space", "nowrap")
+  expect(await destination.evaluate((name) => name.scrollWidth <= name.clientWidth)).toBe(true)
+  expect(await badgeName.evaluate((name) => name.scrollWidth > name.clientWidth)).toBe(true)
+  await expect(page.getByRole("tooltip")).toContainText(relationship)
+  await page.keyboard.press("Escape")
+  await expect(page.getByRole("menu")).toHaveCount(0)
+  await expect(folder).toBeFocused()
+
+  await folder.click()
+  await page
+    .getByRole("menuitemradio", { name: "Antiburn Research and Platform Engineering" })
+    .hover()
+  await expect(page.getByRole("tooltip")).toHaveCount(0)
+  await badge.hover()
+  await expect(page.getByRole("tooltip")).toContainText(relationship)
+})
+
+test("keeps focus on the saved choice when its workspace matches the parent", async ({
+  page,
+}) => {
+  await openFolders(page, "removal")
+  await chooseWorkspace(page, "Brand", "Personal")
+  await page.getByRole("button", { name: "Change workspace" }).click()
+  await chooseWorkspace(page, "Studio", "Personal")
+
+  const brand = workspace(page, "Brand")
+  await brand.press("ArrowDown")
+  const pinned = page.getByRole("menuitemradio", { name: "Personal", checked: true })
+  const follows = page.getByRole("menuitemradio", { name: "Personal", checked: false })
+  await expect(pinned).toBeFocused()
+  await expect(pinned).toHaveAccessibleDescription("")
+  await expect(follows).toHaveAccessibleDescription('Follows "Studio"')
+  await page.keyboard.press("ArrowDown")
+  await expect(follows).toBeFocused()
+  await page.keyboard.press("Enter")
+  await expect(brand).toBeFocused()
+
+  await chooseWorkspace(page, "Studio", "Studio Team")
+  await expect(brand).toHaveAccessibleName("Workspace for Brand, Studio Team")
+})
+
+test("fits workspace pills before truncating and keeps both actions visible in a short dialog", async ({
+  page,
+}) => {
+  const folderName = "customer-platform-infrastructure"
+  const workspaceName = "Antiburn Research and Platform Engineering"
+  await openFolders(page, "workspace-change")
+  await chooseWorkspace(page, folderName, workspaceName)
+  const dialog = page.getByRole("dialog", { name: "Change where this folder syncs?" })
+  const cancel = dialog.getByRole("button", { name: "Cancel" })
+  const changeWorkspaceAction = dialog.getByRole("button", { name: "Change workspace" })
+  const pills = dialog.locator(".folder-sync-change-name")
+  const folderNamePill = pills.nth(0)
+  const destinationPill = pills.nth(1)
+  const clipped = destinationPill.locator(".truncate")
+  const textOverflows = () =>
+    clipped.evaluate((element) => element.scrollWidth > element.clientWidth)
+  const tooltip = page.getByRole("tooltip")
+
+  await expect(cancel).toBeFocused()
+  await expect(tooltip).toHaveCount(0)
+  await expect(destinationPill).toHaveCSS("background-color", "rgba(0, 0, 0, 0.08)")
+  expect(
+    await clipped.evaluate((prefix) => {
+      const suffix = prefix.nextElementSibling!.firstElementChild!
+      const range = document.createRange()
+      range.setStart(suffix.firstChild!, 0)
+      range.setEnd(suffix.firstChild!, 1)
+      return range.getBoundingClientRect().width
+    }),
+  ).toBeGreaterThan(0)
+  const [folderBounds, destinationBounds] = await Promise.all([
+    folderNamePill.boundingBox(),
+    destinationPill.boundingBox(),
+  ])
+  expect(folderBounds!.width).toBeLessThan(destinationBounds!.width)
+  await expect.poll(textOverflows).toBe(false)
+  await page.setViewportSize({ width: 320, height: 260 })
+  await expect.poll(textOverflows).toBe(true)
+  await expect(cancel).toBeInViewport({ ratio: 1 })
+  await expect(changeWorkspaceAction).toBeInViewport({ ratio: 1 })
+  await expect(destinationPill).toContainText(workspaceName)
+  await page.keyboard.press("Shift+Tab")
+  await page.keyboard.press("Shift+Tab")
+  await expect(destinationPill).toBeFocused()
+  const dialogBody = dialog.locator(".folder-sync-dialog-body")
+  await expect.poll(() => dialogBody.evaluate((body) => body.scrollTop)).toBeGreaterThan(0)
+  await dialogBody.evaluate(
+    (body) =>
+      new Promise<void>((resolve) => {
+        body.addEventListener("scroll", () => requestAnimationFrame(() => resolve()), {
+          once: true,
+        })
+        body.scrollTop -= 1
+      }),
+  )
+  await expect(tooltip).toHaveText(workspaceName)
+  await page.keyboard.press("Escape")
+  await expect(tooltip).toHaveCount(0)
+  await expect(destinationPill).toBeFocused()
+  await cancel.click()
+  await expect(workspace(page, folderName)).toBeFocused()
+
+  await page.setViewportSize({ width: 860, height: 620 })
+  await chooseWorkspace(page, folderName, workspaceName)
+  await page.setViewportSize({ width: 320, height: 260 })
+  await destinationPill.hover()
+  await expect(page.getByRole("tooltip")).toHaveText(workspaceName)
+  await cancel.click()
+  await expect(workspace(page, folderName)).toBeFocused()
 })
 
 test("keeps the visible rows in place when removing a nested folder", async ({ page }) => {
@@ -414,7 +554,7 @@ test("uses the menu by keyboard, keeping the parent confirmation open when its m
   await expect(page.getByRole("button", { name: "Remove Studio", exact: true })).toBeFocused()
 })
 
-test("aligns checked and unchecked workspace items and reveals only a pointer-opened menu", async ({
+test("keeps the workspace menu anchored through a press and aligns the options", async ({
   page,
 }) => {
   await page.emulateMedia({ reducedMotion: "no-preference" })
@@ -429,17 +569,26 @@ test("aligns checked and unchecked workspace items and reveals only a pointer-op
       return check.getBoundingClientRect().right - element.getBoundingClientRect().right
     })
   const expectAlignedLabels = async () => {
-    const boxes = await Promise.all([
-      personal.getByText("Personal", { exact: true }).boundingBox(),
-      team.getByText("Studio Team", { exact: true }).boundingBox(),
-    ])
-    expect(boxes[0]?.x).toBeCloseTo(boxes[1]!.x, 1)
+    const [personalX, teamX] = await menu
+      .locator(".folder-sync-option-label")
+      .evaluateAll((labels) => labels.map((label) => label.getBoundingClientRect().x))
+    expect(personalX).toBeCloseTo(teamX!, 1)
   }
 
-  await trigger.click()
-  await expect(menu).toHaveCSS("animation-name", "folder-sync-menu-reveal")
-  await expect(menu).toHaveCSS("animation-duration", "0.12s")
+  const anchor = (await trigger.boundingBox())!
+  await page.mouse.move(anchor.x + anchor.width / 2, anchor.y + anchor.height / 2)
+  await page.mouse.down()
+  await expect(menu).toBeVisible()
+  await expect(trigger).toHaveCSS("scale", "none")
+  await expect(menu).toHaveCSS("animation-name", "none")
+  await expect(menu).toHaveCSS("backdrop-filter", "none")
   await expect(team).toHaveAttribute("aria-checked", "true")
+  const pressedMenu = (await menu.boundingBox())!
+  expect(Math.abs(pressedMenu.x + pressedMenu.width - anchor.x - anchor.width)).toBeLessThan(1)
+  expect(Math.abs(pressedMenu.y - anchor.y - anchor.height - 4)).toBeLessThan(1)
+  await page.mouse.up()
+  expect(await trigger.boundingBox()).toEqual(anchor)
+  expect(await menu.boundingBox()).toEqual(pressedMenu)
   await expectAlignedLabels()
 
   await page.keyboard.press("Escape")
@@ -638,8 +787,71 @@ for (const theme of ["light", "dark"] as const) {
     await capture(page, testInfo, `${theme}-empty`)
 
     await openFolders(page, "removal", theme)
-    await workspace(page, "Projects").click()
-    await page.getByRole("menuitemradio", { name: "Studio Team" }).hover()
+    await workspace(page, "Brand").click()
+    const selected = page.getByRole("menuitemradio", { name: "Studio Team", checked: true })
+    await expect(selected).toBeFocused()
+    const highlight = theme === "dark" ? "rgba(255, 255, 255, 0.14)" : "rgba(0, 0, 0, 0.09)"
+    await expect(selected).toHaveCSS("background-color", highlight)
+    await expect(selected).toHaveCSS("outline-style", "none")
+    await page.keyboard.press("Escape")
+    await expect(workspace(page, "Brand")).toBeFocused()
+    await page.keyboard.press("Shift+Tab")
+    await page.keyboard.press("Tab")
+    await expect(workspace(page, "Brand")).toBeFocused()
+    await page.keyboard.press("ArrowDown")
+    await expect(selected).toBeFocused()
+    await page.keyboard.press("ArrowUp")
+    const personal = page.getByRole("menuitemradio", { name: "Personal", checked: false })
+    await expect(personal).toBeFocused()
+    await expect(personal).toHaveCSS("background-color", highlight)
+    await expect(selected).toHaveCSS("background-color", "rgba(0, 0, 0, 0)")
+    await expect(selected.locator(".lucide-check")).toBeVisible()
+    const readContrast = () =>
+      selected.evaluate((row) => {
+        const canvas = document.createElement("canvas")
+        canvas.width = canvas.height = 1
+        const context = canvas.getContext("2d")!
+        const rowStyle = getComputedStyle(row)
+        const badgeStyle = getComputedStyle(row.querySelector(".folder-sync-follow-badge")!)
+        const menuStyle = getComputedStyle(row.closest('[role="menu"]')!)
+        const luminance = (layers: string[]) => {
+          context.clearRect(0, 0, 1, 1)
+          for (const layer of layers) {
+            context.fillStyle = layer
+            context.fillRect(0, 0, 1, 1)
+          }
+          return [...context.getImageData(0, 0, 1, 1).data]
+            .slice(0, 3)
+            .reduce((sum, value, index) => {
+              const channel = value / 255
+              const linear =
+                channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4
+              return sum + linear * [0.2126, 0.7152, 0.0722][index]!
+            }, 0)
+        }
+        const ratio = (background: string[], foreground: string) => {
+          const surface = luminance(background)
+          const ink = luminance([...background, foreground])
+          return (Math.max(surface, ink) + 0.05) / (Math.min(surface, ink) + 0.05)
+        }
+        const rowSurface = [menuStyle.backgroundColor, rowStyle.backgroundColor]
+        return {
+          label: ratio(rowSurface, rowStyle.color),
+          badge: ratio([...rowSurface, badgeStyle.backgroundColor], badgeStyle.color),
+          badgeFill: badgeStyle.backgroundColor,
+          outline: ratio(rowSurface, rowStyle.outlineColor),
+        }
+      })
+    const unhighlighted = await readContrast()
+    expect(unhighlighted.badge).toBeGreaterThanOrEqual(4.5)
+    await page.keyboard.press("ArrowDown")
+    await expect(selected).toBeFocused()
+    await expect(selected).toHaveCSS("outline-style", "solid")
+    const contrast = await readContrast()
+    expect(contrast.badgeFill).toBe(unhighlighted.badgeFill)
+    expect(contrast.label).toBeGreaterThanOrEqual(4.5)
+    expect(contrast.badge).toBeGreaterThanOrEqual(4.5)
+    expect(contrast.outline).toBeGreaterThanOrEqual(3)
     await page.screenshot({
       animations: "disabled",
       path: testInfo.outputPath(`${theme}-workspace-menu.png`),

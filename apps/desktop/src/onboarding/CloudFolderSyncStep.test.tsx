@@ -173,7 +173,7 @@ it("keeps an inherited worktree grouped when its primary changes workspace", asy
   expect(screen.queryByRole("group", { name: "Hotfix, ~/Studio/Hotfix" })).toBeNull()
   expect(screen.getByRole("group", { name: "Support, ~/Studio/Support" })).toBeVisible()
   await chooseWorkspace("Brand", "Studio Team")
-  fireEvent.click(screen.getByRole("button", { name: "Use Studio Team" }))
+  fireEvent.click(screen.getByRole("button", { name: "Change workspace" }))
   expect(screen.getByRole("button", { name: "Workspace for Brand, Studio Team" })).toBeVisible()
   expect(screen.queryByText("Hotfix")).not.toBeInTheDocument()
   expect(
@@ -282,7 +282,7 @@ it("revokes a saved inherited clone when its primary moves and keeps it hidden o
   const view = render(editor(seed, "1:saved"))
   expect(screen.queryByText("Brand clone")).not.toBeInTheDocument()
   await chooseWorkspace("Brand", "Studio Team")
-  fireEvent.click(screen.getByRole("button", { name: "Use Studio Team" }))
+  fireEvent.click(screen.getByRole("button", { name: "Change workspace" }))
   await screen.findByRole("button", { name: "Workspace for Brand, Studio Team" })
   expect(screen.queryByText("Brand clone")).not.toBeInTheDocument()
   const saved = save.mock.calls[0]![0]
@@ -584,14 +584,18 @@ it("requires confirmation for inherited changes and can retain the entire branch
     />,
   )
   await chooseWorkspace("Brand", "Personal")
-  const change = screen.getByRole("dialog", { name: "Change Brand’s workspace?" })
+  const change = screen.getByRole("dialog", { name: "Change where this folder syncs?" })
+  expect(change).toHaveTextContent("This folder will use a different workspace than its parent")
+  expect(
+    within(change).getByRole("checkbox", { name: "Don’t ask again for this workspace" }),
+  ).not.toBeChecked()
   await waitFor(() =>
     expect(within(change).getByRole("button", { name: "Cancel" })).toHaveFocus(),
   )
   fireEvent.click(within(change).getByRole("button", { name: "Cancel" }))
   expect(screen.getByRole("button", { name: "Workspace for Brand, Studio Team" })).toBeVisible()
   await chooseWorkspace("Brand", "Personal")
-  fireEvent.click(screen.getByRole("button", { name: "Use Personal" }))
+  fireEvent.click(screen.getByRole("button", { name: "Change workspace" }))
   fireEvent.click(screen.getByRole("button", { name: "Remove Studio" }))
   const removal = screen.getByRole("dialog", { name: "Remove Studio?" })
   expect(within(removal).getByText("Campaigns")).toBeVisible()
@@ -610,6 +614,339 @@ it("requires confirmation for inherited changes and can retain the entire branch
   expect(screen.queryByRole("button", { name: "Remove Studio" })).not.toBeInTheDocument()
   expect(document.getElementById("folder-sync-row-brand")).toHaveFocus()
 })
+
+it("remembers a confirmed destination by ID only for the current onboarding draft", async () => {
+  const actions = callbacks()
+  const seed = { roots: [{ folderId: "studio", workspaceId: "personal" }] }
+  const renderStep = (catalog: FolderSyncInputs, active = true) => (
+    <CloudFolderSyncStep inputs={catalog} actions={actions} seed={seed} active={active} />
+  )
+  const view = render(renderStep(inputs))
+  const dialog = () => screen.getByRole("dialog", { name: "Change where this folder syncs?" })
+  const remember = () =>
+    within(dialog()).getByRole("checkbox", { name: "Don’t ask again for this workspace" })
+  const changeWorkspaceAction = () =>
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Change workspace" }))
+
+  await chooseWorkspace("Brand", "Studio Team")
+  expect(remember()).not.toBeChecked()
+  changeWorkspaceAction()
+  await chooseWorkspace("Campaigns", "Studio Team")
+  fireEvent.click(remember())
+  fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel" }))
+  await chooseWorkspace("Campaigns", "Studio Team")
+  expect(remember()).not.toBeChecked()
+  fireEvent.click(remember())
+  fireEvent(dialog(), new Event("cancel", { cancelable: true }))
+  await chooseWorkspace("Campaigns", "Studio Team")
+  expect(remember()).not.toBeChecked()
+  fireEvent.click(remember())
+  changeWorkspaceAction()
+  await chooseWorkspace("Campaigns", "Personal")
+
+  const sameNameTeam = { id: "other-team", kind: "team", label: "Studio Team" } as const
+  const duplicateLabels = { ...inputs, workspaces: [...inputs.workspaces, sameNameTeam] }
+  fireEvent.click(screen.getByRole("button", { name: "Back" }))
+  view.rerender(renderStep(duplicateLabels, false))
+  view.rerender(renderStep(duplicateLabels))
+  await waitFor(() => expect(screen.getByRole("button", { name: "Add folder" })).toHaveFocus())
+  fireEvent.keyDown(screen.getByRole("button", { name: "Workspace for Campaigns, Personal" }), {
+    key: "ArrowDown",
+  })
+  const duplicateOptions = await screen.findAllByRole("menuitemradio", { name: "Studio Team" })
+  expect(duplicateOptions).toHaveLength(2)
+  fireEvent.click(duplicateOptions[1]!)
+  expect(remember()).not.toBeChecked()
+  fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel" }))
+
+  const renamedTeam = { id: "team", kind: "team", label: "New Team Name" } as const
+  const renamed = { ...inputs, workspaces: [inputs.workspaces[0]!, renamedTeam, sameNameTeam] }
+  view.rerender(renderStep(renamed))
+  await chooseWorkspace("Campaigns", renamedTeam.label)
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+  expect(
+    screen.getByRole("button", { name: "Workspace for Campaigns, New Team Name" }),
+  ).toHaveFocus()
+  expect(actions.startSync).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+  expect(actions.startSync).toHaveBeenCalledWith([
+    { folderId: "studio", workspaceId: "personal", assignment: "explicit" },
+    { folderId: "brand", workspaceId: "team", assignment: "explicit" },
+    { folderId: "campaigns", workspaceId: "team", assignment: "explicit" },
+  ])
+
+  view.unmount()
+  render(renderStep(renamed))
+  await chooseWorkspace("Campaigns", renamedTeam.label)
+  expect(remember()).not.toBeChecked()
+})
+
+it("skips repeat Personal confirmations while still prompting for another destination", async () => {
+  const actions = callbacks()
+  const seed = { roots: [{ folderId: "studio", workspaceId: "team" }] }
+  const catalog: FolderSyncInputs = {
+    ...inputs,
+    workspaces: [...inputs.workspaces, { id: "other-team", kind: "team", label: "Other Team" }],
+  }
+  const renderStep = () => (
+    <CloudFolderSyncStep inputs={catalog} actions={actions} seed={seed} />
+  )
+  const view = render(renderStep())
+  const dialog = () => screen.getByRole("dialog", { name: "Change where this folder syncs?" })
+  const checkbox = () =>
+    within(dialog()).getByRole("checkbox", { name: "Don’t ask again for this workspace" })
+
+  await chooseWorkspace("Brand", "Personal")
+  expect(checkbox()).not.toBeChecked()
+  fireEvent.click(checkbox())
+  fireEvent.click(within(dialog()).getByRole("button", { name: "Change workspace" }))
+
+  await chooseWorkspace("Campaigns", "Other Team")
+  expect(checkbox()).not.toBeChecked()
+  fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel" }))
+  await chooseWorkspace("Campaigns", "Personal")
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+  expect(
+    screen.getByRole("button", { name: "Workspace for Campaigns, Personal" }),
+  ).toHaveFocus()
+  expect(actions.startSync).not.toHaveBeenCalled()
+
+  view.unmount()
+  render(renderStep())
+  await chooseWorkspace("Campaigns", "Personal")
+  expect(checkbox()).not.toBeChecked()
+})
+
+it.each([
+  ["personal", "team", "Studio Team"],
+  ["team", "personal", "Personal"],
+])(
+  "still confirms moving subfolders to a remembered destination (%s to %s)",
+  async (parentWorkspaceId, destinationId, destinationLabel) => {
+    const actions = callbacks()
+    const catalog: FolderSyncInputs = {
+      ...inputs,
+      folders: [
+        ...inputs.folders,
+        {
+          id: "assets",
+          parentId: "campaigns",
+          name: "Assets",
+          displayPath: "~/Studio/Campaigns/Assets",
+          kind: "folder",
+          access: "ready",
+        },
+      ],
+    }
+    render(
+      <CloudFolderSyncStep
+        inputs={catalog}
+        actions={actions}
+        seed={{
+          roots: [{ folderId: "studio", workspaceId: parentWorkspaceId }],
+          reviewedIds: ["studio", "brand", "campaigns", "assets"],
+        }}
+      />,
+    )
+    const dialog = () => screen.getByRole("dialog", { name: "Change where this folder syncs?" })
+    const confirmChange = () =>
+      fireEvent.click(within(dialog()).getByRole("button", { name: "Change workspace" }))
+    await chooseWorkspace("Brand", destinationLabel)
+    fireEvent.click(
+      within(dialog()).getByRole("checkbox", { name: "Don’t ask again for this workspace" }),
+    )
+    confirmChange()
+
+    await chooseWorkspace("Campaigns", destinationLabel)
+    expect(dialog()).toHaveTextContent(
+      "Subfolders that use this folder’s workspace will also switch.",
+    )
+    expect(within(dialog()).queryByRole("checkbox")).not.toBeInTheDocument()
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Cancel" }))
+    const parentLabel = inputs.workspaces.find(({ id }) => id === parentWorkspaceId)!.label
+    expect(
+      screen.getByRole("button", { name: `Workspace for Campaigns, ${parentLabel}` }),
+    ).toHaveFocus()
+    await chooseWorkspace("Campaigns", destinationLabel)
+    confirmChange()
+    expect(actions.startSync).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+    expect(actions.startSync).toHaveBeenCalledExactlyOnceWith(
+      expect.arrayContaining([
+        { folderId: "assets", workspaceId: destinationId, assignment: "inherited" },
+      ]),
+    )
+  },
+)
+
+it("clears an unconfirmed opt-out when the destination loses access", async () => {
+  const actions = callbacks()
+  const seed = { roots: [{ folderId: "studio", workspaceId: "personal" }] }
+  const renderStep = (catalog: FolderSyncInputs) => (
+    <CloudFolderSyncStep inputs={catalog} actions={actions} seed={seed} />
+  )
+  const view = render(renderStep(inputs))
+  await chooseWorkspace("Brand", "Studio Team")
+  const dialog = screen.getByRole("dialog", { name: "Change where this folder syncs?" })
+  const checkboxName = "Don’t ask again for this workspace"
+  fireEvent.click(within(dialog).getByRole("checkbox", { name: checkboxName }))
+  view.rerender(renderStep({ ...inputs, workspaces: inputs.workspaces.slice(0, 1) }))
+  expect(
+    within(dialog).queryByRole("button", { name: "Change workspace" }),
+  ).not.toBeInTheDocument()
+  view.rerender(renderStep(inputs))
+  expect(within(dialog).getByRole("checkbox", { name: checkboxName })).not.toBeChecked()
+  fireEvent.click(within(dialog).getByRole("button", { name: "Change workspace" }))
+  await chooseWorkspace("Campaigns", "Studio Team")
+  expect(
+    within(screen.getByRole("dialog")).getByRole("checkbox", { name: checkboxName }),
+  ).not.toBeChecked()
+})
+
+it.each([false, true])("restores inheritance (unreviewed level: %s)", async (nested) => {
+  const actions = callbacks()
+  const catalog = nested
+    ? {
+        ...inputs,
+        folders: [
+          ...inputs.folders.map((folder) =>
+            folder.id === "brand"
+              ? { ...folder, parentId: "clients", displayPath: "~/Studio/Clients/Brand" }
+              : folder,
+          ),
+          {
+            id: "clients",
+            parentId: "studio",
+            name: "Clients",
+            displayPath: "~/Studio/Clients",
+            kind: "folder" as const,
+            access: "ready" as const,
+          },
+        ],
+      }
+    : inputs
+  render(
+    <CloudFolderSyncStep
+      inputs={catalog}
+      actions={actions}
+      seed={{
+        roots: [{ folderId: "studio", workspaceId: "personal" }],
+        assignments: { brand: "team" },
+        reviewedIds: ["studio", "brand", "campaigns"],
+      }}
+    />,
+  )
+  fireEvent.keyDown(screen.getByRole("button", { name: "Workspace for Brand, Studio Team" }), {
+    key: "ArrowDown",
+  })
+  const option = await screen.findByRole("menuitemradio", {
+    name: "Personal",
+  })
+  expect(option).toHaveAccessibleDescription('Follows "Studio"')
+  expect(
+    screen.getByRole("menuitemradio", { name: "Studio Team" }),
+  ).not.toHaveAccessibleDescription()
+  expect(screen.getAllByRole("menuitemradio")).toHaveLength(2)
+  fireEvent.click(option)
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+  expect(screen.getByRole("button", { name: "Workspace for Brand, Personal" })).toBeVisible()
+  await chooseWorkspace("Studio", "Studio Team")
+  expect(screen.getByRole("button", { name: "Workspace for Brand, Studio Team" })).toBeVisible()
+  fireEvent.keyDown(screen.getByRole("button", { name: "Workspace for Brand, Studio Team" }), {
+    key: "ArrowDown",
+  })
+  const team = await screen.findByRole("menuitemradio", {
+    name: "Studio Team",
+    checked: true,
+  })
+  expect(team).toHaveAccessibleDescription('Follows "Studio"')
+  fireEvent.keyDown(team, { key: "Escape" })
+  fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+  expect(actions.startSync).toHaveBeenCalledExactlyOnceWith(
+    expect.arrayContaining([
+      { folderId: "brand", workspaceId: "team", assignment: "inherited" },
+    ]),
+  )
+})
+
+it.each([false, true])(
+  "distinguishes a matching workspace override from following the parent (switch: %s)",
+  async (followParent) => {
+    const actions = callbacks()
+    render(
+      <CloudFolderSyncStep
+        inputs={inputs}
+        actions={actions}
+        seed={{
+          roots: [{ folderId: "studio", workspaceId: "personal" }],
+          assignments: { brand: "team" },
+          reviewedIds: ["studio", "brand"],
+        }}
+      />,
+    )
+    await chooseWorkspace("Studio", "Studio Team")
+    const brandPicker = screen.getByRole("button", { name: "Workspace for Brand, Studio Team" })
+    fireEvent.keyDown(brandPicker, { key: "ArrowDown" })
+    const pinned = await screen.findByRole("menuitemradio", {
+      name: "Studio Team",
+      checked: true,
+    })
+    expect(pinned).not.toHaveAccessibleDescription()
+    const follows = screen.getByRole("menuitemradio", { name: "Studio Team", checked: false })
+    expect(follows).toHaveAccessibleDescription('Follows "Studio"')
+    fireEvent.click(followParent ? follows : pinned)
+    await waitFor(() => expect(brandPicker).toHaveFocus())
+
+    await chooseWorkspace("Studio", "Personal")
+    expect(screen.getByRole("button", { name: "Workspace for Studio, Personal" })).toBeVisible()
+    fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+    expect(actions.startSync).toHaveBeenCalledExactlyOnceWith(
+      expect.arrayContaining([
+        {
+          folderId: "brand",
+          workspaceId: followParent ? "personal" : "team",
+          assignment: followParent ? "inherited" : "explicit",
+        },
+      ]),
+    )
+  },
+)
+
+it("confirms switching a saved override to follow the same workspace in Settings", async () => {
+  const save = vi.fn<FolderSyncEditorConfirmation["save"]>(async (draft) => ({
+    revision: "2:saved",
+    saved: { ...draft, reviewedIds: draft.reviewedIds ?? [] },
+  }))
+  render(
+    <CloudFolderSyncStep
+      settings
+      confirmation={{ revision: "1:saved", available: true, needsApprovalIds: [], save }}
+      inputs={inputs}
+      seed={{
+        roots: [{ folderId: "studio", workspaceId: "team" }],
+        assignments: { brand: "team" },
+        reviewedIds: ["studio", "brand"],
+      }}
+      actions={callbacks()}
+    />,
+  )
+  fireEvent.keyDown(screen.getByRole("button", { name: "Workspace for Brand, Studio Team" }), {
+    key: "ArrowDown",
+  })
+  const follows = await screen.findByRole("menuitemradio", {
+    name: "Studio Team",
+    checked: false,
+  })
+  fireEvent.click(follows)
+  const dialog = screen.getByRole("dialog", { name: "Change where this folder syncs?" })
+  expect(dialog).toHaveTextContent("This folder will use the same workspace as its parent.")
+  expect(within(dialog).queryByRole("checkbox")).not.toBeInTheDocument()
+  expect(save).not.toHaveBeenCalled()
+  fireEvent.click(within(dialog).getByRole("button", { name: "Change workspace" }))
+  await waitFor(() => expect(dialog).not.toBeInTheDocument())
+  expect(save.mock.calls[0]![0].assignments).not.toHaveProperty("brand")
+})
+
 it("removes the parent and all its subfolders when Remove all is confirmed", async () => {
   render(
     <CloudFolderSyncStep
@@ -619,7 +956,7 @@ it("removes the parent and all its subfolders when Remove all is confirmed", asy
     />,
   )
   await chooseWorkspace("Brand", "Personal")
-  fireEvent.click(screen.getByRole("button", { name: "Use Personal" }))
+  fireEvent.click(screen.getByRole("button", { name: "Change workspace" }))
   fireEvent.click(screen.getByRole("button", { name: "Remove Studio" }))
   fireEvent.click(screen.getByRole("button", { name: "Remove all" }))
   expect(screen.queryByRole("button", { name: "Remove Brand" })).not.toBeInTheDocument()
@@ -796,7 +1133,7 @@ it("lets the user cancel when a workspace disappears during change confirmation"
   const seed = { roots: [{ folderId: "studio", workspaceId: "team" }] }
   const view = render(<CloudFolderSyncStep inputs={inputs} seed={seed} actions={actions} />)
   await chooseWorkspace("Brand", "Personal")
-  const dialog = screen.getByRole("dialog", { name: "Change Brand’s workspace?" })
+  const dialog = screen.getByRole("dialog", { name: "Change where this folder syncs?" })
   view.rerender(
     <CloudFolderSyncStep
       inputs={{ ...inputs, workspaces: inputs.workspaces.slice(1) }}
@@ -805,7 +1142,9 @@ it("lets the user cancel when a workspace disappears during change confirmation"
     />,
   )
   expect(within(dialog).getByText(/workspace is no longer available/)).toBeVisible()
-  expect(within(dialog).queryByRole("button", { name: "Use Personal" })).not.toBeInTheDocument()
+  expect(
+    within(dialog).queryByRole("button", { name: "Change workspace" }),
+  ).not.toBeInTheDocument()
   fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
   expect(screen.getByRole("button", { name: "Workspace for Brand, Studio Team" })).toHaveFocus()
 })
@@ -822,7 +1161,7 @@ it("announces a single retained subfolder when removing its parent", async () =>
     />,
   )
   await chooseWorkspace("Brand", "Personal")
-  fireEvent.click(screen.getByRole("button", { name: "Use Personal" }))
+  fireEvent.click(screen.getByRole("button", { name: "Change workspace" }))
   fireEvent.click(screen.getByRole("button", { name: "Remove Studio" }))
   fireEvent.click(screen.getByRole("button", { name: "Keep all subfolders" }))
   expect(screen.getByRole("status")).toHaveTextContent("Studio removed. 1 subfolder kept.")
@@ -897,8 +1236,8 @@ it("keeps a late checkout out of the confirmation and offers it for review after
   )
   fireEvent.click(screen.getByRole("button", { name: "Add Studio" }))
   await chooseWorkspace("Studio", "Personal")
-  const dialog = screen.getByRole("dialog", { name: "Add Studio?" })
-  const confirm = within(dialog).getByRole("button", { name: "Add Studio" })
+  const dialog = screen.getByRole("dialog", { name: "Add this folder to sync?" })
+  const confirm = within(dialog).getByRole("button", { name: "Add folder" })
   confirm.focus()
   const latest: FolderSyncInputs = {
     ...inputs,
@@ -1011,13 +1350,20 @@ it("distinguishes a team named Personal in Settings consent and workspace change
     />,
   )
   await chooseWorkspace("Studio", "Personal (Team)")
-  const dialog = screen.getByRole("dialog", { name: "Change Studio’s workspace?" })
-  expect(dialog).toHaveTextContent("Sync full sessions to Personal (Team).")
-  expect(dialog).toHaveTextContent("Studio will use Personal (Team).")
+  const dialog = screen.getByRole("dialog", { name: "Change where this folder syncs?" })
   expect(dialog).toHaveTextContent(
-    "Subfolders that follow Studio will also use Personal (Team).",
+    "Sync full sessions, including matching Git checkouts and activity from the last 30 days.",
   )
-  expect(within(dialog).getByRole("button", { name: "Use Personal (Team)" })).toBeEnabled()
+  expect(within(dialog).getByText("Personal (Team)", { exact: true })).toBeInTheDocument()
+  expect(dialog).toHaveTextContent(
+    "Subfolders that use this folder’s workspace will also switch.",
+  )
+  expect(dialog).not.toHaveTextContent(
+    "This folder will use a different workspace than its parent",
+  )
+  expect(within(dialog).queryByRole("checkbox")).not.toBeInTheDocument()
+  expect(confirmation.save).not.toHaveBeenCalled()
+  expect(within(dialog).getByRole("button", { name: "Change workspace" })).toBeEnabled()
   fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
   fireEvent.click(screen.getByRole("button", { name: "Remove Studio" }))
   const removal = screen.getByRole("dialog", { name: "Remove Studio?" })
@@ -1036,7 +1382,7 @@ it("announces a single retained subfolder when removing its parent", async () =>
     />,
   )
   await chooseWorkspace("Brand", "Personal")
-  fireEvent.click(screen.getByRole("button", { name: "Use Personal" }))
+  fireEvent.click(screen.getByRole("button", { name: "Change workspace" }))
   fireEvent.click(screen.getByRole("button", { name: "Remove Studio" }))
   fireEvent.click(screen.getByRole("button", { name: "Keep all subfolders" }))
   expect(screen.getByRole("status")).toHaveTextContent("Studio removed. 1 subfolder kept.")
@@ -1119,7 +1465,7 @@ it.each([
     )
     const add = screen.getByRole("button", { name: "Add folder" })
     fireEvent.click(add)
-    const dialog = await screen.findByRole("dialog", { name: "Add Documents?" })
+    const dialog = await screen.findByRole("dialog", { name: "Add this folder to sync?" })
     const retry = within(dialog).getByRole("button", { name: `${action} for Documents` })
     fireEvent.click(retry)
     expect(await within(dialog).findByRole("alert")).toBeVisible()

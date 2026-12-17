@@ -2182,15 +2182,35 @@ switch and align **Sync now** with the right edge. Show the linked worktree
 count as text on the primary checkout.
 
 Workspace controls use Personal and the supplied Team label. The workspace menu
-mixes onboarding paper with 6% onboarding ink for its surface and uses accent-fill
-for the highlighted item. Menu items reserve the same leading glyph, label and
-trailing check columns in every state. The fine-pointer menu reveal uses
-duration-fast and ease-out-quart to scale from
-the trigger and fade in. Closing, keyboard opening and reduced-motion opening
-are immediate. Explicit Team assignments show a separate privacy tooltip.
+has an opaque surface that mixes onboarding paper with 6% onboarding ink. Match
+the Session Filters menu with `surface-selected` and `label` on hover and
+keyboard highlight. An inset `label` outline marks keyboard focus. The checkmark
+identifies the chosen workspace, and its column stays reserved in every state.
+The **Follows** badge uses the control radius and `surface-secondary` fill.
+Use `label-secondary` on unhighlighted rows and `label` on the highlighted row.
+Center the badge in the menu row and raise its text by 1px for optical alignment.
+The parent workspace option keeps the workspace name first and adds a muted
+**Follows "folder name"** badge inline. Give the workspace name width first and
+keep the badge on one line. Reveal the complete parent name on hover or focus
+when it truncates. Open and close the menu immediately. Keep the trigger at its
+resting size during press so the menu stays anchored. Explicit Team assignments
+show a separate privacy tooltip.
 Organization badges explain repository ownership. Blocked folders retain a
 Resolve access action and removal control. Parent removal with explicit
 descendants offers Remove all or Keep all subfolders in one native dialog.
+
+The folder review dialog uses **Add this folder to sync?** and **Add folder**.
+The **Change where this folder syncs?** dialog shows **Folder** and **Sync to**
+in two rows.
+Use full names in content-width pills with `surface-secondary` fill and a folder
+or workspace icon. Preserve spaces in names and apply middle truncation at the
+available width. Reveal the complete name on hover or focus and keep it visible
+as a keyboard-focused pill scrolls into view. Use the shared 20px gap above the
+actions. In short windows,
+scroll the details and keep **Cancel** and **Change workspace** visible.
+Show the setup opt-out for Personal and team destinations when a subfolder
+switches away from its parent's workspace. Keep it below the details and align
+its checkbox with the first line of the label.
 
 Pointer disclosure uses duration-medium and ease-out-quart for linked height,
 opacity and chevron transitions. Keyboard reveals and dialogs are immediate.

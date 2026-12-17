@@ -623,10 +623,10 @@ export function setFolderWorkspace(
     )
     next = { ...draft, roots }
   } else {
-    const parentId = index.byId.get(folderId)?.parentId
+    const inherited = restoreFolderInheritance(draft, folderId)
     next =
-      parentId && effective(index, draft, parentId)?.workspaceId === workspaceId
-        ? restoreFolderInheritance(draft, folderId)
+      effective(index, inherited, folderId)?.workspaceId === workspaceId
+        ? inherited
         : { ...draft, assignments: { ...draft.assignments, [folderId]: workspaceId } }
   }
   if (!savedReviewedIds.length || !next.reviewedIds) return next

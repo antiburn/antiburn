@@ -409,6 +409,12 @@ and account-bound confirmation in one transaction. A lost reply can restore
 that confirmation without another approval. **Back** returns to account setup
 and keeps the unapproved draft in memory for the current device grant. If
 Desktop cannot return to account setup, **Back** opens the sync introduction.
+When onboarding asks to confirm a switch away from a parent folder's workspace,
+the user can select **Don’t ask again for this workspace** for a Personal or
+team destination. A confirmed edit remembers the destination workspace ID with
+the in-memory draft. A change that also moves subfolders using the current
+folder's workspace still requires confirmation. The preference survives Back
+and return to the same draft and ends when that draft closes or setup completes.
 In Settings, confirm each addition,
 workspace change, removal, or renewed approval in its dialog. The editor stays
 open after a save. If saved choices changed in another window, use **Reload

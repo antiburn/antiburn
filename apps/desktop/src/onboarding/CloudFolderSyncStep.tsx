@@ -26,6 +26,7 @@ import {
   type RefObject,
 } from "react"
 import { siGithub } from "simple-icons"
+import { MiddleTruncatedPath } from "../components/presentation/MiddleTruncatedPath"
 import { Tooltip, TooltipPortalContext } from "../components/presentation/Tooltip"
 import { ScrollPane } from "../components/ui/ScrollPane"
 import { folderSyncUploadScope, savedFolderRevision } from "../lib/cloudFolderSync"
@@ -80,6 +81,17 @@ function WorkspaceValue({ workspace }: { workspace: Workspace }) {
     </>
   )
 }
+/** Show the complete name in a tooltip when the pill has too little space. */
+function WorkspaceChangeName({ name, icon }: { name: string; icon: ReactNode }) {
+  return (
+    <Tooltip label={<span className="wrap-anywhere">{name}</span>} keepOpenOnFocus>
+      <span tabIndex={0} className="folder-sync-change-name type-body">
+        {icon}
+        <MiddleTruncatedPath displayPath={name} />
+      </span>
+    </Tooltip>
+  )
+}
 /** Keep the menu and tooltip in the current dialog's top layer. */
 function WorkspacePicker({
   folder,
@@ -89,6 +101,7 @@ function WorkspacePicker({
   onChange,
   active = true,
   disabled = false,
+  parentWorkspace,
 }: {
   folder: Folder
   workspaces: readonly Workspace[]
@@ -97,14 +110,31 @@ function WorkspacePicker({
   onChange: (value: string) => void
   active?: boolean
   disabled?: boolean
+  parentWorkspace?: { id: string; folderName: string } | undefined
 }) {
-  const [menu, setMenu] = useState<"pointer" | "immediate" | null>(null)
-  if (!active && menu !== null) setMenu(null)
+  const [menuOpen, setMenuOpen] = useState(false)
+  if (!active && menuOpen) setMenuOpen(false)
   const container = useContext(TooltipPortalContext)
   const trigger = useRef<HTMLButtonElement>(null)
-  const pointerOpen = useRef(false)
+  const inheritedWorkspaceName = useRef<HTMLSpanElement>(null)
+  const badgeName = useRef<HTMLSpanElement>(null)
   const tabTarget = useRef<HTMLElement | null>(null)
   const selected = workspaces.find((workspace) => workspace.id === value)
+  const pinnedToParentDestination = explicit && parentWorkspace?.id === value
+  const selectedOption =
+    value === null
+      ? ""
+      : !explicit && parentWorkspace?.id === value
+        ? "follow-parent"
+        : `workspace:${value}`
+  const options = workspaces.flatMap((workspace) => {
+    const followsParent = workspace.id === parentWorkspace?.id
+    const option = { workspace, followsParent }
+    // A saved override and the parent rule can point to the same workspace.
+    return followsParent && pinnedToParentDestination
+      ? [{ workspace, followsParent: false }, option]
+      : [option]
+  })
   const selectedLabel = selected
     ? `${workspaceLabel(selected)}${selected.unavailableReason ? " (access needed)" : ""}`
     : value === null
@@ -122,7 +152,7 @@ function WorkspacePicker({
         node.querySelector<HTMLElement>("[data-folder-workspace-option]:not([data-disabled])")
       option?.focus({ preventScroll: true })
     })
-    const dismiss = () => setMenu(null)
+    const dismiss = () => setMenuOpen(false)
     document.addEventListener("scroll", dismiss, true)
     return () => {
       attached = false
@@ -144,14 +174,7 @@ function WorkspacePicker({
           </Tooltip>
         )}
       </span>
-      <DropdownMenu.Root
-        open={menu !== null}
-        onOpenChange={(open) => {
-          setMenu(open ? (pointerOpen.current ? "pointer" : "immediate") : null)
-          pointerOpen.current = false
-        }}
-        modal={false}
-      >
+      <DropdownMenu.Root open={menuOpen} onOpenChange={setMenuOpen} modal={false}>
         <DropdownMenu.Trigger asChild>
           <button
             ref={trigger}
@@ -160,13 +183,6 @@ function WorkspacePicker({
             className="folder-sync-picker type-footnote rounded-control"
             aria-label={`Workspace for ${folder.name}, ${selectedLabel}`}
             title={selectedLabel}
-            onPointerDown={(event) => {
-              pointerOpen.current =
-                event.pointerType === "mouse" && event.button === 0 && !event.ctrlKey
-            }}
-            onKeyDown={() => {
-              pointerOpen.current = false
-            }}
           >
             {selected && !selected.unavailableReason ? (
               <WorkspaceValue workspace={selected} />
@@ -179,7 +195,6 @@ function WorkspacePicker({
         <DropdownMenu.Portal container={container ?? undefined}>
           <DropdownMenu.Content
             className="ui-menu folder-sync-menu"
-            data-pointer-open={menu === "pointer"}
             sideOffset={4}
             align="end"
             collisionPadding={8}
@@ -213,29 +228,90 @@ function WorkspacePicker({
               )
               const index = controls.indexOf(trigger.current!)
               tabTarget.current = controls[index + (event.shiftKey ? -1 : 1)] ?? trigger.current
-              setMenu(null)
+              setMenuOpen(false)
             }}
           >
-            <DropdownMenu.RadioGroup value={value ?? ""}>
-              {workspaces.map((workspace) => (
-                <DropdownMenu.RadioItem
-                  key={workspace.id}
-                  value={workspace.id}
-                  disabled={!!workspace.unavailableReason}
-                  onSelect={() => onChange(workspace.id)}
-                  className="ui-menu-item folder-sync-option"
-                  data-folder-workspace-option
-                >
-                  {workspace.unavailableReason ? (
-                    <span>{workspaceLabel(workspace)} (access needed)</span>
-                  ) : (
-                    <WorkspaceValue workspace={workspace} />
-                  )}
-                  <DropdownMenu.ItemIndicator>
-                    <Check size={14} aria-hidden />
-                  </DropdownMenu.ItemIndicator>
-                </DropdownMenu.RadioItem>
-              ))}
+            <DropdownMenu.RadioGroup value={selectedOption}>
+              {options.map(({ workspace, followsParent }) => {
+                const workspaceName = workspaceLabel(workspace)
+                const optionValue = followsParent
+                  ? "follow-parent"
+                  : `workspace:${workspace.id}`
+                const parentName = followsParent ? parentWorkspace?.folderName : undefined
+                const relationship =
+                  parentName === undefined ? undefined : `Follows "${parentName}"`
+                const destination = workspace.unavailableReason
+                  ? `${workspaceName} (access needed)`
+                  : workspaceName
+                const Icon = workspace.kind === "team" ? Users : User
+                const option = (
+                  <DropdownMenu.RadioItem
+                    key={optionValue}
+                    value={optionValue}
+                    disabled={!!workspace.unavailableReason}
+                    onSelect={() => {
+                      if (!pinnedToParentDestination || optionValue !== selectedOption)
+                        onChange(workspace.id)
+                    }}
+                    textValue={destination}
+                    className="ui-menu-item folder-sync-option"
+                    aria-label={destination}
+                    aria-description={relationship}
+                    data-folder-workspace-option
+                  >
+                    {workspace.unavailableReason ? (
+                      <span aria-hidden />
+                    ) : (
+                      <Icon size={14} aria-hidden />
+                    )}
+                    <span className="folder-sync-option-label">
+                      <span
+                        ref={relationship ? inheritedWorkspaceName : undefined}
+                        className={relationship ? "truncate" : "min-w-0 wrap-anywhere"}
+                      >
+                        {destination}
+                      </span>
+                      {relationship && (
+                        <span className="folder-sync-follow-badge type-footnote">
+                          <span className="folder-sync-follow-badge-text">
+                            Follows &quot;
+                            <span ref={badgeName} className="truncate">
+                              {parentName}
+                            </span>
+                            &quot;
+                          </span>
+                        </span>
+                      )}
+                    </span>
+                    <DropdownMenu.ItemIndicator>
+                      <Check size={14} aria-hidden />
+                    </DropdownMenu.ItemIndicator>
+                  </DropdownMenu.RadioItem>
+                )
+                return relationship ? (
+                  <Tooltip
+                    key={optionValue}
+                    label={
+                      <span className="wrap-anywhere">
+                        <span className="block" aria-hidden>
+                          {destination}
+                        </span>
+                        {relationship}
+                      </span>
+                    }
+                    showWhen={() =>
+                      [inheritedWorkspaceName.current, badgeName.current].some(
+                        (name) => name && name.scrollWidth > name.clientWidth,
+                      )
+                    }
+                    onEscapeKeyDown={() => setMenuOpen(false)}
+                  >
+                    {option}
+                  </Tooltip>
+                ) : (
+                  option
+                )
+              })}
             </DropdownMenu.RadioGroup>
           </DropdownMenu.Content>
         </DropdownMenu.Portal>
@@ -249,25 +325,31 @@ export function FolderSyncConfirmation({
   description,
   onCancel,
   children,
+  actions,
 }: {
   title: string
   description?: string
   onCancel: () => void
   children: ReactNode
+  /** Keep these actions visible below the scrollable body. */
+  actions?: ReactNode
 }) {
   const id = useId()
   const [container, setContainer] = useState<HTMLDialogElement | null>(null)
   const attach = useCallback((node: HTMLDialogElement | null) => {
     if (!node) return
     setContainer(node)
+    const cancel = node.querySelector<HTMLElement>("[data-dialog-cancel]")
+    cancel?.setAttribute("autofocus", "")
     node.showModal()
-    node.querySelector<HTMLElement>("[data-dialog-cancel]")?.focus()
+    cancel?.focus()
     return () => node.close()
   }, [])
   return (
     <dialog
       ref={attach}
       className="folder-sync-dialog"
+      data-fixed-actions={actions !== undefined || undefined}
       aria-labelledby={id}
       aria-describedby={description ? `${id}-description` : undefined}
       onCancel={(event) => {
@@ -296,7 +378,14 @@ export function FolderSyncConfirmation({
             {description}
           </p>
         )}
-        {children}
+        {actions === undefined ? (
+          children
+        ) : (
+          <>
+            <div className="folder-sync-dialog-body">{children}</div>
+            <div className="folder-sync-dialog-actions">{actions}</div>
+          </>
+        )}
       </TooltipPortalContext>
     </dialog>
   )
@@ -614,8 +703,10 @@ type Pending =
       kind: "workspace"
       folder: Folder
       workspaceId: string
-      parent: Folder | null
-      follows: boolean
+      movingFromParentWorkspace: boolean
+      returningToParentWorkspace: boolean
+      movesSubfolders: boolean
+      offerWorkspacePromptOptOut: boolean
     }
 type FocusRequest =
   | { kind: "row"; id: string; reveal: boolean }
@@ -680,6 +771,8 @@ export function CloudFolderSyncStep({
   })
   const { revision, workspacesVerified } = review
   const [pending, setPending] = useState<Pending | null>(null)
+  const skippedWorkspacePrompts = useRef(new Set<string>())
+  const skipWorkspacePrompt = useRef<HTMLInputElement>(null)
   const [busy, setBusy] = useState(false)
   const [saveError, setSaveError] = useState<{ message: string; conflict?: boolean } | null>(
     null,
@@ -806,6 +899,7 @@ export function CloudFolderSyncStep({
     setSaveError(null)
     try {
       const result = await confirmation.save(next, revision, reapproveFolderId)
+      if (!settings && !("message" in result)) skippedWorkspacePrompts.current.clear()
       if (!mounted.current || generation.current !== token) return
       if ("message" in result) setSaveError(result)
       else {
@@ -836,6 +930,7 @@ export function CloudFolderSyncStep({
     if (!confirmation) return
     setReview({ revision: confirmation.revision, workspacesVerified: canChooseWorkspace })
     setDraft({ ...createFolderSyncDraft(inputs, seed), expansion: draft.expansion })
+    skippedWorkspacePrompts.current.clear()
     restoreOpener()
     if (!settings) setFocusRequest({ kind: "start" })
   }
@@ -1018,38 +1113,67 @@ export function CloudFolderSyncStep({
     workspaceId: string,
   ) {
     if (workspaceId === row.workspaceId && (row.assignment === "inherited" || !parent)) return
+    const workspace = workspaces.get(workspaceId)
+    if (!workspace || workspace.unavailableReason) return
     opener.current =
       document
         .getElementById(rowId(row.folder.id))
         ?.querySelector<HTMLElement>(".folder-sync-picker") ?? null
+    const movingFromParentWorkspace =
+      row.assignment === "inherited" && parent !== null && parent.workspaceId !== workspaceId
     if (settings || (row.assignment === "inherited" && parent)) {
+      const movesSubfolders =
+        row.workspaceId !== workspaceId &&
+        row.children.some(
+          (child) =>
+            child.assignment === "inherited" && !primaryByWorktree.has(child.folder.id),
+        )
+      const rememberedDestination = skippedWorkspacePrompts.current.has(workspaceId)
+      if (
+        !settings &&
+        movingFromParentWorkspace &&
+        rememberedDestination &&
+        !movesSubfolders &&
+        available &&
+        !busy &&
+        !saveError?.conflict
+      ) {
+        commitWorkspace(row.folder, workspace)
+        return
+      }
       setPending({
         kind: "workspace",
         folder: row.folder,
         workspaceId,
-        parent: row.assignment === "inherited" ? (parent?.folder ?? null) : null,
-        follows: row.children.some(
-          (child) =>
-            child.assignment === "inherited" && !primaryByWorktree.has(child.folder.id),
-        ),
+        movingFromParentWorkspace,
+        returningToParentWorkspace:
+          row.assignment === "explicit" && parent?.workspaceId === workspaceId,
+        movesSubfolders,
+        offerWorkspacePromptOptOut:
+          !settings && movingFromParentWorkspace && !rememberedDestination,
       })
       return
     }
-    commitWorkspace(row.folder, workspaceId)
+    commitWorkspace(row.folder, workspace)
   }
-  function commitWorkspace(folder: Folder, workspaceId: string) {
+  /** Remember a destination only after its workspace choice updates the setup draft. */
+  function commitWorkspace(folder: Folder, workspace: Workspace, skipNextPrompt = false) {
     const next = setFolderWorkspace(
       inputs,
       draft,
       folder.id,
-      workspaceId,
+      workspace.id,
       seed?.reviewedIds,
       confirmation?.needsApprovalIds,
     )
+    if (next === draft) return
     applyEdit(next, () => {
+      if (!settings && skipNextPrompt) {
+        skippedWorkspacePrompts.current.add(workspace.id)
+      }
       setPending(null)
       setFocusRequest({ kind: "workspace", id: folder.id })
-      announce(`${folder.name} will use ${workspaceLabel(workspaces.get(workspaceId)!)}.`)
+      announce(`${folder.name} will use ${workspaceLabel(workspace)}.`)
     })
   }
   function remove(folder: Folder, choice: "all" | "keep" = "all", catalog = inputs) {
@@ -1095,6 +1219,10 @@ export function CloudFolderSyncStep({
           child.reviewableChildren.length > 0),
     )
     const childCount = children.length + row.reviewableChildren.length
+    const parentWorkspace =
+      parent && !draft.roots.some(({ folderId }) => folderId === row.folder.id)
+        ? { id: parent.workspaceId, folderName: parent.folder.name }
+        : undefined
     return (
       <li key={row.folder.id}>
         <div
@@ -1164,6 +1292,7 @@ export function CloudFolderSyncStep({
                   explicit={row.assignment === "explicit"}
                   active={active}
                   disabled={busy || !canChooseWorkspace}
+                  parentWorkspace={parentWorkspace}
                   onChange={(id) => changeWorkspace(row, parent, id)}
                 />
                 {settings && needsApproval.has(row.folder.id) && (
@@ -1265,6 +1394,12 @@ export function CloudFolderSyncStep({
   const pendingWorkspace =
     pending && "workspaceId" in pending ? workspaces.get(pending.workspaceId ?? "") : undefined
   const pendingWorkspaceLabel = pendingWorkspace && workspaceLabel(pendingWorkspace)
+  const workspaceChangeDestination =
+    pending?.kind === "workspace" && pendingWorkspace && !pendingWorkspace.unavailableReason
+      ? pendingWorkspace
+      : null
+  const offerWorkspacePromptOptOut =
+    pending?.kind === "workspace" && pending.offerWorkspacePromptOptOut
   const addConfirmation =
     pending && (pending.kind === "overlap" || pending.kind === "add") && pendingWorkspace
       ? (pending.kind === "overlap" ? confirmFolderOverlap : addFolderToDraft)(
@@ -1573,6 +1708,7 @@ export function CloudFolderSyncStep({
                 )
                 try {
                   await actions.startSync?.(snapshot)
+                  skippedWorkspacePrompts.current.clear()
                 } catch {
                   if (mounted.current && token === generation.current) {
                     setSaveError({
@@ -1601,16 +1737,42 @@ export function CloudFolderSyncStep({
           title={
             pending.kind === "approve"
               ? `Sync ${pending.folder.name}?`
-              : pending.kind === "overlap" || pending.kind === "add"
-                ? `Add ${pending.folder.name}?`
-                : pending.kind === "remove"
-                  ? `Remove ${pending.folder.name}?`
-                  : `Change ${pending.folder.name}’s workspace?`
+              : pending.kind === "add"
+                ? "Add this folder to sync?"
+                : pending.kind === "overlap"
+                  ? `Add ${pending.folder.name}?`
+                  : pending.kind === "remove"
+                    ? `Remove ${pending.folder.name}?`
+                    : "Change where this folder syncs?"
           }
           onCancel={restoreOpener}
+          actions={
+            pending.kind === "workspace" ? (
+              <>
+                {cancelDialog}
+                {workspaceChangeDestination && (
+                  <button
+                    type="button"
+                    className="onboarding-primary"
+                    disabled={!canConfirmWorkspace}
+                    onClick={() =>
+                      commitWorkspace(
+                        pending.folder,
+                        workspaceChangeDestination,
+                        offerWorkspacePromptOptOut && skipWorkspacePrompt.current?.checked,
+                      )
+                    }
+                  >
+                    Change workspace
+                  </button>
+                )}
+              </>
+            ) : undefined
+          }
         >
           {settings &&
             pending.kind !== "remove" &&
+            pending.kind !== "workspace" &&
             pending.workspaceId !== null &&
             confirmation && (
               <p>
@@ -1717,7 +1879,7 @@ export function CloudFolderSyncStep({
                     })
                   }}
                 >
-                  Add {pending.folder.name}
+                  {pending.kind === "add" ? "Add folder" : `Add ${pending.folder.name}`}
                 </button>
               </div>
             </>
@@ -1754,37 +1916,63 @@ export function CloudFolderSyncStep({
           )}
           {pending.kind === "workspace" && (
             <>
-              {pendingWorkspaceLabel && !pendingWorkspace?.unavailableReason ? (
+              {workspaceChangeDestination ? (
                 <>
-                  <p>
-                    {pending.folder.name} will use <strong>{pendingWorkspaceLabel}</strong>
-                    {pending.parent &&
-                      ` and stop inheriting its workspace from ${pending.parent.name}`}
-                    .
-                  </p>
-                  {pending.follows && (
+                  <dl className="folder-sync-change-names">
+                    <div>
+                      <dt className="type-footnote text-onboarding-muted">Folder</dt>
+                      <dd>
+                        <WorkspaceChangeName
+                          name={pending.folder.name}
+                          icon={<FolderIcon size={14} aria-hidden />}
+                        />
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="type-footnote text-onboarding-muted">Sync to</dt>
+                      <dd>
+                        <WorkspaceChangeName
+                          name={workspaceLabel(workspaceChangeDestination)}
+                          icon={
+                            workspaceChangeDestination.kind === "team" ? (
+                              <Users size={14} aria-hidden />
+                            ) : (
+                              <User size={14} aria-hidden />
+                            )
+                          }
+                        />
+                      </dd>
+                    </div>
+                  </dl>
+                  {settings && confirmation && (
                     <p>
-                      Subfolders that follow {pending.folder.name} will also use{" "}
-                      {pendingWorkspaceLabel}.
+                      Sync full sessions, including matching Git checkouts and activity from the
+                      last 30 days.
                     </p>
+                  )}
+                  {pending.movingFromParentWorkspace && (
+                    <p>This folder will use a different workspace than its parent</p>
+                  )}
+                  {pending.returningToParentWorkspace && (
+                    <p>This folder will use the same workspace as its parent.</p>
+                  )}
+                  {pending.movesSubfolders && (
+                    <p>Subfolders that use this folder’s workspace will also switch.</p>
+                  )}
+                  {offerWorkspacePromptOptOut && (
+                    <label className="folder-sync-skip-prompt type-body">
+                      <input
+                        ref={skipWorkspacePrompt}
+                        type="checkbox"
+                        disabled={!canConfirmWorkspace}
+                      />
+                      <span>Don’t ask again for this workspace</span>
+                    </label>
                   )}
                 </>
               ) : (
                 <p>This workspace is no longer available. Choose a different workspace.</p>
               )}
-              <div className="folder-sync-dialog-actions">
-                {cancelDialog}
-                {pendingWorkspaceLabel && !pendingWorkspace?.unavailableReason && (
-                  <button
-                    type="button"
-                    className="onboarding-primary"
-                    disabled={!canConfirmWorkspace}
-                    onClick={() => commitWorkspace(pending.folder, pending.workspaceId)}
-                  >
-                    Use {pendingWorkspaceLabel}
-                  </button>
-                )}
-              </div>
             </>
           )}
           {settings && saveError && (
