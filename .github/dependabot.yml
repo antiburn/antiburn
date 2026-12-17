@@ -2,7 +2,9 @@ version: 2
 
 updates:
   - package-ecosystem: "npm"
-    directory: "/"
+    directories:
+      - "/"
+      - "/docs/burn-check" # The validator uses its own npm lockfile.
     schedule:
       interval: "weekly"
       day: "monday"

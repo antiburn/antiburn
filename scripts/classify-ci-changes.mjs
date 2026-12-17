@@ -13,7 +13,9 @@ const APP_RELEASE_FILES = [
   "apps/desktop/src-tauri/tauri.conf.json",
 ];
 
+const CONSUMER_LOCK = "crates/antiburn-local/tests/sqlite-compat/Cargo.lock";
 const ENGINE_RELEASE_FILES = [
+  CONSUMER_LOCK,
   "Cargo.lock",
   "crates/antiburn-local/CHANGELOG.md",
   "crates/antiburn-local/Cargo.toml",
@@ -128,10 +130,17 @@ function isPureAppReleaseChange(files, readAtRef) {
 /** Keep dependency updates out of the engine version check. */
 function isPureEngineReleaseChange(files, readAtRef) {
   if (!sameFiles(files, ENGINE_RELEASE_FILES)) return false;
-  return changedProductVersion(
-    readAtRef,
-    "crates/antiburn-local/Cargo.toml",
-    "antiburn-local",
+  return (
+    changedProductVersion(
+      readAtRef,
+      "crates/antiburn-local/Cargo.toml",
+      "antiburn-local",
+    ) &&
+    changedOnlyVersion(
+      readAtRef("base", CONSUMER_LOCK),
+      readAtRef("head", CONSUMER_LOCK),
+      (contents) => cargoLockWithVersionPlaceholder(contents, "antiburn-local"),
+    )
   );
 }
 

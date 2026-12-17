@@ -8,7 +8,7 @@ This test does not prove stock-producer behavior, WSL live checks, or WSL 1.
 
 ## Run in CI
 
-Run the existing **CI** workflow on the candidate branch:
+Run **Validate** on the candidate branch:
 
 ```sh
 gh workflow run ci.yml --ref <branch>

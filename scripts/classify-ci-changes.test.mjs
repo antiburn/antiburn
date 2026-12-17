@@ -399,18 +399,30 @@ test("version bumps keep both Windows suites and reject dependency changes", () 
     planOutputs(null, members),
   );
   const manifest = "crates/antiburn-local/Cargo.toml";
-  const engine = planOutputs(
-    [manifest, "crates/antiburn-local/CHANGELOG.md", "Cargo.lock"],
-    members,
-    (ref, file) => {
-      const version = ref === "base" ? "1.0.0" : "1.0.1";
-      return file === manifest
-        ? cargoToml(version)
-        : cargoLock("antiburn-local", version);
-    },
-  );
+  const consumer = "crates/antiburn-local/tests/sqlite-compat/Cargo.lock";
+  const files = [
+    manifest,
+    "crates/antiburn-local/CHANGELOG.md",
+    "Cargo.lock",
+    consumer,
+  ];
+  const read = (ref, file) => {
+    const version = ref === "base" ? "1.0.0" : "1.0.1";
+    return file === manifest
+      ? cargoToml(version)
+      : cargoLock("antiburn-local", version);
+  };
+  const engine = planOutputs(files, members, read);
   assert.equal(engine.release_engine, "true");
   assert.ok(packages(engine).includes("antiburn-local"));
+  assert.deepEqual(
+    planOutputs(files, members, (ref, file) =>
+      ref === "head" && file === consumer
+        ? cargoLock("antiburn-local", "1.0.1", "2.0.0")
+        : read(ref, file),
+    ),
+    planOutputs(null, members),
+  );
 });
 
 test("checks, installer scripts and bundled notices run their own contracts", () => {

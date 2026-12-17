@@ -41,6 +41,7 @@ const COMPONENTS = {
     sources: [
       { file: 'crates/antiburn-local/Cargo.toml', read: cargoTomlVersion },
       { file: 'Cargo.lock', read: cargoLockVersion('antiburn-local') },
+      { file: 'crates/antiburn-local/tests/sqlite-compat/Cargo.lock', read: cargoLockVersion('antiburn-local') },
     ],
   },
 };

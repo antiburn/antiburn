@@ -119,10 +119,11 @@ the workspace so it checks a downstream build. Run it with
 `cargo run --locked --manifest-path crates/antiburn-local/tests/sqlite-compat/Cargo.toml`.
 See [validation scope](docs/ci-release-efficiency.md) for shared inputs.
 
-Dependabot groups Cargo, npm and GitHub Actions updates by ecosystem each
-Monday. Security fixes have separate groups. Check the lockfile and notices
-after upgrades. Review SQLite updates manually against the consumer before
-changing the pinned versions.
+Dependabot groups weekly updates as `cargo`, `npm` and `github-actions`.
+The `npm` group covers the pnpm workspace and the separate Burn Check validator.
+Each group has a matching `-security` group for security fixes. Check the
+lockfiles, pinned action revisions and notices after upgrades. Review SQLite
+updates manually against the independent consumer before changing the pins.
 
 ### Engine checks
 

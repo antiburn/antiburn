@@ -544,10 +544,11 @@ standalone dependency resolution as the annotated engine tag. Release the
 changed engine before tagging the app, including the first app release after
 moving the engine into the root workspace.
 
-1. Bump `version` in `crates/antiburn-local/Cargo.toml`, refresh the root
-   `Cargo.lock` with `cargo update --package antiburn-local`, and add a section
-   to `crates/antiburn-local/CHANGELOG.md`. If unrelated dependencies move,
-   edit only the engine version in the lockfile instead. Check the result with
+1. Bump `version` in `crates/antiburn-local/Cargo.toml`. Update only the
+   `antiburn-local` version in both `Cargo.lock` and
+   `crates/antiburn-local/tests/sqlite-compat/Cargo.lock`. The SQLite consumer
+   resolves dependencies separately. Add a section to
+   `crates/antiburn-local/CHANGELOG.md`. Check the result with
    `node scripts/verify-release-version.mjs engine antiburn-local-v<version>`.
 2. Review, merge, then tag `antiburn-local-v<version>` and push the tag.
 3. The workflow requires the successful main push run for the exact tag SHA
