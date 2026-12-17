@@ -1,6 +1,5 @@
 //! Typed SQLite cell streams. See `docs/cloud/sqlite-native.md` for the format.
 
-use crate::contract::encode_bounded;
 use crate::{Error, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, DatabaseName, ErrorCode, types::ValueRef};
@@ -18,10 +17,10 @@ struct Column {
     declared_type: String,
 }
 
-struct ActiveTable {
+struct ActiveTable<'a> {
     name: String,
     columns: Vec<Column>,
-    select_row: String,
+    select_row: rusqlite::Statement<'a>,
 }
 
 #[derive(Serialize)]
@@ -82,7 +81,10 @@ where
     bytes_written: u64,
     metadata_bytes: u64,
     deadline: Instant,
-    table: Option<ActiveTable>,
+    table: Option<ActiveTable<'a>>,
+    fragment: Vec<u8>,
+    encoded: String,
+    envelope: Vec<u8>,
     declared_tables: BTreeSet<String>,
     failed: bool,
 }
@@ -106,6 +108,9 @@ where
             metadata_bytes: 0,
             deadline,
             table: None,
+            fragment: vec![0; FRAGMENT_BYTES],
+            encoded: String::with_capacity(FRAGMENT_BYTES.div_ceil(3) * 4),
+            envelope: vec![0; ENVELOPE_BYTES as usize],
             declared_tables: BTreeSet::new(),
             failed: false,
         };
@@ -270,7 +275,7 @@ where
         self.table = Some(ActiveTable {
             name: name.to_owned(),
             columns,
-            select_row,
+            select_row: connection.prepare(&select_row).map_err(sqlite_error)?,
         });
         Ok(())
     }
@@ -286,20 +291,16 @@ where
     /// Restores it on success or error; `write_row` blocks reuse after an error.
     fn write_active_row(&mut self, rowid: i64) -> Result<()> {
         self.check_deadline()?;
-        let table = self.table.take().ok_or(Error::InvalidSource)?;
-        let result = self.write_table_row(&table, rowid);
+        let mut table = self.table.take().ok_or(Error::InvalidSource)?;
+        let result = self.write_table_row(&mut table, rowid);
         self.table = Some(table);
         result
     }
 
     /// Emits scalars from the SELECT, which returns only type markers for TEXT
     /// and BLOB. Native bytes come from read-only incremental handles.
-    fn write_table_row(&mut self, table: &ActiveTable, rowid: i64) -> Result<()> {
-        let connection = self.connection;
-        let mut statement = connection
-            .prepare(&table.select_row)
-            .map_err(sqlite_error)?;
-        let mut rows = statement.query([rowid]).map_err(sqlite_error)?;
+    fn write_table_row(&mut self, table: &mut ActiveTable<'_>, rowid: i64) -> Result<()> {
+        let mut rows = table.select_row.query([rowid]).map_err(sqlite_error)?;
         let row = rows
             .next()
             .map_err(sqlite_error)?
@@ -316,11 +317,11 @@ where
                     bits: format!("{:016x}", value.to_bits()),
                 },
                 ValueRef::Text(b"text") => {
-                    self.write_bytes(table, column, rowid, true)?;
+                    self.write_bytes(&table.name, column, rowid, true)?;
                     continue;
                 }
                 ValueRef::Text(b"blob") => {
-                    self.write_bytes(table, column, rowid, false)?;
+                    self.write_bytes(&table.name, column, rowid, false)?;
                     continue;
                 }
                 _ => return Err(Error::InvalidSource),
@@ -331,17 +332,11 @@ where
     }
 
     /// Reads TEXT and BLOB without converting the native text encoding.
-    fn write_bytes(
-        &mut self,
-        table: &ActiveTable,
-        column: &Column,
-        rowid: i64,
-        text: bool,
-    ) -> Result<()> {
+    fn write_bytes(&mut self, table: &str, column: &Column, rowid: i64, text: bool) -> Result<()> {
         self.check_deadline()?;
         let connection = self.connection;
         let blob = connection
-            .blob_open(DatabaseName::Main, &table.name, &column.name, rowid, true)
+            .blob_open(DatabaseName::Main, table, &column.name, rowid, true)
             .map_err(sqlite_error)?;
         let bytes = blob.len() as u64;
         let value = if text {
@@ -350,17 +345,19 @@ where
             Cell::Blob { bytes }
         };
         self.record(Record::Cell { value }, false)?;
-        let mut buffer = [0_u8; FRAGMENT_BYTES];
+        let mut encoded = std::mem::take(&mut self.encoded);
         let mut offset = 0;
         while offset < blob.len() {
             self.check_deadline()?;
             let length = FRAGMENT_BYTES.min(blob.len() - offset);
-            blob.read_at_exact(&mut buffer[..length], offset)
+            blob.read_at_exact(&mut self.fragment[..length], offset)
                 .map_err(sqlite_error)?;
-            let encoded = STANDARD.encode(&buffer[..length]);
+            encoded.clear();
+            STANDARD.encode_string(&self.fragment[..length], &mut encoded);
             self.record(Record::Data { base64: &encoded }, false)?;
             offset += length;
         }
+        self.encoded = encoded;
         blob.close().map_err(sqlite_error)
     }
 
@@ -382,16 +379,18 @@ where
     /// Checks output bounds before the sink receives an envelope.
     fn record(&mut self, record: Record<'_>, metadata: bool) -> Result<()> {
         self.check_deadline()?;
-        let mut bytes = encode_bounded(&record, ENVELOPE_BYTES - 1)?;
-        bytes.push(b'\n');
-        let length = bytes.len() as u64;
+        // Leave room for the LF even when a table declaration fills the buffer.
+        let mut remaining = &mut self.envelope[..ENVELOPE_BYTES as usize - 1];
+        serde_json::to_writer(&mut remaining, &record).map_err(|_| Error::Limit)?;
+        let length = ENVELOPE_BYTES - remaining.len() as u64;
+        self.envelope[length as usize - 1] = b'\n';
         if length > self.maximum_bytes.saturating_sub(self.bytes_written)
             || (metadata && length > METADATA_BYTES.saturating_sub(self.metadata_bytes))
         {
             return Err(Error::Limit);
         }
         self.check_deadline()?;
-        (self.emit)(&bytes)?;
+        (self.emit)(&self.envelope[..length as usize])?;
         self.bytes_written += length;
         if metadata {
             self.metadata_bytes += length;

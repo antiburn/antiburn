@@ -94,6 +94,7 @@ impl Fixture {
                 source_scope_id: ROOT.into(),
             },
             source_version: "synthetic-version".into(),
+            verified_no_work: false,
             title_fingerprint: None,
             evidence: SourceEvidence {
                 source_scope: ROOT.into(),
@@ -168,6 +169,217 @@ fn folder(id: impl Into<String>) -> FolderEvidence {
         folders: vec![id.into()],
         checkout_origin: None,
     }
+}
+
+async fn opencode_read(fixture: &Fixture, policy: &PolicySnapshot, time: i64) -> SourceObservation {
+    let mut read = fixture
+        .observation(
+            "opencode",
+            ["one", "two"]
+                .map(|id| RouteEvidence::OwnedCwd(folder(id)))
+                .into(),
+            true,
+        )
+        .await;
+    read.locator.format = CaptureSourceKind::OpenCodeSqliteV2;
+    read.capture_folders = vec![fixture.temp.path().join("a"), fixture.temp.path().join("b")];
+    read.folder_proofs = vec![FolderProof {
+        path: read.capture_folders[0].clone(),
+        directory_id: "one".into(),
+        checkout_root: true,
+    }];
+    read.recorded_cwds = Some(read.capture_folders.clone());
+    read.source_version.clear();
+    read.evidence.activity.as_mut().unwrap().unix_millis = time;
+    read.evidence.activity = fixture
+        .queue
+        .record_observed_activity(
+            &read.fence,
+            read.evidence.activity.take(),
+            read.evidence.read_at_ms,
+        )
+        .await
+        .unwrap();
+    fixture
+        .queue
+        .verify_accepted_activity(policy, &mut read)
+        .await
+        .unwrap();
+    read
+}
+
+async fn accept_opencode(fixture: &Fixture) {
+    fixture
+        .queue
+        .write(|tx| {
+            let selection: Vec<u8> =
+                tx.query_row("SELECT selection FROM sync_deliveries", [], |row| {
+                    row.get(0)
+                })?;
+            let delivery: Delivery = serde_json::from_slice(&selection)?;
+            let receipt = super::super::VerifiedReceipt {
+                fingerprint: antiburn_cloud_capture::AcceptedSourceFingerprint {
+                    account_id: delivery.identity.account_id.clone(),
+                    destination_id: delivery.identity.destination_id.clone(),
+                    source_id: delivery.identity.source_id.clone(),
+                    source_fingerprint: "a".repeat(64),
+                },
+                status: antiburn_cloud_capture::ServerStatus {
+                    identity: delivery.identity,
+                    manifest_sha256: "b".repeat(64),
+                    plan_id: "plan".into(),
+                    uploaded_parts: Vec::new(),
+                    integrity_accepted: true,
+                },
+                required_bytes: 0,
+                confirmed_bytes: 0,
+                reused_bytes: 500,
+            };
+            tx.execute(
+                "UPDATE sync_deliveries SET state = 'accepted', receipt = ?1",
+                [serde_json::to_vec(&receipt)?],
+            )?;
+            Ok::<_, PolicyError>(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn accepted_opencode_activity_covers_the_sweep_but_cannot_supply_a_new_destination() {
+    let mut fixture = Fixture::new().await;
+    let first = ("one".into(), "dest".into(), None);
+    let policy = fixture.save(0, [first.clone()]).await;
+    let time = now_ms() - 100;
+    let mut initial = opencode_read(&fixture, &policy, time).await;
+    assert!(!initial.verified_no_work);
+    initial.source_version = "first-measurement".into();
+    assert_eq!(
+        fixture
+            .submit(policy.revision, vec![initial])
+            .await
+            .new_deliveries,
+        1
+    );
+    let mut pending = opencode_read(&fixture, &policy, time).await;
+    assert!(!pending.verified_no_work);
+    pending.source_version = "first-measurement".into();
+    fixture.submit(policy.revision, vec![pending]).await;
+    accept_opencode(&fixture).await;
+
+    for _ in 0..2 {
+        let repeat = opencode_read(&fixture, &policy, time).await;
+        assert!(repeat.verified_no_work);
+        let page = fixture.submit(policy.revision, vec![repeat]).await;
+        assert_eq!(page.new_deliveries, 0);
+        fixture
+            .queue
+            .set_inventory_coverage(&fixture.owner, policy.revision, page.cursor.coverage)
+            .await
+            .unwrap();
+        while fixture.queue.reevaluate_saved_page().await.unwrap() {}
+        assert!(
+            fixture
+                .queue
+                .policy_progress(&fixture.owner)
+                .await
+                .unwrap()
+                .coverage
+                .is_complete()
+        );
+    }
+    fixture.queue = Queue::open(fixture.temp.path().join("cloud.sqlite"))
+        .await
+        .unwrap();
+    let policy = fixture
+        .save(policy.revision, [first, ("two".into(), "new".into(), None)])
+        .await;
+    while fixture.queue.reevaluate_saved_page().await.unwrap() {}
+    assert_eq!(fixture.delivery_totals().await.0, 1);
+    assert!(
+        fixture
+            .queue
+            .policy_progress(&fixture.owner)
+            .await
+            .unwrap()
+            .coverage
+            .gaps
+            .contains(&CoverageGap::IncompleteEvidence)
+    );
+    let mut changed = opencode_read(&fixture, &policy, time).await;
+    assert!(!changed.verified_no_work);
+    changed.source_version = "fresh-measurement".into();
+    assert_eq!(
+        fixture
+            .submit(policy.revision, vec![changed])
+            .await
+            .new_deliveries,
+        1
+    );
+    fixture
+        .queue
+        .read(|tx| {
+            let selection: Vec<u8> = tx.query_row(
+                "SELECT selection FROM sync_deliveries WHERE state = 'selected'",
+                [],
+                |row| row.get(0),
+            )?;
+            let delivery: Delivery = serde_json::from_slice(&selection)?;
+            assert_eq!(delivery.identity.destination_id, "new");
+            assert_eq!(delivery.source_version, "fresh-measurement");
+            Ok::<_, PolicyError>(())
+        })
+        .await
+        .unwrap();
+    let partial = opencode_read(&fixture, &policy, time).await;
+    assert!(!partial.verified_no_work);
+    fixture
+        .queue
+        .abandon_observation(partial.fence)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn opencode_routing_rechecks_checkout_review_after_preflight() {
+    let fixture = Fixture::new().await;
+    let policy = fixture.save(0, [("one".into(), "dest".into(), None)]).await;
+    let time = now_ms() - 100;
+    let mut initial = opencode_read(&fixture, &policy, time).await;
+    initial.source_version = "measured".into();
+    fixture.submit(policy.revision, vec![initial]).await;
+    accept_opencode(&fixture).await;
+    let read = opencode_read(&fixture, &policy, time).await;
+    assert!(read.verified_no_work);
+    let mut changed = read.clone();
+    changed.evidence.activity.as_mut().unwrap().id = "other-activity".into();
+    fixture
+        .queue
+        .verify_accepted_activity(&policy, &mut changed)
+        .await
+        .unwrap();
+    assert!(!changed.verified_no_work);
+    fixture.queue.write(|tx| {
+        tx.execute("UPDATE sync_delivery_policy SET evidence = CAST(json_remove(CAST(evidence AS TEXT), '$.checkout_scan_version') AS BLOB)", [])?;
+        Ok::<_, PolicyError>(())
+    }).await.unwrap();
+    let page = fixture.submit(policy.revision, vec![read]).await;
+    assert_eq!(page.new_deliveries, 0);
+    assert!(
+        fixture
+            .queue
+            .policy_progress(&fixture.owner)
+            .await
+            .unwrap()
+            .coverage
+            .gaps
+            .contains(&CoverageGap::IncompleteEvidence)
+    );
+    let mut review = opencode_read(&fixture, &policy, time).await;
+    assert!(!review.verified_no_work);
+    review.source_version = "measured".into();
+    let page = fixture.submit(policy.revision, vec![review]).await;
+    assert_eq!(page.new_deliveries, 1);
 }
 
 #[tokio::test]

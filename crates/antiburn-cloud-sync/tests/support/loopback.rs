@@ -32,6 +32,10 @@ pub struct Loopback {
 pub struct State {
     pub reserves: Vec<(ReservationRequest, Vec<u8>)>,
     pub put_order: Vec<String>,
+    pub put_bytes: BTreeMap<String, u64>,
+    pub fail_next_put: BTreeMap<String, (&'static str, &'static [&'static str])>,
+    pub reuse: Reuse,
+    pub false_receipt: Option<ChunkKey>,
     pub stalled: BTreeMap<String, Arc<Semaphore>>,
     pub slow_bodies: BTreeSet<String>,
     /// Signal the test after the first PUT block, then stop reading until shutdown.
@@ -71,12 +75,78 @@ pub struct State {
     requests: BTreeMap<String, Capture>,
 }
 
+/// The first negotiation freezes this choice for that capture.
+#[derive(Default)]
+pub struct Reuse {
+    pub all: bool,
+    pub keys: BTreeSet<ChunkKey>,
+    pub accepted: Option<String>,
+}
+
+impl State {
+    pub fn manifest(&self, id: &str) -> &CaptureManifest {
+        self.requests[id].manifest.as_ref().unwrap()
+    }
+
+    fn plan(&self, manifest: &CaptureManifest) -> UploadPlan {
+        let mut required_transfer_bytes = 0;
+        let mut reused_bytes = 0;
+        let chunks = manifest
+            .chunks()
+            .map(|(key, chunk)| {
+                let reuse = self.reuse.all
+                    || self.reuse.keys.contains(&key)
+                    || self.reuse.accepted.as_ref().is_some_and(|id| {
+                        let prior = self.manifest(id);
+                        self.requests[id].finalized
+                            && prior.identity.account_id == manifest.identity.account_id
+                            && prior.identity.destination_id == manifest.identity.destination_id
+                            && prior.identity.source_id == manifest.identity.source_id
+                            && prior.chunk(&key) == Some(chunk)
+                    });
+                let disposition = if reuse {
+                    reused_bytes += chunk.compressed_bytes;
+                    ChunkDisposition::Reuse
+                } else {
+                    required_transfer_bytes += chunk.compressed_bytes;
+                    ChunkDisposition::Upload
+                };
+                PlannedChunk {
+                    key,
+                    disposition,
+                    compressed_sha256: chunk.compressed_sha256.clone(),
+                }
+            })
+            .collect();
+        UploadPlan {
+            identity: manifest.identity.clone(),
+            manifest_sha256: manifest.sha256().unwrap(),
+            plan_id: "synthetic-plan".into(),
+            chunks,
+            required_transfer_bytes,
+            reused_bytes,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Capture {
     manifest: Option<CaptureManifest>,
     plan: Option<UploadPlan>,
     parts: BTreeSet<ChunkKey>,
     finalized: bool,
+}
+
+impl Capture {
+    fn uploads(&self) -> impl Iterator<Item = &ChunkKey> {
+        self.plan
+            .as_ref()
+            .unwrap()
+            .chunks
+            .iter()
+            .filter(|chunk| chunk.disposition == ChunkDisposition::Upload)
+            .map(|chunk| &chunk.key)
+    }
 }
 
 impl Loopback {
@@ -137,10 +207,7 @@ impl Loopback {
     pub fn accept_integrity(&self, id: &str) {
         let mut state = self.state.lock().unwrap();
         let capture = state.requests.get_mut(id).unwrap();
-        assert_eq!(
-            capture.parts.len(),
-            capture.plan.as_ref().unwrap().chunks.len()
-        );
+        assert_eq!(capture.parts.len(), capture.uploads().count());
         capture.finalized = true;
     }
 }
@@ -236,7 +303,7 @@ async fn write_response(
     status: &str,
     body: &impl Serialize,
     attempt: Option<(&str, String)>,
-    retry_after: Option<&str>,
+    retry_after: &[&str],
 ) {
     let body = if status == "204 No Content" {
         Vec::new()
@@ -254,7 +321,7 @@ async fn write_response(
         )
         .unwrap();
     }
-    if let Some(delay) = retry_after {
+    for delay in retry_after {
         write!(headers, "Retry-After: {delay}\r\n").unwrap();
     }
     headers.push_str("\r\n");
@@ -278,6 +345,16 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
         assert_eq!(query, "partNumber=1&uploadId=synthetic-upload");
         let release = {
             let mut state = shared.lock().unwrap();
+            let capture = &state.requests[id];
+            assert!(capture.uploads().any(|upload| upload == &key));
+            let chunk = state.manifest(id).chunk(&key).unwrap();
+            assert_eq!(request.body.len() as u64, chunk.compressed_bytes);
+            let mut digest = String::with_capacity(64);
+            for byte in Sha256::digest(&request.body) {
+                write!(digest, "{byte:02x}").unwrap();
+            }
+            assert_eq!(digest, chunk.compressed_sha256);
+            *state.put_bytes.entry(id.into()).or_default() += request.body.len() as u64;
             state.put_order.push(id.into());
             state.in_flight += 1;
             state.peak_puts = state.peak_puts.max(state.in_flight);
@@ -286,25 +363,19 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
         if let Some(release) = release {
             release.acquire().await.unwrap().forget();
         }
-        let status = {
+        let (status, hints) = {
             let mut state = shared.lock().unwrap();
             state.in_flight -= 1;
-            if state.refuse_put {
-                "401 Unauthorized"
+            if let Some(failure) = state.fail_next_put.remove(id) {
+                failure
+            } else if state.refuse_put {
+                ("401 Unauthorized", &[][..])
             } else {
-                let capture = state.requests.get_mut(id).unwrap();
-                let chunk = capture.manifest.as_ref().unwrap().chunk(&key).unwrap();
-                assert_eq!(request.body.len() as u64, chunk.compressed_bytes);
-                let mut digest = String::with_capacity(64);
-                for byte in Sha256::digest(request.body) {
-                    write!(digest, "{byte:02x}").unwrap();
-                }
-                assert_eq!(digest, chunk.compressed_sha256);
-                capture.parts.insert(key);
-                "200 OK"
+                state.requests.get_mut(id).unwrap().parts.insert(key);
+                ("200 OK", &[][..])
             }
         };
-        write_response(&mut stream, status, &(), None, None).await;
+        write_response(&mut stream, status, &(), None, hints).await;
     } else {
         if request.method == "POST" && request.target == "/v1/captures" {
             let reservation: ReservationRequest = serde_json::from_slice(&request.body).unwrap();
@@ -318,7 +389,7 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                 refusal
             };
             if let Some((status, retry_after)) = refusal {
-                write_response(&mut stream, status, &(), None, Some(retry_after)).await;
+                write_response(&mut stream, status, &(), None, &[retry_after]).await;
                 return;
             }
         }
@@ -354,7 +425,7 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             release.acquire().await.unwrap().forget();
         }
         if let Some((status, body)) = response {
-            write_response(&mut stream, status, &body, attempt, None).await;
+            write_response(&mut stream, status, &body, attempt, &[]).await;
         }
     }
 }
@@ -430,28 +501,16 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
             let manifest: CaptureManifest =
                 serde_json::from_value(body["manifest"].clone()).unwrap();
             assert_eq!(manifest.identity.capture_id, id);
-            let mut required_transfer_bytes = 0;
-            let chunks = manifest
-                .chunks()
-                .map(|(key, chunk)| {
-                    required_transfer_bytes += chunk.compressed_bytes;
-                    PlannedChunk {
-                        key,
-                        disposition: ChunkDisposition::Upload,
-                        compressed_sha256: chunk.compressed_sha256.clone(),
-                    }
-                })
-                .collect();
-            let plan = UploadPlan {
-                identity: manifest.identity.clone(),
-                manifest_sha256: manifest.sha256().unwrap(),
-                plan_id: "synthetic-plan".into(),
-                chunks,
-                required_transfer_bytes,
-                reused_bytes: 0,
+            let plan = if let Some(saved) = &capture.plan {
+                assert_eq!(capture.manifest.as_ref(), Some(&manifest));
+                saved.clone()
+            } else {
+                let plan = state.plan(&manifest);
+                let capture = state.requests.get_mut(id).unwrap();
+                capture.manifest = Some(manifest);
+                capture.plan = Some(plan.clone());
+                plan
             };
-            capture.manifest = Some(manifest);
-            capture.plan = Some(plan.clone());
             state.manifests += 1;
             if std::mem::take(&mut state.lose_first_manifest) {
                 return None;
@@ -467,7 +526,7 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
     if operation.is_empty() {
         assert_eq!(query, expected_query);
         state.status_reads.push(id.into());
-        let result = ServerStatus {
+        let mut result = ServerStatus {
             identity: plan.identity.clone(),
             manifest_sha256: plan.manifest_sha256.clone(),
             plan_id: plan.plan_id.clone(),
@@ -488,6 +547,13 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
                 .collect(),
             integrity_accepted: capture.finalized,
         };
+        if let Some(key) = &state.false_receipt {
+            let chunk = capture.manifest.as_ref().unwrap().chunk(key).unwrap();
+            result.uploaded_parts.push(PartReceipt {
+                key: key.clone(),
+                compressed_sha256: chunk.compressed_sha256.clone(),
+            });
+        }
         return Some(("200 OK", json!(result)));
     }
     let body = body();
@@ -502,6 +568,7 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
                 return Some(("409 Conflict", Value::Null));
             }
             let key: ChunkKey = serde_json::from_value(body["key"].clone()).unwrap();
+            assert!(capture.uploads().any(|upload| upload == &key));
             let chunk = capture.manifest.as_ref().unwrap().chunk(&key).unwrap();
             let origin = state.part_origin.as_deref().unwrap_or(origin);
             let url = format!(
@@ -518,7 +585,7 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
             ))
         }
         "finalize" => {
-            assert_eq!(capture.parts.len(), plan.chunks.len());
+            assert_eq!(capture.parts.len(), capture.uploads().count());
             state.finalizations.push(id.into());
             state.finalization_requests.push(request.body);
             if std::mem::take(&mut state.lose_first_finalization) {

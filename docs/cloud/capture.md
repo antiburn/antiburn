@@ -182,6 +182,13 @@ a `Retry-After` hint bounded to 1 to 300 seconds. These waits survive a worker r
 
 ### Verify receipts
 
+Desktop can skip OpenCode export measurement when the current activity and
+routes match accepted receipts for every destination. An indexed session
+also needs a binding to the accepted version for its current local revision.
+Desktop checks the receipts again when it routes the observation. A new
+destination or a missing binding requires a fresh measurement. A skipped
+measurement cannot supply a version for a new upload.
+
 The standalone loopback suite checks a separate integrity receipt for each
 of eight cases: Claude Code root, Claude Code child, Codex, Pi, OpenCode V2,
 Cursor CLI, Cursor IDE inline composer, and Cursor Desktop chunked composer.

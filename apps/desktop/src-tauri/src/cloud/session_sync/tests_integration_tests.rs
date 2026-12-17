@@ -194,7 +194,27 @@ async fn retained_receipt_needs_the_same_indexed_source_snapshot_and_service() {
     delivery(&store, &account, "retained", &account.workspace.id, "one");
     accept(&store, "retained");
     assert_eq!(read(&account, &row), CopyStatus::Unknown);
-    bind(&store, &account, &row, "one");
+    let owner = PolicyOwner {
+        issuer: account.iss.clone(),
+        resource: account.resource.clone(),
+        account_id: account.user.id.clone(),
+    };
+    let mut indexed = IndexedBinding {
+        key: key.clone(),
+        revision: row.source_revision.clone().unwrap(),
+    };
+    let matches = |binding: &IndexedBinding, version: &str| {
+        binding
+            .matches_version(&store.lock(), &owner, "verified-source", version)
+            .unwrap()
+    };
+    assert!(!matches(&indexed, "one"));
+    assert!(
+        save_observation_binding(&store.lock(), &owner, &indexed, "verified-source", "one")
+            .unwrap()
+    );
+    assert!(matches(&indexed, "one"));
+    assert!(!matches(&indexed, "two"));
     assert_eq!(read(&account, &row), CopyStatus::Synced);
     let mut different_service = account.clone();
     different_service.resource = "https://other.example.test".into();
@@ -214,6 +234,8 @@ async fn retained_receipt_needs_the_same_indexed_source_snapshot_and_service() {
         .try_into()
         .unwrap();
     row.source_revision = activity_source_revision(&new_row, new_incarnation);
+    indexed.revision = row.source_revision.clone().unwrap();
+    assert!(!matches(&indexed, "one"));
     assert_ne!(
         row.source_revision,
         activity_source_revision(&old_row, old_incarnation)
