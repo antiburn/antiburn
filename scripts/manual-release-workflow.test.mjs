@@ -178,6 +178,22 @@ test("Rust inventories and dependency checks use the packaged features", () => {
   assert.match(inventory.run, /apps\/cli\/release-inventory/);
 });
 
+test("only releases add Windows ARM64 to installer checks", () => {
+  const installers = readWorkflow("installer-tests.yml");
+  const validate = readWorkflow("ci.yml").jobs["installer-tests"];
+  assert.equal(installers.on.workflow_call.inputs.windows_arm64.default, false);
+  assert.equal(validate.with?.windows_arm64 ?? false, false);
+  assert.equal(workflow.jobs["installer-tests"].with.windows_arm64, true);
+  const { os } = installers.jobs.installers.strategy.matrix;
+  const runners = os.match(
+    /fromJSON\(inputs\.windows_arm64\s+&&\s+'([^']+)'\s+\|\|\s+'([^']+)'\)/,
+  );
+  assert.ok(runners, os);
+  const standard = ["ubuntu-24.04", "windows-latest"];
+  assert.deepEqual(JSON.parse(runners[1]), [...standard, "windows-11-arm"]);
+  assert.deepEqual(JSON.parse(runners[2]), standard);
+});
+
 test("manual builds use the complete desktop matrix", () => {
   assert.equal(workflow.on.workflow_dispatch.inputs.version.required, true);
   assert.equal(matrix.strategy.matrix.include.length, 6);
@@ -188,7 +204,6 @@ test("manual builds use the complete desktop matrix", () => {
       .sort(),
     ["aarch64-pc-windows-msvc", "x86_64-pc-windows-msvc"],
   );
-  assert.equal(workflow.jobs["installer-tests"].with.windows_arm64, true);
   for (const name of ["dependency-checks", "installer-tests"]) {
     assert.equal(workflow.jobs[name].needs, "verify");
   }
