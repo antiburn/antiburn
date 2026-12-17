@@ -1,4 +1,4 @@
-//! Versioned session document shared by local reads and the Cloud client.
+//! Local session documents and shared transcript formatting.
 
 use crate::terminal::{safe_text, terminal_control};
 use std::io::{self, Write};
@@ -6,9 +6,9 @@ use std::io::{self, Write};
 #[cfg(feature = "cloud")]
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::{Map, Value};
-
 #[cfg(feature = "cloud")]
+use serde_json::Value;
+
 use crate::cli::MessageView;
 
 mod local;
@@ -18,40 +18,17 @@ const SCHEMA_VERSION: u8 = 1;
 pub(crate) const MAX_DOCUMENT_BYTES: usize = 20 * 1024 * 1024;
 // DEL is one byte in the response but takes six bytes in either output format.
 // Leave extra room for labels and framing.
-const MAX_DOCUMENT_OUTPUT_BYTES: usize = 6 * MAX_DOCUMENT_BYTES + 1024;
-const DOCUMENT_LIMIT_ERROR: &str = "could not encode the session document within the size limit";
-#[cfg(feature = "cloud")]
-const INVALID_CLOUD_RESPONSE: &str = "Cloud returned an invalid response";
-
-/// One public document. No raw records or source locators enter this type.
+pub(crate) const MAX_DOCUMENT_OUTPUT_BYTES: usize = 6 * MAX_DOCUMENT_BYTES + 1024;
+const DOCUMENT_LIMIT_ERROR: &str =
+    "output_limit: could not encode the session document within the size limit";
+/// One local document. No raw records or source locators enter this type.
 #[derive(Serialize)]
-#[cfg_attr(feature = "cloud", derive(Deserialize))]
 pub(crate) struct SessionDocument {
-    schema_version: u8,
-    source: Source,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    workspace_id: Option<String>,
+    source: &'static str,
     session_id: String,
-    /// Local documents omit this field. Cloud documents require a string or explicit null.
-    #[cfg_attr(feature = "cloud", serde(deserialize_with = "read_nullable"))]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    title: Option<Option<String>>,
-    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
-    environment_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    revision: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stale: Option<bool>,
-    #[cfg(feature = "cloud")]
-    #[serde(
-        default,
-        deserialize_with = "MessageView::read_echo",
-        skip_serializing_if = "Option::is_none"
-    )]
+    environment_key: String,
     pub(crate) message_view: Option<MessageView>,
-    #[cfg(feature = "cloud")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    summary: Option<crate::cloud::CloudSession>,
+    page: Option<local::LocalPage>,
     document: Document,
 }
 
@@ -63,56 +40,15 @@ pub(crate) fn read_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de
     Option::<T>::deserialize(decoder).map(Some)
 }
 
-#[derive(Serialize, PartialEq, Eq)]
-#[cfg_attr(feature = "cloud", derive(Deserialize))]
-#[serde(rename_all = "snake_case")]
-enum Source {
-    Local,
-    #[cfg(feature = "cloud")]
-    Cloud,
-}
-
-impl Source {
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Local => "local",
-            #[cfg(feature = "cloud")]
-            Self::Cloud => "cloud",
-        }
-    }
-}
-
 #[derive(Serialize)]
-#[cfg_attr(feature = "cloud", derive(Deserialize))]
 struct Document {
     version: u8,
     header: Header,
     messages: Vec<Message>,
     coverage: Coverage,
-    #[serde(flatten)]
-    sections: Sections,
-}
-
-/// Public sections already projected by the service. Other top-level keys are ignored.
-#[derive(Default, Serialize)]
-#[cfg_attr(feature = "cloud", derive(Deserialize))]
-struct Sections {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    requests: Option<Vec<Map<String, Value>>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    response_cycles: Option<Vec<Map<String, Value>>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    context: Option<Vec<Map<String, Value>>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    usage: Option<Map<String, Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    billing: Option<Map<String, Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    native_only: Option<Vec<NativeOnly>>,
 }
 
 #[derive(Serialize)]
-#[cfg_attr(feature = "cloud", derive(Deserialize))]
 struct Header {
     agent: Agent,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -130,14 +66,12 @@ struct Header {
 }
 
 #[derive(Serialize)]
-#[cfg_attr(feature = "cloud", derive(Deserialize))]
 struct Agent {
     name: String,
     version: Option<String>,
 }
 
 #[derive(Serialize)]
-#[cfg_attr(feature = "cloud", derive(Deserialize))]
 struct Coverage {
     source: CoverageLevel,
     projection: CoverageLevel,
@@ -149,7 +83,6 @@ struct Coverage {
 }
 
 #[derive(Serialize)]
-#[cfg_attr(feature = "cloud", derive(Deserialize))]
 struct Limitation {
     area: String,
     reason: String,
@@ -163,23 +96,9 @@ struct Limitation {
     end: Option<String>,
 }
 
-#[derive(Serialize)]
-#[cfg_attr(feature = "cloud", derive(Deserialize))]
-struct NativeOnly {
-    id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    native_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
-}
-
-/// A complete projection does not prove the source retained the entire session.
 #[derive(Serialize, PartialEq, Eq)]
-#[cfg_attr(feature = "cloud", derive(Deserialize))]
 #[serde(rename_all = "snake_case")]
 enum CoverageLevel {
-    #[cfg(feature = "cloud")]
-    Complete,
     Partial,
     Unknown,
 }
@@ -187,8 +106,6 @@ enum CoverageLevel {
 impl CoverageLevel {
     fn label(&self) -> &'static str {
         match self {
-            #[cfg(feature = "cloud")]
-            Self::Complete => "complete",
             Self::Partial => "partial",
             Self::Unknown => "unknown",
         }
@@ -196,8 +113,8 @@ impl CoverageLevel {
 }
 
 #[derive(Serialize)]
-#[cfg_attr(feature = "cloud", derive(Deserialize))]
 struct Message {
+    #[serde(rename = "message_id")]
     id: String,
     role: Role,
     parts: Vec<Part>,
@@ -208,11 +125,7 @@ struct Message {
 }
 
 #[derive(Default, Serialize)]
-#[cfg_attr(feature = "cloud", derive(Deserialize))]
 struct MessageDetails {
-    #[cfg(feature = "cloud")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    turn_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     origin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -226,7 +139,6 @@ struct MessageDetails {
 }
 
 #[derive(Serialize)]
-#[cfg_attr(feature = "cloud", derive(Deserialize))]
 struct Outcome {
     status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -242,8 +154,8 @@ struct Outcome {
 }
 
 #[derive(Serialize)]
-#[cfg_attr(feature = "cloud", derive(Deserialize))]
 struct Part {
+    #[serde(rename = "part_id")]
     id: String,
     #[serde(rename = "type")]
     kind: String,
@@ -255,11 +167,7 @@ struct Part {
 }
 
 #[derive(Default, Serialize)]
-#[cfg_attr(feature = "cloud", derive(Deserialize))]
 struct PartDetails {
-    #[cfg(feature = "cloud")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    semantics: Option<ToolSemantics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unavailable_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -268,18 +176,6 @@ struct PartDetails {
     format: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     representation: Option<String>,
-    #[cfg(feature = "cloud")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    duration_ms: Option<String>,
-    #[cfg(feature = "cloud")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    category: Option<String>,
-    #[cfg(feature = "cloud")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    display_filename: Option<String>,
-    #[cfg(feature = "cloud")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    display_file_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -316,76 +212,20 @@ struct PartDetails {
     native_type: Option<String>,
 }
 
-#[cfg(feature = "cloud")]
-#[derive(Deserialize, Serialize)]
-struct ToolSemantics {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    operation: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    command: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    new_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    file_query: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pattern: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    web_query: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    skill_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    agent_label: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mcp_server: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mcp_tool: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    targets: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    changes: Option<Vec<PatchTarget>>,
-}
-
-#[cfg(feature = "cloud")]
-#[derive(Deserialize, Serialize)]
-struct PatchTarget {
-    operation: String,
-    path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    new_path: Option<String>,
-}
-
 #[derive(Serialize)]
-#[cfg_attr(feature = "cloud", derive(Deserialize))]
 #[serde(tag = "format", rename_all = "snake_case")]
 enum Payload {
-    Text {
-        value: String,
-    },
-    #[cfg(feature = "cloud")]
-    Json {
-        value: Value,
-    },
-    JsonText {
-        value: String,
-        validity: String,
-    },
+    Text { value: String },
+    JsonText { value: String, validity: String },
 }
 
 #[derive(Serialize)]
-#[cfg_attr(feature = "cloud", derive(Deserialize))]
 #[serde(rename_all = "snake_case")]
 enum Role {
     User,
     Assistant,
     System,
-    #[cfg(feature = "cloud")]
-    Developer,
     Tool,
-    #[cfg_attr(feature = "cloud", serde(other))]
     Unknown,
 }
 
@@ -395,88 +235,8 @@ pub(crate) fn conversation_speaker(message: &serde_json::Value) -> bool {
 }
 
 impl SessionDocument {
-    /// Parse supported documents once. If decoding fails, check the envelope version first.
-    #[cfg(feature = "cloud")]
-    pub(crate) fn decode_cloud(bytes: &[u8]) -> Result<Self, String> {
-        let unsupported = "Cloud returned an unsupported document version";
-        if let Ok(document) = serde_json::from_slice::<Self>(bytes) {
-            return if document.schema_version == SCHEMA_VERSION
-                && document.document.version == SCHEMA_VERSION
-            {
-                Ok(document)
-            } else {
-                Err(unsupported.into())
-            };
-        }
-
-        #[derive(Deserialize)]
-        struct EnvelopeVersion {
-            schema_version: u64,
-        }
-
-        #[derive(Deserialize)]
-        struct DocumentEnvelope {
-            document: DocumentVersion,
-        }
-
-        #[derive(Deserialize)]
-        struct DocumentVersion {
-            version: u64,
-        }
-
-        let envelope: EnvelopeVersion =
-            serde_json::from_slice(bytes).map_err(|_| INVALID_CLOUD_RESPONSE)?;
-        let supported = u64::from(SCHEMA_VERSION);
-        if envelope.schema_version != supported {
-            return Err(unsupported.into());
-        }
-        let envelope: DocumentEnvelope =
-            serde_json::from_slice(bytes).map_err(|_| INVALID_CLOUD_RESPONSE)?;
-        if envelope.document.version != supported {
-            return Err(unsupported.into());
-        }
-        Err(INVALID_CLOUD_RESPONSE.into())
-    }
-
-    #[cfg(feature = "cloud")]
-    pub(crate) fn validate_cloud(
-        &self,
-        workspace_id: uuid::Uuid,
-        session_id: uuid::Uuid,
-    ) -> Result<(), String> {
-        if self.source != Source::Cloud
-            || self
-                .workspace_id
-                .as_deref()
-                .and_then(|value| uuid::Uuid::parse_str(value).ok())
-                != Some(workspace_id)
-            || uuid::Uuid::parse_str(&self.session_id).ok() != Some(session_id)
-            || self
-                .revision
-                .as_deref()
-                .and_then(|value| uuid::Uuid::parse_str(value).ok())
-                .is_none_or(|value| value.is_nil())
-            || self.stale.is_none()
-            || self.summary.as_ref().is_some_and(|summary| {
-                summary.workspace_id != workspace_id
-                    || summary.session_id != session_id
-                    || Some(summary.revision) != self.cloud_revision()
-            })
-        {
-            return Err("Cloud document does not match the request".into());
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "cloud")]
-    pub(crate) fn cloud_revision(&self) -> Option<uuid::Uuid> {
-        self.revision.as_deref()?.parse().ok()
-    }
-
-    /// Call after view validation. A missing echo then means a legacy original read.
-    #[cfg(feature = "cloud")]
     pub(crate) fn is_original(&self) -> bool {
-        self.source == Source::Cloud && self.message_view != Some(MessageView::Conversation)
+        self.message_view == Some(MessageView::Original)
     }
 
     /// Escape captured text so it cannot control the terminal.
@@ -487,44 +247,24 @@ impl SessionDocument {
         Ok(output.0)
     }
 
-    /// Cloud supplies a nullable display title. Only local reads use the recorded title.
-    fn display_title(&self) -> &str {
-        match &self.title {
-            Some(title) => title.as_deref(),
-            None => self.document.header.title.as_deref(),
-        }
-        .unwrap_or("Untitled session")
-    }
-
     fn write_text(
         &self,
         output: &mut impl Write,
         terminal: crate::terminal::Terminal,
     ) -> io::Result<()> {
         let header = &self.document.header;
-        writeln!(output, "{}", terminal.title(self.display_title()))?;
+        writeln!(
+            output,
+            "{}",
+            terminal.title(header.title.as_deref().unwrap_or("Untitled session"))
+        )?;
         write!(output, "{} ", terminal.label("Session"))?;
         write!(output, "{}", safe_text(&self.session_id))?;
-        writeln!(output, " ({})", self.source.label())?;
+        writeln!(output, " ({})", self.source)?;
         output.write_all(b"Agent: ")?;
         write!(output, "{}", safe_text(&header.agent.name))?;
         output.write_all(b"\n")?;
-        if let Some(workspace) = &self.workspace_id {
-            write!(output, "Workspace: ")?;
-            write!(output, "{}", safe_text(workspace))?;
-            writeln!(output)?;
-        }
-        if let Some(environment) = &self.environment_key {
-            output.write_all(b"Environment: ")?;
-            write!(output, "{}", safe_text(environment))?;
-            output.write_all(b"\n")?;
-        }
-        if self.stale == Some(true) {
-            output.write_all(b"Cloud returned an older publication.\n")?;
-        }
-        if let Some(revision) = &self.revision {
-            writeln!(output, "Revision: {revision}")?;
-        }
+        writeln!(output, "Environment: {}", safe_text(&self.environment_key))?;
         writeln!(
             output,
             "Source coverage: {}",
@@ -540,62 +280,19 @@ impl SessionDocument {
                 Role::User => "User",
                 Role::Assistant => "Assistant",
                 Role::System => "System",
-                #[cfg(feature = "cloud")]
-                Role::Developer => "Developer",
                 Role::Tool => "Tool",
                 Role::Unknown => "Unknown",
             };
             for part in &message.parts {
-                #[cfg(feature = "cloud")]
-                if self.source == Source::Cloud && part.kind == "artifact" {
-                    writeln!(
-                        output,
-                        "{} / {}",
-                        safe_text(&message.id),
-                        safe_text(&part.id)
-                    )?;
-                    writeln!(
-                        output,
-                        "{}",
-                        crate::terminal::attachment_label(
-                            part.details.display_filename.as_deref(),
-                            part.details.display_file_type.as_deref(),
-                        )
-                    )?;
-                    continue;
-                }
-                #[cfg(feature = "cloud")]
-                if let Some(Payload::Json { value }) = &part.details.value
-                    && let Some(event) =
-                        codex_event(&part.kind, part.details.semantic_type.as_deref(), value)
-                {
-                    writeln!(
-                        output,
-                        "{} / {}\n{}",
-                        safe_text(&message.id),
-                        safe_text(&part.id),
-                        event.label(part.details.status.as_deref())
-                    )?;
-                    omitted_parts = true;
-                    continue;
-                }
                 if matches!(
                     part.kind.as_str(),
                     "tool_call" | "tool_result" | "skill_use"
                 ) {
-                    #[cfg(feature = "cloud")]
-                    let operation = part
-                        .details
-                        .semantics
-                        .as_ref()
-                        .and_then(|s| s.operation.as_deref());
-                    #[cfg(not(feature = "cloud"))]
-                    let operation = None;
                     let outcome = part.details.outcome.as_ref();
                     let action = action_label(
                         &part.kind,
                         part.details.name.as_deref(),
-                        operation,
+                        None,
                         outcome
                             .map(|o| o.status.as_str())
                             .or(part.details.status.as_deref()),
@@ -612,9 +309,8 @@ impl SessionDocument {
                 } else if matches!(part.kind.as_str(), "text" | "refusal")
                     && let Some(text) = &part.text
                 {
-                    #[cfg(feature = "cloud")]
                     if self.message_view == Some(MessageView::Conversation)
-                        && !matches!(message.role, Role::User | Role::Assistant)
+                        && !matches!(message.role, Role::User | Role::Assistant | Role::Unknown)
                     {
                         omitted_parts = true;
                         continue;
@@ -631,18 +327,12 @@ impl SessionDocument {
                 }
             }
         }
+        if let Some(cursor) = self.page.as_ref().and_then(|p| p.next_cursor.as_deref()) {
+            writeln!(output, "Continuation: {}", safe_text(cursor))?;
+        }
         if omitted_parts {
-            #[cfg(feature = "cloud")]
             if self.is_original() {
                 writeln!(output, "Use --json for recorded details.")?;
-                return Ok(());
-            }
-            #[cfg(feature = "cloud")]
-            if self.source == Source::Cloud {
-                writeln!(
-                    output,
-                    "Use --message-view original --json for recorded details."
-                )?;
                 return Ok(());
             }
             writeln!(

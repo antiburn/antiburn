@@ -5,16 +5,17 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use super::{encode_json, envelope, omit_nulls, session};
+use super::{encode_json, envelope, omit_nulls};
 use crate::document::SessionDocument;
 
 pub(crate) fn document(response: &SessionDocument) -> Result<Vec<u8>, String> {
-    #[cfg(feature = "cloud")]
-    if response.is_original() {
-        return encode_json(response);
-    }
     let mut body = envelope(response)?;
-    transcript(&mut body, None, None);
+    if body.get("page").is_none() {
+        body["page"] = json!({"kind":"complete","next_cursor":null});
+    }
+    if !response.is_original() {
+        transcript(&mut body, None, None);
+    }
     encode_json(&body)
 }
 
@@ -25,24 +26,27 @@ pub(crate) fn evidence(
     view: crate::cli::MessageView,
 ) -> Result<String, String> {
     let mut body = envelope(response)?;
-    let message_id = args.message_id.as_deref();
-    let part_id = args.part_id.as_deref();
-    if let Some(id) = message_id {
-        body["target"] = json!({"message_id":id, "part_id":part_id});
+    if let Some(id) = &args.message_id {
+        let kind = if args.part_id.is_some() {
+            "part"
+        } else {
+            "message"
+        };
+        body["target"] = json!({"kind":kind,"message_id":id, "part_id":args.part_id});
         omit_nulls(&mut body["target"]);
     }
-    let mut content = body["content"].take();
-    body["page_kind"] = content["kind"].take();
+    let target = body.get("target").cloned().unwrap_or(Value::Null);
+    let message_id = target["message_id"].as_str();
+    let part_id = target["part_id"].as_str();
     // A fragment can split an arbitrary JSON payload. Keep its original byte
     // coordinates, but never print an unclassified payload as speaker text.
-    let mut fragments = content["fragments"].take();
-    // Cloud pins the selected part in the continuation. The CLI cannot
-    // repeat --part-id, and only exact reads receive tool payload fields.
-    let allow_payload = part_id.is_some() || args.continuation.is_some();
+    let mut fragments = body["page"]["fragments"].take();
+    // A continuation alone does not prove that the caller selected an exact part.
+    let allow_payload = part_id.is_some();
     for fragment in fragments.as_array_mut().into_iter().flatten() {
         let path = fragment["path"].as_str().unwrap_or_default();
         if view == crate::cli::MessageView::Conversation
-            && !(fragment["encoding"] == "utf8" && conversation_text(&content, path))
+            && !(fragment["encoding"] == "utf8" && conversation_text(&body, path))
             && !(allow_payload && tool_payload(path))
             && let Some(fields) = fragment.as_object_mut()
         {
@@ -50,13 +54,12 @@ pub(crate) fn evidence(
             fields.insert("data_omitted".into(), json!(true));
         }
     }
-    if fragments.as_array().is_some_and(|a| !a.is_empty()) {
-        body["fragments"] = fragments;
+    body["page"]["fragments"] = fragments;
+    if body["page"]["kind"] == "complete"
+        && let Some(page) = body["page"].as_object_mut()
+    {
+        page.retain(|_, value| !value.as_array().is_some_and(Vec::is_empty));
     }
-    if content["ranges"].as_array().is_some_and(|a| !a.is_empty()) {
-        body["ranges"] = content["ranges"].take();
-    }
-    body["document"] = content["document"].take();
     if view == crate::cli::MessageView::Conversation {
         transcript(&mut body, message_id, part_id);
     }
@@ -80,7 +83,7 @@ fn conversation_text(content: &Value, path: &str) -> bool {
         return false;
     };
     let index = |array: &str, position: &str| {
-        let start = content["ranges"]
+        let start = content["page"]["ranges"]
             .as_array()?
             .iter()
             .find(|range| range["path"] == array)
@@ -104,19 +107,13 @@ fn conversation_text(content: &Value, path: &str) -> bool {
 
 fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>) {
     omit_nulls(body);
-    if let Some(summary) = body.get_mut("summary") {
-        session(summary, None, false, None);
-        if let Some(fields) = summary.as_object_mut() {
-            for key in ["session_id", "revision", "title"] {
-                fields.remove(key);
-            }
-        }
-    }
-    let has_fragments = body.get("fragments").is_some();
-    let has_more = body.get("continuation").is_some();
+    let has_fragments = body["page"]["fragments"]
+        .as_array()
+        .is_some_and(|v| !v.is_empty());
+    let has_more = body["page"]["next_cursor"].is_string();
     let local = body["source"] == "local";
     let document = &mut body["document"];
-    keep(document, &["header", "messages", "coverage"]);
+    keep(document, &["version", "header", "messages", "coverage"]);
     if let Some(header) = document.get_mut("header") {
         keep(
             header,
@@ -129,7 +126,7 @@ fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>)
                 "outcome",
             ],
         );
-        if let Some(agent) = header.get_mut("agent") {
+        if local && let Some(agent) = header.get_mut("agent") {
             omit_nulls(agent);
         }
     }
@@ -143,7 +140,7 @@ fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>)
             keep(
                 message,
                 &[
-                    "id",
+                    "message_id",
                     "role",
                     "turn_id",
                     "recorded_at",
@@ -153,10 +150,10 @@ fn transcript(body: &mut Value, message_id: Option<&str>, part_id: Option<&str>)
                 ],
             );
             if let Some(id) = message_id
-                && message["id"].is_null()
+                && message["message_id"].is_null()
                 && message.is_object()
             {
-                message["id"] = json!(id);
+                message["message_id"] = json!(id);
             }
             if let Some(parts) = message.get_mut("parts").and_then(Value::as_array_mut) {
                 select_parts(parts, speaker, part_id);
@@ -203,11 +200,11 @@ fn select_parts(parts: &mut Vec<Value>, speaker: bool, part_id: Option<&str>) {
             && part["name"].is_string()
             && part["outcome"]["status"] == "succeeded"
             && (part["outcome"]["exit_code"].is_null() || part["outcome"]["exit_code"] == "0")
-            && part["id"].is_string()
+            && part["part_id"].is_string()
             && part["tool_call_part_id"].is_string();
         if success {
             let mut signature = part.clone();
-            let locator = json!({"id":signature["id"].take(),"tool_call_part_id":signature["tool_call_part_id"].take()});
+            let locator = json!({"part_id":signature["part_id"].take(),"tool_call_part_id":signature["tool_call_part_id"].take()});
             if previous.as_ref() == Some(&signature)
                 && let Some(first) = selected.last_mut()
             {
@@ -234,11 +231,11 @@ fn select_part(part: &mut Value, speaker: bool, part_id: Option<&str>) -> bool {
         return false;
     }
     if let Some(id) = part_id
-        && part["id"].is_null()
+        && part["part_id"].is_null()
     {
-        part["id"] = json!(id);
+        part["part_id"] = json!(id);
     }
-    let mut keys = vec!["id", "type", "content_state", "unavailable_reason"];
+    let mut keys = vec!["part_id", "type", "content_state", "unavailable_reason"];
     match part["type"].as_str() {
         Some("text" | "refusal") if speaker => keys.push("text"),
         #[cfg(feature = "cloud")]

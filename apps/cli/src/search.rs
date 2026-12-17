@@ -74,6 +74,9 @@ pub(crate) async fn get_local_document(
     agent: Option<String>,
     environment: Option<String>,
     config: Config,
+    view: crate::cli::MessageView,
+    continuation: Option<String>,
+    full: bool,
 ) -> Result<SessionDocument, String> {
     tokio::task::spawn_blocking(move || {
         let mut connection = open_session_database(&config)?;
@@ -99,7 +102,7 @@ pub(crate) async fn get_local_document(
         }
         drop(snapshot);
         drop(connection);
-        read_local(source)
+        read_local(source, view, continuation.as_deref(), full)
     })
     .await
     .map_err(|error| format!("local Antiburn session lookup task failed: {error}"))?
@@ -108,7 +111,7 @@ pub(crate) async fn get_local_document(
 fn local_index_error(error: &rusqlite::Error) -> &'static str {
     match error.sqlite_error_code() {
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
-            "the local session index is busy; try again"
+            "index_busy: the local session index is busy; try again"
         }
         Some(ErrorCode::OperationInterrupted) => {
             "the local session index read exceeded the time limit; increase local_search_timeout_ms"

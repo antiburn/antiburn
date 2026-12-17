@@ -30,8 +30,13 @@ fn omit_nulls(value: &mut Value) {
 pub(crate) fn search(response: &SearchResponse, sort: Option<&str>) -> Result<Vec<u8>, String> {
     let mut body = envelope(response)?;
     let source = response.source;
+    if source == "cloud"
+        && let Some(page) = body["page"].as_object_mut()
+    {
+        page.remove("truncated");
+    }
     let catalog = body.get("catalog_coverage").cloned();
-    for row in body["sessions"].as_array_mut().into_iter().flatten() {
+    for row in body["items"].as_array_mut().into_iter().flatten() {
         if source == "all" {
             if let Some(cloud) = row.get_mut("cloud") {
                 session(cloud, sort, true, catalog.as_ref());
@@ -82,33 +87,24 @@ fn session(row: &mut Value, sort: Option<&str>, mixed: bool, catalog: Option<&Va
     }
     let key = sort.unwrap_or_default().trim_start_matches('-');
     if key != "cost" {
-        fields.remove("cost");
+        fields.remove("cost_estimate");
+        fields.remove("pricing");
     }
     if key != "total_tokens" {
-        fields.remove("usage");
-    } else if let Some(usage) = fields.get_mut("usage").and_then(Value::as_object_mut) {
-        usage.remove("coverage_reasons");
-    }
-    if fields.contains_key("links") {
-        for key in [
-            "repositories",
-            "pull_requests",
-            "repositories_truncated",
-            "pull_requests_truncated",
-        ] {
-            fields.remove(key);
-        }
+        fields.remove("token_usage");
     }
     for key in ["author", "agent", "match", "matched_event", "relationships"] {
         if let Some(value) = fields.get_mut(key) {
             omit_nulls(value);
         }
     }
-    fields.retain(|_, value| !value.is_null() && !value.as_object().is_some_and(|v| v.is_empty()));
-    let links = if row.get("links").is_some() {
-        &mut row["links"]
-    } else {
-        row
+    // The selected measurement is required even when its value is unknown.
+    fields.retain(|field, value| {
+        matches!(field.as_str(), "token_usage" | "cost_estimate")
+            || (!value.is_null() && !value.as_object().is_some_and(|v| v.is_empty()))
+    });
+    let Some(links) = row.get_mut("links") else {
+        return;
     };
     for key in ["repositories", "pull_requests"] {
         for link in links

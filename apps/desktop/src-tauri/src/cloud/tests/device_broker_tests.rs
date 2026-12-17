@@ -115,6 +115,10 @@ async fn rejects_stale_and_invalid_requests_without_sending_proof() {
         exchange(&path, b"device-read-session-v2\n").await,
         UNAVAILABLE
     );
+    assert_eq!(
+        exchange(&path, b"device-read-authors-v1\n").await,
+        UNAVAILABLE
+    );
     assert_eq!(loads.load(Ordering::Relaxed), 0);
     assert_eq!(exchange(&path, REQUEST).await, UNAVAILABLE);
     assert_eq!(loads.load(Ordering::Relaxed), 1);
@@ -178,11 +182,6 @@ fn rejects_shared_directories_and_symlinked_entries() {
 #[tokio::test]
 async fn member_request_selects_only_the_member_read_scope() {
     assert_request_scope(MEMBER_REQUEST, ReadScope::Members).await;
-}
-
-#[tokio::test]
-async fn author_request_selects_the_author_search_scope() {
-    assert_request_scope(AUTHOR_REQUEST, ReadScope::AuthorSearch).await;
 }
 
 async fn assert_request_scope(request: &[u8], expected: ReadScope) {

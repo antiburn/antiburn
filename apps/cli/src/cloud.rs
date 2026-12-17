@@ -6,12 +6,9 @@ use reqwest::{Client, RequestBuilder, StatusCode, Url, header::HeaderValue, redi
 
 use uuid::Uuid;
 
-use crate::{
-    cli::MessageView,
-    config::Config,
-    document::{MAX_DOCUMENT_BYTES, SessionDocument},
-};
+use crate::config::Config;
 
+mod accounting;
 mod combined;
 pub(crate) mod costs;
 mod device;
@@ -24,6 +21,7 @@ pub(crate) mod workspaces;
 
 /// Maximum body size for Cloud search and workspace list pages.
 const MAX_PAGE_BYTES: usize = 512 * 1024;
+pub(crate) const READ_VERSION: u32 = 2;
 
 pub(crate) use query::CloudSession;
 pub(crate) use search::{SearchRequest, search};
@@ -41,7 +39,8 @@ pub(crate) const UPDATE_REQUIRED: &str =
 pub(crate) const ACCESS_DENIED: &str = "Cloud access denied";
 
 const NOT_FOUND_SESSION: &str = "Cloud session or document not found";
-const REVISION_CHANGED: &str = "revision_changed: the matched revision changed; read the current document again without --matched-revision and locate the evidence before citing it";
+const REVISION_CHANGED: &str =
+    "revision_changed: search again and verify the evidence at the new revision before citing it";
 
 /// Restrict Cloud requests to the service and workspace from the device connection.
 pub(crate) struct CloudClient {
@@ -117,16 +116,6 @@ impl CloudClient {
             .header(reqwest::header::ACCEPT, "application/json")
     }
 
-    /// A second broker read must resolve to the same signed-in account and service.
-    fn verify_connection(&self, current: &Self) -> Result<(), String> {
-        if self.origin != current.origin
-            || self.personal_workspace_id != current.personal_workspace_id
-        {
-            return Err("the Cloud connection changed; retry the command".into());
-        }
-        Ok(())
-    }
-
     fn get(&self, url: Url) -> RequestBuilder {
         self.authed(self.http.get(url))
     }
@@ -138,64 +127,6 @@ impl CloudClient {
         ));
         url
     }
-
-    /// Send the view on the first read. A continuation already pins the view.
-    /// Old servers reject the new query field on the first read.
-    async fn read_document_body(
-        &self,
-        url: Url,
-        message_view: Option<MessageView>,
-        max_bytes: usize,
-        endpoint: Endpoint,
-    ) -> Result<Vec<u8>, String> {
-        let Some(message_view) = message_view else {
-            return read_body(self.get(url), max_bytes, endpoint).await;
-        };
-        let request = self
-            .get(url.clone())
-            .query(&[("message_view", message_view.as_str())]);
-        let response = send(request).await?;
-        if message_view == MessageView::Original && response.status() == StatusCode::BAD_REQUEST {
-            let code = error_code(response).await;
-            if code.as_deref() == Some("invalid_query") {
-                return read_body(self.get(url), max_bytes, endpoint).await;
-            }
-            return Err(bad_document_query(endpoint, code.as_deref()).into());
-        }
-        checked_body(response, max_bytes, endpoint).await
-    }
-}
-
-/// Read a complete public document. Never substitute local data.
-pub(crate) async fn get(
-    session_id: &str,
-    workspace_id: Uuid,
-    expected_revision: Option<Uuid>,
-    message_view: MessageView,
-    client: CloudClient,
-) -> Result<SessionDocument, String> {
-    let session_id = parse_session_id(session_id)?;
-    let mut url = client.document_url(workspace_id, session_id);
-    if let Some(revision) = expected_revision {
-        url.query_pairs_mut()
-            .append_pair("expected_revision", &revision.to_string());
-    }
-    let body = client
-        .read_document_body(
-            url,
-            Some(message_view),
-            MAX_DOCUMENT_BYTES,
-            Endpoint::Document,
-        )
-        .await?;
-    let document = SessionDocument::decode_cloud(&body)?;
-    document.validate_cloud(workspace_id, session_id)?;
-    message_view.validate_echo(document.message_view)?;
-    // Older services can ignore expected_revision on a full read.
-    if expected_revision.is_some() && expected_revision != document.cloud_revision() {
-        return Err(REVISION_CHANGED.into());
-    }
-    Ok(document)
 }
 
 fn parse_session_id(value: &str) -> Result<Uuid, String> {
@@ -226,7 +157,6 @@ fn validate_origin(value: &str) -> Result<Url, String> {
 }
 
 enum Endpoint {
-    Document,
     Evidence,
     Search,
     Workspaces,
@@ -292,7 +222,7 @@ async fn checked_body(
             StatusCode::NOT_FOUND => (
                 "not_found",
                 match endpoint {
-                    Endpoint::Document | Endpoint::Evidence => NOT_FOUND_SESSION,
+                    Endpoint::Evidence => NOT_FOUND_SESSION,
                     Endpoint::Search => {
                         "Cloud workspace not found or session read access unavailable"
                     }
@@ -303,11 +233,11 @@ async fn checked_body(
                 "author_ambiguous",
                 "select an exact account ID or verified email",
             ),
-            StatusCode::CONFLICT if matches!(endpoint, Endpoint::Document | Endpoint::Evidence) => {
+            StatusCode::CONFLICT if matches!(endpoint, Endpoint::Evidence) => {
                 return Err(REVISION_CHANGED.into());
             }
             StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY
-                if matches!(endpoint, Endpoint::Document | Endpoint::Evidence) =>
+                if matches!(endpoint, Endpoint::Evidence) =>
             {
                 return Err("Cloud cannot read this document format or size".into());
             }
@@ -316,10 +246,7 @@ async fn checked_body(
             }
             _ => return Err("Cloud request failed".into()),
         };
-        return Err(match endpoint {
-            Endpoint::Document => message.into(),
-            _ => format!("{code}: {message}"),
-        });
+        return Err(format!("{code}: {message}"));
     }
     bounded_body(response, max_bytes).await
 }
@@ -337,12 +264,12 @@ async fn error_code(response: reqwest::Response) -> Option<String> {
 }
 
 async fn send(request: RequestBuilder) -> Result<reqwest::Response, String> {
-    let timeout = "Cloud request timed out; check cloud.request_timeout_secs";
+    let timeout = "timeout: Cloud request timed out; check cloud.request_timeout_secs";
     request.send().await.map_err(|error| {
         if !error.is_timeout() {
             "Cloud request failed"
         } else if error.is_connect() {
-            "Cloud connection timed out; check cloud.connect_timeout_secs and cloud.request_timeout_secs"
+            "timeout: Cloud connection timed out; check cloud.connect_timeout_secs and cloud.request_timeout_secs"
         } else {
             timeout
         }
@@ -357,18 +284,18 @@ async fn bounded_body(
         .content_length()
         .is_some_and(|length| length > max_bytes as u64)
     {
-        return Err("Cloud response exceeds the size limit".into());
+        return Err("output_limit: Cloud response exceeds the size limit".into());
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         if error.is_timeout() {
-            "Cloud request timed out; check cloud.request_timeout_secs"
+            "timeout: Cloud request timed out; check cloud.request_timeout_secs"
         } else {
             "Cloud response could not be read"
         }
     })? {
         if chunk.len() > max_bytes - bytes.len() {
-            return Err("Cloud response exceeds the size limit".into());
+            return Err("output_limit: Cloud response exceeds the size limit".into());
         }
         bytes.extend_from_slice(&chunk);
     }

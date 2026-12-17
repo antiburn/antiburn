@@ -117,7 +117,7 @@ async fn packaged_debug_skill_finds_and_reads_a_local_session_after_reset() {
         .unwrap();
     let results = run(search, &[]);
     assert_eq!(results["source"], "local");
-    let identity = &results["sessions"][0]["identity"];
+    let identity = &results["items"][0]["identity"];
     let get = skill
         .lines()
         .find(|line| line.contains(" get '<session_id>'"))

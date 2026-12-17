@@ -152,14 +152,20 @@ The `checks` command initializes a JSON Lines tracing subscriber during startup.
 
 ## Read JSON
 
-Use `--json` for structured results. A failed read writes an error to stderr
-and exits with a nonzero status. Missing fields do not prove absence or zero.
+Use `--json` for structured results. On a failed read, the CLI leaves stdout
+empty, writes the error to stderr, and exits with a nonzero status. Check
+`error.code`, `error.message`, and `error.retryable` before retrying.
+Cloud reports aggregate counts, token counts, USD, and repository IDs as
+decimal strings. Limits and PR numbers are JSON numbers. A `null` measurement
+is unknown, `"0"` is a known zero, and `[]` is an empty list. The CLI can
+omit data you did not request.
 
-- `workspaces`, `members` and `list` return `items`. Search returns `sessions`.
+- `workspaces`, `members`, `list`, and `search` return `items`.
+  `page.limit` is the requested page size. Count `items` for the actual size.
   Use `page.next_cursor` with `--after` or `page.previous_cursor` with
   `--before` where supported. If local search reports `page.truncated`,
   narrow the search or raise `--limit`.
-- For local search, read `sessions[].identity`. For Cloud, use the top-level
+- For local search, read `items[].identity`. For Cloud, use the top-level
   `workspace_id` with each row's `session_id` and `revision`. Combined search
   keeps `sources` and separate `local` and `cloud` objects per hit.
   `execution_origin` is the service's classification. It can reflect a capture
@@ -169,14 +175,12 @@ and exits with a nonzero status. Missing fields do not prove absence or zero.
   can point to different parts. Use both message and part IDs with the same
   revision. Check coverage, truncation and `summary` before reporting totals.
   Links identify PRs by `repository_id` and `number`.
-- A requested `sort` keeps the start time, the reported token counters with
-  their scope, or the API-equivalent cost estimate with its price edition.
-  Native session counters and request counters can overlap. Do not add them
-  or infer a missing total. `costs` keeps exact USD strings, null for unknown
-  amounts, coverage and exclusions. Dates use session starts in `timezone`.
-  `until` is exclusive.
+- Use `token_usage` for recorded totals. On detailed reads,
+  `request_token_usage` and `session_token_usage` can describe the same work.
+  Do not add them. Cache reads and writes count toward input tokens.
+  Reasoning tokens count toward output tokens.
 - Both full and paged reads use `document.messages`. Check `stale` and
-  `revision` for Cloud reads. Cite message and part `id` values. `target`
+  `revision` for Cloud reads. Cite `message_id` and `part_id`. `target`
   identifies a selected message or part even when the page omits its speaker.
   Actions retain recorded outcomes and call IDs. For adjacent successful
   results with the same summary, `count` includes the first result and
@@ -184,7 +188,8 @@ and exits with a nonzero status. Missing fields do not prove absence or zero.
   groups coverage limitations with the same area, reason, note and range.
   A shared summary does not mean the outputs match. For Cloud sessions,
   [read an exact part](#read-a-matching-passage) to inspect tool input or output.
-  For local sessions, check the recording app for tool input or output.
+  For local sessions, check the original view or the recording app for
+  details missing from the conversation.
 
 ## Search and get local sessions
 
@@ -203,8 +208,8 @@ Errors go to stderr with a non-zero exit code and no result on stdout.
 
 Local search matches a literal substring in stored IDs and titles, ignoring
 ASCII case. `get` takes an exact ID. If more than one session has that ID,
-use `--agent` and `--environment` from `sessions[].identity` for local search
-or `sessions[].local.identity` for combined search.
+use `--agent` and `--environment` from `items[].identity` for local search
+or `items[].local.identity` for combined search.
 Search reads metadata only. It does not read transcripts or return titles
 taken from the first message. Titles and activity times can be `null`.
 
@@ -219,7 +224,7 @@ in `cli.json` to change the limits:
 ```json
 {
   "source": "local",
-  "sessions": [
+  "items": [
     {
       "identity": {
         "environment_key": "native",
@@ -230,7 +235,7 @@ in `cli.json` to change the limits:
       "updated_at_epoch": 1780000000
     }
   ],
-  "page": {"limit": 20, "truncated": false}
+  "page": {"limit": 20, "truncated": false, "next_cursor": null, "previous_cursor": null}
 }
 ```
 
@@ -238,17 +243,36 @@ Results sort by latest activity first, with unknown times last. Ties sort by
 environment, agent, then session ID.
 `--limit` takes 1 to 100 and overrides the `search_limit` value in `cli.json`,
 which defaults to 20. `page.truncated` is `true` when more matches exist than the
-limit allows. No matches return an empty `sessions` array. A missing or
+limit allows. No matches return an empty `items` array. A missing or
 unreadable database gives an error on stderr and a non-zero exit code.
 
 Local session commands do not write logs or check state or make network requests.
 
 `get` reads the source for the exact local identity. In the native environment,
-it supports Claude Code, Codex CLI, Pi, and Cursor CLI transcripts indexed as
-JSONL files up to 16 MiB. If a file row has no format, the CLI uses its
+it reads indexed Claude Code JSONL in pages, including files over 16 MiB.
+For Codex CLI, Pi, and Cursor CLI, the JSONL file limit is 16 MiB.
+If a file row has no format, the CLI uses its
 recorded agent and `.jsonl` extension. The CLI cannot read inline rows, which
 include Claude Desktop manifests without transcripts, Claude fork records,
 and Cursor transcripts with metadata added by Desktop.
+
+For a long Claude Code conversation, copy `page.next_cursor` from the first
+result into the second command. Keep the same local identity and message
+view on each page:
+
+```sh
+antiburn get '<session_id>' --source local --agent claude-code --environment native --json
+antiburn get '<session_id>' --source local --agent claude-code --environment native \
+  --continuation '<next_cursor>' --json
+```
+
+The CLI can return an empty page while it checks for repeated records.
+Keep reading until `page.next_cursor` is `null`. Use `--message-view original` to
+inspect the local document before the CLI simplifies it for conversation
+view. This does not export the JSONL file. If a `--full` read exceeds the
+output limit, read one page at a time instead. On `source_changed`, discard
+the earlier pages and restart without `--continuation`. Even an append can
+invalidate the cursor. If the agent is still writing, wait for it to finish.
 
 The CLI also supports indexed OpenCode V2 SQLite sessions with a verified
 database path and fingerprint. If Desktop's fingerprint is missing or no longer
@@ -308,37 +332,39 @@ refresh credential and sends only short-lived access proof to the CLI.
 
 ### Workspaces and members
 
-List the workspaces you can read with `antiburn workspaces --limit 1 --json`. The CLI uses
-`GET /v1/me/workspaces?page%5Bsize%5D=1` with no body. It obtains its bearer
-token from Desktop. The token needs both `sessions:list` and `sessions:read`.
-The command does not accept an API key.
+List the workspaces you can read with `antiburn workspaces --json`.
+Choose a workspace by its name and kind, then copy its ID.
 
 Example response:
 
 ```json
 {
-  "items": [{"workspace_id":"82000000-0000-4000-8000-000000000001","display_label":"Synthetic team","kind":"team"}],
-  "page": {"size":1}
+  "source": "cloud",
+  "items": [
+    {"workspace_id":"f2f36c48-883c-47ae-92ca-fcd39a2bdc02","display_name":"Personal","kind":"personal"},
+    {"workspace_id":"f859580b-8798-4324-b262-974a0b46bd85","display_name":"Harbor Maps","kind":"team"}
+  ],
+  "page": {"limit":10,"next_cursor":null,"previous_cursor":null}
 }
 ```
 
-Without `--limit`, the page size is 10. Each item has a `workspace_id`, `display_label`, and `kind` (`personal` or
+Without `--limit`, the page size is 10. Each item has a `workspace_id`, `display_name`, and `kind` (`personal` or
 `team`). Results use ascending workspace ID order by default. Use
 `--sort=-workspace_id` for descending order and `--limit 1` through
 `--limit 100` to set the page size. Pass `page.next_cursor` to `--after` or
 `page.previous_cursor` to `--before`. Copy the cursor unchanged and use only
-one direction per request. `--include-total` requests `page.total_count` as a
-decimal string. A failed request writes an error to stderr and no page to stdout.
+one direction per request. To count workspaces, count the items across all pages.
 
 To look up active members of a Team workspace, use its ID from `workspaces`:
 
 ```sh
-antiburn members --workspace '<workspace_id>' --name-prefix 'Alex' --limit 10 --json
+antiburn members --workspace '<workspace_id>' --name-prefix 'Rin' --limit 10 --json
 ```
 
 Team owners and admins can browse without a filter, search by name prefix, or use
 `--email` for an exact verified email. The response contains user IDs and display
-names, not email addresses. Use `--after` or `--before` with the returned cursor.
+names, not email addresses. Pass `items[].user_id` to `--author-id` on a
+session query. Use `--after` or `--before` with the returned cursor.
 The command uses the same Desktop grant as session search, but requests only
 `members:read`. If the CLI reports `approval_required`, open Antiburn Desktop
 Settings, choose **Update device access**, and retry. Approval does not change
@@ -374,14 +400,14 @@ antiburn search "example migration" --source all --limit 10 --json
 Use `list` to browse one workspace. It requests the flat view of
 `GET /v1/workspaces/{workspace_id}/sessions`. Each readable session appears as
 one row, including a readable child session. The response includes
-`schema_version`, `workspace_id`, `items`, and `page`. Each row identifies its
+`source`, `workspace_id`, `items`, and `page`. Each row identifies its
 session and revision. Authorized links, usage, and coverage can appear when
 available. A missing value does not establish zero usage or the absence of a link.
 
 Use `search` to rank matches by text. It uses
 `POST /v1/workspaces/{workspace_id}/sessions/search` and accepts up to 1,024
 UTF-8 bytes and 32 terms. A search with no text still works. Workspace search
-returns the same rows as `list` under `sessions`. Check `page` for cursors.
+returns `items` with match details when available. Check `page` for cursors.
 If the service cannot apply a filter, the CLI returns an error and no rows.
 
 Both commands take `--limit` from 1 to 100. Without it, the CLI uses
@@ -392,7 +418,7 @@ latest start. Search uses the service's ranking and activity order by default.
 Text search shows a shell command for the next page when one is available.
 Run it from the same directory to keep any relative `--config` path. If the
 CLI cannot print a safe command, add `--json` to the original search. Keep the
-same config, query, workspace, limit, filters, and source when passing
+same config, query, workspace, limit, filters, sort, summary option, and source when passing
 `page.next_cursor` to `--after`. For workspace-only results, pass
 `page.previous_cursor` to `--before` to go back.
 
@@ -406,7 +432,7 @@ ambiguous bindings stay separate. The upload binding does not prove that the
 local contents match the current workspace revision.
 
 Combined search pairs rows only when all workspace results fit on the first
-page. A later page can contain another session with the same source key.
+page. A later page can contain another session from the same local source.
 For multiple pages, the CLI returns all workspace rows and then the local
 rows separately. The CLI checks the cursor locally before it requests the
 next page. If the cursor is invalid, it sends no request.
@@ -426,40 +452,76 @@ in the CLI configuration.
 | --- | --- |
 | `--started-from`, `--started-before` | Session starts at or after the first bound and before the second. |
 | `--active-from`, `--active-before` | Session activity overlaps the time window. The lower bound includes an equal last activity time. The upper bound excludes an equal first activity time. |
-| `--agent` | Sessions recorded by the named agent. |
-| `--repo`, `--pr` | Sessions with a visible link to the repository or pull request. For example, `example/widgets` or `example/widgets#42`. |
+| `--agent`, `--agent-version` | Agent name and exact recorded version. |
+| `--model` | An exact observed model. The displayed `observed_models` list can omit matches after the first 32 provider and model pairs. |
+| `--repo`, `--pr` | Sessions with a visible repository or pull request link. A PR number alone searches all visible repositories in the workspace. |
 | `--parent-session-id` | Direct children of the readable session UUID. |
 | `--author-id`, `--author-name`, `--author-email` | Sessions recorded by one author. Use only one selector. |
-| `--tool`, `--outcome`, `--event-from`, `--event-before` | Recorded tool calls or events. The outcome is a fixed code, such as `failed`, `rate_limit`, or `context_compacted`. When combined, all filters must match the same call or event. |
+| `--tool`, `--skill`, `--mcp-server` | A recorded tool call, skill invocation, or call through an MCP server. A text mention does not qualify. |
+| `--outcome` | `succeeded`, `failed`, `cancelled`, `unknown`, `rate_limit`, `usage_limit`, `overload`, or `context_compacted`. |
+| `--event-from`, `--event-before` | Calls or standalone events at or after the first bound and before the second. |
+
+For example, find sessions linked to PR 71, then narrow the search to one
+repository. The last two commands select the same PR:
+
+```sh
+antiburn list --workspace '<workspace_id>' --pr 71 --json
+antiburn list --workspace '<workspace_id>' --repo harbor/maps --pr 71 --json
+antiburn list --workspace '<workspace_id>' --pr 'harbor/maps#71' --json
+```
+
+All event filters must match the same event. A text hit can occur elsewhere
+in the session. For example, find sessions that mention a map layer and
+also contain a failed call through the `atlas` server:
+
+```sh
+antiburn search 'depth contours' --source cloud --workspace '<workspace_id>' \
+  --mcp-server atlas --outcome failed --summary --json
+antiburn list --workspace '<workspace_id>' --agent claude-code --agent-version '<version>' \
+  --model '<model>' --skill map-review --summary --json
+```
 
 Time filters take RFC 3339 timestamps. A name or email needs access to the
 Team directory. The CLI resolves it to an exact account ID and sends no
-email in the session URL. If the name is ambiguous, use a verified email
+name or email in the session request or paging command. On `author_ambiguous`, use a verified email
 or account ID. An exact ID does not need directory access.
 
 On `forbidden` or `not_found`, check the workspace and your current access.
-On `invalid_query`, check the selector values and the Cloud version.
-On `catalog_unavailable`, retry the same workspace. You can still read session
-metadata without a repository or PR filter while Cloud checks GitHub access.
-On `session_query_unavailable`, use a Cloud version that supports flat
-queries. Keep filters and cursors together. Restart at the first page if
-the service rejects an old cursor.
+On `invalid_query`, check the selectors. Restart at the first page if the
+service rejects a cursor. On `catalog_unavailable`, retry the same query.
+Cloud could not verify the required repository or PR link.
 
 In JSON, `links` contains visible repositories and pull requests per row.
 Check the truncation flags before treating the lists as
 complete. `catalog_coverage: "unavailable"` means Cloud could not verify
 GitHub access. Empty lists with `"current"` mean the row has no visible links.
+For a merge count, check the PR's `state` and `merged_at`. Count the base
+`repository_id` and `number` once across sessions and pages. Session time
+filters do not select merge dates.
 
 Add `--summary` to `list` or Cloud-only `search` for non-cost totals before
-paging. The summary counts matched sessions and reports recorded authors where
-available, known token buckets, and usage and index coverage. A missing token
-bucket is unknown. A reported `"0"` is a known zero. If the summary reports
-`limit_exceeded`, narrow the filters and start again. The rows remain usable.
-Text output shows the exact known token counts and the complete-usage session
-count when Cloud provides it.
-`index_incomplete: true` means some otherwise eligible sessions lack a current
-search index. An empty page with incomplete coverage does not prove the absence
-of a match.
+paging. Read the summary once, even when you fetch several pages.
+
+- `summary.matched_sessions` counts sessions. `distinct_authors` counts
+  different recorded account IDs. `summary.token_usage` covers whole matching
+  sessions, even if only one call matched. Check `sessions_by_coverage` for
+  partial and unknown measurements. `tokens_by_source` splits the known total.
+- For event queries, `summary.events.matched_events` counts attempts or
+  occurrences. A call and its linked result count once. A retry counts again.
+  Use `events_by_outcome` to separate unknown results from known outcomes.
+  `events_by_mcp_server` counts MCP calls by server. A null `mcp_server` means
+  the record does not identify a server. Check `matched_event.skill` and
+  `matched_event.mcp_server` for the specific match.
+- Check `summary.status` and `summary.events.status` separately. `available`
+  means Cloud computed the result. It does not guarantee complete evidence.
+  Event totals can still be available when the session count exceeds its
+  limit. On `limit_exceeded`, narrow the query. The limits are 10,000
+  sessions, 100,000 events and 100 server groups.
+- `index_coverage` reports whether eligible sessions have a current search
+  index. Check `event_coverage` for missing or outdated indexes, missing
+  event times, and unknown outcomes. An empty search with gaps cannot rule
+  out a match. Use `list` without text or event filters to browse readable
+  sessions even when the search index is incomplete.
 
 ### Read a matching passage
 
@@ -468,85 +530,55 @@ revision and the message or part ID from the match target:
 
 ```sh
 antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' \
-  --matched-revision '<revision>' --message-id '<message_id>' --part-id '<part_id>' --json
+  --revision '<revision>' --message-id '<message_id>' --part-id '<part_id>' --json
 ```
 
 A title or author match identifies the summary. It does not identify a transcript
-passage. Use `--evidence` to read bounded pages. Use `--full`, or omit evidence
-options, to read one complete response for the selected message view. A part ID
-requires its message ID. The CLI never substitutes a full document for an
-evidence page.
+passage. Omit both target flags to browse that revision. To read one message,
+pass `--revision` and `--message-id`. A part ID requires both. A part page can
+omit the rest of the message. Check `target` before quoting it.
 
 Cloud reads default to `--message-view conversation`. This view keeps user
 and assistant text, tool summaries, recorded events, and attachment markers.
 It leaves out setup text, reasoning, and bulk tool inputs and outputs. Read one
-exact tool part when you need its input or result. For the complete authorized
-public projection, use `--message-view original`:
+exact tool part when you need its input or result. To include setup text,
+reasoning and request details when available, use `--message-view original`:
 
 ```sh
 antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' \
   --message-view original --full --json
 ```
 
-Both message views work with `--evidence` and `--full`. Neither view downloads
-native records or attachments. The `message_view` field confirms the selected
-view. If Cloud cannot confirm a conversation read, the CLI returns an error
-without printing the document. An explicit original read can accept a
-compatible older response that omits `message_view`.
+`--full` follows pages up to the CLI output limit. It does not change the
+view. `--full` alone still gives you the conversation. Neither view downloads
+native provider records, native header IDs or attachment files. Cloud must confirm the requested
+`message_view` on every read.
 
-Pass the returned `continuation` to `--continuation` for the next page. Keep the
-same workspace, session, and CLI message view. Omit `--matched-revision`,
-`--message-id`, and `--part-id`. The continuation pins the revision and view.
+Cloud `get` returns one page by default. Use `--evidence` to request
+one page explicitly or `--full` to read through the remaining pages.
+Pass `page.next_cursor` unchanged to
+`--continuation` until it is `null`. Keep the same workspace, session, and
+view. The cursor pins the revision and target, so omit `--revision`,
+`--message-id`, and `--part-id` on later pages:
 
-Evidence JSON puts public values in `document`. A page can omit the title,
-header, coverage, summary, or events. Top-level `ranges` and `fragments`
-describe the original page. Conversation pages can skip indices, so cite
-message and part IDs rather than array positions. Join fragments with the
-same path by `offset_bytes`. Parse JSON only after the whole value arrives.
-Conversation text fragments need a user or assistant and a `text` or `refusal`
-part on the page. For `data_omitted`, restart the read with
-`--message-view original --json` if you need the omitted data. When present,
-`events` reports recorded calls or events and their coverage.
-
-On `revision_changed`, read the current document without `--matched-revision`.
-Locate the evidence again and cite the current revision. If the evidence is
-missing or no longer readable, the CLI reports an error without returning content.
-
-Complete reads from both sources return `schema_version`, `source`,
-`session_id`, and `document`. A local read also returns `environment_key`.
-A Cloud read also returns `workspace_id`, `revision`, and `stale`. Current
-Cloud servers return `message_view`.
-`stale: true` means Cloud returned an older publication. A failed Cloud read
-never substitutes local data.
-
-The conversation has `header`, `messages`, and `coverage`. Check `coverage`
-before treating missing content as evidence. In the original view, Cloud
-thinking parts can include a recorded `duration_ms` string. An attachment
-marker can include a filename and file type. It does not provide the file.
-Cloud responses may contain up to 20 MiB of JSON. A document over the limit
-returns an error instead of a shortened document.
-
-```json
-{
-  "schema_version": 1,
-  "source": "local",
-  "session_id": "example-session-id",
-  "environment_key": "native",
-  "document": {
-    "header": {"agent": {"name": "claude-code"}},
-    "messages": [
-      {
-        "id": "message:0",
-        "role": "user",
-        "parts": [
-          {"id": "message:0:0", "type": "text", "content_state": "complete", "text": "Review this change."}
-        ]
-      }
-    ],
-    "coverage": {"source": "unknown", "projection": "partial", "ordering": "presentation"}
-  }
-}
+```sh
+antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' \
+  --message-view original --revision '<revision>' --evidence --json
+antiburn get '<session_id>' --source cloud --workspace '<workspace_id>' \
+  --message-view original --continuation '<next_cursor>' --json
 ```
+
+Check `page.kind` and `page.ranges` to see which sections arrived.
+For `page.fragments`, join fragments with the same path in byte offset
+order. Wait for the whole value before parsing JSON. Cite message and part
+IDs rather than array positions. A page can omit the title, header, coverage,
+summary, or events. Check `document.coverage` before drawing conclusions
+from missing content. For `data_omitted`, start an original read if needed.
+
+`stale: true` means Cloud returned an older publication. On `revision_changed`,
+repeat the search and verify the passage against the new revision. Withdraw
+the citation if you cannot verify it. A failed Cloud read never substitutes
+local data.
 
 The default text view includes
 the session title, agent, local environment when available, message text,
@@ -557,8 +589,8 @@ instructions. The CLI does not run commands or follow links from a document.
 ## Report Cloud costs
 
 ```sh
-antiburn costs --workspace '<workspace_id>' --group-by repo \
-  --from 2026-01-01 --until 2026-02-01 --json
+antiburn costs --workspace '<workspace_id>' --group-by model --repo harbor/maps \
+  --from 2026-04-01 --until 2026-05-01 --json
 ```
 
 `costs` reports known API-equivalent USD and coverage in one workspace. This
@@ -567,22 +599,37 @@ or prices paid. A Personal owner or current Team owner or admin can read Costs
 with the signed-in device and approved `sessions:read` access. Workspace keys
 cannot read Costs.
 
-`--group-by` takes `day`, `week`, `month`, `author`, `agent`, or `repo`. The
+`--group-by` takes `day`, `week`, `month`, `author`, `agent`, `repo`, or `model`. The
 default is `day`. The report includes `--from` and excludes `--until` in the
-account time zone. The example covers January 2026. Dates use `YYYY-MM-DD`. With neither
+account time zone. The example covers sessions that started in April 2026.
+Dates use `YYYY-MM-DD`. With neither
 date, the report covers 30 local days through today. A request can span at most
 366 days. Narrow the dates or filters if more than 10,000 sessions or 366
 buckets match. Use `--agent`, `--author-id`, or `--repo` to narrow the report.
-Repo selectors and breakdowns use current repository visibility. A session can
-appear in more than one repo bucket, so use the report subtotal for the workspace
-total.
 
-`known_usd` is an exact decimal string, including `"0"` for known zero, or
-`null` for unknown. Check the priced session count, coverage, and exclusions
-before comparing groups. On `costs_unavailable`, use `list --summary` or
-`search --summary` for recorded usage. Use `list --sort=-cost --json` to
-check estimates on readable sessions. The CLI does not replace a Costs denial
-with an empty report.
+Use `summary.cost_estimate.estimated_api_cost_usd` for the known estimate.
+Compare `coverage` with `rate_coverage` to distinguish gaps in the estimate
+from gaps in pricing. Check `summary.priced_sessions`, `sessions_missing_summary`,
+and `excluded` for missing data. On `costs_unavailable`, report that the
+estimate is unavailable. A session read does not grant access to the report.
+
+Read `items[].kind` to interpret the breakdown:
+
+- `model` groups requests by recorded provider and model. One session can
+  use several models, so use `summary.matched_sessions` instead of adding
+  group session counts. Include `unattributed` amounts when comparing group
+  totals. A model used to set a price does not establish which model ran.
+  For one session, inspect `summary.model_usage` and `document.requests`
+  in the original view. If `summary.model_usage.truncated` is true, some
+  named models did not fit. The unattributed balance does not include
+  those models. An estimate based on text adds no recorded tokens.
+- `--group-by repo` assigns each session to one `repository`,
+  `multiple_repositories`, or `no_visible_repository`. These groups reflect
+  current access.
+- Calendar groups use `period.time_zone` and session start dates. Weeks
+  start on Monday. `clipped` marks a bucket cut short by the requested
+  dates. `in_progress` marks a period that includes today. Check `pricing`
+  before comparing periods. A `mixed` report uses several price editions.
 
 ## Agent session identity: harness findings
 
