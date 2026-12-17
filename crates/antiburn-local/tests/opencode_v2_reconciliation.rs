@@ -18,6 +18,7 @@ fn fixture() -> (tempfile::TempDir, Connection) {
     connection
         .execute_batch(
             "PRAGMA journal_mode = WAL;
+         BEGIN;
          CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, fork_session_id TEXT,
            directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
          CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
@@ -30,6 +31,7 @@ fn fixture() -> (tempfile::TempDir, Connection) {
         )
         .unwrap();
     put(&connection, "message", "assistant", 1, assistant("ok"));
+    connection.execute_batch("COMMIT").unwrap();
     (directory, connection)
 }
 
@@ -98,6 +100,7 @@ fn read(path: &Path, targets: &[ToolResultObservation]) -> CaptureReconciliation
 #[test]
 fn exact_binding_checks_do_not_use_bounded_page_membership_or_invent_history() {
     let (directory, connection) = fixture();
+    let transaction = connection.unchecked_transaction().unwrap();
     for index in 2..520 {
         put(
             &connection,
@@ -107,6 +110,7 @@ fn exact_binding_checks_do_not_use_bounded_page_membership_or_invent_history() {
             assistant("other"),
         );
     }
+    transaction.commit().unwrap();
     let original = target();
     let snapshot = read(directory.path(), std::slice::from_ref(&original));
     assert_eq!(snapshot.baseline["session"], Some(20));

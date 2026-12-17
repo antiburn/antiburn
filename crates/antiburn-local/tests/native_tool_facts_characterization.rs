@@ -1,8 +1,9 @@
 use std::io::Write;
 
 use antiburn_local::analysis::{
-    CheckToolCategory, NativeOperationPaths, NativeRequestAttribution, NormalizedRecord, RawSource,
-    RecordSink, SessionInput, SessionSummary, SourceFormat, ToolResultObservation,
+    CheckToolCategory, NativeOperationPaths, NativeRequestAttribution, NormalizedRecord,
+    OpenCodeToolResultPage, RawSource, RecordSink, SessionInput, SessionSummary, SourceFormat,
+    ToolResultObservation,
     file_live::{NativeFileCursor, read_native_file_page},
     opencode_v2_events::OpenCodeV2EventJoiner,
     read_opencode_live_tool_result_page, read_opencode_tool_result_page, reader_for,
@@ -892,26 +893,26 @@ fn source_specific_categories_do_not_change_metric_categories_or_guess_extension
     }
 }
 
-fn journal() -> (TempDir, std::path::PathBuf) {
+fn journal() -> (TempDir, std::path::PathBuf, Connection) {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("opencode.db");
     let connection = Connection::open(&path).unwrap();
     connection
         .execute_batch(
-            "CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT);
+            "BEGIN; CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT);
         INSERT INTO session VALUES ('facts', NULL);
         CREATE TABLE message(id TEXT, session_id TEXT, data TEXT);
         CREATE TABLE event_sequence(aggregate_id TEXT PRIMARY KEY, seq INTEGER, owner_id TEXT);
         INSERT INTO event_sequence VALUES ('facts', 0, 'owner');
         CREATE TABLE event(id TEXT, aggregate_id TEXT, seq INTEGER, type TEXT, data TEXT);
-        CREATE UNIQUE INDEX event_aggregate_seq_idx ON event(aggregate_id, seq);",
+        CREATE UNIQUE INDEX event_aggregate_seq_idx ON event(aggregate_id, seq); COMMIT;",
         )
         .unwrap();
-    (directory, path)
+    (directory, path, connection)
 }
 
-fn append_journal(path: &std::path::Path, first: usize, records: &str) {
-    let connection = Connection::open(path).unwrap();
+fn append_journal(writer: &Connection, first: usize, records: &str) {
+    let connection = writer.unchecked_transaction().unwrap();
     for (index, line) in records.lines().enumerate() {
         let record: Value = serde_json::from_str(line).unwrap();
         let seq = first + index;
@@ -930,11 +931,15 @@ fn append_journal(path: &std::path::Path, first: usize, records: &str) {
             .execute("UPDATE event_sequence SET seq=?1", [seq])
             .unwrap();
     }
+    connection.commit().unwrap();
 }
 
-fn assert_v1_requester(source: &str, expected: &NativeRequestAttribution) {
-    let (_directory, path) = journal();
-    append_journal(&path, 0, source);
+fn assert_v1_requester(
+    source: &str,
+    expected: &NativeRequestAttribution,
+) -> OpenCodeToolResultPage {
+    let (_directory, path, writer) = journal();
+    append_journal(&writer, 0, source);
     let strict = read_opencode_tool_result_page(&path, "facts", None, &|| false).unwrap();
     let cold = read_opencode_live_tool_result_page(&path, "facts", None, None, &|| false).unwrap();
     for results in [&strict.results, &cold.results] {
@@ -946,12 +951,12 @@ fn assert_v1_requester(source: &str, expected: &NativeRequestAttribution) {
     }
     let lines: Vec<_> = source.lines().collect();
     for boundary in 1..lines.len() {
-        let (_directory, path) = journal();
-        append_journal(&path, 0, &lines[..boundary].join("\n"));
+        let (_directory, path, writer) = journal();
+        append_journal(&writer, 0, &lines[..boundary].join("\n"));
         let first =
             read_opencode_live_tool_result_page(&path, "facts", None, None, &|| false).unwrap();
         let cursor = serde_json::from_value(serde_json::to_value(&first.cursor).unwrap()).unwrap();
-        append_journal(&path, boundary, &lines[boundary..].join("\n"));
+        append_journal(&writer, boundary, &lines[boundary..].join("\n"));
         let second =
             read_opencode_live_tool_result_page(&path, "facts", Some(&cursor), None, &|| false)
                 .unwrap();
@@ -971,6 +976,7 @@ fn assert_v1_requester(source: &str, expected: &NativeRequestAttribution) {
             assert_eq!(result.facts.as_ref().unwrap().operation_paths, None);
         }
     }
+    strict
 }
 
 #[test]
@@ -979,10 +985,7 @@ fn opencode_v1_shell_and_direct_subtask_do_not_attribute_selected_or_worker_mode
         (V1_USER_SHELL, CheckToolCategory::Shell),
         (V1_DIRECT_SUBTASK, CheckToolCategory::Delegate),
     ] {
-        assert_v1_requester(source, &NativeRequestAttribution::default());
-        let (_directory, path) = journal();
-        append_journal(&path, 0, source);
-        let page = read_opencode_tool_result_page(&path, "facts", None, &|| false).unwrap();
+        let page = assert_v1_requester(source, &NativeRequestAttribution::default());
         let result = page.results.last().unwrap();
         assert!(result.context.as_ref().unwrap().main_session);
         assert_eq!(result.facts.as_ref().unwrap().category, Some(category));
@@ -1049,8 +1052,8 @@ fn opencode_v1_request_proof_needs_an_exact_retained_step_start() {
         .filter(|line| !line.contains("step-start"))
         .collect::<Vec<_>>()
         .join("\n");
-    let (_directory, path) = journal();
-    append_journal(&path, 0, &source);
+    let (_directory, path, writer) = journal();
+    append_journal(&writer, 0, &source);
     let page = read_opencode_tool_result_page(&path, "facts", None, &|| false).unwrap();
     let facts = page.results.last().unwrap().facts.as_ref().unwrap();
     assert_eq!(facts.category, Some(CheckToolCategory::Write));
@@ -1059,13 +1062,13 @@ fn opencode_v1_request_proof_needs_an_exact_retained_step_start() {
 
 #[test]
 fn opencode_v1_journal_freezes_requester_but_withholds_paths_across_restart_and_correction() {
-    let (_directory, path) = journal();
+    let (_directory, path, writer) = journal();
     let lines: Vec<_> = V1.lines().collect();
     let terminal = lines.len() - 1;
-    append_journal(&path, 0, &lines[..terminal].join("\n"));
+    append_journal(&writer, 0, &lines[..terminal].join("\n"));
     let first = read_opencode_live_tool_result_page(&path, "facts", None, None, &|| false).unwrap();
     let cursor = serde_json::from_value(serde_json::to_value(first.cursor).unwrap()).unwrap();
-    append_journal(&path, terminal, lines[terminal]);
+    append_journal(&writer, terminal, lines[terminal]);
     let second =
         read_opencode_live_tool_result_page(&path, "facts", Some(&cursor), None, &|| false)
             .unwrap();
@@ -1096,7 +1099,7 @@ fn opencode_v1_journal_freezes_requester_but_withholds_paths_across_restart_and_
             record["data"]["part"]["state"]["input"]["filePath"] = json!("corrected.rs");
         }
     });
-    append_journal(&path, lines.len(), &correction);
+    append_journal(&writer, lines.len(), &correction);
     let third = read_opencode_live_tool_result_page(&path, "facts", Some(&cursor), None, &|| false)
         .unwrap();
     let facts = third.results[0].facts.as_ref().unwrap();
@@ -1130,7 +1133,7 @@ fn opencode_v1_same_name_custom_tools_keep_requesters_and_categories_without_loc
                     record["data"]["part"]["state"]["input"]["filePath"] = json!(path);
                 }
             });
-            assert_v1_requester(
+            let page = assert_v1_requester(
                 &source,
                 &NativeRequestAttribution {
                     provider: Some("anthropic".into()),
@@ -1138,9 +1141,6 @@ fn opencode_v1_same_name_custom_tools_keep_requesters_and_categories_without_loc
                     fast_mode: None,
                 },
             );
-            let (_directory, database) = journal();
-            append_journal(&database, 0, &source);
-            let page = read_opencode_tool_result_page(&database, "facts", None, &|| false).unwrap();
             let result = page.results.last().unwrap();
             let facts = result.facts.as_ref().unwrap();
             assert_eq!(facts.category, Some(category));
@@ -1167,8 +1167,8 @@ fn opencode_v1_categories_and_optional_attribution_keep_native_field_limits() {
                 record["data"]["part"]["tool"] = json!(name);
             }
         });
-        let (_directory, path) = journal();
-        append_journal(&path, 0, &source);
+        let (_directory, path, writer) = journal();
+        append_journal(&writer, 0, &source);
         let page = read_opencode_tool_result_page(&path, "facts", None, &|| false).unwrap();
         let facts = page.results.last().unwrap().facts.as_ref().unwrap();
         assert_eq!(facts.category, Some(category));
@@ -1179,8 +1179,8 @@ fn opencode_v1_categories_and_optional_attribution_keep_native_field_limits() {
             record["data"]["info"]["modelID"] = json!(false);
         }
     });
-    let (_directory, path) = journal();
-    append_journal(&path, 0, &source);
+    let (_directory, path, writer) = journal();
+    append_journal(&writer, 0, &source);
     let page = read_opencode_tool_result_page(&path, "facts", None, &|| false).unwrap();
     assert_eq!(
         page.results
@@ -1197,8 +1197,8 @@ fn opencode_v1_categories_and_optional_attribution_keep_native_field_limits() {
             record["data"]["part"]["metadata"] = json!({"providerExecuted":true});
         }
     });
-    let (_directory, path) = journal();
-    append_journal(&path, 0, &source);
+    let (_directory, path, writer) = journal();
+    append_journal(&writer, 0, &source);
     let page = read_opencode_tool_result_page(&path, "facts", None, &|| false).unwrap();
     let facts = page.results.last().unwrap().facts.as_ref().unwrap();
     assert_eq!(facts.category, Some(CheckToolCategory::Other));
@@ -1444,8 +1444,8 @@ fn pre_review_fact_cursors_require_explicit_recovery_instead_of_replay() {
         error.downcast_ref::<antiburn_local::analysis::file_live::NativeFileReadError>(),
         Some(&antiburn_local::analysis::file_live::NativeFileReadError::InvalidCursor)
     );
-    let (_directory, path) = journal();
-    append_journal(&path, 0, V1);
+    let (_directory, path, writer) = journal();
+    append_journal(&writer, 0, V1);
     let page = read_opencode_live_tool_result_page(&path, "facts", None, None, &|| false).unwrap();
     let mut cursor = serde_json::to_value(page.cursor).unwrap();
     cursor["live"]["revision"] = json!(3);

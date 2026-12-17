@@ -10,6 +10,10 @@ use super::{
 };
 use crate::document::MAX_DOCUMENT_OUTPUT_BYTES;
 
+#[cfg(test)]
+#[path = "tests/full_tests.rs"]
+mod tests;
+
 pub(super) const LIMIT: &str =
     "output_limit: the session exceeds the size limit. Read individual pages with --evidence.";
 const INVALID: &str = "evidence_unavailable: Cloud returned inconsistent document pages";

@@ -6,10 +6,7 @@ use std::{
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::mpsc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -104,19 +101,44 @@ impl Fixture {
     }
 
     fn run_with_scopes(command: &mut Command, data: &Path, replies: &[(&str, Value)]) -> Output {
+        Self::with_broker(data, replies, || command.output()).unwrap()
+    }
+
+    fn render(&self, args: &[&str]) -> String {
+        use clap::Parser;
+        let cli = antiburn_cli::cli::Cli::try_parse_from(
+            ["antiburn", "--config", self.config.to_str().unwrap()]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+        .unwrap();
+        let data = self.root.path().join("ai.antiburn.desktop");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let response = Self::with_broker(
+            &data,
+            &[("device-read-session-v1\n", self.connected_reply())],
+            || runtime.block_on(antiburn_cli::run(cli)),
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        runtime.block_on(response.write(&mut output)).unwrap();
+        String::from_utf8(output).unwrap()
+    }
+
+    fn with_broker<T>(data: &Path, replies: &[(&str, Value)], run: impl FnOnce() -> T) -> T {
         let path = data.join("cloud-device.sock");
         let listener = UnixListener::bind(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         listener.set_nonblocking(true).unwrap();
-        let finished = AtomicBool::new(false);
         let output = thread::scope(|scope| {
-            scope.spawn(|| {
+            let (running, finished) = mpsc::channel::<()>();
+            scope.spawn(move || {
                 let mut replies = replies.iter();
                 let mut next = replies.next();
                 while let Some((request_line, body)) = next {
-                    if finished.load(Ordering::Acquire) {
-                        break;
-                    }
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             stream.set_nonblocking(false).unwrap();
@@ -130,15 +152,20 @@ impl Fixture {
                             next = replies.next();
                         }
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                            thread::park_timeout(Duration::from_millis(5));
+                            if matches!(
+                                finished.recv_timeout(Duration::from_millis(1)),
+                                Err(mpsc::RecvTimeoutError::Disconnected)
+                            ) {
+                                break;
+                            }
                         }
                         Err(error) => panic!("{error}"),
                     }
                 }
             });
-            let output = command.output();
-            finished.store(true, Ordering::Release);
-            output.unwrap()
+            let output = run();
+            drop(running);
+            output
         });
         std::fs::remove_file(path).unwrap();
         output
@@ -277,42 +304,47 @@ fn serve_request(
     listener: TcpListener,
     respond: impl FnOnce(&mut TcpStream, Vec<u8>) + Send + 'static,
 ) -> JoinHandle<Vec<String>> {
+    thread::spawn(move || handle_request(&listener, respond))
+}
+
+fn handle_request(
+    listener: &TcpListener,
+    respond: impl FnOnce(&mut TcpStream, Vec<u8>),
+) -> Vec<String> {
     listener.set_nonblocking(true).unwrap();
-    thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "Cloud request did not arrive");
-                    thread::park_timeout(Duration::from_millis(10));
-                }
-                Err(error) => panic!("{error}"),
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "Cloud request did not arrive");
+                thread::park_timeout(Duration::from_millis(1));
             }
-        };
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut reader = BufReader::new(&mut stream);
-        let lines: Vec<_> = reader
-            .by_ref()
-            .lines()
-            .map(Result::unwrap)
-            .take_while(|line| !line.is_empty())
-            .collect();
-        let size = lines
-            .iter()
-            .find_map(|line| line.strip_prefix("content-length: "))
-            .map_or(0, |v| v.parse().unwrap());
-        let mut body = vec![0; size];
-        reader.read_exact(&mut body).unwrap();
-        respond(&mut stream, body);
-        lines
-    })
+            Err(error) => panic!("{error}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(&mut stream);
+    let lines: Vec<_> = reader
+        .by_ref()
+        .lines()
+        .map(Result::unwrap)
+        .take_while(|line| !line.is_empty())
+        .collect();
+    let size = lines
+        .iter()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .map_or(0, |v| v.parse().unwrap());
+    let mut body = vec![0; size];
+    reader.read_exact(&mut body).unwrap();
+    respond(&mut stream, body);
+    lines
 }
 
 fn http(status: &str, body: &str) -> String {
@@ -331,7 +363,10 @@ fn assert_cloud_post(server: JoinHandle<Vec<String>>, target: &str) {
 }
 
 fn assert_request(server: JoinHandle<Vec<String>>, method: &str, target: &str) {
-    let lines = server.join().unwrap();
+    assert_request_headers(&server.join().unwrap(), method, target);
+}
+
+fn assert_request_headers(lines: &[String], method: &str, target: &str) {
     assert_eq!(lines[0], format!("{method} {target} HTTP/1.1"), "{lines:?}");
     assert!(lines.contains(&format!("authorization: Bearer {KEY}")));
     assert!(!lines.iter().any(|line| line.starts_with("cookie:")));
@@ -2719,38 +2754,29 @@ fn evidence_page() -> Value {
 
 #[test]
 fn evidence_rejects_invalid_range_and_fragment_paths() {
-    for path in [
-        "",
-        "messages/0/parts/0/text",
-        "/unrecognized_section/0",
-        "/native_only/0",
-        "/header/native_ids/0",
-        "/artifacts/0",
-        "/usage/summaries",
-        "/messages/first/parts/0/text",
-        "/messages/0/parts/01/text",
-        "/messages/0/parts/0/input/value/bad~2key",
+    for (key, entry) in [
+        ("ranges", json!({"path":"/header/native_ids/0","start":0})),
+        (
+            "fragments",
+            json!({
+                "path":"/messages/0/parts/0/input/value/bad~2key","encoding":"utf8",
+                "offset_bytes":0,"data":"private-synthetic-body","complete":false
+            }),
+        ),
     ] {
-        for key in ["ranges", "fragments"] {
-            let mut reply = evidence_page();
-            reply["page"][key] = if key == "ranges" {
-                json!([{"path":path,"start":0}])
-            } else {
-                json!([{"path":path,"encoding":"utf8","offset_bytes":0,
-                        "data":"private-synthetic-body","complete":false}])
-            };
-            let (origin, server) = serve(http("200 OK", &reply.to_string()));
-            assert_private_error(
-                Fixture::new(&origin).run(&["get", SESSION, "--source", "cloud", "--evidence"]),
-                "invalid evidence paths",
-            );
-            assert_cloud_request(
-                server,
-                &format!(
-                    "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?view=evidence&message_view=conversation"
-                ),
-            );
-        }
+        let mut reply = evidence_page();
+        reply["page"][key] = json!([entry]);
+        let (origin, server) = serve(http("200 OK", &reply.to_string()));
+        assert_private_error(
+            Fixture::new(&origin).run(&["get", SESSION, "--source", "cloud", "--evidence"]),
+            "invalid evidence paths",
+        );
+        assert_cloud_request(
+            server,
+            &format!(
+                "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?view=evidence&message_view=conversation"
+            ),
+        );
     }
 }
 

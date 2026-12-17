@@ -39,6 +39,7 @@ fn fixture_from_json(
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("journal.db");
     let connection = Connection::open(&path).unwrap();
+    let transaction = connection.unchecked_transaction().unwrap();
     connection.execute_batch("CREATE TABLE session(id TEXT PRIMARY KEY,parent_id TEXT); INSERT INTO session VALUES('root',NULL);
         CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,data TEXT);
         CREATE TABLE part(id TEXT PRIMARY KEY,message_id TEXT,session_id TEXT,data TEXT);
@@ -64,11 +65,13 @@ fn fixture_from_json(
             [fixture["cursor"]["through_sequence"].as_u64().unwrap()],
         )
         .unwrap();
+    transaction.commit().unwrap();
     let cursor = decode(&serde_json::to_vec(&fixture["cursor"]).unwrap()).unwrap();
     (directory, path, connection, fixture, cursor)
 }
 
 fn append_events(connection: &Connection, events: &[Value]) {
+    let transaction = connection.unchecked_transaction().unwrap();
     for event in events {
         connection
             .execute(
@@ -88,9 +91,11 @@ fn append_events(connection: &Connection, events: &[Value]) {
             )
             .unwrap();
     }
+    transaction.commit().unwrap();
 }
 
 fn complete(connection: &Connection, fixture: &Value) {
+    let transaction = connection.unchecked_transaction().unwrap();
     connection
         .execute(
             "INSERT INTO event VALUES('append-6','root',6,'message.part.updated.1',?1)",
@@ -100,6 +105,7 @@ fn complete(connection: &Connection, fixture: &Value) {
     connection
         .execute("UPDATE event_sequence SET seq=6", [])
         .unwrap();
+    transaction.commit().unwrap();
 }
 
 #[test]

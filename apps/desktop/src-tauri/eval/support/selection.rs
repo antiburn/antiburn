@@ -30,7 +30,7 @@ pub(crate) fn select<T>(cases: Vec<T>, id: impl Fn(&T) -> &str) -> Vec<T> {
     select_ids(cases, id, selected.as_ref(), limit)
 }
 
-fn select_ids<T>(
+pub(super) fn select_ids<T>(
     cases: Vec<T>,
     id: impl Fn(&T) -> &str,
     selected: Option<&BTreeSet<String>>,
@@ -52,20 +52,4 @@ fn select_ids<T>(
     }
     assert!(!cases.is_empty(), "Select at least one evaluation case");
     cases
-}
-
-#[test]
-fn case_selection_preserves_order_and_applies_the_limit_after_ids() {
-    let ids = BTreeSet::from(["b".into(), "c".into()]);
-    assert_eq!(
-        select_ids(vec!["a", "b", "c"], |case| case, Some(&ids), Some(1)),
-        vec!["b"]
-    );
-}
-
-#[test]
-#[should_panic(expected = "unknown case ID")]
-fn unknown_case_ids_do_not_fall_back_to_the_full_suite() {
-    let ids = BTreeSet::from(["missing".into()]);
-    select_ids(vec!["a"], |case| case, Some(&ids), None);
 }

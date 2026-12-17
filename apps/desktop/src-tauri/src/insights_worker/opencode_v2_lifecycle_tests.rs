@@ -123,7 +123,7 @@ struct Fixture {
 
 fn open_database(path: &std::path::Path, baseline: u64) -> rusqlite::Connection {
     let database = rusqlite::Connection::open(path).unwrap();
-    database.execute_batch("PRAGMA journal_mode=WAL;
+    database.execute_batch("PRAGMA journal_mode=WAL; BEGIN;
         CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, fork_session_id TEXT,
             directory TEXT NOT NULL DEFAULT '/repo', title TEXT, time_created INTEGER, time_updated INTEGER);
         CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
@@ -137,6 +137,7 @@ fn open_database(path: &std::path::Path, baseline: u64) -> rusqlite::Connection 
             [baseline],
         )
         .unwrap();
+    database.execute_batch("COMMIT").unwrap();
     database
 }
 
@@ -1874,6 +1875,7 @@ async fn session_admission_accepts_exact_limit_and_rejects_larger_scopes() {
     ] {
         let fixture = Fixture::new().await;
         let mut records = vec![admitted_record(&fixture.host.database, &fixture.database)];
+        let transaction = fixture.database.unchecked_transaction().unwrap();
         for index in 1..count {
             let session = format!("ses_bound_{index}");
             fixture
@@ -1890,6 +1892,7 @@ async fn session_admission_accepts_exact_limit_and_rejects_larger_scopes() {
                 &session,
             ));
         }
+        transaction.commit().unwrap();
         fixture
             .runtime
             .store
@@ -2740,6 +2743,7 @@ async fn capture_restart_and_expired_wake_lease_do_not_repeat_accepted_work() {
 async fn retired_sessions_are_replaced_at_full_capacity_without_restarting_healthy_capture() {
     let fixture = Fixture::new().await;
     let mut records = Vec::new();
+    let transaction = fixture.database.unchecked_transaction().unwrap();
     for index in 1..CAPTURE_SESSION_LIMIT {
         let session = format!("ses_slot_{index}");
         fixture
@@ -2756,6 +2760,7 @@ async fn retired_sessions_are_replaced_at_full_capacity_without_restarting_healt
             &session,
         ));
     }
+    transaction.commit().unwrap();
     fixture
         .runtime
         .store

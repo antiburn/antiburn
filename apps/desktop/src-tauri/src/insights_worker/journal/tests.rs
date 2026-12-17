@@ -23,7 +23,7 @@ impl SyntheticJournal {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("opencode.db");
         let connection = Connection::open(&path).unwrap();
-        connection.execute_batch(r#"PRAGMA journal_mode = WAL;
+        connection.execute_batch(r#"PRAGMA journal_mode = WAL; BEGIN;
             CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, time_created INTEGER, time_updated INTEGER);
             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
             CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
@@ -55,6 +55,7 @@ impl SyntheticJournal {
         );
         fixture.event("message.part.updated.1", json!({"sessionID":"native-session","part":{"id":"request-text","messageID":"request","type":"text","text":"x".repeat(request_bytes)}}));
         fixture.event("message.updated.1", json!({"sessionID":"native-session","info":{"id":"assistant","role":"assistant","parentID":"request"}}));
+        fixture.connection.execute_batch("COMMIT").unwrap();
         fixture
     }
 

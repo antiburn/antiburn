@@ -14,7 +14,7 @@ impl Journal {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("journal.db");
         let connection = Connection::open(&path).unwrap();
-        connection.execute_batch("CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT);
+        connection.execute_batch("BEGIN; CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT);
             INSERT INTO session VALUES ('root', NULL);
             CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
             CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);
@@ -40,6 +40,9 @@ impl Journal {
     }
 
     fn append(&mut self, kind: &str, mut data: Value) {
+        if self.connection.is_autocommit() {
+            self.connection.execute_batch("BEGIN").unwrap();
+        }
         data["sessionID"] = json!("root");
         let sequence = self.sequence;
         self.connection
@@ -51,13 +54,6 @@ impl Journal {
                     kind,
                     data.to_string()
                 ],
-            )
-            .unwrap();
-        self.connection
-            .execute(
-                "INSERT INTO event_sequence VALUES ('root', ?1, NULL)
-            ON CONFLICT(aggregate_id) DO UPDATE SET seq = excluded.seq",
-                [sequence],
             )
             .unwrap();
         self.sequence += 1;
@@ -88,6 +84,16 @@ impl Journal {
     }
 
     fn read(&self, cursor: Option<&OpenCodeJournalCursor>) -> OpenCodeToolResultPage {
+        if !self.connection.is_autocommit() {
+            self.connection
+                .execute(
+                    "INSERT INTO event_sequence VALUES ('root', ?1, NULL)
+            ON CONFLICT(aggregate_id) DO UPDATE SET seq = excluded.seq",
+                    [self.sequence - 1],
+                )
+                .unwrap();
+            self.connection.execute_batch("COMMIT").unwrap();
+        }
         read_opencode_live_tool_result_page(&self.path, "root", cursor, None, &|| false).unwrap()
     }
 

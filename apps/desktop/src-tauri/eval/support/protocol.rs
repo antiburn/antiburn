@@ -13,3 +13,19 @@ pub(crate) mod config;
 pub(crate) mod jev_cloudflare;
 #[path = "../../src/jev_ollama.rs"]
 pub(crate) mod jev_ollama;
+
+#[test]
+fn case_selection_preserves_order_and_applies_the_limit_after_ids() {
+    let ids = std::collections::BTreeSet::from(["b".into(), "c".into()]);
+    assert_eq!(
+        selection::select_ids(vec!["a", "b", "c"], |case| case, Some(&ids), Some(1)),
+        vec!["b"]
+    );
+}
+
+#[test]
+#[should_panic(expected = "unknown case ID")]
+fn unknown_case_ids_do_not_fall_back_to_the_full_suite() {
+    let ids = std::collections::BTreeSet::from(["missing".into()]);
+    selection::select_ids(vec!["a"], |case| case, Some(&ids), None);
+}

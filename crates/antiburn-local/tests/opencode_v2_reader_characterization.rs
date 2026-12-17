@@ -75,7 +75,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, SessionInput) {
     Connection::open(&path)
         .unwrap()
         .execute_batch(
-            "CREATE TABLE session_v2 (
+            "BEGIN; CREATE TABLE session_v2 (
                   id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL DEFAULT '/repo',
                   title TEXT, time_created INTEGER NOT NULL DEFAULT 0,
                   time_updated INTEGER NOT NULL DEFAULT 0
@@ -94,7 +94,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf, SessionInput) {
               CREATE TABLE event_sequence (
                   aggregate_id TEXT PRIMARY KEY NOT NULL, seq INTEGER NOT NULL
               );
-              INSERT INTO session_v2 (id) VALUES ('ses_v2');",
+              INSERT INTO session_v2 (id) VALUES ('ses_v2'); COMMIT;",
         )
         .unwrap();
     let input = SessionInput {
@@ -108,8 +108,17 @@ fn fixture() -> (tempfile::TempDir, PathBuf, SessionInput) {
 }
 
 fn insert(path: &std::path::Path, id: &str, message_type: &str, seq: i64, data: &str) {
-    Connection::open(path)
-        .unwrap()
+    insert_message(
+        &Connection::open(path).unwrap(),
+        id,
+        message_type,
+        seq,
+        data,
+    );
+}
+
+fn insert_message(writer: &Connection, id: &str, message_type: &str, seq: i64, data: &str) {
+    writer
         .execute(
             "INSERT INTO session_message (id, session_id, type, seq, data)
              VALUES (?1, 'ses_v2', ?2, ?3, ?4)",
@@ -1484,10 +1493,19 @@ fn all_pinned_non_assistant_rows_keep_source_authority_and_skill_use() {
             serde_json::json!({"shellID":"sh_user","command":"echo done","status":"exited","exit":0,"output":{"output":"done","cursor":4,"size":4,"truncated":false}}),
         ),
     ];
+    let writer = Connection::open(&path).unwrap();
+    let transaction = writer.unchecked_transaction().unwrap();
     for (seq, (kind, mut value)) in rows.into_iter().enumerate() {
         value["time"] = serde_json::json!({"created":100});
-        insert_value(&path, &format!("msg_{seq}"), kind, seq as i64, value);
+        insert_message(
+            &transaction,
+            &format!("msg_{seq}"),
+            kind,
+            seq as i64,
+            &value.to_string(),
+        );
     }
+    transaction.commit().unwrap();
     let mut sink = CaptureSink::default();
     OpenCodeV2SessionReader.visit(&input, &mut sink).unwrap();
     assert!(sink.unusable.is_empty());

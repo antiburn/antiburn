@@ -36,7 +36,7 @@ fn create_database() -> (TempDir, std::path::PathBuf) {
     let connection = Connection::open(&path).expect("database");
     connection
         .execute_batch(
-            "CREATE TABLE session (
+            "BEGIN; CREATE TABLE session (
                  id TEXT PRIMARY KEY, parent_id TEXT, title TEXT,
                  time_created INTEGER, time_updated INTEGER
              );
@@ -47,7 +47,7 @@ fn create_database() -> (TempDir, std::path::PathBuf) {
              CREATE TABLE part (
                  id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT,
                  time_created INTEGER, time_updated INTEGER, data TEXT
-             );",
+             ); COMMIT;",
         )
         .expect("schema");
     drop(connection);
@@ -3393,6 +3393,7 @@ async fn claimed_journal_reads_include_rows_in_the_wal_snapshot() {
 }
 
 fn delivery_journal(connection: &Connection, request_bytes: usize) {
+    connection.execute_batch("SAVEPOINT delivery").unwrap();
     insert_session(connection, "root", None, None, 1_000);
     create_event_journal(connection);
     for (sequence, kind, data) in [
@@ -3419,6 +3420,7 @@ fn delivery_journal(connection: &Connection, request_bytes: usize) {
     ] {
         insert_journal_event(connection, sequence, kind, data);
     }
+    connection.execute_batch("RELEASE delivery").unwrap();
 }
 
 fn delivery_result(index: usize) -> Value {
@@ -4062,6 +4064,7 @@ fn live_journal_removed_user_cannot_gain_tool_ownership_after_restart_or_context
                 serde_json::from_str(&serde_json::to_string(&removed.cursor).unwrap()).unwrap();
             let mut sequence = 6;
             if evict_context {
+                let transaction = connection.unchecked_transaction().unwrap();
                 for index in 0..140 {
                     insert_journal_event(
                         &connection,
@@ -4071,6 +4074,7 @@ fn live_journal_removed_user_cannot_gain_tool_ownership_after_restart_or_context
                     );
                     sequence += 1;
                 }
+                transaction.commit().unwrap();
                 let pressure = read_opencode_live_tool_result_page(
                     &path,
                     "root",
@@ -4210,6 +4214,7 @@ fn live_journal_message_removal_tombstone_overflow_keeps_bounded_fail_closed_sta
     let initial =
         read_opencode_live_tool_result_page(&path, "root", None, None, &|| false).unwrap();
     let frozen = initial.results[0].context.clone();
+    let transaction = connection.unchecked_transaction().unwrap();
     for index in 0..128 {
         insert_journal_event(
             &connection,
@@ -4218,6 +4223,7 @@ fn live_journal_message_removal_tombstone_overflow_keeps_bounded_fail_closed_sta
             json!({"sessionID":"root","messageID":format!("removed-{index}")}),
         );
     }
+    transaction.commit().unwrap();
     let cursor = serde_json::from_str(&serde_json::to_string(&initial.cursor).unwrap()).unwrap();
     let full =
         read_opencode_live_tool_result_page(&path, "root", Some(&cursor), None, &|| false).unwrap();
@@ -4652,6 +4658,7 @@ fn live_journal_cold_corrections_keep_first_terminal_context_under_cache_pressur
             data["part"]["messageID"] = json!(message);
             data
         };
+        let transaction = connection.unchecked_transaction().unwrap();
         for index in 0..selected_count {
             insert_journal_event(
                 &connection,
@@ -4693,6 +4700,7 @@ fn live_journal_cold_corrections_keep_first_terminal_context_under_cache_pressur
                 correction,
             );
         }
+        transaction.commit().unwrap();
         let page =
             read_opencode_live_tool_result_page(&path, "root", None, None, &|| false).unwrap();
         assert_eq!(page.results.len(), selected_count);
@@ -4746,6 +4754,7 @@ fn live_journal_warm_eviction_does_not_refreeze_an_unknown_old_correction() {
     insert_journal_event(&connection, 4, "message.part.updated.1", delivery_result(0));
     let initial =
         read_opencode_live_tool_result_page(&path, "root", None, None, &|| false).unwrap();
+    let transaction = connection.unchecked_transaction().unwrap();
     for index in 1..=128 {
         let mut pending = delivery_result(index);
         pending["part"]["state"]["status"] = json!("running");
@@ -4756,6 +4765,7 @@ fn live_journal_warm_eviction_does_not_refreeze_an_unknown_old_correction() {
             pending,
         );
     }
+    transaction.commit().unwrap();
     let pressure =
         read_opencode_live_tool_result_page(&path, "root", Some(&initial.cursor), None, &|| false)
             .unwrap();
@@ -4845,6 +4855,7 @@ fn live_journal_corrections_leave_evicted_frozen_context_unavailable() {
         let initial = (!cold).then(|| {
             read_opencode_live_tool_result_page(&path, "root", None, None, &|| false).unwrap()
         });
+        let transaction = connection.unchecked_transaction().unwrap();
         for index in 1..=17 {
             let sequence = index as i64 * 4 + 1;
             insert_journal_event(
@@ -4869,6 +4880,7 @@ fn live_journal_corrections_leave_evicted_frozen_context_unavailable() {
                 delivery_result(index),
             );
         }
+        transaction.commit().unwrap();
         insert_journal_event(
             &connection,
             73,
@@ -4926,6 +4938,7 @@ fn live_journal_bounds_input_bytes_and_state_and_rejects_gaps_and_resets() {
     delivery_journal(&connection, 16);
     let initial =
         read_opencode_live_tool_result_page(&path, "root", None, None, &|| false).unwrap();
+    let transaction = connection.unchecked_transaction().unwrap();
     for seq in 4..8 {
         insert_journal_event(
             &connection,
@@ -4935,6 +4948,7 @@ fn live_journal_bounds_input_bytes_and_state_and_rejects_gaps_and_resets() {
             "id":format!("text-{seq}"),"messageID":"assistant","type":"text","text":"x".repeat(3 * 1024 * 1024)}}),
         );
     }
+    transaction.commit().unwrap();
     let page =
         read_opencode_live_tool_result_page(&path, "root", Some(&initial.cursor), None, &|| false)
             .unwrap();
@@ -4946,6 +4960,7 @@ fn live_journal_bounds_input_bytes_and_state_and_rejects_gaps_and_resets() {
         read_opencode_live_tool_result_page(&path, "root", Some(&page.cursor), None, &|| false)
             .unwrap();
     assert!(!page.has_more);
+    let transaction = connection.unchecked_transaction().unwrap();
     for index in 0..400 {
         let mut pending = delivery_result(index);
         pending["part"]["state"]["status"] = json!("running");
@@ -4956,6 +4971,7 @@ fn live_journal_bounds_input_bytes_and_state_and_rejects_gaps_and_resets() {
             pending,
         );
     }
+    transaction.commit().unwrap();
     let mut cursor = page.cursor;
     loop {
         let page =
@@ -5043,6 +5059,7 @@ fn live_journal_output_continuations_keep_one_shared_prefix_and_deliver_each_ter
     delivery_journal(&connection, 60 * 1024);
     let initial =
         read_opencode_live_tool_result_page(&path, "root", None, None, &|| false).unwrap();
+    let transaction = connection.unchecked_transaction().unwrap();
     for index in 0..80 {
         let mut running = delivery_result(index);
         running["part"]["state"]["status"] = json!("running");
@@ -5059,6 +5076,7 @@ fn live_journal_output_continuations_keep_one_shared_prefix_and_deliver_each_ter
             delivery_result(index),
         );
     }
+    transaction.commit().unwrap();
     let mut cursor = initial.cursor;
     let mut terminal_ids = Vec::new();
     let mut pages = 0;

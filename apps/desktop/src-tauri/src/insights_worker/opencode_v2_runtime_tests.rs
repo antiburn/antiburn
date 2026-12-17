@@ -1,3 +1,6 @@
+#[path = "../opencode_live/tests/live_integration_tests.rs"]
+mod opencode_live_tests;
+
 use std::{
     collections::BTreeMap,
     path::Path,

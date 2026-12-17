@@ -304,8 +304,10 @@ fn pinned_histories_preserve_populated_state_through_disk_open_and_reopen() {
             connection
                 .pragma_update(None, "foreign_keys", true)
                 .unwrap();
+            let transaction = connection.unchecked_transaction().unwrap();
             history(&connection, branch, version);
             seed(&connection);
+            transaction.commit().unwrap();
             let before = snapshot(&connection);
             drop(connection);
             for _ in 0..2 {
@@ -414,6 +416,7 @@ fn v92_indexes_preserve_v91_rows_and_roll_back_failed_creation() {
         connection
             .pragma_update(None, "foreign_keys", true)
             .unwrap();
+        let transaction = connection.unchecked_transaction().unwrap();
         for migration in &super::super::MIGRATIONS[..91] {
             connection.execute_batch(migration).unwrap();
         }
@@ -443,6 +446,7 @@ fn v92_indexes_preserve_v91_rows_and_roll_back_failed_creation() {
                 1
             );
         }
+        transaction.commit().unwrap();
         let before = snapshot(&connection);
         let mut store = Store::open_in_memory(directory.path()).unwrap();
         *store.lock() = connection;
@@ -520,6 +524,7 @@ fn pre_registry_branch_versions_keep_populated_state_through_open_and_reopen() {
         connection
             .pragma_update(None, "foreign_keys", true)
             .unwrap();
+        let transaction = connection.unchecked_transaction().unwrap();
         history(&connection, false, 85);
         for sql in &super::super::MIGRATIONS[86..version + 1] {
             connection.execute_batch(sql).unwrap();
@@ -532,6 +537,7 @@ fn pre_registry_branch_versions_keep_populated_state_through_open_and_reopen() {
             Profile::pre_registry(version as i64)
         );
         seed(&connection);
+        transaction.commit().unwrap();
         let before = snapshot(&connection);
         drop(connection);
         for _ in 0..2 {
@@ -562,6 +568,10 @@ fn pre_registry_branch_versions_keep_populated_state_through_open_and_reopen() {
 fn main_registry_rows_and_initialization_survive_retirement_and_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let connection = Connection::open(database_path(directory.path())).unwrap();
+    connection
+        .pragma_update(None, "foreign_keys", true)
+        .unwrap();
+    let transaction = connection.unchecked_transaction().unwrap();
     history(&connection, false, 86);
     seed(&connection);
     connection
@@ -571,6 +581,7 @@ fn main_registry_rows_and_initialization_survive_retirement_and_reopen() {
          UPDATE burn_check_runtime_definition_state SET initialized = 1;",
         )
         .unwrap();
+    transaction.commit().unwrap();
     let before = snapshot(&connection);
     drop(connection);
     for _ in 0..2 {
@@ -1250,6 +1261,7 @@ fn interrupted_untyped_upgrade_keeps_its_boundary_and_preserves_newer_typed_gaps
         connection
             .pragma_update(None, "foreign_keys", true)
             .unwrap();
+        let transaction = connection.unchecked_transaction().unwrap();
         history(&connection, branch, if branch { 86 } else { 84 });
         seed(&connection);
         let old_gap = insert_gap(
@@ -1259,6 +1271,7 @@ fn interrupted_untyped_upgrade_keeps_its_boundary_and_preserves_newer_typed_gaps
             "file-history-incomplete",
             None,
         );
+        transaction.commit().unwrap();
         if branch {
             assert_eq!(repair_branch_version(&mut connection, 86).unwrap(), 89);
         } else {

@@ -4,6 +4,10 @@ use super::{MIGRATIONS, V91};
 use crate::store::{Store, database_path};
 
 fn legacy(connection: &Connection) {
+    connection
+        .pragma_update(None, "foreign_keys", true)
+        .unwrap();
+    let transaction = connection.unchecked_transaction().unwrap();
     for migration in &MIGRATIONS[..90] {
         connection.execute_batch(migration).unwrap();
     }
@@ -18,6 +22,7 @@ fn legacy(connection: &Connection) {
             '{ \"summary\": { \"unknown_outcomes\": 1, \"future_field\": true } }');",
         )
         .unwrap();
+    transaction.commit().unwrap();
 }
 
 fn usage_rows(connection: &Connection) -> Vec<(String, bool, Option<String>)> {

@@ -274,6 +274,20 @@ fn non_uuid_replay_does_not_need_its_parent_in_the_new_batch() {
     assert_eq!(full.document.messages.len(), 3);
 }
 
+fn write_replay_gap(file: &mut fs::File) {
+    // Keep sparse files where seeking past EOF is cheap.
+    #[cfg(not(windows))]
+    file.seek(SeekFrom::Current(24 * 1024 * 1024 + 32)).unwrap();
+    #[cfg(windows)]
+    {
+        let block = vec![0; 1024 * 1024];
+        for _ in 0..24 {
+            file.write_all(&block).unwrap();
+        }
+        file.write_all(&[0; 32]).unwrap();
+    }
+}
+
 #[test]
 fn replayed_root_does_not_displace_the_parent_of_a_later_replay() {
     let directory = tempfile::tempdir().unwrap();
@@ -290,11 +304,11 @@ fn replayed_root_does_not_displace_the_parent_of_a_later_replay() {
     let b = record("B", Some("A"));
     let c = record("C", Some("B"));
     let padding = "{}\n".repeat(254);
-    for gap in [0, 24 * 1024 * 1024 + 32] {
+    for gap in [false, true] {
         let mut file = fs::File::create(&path).unwrap();
         write!(file, "{a}\n{b}\n{padding}").unwrap();
-        if gap > 0 {
-            file.seek(SeekFrom::Current(gap)).unwrap();
+        if gap {
+            write_replay_gap(&mut file);
             writeln!(file).unwrap();
         }
         writeln!(file, "{a}\n{c}\n{padding}{c}").unwrap();
@@ -305,7 +319,9 @@ fn replayed_root_does_not_displace_the_parent_of_a_later_replay() {
         for _ in 0..12 {
             let page = read_local(claude(&path), view, cursor.as_deref(), false).unwrap();
             pages.push(page.document.messages);
-            cursor = page.page.unwrap().next_cursor;
+            let next = page.page.unwrap().next_cursor;
+            assert!(next.is_none() || next != cursor);
+            cursor = next;
             if cursor.is_none() {
                 break;
             }
@@ -333,7 +349,7 @@ fn prefix_check_resumes_without_losing_an_earlier_replay_match() {
     let mut file = fs::File::create(&path).unwrap();
     let first = r#"{"type":"user","uuid":"2d84fbf8-8852-4282-842f-cad88ae98c23","message":{"role":"user","content":"first"}}"#;
     writeln!(file, "{first}").unwrap();
-    file.seek(SeekFrom::Current(24 * 1024 * 1024 + 32)).unwrap();
+    write_replay_gap(&mut file);
     let middle = first
         .replace("2d84fbf8", "2d84fbf9")
         .replace("first", "middle");
@@ -354,7 +370,9 @@ fn prefix_check_resumes_without_losing_an_earlier_replay_match() {
             false,
         )
         .unwrap();
-        cursor = response.page.unwrap().next_cursor;
+        let next = response.page.unwrap().next_cursor;
+        assert_ne!(next, cursor);
+        cursor = next;
         if page < 5 {
             assert!(cursor.is_some());
         }

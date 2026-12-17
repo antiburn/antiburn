@@ -86,7 +86,7 @@ async fn a_manifest_resolves_without_indexing_a_large_transcript_history() {
     let home = TempDir::new().unwrap();
     let root = home.path().join(".claude/projects");
     let project = root.join("project");
-    for id in 0..500 {
+    for id in 0..=VISITS_PER_TURN {
         write(&project, &format!("history-{id}.jsonl"), "{}", NOW - 100);
     }
     let target = write(&project, "target.jsonl", "{}", NOW - 100);

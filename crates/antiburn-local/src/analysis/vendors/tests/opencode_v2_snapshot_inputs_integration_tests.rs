@@ -1,9 +1,9 @@
+use super::{SnapshotReadSummary, visit_snapshot_connection};
 use crate::analysis::{
     ContentKind, NormalizedRecord, RawSource, RecordSink, SessionInput, SessionSummary,
     SourceFormat, reader_for_input,
 };
-use crate::opencode_v2_snapshot::{SnapshotReadSummary, visit_snapshot_connection};
-use antiburn_local::discovery::agents::opencode::db_session_fingerprint_snapshot;
+use crate::discovery::agents::opencode::db_session_fingerprint_snapshot;
 use rusqlite::Connection;
 
 #[derive(Default)]

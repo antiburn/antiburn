@@ -14,6 +14,13 @@ use crate::analysis::SourceFormat;
 use crate::analysis::opencode_v2_schema::OpenCodeV2SnapshotError;
 use crate::discovery::agents::opencode::v2_inputs;
 
+#[cfg(test)]
+#[path = "tests/opencode_v2_snapshot_inputs_integration_tests.rs"]
+mod inputs;
+#[cfg(test)]
+#[path = "tests/opencode_v2_snapshot_integration_tests.rs"]
+mod tests;
+
 const MAX_SNAPSHOT_ROW_BYTES: i64 = 8 * 1024 * 1024;
 pub(super) const MAX_SNAPSHOT_ROWS: u64 = 100_000;
 pub(super) const MAX_SNAPSHOT_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
