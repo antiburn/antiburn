@@ -593,9 +593,9 @@ it("shows file-read details only in the manual result when no uploads remain", a
   render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
   await screen.findByRole("switch", { name: "Upload sessions" })
   fireEvent.click(screen.getByRole("button", { name: "Sync now" }))
-  expect(await screen.findByTitle("Check complete")).toBeVisible()
+  expect(await screen.findByTitle("Will check again")).toBeVisible()
   expect(
-    screen.getByText("Check complete", { selector: ".sr-only[role=status]" }),
+    screen.getByText("Will check again", { selector: ".sr-only[role=status]" }),
   ).toBeInTheDocument()
   expect(screen.getByText(/session sources could not be read/i)).toHaveAttribute(
     "role",

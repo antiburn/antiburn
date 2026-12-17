@@ -641,7 +641,8 @@ activity gaps cannot produce an exact total or **Up to date**. Settings shows
 **Up to date** only after discovery and routing finish without gaps under the
 current grant and saved folder choices, and the queue owes no deliveries.
 Desktop skips sessions that lack required evidence and checks them again
-later. Settings shows **Check complete** when only these gaps remain. A
+later. Settings shows **Check complete** when only these gaps remain.
+If Desktop cannot read a store, the idle status says **Will check again**. A
 failed delivery backs off while other ready deliveries can proceed. Settings
 shows the number of sessions still owed during this work. Routine preparation
 and scheduled retries do not replace the count.

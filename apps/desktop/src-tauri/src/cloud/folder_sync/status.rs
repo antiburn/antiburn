@@ -128,6 +128,19 @@ pub(super) struct Checks {
 }
 
 impl Checks {
+    fn pending(&self) -> Option<(Scope, u64)> {
+        let (scope, check) = self.check.as_ref()?;
+        (check.phase == CheckPhase::Requested).then(|| (scope.clone(), check.id))
+    }
+
+    fn fail_pending(&mut self, expected: &(Scope, u64)) -> bool {
+        if self.pending().as_ref() != Some(expected) {
+            return false;
+        }
+        self.reset();
+        true
+    }
+
     fn syncing(&self, scope: &Scope) -> bool {
         self.scanning
             .as_ref()
@@ -369,12 +382,14 @@ fn discovery_idle(progress: &SyncProgress) -> bool {
     !progress.coverage.discovering && !progress.routing_pending
 }
 
-/// End a manual request when the worker cannot start its pass.
-pub(super) fn fail_pending(host: &Host, app: &AppHandle) {
-    let mut worker = checks(host);
-    if matches!(&worker.check, Some((_, check)) if check.phase == CheckPhase::Requested) {
-        worker.reset();
-        drop(worker);
+/// Capture the request before waiting for account or queue access.
+pub(super) fn pending(host: &Host) -> Option<(Scope, u64)> {
+    checks(host).pending()
+}
+
+/// A refused pass cannot end a request that arrived while it waited.
+pub(super) fn fail_pending(host: &Host, app: &AppHandle, expected: Option<(Scope, u64)>) {
+    if expected.is_some_and(|request| checks(host).fail_pending(&request)) {
         notify(app);
     }
 }
