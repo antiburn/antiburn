@@ -268,6 +268,24 @@ test("local tests select the nearest member, shared source and fixtures include 
   );
 });
 
+test("native gates and frontend contracts do not depend on platform names", () => {
+  for (const file of [
+    "crates/antiburn-cli-runtime/tests/shell_profile_acl.rs",
+    "apps/cli/src/checks/state_tests.rs",
+  ]) {
+    const hosts = matrix(plan(file)).map((row) => row.name);
+    assert.ok(hosts.includes("macos") && hosts.includes("windows"), file);
+  }
+  for (const input of [
+    "capabilities/main.json",
+    "icons/tray.png",
+    "src/interface_scale.rs",
+    "tauri.conf.json",
+    "crates/hud/src/lib.rs",
+  ])
+    assert.equal(plan(`apps/desktop/src-tauri/${input}`).run_frontend, "true");
+});
+
 test("native contracts run for the patched libraries and WSL inputs", () => {
   const tray = plan("apps/desktop/src-tauri/vendor/tray-icon/src/lib.rs");
   assert.equal(tray.run_tray, "true");

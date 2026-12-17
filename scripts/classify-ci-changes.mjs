@@ -458,15 +458,13 @@ export function routeChanges(files, members) {
         route.native = route.tray = true;
       if (localTest(relative)) {
         route.packages.add(owner.name);
-        if (
-          /windows|macos|unix|linux|cloud|wsl|broker|credential|filesystem|ipc|integration|path/i.test(
-            relative,
-          )
-        )
-          route.native = true;
+        // A parent module can gate a test by platform regardless of its filename.
+        route.native = true;
         if (relative.includes("wsl")) route.wsl = true;
       } else {
         route.native = true;
+        // Desktop tests read native source, capabilities and bundled assets.
+        if (file.startsWith(DESKTOP)) route.frontend = true;
         if (owner.name === "antiburn-local") route.wsl = route.sqlite = true;
         shared.add(owner.name);
       }
