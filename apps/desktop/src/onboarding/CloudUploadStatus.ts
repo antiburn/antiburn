@@ -255,15 +255,12 @@ function sentenceCase(text: string) {
   return text.charAt(0).toUpperCase() + text.slice(1)
 }
 
-function coverageNotice(gaps: readonly CloudSyncCoverageGap[], pending: boolean) {
+/** Incomplete evidence and unknown activity limit counts but need no user action. */
+function coverageNotice(gaps: readonly CloudSyncCoverageGap[]) {
   if (gaps.includes("WorkspaceAccess")) return "some workspaces need access"
-  if (gaps.includes("StorageUnavailable")) return "some sessions need another check"
+  if (gaps.includes("StorageUnavailable")) return "sync storage is unavailable"
   if (gaps.includes("UnsupportedSource"))
     return "some session formats aren't supported for sync"
-  if (gaps.includes("SourceAccess")) return "some session sources could not be read"
-  if (gaps.includes("IncompleteEvidence"))
-    return "some sessions are missing details needed to sync"
-  if (pending) return "more sessions to check"
 }
 
 /** Report the matching request's result without reusing a later upload count. */
@@ -278,16 +275,19 @@ export function cloudSyncCheckMessage(status: CloudFolderSyncStatus, requestId: 
   if (check.phase !== "finished" || !check.result) return
   const { coverageGaps, coveragePending, sessionsLeft } = check.result
   const notice =
-    coverageNotice(coverageGaps, false) ??
-    (coveragePending
-      ? "more sessions will be checked automatically"
-      : coverageGaps.length > 0
-        ? "some sessions could not be checked"
-        : undefined)
+    coverageNotice(coverageGaps) ??
+    (coverageGaps.includes("SourceAccess")
+      ? "some session sources could not be read"
+      : undefined) ??
+    (coveragePending ? "more sessions will be checked automatically" : undefined)
   if (notice)
     return sessionsLeft > 0
       ? `At least ${sessions(sessionsLeft)} left after the check. ${sentenceCase(notice)}.`
       : `${sentenceCase(notice)}.`
+  if (coverageGaps.length > 0)
+    return sessionsLeft > 0
+      ? `At least ${sessions(sessionsLeft)} left after the check.`
+      : "Check complete."
   return sessionsLeft > 0
     ? `${sessions(sessionsLeft)} left after the check.`
     : "No sessions left after the check."
@@ -343,10 +343,9 @@ export function cloudUploadMessage(
   else if (status.waitingForCloud) activity = "waiting for Antiburn"
   else if (requested || check?.phase === "requested") activity = "starting sync…"
 
-  const notice = coverageNotice(
-    status.coverageGaps.filter((gap) => gap !== "SourceAccess"),
-    !active && !activity && status.coveragePending,
-  )
+  const notice =
+    coverageNotice(status.coverageGaps) ??
+    (!active && !activity && status.coveragePending ? "more sessions to check" : undefined)
   const amount = measuredBytesLeft
     ? `${complete && status.bytesComplete ? "" : "at least "}${byteCount(measuredBytesLeft)} remaining`
     : undefined
@@ -364,8 +363,10 @@ export function cloudUploadMessage(
     ? "syncing"
     : complete
       ? "up to date"
-      : status.lastCheckedAt !== null || status.coverageGaps.length > 0
-        ? "more sessions to check"
-        : "ready to check for sessions"
+      : status.coverageGaps.length > 0 && !status.discovering
+        ? "check complete"
+        : status.lastCheckedAt !== null
+          ? "more sessions to check"
+          : "ready to check for sessions"
   return message(phase, phase, uploaded)
 }

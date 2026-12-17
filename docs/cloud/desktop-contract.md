@@ -377,7 +377,8 @@ minutes. A valid `Retry-After` can extend the delay. Desktop saves the retry
 schedule for the current grant. **Check again** can shorten a local delay
 once, but cannot override a server deadline. If Desktop restarts
 or the unverified access token expires, it uses only the saved successor on
-the next exchange. A rejected or mismatched verification still closes the grant.
+the next exchange. A rejected account proof or a verified identity mismatch
+closes the grant. A workspace denial alone does not revoke the account.
 Settings and the CLI distinguish temporary unavailability from a requirement
 to sign in again.
 
@@ -639,7 +640,8 @@ During discovery, a known session count is a lower bound. Access, source, or
 activity gaps cannot produce an exact total or **Up to date**. Settings shows
 **Up to date** only after discovery and routing finish without gaps under the
 current grant and saved folder choices, and the queue owes no deliveries.
-Desktop defers sessions it cannot check and continues automatic checks. A
+Desktop skips sessions that lack required evidence and checks them again
+later. Settings shows **Check complete** when only these gaps remain. A
 failed delivery backs off while other ready deliveries can proceed. Settings
 shows the number of sessions still owed during this work. Routine preparation
 and scheduled retries do not replace the count.

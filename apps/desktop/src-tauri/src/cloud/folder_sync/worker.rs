@@ -229,7 +229,10 @@ async fn discovery_loop(app: &AppHandle, host: &Host, queue: &Queue) {
                     delay,
                 });
             }
-            _ => idle = None,
+            _ => {
+                super::status::fail_pending(host, app);
+                idle = None;
+            }
         }
         if wait_for_discovery(host, idle.as_ref()).await {
             idle = None;
@@ -294,6 +297,7 @@ async fn scan(
     let owner = account.owner.clone();
     let handle = app.clone();
     let access = account.clone();
+    let host = &app.state::<Controller>().folder_sync;
     let admitted = queue
         .read(move |tx| {
             let policy = PolicyStore::load(tx, &owner)?;
@@ -320,11 +324,14 @@ async fn scan(
             Ok::<_, anyhow::Error>(Some((policy, saved, request)))
         })
         .await
-        .map_err(|_| "Could not read saved folder choices.")?;
+        .map_err(|_| {
+            super::status::reset(host, app);
+            "Could not read saved folder choices."
+        })?;
     let Some((policy, saved, request)) = admitted else {
+        super::status::fail_pending(host, app);
         return Ok(false);
     };
-    let host = &app.state::<Controller>().folder_sync;
     if request.is_some() {
         complete.clear();
     }

@@ -369,6 +369,16 @@ fn discovery_idle(progress: &SyncProgress) -> bool {
     !progress.coverage.discovering && !progress.routing_pending
 }
 
+/// End a manual request when the worker cannot start its pass.
+pub(super) fn fail_pending(host: &Host, app: &AppHandle) {
+    let mut worker = checks(host);
+    if matches!(&worker.check, Some((_, check)) if check.phase == CheckPhase::Requested) {
+        worker.reset();
+        drop(worker);
+        notify(app);
+    }
+}
+
 pub(super) fn reset(host: &Host, app: &AppHandle) {
     checks(host).reset();
     notify(app);
@@ -642,25 +652,14 @@ pub(crate) async fn cloud_folder_sync_status(
                 let uploading = uploading_session_count(tx, owner, active)?;
                 let worker_ready = host.ready.load(Ordering::Acquire);
                 let paused = Queue::paused_in(tx, owner)?;
-                let syncing = worker_ready
-                    && (active_sync
-                        || (!paused
-                            && (transfers.confirming || Queue::routing_ready_in(tx, owner)?)));
+                let routing = worker_ready && !paused && Queue::routing_ready_in(tx, owner)?;
+                let syncing =
+                    worker_ready && (active_sync || (!paused && transfers.confirming) || routing);
                 let waiting_for_cloud = worker_ready
                     && !paused
                     && !syncing
                     && progress.sessions_left > 0
                     && transfers.waiting_for_cloud;
-                let routing = progress.routing_pending
-                    && last_scan.is_none_or(|scan| scan.succeeded)
-                    && !progress
-                        .coverage
-                        .gaps
-                        .contains(&CoverageGap::WorkspaceAccess)
-                    && !progress
-                        .coverage
-                        .gaps
-                        .contains(&CoverageGap::StorageUnavailable);
                 let discovering = worker_ready && !paused && (scanning || routing);
                 let coverage_complete = worker_ready
                     && !scanning
