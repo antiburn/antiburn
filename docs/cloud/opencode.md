@@ -24,6 +24,14 @@ forks, inactive sessions, and archived sessions. Discovery does not apply a
 recency filter or combine children with a root. An exceeded discovery bound is
 an error, not a complete-looking partial list.
 
+For each upload check, Desktop reads one inventory of at most 65,536 IDs
+from a short SQLite snapshot. Each ID can contain up to 128 UTF-8 bytes.
+Desktop allows eight seconds for the inventory. It saves the ordered IDs in
+the private queue and checks eight at a time. A restart resumes the committed
+position for the same store and policy. Inserts wait for the next inventory.
+Missing or busy sessions do not hold up the other IDs. An incomplete check
+cannot prove that an older session was deleted.
+
 Native keys contain `opencode`, the database filename, and the exact session ID.
 Filename and ID components use unpadded URL-safe base64 to prevent ambiguous path
 separators. Desktop adds an account and store scope that binds the authorized

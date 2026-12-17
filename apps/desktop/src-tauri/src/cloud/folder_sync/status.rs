@@ -327,8 +327,8 @@ pub(super) fn start(
 }
 
 /// Finish only the request ID accepted by this pass. Read its result before
-/// the worker can start another pass. Allow discovery to wait only when
-/// all approved cursors are complete and the queue has no uploads left.
+/// the worker can start another pass. Transfers and coverage gaps do not
+/// require another pass over the same source inventory.
 pub(super) async fn finish(
     host: &Host,
     app: &AppHandle,
@@ -366,7 +366,7 @@ pub(super) async fn finish(
 }
 
 fn discovery_idle(progress: &SyncProgress) -> bool {
-    progress.coverage.is_complete() && !progress.routing_pending && progress.uploads_left == 0
+    !progress.coverage.discovering && !progress.routing_pending
 }
 
 pub(super) fn reset(host: &Host, app: &AppHandle) {

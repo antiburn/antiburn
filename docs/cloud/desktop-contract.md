@@ -517,6 +517,12 @@ and generic tool paths give no project permission. Each child or fork is a
 separate source. OpenCode support follows the structural [V2 source
 contract](opencode.md). V1 and unsafe or unsupported stores cannot upload.
 
+Discovery can finish while uploads continue. A failed store does not make
+Desktop repeat completed stores on every retry. Desktop checks again within
+five minutes after a pass, or sooner on a local change, folder edit or
+manual request. A session that cannot supply the required evidence does
+not block other sessions.
+
 For Claude Code, OpenCode V2, Codex, and Cursor, the worker uses proved
 source-owned CWD evidence. For example, bounded Claude records can prove CWD
 changes during a session. A Claude record above 8 MiB can leave the scan

@@ -10,7 +10,8 @@ use crate::{
 use antiburn_cloud_capture::{
     Candidate, CaptureSourceKind, EntryKind, Error, Limits, ProjectEvidence,
     SourceDirectoryEntries, SourceDirectoryGeneration, SourceLocator, activity::ActivityEvidence,
-    discover_claude_page, discover_opencode_page, routing::RoutingEvidence,
+    discover_claude_page, discover_opencode_page, opencode_inventory, reopen_opencode_ids,
+    routing::RoutingEvidence,
 };
 use antiburn_local::discovery::{
     AgentExplorer,
@@ -290,7 +291,7 @@ pub(super) struct ProviderPage {
     pub(super) next_cursor: Option<String>,
     pub(super) complete: bool,
     pub(super) partial: bool,
-    #[cfg(test)]
+    /// Count all visited entries, including missing and excluded IDs.
     pub(super) visited: usize,
 }
 
@@ -306,6 +307,52 @@ impl ProviderScan {
             tree: None,
             tree_complete: false,
         })
+    }
+
+    /// Read the complete ID set once before the queue starts a new sweep.
+    /// Resume a published inventory from the queue instead of reading it again.
+    pub(super) fn opencode_inventory(
+        &self,
+        limits: &Limits,
+        current: &dyn Fn() -> bool,
+    ) -> Result<Vec<String>, Error> {
+        if self.root.source_kind != SourceKind::OpenCodeSqliteV2 {
+            return Err(Error::InvalidSource);
+        }
+        opencode_inventory(Path::new(&self.root.path), limits, current)
+    }
+
+    /// Reopen the next committed slice under the current grant. Only the
+    /// queue's inventory determines the opaque cursor and the end of the sweep.
+    pub(super) fn read_opencode_page(
+        &self,
+        ids: &[String],
+        next_cursor: Option<String>,
+        limits: &Limits,
+        current: &dyn Fn() -> bool,
+        excluded: &dyn Fn(&SourceLocator, &str) -> bool,
+    ) -> Result<ProviderPage, Error> {
+        require_current(current)?;
+        if ids.len() > limits.discovery_sessions.min(SOURCE_PAGE_SIZE) {
+            return Err(Error::Limit);
+        }
+        if self.root.source_kind != SourceKind::OpenCodeSqliteV2
+            || (next_cursor.is_some() && ids.is_empty())
+            || ids.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(Error::InvalidSource);
+        }
+        let candidates = reopen_opencode_ids(Path::new(&self.root.path), ids, limits)?;
+        self.list_page(
+            file_sources::Page {
+                visited: ids.len(),
+                partial: candidates.len() != ids.len(),
+                candidates,
+                next_cursor,
+            },
+            current,
+            excluded,
+        )
     }
 
     /// Read a page under the current exact root grant. The grant must include
@@ -345,8 +392,9 @@ impl ProviderScan {
                     next_cursor: after.map(str::to_owned),
                     complete: false,
                     partial: turn.partial,
-                    #[cfg(test)]
-                    visited: turn.visited,
+                    // Tree work counts filesystem operations. Count sessions
+                    // only when unique_page visits the settled inventory.
+                    visited: 0,
                 });
             }
             tree.unique_page(after, size, &tree_limits)?
@@ -357,6 +405,15 @@ impl ProviderScan {
             };
             read_root_page(kind, Path::new(&self.root.path), after, &limits)?
         };
+        self.list_page(page, current, excluded)
+    }
+
+    fn list_page(
+        &self,
+        page: file_sources::Page,
+        current: &dyn Fn() -> bool,
+        excluded: &dyn Fn(&SourceLocator, &str) -> bool,
+    ) -> Result<ProviderPage, Error> {
         require_current(current)?;
         let mut partial = page.partial;
         let mut sources = Vec::new();
@@ -377,7 +434,6 @@ impl ProviderScan {
             complete: page.next_cursor.is_none(),
             next_cursor: page.next_cursor,
             partial,
-            #[cfg(test)]
             visited: page.visited,
         })
     }

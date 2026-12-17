@@ -5,7 +5,23 @@ fn idle() -> IdleDiscovery {
         generation: 1,
         access_revision: 2,
         finished_at: Instant::now(),
+        delay: RECONCILE_DELAY,
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_skip_healthy_stores_until_the_original_reconciliation_deadline() {
+    let mut schedule = DiscoverySchedule::default();
+    schedule.complete.insert("healthy".to_owned());
+    let start = Instant::now();
+    for seconds in [30, 60, 120, 90] {
+        assert!(schedule.complete.contains("healthy"));
+        let delay = schedule.after_pass(false, Instant::now());
+        assert_eq!(delay, Duration::from_secs(seconds));
+        tokio::time::advance(delay).await;
+    }
+    assert_eq!(start.elapsed(), RECONCILE_DELAY);
+    assert!(schedule.complete.is_empty());
 }
 
 #[tokio::test(start_paused = true)]

@@ -3,6 +3,7 @@
 mod authority;
 mod catalog;
 mod observe;
+mod opencode_inventory;
 mod selection;
 mod source_scan;
 mod sources;
@@ -324,6 +325,15 @@ async fn open_queue(path: PathBuf) -> anyhow::Result<Queue> {
                 ) STRICT;
                 CREATE TABLE IF NOT EXISTS cloud_codex_state_seen (
                     scope TEXT PRIMARY KEY NOT NULL
+                ) STRICT;
+                CREATE TABLE IF NOT EXISTS cloud_opencode_inventory (
+                    scope TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    sweep INTEGER NOT NULL,
+                    page INTEGER NOT NULL,
+                    total INTEGER NOT NULL,
+                    ids TEXT NOT NULL,
+                    PRIMARY KEY(scope, page)
                 ) STRICT;
                 CREATE INDEX IF NOT EXISTS cloud_session_receipt_locator
                   ON sync_deliveries (
