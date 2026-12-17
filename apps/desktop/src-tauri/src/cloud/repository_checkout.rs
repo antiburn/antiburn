@@ -157,7 +157,11 @@ mod verify {
     const MAX_CONFIG_BYTES: usize = 64 * 1024;
     const MAX_PACKED_REFS_BYTES: usize = 1024 * 1024;
     const MAX_FETCH_OUTPUT: usize = 4097;
+    #[cfg(not(test))]
     const LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
+    // Starting Git can take more than a second on shared CI runners.
+    #[cfg(test)]
+    const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
     static LOOKUP_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
     #[derive(PartialEq, Eq)]

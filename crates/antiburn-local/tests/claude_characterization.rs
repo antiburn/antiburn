@@ -1438,10 +1438,11 @@ fn no_claude_fixture_reports_a_self_reported_context_window() {
 fn golden_cost_values_compare_after_a_text_round_trip() {
     let value = 0.0009119999999999999_f64;
     let rendered = serde_json::to_string(&value).expect("cost must serialize");
-    let parsed: f64 = serde_json::from_str(&rendered).expect("cost must parse");
-
-    // The golden contract compares serialized text, not in-memory f64 bits.
-    assert_ne!(parsed.to_bits(), value.to_bits());
+    // Workspace builds can enable serde_json's float_roundtrip feature.
+    // Compare both documents through the same parser, as check_golden does.
+    let expected: Value = serde_json::from_str("0.0009119999999999999").unwrap();
+    let actual: Value = serde_json::from_str(&rendered).expect("cost must parse");
+    assert_eq!(actual, expected);
 }
 
 #[test]
