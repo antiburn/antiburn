@@ -10,6 +10,7 @@ use crate::cloud::{
     folder_catalog::{FolderAccess, inspect_route_folders, missing_route_folder, route_directory},
     repository_checkout::{is_git_metadata_path, lookup_checkout_origin},
     repository_origin::RepositoryOrigin,
+    session_sync::IndexedBinding,
     work::BlockingWork,
 };
 use antiburn_cloud_capture::{Limits, ProjectSelection, activity::ActivityEvidence};
@@ -152,7 +153,7 @@ pub(super) async fn observe(
         }
     };
     let observation = make_observation(
-        (source, read_at_ms),
+        (source, read_at_ms, binding.clone()),
         saved,
         policy,
         limits,
@@ -161,7 +162,9 @@ pub(super) async fn observe(
         queue,
     )
     .await?;
-    if let Some(binding) = binding {
+    if let Some(binding) = binding
+        && !observation.source_version.is_empty()
+    {
         let handle = app.clone();
         let owner = account.owner.clone();
         let source_id = observation.source_id.clone();
@@ -200,7 +203,7 @@ pub(super) fn codex_title_policy_is_current(
 /// Save the first-read boundary before measuring an export or checking CWDs.
 /// The caller must submit the observation under this same read fence.
 pub(super) async fn make_observation(
-    (read, read_at_ms): (SourceRead, i64),
+    (read, read_at_ms, binding): (SourceRead, i64, Option<IndexedBinding>),
     saved: &SavedEditor,
     policy: &PolicySnapshot,
     limits: Limits,
@@ -288,15 +291,45 @@ pub(super) async fn make_observation(
         routes_complete,
     };
     let source_id = candidate.source_id().to_owned();
-    let source_version = if let Some(version) = file_generation {
-        version
-    } else if capture_folders.is_empty()
-        || !matches!(resolve(policy, &evidence), Routing::Matched(destinations) if !destinations.is_empty())
+    let measure = file_generation.is_none()
+        && !capture_folders.is_empty()
+        && matches!(resolve(policy, &evidence), Routing::Matched(destinations) if !destinations.is_empty());
+    let mut observation = SourceObservation {
+        fence,
+        source_id,
+        locator,
+        source_version: file_generation.unwrap_or_default(),
+        verified_no_work: false,
+        title_fingerprint,
+        evidence,
+        capture_folders,
+        recorded_cwds: Some(recorded_cwds.clone()),
+        folder_proofs: folder_proofs.into_iter().collect(),
+        pi_origin_cwd,
+    };
+    if !measure {
+        return Ok(observation);
+    }
+    if queue
+        .verify_accepted_activity_if(
+            policy,
+            &mut observation,
+            move |tx, owner, source, version| match &binding {
+                Some(binding) => binding.matches_version(tx, owner, source, version),
+                None => Ok(true),
+            },
+        )
+        .await
+        .is_err()
     {
-        String::new()
-    } else {
-        let folders = capture_folders.clone();
-        let routed_cwds = recorded_cwds.clone();
+        queue
+            .abandon_observation(observation.fence)
+            .await
+            .map_err(|_| CoverageGap::StorageUnavailable)?;
+        return Err(CoverageGap::StorageUnavailable);
+    }
+    if !observation.verified_no_work {
+        let folders = observation.capture_folders.clone();
         let version = reads
             .run(move || {
                 let selection = ProjectSelection::new(folders)
@@ -305,7 +338,7 @@ pub(super) async fn make_observation(
                     .admit_for_routing(&candidate, &limits)
                     .map_err(|_| "Could not verify the session source.")?
                     .ok_or("Could not verify the session folder.")?;
-                if current_cwds != routed_cwds {
+                if current_cwds != recorded_cwds {
                     return Err("The recorded session folders changed.".into());
                 }
                 admitted
@@ -313,20 +346,9 @@ pub(super) async fn make_observation(
                     .map_err(|_| "Could not verify the session version.".into())
             })
             .await;
-        version.unwrap_or_default()
-    };
-    Ok(SourceObservation {
-        fence,
-        source_id,
-        locator,
-        source_version,
-        title_fingerprint,
-        evidence,
-        capture_folders,
-        recorded_cwds: Some(recorded_cwds),
-        folder_proofs: folder_proofs.into_iter().collect(),
-        pi_origin_cwd,
-    })
+        observation.source_version = version.unwrap_or_default();
+    }
+    Ok(observation)
 }
 
 async fn save_read_activity(

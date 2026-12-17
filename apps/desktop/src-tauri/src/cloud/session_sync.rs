@@ -468,10 +468,42 @@ pub(crate) fn activity_source_revision(row: &SessionRecord, incarnation: i64) ->
     ))
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct IndexedBinding {
     key: SessionKey,
     revision: String,
+}
+
+impl IndexedBinding {
+    /// A receipt can predate indexing. Only skip measurement after discovery
+    /// has bound this exact version to the current local session.
+    pub(super) fn matches_version(
+        &self,
+        db: &Connection,
+        owner: &PolicyOwner,
+        source_id: &str,
+        version: &str,
+    ) -> rusqlite::Result<bool> {
+        db.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM cloud_session_observation_binding
+                WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
+                  AND source_id = ?4 AND source_version = ?5
+                  AND agent = ?6 AND session_id = ?7 AND source_revision = ?8
+             )",
+            params![
+                owner.issuer,
+                owner.resource,
+                owner.account_id,
+                source_id,
+                version,
+                self.key.agent,
+                self.key.session_id,
+                self.revision
+            ],
+            |row| row.get(0),
+        )
+    }
 }
 
 /// Identify the exact indexed source of a candidate from an authorized provider read.
@@ -568,16 +600,35 @@ pub(super) fn bind_observation(
     let store = app.state::<Store>();
     ensure_cloud_setup(&controller.setup_ready, &store)?;
     let connection = store.lock();
-    if controller.account_generation.load(Ordering::Acquire) != generation
-        || source_version.is_empty()
-        || !local_source(&connection, &binding.key.agent, &binding.key.session_id)
+    if controller.account_generation.load(Ordering::Acquire) != generation {
+        return Ok(());
+    }
+    let inserted =
+        save_observation_binding(&connection, owner, &binding, source_id, source_version)?;
+    drop(connection);
+    if inserted {
+        notify(app);
+    }
+    Ok(())
+}
+
+/// Reject a stale index revision before attaching a measured version to it.
+pub(super) fn save_observation_binding(
+    connection: &Connection,
+    owner: &PolicyOwner,
+    binding: &IndexedBinding,
+    source_id: &str,
+    source_version: &str,
+) -> Result<bool, String> {
+    if source_version.is_empty()
+        || !local_source(connection, &binding.key.agent, &binding.key.session_id)
             .map_err(|_| "Could not check the indexed source.")?
             .is_some_and(|source| {
                 local_source_revision(&source, binding.key.provider_session_id())
                     == binding.revision
             })
     {
-        return Ok(());
+        return Ok(false);
     }
     let inserted = connection
         .execute(
@@ -595,11 +646,7 @@ pub(super) fn bind_observation(
             ],
         )
         .map_err(|_| "Could not save the Cloud session binding.")?;
-    drop(connection);
-    if inserted != 0 {
-        notify(app);
-    }
-    Ok(())
+    Ok(inserted != 0)
 }
 
 /// Recover the exact pre-migration revision for accepted receipts only.

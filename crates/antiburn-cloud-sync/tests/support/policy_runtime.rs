@@ -118,6 +118,7 @@ async fn observe(
         #[cfg(not(unix))]
         let title_fingerprint = None;
         SourceObservation {
+            verified_no_work: false,
             fence,
             source_id: delivery.identity.source_id,
             locator: delivery.locator,

@@ -243,6 +243,17 @@ async fn scan_sources(
     owner: &PolicyOwner,
     sources: Vec<RootScope>,
 ) -> BTreeMap<String, (String, Option<String>)> {
+    scan_with_index(queue, owner, sources, None).await
+}
+
+async fn scan_with_index(
+    queue: &Queue,
+    owner: &PolicyOwner,
+    sources: Vec<RootScope>,
+    late_index: Option<(&crate::store::Store, bool)>,
+) -> BTreeMap<String, (String, Option<String>)> {
+    use crate::cloud::session_sync::{indexed_binding, save_observation_binding};
+
     let (policy, saved) = load(queue, owner).await.unwrap();
     let limits = Limits::default();
     let reads = BlockingWork::default();
@@ -272,8 +283,17 @@ async fn scan_sources(
                     &read.locator,
                     &read.candidate
                 ));
+                let binding = late_index.and_then(|(store, _)| {
+                    indexed_binding(
+                        store,
+                        &read.locator,
+                        &read.candidate,
+                        &read.locator.location,
+                    )
+                    .unwrap()
+                });
                 let observation = observe::make_observation(
-                    (read, READ_AT),
+                    (read, READ_AT, binding.clone()),
                     &saved,
                     &policy,
                     limits.clone(),
@@ -283,6 +303,24 @@ async fn scan_sources(
                 )
                 .await
                 .unwrap();
+                if let Some((store, bound)) = late_index
+                    && observation.locator.native_session_id == "synthetic-opencode-session"
+                {
+                    let binding = binding.unwrap();
+                    assert_eq!(observation.verified_no_work, bound);
+                    if !bound {
+                        assert!(
+                            save_observation_binding(
+                                &store.lock(),
+                                owner,
+                                &binding,
+                                &observation.source_id,
+                                &observation.source_version,
+                            )
+                            .unwrap()
+                        );
+                    }
+                }
                 if observation.capture_folders.iter().any(|path| {
                     saved
                         .folders
@@ -322,6 +360,53 @@ async fn scan_sources(
         }
     }
     found
+}
+
+/// Cloud already has a receipt. The first indexed read must still measure
+/// the source. Only the next read can use that binding to skip measurement.
+async fn assert_late_opencode_index(
+    queue: &Queue,
+    owner: &PolicyOwner,
+    store: &crate::store::Store,
+    root: &RootScope,
+) {
+    use crate::store::selected_source::{OpenCodeDatabaseBinding, opencode_v2_source_label};
+    use antiburn_local::discovery::SourceStat;
+
+    let native_id = "synthetic-opencode-session";
+    let database = OpenCodeDatabaseBinding {
+        database_path: Path::new(&root.path).to_owned(),
+        file_identity: SourceStat::opencode_database_identity(&fs::File::open(&root.path).unwrap())
+            .unwrap(),
+    };
+    let key = database.session_key(native_id);
+    let cursor = format!(
+        "opencode-admission-v2:{}",
+        serde_json::json!([
+            database.database_path,
+            native_id,
+            database.file_identity,
+            "revision"
+        ])
+    );
+    store
+        .lock()
+        .execute(
+            "INSERT INTO session (environment_key, agent, session_id, source_kind, source_label,
+                              activity_cursor, first_seen_at, last_seen_at, incarnation)
+         VALUES ('native', 'opencode', ?1, 'providerDb', ?2, ?3, '', '', 1)",
+            rusqlite::params![
+                key.session_id,
+                opencode_v2_source_label(&key.session_id),
+                cursor
+            ],
+        )
+        .unwrap();
+    for bound in [false, true] {
+        let found = scan_with_index(queue, owner, vec![root.clone()], Some((store, bound))).await;
+        assert!(found.values().any(|(id, _)| id == native_id));
+        assert_eq!(queue.policy_progress(owner).await.unwrap().uploads_left, 0);
+    }
 }
 
 #[tokio::test]
@@ -607,6 +692,13 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     let queue = open_queue(database).await.unwrap();
     scan_sources(&queue, &owner, sources.clone()).await;
     assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
+    if onboarding {
+        let opencode = sources
+            .iter()
+            .find(|source| source.source_kind == SourceKind::OpenCodeSqliteV2)
+            .unwrap();
+        assert_late_opencode_index(&queue, &owner, &store, opencode).await;
+    }
     if !onboarding {
         // Simulate receipts from a host that could not observe this checkout.
         queue

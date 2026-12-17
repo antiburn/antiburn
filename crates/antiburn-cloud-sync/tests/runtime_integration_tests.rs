@@ -2,8 +2,8 @@
 
 use antiburn_cloud_capture::{
     BuiltinProvider, Candidate, CaptureIdentity, CaptureProvider, CaptureSourceKind, CaptureState,
-    Error as CaptureError, Limits, ProjectSelection, QueueEntry, SourceLocator, SpoolClaim,
-    TransportError,
+    ChunkKey, Error as CaptureError, Limits, ProjectSelection, QueueEntry, SourceLocator,
+    SpoolClaim, TransportError,
 };
 use antiburn_cloud_sync::{
     policy::{PolicyError, PolicyOwner},
@@ -39,7 +39,7 @@ mod policy_runtime;
 #[path = "support/upload_recovery.rs"]
 mod upload_recovery;
 
-use loopback::Loopback;
+use loopback::{Loopback, Reuse};
 use rusqlite::OptionalExtension;
 
 const PACKAGE: &str = concat!(
@@ -491,6 +491,294 @@ async fn released(queue: &Queue, id: &str) -> bool {
     live_delivery_status(queue, id)
         .await
         .is_some_and(|status| status.spool_released)
+}
+
+/// Compare the durable receipt with the PUT bodies the server actually read.
+async fn assert_transfer(queue: &Queue, server: &Loopback, id: &str, uploads: &[ChunkKey]) {
+    until_checked(server, async || released(queue, id).await).await;
+    let receipt = live_delivery_status(queue, id)
+        .await
+        .unwrap()
+        .receipt
+        .unwrap();
+    let state = server.state.lock().unwrap();
+    let manifest = state.manifest(id);
+    assert!(receipt.status.integrity_accepted);
+    assert_eq!(receipt.status.identity, manifest.identity);
+    assert_eq!(receipt.status.manifest_sha256, manifest.sha256().unwrap());
+    let total: u64 = manifest
+        .chunks()
+        .map(|(_, chunk)| chunk.compressed_bytes)
+        .sum();
+    let required: u64 = uploads
+        .iter()
+        .map(|key| manifest.chunk(key).unwrap().compressed_bytes)
+        .sum();
+    assert_eq!(receipt.required_bytes, required);
+    assert_eq!(receipt.confirmed_bytes, required);
+    assert_eq!(receipt.reused_bytes, total - required);
+    assert_eq!(
+        state.put_bytes.get(id).copied().unwrap_or_default(),
+        required
+    );
+    assert_eq!(
+        state
+            .put_order
+            .iter()
+            .filter(|capture| *capture == id)
+            .count(),
+        uploads.len()
+    );
+    assert_eq!(receipt.status.uploaded_parts.len(), uploads.len());
+    for key in uploads {
+        assert!(receipt.status.uploaded_parts.iter().any(|part| {
+            part.key == *key
+                && part.compressed_sha256 == manifest.chunk(key).unwrap().compressed_sha256
+        }));
+    }
+}
+
+fn chunk(stream: &str, index: u32) -> ChunkKey {
+    ChunkKey {
+        stream_id: stream.into(),
+        index,
+    }
+}
+
+#[tokio::test]
+async fn opencode_reuses_matching_chunks_after_append_and_checks_earlier_inserts() {
+    use antiburn_cloud_capture::activity::ActivityEvidence;
+
+    let tree = Arc::new(Tree::new());
+    let server = Loopback::start().await;
+    server.state.lock().unwrap().limit = Some(32 * 1024 * 1024);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    let source = {
+        let tree = tree.clone();
+        tokio::task::spawn_blocking(move || {
+            let format = CaptureSourceKind::OpenCodeSqliteV2;
+            let path = tree.materialize("incremental", format);
+            let database = rusqlite::Connection::open(&path).unwrap();
+            // Leave ordinal 1 open for a later insert before the two full chunks.
+            database.execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 WITH RECURSIVE parts(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM parts WHERE n < 201)
+                 INSERT INTO session_part
+                 SELECT 'synthetic-msg-2', 'synthetic-opencode-session', n, 'text', NULL,
+                        1767225602000, 1767225602000,
+                        json_object('type','text','text',printf('%d:%.*c',n,65536,char(65+n%26)))
+                 FROM parts;"
+            ).unwrap();
+            locator(format, path, "synthetic-opencode-session", "incremental")
+        }).await.unwrap()
+    };
+    let rows = |index| chunk("native-rows", index);
+    let metadata = chunk("capture-metadata", 0);
+    for (id, order, ordinal, base, uploads) in [
+        (
+            "initial",
+            1,
+            None,
+            None,
+            vec![rows(0), rows(1), rows(2), metadata],
+        ),
+        ("append", 3, Some(202), Some("initial"), vec![rows(2)]),
+        (
+            "insert",
+            5,
+            Some(1),
+            Some("append"),
+            vec![rows(0), rows(1), rows(2)],
+        ),
+        ("unrelated", 7, None, None, vec![]),
+    ] {
+        let delivery =
+            {
+                let tree = tree.clone();
+                let source = source.clone();
+                let service = server.service.clone();
+                tokio::task::spawn_blocking(move || {
+                    if id == "unrelated" {
+                        let database = rusqlite::Connection::open(&source.location).unwrap();
+                        database.execute(
+                        "UPDATE session_message SET data = json_object('text','Other session.')
+                         WHERE id = 'synthetic-parent-msg'", [],
+                    ).unwrap();
+                    } else if let Some(ordinal) = ordinal {
+                        let database = rusqlite::Connection::open(&source.location).unwrap();
+                        database
+                            .execute(
+                                "INSERT INTO session_part VALUES
+                             ('synthetic-msg-2', 'synthetic-opencode-session', ?1, 'text', NULL,
+                              ?2, ?2, json_object('type','text','text','Next response.'))",
+                                [ordinal, 1_767_225_603_000 + order],
+                            )
+                            .unwrap();
+                    }
+                    let mut delivery = tree.delivery(&service, id, order, source);
+                    let limits = Limits::default();
+                    let candidate = provider(delivery.locator.format)
+                        .reopen(&delivery.locator, &limits)
+                        .unwrap();
+                    let ActivityEvidence::Verified {
+                        latest_unix_millis,
+                        fingerprint,
+                    } = candidate.activity_evidence(&limits).unwrap()
+                    else {
+                        panic!("expected activity for {id}");
+                    };
+                    delivery.activity_key = fingerprint;
+                    delivery.activity_at_ms = latest_unix_millis;
+                    delivery
+                })
+                .await
+                .unwrap()
+            };
+        if let Some(base) = base {
+            server.state.lock().unwrap().reuse.accepted = Some(base.into());
+        }
+        let inserted = queue.enqueue(vec![delivery]).await.unwrap();
+        if id == "unrelated" {
+            assert_eq!(inserted, 0);
+            assert!(live_delivery_status(&queue, id).await.is_none());
+            continue;
+        }
+        assert_eq!(inserted, 1);
+        assert_transfer(&queue, &server, id, &uploads).await;
+        let state = server.state.lock().unwrap();
+        let manifest = state.manifest(id);
+        assert_eq!(manifest.chunks().count(), 4);
+        if let Some(base) = base {
+            for (key, current) in manifest.chunks() {
+                let previous = state.manifest(base).chunk(&key).unwrap();
+                let changed = uploads.contains(&key);
+                assert_eq!(previous.expanded_sha256 != current.expanded_sha256, changed);
+                assert_eq!(
+                    previous.compressed_sha256 != current.compressed_sha256,
+                    changed
+                );
+            }
+        }
+    }
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(server.state.lock().unwrap().reserves.len(), 3);
+}
+
+#[tokio::test]
+async fn a_receipt_for_a_reused_chunk_blocks_finalization_until_status_is_corrected() {
+    let server = Loopback::start().await;
+    let (tree, delivery) = test_pi(&server.service, "invalid-receipt", 1).await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.reuse.all = true;
+        state.false_receipt = Some(chunk("transcript", 0));
+    }
+    queue.enqueue(vec![delivery]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || {
+        read_live_queue(
+            async || test_failures(&queue, "invalid-receipt").await,
+            QueueError::Unavailable,
+        )
+        .await
+            > 0
+    })
+    .await;
+    let pending = live_delivery_status(&queue, "invalid-receipt")
+        .await
+        .unwrap();
+    assert!(!pending.spool_released && pending.receipt.is_none());
+    {
+        let mut state = server.state.lock().unwrap();
+        assert!(state.finalizations.is_empty());
+        state.false_receipt = None;
+    }
+    assert_transfer(&queue, &server, "invalid-receipt", &[]).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn lost_mixed_plan_replays_and_all_reuse_waits_for_integrity() {
+    let server = Loopback::start().await;
+    let (tree, first) = test_pi(&server.service, "mixed", 1).await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let transcript = chunk("transcript", 0);
+    let metadata = chunk("capture-metadata", 0);
+    {
+        let mut state = server.state.lock().unwrap();
+        state.reuse.keys.insert(metadata.clone());
+        state.lose_first_manifest = true;
+    }
+    queue.enqueue(vec![first.clone()]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || {
+        server.state.lock().unwrap().manifests == 1
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    server.state.lock().unwrap().reuse.all = true;
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    assert_transfer(&queue, &server, "mixed", std::slice::from_ref(&transcript)).await;
+    {
+        let mut state = server.state.lock().unwrap();
+        assert_eq!(state.manifests, 2);
+        state.hold_integrity = true;
+    }
+    let mut next = first.clone();
+    next.identity.capture_id = "reused".into();
+    next.activity_key = "activity-reused".into();
+    next.activity_at_ms += 1;
+    queue.enqueue(vec![next]).await.unwrap();
+    until_checked(&server, async || {
+        server
+            .state
+            .lock()
+            .unwrap()
+            .finalizations
+            .iter()
+            .any(|id| id == "reused")
+    })
+    .await;
+    let pending = live_delivery_status(&queue, "reused").await.unwrap();
+    assert!(!pending.spool_released && pending.receipt.is_none());
+    server.accept_integrity("reused");
+    assert_transfer(&queue, &server, "reused", &[]).await;
+
+    {
+        let mut state = server.state.lock().unwrap();
+        state.hold_integrity = false;
+        state.reuse = Reuse::default();
+    }
+    let mut forced = first;
+    forced.identity.capture_id = "forced".into();
+    forced.activity_key = "activity-forced".into();
+    forced.activity_at_ms += 2;
+    queue.enqueue(vec![forced]).await.unwrap();
+    assert_transfer(&queue, &server, "forced", &[transcript, metadata]).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(
+        state.manifest("reused").streams,
+        state.manifest("forced").streams
+    );
 }
 
 #[cfg(unix)]
@@ -2481,6 +2769,7 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
             .entry(source_scope.clone())
             .or_default()
             .push(SourceObservation {
+                verified_no_work: false,
                 fence: queue
                     .begin_observation(&owner, &source_id)
                     .await

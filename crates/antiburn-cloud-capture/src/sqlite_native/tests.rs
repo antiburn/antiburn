@@ -7,6 +7,8 @@ use rusqlite::{
 };
 use std::time::{Duration, Instant};
 
+#[path = "tests/export_integration_tests.rs"]
+mod export_tests;
 #[path = "test_decode.rs"]
 mod test_decode;
 use test_decode::{Envelope, NativeCell, NativeTable, decode, observable_columns};
