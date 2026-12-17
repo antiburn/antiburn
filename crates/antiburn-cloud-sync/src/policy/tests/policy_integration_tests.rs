@@ -606,3 +606,73 @@ fn coverage_requires_current_results_for_each_approval() {
             .discovering
     );
 }
+
+#[test]
+fn a_scope_load_keeps_every_choice_and_only_that_scope_s_grants() {
+    let mut db = database();
+    let scopes = [SCOPE, "device/codex/profile-b", "device/claude/profile-c"];
+    let folders = ["a", "b", "c"]
+        .into_iter()
+        .zip(["team", "personal", "team"]);
+    let proposed = choices(folders.map(|(id, dest)| {
+        let mut choice = folder(id, dest, Some("github.com/example/repo"));
+        if let FolderDecision::Approved { source_scopes, .. } = &mut choice.decision {
+            *source_scopes = scopes.iter().map(|scope| (*scope).to_owned()).collect();
+        }
+        choice
+    }));
+    let full = save(&mut db, 0, proposed, START);
+    let owner = workspace("team").owner;
+    let tx = db.transaction().unwrap();
+
+    assert_eq!(
+        PolicyStore::approved_scopes(&tx, &owner).unwrap(),
+        scopes.iter().map(|scope| (*scope).to_owned()).collect()
+    );
+    assert_eq!(
+        PolicyStore::approved_workspaces(&tx, &owner).unwrap(),
+        [workspace("team"), workspace("personal")].into()
+    );
+    for scope in scopes {
+        let scoped = PolicyStore::load_for_scope(&tx, &owner, scope).unwrap();
+        assert_eq!(scoped.revision, full.revision);
+        assert_eq!(scoped.choices, full.choices);
+        let expected: Vec<_> = full
+            .approvals
+            .iter()
+            .filter(|approval| approval.source_scope == scope)
+            .cloned()
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(scoped.approvals, expected);
+        let source = SourceEvidence {
+            source_scope: scope.into(),
+            ..read(
+                START,
+                START,
+                vec![RouteEvidence::OwnedCwd(path(&["a", "b", "c"], None))],
+            )
+        };
+        assert_eq!(resolve(&scoped, &source), resolve(&full, &source));
+    }
+    let unknown = PolicyStore::load_for_scope(&tx, &owner, "unapproved-scope").unwrap();
+    assert!(unknown.approvals.is_empty());
+    assert_eq!(unknown.choices, full.choices);
+}
+
+#[test]
+fn an_account_without_grants_has_no_approved_scopes_or_workspaces() {
+    let mut db = database();
+    let owner = workspace("team").owner;
+    let tx = db.transaction().unwrap();
+    assert!(
+        PolicyStore::approved_scopes(&tx, &owner)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        PolicyStore::approved_workspaces(&tx, &owner)
+            .unwrap()
+            .is_empty()
+    );
+}

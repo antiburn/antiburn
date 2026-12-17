@@ -126,6 +126,8 @@ impl PolicyStore {
                  folders TEXT NOT NULL,
                  UNIQUE (owner, workspace, scope, rule)
              );
+             CREATE INDEX IF NOT EXISTS cloud_policy_approval_owner_scope
+                 ON cloud_policy_approval (owner, scope);
              CREATE TABLE IF NOT EXISTS cloud_policy_coverage (
                  approval_id INTEGER PRIMARY KEY NOT NULL,
                  revision INTEGER NOT NULL,
@@ -182,6 +184,56 @@ impl PolicyStore {
 
     /// Read policy and grants within the caller's queue or status transaction.
     pub fn load(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<PolicySnapshot> {
+        Self::snapshot(tx, owner, None)
+    }
+
+    /// Read all choices and only the grants for one provider-store scope.
+    ///
+    /// Approvals grow with folders times scopes times rules, so a full load
+    /// can parse tens of thousands of rows. The resolver and retry checks only
+    /// use grants in the evidence's own scope. Use this snapshot only for
+    /// sources in `source_scope`. Do not pass it to `save` or to code that
+    /// lists grants across scopes.
+    pub fn load_for_scope(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+        source_scope: &str,
+    ) -> Result<PolicySnapshot> {
+        Self::snapshot(tx, owner, Some(source_scope))
+    }
+
+    /// Read the provider-store scopes that have at least one grant.
+    pub fn approved_scopes(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<BTreeSet<String>> {
+        let mut select =
+            tx.prepare_cached("SELECT DISTINCT scope FROM cloud_policy_approval WHERE owner = ?1")?;
+        let scopes = select
+            .query_map([encode(owner)?], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(scopes)
+    }
+
+    /// Read the workspaces that have at least one grant. An empty set means
+    /// that the account has no approvals.
+    pub fn approved_workspaces(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+    ) -> Result<BTreeSet<Workspace>> {
+        let mut select = tx.prepare_cached(
+            "SELECT DISTINCT workspace FROM cloud_policy_approval WHERE owner = ?1",
+        )?;
+        let mut rows = select.query([encode(owner)?])?;
+        let mut workspaces = BTreeSet::new();
+        while let Some(row) = rows.next()? {
+            workspaces.insert(decode(row.get(0)?)?);
+        }
+        Ok(workspaces)
+    }
+
+    fn snapshot(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+        source_scope: Option<&str>,
+    ) -> Result<PolicySnapshot> {
         let revision = Self::revision(tx, owner)?;
         let owner = encode(owner)?;
         let mut choices = BTreeMap::new();
@@ -192,11 +244,23 @@ impl PolicyStore {
             let choice: FolderChoice = decode(row.get(0)?)?;
             choices.insert(choice.id.clone(), choice);
         }
-        let mut select = tx.prepare(
-            "SELECT id, workspace, scope, rule, approved_at_ms, folders
-             FROM cloud_policy_approval WHERE owner = ?1 ORDER BY id",
-        )?;
-        let mut rows = select.query([&owner])?;
+        let mut select;
+        let mut rows = match source_scope {
+            None => {
+                select = tx.prepare_cached(
+                    "SELECT id, workspace, scope, rule, approved_at_ms, folders
+                     FROM cloud_policy_approval WHERE owner = ?1 ORDER BY id",
+                )?;
+                select.query([&owner])?
+            }
+            Some(scope) => {
+                select = tx.prepare_cached(
+                    "SELECT id, workspace, scope, rule, approved_at_ms, folders
+                     FROM cloud_policy_approval WHERE owner = ?1 AND scope = ?2 ORDER BY id",
+                )?;
+                select.query(params![owner, scope])?
+            }
+        };
         let mut approvals = Vec::new();
         while let Some(row) = rows.next()? {
             approvals.push(Approval {

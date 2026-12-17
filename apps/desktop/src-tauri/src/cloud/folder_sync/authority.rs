@@ -398,7 +398,8 @@ fn approved_checkout<'a>(
         return Err(Retry);
     }
     let saved = super::read_saved(&tx, &owner).map_err(|_| Retry)?;
-    let policy = PolicyStore::load(&tx, &owner).map_err(|_| Retry)?;
+    let policy = PolicyStore::load_for_scope(&tx, &owner, &delivery.locator.source_scope_id)
+        .map_err(|_| Retry)?;
     let approved = policy.approvals.iter().any(|approval| {
         let ApprovalRule::OwnedCwd(folder_id) = &approval.rule else {
             return false;
@@ -433,7 +434,9 @@ fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, Transpor
     {
         return Ok(false);
     }
-    let policy = PolicyStore::load(&transaction, &owner).map_err(|_| TransportError::Offline)?;
+    let policy =
+        PolicyStore::load_for_scope(&transaction, &owner, &delivery.locator.source_scope_id)
+            .map_err(|_| TransportError::Offline)?;
     Ok(policy.approvals.iter().any(|approval| {
         delivery.approval_ids.contains(&approval.id)
             && approval.workspace.owner == owner

@@ -666,18 +666,12 @@ pub(super) fn observation_key(owner: &PolicyOwner, source_id: &str) -> Result<St
     Ok(serde_json::to_string(&(owner, source_id))?)
 }
 
-fn require_revision(
-    tx: &Transaction<'_>,
-    owner: &PolicyOwner,
-    revision: i64,
-) -> Result<PolicySnapshot> {
-    let policy = PolicyStore::load(tx, owner)?;
-    if policy.revision != revision {
-        return Err(PolicyError::StaleRevision {
-            current: policy.revision,
-        });
+fn require_revision(tx: &Transaction<'_>, owner: &PolicyOwner, revision: i64) -> Result<()> {
+    let current = PolicyStore::revision(tx, owner)?;
+    if current != revision {
+        return Err(PolicyError::StaleRevision { current });
     }
-    Ok(policy)
+    Ok(())
 }
 
 fn load_cursor(tx: &Transaction<'_>, owner: &str, root: &str) -> Result<SourceCursor> {
@@ -711,7 +705,7 @@ fn stage_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<()>> {
         return Err(PolicyError::InvalidRecord);
     }
     match require_revision(tx, &page.owner, page.revision) {
-        Ok(_) => (),
+        Ok(()) => (),
         Err(error @ PolicyError::StaleRevision { .. }) => return discard_page(tx, page, error),
         Err(error) => return Err(error),
     };
@@ -858,9 +852,8 @@ fn resume_page(
         return Ok(PageTurn::Finished(None));
     };
     let mut work: PendingPage = serde_json::from_str(&work)?;
-    let policy = PolicyStore::load(tx, owner)?;
     let cursor = load_cursor(tx, owner_key, root)?;
-    if policy.revision != work.revision {
+    if PolicyStore::revision(tx, owner)? != work.revision {
         // Uncommitted sightings cannot mark a source present in the next
         // page at this cursor. Reevaluation can still use the saved facts.
         tx.execute(
@@ -871,8 +864,14 @@ fn resume_page(
         delete_pending_page(tx, owner_key, root)?;
         return Ok(PageTurn::Finished(None));
     }
+    // Every observation on this page is in the root's scope. Read only the
+    // grants for that scope, and only when a source still needs routing.
+    let policy = (work.next_source < work.sources.len())
+        .then(|| PolicyStore::load_for_scope(tx, owner, root))
+        .transpose()?;
     let mut remaining = WORKSPACES_PER_TRANSACTION;
     while remaining > 0
+        && let Some(policy) = &policy
         && let Some(source) = work.sources.get(work.next_source)
     {
         let encoded: Vec<u8> = tx.query_row(
@@ -885,7 +884,7 @@ fn resume_page(
         let turn = route_observation(
             tx,
             owner_key,
-            &policy,
+            policy,
             &read,
             &mut work.routing,
             &mut remaining,
@@ -1627,7 +1626,11 @@ fn reevaluate_page(tx: &Transaction<'_>) -> Result<bool> {
     let Some((owner, revision, after_source, routing)) = work else {
         return Ok(false);
     };
-    let policy = require_revision(tx, &serde_json::from_str(&owner)?, revision)?;
+    let policy_owner: PolicyOwner = serde_json::from_str(&owner)?;
+    require_revision(tx, &policy_owner, revision)?;
+    // Sources on one page can come from different scopes. Read each scope's
+    // grants once instead of every grant for the account.
+    let mut policies = std::collections::BTreeMap::<String, PolicySnapshot>::new();
     let mut statement = tx.prepare(
         "SELECT source_id, observation, seen_sequence FROM sync_source_observations o
          WHERE owner = ?1 AND source_id >= ?2 AND (source_id > ?2 OR ?4)
@@ -1661,7 +1664,13 @@ fn reevaluate_page(tx: &Transaction<'_>) -> Result<bool> {
         if read_bytes > MAX_BATCH_BYTES {
             break;
         }
-        let read = serde_json::from_slice(&bytes)?;
+        let read: SavedObservation = serde_json::from_slice(&bytes)?;
+        let scope = &read.evidence.source_scope;
+        if !policies.contains_key(scope) {
+            let policy = PolicyStore::load_for_scope(tx, &policy_owner, scope)?;
+            policies.insert(scope.clone(), policy);
+        }
+        let policy = &policies[scope];
         let source = row.get::<_, String>(0)?;
         let sequence = row.get::<_, i64>(2)?;
         let mut position = RoutingPosition::default();
@@ -1672,7 +1681,7 @@ fn reevaluate_page(tx: &Transaction<'_>) -> Result<bool> {
             position.next_workspace = saved_position.next_workspace;
             position.incomplete = saved_position.incomplete;
         }
-        let turn = route_observation(tx, &owner, &policy, &read, &mut position, &mut remaining)?;
+        let turn = route_observation(tx, &owner, policy, &read, &mut position, &mut remaining)?;
         last = Some(source);
         if !turn.complete {
             next_routing = Some(serde_json::to_string(&(sequence, position))?);
@@ -1709,8 +1718,8 @@ fn reevaluating_source(tx: &Transaction<'_>, owner: &str) -> Result<Option<Strin
 
 /// Read durable coverage and report whether saved work still needs routing.
 pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<(Coverage, bool)> {
-    let policy = PolicyStore::load(tx, owner)?;
-    if policy.approvals.is_empty() {
+    let scopes = PolicyStore::approved_scopes(tx, owner)?;
+    if scopes.is_empty() {
         return Ok((
             Coverage {
                 discovering: false,
@@ -1719,11 +1728,12 @@ pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<(Cov
             false,
         ));
     }
+    let revision = PolicyStore::revision(tx, owner)?;
     let owner_key = serde_json::to_string(owner)?;
     let inventory: Option<String> = tx
         .query_row(
             "SELECT coverage FROM sync_source_inventory WHERE owner = ?1 AND revision = ?2",
-            params![owner_key, policy.revision],
+            params![owner_key, revision],
             |row| row.get(0),
         )
         .optional()?;
@@ -1747,16 +1757,11 @@ pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<(Cov
         "SELECT EXISTS (SELECT 1 FROM sync_policy_reevaluation WHERE owner = ?1 AND revision = ?2)
              OR EXISTS (SELECT 1 FROM sync_pending_source_pages
                         WHERE owner = ?1 AND json_extract(work, '$.revision') = ?2)",
-        params![owner_key, policy.revision],
+        params![owner_key, revision],
         |row| row.get::<_, bool>(0),
     )?;
     result.discovering |= routing_pending;
-    let scopes = policy
-        .approvals
-        .iter()
-        .map(|approval| &approval.source_scope)
-        .collect::<std::collections::BTreeSet<_>>();
-    for scope in scopes {
+    for scope in &scopes {
         let cursor = load_cursor(tx, &owner_key, scope)?;
         result.discovering |= cursor.coverage.discovering;
         result.gaps.extend(cursor.coverage.gaps);
