@@ -133,6 +133,8 @@ impl Walk {
             checked_parents: Vec::new(),
             status: CatalogStatus::More,
         };
+        // Check time only between visits. Once a visit consumes a directory
+        // entry or seed, the next page cannot recover its result.
         for _ in 0..page_visits {
             if !self.has_work() || Instant::now() >= deadline {
                 break;
@@ -144,7 +146,7 @@ impl Walk {
                 break;
             }
             self.visits += 1;
-            self.visit(policy, &mut page, deadline);
+            self.visit(policy, &mut page);
         }
         page.status = if self.has_work() {
             CatalogStatus::More
@@ -162,7 +164,7 @@ impl Walk {
         !self.seeds.is_empty() || !self.directories.is_empty()
     }
 
-    fn visit(&mut self, policy: &AccessPolicy, page: &mut FolderPage, deadline: Instant) {
+    fn visit(&mut self, policy: &AccessPolicy, page: &mut FolderPage) {
         if let Some(dir) = self.directories.last_mut() {
             let Some(entry) = dir.entries.next() else {
                 if dir.complete {
@@ -200,17 +202,12 @@ impl Walk {
                 Err(_) => return,
             };
             let checkout = check_checkout(policy, &child);
-            if Instant::now() >= deadline {
-                self.gaps = true;
-                dir.complete = false;
-                return;
-            }
             if checkout == CheckoutCheck::Incomplete {
                 self.gaps = true;
                 dir.complete = false;
             }
             if checkout == CheckoutCheck::Verified
-                && !self.publish(policy, parent, child.clone(), page, deadline)
+                && !self.publish(policy, parent, child.clone(), page)
             {
                 self.directories
                     .last_mut()
@@ -225,7 +222,7 @@ impl Walk {
                 Seed::Container(path) => (path, 1, false),
                 Seed::Ghq(path) => (path, GHQ_DEPTH, true),
                 Seed::Recorded(path, remaining) => {
-                    self.visit_recorded(policy, &path, remaining, page, deadline);
+                    self.visit_recorded(policy, &path, remaining, page);
                     return;
                 }
             };
@@ -251,7 +248,6 @@ impl Walk {
         path: &Path,
         remaining: usize,
         page: &mut FolderPage,
-        deadline: Instant,
     ) {
         if !is_candidate(path, policy.home.as_deref()) {
             return;
@@ -266,9 +262,8 @@ impl Walk {
             CheckoutCheck::Verified => {
                 if is_candidate(parent, policy.home.as_deref())
                     && let Ok((parent, entries)) = self.inspect(policy, parent)
-                    && Instant::now() < deadline
                 {
-                    self.publish(policy, parent.clone(), folder, page, deadline);
+                    self.publish(policy, parent.clone(), folder, page);
                     self.descend(parent, entries, 1);
                 }
             }
@@ -315,17 +310,12 @@ impl Walk {
         parent: Folder,
         mut child: Folder,
         page: &mut FolderPage,
-        deadline: Instant,
     ) -> bool {
         if !is_candidate(&parent.path, policy.home.as_deref())
             || !policy
                 .inspect_folder(&parent.path)
                 .is_ok_and(|checked| checked.id == parent.id)
         {
-            self.gaps = true;
-            return false;
-        }
-        if Instant::now() >= deadline {
             self.gaps = true;
             return false;
         }
