@@ -14,7 +14,7 @@
     "build": "node ../../scripts/assemble-agent-integrations.mjs && pnpm build:demo && vite build",
     "preview": "vite preview",
     "lint": "eslint .",
-    "type-check": "tsc --build --force",
+    "type-check": "tsc --build",
     "test": "vitest run && node --test scripts/run-tauri.test.mjs scripts/cli-dev.test.mjs",
     "test:watch": "vitest",
     "test:visual": "node scripts/test-interface-scale.mjs",
