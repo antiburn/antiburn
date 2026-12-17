@@ -17,7 +17,7 @@ const layouts = [
 ] as const
 
 type Surface = (typeof surfaces)[number]
-type State = "populated" | "empty" | "loading" | "long"
+type State = "populated" | "empty" | "loading" | "error" | "long"
 type FixtureFault = "session-analysis" | "scale-save" | "peek-data"
 
 function fixtureUrl(
@@ -681,6 +681,25 @@ test.describe("interface-scale matrix", () => {
         "popover",
         "loading",
         (page) => expect(page.getByTestId("activity-skeleton")).toBeVisible(),
+      ],
+      [
+        "popover",
+        "error",
+        (page) =>
+          expect(
+            page.getByRole("group", { name: "Codex" }).getByText(/sign in again/i),
+          ).toBeVisible(),
+      ],
+      [
+        "popover",
+        "long",
+        async (page) => {
+          const row = page.getByRole("button", {
+            name: /must wrap without hiding a reachable action/,
+          })
+          await row.scrollIntoViewIfNeeded()
+          await expect(row).toBeInViewport()
+        },
       ],
       [
         "preview",

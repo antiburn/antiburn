@@ -4,7 +4,10 @@ import type {
   CloudFolderSyncStatus,
 } from "../../../src/lib/cloudFolderSync"
 import { AGENT_SLUGS, agentDisplayName } from "../../../src/lib/presentation/agents"
-import type { AllowanceUsageSummaryPayload } from "../../../src/lib/providerUsageIpc"
+import type {
+  AllowanceUsageSummaryPayload,
+  LiveUsageSummaryPayload,
+} from "../../../src/lib/providerUsageIpc"
 import { emitFixtureEvent } from "./event"
 import { fixtureDetailMap, fixtureIsland, fixtureTokenMap } from "./hud"
 import { fixtureCheckAvailability, fixtureChecksReport, setFixtureCheckEnabled } from "./checks"
@@ -334,6 +337,8 @@ function fixtureEntries(state: FixtureState) {
     index === 1
       ? {
           ...entry,
+          // Keep the long session inside the popover's three-hour activity window.
+          timestamp: "2026-09-14T23:00:00.000Z",
           repo: "desktop-interface-scale-quality-assurance-and-regression-prevention-with-a-deliberately-long-repository-name",
           title:
             "Review constrained window behaviour with intentionally long titles, labels, provider names, and supporting descriptions that must wrap without hiding a reachable action or spilling outside the resized window.",
@@ -398,19 +403,21 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
   const error = state === "error"
   const loading = state === "loading"
   if (loading && command.startsWith("get_")) return new Promise(() => undefined)
-  if (error && command === "get_live_usage") {
+  if (error && (command === "get_live_usage" || command === "refresh_live_usage")) {
     return {
       providers: [],
       errors: [
         {
           provider: "openai",
-          reason: "authentication",
-          message: "Fixture authentication error",
+          source: "codex-usage-fetch",
+          displayName: "Codex",
+          category: "authentication",
+          detail: "signInRequired",
         },
       ],
       meters: [],
       generatedAt: now,
-    }
+    } satisfies LiveUsageSummaryPayload
   }
   if (fault === "session-analysis" && command === "get_session_analysis")
     return Promise.reject(new Error("Fixture session analysis failure"))
