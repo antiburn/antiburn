@@ -1,8 +1,16 @@
 use super::{
     Fixture, OTHER, Output, REVISION, ROUTE_PREFIX, SESSION, TcpListener, Value, WORKSPACE,
-    assert_cloud_request, assert_private_error, evidence_page, http, json, read_success,
-    read_targeted_evidence, serve, serve_on, thread,
+    assert_private_error, assert_request_headers, evidence_page, handle_request, http, json,
+    read_success, read_targeted_evidence, serve, thread,
 };
+
+fn respond(listener: &TcpListener, target: &str, response: String) {
+    use std::io::Write;
+    let lines = handle_request(listener, |stream, _| {
+        stream.write_all(response.as_bytes()).unwrap()
+    });
+    assert_request_headers(&lines, "GET", target);
+}
 
 fn pages() -> (Value, Value) {
     let mut first = evidence_page();
@@ -37,16 +45,15 @@ fn run_view(first: Value, last: String, view: &'static str) -> Output {
     let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
     let server = thread::spawn(move || {
         let route = format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?view=evidence");
-        assert_cloud_request(
-            serve_on(
-                listener.try_clone().unwrap(),
-                http("200 OK", &first.to_string()),
-            ),
+        respond(
+            &listener,
             &format!("{route}&revision={REVISION}&message_view={view}"),
+            http("200 OK", &first.to_string()),
         );
-        assert_cloud_request(
-            serve_on(listener, last),
+        respond(
+            &listener,
             &format!("{route}&continuation=more%2B%2F%3D"),
+            last,
         );
     });
     let output = fixture.run(&[
@@ -189,18 +196,16 @@ fn full_limits_encoded_output_across_pages() {
         let mut page = evidence_page();
         page["document"]["messages"][0]["parts"] = json!([{"part_id":"p","type":"text"}]);
         let last = (20 * 1024 * 1024) / chunk.len();
+        let route = format!("{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?view=evidence");
+        let mut target = format!("{route}&message_view=conversation");
         for index in 0..=last {
             page["page"]["next_cursor"] = json!((index < last).then(|| format!("cursor-{index}")));
             page["page"]["fragments"] = json!([{
                 "path":"/messages/0/parts/0/text","encoding":"utf8",
                 "offset_bytes":index * chunk.len(),"data":chunk,"complete":index == last
             }]);
-            serve_on(
-                listener.try_clone().unwrap(),
-                http("200 OK", &page.to_string()),
-            )
-            .join()
-            .unwrap();
+            respond(&listener, &target, http("200 OK", &page.to_string()));
+            target = format!("{route}&continuation=cursor-{index}");
         }
     });
     let output = fixture.run(&["get", SESSION, "--source", "cloud", "--full"]);

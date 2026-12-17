@@ -1,5 +1,4 @@
-#[path = "../src/opencode_live.rs"]
-mod opencode_live;
+use crate::opencode_live;
 
 use std::{
     io::{Read, Write},

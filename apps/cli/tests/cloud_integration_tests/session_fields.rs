@@ -15,15 +15,11 @@ fn read(args: &[&str], page: &Value) -> Output {
 fn query_text(command: &str, args: &[&str], page: &Value) -> String {
     let (origin, server) = serve(http("200 OK", &page.to_string()));
     let fixture = Fixture::new(&origin);
-    let output = fixture.run_connected(
-        fixture
-            .command()
-            .args([command, "--workspace", WORKSPACE])
-            .args(args),
-    );
+    let mut options = vec![command, "--workspace", WORKSPACE];
+    options.extend_from_slice(args);
+    let output = fixture.render(&options);
     server.join().unwrap();
-    assert!(output.status.success());
-    String::from_utf8(output.stdout).unwrap()
+    output
 }
 
 #[test]

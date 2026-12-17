@@ -16,28 +16,24 @@ fn default_and_explicit_evidence_stop_after_one_page_with_summary() {
     let target = format!(
         "{ROUTE_PREFIX}/{WORKSPACE}/sessions/{SESSION}/document?view=evidence&message_view=conversation"
     );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let response = http("200 OK", &page.to_string());
     for explicit in [false, true] {
         let mut args = vec!["get", SESSION, "--source", "cloud"];
         if explicit {
             args.push("--evidence");
         }
-        let (origin, server) = serve(http("200 OK", &page.to_string()));
-        let result = read_success(Fixture::new(&origin).run(&args));
+        let server = serve_on(listener.try_clone().unwrap(), response.clone());
+        let result = read_success(fixture.run(&args));
         assert_eq!(result["summary"], page["summary"]);
         assert_eq!(result["page"], page["page"]);
         assert_eq!(result["document"]["version"], 1);
         assert!(result.get("schema_version").is_none());
         assert_cloud_request(server, &target);
 
-        let (origin, server) = serve(http("200 OK", &page.to_string()));
-        let fixture = Fixture::new(&origin);
-        let output = fixture.run_connected(fixture.command().args(&args));
-        assert!(output.status.success(), "{:?}", output.stderr);
-        assert!(
-            String::from_utf8(output.stdout)
-                .unwrap()
-                .contains("Continuation: next+/=")
-        );
+        let server = serve_on(listener.try_clone().unwrap(), response.clone());
+        assert!(fixture.render(&args).contains("Continuation: next+/="));
         assert_cloud_request(server, &target);
     }
 }
@@ -51,6 +47,8 @@ fn every_cloud_get_requires_a_page_and_document_version() {
         .remove("version");
     let mut missing_page = evidence_page();
     missing_page.as_object_mut().unwrap().remove("page");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
     for options in [
         vec![],
         vec!["--evidence"],
@@ -60,8 +58,11 @@ fn every_cloud_get_requires_a_page_and_document_version() {
         let mut args = vec!["get", SESSION, "--source", "cloud"];
         args.extend(options);
         for page in [&missing_version, &missing_page] {
-            let (origin, server) = serve(http("200 OK", &page.to_string()));
-            let output = Fixture::new(&origin).run(&args);
+            let server = serve_on(
+                listener.try_clone().unwrap(),
+                http("200 OK", &page.to_string()),
+            );
+            let output = fixture.run(&args);
             assert_private_error(output, "evidence_unavailable");
             server.join().unwrap();
         }

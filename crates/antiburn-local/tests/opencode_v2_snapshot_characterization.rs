@@ -61,7 +61,7 @@ fn snapshot() -> (tempfile::TempDir, std::path::PathBuf) {
     let connection = Connection::open(&path).unwrap();
     connection
         .execute_batch(
-            "CREATE TABLE session_v2 (
+            "BEGIN; CREATE TABLE session_v2 (
                  id TEXT PRIMARY KEY, parent_id TEXT, fork_session_id TEXT,
                  directory TEXT NOT NULL DEFAULT '/repo',
                  title TEXT, time_created INTEGER NOT NULL DEFAULT 0,
@@ -81,15 +81,24 @@ fn snapshot() -> (tempfile::TempDir, std::path::PathBuf) {
               CREATE TABLE event_sequence (
                   aggregate_id TEXT PRIMARY KEY NOT NULL, seq INTEGER NOT NULL
               );
-              INSERT INTO session_v2 (id) VALUES ('ses_fixture');",
+              INSERT INTO session_v2 (id) VALUES ('ses_fixture'); COMMIT;",
         )
         .unwrap();
     (directory, path)
 }
 
 fn insert(path: &std::path::Path, id: &str, message_type: &str, seq: i64, data: &str) {
-    Connection::open(path)
-        .unwrap()
+    insert_message(
+        &Connection::open(path).unwrap(),
+        id,
+        message_type,
+        seq,
+        data,
+    );
+}
+
+fn insert_message(writer: &Connection, id: &str, message_type: &str, seq: i64, data: &str) {
+    writer
         .execute(
             "INSERT INTO session_message (id, session_id, type, seq, data)
              VALUES (?1, 'ses_fixture', ?2, ?3, ?4)",
@@ -433,15 +442,11 @@ fn oversized_rows_are_skipped_and_report_partial_results() {
 fn visitor_streams_all_rows_before_claiming_eof() {
     let (_directory, path) = snapshot();
     let connection = Connection::open(&path).unwrap();
+    let transaction = connection.unchecked_transaction().unwrap();
     for seq in 0..257 {
-        connection
-            .execute(
-                "INSERT INTO session_message (id, session_id, type, seq, data)
-                 VALUES (?1, 'ses_fixture', 'user', ?2, '{}')",
-                params![format!("msg_{seq}"), seq],
-            )
-            .unwrap();
+        insert_message(&transaction, &format!("msg_{seq}"), "user", seq, "{}");
     }
+    transaction.commit().unwrap();
     drop(connection);
 
     let (summary, messages) = collect(&path);

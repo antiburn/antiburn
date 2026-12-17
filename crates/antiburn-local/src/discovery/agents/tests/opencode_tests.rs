@@ -1472,6 +1472,7 @@ async fn db_fork_parent_rejects_candidate_overflow_as_ambiguous() {
          );",
     )
     .unwrap();
+    let transaction = conn.unchecked_transaction().unwrap();
     for index in 0..=MAX_DB_FORK_CANDIDATES {
         conn.execute(
             "INSERT INTO session VALUES (?1, NULL, '/repo', 'Parent statement', 100)",
@@ -1479,6 +1480,7 @@ async fn db_fork_parent_rejects_candidate_overflow_as_ambiguous() {
         )
         .unwrap();
     }
+    transaction.commit().unwrap();
     drop(conn);
 
     assert_eq!(db_fork_parent(db_path, "ses_child".to_string()).await, None);
@@ -2262,9 +2264,11 @@ fn v2_wal_fingerprint_covers_older_edits_reverts_deletions_and_archive_state() {
     connection
         .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
         .unwrap();
+    let transaction = connection.unchecked_transaction().unwrap();
     for seq in 1..=10 {
         connection.execute("INSERT INTO session_message VALUES (?1, 'ses_root', 'user', ?2, 1700000000000, 1700000000000, '{}')", params![format!("msg_{seq}"), seq]).unwrap();
     }
+    transaction.commit().unwrap();
     connection
         .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
         .unwrap();
@@ -2350,9 +2354,11 @@ fn v2_cluster_limits_reject_partial_admission_and_fingerprints() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("opencode.db");
     let connection = pinned_mixed_db(&path);
+    let transaction = connection.unchecked_transaction().unwrap();
     for index in 0..MAX_V2_CLUSTER_SESSIONS {
         connection.execute("INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, version, time_created, time_updated) VALUES (?1, 'global', 'ses_root', 'child', '/repo', '2.0.32', 1, 1)", [format!("ses_extra_{index}")]).unwrap();
     }
+    transaction.commit().unwrap();
     assert!(db_session_admission_revision_connection(&connection, "ses_root").is_none());
     assert!(db_session_fingerprint_connection(&connection, "ses_root").is_none());
 }
