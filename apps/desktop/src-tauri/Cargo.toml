@@ -151,7 +151,7 @@ tracing = "0.1"
 # The reset time a Claude limit error states is a local clock and a zone
 # name. Resolving it to an instant needs a zone database, which `time`
 # does not carry.
-jiff = "0.2"
+jiff = "1.1"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 # Runtime scheduling and async process I/O. The non-default Cloud feature adds net.
 tokio = { version = "1.53.3", features = ["macros", "rt", "sync", "time", "process", "io-util"] }
@@ -163,7 +163,7 @@ getrandom = "0.4"
 # the scan watcher (`src/scan/watch.rs`). Default features: the platform
 # backend each OS needs, with no extra channel crate (`crossbeam-channel`,
 # `flume`) — the watcher forwards events over a `std::sync::mpsc` channel.
-notify = "8"
+notify = "9"
 # A cross-platform PTY for the Claude credential-refresh touch
 # (`provider_usage/live/sources/claude_touch.rs`). Nothing already in the tree
 # can allocate a PTY, and the Claude CLI refreshes its token only when it runs
@@ -256,7 +256,7 @@ winreg = "0.56"
 # Reads the Antigravity CLI credential from the current user's Credential
 # Manager. The source never writes or deletes credentials.
 # Proves that a local OpenCode process has the selected SQLite database open.
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Security_Credentials",
   "Win32_Security_Authorization",
