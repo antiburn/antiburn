@@ -120,6 +120,21 @@ function WorkspacePicker({
   const badgeName = useRef<HTMLSpanElement>(null)
   const tabTarget = useRef<HTMLElement | null>(null)
   const selected = workspaces.find((workspace) => workspace.id === value)
+  const pinnedToParentDestination = explicit && parentWorkspace?.id === value
+  const selectedOption =
+    value === null
+      ? ""
+      : !explicit && parentWorkspace?.id === value
+        ? "follow-parent"
+        : `workspace:${value}`
+  const options = workspaces.flatMap((workspace) => {
+    const followsParent = workspace.id === parentWorkspace?.id
+    const option = { workspace, followsParent }
+    // A saved override and the parent rule can point to the same workspace.
+    return followsParent && pinnedToParentDestination
+      ? [{ workspace, followsParent: false }, option]
+      : [option]
+  })
   const selectedLabel = selected
     ? `${workspaceLabel(selected)}${selected.unavailableReason ? " (access needed)" : ""}`
     : value === null
@@ -216,11 +231,13 @@ function WorkspacePicker({
               setMenuOpen(false)
             }}
           >
-            <DropdownMenu.RadioGroup value={value ?? ""}>
-              {workspaces.map((workspace) => {
+            <DropdownMenu.RadioGroup value={selectedOption}>
+              {options.map(({ workspace, followsParent }) => {
                 const workspaceName = workspaceLabel(workspace)
-                const parentName =
-                  parentWorkspace?.id === workspace.id ? parentWorkspace.folderName : undefined
+                const optionValue = followsParent
+                  ? "follow-parent"
+                  : `workspace:${workspace.id}`
+                const parentName = followsParent ? parentWorkspace?.folderName : undefined
                 const relationship =
                   parentName === undefined ? undefined : `Follows "${parentName}"`
                 const destination = workspace.unavailableReason
@@ -229,10 +246,13 @@ function WorkspacePicker({
                 const Icon = workspace.kind === "team" ? Users : User
                 const option = (
                   <DropdownMenu.RadioItem
-                    key={workspace.id}
-                    value={workspace.id}
+                    key={optionValue}
+                    value={optionValue}
                     disabled={!!workspace.unavailableReason}
-                    onSelect={() => onChange(workspace.id)}
+                    onSelect={() => {
+                      if (!pinnedToParentDestination || optionValue !== selectedOption)
+                        onChange(workspace.id)
+                    }}
                     textValue={destination}
                     className="ui-menu-item folder-sync-option"
                     aria-label={destination}
@@ -270,7 +290,7 @@ function WorkspacePicker({
                 )
                 return relationship ? (
                   <Tooltip
-                    key={workspace.id}
+                    key={optionValue}
                     label={
                       <span className="wrap-anywhere">
                         <span className="block" aria-hidden>
@@ -684,6 +704,7 @@ type Pending =
       folder: Folder
       workspaceId: string
       movingFromParentWorkspace: boolean
+      returningToParentWorkspace: boolean
       follows: boolean
     }
 type FocusRequest =
@@ -1116,10 +1137,14 @@ export function CloudFolderSyncStep({
         folder: row.folder,
         workspaceId,
         movingFromParentWorkspace,
-        follows: row.children.some(
-          (child) =>
-            child.assignment === "inherited" && !primaryByWorktree.has(child.folder.id),
-        ),
+        returningToParentWorkspace:
+          row.assignment === "explicit" && parent?.workspaceId === workspaceId,
+        follows:
+          row.workspaceId !== workspaceId &&
+          row.children.some(
+            (child) =>
+              child.assignment === "inherited" && !primaryByWorktree.has(child.folder.id),
+          ),
       })
       return
     }
@@ -1921,6 +1946,9 @@ export function CloudFolderSyncStep({
                   )}
                   {pending.movingFromParentWorkspace && (
                     <p>This folder will use a different workspace than its parent</p>
+                  )}
+                  {pending.returningToParentWorkspace && (
+                    <p>This folder will use the same workspace as its parent.</p>
                   )}
                   {pending.follows && (
                     <p>Subfolders that use this folder’s workspace will also switch.</p>

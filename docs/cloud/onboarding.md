@@ -51,7 +51,9 @@ for client work.
 3. Review the subfolders under each parent. A subfolder can use the parent's
    workspace, use a different workspace, or stay local. In the workspace menu,
    **Follows "folder name"** marks the option that moves with the parent if its
-   workspace changes.
+   workspace changes. If a subfolder has its own choice and the parent moves to
+   that workspace, the checkmark stays on the subfolder's separate choice.
+   Select the option with the **Follows** badge to use the parent's choice.
 4. During setup, select **Start syncing** to approve all your choices.
    In Settings, confirm each folder or workspace change in its dialog.
 

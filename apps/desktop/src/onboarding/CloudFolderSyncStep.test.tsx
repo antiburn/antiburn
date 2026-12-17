@@ -806,6 +806,85 @@ it.each([false, true])("restores inheritance (unreviewed level: %s)", async (nes
     ]),
   )
 })
+
+it.each([false, true])(
+  "distinguishes a matching workspace override from following the parent (switch: %s)",
+  async (followParent) => {
+    const actions = callbacks()
+    render(
+      <CloudFolderSyncStep
+        inputs={inputs}
+        actions={actions}
+        seed={{
+          roots: [{ folderId: "studio", workspaceId: "personal" }],
+          assignments: { brand: "team" },
+          reviewedIds: ["studio", "brand"],
+        }}
+      />,
+    )
+    await chooseWorkspace("Studio", "Studio Team")
+    const brandPicker = screen.getByRole("button", { name: "Workspace for Brand, Studio Team" })
+    fireEvent.keyDown(brandPicker, { key: "ArrowDown" })
+    const pinned = await screen.findByRole("menuitemradio", {
+      name: "Studio Team",
+      checked: true,
+    })
+    expect(pinned).not.toHaveAccessibleDescription()
+    const follows = screen.getByRole("menuitemradio", { name: "Studio Team", checked: false })
+    expect(follows).toHaveAccessibleDescription('Follows "Studio"')
+    fireEvent.click(followParent ? follows : pinned)
+    await waitFor(() => expect(brandPicker).toHaveFocus())
+
+    await chooseWorkspace("Studio", "Personal")
+    expect(screen.getByRole("button", { name: "Workspace for Studio, Personal" })).toBeVisible()
+    fireEvent.click(screen.getByRole("button", { name: "Start syncing" }))
+    expect(actions.startSync).toHaveBeenCalledExactlyOnceWith(
+      expect.arrayContaining([
+        {
+          folderId: "brand",
+          workspaceId: followParent ? "personal" : "team",
+          assignment: followParent ? "inherited" : "explicit",
+        },
+      ]),
+    )
+  },
+)
+
+it("confirms switching a saved override to follow the same workspace in Settings", async () => {
+  const save = vi.fn<FolderSyncEditorConfirmation["save"]>(async (draft) => ({
+    revision: "2:saved",
+    saved: { ...draft, reviewedIds: draft.reviewedIds ?? [] },
+  }))
+  render(
+    <CloudFolderSyncStep
+      settings
+      confirmation={{ revision: "1:saved", available: true, needsApprovalIds: [], save }}
+      inputs={inputs}
+      seed={{
+        roots: [{ folderId: "studio", workspaceId: "team" }],
+        assignments: { brand: "team" },
+        reviewedIds: ["studio", "brand"],
+      }}
+      actions={callbacks()}
+    />,
+  )
+  fireEvent.keyDown(screen.getByRole("button", { name: "Workspace for Brand, Studio Team" }), {
+    key: "ArrowDown",
+  })
+  const follows = await screen.findByRole("menuitemradio", {
+    name: "Studio Team",
+    checked: false,
+  })
+  fireEvent.click(follows)
+  const dialog = screen.getByRole("dialog", { name: "Change where this folder syncs?" })
+  expect(dialog).toHaveTextContent("This folder will use the same workspace as its parent.")
+  expect(within(dialog).queryByRole("checkbox")).not.toBeInTheDocument()
+  expect(save).not.toHaveBeenCalled()
+  fireEvent.click(within(dialog).getByRole("button", { name: "Change workspace" }))
+  await waitFor(() => expect(dialog).not.toBeInTheDocument())
+  expect(save.mock.calls[0]![0].assignments).not.toHaveProperty("brand")
+})
+
 it("removes the parent and all its subfolders when Remove all is confirmed", async () => {
   render(
     <CloudFolderSyncStep

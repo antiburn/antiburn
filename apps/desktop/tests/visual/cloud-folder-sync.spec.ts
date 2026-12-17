@@ -311,6 +311,30 @@ test("keeps the follows badge inline and reveals a truncated parent name", async
   await expect(page.getByRole("tooltip")).toContainText(relationship)
 })
 
+test("keeps focus on the saved choice when its workspace matches the parent", async ({
+  page,
+}) => {
+  await openFolders(page, "removal")
+  await chooseWorkspace(page, "Brand", "Personal")
+  await page.getByRole("button", { name: "Change workspace" }).click()
+  await chooseWorkspace(page, "Studio", "Personal")
+
+  const brand = workspace(page, "Brand")
+  await brand.press("ArrowDown")
+  const pinned = page.getByRole("menuitemradio", { name: "Personal", checked: true })
+  const follows = page.getByRole("menuitemradio", { name: "Personal", checked: false })
+  await expect(pinned).toBeFocused()
+  await expect(pinned).toHaveAccessibleDescription("")
+  await expect(follows).toHaveAccessibleDescription('Follows "Studio"')
+  await page.keyboard.press("ArrowDown")
+  await expect(follows).toBeFocused()
+  await page.keyboard.press("Enter")
+  await expect(brand).toBeFocused()
+
+  await chooseWorkspace(page, "Studio", "Studio Team")
+  await expect(brand).toHaveAccessibleName("Workspace for Brand, Studio Team")
+})
+
 test("fits workspace pills before truncating and keeps both actions visible in a short dialog", async ({
   page,
 }) => {
