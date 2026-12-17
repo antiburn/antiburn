@@ -137,7 +137,22 @@ async fn codex_title_home_needs_a_scope_without_previous_approvals() {
     );
     assert!(saved.codex_title_homes.is_empty());
 
+    let ids = (0..9).map(|id| format!("ses_{id}")).collect::<Vec<_>>();
+    let batch = opencode_inventory::publish(&queue, &owner, scope.clone(), 2, 0, ids.clone())
+        .await
+        .unwrap();
     save(2, &[], BTreeMap::new()).await.unwrap().unwrap();
+    assert!(
+        opencode_inventory::resume(&queue, scope.clone(), 2, 1, &batch.next.unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        opencode_inventory::publish(&queue, &owner, scope.clone(), 2, 0, ids)
+            .await
+            .is_err()
+    );
     let (policy, _) = load(&queue, &owner).await.unwrap();
     assert!(policy.approvals.is_empty());
     save(3, &["second"], title_homes.clone())
