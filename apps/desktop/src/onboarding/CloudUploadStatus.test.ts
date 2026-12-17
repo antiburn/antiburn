@@ -44,7 +44,7 @@ it("distinguishes more work to check from a verified empty upload list", () => {
 })
 
 it.each([
-  ["SourceAccess", "Check complete"],
+  ["SourceAccess", "Will check again"],
   ["UnsupportedSource", "Some session formats aren't supported for sync"],
   ["IncompleteEvidence", "Check complete"],
   ["UnknownActivity", "Check complete"],

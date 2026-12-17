@@ -201,6 +201,7 @@ async fn discovery_loop(app: &AppHandle, host: &Host, queue: &Queue) {
     let mut idle: Option<IdleDiscovery> = None;
     let mut schedule = DiscoverySchedule::default();
     loop {
+        let pending = super::status::pending(host);
         match connected_account(app).await {
             Ok(Some(account))
                 if idle.as_ref().is_some_and(|last| {
@@ -214,7 +215,7 @@ async fn discovery_loop(app: &AppHandle, host: &Host, queue: &Queue) {
                     schedule = DiscoverySchedule::default();
                 }
                 let started = Instant::now();
-                let result = scan(app, queue, &account, &mut schedule.complete).await;
+                let result = scan(app, queue, &account, &mut schedule.complete, pending).await;
                 let delay = schedule.after_pass(matches!(result, Ok(true)), Instant::now());
                 tracing::debug!(
                     event = "cloud_discovery_finished",
@@ -230,7 +231,7 @@ async fn discovery_loop(app: &AppHandle, host: &Host, queue: &Queue) {
                 });
             }
             _ => {
-                super::status::fail_pending(host, app);
+                super::status::fail_pending(host, app, pending);
                 idle = None;
             }
         }
@@ -293,6 +294,7 @@ async fn scan(
     queue: &Queue,
     account: &Access,
     complete: &mut BTreeSet<String>,
+    pending: Option<(super::status::Scope, u64)>,
 ) -> Result<bool, String> {
     let owner = account.owner.clone();
     let handle = app.clone();
@@ -325,11 +327,11 @@ async fn scan(
         })
         .await
         .map_err(|_| {
-            super::status::reset(host, app);
+            super::status::fail_pending(host, app, pending.clone());
             "Could not read saved folder choices."
         })?;
     let Some((policy, saved, request)) = admitted else {
-        super::status::fail_pending(host, app);
+        super::status::fail_pending(host, app, pending);
         return Ok(false);
     };
     if request.is_some() {
