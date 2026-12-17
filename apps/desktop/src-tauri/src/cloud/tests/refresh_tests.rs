@@ -6,6 +6,16 @@ fn refresh_saves_the_successor_before_retrying_verification() {
     for (session_failure, workspace_failure) in [
         (Some(Failure::Offline), None),
         (None, Some(Failure::OfflineBeforeSend)),
+        (Some(Failure::InvalidResponse), None),
+        (None, Some(Failure::Rejected)),
+        (None, Some(Failure::Unavailable)),
+        (
+            None,
+            Some(Failure::Temporary {
+                status: 503,
+                retry_after: None,
+            }),
+        ),
     ] {
         let mut fixture = Fixture::new();
         let vault = fixture.vault.clone();
@@ -121,6 +131,243 @@ fn explicit_retry_can_check_before_the_automatic_retry() {
     fixture.engine.retry_refresh(200, || true).unwrap();
     assert!(fixture.engine.session().is_some());
     assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn unsent_refresh_backoff_reaches_five_minutes_and_keeps_its_count_on_restart() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    fixture
+        .transport
+        .fail_before_send
+        .store(true, Ordering::Release);
+    let mut now = 200;
+    for ceiling in [1, 2, 4, 8, 16, 30, 60, 120, 240, 300, 300] {
+        assert_eq!(fixture.engine.refresh(now, || true), Err(Failure::Offline));
+        let schedule: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(fixture.directory.path().join("cloud/auth/retry.json")).unwrap(),
+        )
+        .unwrap();
+        let deadline = schedule["at"].as_i64().unwrap();
+        assert!((ceiling / 2 + 1..=ceiling).contains(&(deadline - now)));
+        fixture.restart();
+        fixture
+            .transport
+            .fail_before_send
+            .store(false, Ordering::Release);
+        assert_eq!(
+            fixture.engine.refresh(deadline - 1, || true),
+            Err(Failure::Offline)
+        );
+        assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 1);
+        fixture
+            .transport
+            .fail_before_send
+            .store(true, Ordering::Release);
+        now = deadline;
+    }
+}
+
+#[test]
+fn explicit_retry_cannot_repeat_until_verification_succeeds() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    *fixture.transport.session_failure.lock().unwrap() = Some(Failure::Offline);
+    assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+    assert_eq!(
+        fixture.engine.retry_refresh(200, || true),
+        Err(Failure::Offline)
+    );
+    *fixture.transport.session_failure.lock().unwrap() = None;
+    assert_eq!(
+        fixture.engine.retry_refresh(200, || true),
+        Err(Failure::Offline)
+    );
+    fixture.engine.refresh(202, || true).unwrap();
+    assert_eq!(fixture.transport.session_bearers.lock().unwrap().len(), 4);
+    assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn server_delay_starts_at_completion_and_survives_manual_checks_and_restart() {
+    for restart in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.sign_in();
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(200));
+        let completion = clock.clone();
+        fixture.transport = Arc::new(FakeTransport {
+            calls: AtomicU64::new(1),
+            on_session: Some(Arc::new(move || {
+                completion.store(210, Ordering::Release);
+            })),
+            session_failure: Mutex::new(Some(Failure::Temporary {
+                status: 429,
+                retry_after: Some(600),
+            })),
+            ..FakeTransport::default()
+        });
+        fixture.engine.transport = Arc::new(fixture.transport.clone());
+        fixture.engine = fixture
+            .engine
+            .with_clock(move || clock.load(Ordering::Acquire));
+        assert_eq!(fixture.engine.refresh(200, || true), Err(Failure::Offline));
+        let stored =
+            std::fs::read_to_string(fixture.directory.path().join("cloud/auth/retry.json"))
+                .unwrap();
+        assert!(!stored.contains("synthetic"));
+        *fixture.transport.session_failure.lock().unwrap() = None;
+        if restart {
+            fixture.restart();
+        }
+        for now in [199, 211, 510, 809] {
+            assert_eq!(
+                fixture.engine.retry_refresh(now, || true),
+                Err(Failure::Offline)
+            );
+            assert!(fixture.engine.session().is_none());
+        }
+        assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 2);
+        fixture.engine.refresh(810, || true).unwrap();
+        assert_eq!(
+            *fixture.transport.seen.lock().unwrap(),
+            ["synthetic-refresh-0", "synthetic-refresh-1"]
+        );
+        assert!(fixture.engine.session().is_some());
+    }
+}
+
+#[test]
+fn workspace_read_retries_one_current_401_then_waits_on_a_second_rejection() {
+    for repeated in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.transport = Arc::new(FakeTransport {
+            workspace_401_calls: if repeated { vec![2, 4] } else { vec![2] },
+            ..FakeTransport::default()
+        });
+        fixture.restart();
+        fixture.sign_in();
+        let binding = DestinationBinding {
+            account_id: session().user.id,
+            destination_id: session().workspace.id,
+        };
+        let result = fixture
+            .engine
+            .eligible_workspaces(&binding, &|| true, &|| true);
+        if repeated {
+            assert_eq!(result, Err(Failure::Offline));
+            assert_eq!(fixture.engine.refresh(100, || true), Err(Failure::Offline));
+            assert!(fixture.engine.session().is_none());
+        } else {
+            assert_eq!(result.unwrap()[0].workspace.id, binding.destination_id);
+            assert!(fixture.engine.session().is_some());
+        }
+        assert_eq!(fixture.transport.workspace_bearers.lock().unwrap().len(), 4);
+        assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 2);
+        assert!(fixture.transport.revoked.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn concurrent_rejections_of_one_bearer_rotate_once() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    let engine = Mutex::new(fixture.engine);
+    let start = Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                start.wait();
+                let mut engine = engine.lock().unwrap();
+                engine.reject_bearer(0, "synthetic-access-0");
+                engine.refresh(102, || true).unwrap();
+                assert!(engine.session().is_some());
+            });
+        }
+    });
+    assert_eq!(
+        *fixture.transport.seen.lock().unwrap(),
+        ["code", "synthetic-refresh-0"]
+    );
+}
+
+#[test]
+fn successful_team_lookup_does_not_reset_capture_rejection_backoff() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    let mut team = session().workspace;
+    team.id = "synthetic-team".into();
+    team.kind = WorkspaceKind::Team;
+    *fixture.transport.returned_workspaces.lock().unwrap() = Some(vec![session().workspace, team]);
+    let binding = DestinationBinding {
+        account_id: session().user.id,
+        destination_id: session().workspace.id,
+    };
+    fixture.engine.reject_bearer(0, "synthetic-access-0");
+    let workspaces = fixture
+        .engine
+        .eligible_workspaces(&binding, &|| true, &|| true)
+        .unwrap();
+    assert_eq!(workspaces[1].workspace.kind, WorkspaceKind::Team);
+    fixture.engine.reject_bearer(0, "synthetic-access-1");
+    assert_eq!(fixture.engine.refresh(100, || true), Err(Failure::Offline));
+    assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 2);
+    fixture.engine.refresh(102, || true).unwrap();
+    assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 3);
+}
+
+#[test]
+fn concurrent_workspace_throttles_keep_the_longer_deadline_in_either_order() {
+    for (first, late) in [(60, 600), (600, 60)] {
+        let mut fixture = Fixture::new();
+        fixture.sign_in();
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let pause = Mutex::new(Some(resume));
+        fixture.transport = Arc::new(FakeTransport {
+            calls: AtomicU64::new(1),
+            on_workspaces: Some(Arc::new(move || {
+                let receiver = pause.lock().unwrap().take();
+                if let Some(receiver) = receiver {
+                    started.send(()).unwrap();
+                    receiver
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                }
+            })),
+            workspace_failure: Mutex::new(Some(Failure::Temporary {
+                status: 429,
+                retry_after: Some(late),
+            })),
+            ..FakeTransport::default()
+        });
+        fixture.engine.transport = Arc::new(fixture.transport.clone());
+        let engine = Mutex::new(fixture.engine);
+        let binding = DestinationBinding {
+            account_id: session().user.id,
+            destination_id: session().workspace.id,
+        };
+        std::thread::scope(|scope| {
+            let read =
+                || SharedEngine::new(&engine, 0).eligible_workspaces(&binding, &|| true, &|| true);
+            let slow = scope.spawn(read);
+            waiting
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            *fixture.transport.workspace_failure.lock().unwrap() = Some(Failure::Temporary {
+                status: 503,
+                retry_after: Some(first),
+            });
+            assert_eq!(read(), Err(Failure::Offline));
+            release.send(()).unwrap();
+            assert_eq!(slow.join().unwrap(), Err(Failure::Offline));
+        });
+        *fixture.transport.workspace_failure.lock().unwrap() = None;
+        let mut engine = engine.into_inner().unwrap();
+        assert_eq!(engine.retry_refresh(699, || true), Err(Failure::Offline));
+        assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 1);
+        engine.refresh(700, || true).unwrap();
+        assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 2);
+    }
 }
 
 #[test]

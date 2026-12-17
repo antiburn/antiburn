@@ -17,6 +17,7 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     fmt,
+    hash::{BuildHasher, RandomState},
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -131,10 +132,10 @@ pub trait TransportFactory: Send + Sync + 'static {
     }
 }
 
-/// Retry scope for a failed capture API request.
+/// The queue applies this wait separately from local backoff and attempt expiry.
 #[derive(Clone, Copy)]
 pub enum RetryWait {
-    /// Defer only the current delivery.
+    /// Defer only the current delivery, including any failed storage PUT.
     Delivery(Duration),
     /// Defer requests to the same service, account, and destination.
     Destination(Duration),
@@ -1070,8 +1071,19 @@ fn stopped(stop: &watch::Receiver<bool>) -> bool {
 }
 
 fn retry_delay(failures: u32) -> Duration {
-    Duration::from_secs(2_u64.pow(failures.min(8) + 1).min(300))
+    // A fresh hash seed spreads retries even when several lanes fail together.
+    jittered_delay(failures, RandomState::new().hash_one(failures))
 }
+
+fn jittered_delay(failures: u32, sample: u64) -> Duration {
+    let ceiling_ms = (2_000_u64 << failures.min(8)).min(300_000);
+    let half = ceiling_ms / 2;
+    Duration::from_millis(half + sample % (half + 1))
+}
+
+#[cfg(test)]
+#[path = "tests/runtime_retry_tests.rs"]
+mod retry_tests;
 
 #[cfg(all(test, unix, debug_assertions))]
 #[path = "tests/idle_runtime_integration_tests.rs"]

@@ -60,7 +60,9 @@ it("checks again after losing cached Cloud access without asking the user to sig
 
   expect(screen.getByText("Reconnecting to Antiburn")).toBeVisible()
   expect(screen.getByText("Antiburn will try to restore your saved connection.")).toBeVisible()
-  expect(screen.getByText("Folder sync is unavailable.")).toBeVisible()
+  expect(
+    screen.getByText("Folder settings will return when Antiburn reconnects."),
+  ).toBeVisible()
   expect(screen.queryByText("Not signed in")).not.toBeInTheDocument()
   expect(screen.queryByRole("button", { name: "Sign in with GitHub" })).not.toBeInTheDocument()
   expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled()

@@ -952,3 +952,20 @@ mod debug_http {
         );
     }
 }
+
+#[test]
+fn retry_after_checks_the_http_date_and_rejects_invalid_delays() {
+    let now = 784_111_717;
+    for (value, delay) in [
+        (" 3600 ", Some(3600)),
+        ("Sun, 06 Nov 1994 08:49:37 GMT", Some(60)),
+        ("Sun, 06 Nov 1994 08:47:37 GMT", Some(0)),
+        ("Mon, 06 Nov 1994 08:49:37 GMT", None),
+        ("Sun, 31 Nov 1994 08:49:37 GMT", None),
+        ("+3", None),
+        ("-30", None),
+        ("9000000000000000000000", None),
+    ] {
+        assert_eq!(super::retry_after(value, now), delay, "{value}");
+    }
+}

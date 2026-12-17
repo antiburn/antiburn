@@ -174,11 +174,12 @@ lookup without the plan ID.
 After revocation, a status conflict can permit cancellation under the exact
 saved reservation and plan. A newer unverified attempt cannot supply a receipt.
 
-An HTTP 403 from the capture API saves a 60 to 300 second wait for new claims
+An HTTP 403 from the capture API saves a wait of at least 60 seconds for new claims
 at the same service, account, and destination. It does not block local spool
 release after acceptance or cancellation. Other destinations can continue.
-HTTP 429 and server errors can extend the current delivery's retry delay with
-a `Retry-After` hint bounded to 1 to 300 seconds. These waits survive a worker restart.
+Desktop varies local retry delays up to five minutes. A valid `Retry-After`
+in seconds or as an HTTP date can extend that wait. Temporary storage PUT
+failures delay the affected delivery only. These waits survive a worker restart.
 
 ### Verify receipts
 
