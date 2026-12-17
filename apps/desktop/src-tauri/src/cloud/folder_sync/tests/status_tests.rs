@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn discovery_retries_incomplete_pages_gaps_and_pending_uploads() {
+fn discovery_retries_incomplete_pages_open_gaps_and_pending_uploads() {
     let mut progress = SyncProgress {
         coverage: Default::default(),
         routing_pending: false,
@@ -12,14 +12,48 @@ fn discovery_retries_incomplete_pages_gaps_and_pending_uploads() {
     assert!(!discovery_idle(&progress));
     progress.coverage.discovering = false;
     assert!(discovery_idle(&progress));
-    progress.coverage.gaps.insert(CoverageGap::SourceAccess);
-    assert!(!discovery_idle(&progress));
-    progress.coverage.gaps.clear();
+    for gap in [
+        CoverageGap::WorkspaceAccess,
+        CoverageGap::UnknownActivity,
+        CoverageGap::StorageUnavailable,
+    ] {
+        progress.coverage.gaps.insert(gap);
+        assert!(!discovery_idle(&progress), "{gap:?} must retry each turn");
+        progress.coverage.gaps.clear();
+    }
     progress.routing_pending = true;
     assert!(!discovery_idle(&progress));
     progress.routing_pending = false;
     progress.uploads_left = 1;
     progress.sessions_left = 1;
+    assert!(!discovery_idle(&progress));
+}
+
+#[test]
+fn discovery_waits_on_gaps_that_another_pass_cannot_close() {
+    let mut progress = SyncProgress {
+        coverage: antiburn_cloud_sync::policy::Coverage {
+            discovering: false,
+            gaps: [
+                CoverageGap::SourceAccess,
+                CoverageGap::IncompleteEvidence,
+                CoverageGap::UnsupportedSource,
+            ]
+            .into(),
+        },
+        routing_pending: false,
+        sessions_left: 0,
+        uploads_left: 0,
+        bytes_left: BytesLeft::Exact(0),
+    };
+    assert!(discovery_idle(&progress));
+    progress.coverage.discovering = true;
+    assert!(!discovery_idle(&progress));
+    progress.coverage.discovering = false;
+    progress
+        .coverage
+        .gaps
+        .insert(CoverageGap::StorageUnavailable);
     assert!(!discovery_idle(&progress));
 }
 

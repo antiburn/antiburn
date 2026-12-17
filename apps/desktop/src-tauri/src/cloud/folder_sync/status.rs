@@ -328,7 +328,7 @@ pub(super) fn start(
 
 /// Finish only the request ID accepted by this pass. Read its result before
 /// the worker can start another pass. Allow discovery to wait only when
-/// all approved cursors are complete and the queue has no uploads left.
+/// the pass is finished, routing is current, and the queue has no uploads left.
 pub(super) async fn finish(
     host: &Host,
     app: &AppHandle,
@@ -365,8 +365,23 @@ pub(super) async fn finish(
     idle
 }
 
+/// Let discovery wait for a local source change or the reconcile deadline.
+/// Some gaps stay until the device changes: a store that cannot be read or is
+/// not supported, or more stores than one pass admits. A repeat pass every
+/// turn cannot close them and only repeats the full walk, so they do not keep
+/// discovery busy. The reconcile deadline still retries them.
 fn discovery_idle(progress: &SyncProgress) -> bool {
-    progress.coverage.is_complete() && !progress.routing_pending && progress.uploads_left == 0
+    !progress.coverage.discovering
+        && progress.coverage.gaps.iter().all(|gap| {
+            matches!(
+                gap,
+                CoverageGap::SourceAccess
+                    | CoverageGap::IncompleteEvidence
+                    | CoverageGap::UnsupportedSource
+            )
+        })
+        && !progress.routing_pending
+        && progress.uploads_left == 0
 }
 
 pub(super) fn reset(host: &Host, app: &AppHandle) {
