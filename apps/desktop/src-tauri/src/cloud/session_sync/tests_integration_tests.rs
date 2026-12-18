@@ -108,13 +108,7 @@ fn verified_team(generation: &str) -> TeamWorkspaces {
     )])
 }
 
-#[tokio::test]
-async fn lookup_requires_current_policy_owner_activity_and_index_binding() {
-    let (_directory, store, account) = fixture().await;
-    let session = row(&store, "claude-code", "/tmp/claude/session.jsonl", "file");
-    let read = |account: &auth::Session, teams: &TeamAccess| {
-        classify(&store.lock(), account, teams, &BTreeSet::new(), &session).unwrap()
-    };
+fn personal_lookup(store: &Store, account: &auth::Session) {
     store
         .lock()
         .execute(
@@ -130,6 +124,106 @@ async fn lookup_requires_current_policy_owner_activity_and_index_binding() {
             ],
         )
         .unwrap();
+}
+
+#[tokio::test]
+async fn lookup_rebinds_after_reindex_only_when_fresh_discovery_succeeds() {
+    let (_directory, store, account) = fixture().await;
+    let mut session = row(&store, "claude-code", "/tmp/claude/session.jsonl", "file");
+    personal_lookup(&store, &account);
+    let owner = receipt_owner(&account);
+    let old = IndexedBinding {
+        key: SessionKey::new("native", "claude-code", ID),
+        revision: session.source_revision.clone().unwrap(),
+    };
+    let save = |binding: &IndexedBinding| {
+        save_observation_binding(
+            &store.lock(),
+            &owner,
+            binding,
+            "verified-source",
+            "lookup-v1:activity",
+        )
+    };
+    assert!(save(&old).unwrap());
+    store
+        .lock()
+        .execute("UPDATE session SET incarnation = 2", [])
+        .unwrap();
+    let local = local_source(&store.lock(), "claude-code", ID)
+        .unwrap()
+        .unwrap();
+    let current = IndexedBinding {
+        key: old.key.clone(),
+        revision: local_source_revision(&local, ID),
+    };
+    session.source_revision = Some(current.revision.clone());
+    let status = || {
+        classify(
+            &store.lock(),
+            &account,
+            &TeamAccess::Unchecked,
+            &BTreeSet::new(),
+            &session,
+        )
+        .unwrap()
+        .copy
+    };
+    assert_eq!(status(), CopyStatus::Local);
+    store
+        .lock()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_binding BEFORE UPDATE ON cloud_session_observation_binding
+         BEGIN SELECT RAISE(ABORT, 'binding unavailable'); END;",
+        )
+        .unwrap();
+    assert!(save(&current).is_err());
+    assert_eq!(status(), CopyStatus::Local);
+    store
+        .lock()
+        .execute_batch("DROP TRIGGER fail_binding")
+        .unwrap();
+    assert!(save(&current).unwrap());
+    assert!(!save(&current).unwrap());
+    assert!(save(&old).is_err());
+    assert_eq!(status(), CopyStatus::Synced);
+}
+
+#[tokio::test]
+async fn lookup_keeps_the_prior_copy_visible_during_a_title_update() {
+    let (_directory, store, account) = fixture().await;
+    let session = row(&store, "claude-code", "/tmp/claude/session.jsonl", "file");
+    personal_lookup(&store, &account);
+    bind(&store, &account, &session, "lookup-v1:activity");
+    delivery(
+        &store,
+        &account,
+        "update",
+        &account.workspace.id,
+        "new-title",
+    );
+    bind(&store, &account, &session, "new-title");
+    let status = classify(
+        &store.lock(),
+        &account,
+        &TeamAccess::Unchecked,
+        &BTreeSet::from(["update".into()]),
+        &session,
+    )
+    .unwrap();
+    assert!(status.uploading);
+    assert_eq!(status.copy, CopyStatus::Synced);
+    assert_eq!(status.synced_workspaces, [SessionWorkspace::Personal]);
+}
+
+#[tokio::test]
+async fn lookup_requires_current_policy_owner_activity_and_index_binding() {
+    let (_directory, store, account) = fixture().await;
+    let session = row(&store, "claude-code", "/tmp/claude/session.jsonl", "file");
+    let read = |account: &auth::Session, teams: &TeamAccess| {
+        classify(&store.lock(), account, teams, &BTreeSet::new(), &session).unwrap()
+    };
+    personal_lookup(&store, &account);
     let personal = || read(&account, &TeamAccess::Unchecked);
     bind(&store, &account, &session, "lookup-v1:other");
     assert_eq!(personal().copy, CopyStatus::Local);
@@ -373,6 +467,10 @@ async fn retained_receipt_needs_the_same_indexed_source_snapshot_and_service() {
         .unwrap();
     row.source_revision = activity_source_revision(&new_row, new_incarnation);
     indexed.revision = row.source_revision.clone().unwrap();
+    assert!(
+        !save_observation_binding(&store.lock(), &owner, &indexed, "verified-source", "one")
+            .unwrap()
+    );
     assert!(!matches(&indexed, "one"));
     assert_ne!(
         row.source_revision,

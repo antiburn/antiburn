@@ -291,6 +291,59 @@ fn opencode_activity_uses_message_owner_and_ignores_wal_and_extras() {
 }
 
 #[test]
+fn sqlite_lookup_rejects_activity_changes_even_at_the_same_time() {
+    let limits = Limits::default();
+    for (kind, update) in [
+        (
+            CaptureSourceKind::OpenCodeSqliteV2,
+            "UPDATE session_message SET data = json_set(data, '$.text', 'edited')
+             WHERE id = 'synthetic-msg-1'",
+        ),
+        (
+            CaptureSourceKind::CursorIdeComposer,
+            "UPDATE cursorDiskKV SET value = json_set(value, '$.text', 'edited')
+             WHERE key = 'bubbleId:synthetic-ide-composer:synthetic-user'",
+        ),
+    ] {
+        let (directory, path) = materialize(kind);
+        let candidate = match kind {
+            CaptureSourceKind::OpenCodeSqliteV2 => {
+                reopen_opencode(&path, "synthetic-opencode-session", &limits)
+            }
+            CaptureSourceKind::CursorIdeComposer => {
+                reopen_cursor_ide(&path, "synthetic-ide-composer", &limits)
+            }
+            _ => unreachable!(),
+        }
+        .unwrap();
+        let project = directory.path().canonicalize().unwrap().join("project");
+        let admitted = ProjectSelection::new(vec![project])
+            .unwrap()
+            .admit(&candidate)
+            .unwrap()
+            .unwrap();
+        let (time, id) = verified(&candidate);
+        let lookup = |id: &str, time| admitted.measure_lookup_activity(&limits, None, id, time);
+        let original = lookup(&id, time).unwrap();
+        assert!(matches!(lookup(&id, time + 1), Err(Error::SourceChanged)));
+        let db = Connection::open(candidate.source_path()).unwrap();
+        assert_eq!(db.execute(update, []).unwrap(), 1);
+        let (next_time, next_id) = verified(&candidate);
+        assert_eq!(next_time, time);
+        assert_ne!(next_id, id);
+        assert!(matches!(lookup(&id, time), Err(Error::SourceChanged)));
+        let current = lookup(&next_id, next_time).unwrap();
+        assert_ne!(original.version(), current.version());
+        assert_eq!(
+            current.fingerprint(Default::default()).unwrap(),
+            admitted
+                .source_fingerprint(&limits, current.version(), Default::default())
+                .unwrap()
+        );
+    }
+}
+
+#[test]
 fn opencode_large_parent_message_proves_activity_and_remains_exportable() {
     let (directory, path) = materialize(CaptureSourceKind::OpenCodeSqliteV2);
     let project = directory.path().canonicalize().unwrap().join("project");

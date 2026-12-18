@@ -271,6 +271,7 @@ impl TransportFactory for HttpTransportFactory {
             known_attempt: None,
             latest_attempt: None,
             finalization_intent: false,
+            lookup_supported: false,
             retry_wait: None,
         })
     }
@@ -283,6 +284,7 @@ impl TransportFactory for HttpTransportFactory {
         #[derive(Deserialize)]
         struct Capabilities {
             enabled: bool,
+            lookup_version: Option<u64>,
             max_expanded_bytes: u64,
             chunk_expanded_bytes: u64,
             source_formats: Vec<String>,
@@ -302,6 +304,7 @@ impl TransportFactory for HttpTransportFactory {
         {
             return Err(TransportError::Rejected);
         }
+        transport.lookup_supported = capabilities.lookup_version == Some(1);
         Ok(capabilities.max_expanded_bytes.min(MAX_CAPTURE_BYTES))
     }
 
@@ -318,6 +321,7 @@ impl TransportFactory for HttpTransportFactory {
 /// One bounded blocking lane owns the capture's descriptors while the network
 /// future runs. It does not hold a shared mutex or database transaction.
 pub struct HttpTransport {
+    lookup_supported: bool,
     delivery: Delivery,
     resource: Url,
     authority: Arc<dyn Authority>,
@@ -458,7 +462,10 @@ impl HttpTransport {
                 .header("content-type", "application/json")
                 .body(bytes)
         };
+        // Reconciliation can run after revocation. Only an authorized reserve
+        // can send activity. The service keeps the first hint on replay.
         let request = if operation == Operation::Reserve
+            && self.lookup_supported
             && let Some(digest) = self.delivery.lookup_digest()
         {
             request.header("Antiburn-Capture-Activity-SHA256", digest)

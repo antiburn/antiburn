@@ -889,14 +889,19 @@ item repeats its `source_id` in request order and gives one `status`:
 | `ambiguous` | A native session ID alone cannot prove store continuity. Keep the stores separate. Do not infer acceptance. |
 
 Desktop can send `Antiburn-Capture-Activity-SHA256` on an authorized
-reservation. Version 1 hashes a compact JSON array with SHA-256. In order,
+reservation when capabilities include `lookup_version: 1`. A replay to
+reconcile a revoked reservation omits the header. The service keeps the
+original hint even when a replay omits it. Version 1 hashes a compact
+JSON array with SHA-256. In order,
 the values are `"lookup-v1"`, the activity ID, Unix milliseconds, title
 fingerprint or `null`, source format, native session ID, native agent ID or
 `null`, and checkout reader version. A retry cannot change the first
 reservation's hint. A hint alone never proves acceptance. A supplied source
 fingerprint must match even when the activity matches.
 
-If capabilities omit lookup, use normal capture selection. Respect
+If capabilities omit lookup or the service rejects the batch with HTTP 400,
+use normal capture selection without restoring any acceptance from that batch.
+Other batches can still use lookup after a 400. Respect
 `Retry-After` on temporary failures. Never treat a failed request as proof of
 a missing capture.
 

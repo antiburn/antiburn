@@ -115,6 +115,7 @@ impl Delivery {
 struct LookupStatus {
     needed: Vec<Workspace>,
     delivery: Option<Delivery>,
+    expired_retry: Option<i64>,
     any_restored: bool,
     all_restored: bool,
 }
@@ -142,17 +143,35 @@ impl Queue {
     }
 
     /// Build an in-memory route for source checks before lookup. An empty
-    /// capture ID prevents enqueue. This does not measure or reserve the source.
+    /// capture ID prevents enqueue. Retire the expired deadline but keep the
+    /// row until routing commits. A preview alone cannot refresh saved work.
     pub async fn lookup_delivery(
         &self,
         policy: &PolicySnapshot,
         observation: &SourceObservation,
         workspace: &Workspace,
     ) -> Result<Option<Delivery>> {
-        Ok(self
+        let status = self
             .lookup_status(policy, observation, Some(workspace.clone()))
-            .await?
-            .delivery)
+            .await?;
+        if let Some(deadline) = status.expired_retry {
+            let key = serde_json::to_string(workspace)?;
+            let source = observation.source_id.clone();
+            let revision = policy.revision;
+            let retired = self
+                .write(move |tx| {
+                    Ok::<_, PolicyError>(tx.execute(
+                        "UPDATE sync_lookup_retries SET retry_at_ms = 0
+                         WHERE workspace = ?1 AND source_id = ?2 AND revision = ?3 AND retry_at_ms = ?4",
+                        params![key, source, revision, deadline],
+                    )?)
+                })
+                .await?;
+            if retired == 0 {
+                return Ok(None);
+            }
+        }
+        Ok(status.delivery)
     }
 
     /// Skip measurement only when every current route has an exact lookup receipt.
@@ -231,14 +250,15 @@ impl Queue {
                     continue;
                 }
                 status.all_restored = false;
+                let retry = retry_at(tx, &workspace, &source, policy.revision)?;
                 if pending(tx, &workspace, &source)?
-                    || retry_at(tx, &workspace, &source, policy.revision)?
-                        .is_some_and(|at| at > now_ms())
+                    || retry.is_some_and(|at| at > now_ms())
                     || accepted(tx, &workspace, &source, time, &digest)?
                 {
                     continue;
                 }
                 if target.is_some() {
+                    status.expired_retry = retry;
                     status.delivery = Some(observations::routed_delivery(
                         &read,
                         workspace,
@@ -324,7 +344,8 @@ impl Queue {
                  ON CONFLICT (issuer, resource, account_id, source_id, destination_id)
                  DO UPDATE SET membership_generation = excluded.membership_generation,
                     activity_sha256 = excluded.activity_sha256, capture_id = excluded.capture_id,
-                    source_fingerprint = excluded.source_fingerprint, revision = excluded.revision",
+                    source_fingerprint = excluded.source_fingerprint, revision = excluded.revision,
+                    routing_stale = 0",
             )?;
             for receipt in &receipts {
                 let workspace = &receipt.workspace;
@@ -394,24 +415,14 @@ fn clear_retry(tx: &Transaction<'_>, workspace: &Workspace, source: &str) -> Res
 
 /// A policy edit cannot turn a restored or deferred observation into a new
 /// upload. Only fresh discovery can check the current destination again.
-pub(super) fn requires_refresh(
-    tx: &Transaction<'_>,
-    workspace: &Workspace,
-    source: &str,
-) -> Result<bool> {
-    let owner = &workspace.owner;
+pub(super) fn requires_refresh(tx: &Transaction<'_>, owner: &str, source: &str) -> Result<bool> {
     Ok(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sync_lookup_receipts WHERE issuer=?1 AND resource=?2
-            AND account_id=?3 AND source_id=?4 AND destination_id=?5)
-         OR EXISTS(SELECT 1 FROM sync_lookup_retries WHERE workspace=?6 AND source_id=?4)",
-        params![
-            owner.issuer,
-            owner.resource,
-            owner.account_id,
-            source,
-            workspace.id,
-            serde_json::to_string(workspace)?
-        ],
+        "SELECT EXISTS(SELECT 1 FROM sync_lookup_receipts
+            WHERE issuer = json_extract(?1, '$.issuer') AND resource = json_extract(?1, '$.resource')
+              AND account_id = json_extract(?1, '$.account_id') AND source_id = ?2)
+         OR EXISTS(SELECT 1 FROM sync_lookup_retries WHERE source_id = ?2
+            AND json_extract(workspace, '$.owner') = ?1)",
+        params![owner, source],
         |row| row.get(0),
     )?)
 }
@@ -448,9 +459,19 @@ pub(super) fn restored(
     let found: bool = tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM sync_lookup_receipts
          WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3 AND destination_id = ?4
-           AND source_id = ?5 AND membership_generation IS ?6 AND activity_sha256 = ?7 AND revision = ?8)",
-        params![owner.issuer, owner.resource, owner.account_id, workspace.id, source,
-            workspace.membership_generation, digest, revision], |row| row.get(0),
+           AND source_id = ?5 AND membership_generation IS ?6 AND activity_sha256 = ?7
+           AND revision = ?8 AND routing_stale = 0)",
+        params![
+            owner.issuer,
+            owner.resource,
+            owner.account_id,
+            workspace.id,
+            source,
+            workspace.membership_generation,
+            digest,
+            revision
+        ],
+        |row| row.get(0),
     )?;
     Ok(found && !pending(tx, workspace, source)?)
 }

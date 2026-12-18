@@ -677,7 +677,7 @@ pub(super) fn indexed_binding(
 }
 
 /// Save the exact observed source version before routing can deduplicate it.
-/// An existing version cannot be reassigned to a different local incarnation.
+/// Only a fresh lookup can replace a binding after the index row changes.
 pub(super) fn bind_observation(
     app: &AppHandle,
     owner: &PolicyOwner,
@@ -691,12 +691,12 @@ pub(super) fn bind_observation(
     ensure_cloud_setup(&controller.setup_ready, &store)?;
     let connection = store.lock();
     if controller.account_generation.load(Ordering::Acquire) != generation {
-        return Ok(());
+        return Err("The Cloud account changed.".into());
     }
-    let inserted =
+    let changed =
         save_observation_binding(&connection, owner, &binding, source_id, source_version)?;
     drop(connection);
-    if inserted {
+    if changed {
         notify(app);
     }
     Ok(())
@@ -710,6 +710,7 @@ pub(super) fn save_observation_binding(
     source_id: &str,
     source_version: &str,
 ) -> Result<bool, String> {
+    let lookup = source_version.starts_with("lookup-v1:");
     if source_version.is_empty()
         || !local_source(connection, &binding.key.agent, &binding.key.session_id)
             .map_err(|_| "Could not check the indexed source.")?
@@ -718,12 +719,19 @@ pub(super) fn save_observation_binding(
                     == binding.revision
             })
     {
+        if lookup {
+            return Err("The indexed session changed during Cloud lookup.".into());
+        }
         return Ok(false);
     }
-    let inserted = connection
+    let changed = connection
         .execute(
             "INSERT INTO cloud_session_observation_binding VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-         ON CONFLICT DO NOTHING",
+             ON CONFLICT DO UPDATE SET
+                 agent = excluded.agent, session_id = excluded.session_id,
+                 source_revision = excluded.source_revision
+             WHERE ?9 AND (agent, session_id, source_revision)
+                       <> (excluded.agent, excluded.session_id, excluded.source_revision)",
             params![
                 owner.issuer,
                 owner.resource,
@@ -732,11 +740,12 @@ pub(super) fn save_observation_binding(
                 source_version,
                 binding.key.agent,
                 binding.key.session_id,
-                binding.revision
+                binding.revision,
+                lookup
             ],
         )
         .map_err(|_| "Could not save the Cloud session binding.")?;
-    Ok(inserted != 0)
+    Ok(changed != 0)
 }
 
 /// Recover the exact pre-migration revision for accepted receipts only.

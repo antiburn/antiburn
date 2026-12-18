@@ -288,10 +288,10 @@ impl Candidate {
         };
         match &self.source {
             CandidateSource::OpenCode(source) => {
-                crate::opencode::export_in_project(source, limits, selection, emit)?;
+                crate::opencode::export_in_project(source, limits, selection, None, emit)?;
             }
             CandidateSource::Cursor(source) => {
-                source.export(limits, selection, source.pin(limits)?, emit)?
+                source.export(limits, selection, source.pin(limits)?, None, emit)?
             }
             _ => return Err(Error::UnsupportedSource),
         }

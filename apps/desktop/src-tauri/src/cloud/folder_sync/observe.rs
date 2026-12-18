@@ -166,43 +166,66 @@ pub(super) async fn observe(
         .map(Some)
 }
 
+/// Bind a verified lookup without measuring an export for other destinations.
+pub(super) async fn bind_preview(
+    app: &AppHandle,
+    account: &Access,
+    pending: &Pending,
+) -> Result<(), CoverageGap> {
+    let Some(binding) = pending.binding.clone() else {
+        return Ok(());
+    };
+    let digest = pending
+        .observation
+        .lookup_digest()
+        .ok_or(CoverageGap::IncompleteEvidence)?;
+    let handle = app.clone();
+    let owner = account.owner.clone();
+    let generation = account.generation;
+    let source_id = pending.observation.source_id.clone();
+    app.state::<Controller>()
+        .sync_work
+        .run(move || {
+            super::super::session_sync::bind_observation(
+                &handle,
+                &owner,
+                generation,
+                binding,
+                &source_id,
+                &format!("lookup-v1:{digest}"),
+            )
+        })
+        .await
+        .map_err(|_| CoverageGap::StorageUnavailable)
+}
+
+/// Keep the page pending until Sessions can use the restored receipt.
 pub(super) async fn finish(
     app: &AppHandle,
     account: &Access,
     pending: Pending,
     limits: Limits,
     restored: bool,
-) -> SourceObservation {
+) -> Result<SourceObservation, CoverageGap> {
+    if restored {
+        bind_preview(app, account, &pending).await?;
+    }
     let reads = &app.state::<Controller>().sync_work;
     let generation = account.generation;
     let binding = pending.binding.clone();
     let observation = measure(pending, limits, reads).await;
-    let lookup = if restored {
-        observation
-            .lookup_digest()
-            .map(|digest| format!("lookup-v1:{digest}"))
-    } else {
-        None
-    };
-    if let Some(binding) = binding {
-        let measured =
-            (!observation.source_version.is_empty()).then(|| observation.source_version.clone());
+    if let Some(binding) = binding
+        && !observation.source_version.is_empty()
+    {
+        let measured = observation.source_version.clone();
         let handle = app.clone();
         let owner = account.owner.clone();
         let source_id = observation.source_id.clone();
         if reads
             .run(move || {
-                for source_version in lookup.into_iter().chain(measured) {
-                    super::super::session_sync::bind_observation(
-                        &handle,
-                        &owner,
-                        generation,
-                        binding.clone(),
-                        &source_id,
-                        &source_version,
-                    )?;
-                }
-                Ok(())
+                super::super::session_sync::bind_observation(
+                    &handle, &owner, generation, binding, &source_id, &measured,
+                )
             })
             .await
             .is_err()
@@ -210,7 +233,7 @@ pub(super) async fn finish(
             tracing::warn!("Could not save the session Cloud observation");
         }
     }
-    observation
+    Ok(observation)
 }
 
 /// The editor saves the home proof and its approvals in one transaction.

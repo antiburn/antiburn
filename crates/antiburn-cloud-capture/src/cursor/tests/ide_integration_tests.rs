@@ -69,6 +69,7 @@ fn chunked_export_rejects_workspace_index_changed_during_its_snapshot() {
         &Limits::default(),
         &selection,
         Instant::now() + SOURCE_TIME,
+        None,
         |_| {
             if !changed {
                 writer
@@ -104,7 +105,7 @@ fn chunked_export_keeps_its_wal_snapshot_across_an_atomic_header_update() {
     let mut committed = false;
     let new_headers = r#"[{"bubbleId":"new-assistant","type":2}]"#;
     source
-        .export(&limits, &selection, Instant::now() + SOURCE_TIME, |bytes| {
+        .export(&limits, &selection, Instant::now() + SOURCE_TIME, None, |bytes| {
             if !committed {
                 let transaction = writer.transaction().unwrap();
                 transaction
@@ -132,10 +133,16 @@ fn chunked_export_keeps_its_wal_snapshot_across_an_atomic_header_update() {
 
     let mut next = Vec::new();
     source
-        .export(&limits, &selection, Instant::now() + SOURCE_TIME, |bytes| {
-            next.extend_from_slice(bytes);
-            Ok(())
-        })
+        .export(
+            &limits,
+            &selection,
+            Instant::now() + SOURCE_TIME,
+            None,
+            |bytes| {
+                next.extend_from_slice(bytes);
+                Ok(())
+            },
+        )
         .unwrap();
 
     let active = captured_rows(&active);

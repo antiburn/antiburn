@@ -32,6 +32,7 @@ pub struct Loopback {
 pub struct State {
     pub reserves: Vec<(ReservationRequest, Vec<u8>)>,
     pub reservation_digests: Vec<String>,
+    pub lookup_version: Option<u64>,
     pub put_order: Vec<String>,
     pub put_bytes: BTreeMap<String, u64>,
     pub fail_next_put: BTreeMap<String, (&'static str, &'static [&'static str])>,
@@ -449,6 +450,7 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
             "200 OK",
             json!({
                 "enabled": true,
+                "lookup_version": state.lookup_version,
                 "max_expanded_bytes": state.limit.unwrap_or(16 * 1024 * 1024),
                 "chunk_expanded_bytes": CHUNK_BYTES,
                 "source_formats": [

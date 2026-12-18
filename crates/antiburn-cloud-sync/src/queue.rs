@@ -682,6 +682,7 @@ impl Queue {
                          source_id TEXT NOT NULL, activity_sha256 TEXT NOT NULL,
                          capture_id TEXT NOT NULL, source_fingerprint TEXT NOT NULL,
                          revision INTEGER NOT NULL,
+                         routing_stale INTEGER NOT NULL DEFAULT 0,
                          PRIMARY KEY (issuer, resource, account_id, source_id, destination_id)
                      ) STRICT;
                      CREATE TABLE IF NOT EXISTS sync_lookup_retries (
@@ -689,6 +690,8 @@ impl Queue {
                          revision INTEGER NOT NULL, retry_at_ms INTEGER NOT NULL,
                          PRIMARY KEY (workspace, source_id)
                      ) STRICT;
+                     CREATE INDEX IF NOT EXISTS sync_lookup_retries_by_source
+                     ON sync_lookup_retries (source_id);
                      CREATE TABLE IF NOT EXISTS sync_manifest_dispatch (
                          capture_id TEXT PRIMARY KEY NOT NULL,
                          started INTEGER NOT NULL

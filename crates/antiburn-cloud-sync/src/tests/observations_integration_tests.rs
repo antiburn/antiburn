@@ -448,13 +448,128 @@ async fn deferred_lookup_survives_restart_and_only_blocks_its_destination_until_
 }
 
 #[tokio::test]
+async fn lookup_admission_retires_only_the_expired_retry_after_the_read_started() {
+    let fixture = Fixture::new().await;
+    let queue = &fixture.queue;
+    let policy = fixture
+        .save(
+            0,
+            [
+                ("one".into(), "a".into(), None),
+                ("two".into(), "b".into(), None),
+            ],
+        )
+        .await;
+    let mut read = opencode_read(&fixture, &policy, now_ms() - 100).await;
+    let routes = queue.lookup_needed(&policy, &read).await.unwrap();
+    let sources = vec![read.source_id.clone()];
+    let delay = std::time::Duration::from_secs(60);
+    for workspace in &routes {
+        queue
+            .defer_lookup(workspace, sources.clone(), policy.revision, delay)
+            .await
+            .unwrap();
+    }
+    let deadline = read.evidence.read_at_ms + 1;
+    if now_ms() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    queue
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE sync_lookup_retries SET retry_at_ms = ?1",
+                [deadline],
+            )?;
+            Ok::<_, PolicyError>(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(queue.lookup_needed(&policy, &read).await.unwrap(), routes);
+    assert!(
+        queue
+            .lookup_delivery(&policy, &read, &routes[0])
+            .await
+            .unwrap()
+            .is_some()
+    );
+    queue
+        .defer_lookup(&routes[1], sources, policy.revision, delay)
+        .await
+        .unwrap();
+    assert!(
+        queue
+            .lookup_delivery(&policy, &read, &routes[1])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    read.source_version = "measured".into();
+    assert_eq!(
+        fixture
+            .submit(policy.revision, vec![read])
+            .await
+            .new_deliveries,
+        1
+    );
+}
+
+#[tokio::test]
+async fn preview_miss_cannot_route_a_saved_observation_after_a_destination_change() {
+    let fixture = Fixture::new().await;
+    let queue = &fixture.queue;
+    let policy = fixture.save(0, [("one".into(), "a".into(), None)]).await;
+    let time = now_ms() - 10;
+    let mut read = opencode_read(&fixture, &policy, time).await;
+    let workspace = queue.lookup_needed(&policy, &read).await.unwrap().remove(0);
+    queue
+        .defer_lookup(
+            &workspace,
+            vec![read.source_id.clone()],
+            policy.revision,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    read.source_version = "measured".into();
+    assert_eq!(
+        fixture
+            .submit(policy.revision, vec![read])
+            .await
+            .new_deliveries,
+        0
+    );
+    queue
+        .write(|tx| {
+            tx.execute("UPDATE sync_lookup_retries SET retry_at_ms = 1", [])?;
+            Ok::<_, PolicyError>(())
+        })
+        .await
+        .unwrap();
+    let preview = opencode_read(&fixture, &policy, time).await;
+    assert!(
+        queue
+            .lookup_delivery(&policy, &preview, &workspace)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    queue.abandon_observation(preview.fence).await.unwrap();
+    fixture
+        .save(policy.revision, [("one".into(), "b".into(), None)])
+        .await;
+    while queue.reevaluate_saved_page().await.unwrap() {}
+    assert_eq!(fixture.delivery_totals().await.0, 0);
+}
+
+#[tokio::test]
 async fn editing_approvals_cannot_replay_a_measured_partial_lookup() {
     let fixture = Fixture::new().await;
     let first = ("one".into(), "a".into(), None);
     let second = ("two".into(), "b".into(), None);
-    let policy = fixture.save(0, [first.clone(), second.clone()]).await;
+    let policy = fixture.save(0, [first.clone(), second]).await;
     let queue = &fixture.queue;
-    let mut read = opencode_read(&fixture, &policy, now_ms() - 10).await;
+    let time = now_ms() - 10;
+    let mut read = opencode_read(&fixture, &policy, time).await;
     let routes = queue.lookup_needed(&policy, &read).await.unwrap();
     queue
         .restore_acceptances(
@@ -480,14 +595,22 @@ async fn editing_approvals_cannot_replay_a_measured_partial_lookup() {
             .new_deliveries,
         0
     );
-    fixture
-        .save(
-            policy.revision,
-            [first, second, ("other".into(), "c".into(), None)],
-        )
+    let next = fixture
+        .save(policy.revision, [first, ("two".into(), "c".into(), None)])
         .await;
     while queue.reevaluate_saved_page().await.unwrap() {}
     assert_eq!(fixture.delivery_totals().await.0, 0);
+    let mut fresh = opencode_read(&fixture, &next, time).await;
+    let routes = queue.lookup_needed(&next, &fresh).await.unwrap();
+    assert!(routes.iter().any(|workspace| workspace.id == "c"));
+    fresh.source_version = "measured".into();
+    assert_eq!(
+        fixture
+            .submit(next.revision, vec![fresh])
+            .await
+            .new_deliveries,
+        2
+    );
 }
 
 #[tokio::test]
@@ -624,6 +747,14 @@ async fn lookup_survives_restart_but_cannot_cover_new_activity_or_a_new_approval
     );
     assert!(read.verified_no_work && read.source_version.is_empty());
     fixture.submit(policy.revision, vec![read]).await;
+    fixture
+        .queue
+        .write(|tx| {
+            tx.execute_batch("ALTER TABLE sync_lookup_receipts DROP COLUMN routing_stale;")?;
+            Ok::<_, PolicyError>(())
+        })
+        .await
+        .unwrap();
     fixture.queue = Queue::open(fixture.temp.path().join("cloud.sqlite"))
         .await
         .unwrap();
@@ -738,7 +869,7 @@ async fn lookup_checks_membership_pause_and_the_exact_title() {
         .await
         .unwrap();
     queue
-        .restore_acceptances(policy.revision, vec![receipt])
+        .restore_acceptances(policy.revision, vec![receipt.clone()])
         .await
         .unwrap();
     let mut verified = read.clone();
@@ -766,17 +897,28 @@ async fn lookup_checks_membership_pause_and_the_exact_title() {
                 })?;
             let delivery: Delivery = serde_json::from_slice(&selection)?;
             assert_eq!(delivery.lookup_digest(), expected);
+            let saved: (String, String) = tx.query_row(
+                "SELECT activity_sha256, capture_id FROM sync_lookup_receipts",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
             assert_eq!(
-                tx.query_row("SELECT count(*) FROM sync_lookup_receipts", [], |row| row
-                    .get::<_, i64>(
-                    0
-                ))?,
-                0
+                saved,
+                (verified.lookup_digest().unwrap(), "remote-dest".into())
             );
             Ok::<_, PolicyError>(())
         })
         .await
         .unwrap();
+    accept_opencode(&fixture).await;
+    other.locator.native_agent_id = None;
+    other.title_fingerprint = Some("b".repeat(64));
+    assert!(!queue.verify_lookup(&policy, &mut other).await.unwrap());
+    queue
+        .restore_acceptances(policy.revision, vec![receipt])
+        .await
+        .unwrap();
+    assert!(queue.verify_lookup(&policy, &mut other).await.unwrap());
 }
 
 #[tokio::test]

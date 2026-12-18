@@ -474,6 +474,7 @@ impl IdeSource {
         limits: &Limits,
         selection: &ProjectSelection,
         deadline: Instant,
+        expected: Option<&crate::activity::ActivityEvidence>,
         emit: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         let workspace = self.workspace.database.connect(deadline)?;
@@ -491,7 +492,20 @@ impl IdeSource {
         if !identity.has_inline_headers_only && !identity.has_chunked_headers {
             return Err(Error::UnsupportedSource);
         }
-        let (rows, _) = self.conversation_rows(&global, locator, row, limits, deadline)?;
+        let (rows, bubbles_start) =
+            self.conversation_rows(&global, locator, row, limits, deadline)?;
+        if let Some(expected) = expected
+            && self.snapshot_activity(
+                &global,
+                locator,
+                row,
+                &rows[bubbles_start..],
+                limits,
+                deadline,
+            )? != *expected
+        {
+            return Err(Error::SourceChanged);
+        }
         let mut writer = SqliteNativeWriter::new(&global, emit, limits.source_bytes, deadline)?;
         writer.begin_table("cursorDiskKV", &["key"], &[])?;
         for row in rows {

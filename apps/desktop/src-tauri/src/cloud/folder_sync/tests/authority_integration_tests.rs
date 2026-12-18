@@ -2,6 +2,41 @@ use super::*;
 use antiburn_cloud_sync::policy::route_paths_equal;
 
 #[test]
+fn changed_origin_requires_an_independent_current_cwd_grant() {
+    use antiburn_cloud_sync::policy::RepositoryId;
+
+    let rules = [
+        ApprovalRule::OwnedCwd("folder".into()),
+        ApprovalRule::Origin(RepositoryId("github.com/example/project".into())),
+    ];
+    assert!(lookup_route_allowed(&rules, true, &[]));
+    assert!(!lookup_route_allowed(&rules, false, &[]));
+    assert!(!lookup_route_allowed(&rules[1..], true, &[]));
+}
+
+#[test]
+fn surviving_lookup_origin_must_match_a_selected_grant() {
+    use antiburn_cloud_sync::policy::{FolderProof, RepositoryId};
+
+    let proof = LiveOriginProof {
+        cwd: "project/src".into(),
+        checkout: FolderProof {
+            path: "project".into(),
+            directory_id: "checkout".into(),
+            checkout_root: true,
+        },
+        repository: RepositoryId("github.com/example/project".into()),
+    };
+    let rules = [
+        ApprovalRule::Origin(RepositoryId("github.com/example/other".into())),
+        ApprovalRule::Origin(proof.repository.clone()),
+    ];
+    let origins = [proof];
+    assert!(lookup_route_allowed(&rules, false, &origins));
+    assert!(!lookup_route_allowed(&rules[..1], true, &origins));
+}
+
+#[test]
 fn only_owned_cwds_can_supply_checkout_metadata() {
     use antiburn_cloud_capture::{Limits, ProjectSelection, discover_claude};
     use std::{cell::Cell, fs};

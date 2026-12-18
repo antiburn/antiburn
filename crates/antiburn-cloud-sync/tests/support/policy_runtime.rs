@@ -1517,6 +1517,7 @@ async fn paused_account_yields_both_lanes_and_resumes_the_same_deliveries() {
 async fn revoked_lost_reservation_replays_without_an_activity_header() {
     let tree = Tree::new();
     let server = Loopback::start().await;
+    server.state.lock().unwrap().lookup_version = Some(1);
     server.state.lock().unwrap().lose_first_reservation = true;
     let queue = Queue::open(tree.db_path()).await.unwrap();
     let owner = policy_owner(&server);

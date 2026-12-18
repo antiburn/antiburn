@@ -12,7 +12,7 @@ use crate::cloud::{
 use crate::store::{Store, cloud_capture::SourceKind};
 use antiburn_cloud_capture::Limits;
 use antiburn_cloud_sync::{
-    policy::{CoverageGap, PolicySnapshot, Workspace},
+    policy::{CoverageGap, ObservationFence, PolicySnapshot, Workspace},
     queue::{Delivery, LookupAcceptance, Queue, SourceObservation},
 };
 use std::{
@@ -39,7 +39,8 @@ impl Delays {
         if let Ok(mut deadlines) = self.0.lock()
             && let Some(at) = Instant::now().checked_add(delay.unwrap_or(Duration::from_secs(30)))
         {
-            deadlines.insert(workspace.clone(), at);
+            let deadline = deadlines.entry(workspace.clone()).or_insert(at);
+            *deadline = (*deadline).max(at);
         }
     }
 }
@@ -114,6 +115,9 @@ impl Page<'_> {
             })
             .await
             .map_err(|_| CoverageGap::WorkspaceAccess)?;
+        if let Err(Failure::Retry { retry_after }) = &result {
+            delays.defer(workspace, *retry_after);
+        }
         if !rejected.is_empty() {
             self.queue
                 .defer_lookup(workspace, rejected, revision, Duration::from_secs(30))
@@ -126,10 +130,9 @@ impl Page<'_> {
                 .zip(rows.unwrap_or_default())
                 .map(|((item, delivery), row)| (item, row, delivery))
                 .collect()),
-            Err(Failure::Retry { retry_after }) => {
-                delays.defer(workspace, retry_after);
-                Err(CoverageGap::WorkspaceAccess)
-            }
+            // One unsupported item can reject a whole batch. Keep normal
+            // capture selection available without crediting any lookup.
+            Err(Failure::InvalidBatch) => Ok(Vec::new()),
             Err(_) => Err(CoverageGap::WorkspaceAccess),
         }
     }
@@ -152,28 +155,7 @@ impl Page<'_> {
             }
         }
         for (workspace, items) in batches {
-            let sources = items.iter().map(|item| item.source_id.clone()).collect();
-            match self.destination(&workspace, items, pending).await {
-                Err(CoverageGap::WorkspaceAccess) => {
-                    let delay = self
-                        .app
-                        .state::<Controller>()
-                        .folder_sync
-                        .lookup_delays
-                        .0
-                        .lock()
-                        .map_err(|_| CoverageGap::StorageUnavailable)?
-                        .get(&workspace)
-                        .map_or(Duration::from_secs(30), |at| {
-                            at.saturating_duration_since(Instant::now())
-                        });
-                    self.queue
-                        .defer_lookup(&workspace, sources, self.policy.revision, delay)
-                        .await
-                        .map_err(|_| CoverageGap::StorageUnavailable)?;
-                }
-                result => result?,
-            }
+            self.destination(&workspace, items, pending).await?;
         }
         Ok(())
     }
@@ -200,7 +182,36 @@ impl Page<'_> {
                     selections.push((item, delivery));
                 }
             }
-            let results = self.request(workspace, selections).await?;
+            if selections.is_empty() {
+                break;
+            }
+            // Only this pass can fail. Earlier misses are ready for capture.
+            let sources = selections
+                .iter()
+                .map(|(item, _)| item.source_id.clone())
+                .collect();
+            let results = match self.request(workspace, selections).await {
+                Err(CoverageGap::WorkspaceAccess) => {
+                    let delay = self
+                        .app
+                        .state::<Controller>()
+                        .folder_sync
+                        .lookup_delays
+                        .0
+                        .lock()
+                        .map_err(|_| CoverageGap::StorageUnavailable)?
+                        .get(workspace)
+                        .map_or(Duration::from_secs(30), |at| {
+                            at.saturating_duration_since(Instant::now())
+                        });
+                    return self
+                        .queue
+                        .defer_lookup(workspace, sources, self.policy.revision, delay)
+                        .await
+                        .map_err(|_| CoverageGap::StorageUnavailable);
+                }
+                result => result?,
+            };
             let mut receipts = Vec::new();
             let mut verify = Vec::new();
             for (mut request, row, delivery) in results {
@@ -235,6 +246,7 @@ impl Page<'_> {
                     .restore_acceptances(self.policy.revision, receipts)
                     .await
                     .map_err(|_| CoverageGap::StorageUnavailable)?;
+                crate::cloud::session_sync::notify(self.app);
             }
             if verify.is_empty() {
                 break;
@@ -300,7 +312,17 @@ impl Page<'_> {
                     }
                     let measurement = match measured {
                         Some(saved) => saved,
-                        None => admitted.measure_lookup(&limits, version).ok()?,
+                        None => {
+                            let activity = read.evidence.activity.as_ref()?;
+                            admitted
+                                .measure_lookup_activity(
+                                    &limits,
+                                    version,
+                                    &activity.id,
+                                    activity.unix_millis,
+                                )
+                                .ok()?
+                        }
                     };
                     let fingerprint = measurement.fingerprint(metadata.sections).ok()?;
                     Some((measurement, fingerprint))
@@ -370,24 +392,38 @@ pub(super) async fn preview(
         policy,
         limits: &limits,
     };
-    let result = page.restore(&mut pending).await;
-    for mut source in pending {
-        let fence = if result.is_ok()
-            && queue
-                .verify_lookup(policy, &mut source.observation)
+    let result = async {
+        page.restore(&mut pending).await?;
+        for source in &pending {
+            if queue
+                .has_lookup(policy, &source.observation)
                 .await
-                .unwrap_or(false)
-        {
-            observe::finish(app, account, source, limits.clone(), true)
-                .await
-                .fence
-        } else {
-            source.observation.fence
-        };
-        queue
-            .abandon_observation(fence)
-            .await
-            .map_err(|_| CoverageGap::StorageUnavailable)?;
+                .map_err(|_| CoverageGap::StorageUnavailable)?
+            {
+                observe::bind_preview(app, account, source).await?;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    release_fences(
+        queue,
+        pending.into_iter().map(|source| source.observation.fence),
+    )
+    .await?;
+    result
+}
+
+/// A failed release must not prevent the next source from being scanned again.
+async fn release_fences(
+    queue: &Queue,
+    fences: impl Iterator<Item = ObservationFence>,
+) -> Result<(), CoverageGap> {
+    let mut result = Ok(());
+    for fence in fences {
+        if queue.abandon_observation(fence).await.is_err() {
+            result = Err(CoverageGap::StorageUnavailable);
+        }
     }
     result
 }
@@ -408,10 +444,14 @@ pub(super) async fn finish_page(
         policy,
         limits,
     };
+    let fences: Vec<_> = pending
+        .iter()
+        .map(|source| source.observation.fence.clone())
+        .collect();
     let result = async {
         page.restore(&mut pending).await?;
-        let mut restored = Vec::new();
-        for source in &mut pending {
+        let mut observations = Vec::new();
+        for mut source in pending {
             let bound = !source.observation.verified_no_work
                 && queue
                     .has_lookup(policy, &source.observation)
@@ -423,26 +463,17 @@ pub(super) async fn finish_page(
                     .await
                     .map_err(|_| CoverageGap::StorageUnavailable)?;
             }
-            restored.push(bound);
+            observations.push(observe::finish(app, account, source, limits.clone(), bound).await?);
         }
-        Ok(restored)
+        Ok(observations)
     }
     .await;
-    let restored = match result {
-        Ok(rows) => rows,
-        Err(error) => {
-            for source in pending {
-                queue
-                    .abandon_observation(source.observation.fence)
-                    .await
-                    .map_err(|_| CoverageGap::StorageUnavailable)?;
-            }
-            return Err(error);
-        }
-    };
-    let mut observations = Vec::new();
-    for (source, accepted) in pending.into_iter().zip(restored) {
-        observations.push(observe::finish(app, account, source, limits.clone(), accepted).await);
+    if result.is_err() {
+        release_fences(queue, fences.into_iter()).await?;
     }
-    Ok(observations)
+    result
 }
+
+#[cfg(test)]
+#[path = "tests/reconcile_integration_tests.rs"]
+mod tests;

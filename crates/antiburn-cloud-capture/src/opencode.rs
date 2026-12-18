@@ -317,6 +317,7 @@ pub(crate) fn export_in_project<F>(
     source: &OpenCodeSource,
     limits: &Limits,
     selection: &crate::ProjectSelection,
+    expected: Option<&crate::activity::ActivityEvidence>,
     emit: F,
 ) -> Result<OpenCodeExport>
 where
@@ -328,6 +329,7 @@ where
         emit,
         Instant::now() + EXPORT_TIME,
         Some(selection),
+        expected,
     )
 }
 
@@ -340,7 +342,7 @@ fn export_before<F>(
 where
     F: FnMut(&[u8]) -> Result<()>,
 {
-    export_snapshot(source, limits, emit, deadline, None)
+    export_snapshot(source, limits, emit, deadline, None, None)
 }
 
 fn export_snapshot<F>(
@@ -349,6 +351,7 @@ fn export_snapshot<F>(
     emit: F,
     deadline: Instant,
     project_selection: Option<&crate::ProjectSelection>,
+    expected: Option<&crate::activity::ActivityEvidence>,
 ) -> Result<OpenCodeExport>
 where
     F: FnMut(&[u8]) -> Result<()>,
@@ -359,6 +362,11 @@ where
     let schema = selection::Schema::read(&connection, limits, deadline)?;
     if let Some(selection) = project_selection
         && !selection.matches(&schema.project_evidence(&connection, &source.session_id)?)?
+    {
+        return Err(Error::SourceChanged);
+    }
+    if let Some(expected) = expected
+        && source.snapshot_activity(&connection, &schema, limits, deadline)? != *expected
     {
         return Err(Error::SourceChanged);
     }

@@ -112,11 +112,14 @@ impl CursorSource {
         limits: &Limits,
         selection: &ProjectSelection,
         pin: Option<CursorPin>,
+        expected: Option<&crate::activity::ActivityEvidence>,
         emit: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         let deadline = Instant::now() + SOURCE_TIME;
         match (&self.0, pin) {
-            (CursorProvider::Ide(source), None) => source.export(limits, selection, deadline, emit),
+            (CursorProvider::Ide(source), None) => {
+                source.export(limits, selection, deadline, expected, emit)
+            }
             (CursorProvider::Cli(source), Some(CursorPin(pin))) => {
                 source.export(limits, selection, deadline, pin, emit)
             }

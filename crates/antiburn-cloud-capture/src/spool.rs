@@ -535,7 +535,7 @@ impl Spool {
             )?,
             #[cfg(any(unix, windows))]
             PreparedSource::OpenCode(source) => capture_opencode(
-                Some((self, &directory)),
+                ExportTarget::Save(self, &directory),
                 limits,
                 candidate,
                 source,
@@ -548,7 +548,7 @@ impl Spool {
                 selection,
                 pin,
             } => capture_cursor(
-                Some((self, &directory)),
+                ExportTarget::Save(self, &directory),
                 limits,
                 source,
                 selection,
@@ -1546,6 +1546,32 @@ impl Candidate {
         limits: &Limits,
         version: Option<&str>,
     ) -> Result<LookupMeasurement> {
+        self.measure_streams(limits, version, None)
+    }
+
+    /// Measure a lookup retry against the activity from discovery. SQLite
+    /// checks both values in the export snapshot. Files require the generation
+    /// pinned at discovery. A changed source requires a new observation.
+    pub fn measure_lookup_activity(
+        &self,
+        limits: &Limits,
+        version: Option<&str>,
+        fingerprint: &str,
+        latest_unix_millis: i64,
+    ) -> Result<LookupMeasurement> {
+        let expected = activity::ActivityEvidence::Verified {
+            fingerprint: fingerprint.to_owned(),
+            latest_unix_millis,
+        };
+        self.measure_streams(limits, version, Some(&expected))
+    }
+
+    fn measure_streams(
+        &self,
+        limits: &Limits,
+        version: Option<&str>,
+        expected: Option<&activity::ActivityEvidence>,
+    ) -> Result<LookupMeasurement> {
         let sections = MetadataSections::default();
         limits.validate()?;
         let selection = self.project_selection.as_ref();
@@ -1576,9 +1602,14 @@ impl Candidate {
                 capture_header_file(None, self, file, pinned, sections, limits.capture_bytes)?
             }
             #[cfg(any(unix, windows))]
-            CandidateSource::OpenCode(source) => {
-                capture_opencode(None, limits, self, source, limits.source_bytes, sections)?
-            }
+            CandidateSource::OpenCode(source) => capture_opencode(
+                ExportTarget::Lookup(expected),
+                limits,
+                self,
+                source,
+                limits.source_bytes,
+                sections,
+            )?,
             #[cfg(any(unix, windows))]
             CandidateSource::Cursor(source) => {
                 let pin = source.pin(limits)?;
@@ -1586,7 +1617,7 @@ impl Candidate {
                     verify_file_generation(version, std::slice::from_ref(pin.generation()))?;
                 }
                 capture_cursor(
-                    None,
+                    ExportTarget::Lookup(expected),
                     limits,
                     source,
                     selection.ok_or(Error::InvalidSource)?,
@@ -1753,9 +1784,32 @@ fn capture_header_file(
 }
 
 #[cfg(any(unix, windows))]
+enum ExportTarget<'a> {
+    Save(&'a Spool, &'a Directory),
+    Lookup(Option<&'a activity::ActivityEvidence>),
+}
+
+#[cfg(any(unix, windows))]
+impl ExportTarget<'_> {
+    fn directory(&self) -> Option<&Directory> {
+        match self {
+            Self::Save(_, directory) => Some(directory),
+            Self::Lookup(_) => None,
+        }
+    }
+
+    fn expected_activity(&self) -> Option<&activity::ActivityEvidence> {
+        match self {
+            Self::Save(..) => None,
+            Self::Lookup(expected) => *expected,
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
 /// Freeze one SQLite snapshot within the source and compressed-spool budgets.
 fn capture_opencode(
-    target: Option<(&Spool, &Directory)>,
+    target: ExportTarget<'_>,
     limits: &Limits,
     candidate: &Candidate,
     source: &crate::opencode::OpenCodeSource,
@@ -1763,14 +1817,20 @@ fn capture_opencode(
     sections: MetadataSections,
 ) -> Result<(Vec<CapturedStream>, CaptureMetadata)> {
     let (id, role, schema) = stream_spec(CaptureSourceKind::OpenCodeSqliteV2, 0, 2);
-    let mut stream = ChunkStream::for_export(target.map(|(_, dir)| dir), id, maximum_bytes);
+    let mut stream = ChunkStream::for_export(target.directory(), id, maximum_bytes);
     let emit = |bytes: &[u8]| stream.write(bytes);
     let exported = match &candidate.project_selection {
-        Some(selection) => crate::opencode::export_in_project(source, limits, selection, emit),
+        Some(selection) => crate::opencode::export_in_project(
+            source,
+            limits,
+            selection,
+            target.expected_activity(),
+            emit,
+        ),
         None => crate::opencode::export(source, limits, emit),
     };
     if matches!(exported, Err(Error::Limit)) {
-        if let Some((spool, _)) = target {
+        if let ExportTarget::Save(spool, _) = &target {
             stream.discard(|| spool.check_lock())?;
         }
         return Err(Error::Limit);
@@ -1821,7 +1881,7 @@ fn capture_opencode(
 #[cfg(any(unix, windows))]
 /// Measure the selected Cursor stream or save it after reservation.
 fn capture_cursor(
-    target: Option<(&Spool, &Directory)>,
+    target: ExportTarget<'_>,
     limits: &Limits,
     source: &crate::cursor::CursorSource,
     selection: &ProjectSelection,
@@ -1830,11 +1890,17 @@ fn capture_cursor(
     sections: MetadataSections,
 ) -> Result<(Vec<CapturedStream>, CaptureMetadata)> {
     let (id, role, schema) = stream_spec(source.kind(), 0, 2);
-    let mut stream = ChunkStream::for_export(target.map(|(_, dir)| dir), id, maximum_bytes);
+    let mut stream = ChunkStream::for_export(target.directory(), id, maximum_bytes);
     let sqlite = pin.is_none();
-    let exported = source.export(limits, selection, pin, |bytes| stream.write(bytes));
+    let exported = source.export(
+        limits,
+        selection,
+        pin,
+        target.expected_activity(),
+        |bytes| stream.write(bytes),
+    );
     if sqlite && matches!(exported, Err(Error::Limit)) {
-        if let Some((spool, _)) = target {
+        if let ExportTarget::Save(spool, _) = &target {
             stream.discard(|| spool.check_lock())?;
         }
         return Err(Error::Limit);

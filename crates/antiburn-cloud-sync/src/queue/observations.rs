@@ -262,6 +262,18 @@ pub(super) fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     if !reevaluation_routing {
         tx.execute_batch("ALTER TABLE sync_policy_reevaluation ADD COLUMN routing TEXT;")?;
     }
+    let has_routing_stale: bool = tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM pragma_table_info('sync_lookup_receipts') WHERE name = 'routing_stale'
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_routing_stale {
+        tx.execute_batch(
+            "ALTER TABLE sync_lookup_receipts ADD COLUMN routing_stale INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     let legacy_routes: bool = tx.query_row(
         "SELECT EXISTS (
              SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sync_pending_routes'
@@ -952,15 +964,15 @@ fn stage_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<()>> {
             ],
         )?;
         if changed == 1 {
-            // A title can return to its old value. Do not reuse a lookup
-            // from before the intervening change.
+            // Sessions still needs the accepted copy. Routing must check again
+            // even if the title returns to its earlier value.
             if read
                 .title
                 .as_ref()
                 .is_some_and(|title| title.available && title.sequence == sequence)
             {
                 tx.execute(
-                    "DELETE FROM sync_lookup_receipts
+                    "UPDATE sync_lookup_receipts SET routing_stale = 1
                      WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3 AND source_id = ?4
                        AND activity_sha256 IS NOT ?5",
                     params![
@@ -1319,17 +1331,20 @@ fn route_observation(
     position: &mut RoutingPosition,
     remaining: &mut usize,
 ) -> Result<RoutingTurn> {
+    let current_policy = read.policy_revision == Some(policy.revision);
     let (new_deliveries, gap) = match resolve(policy, &read.evidence) {
         Routing::Matched(destinations)
             if !destinations.is_empty()
-                && read.source_version.is_empty()
-                && !(read.verified_no_work && read.policy_revision == Some(policy.revision)) =>
+                && ((read.source_version.is_empty()
+                    && !(read.verified_no_work && current_policy))
+                    || (!current_policy
+                        && super::lookup::requires_refresh(tx, owner, &read.source_id)?)) =>
         {
             (0, Some(CoverageGap::IncompleteEvidence))
         }
         Routing::Matched(destinations) => {
             let workspace_count = destinations.len();
-            let lookup = if read.policy_revision == Some(policy.revision) {
+            let lookup = if current_policy {
                 read.lookup_digest()
             } else {
                 None
@@ -1356,12 +1371,6 @@ fn route_observation(
                 if !destination_ids.insert(workspace.id.clone()) {
                     invalid = true;
                     break;
-                }
-                if read.policy_revision != Some(policy.revision)
-                    && super::lookup::requires_refresh(tx, &workspace, &read.source_id)?
-                {
-                    position.incomplete = true;
-                    continue;
                 }
                 if let Some(digest) = &lookup
                     && super::lookup::restored(

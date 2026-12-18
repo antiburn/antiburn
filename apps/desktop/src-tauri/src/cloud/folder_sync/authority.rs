@@ -12,7 +12,7 @@ use super::source_scan::{matches_open_store, matching_store};
 use crate::store::{Store, read_repository_policy_generation};
 use antiburn_cloud_capture::{Candidate, CaptureSourceKind, TransportError};
 use antiburn_cloud_sync::{
-    policy::{PolicyOwner, PolicyStore, route_path_is_under},
+    policy::{ApprovalRule, PolicyOwner, PolicyStore, route_path_is_under},
     queue::{Delivery, LiveOriginProof, Queue, Service},
     runtime::CaptureObservations,
     transport::{Authority, Operation, RequestAuthorization, RequestFence},
@@ -397,7 +397,6 @@ fn approved_checkout<'a>(
     cwd: &Path,
 ) -> Result<(&'a Path, SourceProofs), CheckoutError> {
     use CheckoutError::{Absent, Retry};
-    use antiburn_cloud_sync::policy::ApprovalRule;
 
     let root = delivery
         .folder_proofs
@@ -441,6 +440,14 @@ fn approved_checkout<'a>(
 }
 
 fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, TransportError> {
+    Ok(!selected_rules(app, delivery)?.is_empty())
+}
+
+/// Keep only active grants that the queue selected for this exact destination.
+fn selected_rules(
+    app: &AppHandle,
+    delivery: &Delivery,
+) -> Result<Vec<ApprovalRule>, TransportError> {
     let owner = owner(delivery);
     let store = app.state::<crate::store::Store>();
     let mut connection = store.lock();
@@ -450,7 +457,7 @@ fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, Transpor
     if antiburn_cloud_sync::queue::Queue::paused_in(&transaction, &owner)
         .map_err(|_| TransportError::Offline)?
     {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let policy = PolicyStore::load(&transaction, &owner).map_err(|_| TransportError::Offline)?;
     let saved = super::read_saved(&transaction, &owner).map_err(|_| TransportError::Offline)?;
@@ -459,15 +466,20 @@ fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, Transpor
         .iter()
         .any(|proof| super::selection::choice_at(&saved, &policy, &proof.path).is_err())
     {
-        return Ok(false);
+        return Ok(Vec::new());
     }
-    Ok(policy.approvals.iter().any(|approval| {
-        delivery.approval_ids.contains(&approval.id)
-            && approval.workspace.owner == owner
-            && approval.workspace.id == delivery.identity.destination_id
-            && approval.workspace.membership_generation == delivery.membership_generation
-            && approval.source_scope == delivery.locator.source_scope_id
-    }))
+    Ok(policy
+        .approvals
+        .into_iter()
+        .filter(|approval| {
+            delivery.approval_ids.contains(&approval.id)
+                && approval.workspace.owner == owner
+                && approval.workspace.id == delivery.identity.destination_id
+                && approval.workspace.membership_generation == delivery.membership_generation
+                && approval.source_scope == delivery.locator.source_scope_id
+        })
+        .map(|approval| approval.rule)
+        .collect())
 }
 
 struct SourceProofs {
@@ -480,16 +492,15 @@ struct SourceProofs {
 /// Recheck an unqueued lookup selection against the same local permissions
 /// as an upload. The caller checks the policy revisions again at dispatch.
 pub(super) fn lookup_generation(app: &AppHandle, delivery: &Delivery) -> Option<u64> {
-    if !upload_allowed(app, delivery).ok()? {
+    let rules = selected_rules(app, delivery).ok()?;
+    if rules.is_empty() {
         return None;
     }
     let proofs = current_source(app, delivery).ok()??;
     if !delivery.live_origins.is_empty() {
-        let mut route = delivery.clone();
-        route.live_origins = proofs.live_origins;
-        if route.live_origins.is_empty()
-            || !tauri::async_runtime::block_on(verify_delivery_live_origins(&route))
-        {
+        let origins =
+            tauri::async_runtime::block_on(verified_origins(delivery, proofs.live_origins));
+        if !lookup_route_allowed(&rules, proofs.cwd, &origins) {
             return None;
         }
     } else if !proofs.cwd {
@@ -498,20 +509,41 @@ pub(super) fn lookup_generation(app: &AppHandle, delivery: &Delivery) -> Option<
     Some(proofs.local_generation)
 }
 
+/// An origin-only selection also has a physical CWD. Only a selected CWD
+/// grant can authorize that path independently of its Git origin.
+fn lookup_route_allowed(rules: &[ApprovalRule], cwd: bool, origins: &[LiveOriginProof]) -> bool {
+    rules.iter().any(|rule| match rule {
+        ApprovalRule::OwnedCwd(_) => cwd,
+        ApprovalRule::Origin(repository) => {
+            origins.iter().any(|proof| &proof.repository == repository)
+        }
+        ApprovalRule::SuccessfulWrite(_) => false,
+    })
+}
+
+/// Check each origin separately so one changed checkout cannot veto another.
+async fn verified_origins(
+    delivery: &Delivery,
+    proofs: Vec<LiveOriginProof>,
+) -> Vec<LiveOriginProof> {
+    let mut origins = Vec::new();
+    let mut route = delivery.clone();
+    for proof in proofs {
+        route.live_origins = vec![proof.clone()];
+        if verify_delivery_live_origins(&route).await {
+            origins.push(proof);
+        }
+    }
+    origins
+}
+
 /// Verify live checkout origins and bind a surviving route to both revisions.
 async fn verify_source_policy(
     app: &AppHandle,
     delivery: &Delivery,
     proofs: SourceProofs,
 ) -> Result<VerifiedPolicy, TransportError> {
-    let mut origins = Vec::new();
-    let mut route = delivery.clone();
-    for proof in proofs.live_origins {
-        route.live_origins = vec![proof.clone()];
-        if verify_delivery_live_origins(&route).await {
-            origins.push(proof);
-        }
-    }
+    let origins = verified_origins(delivery, proofs.live_origins).await;
     let app = app.clone();
     let delivery = delivery.clone();
     let read = app.state::<Controller>().reads.clone();
