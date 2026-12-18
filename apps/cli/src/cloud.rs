@@ -17,6 +17,7 @@ pub(crate) mod members;
 pub(crate) mod query;
 mod receipt;
 mod search;
+pub(crate) mod uploads;
 pub(crate) mod workspaces;
 
 /// Maximum body size for Cloud search and workspace list pages.

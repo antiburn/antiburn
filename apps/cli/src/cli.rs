@@ -55,6 +55,15 @@ pub enum Command {
     #[cfg(feature = "cloud")]
     #[command(hide = HIDE_CLOUD_HELP)]
     Workspaces(WorkspacesArgs),
+    /// Compare local upload identities for one exact provider session ID.
+    #[cfg(feature = "cloud")]
+    #[command(hide = HIDE_CLOUD_HELP)]
+    UploadBindings {
+        /// Use the original provider ID, not a Cloud session UUID.
+        native_session_id: String,
+        #[arg(long, required = true)]
+        json: bool,
+    },
     /// Browse a Team workspace directory or filter its members.
     #[cfg(feature = "cloud")]
     #[command(hide = HIDE_CLOUD_HELP)]

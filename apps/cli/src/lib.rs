@@ -171,6 +171,18 @@ async fn run_command(
             )));
         }
         #[cfg(feature = "cloud")]
+        Command::UploadBindings {
+            native_session_id, ..
+        } => {
+            let config = load_config(config.as_deref(), debug_terminal)
+                .await
+                .map_err(|_| CliError::runtime("could not load the CLI profile"))?;
+            return cloud::uploads::report(config, native_session_id)
+                .await
+                .map(Response::CloudOutput)
+                .map_err(CliError::runtime);
+        }
+        #[cfg(feature = "cloud")]
         Command::Workspaces(args) => {
             let config = load_config(config.as_deref(), debug_terminal).await?;
             return cloud::workspaces::list(args, &config)

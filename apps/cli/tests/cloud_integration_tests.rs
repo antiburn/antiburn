@@ -23,6 +23,8 @@ mod full;
 mod read_json;
 #[path = "cloud_integration_tests/session_fields.rs"]
 mod session_fields;
+#[path = "cloud_integration_tests/uploads.rs"]
+mod uploads;
 
 const WORKSPACE: &str = "18bb7532-8c59-45bc-b4b7-fc11ad27c5c1";
 const SESSION: &str = "be5fdb34-fd2d-4aad-a1ac-9369a4ca5a15";

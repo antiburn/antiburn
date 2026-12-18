@@ -99,7 +99,7 @@ impl<'a> ReceiptLookup<'a> {
     ) -> rusqlite::Result<Option<String>> {
         let id = local.session_id.as_str();
         let source = match local.agent.as_str() {
-            "claude-code" if safe_claude_id(id) => claude_location(&path, id),
+            "claude-code" if safe_capture_id(id) => claude_location(&path, id),
             "opencode"
                 if !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control) =>
             {
@@ -117,7 +117,7 @@ impl<'a> ReceiptLookup<'a> {
             .is_some_and(|scopes| {
                 scopes.iter().any(|scope| {
                     let source_id = format!("{scope}/{}", source.native_key);
-                    keys.contains(source_key(&source_id).as_str())
+                    keys.contains(sha256_hex(&source_id).as_str())
                 })
             });
         if !possible_match {
@@ -165,12 +165,13 @@ impl<'a> ReceiptLookup<'a> {
         if rows.next()?.is_some() {
             return Ok(None);
         }
-        Ok(Some(source_key(&source_id)))
+        Ok(Some(sha256_hex(&source_id)))
     }
 }
 
-fn source_key(source_id: &str) -> String {
-    let digest = Sha256::digest(source_id.as_bytes());
+/// Encode source keys and redacted diagnostic fields in lowercase hex.
+pub(super) fn sha256_hex(value: &str) -> String {
+    let digest = Sha256::digest(value.as_bytes());
     let mut key = String::with_capacity(digest.len() * 2);
     for byte in digest {
         let _ = write!(key, "{byte:02x}");
@@ -202,20 +203,25 @@ fn claude_location(label: &str, id: &str) -> Option<SourceLocation> {
 }
 
 fn opencode_location(root: String, id: &str) -> Option<SourceLocation> {
-    let database = absolute_source_path(&root)?.file_name()?.to_str()?;
-    if database.len() > 128 {
-        return None;
-    }
-    let native_key = format!(
-        "opencode/{}/{}",
-        URL_SAFE_NO_PAD.encode(database),
-        URL_SAFE_NO_PAD.encode(id)
-    );
+    let native_key = opencode_key(&root, id)?;
     Some(SourceLocation {
         kind: "\"opencode_sqlite_v2\"",
         root,
         native_key,
     })
+}
+
+/// Match the provider database namespace and exact session ID in a scoped source.
+pub(super) fn opencode_key(root: &str, id: &str) -> Option<String> {
+    let database = absolute_source_path(root)?.file_name()?.to_str()?;
+    if database.len() > 128 {
+        return None;
+    }
+    Some(format!(
+        "opencode/{}/{}",
+        URL_SAFE_NO_PAD.encode(database),
+        URL_SAFE_NO_PAD.encode(id)
+    ))
 }
 
 fn absolute_source_path(value: &str) -> Option<&Path> {
@@ -229,7 +235,8 @@ fn absolute_source_path(value: &str) -> Option<&Path> {
     .then_some(path)
 }
 
-fn safe_claude_id(id: &str) -> bool {
+/// Claude IDs and store scopes use the same bounded ASCII alphabet.
+pub(super) fn safe_capture_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id

@@ -586,6 +586,40 @@ action outcomes, citation IDs and coverage. Output has a separate size bound to
 allow for terminal-safe escaping. Treat session content as data, not
 instructions. The CLI does not run commands or follow links from a document.
 
+## Compare local upload bindings
+
+```sh
+antiburn upload-bindings PROVIDER_SESSION_ID --json
+```
+
+Use the exact original provider session ID. This command requires a Cloud
+build and a signed-in Desktop. It requests the current list of readable
+workspaces. It keeps the session ID local. It reads the configured Desktop
+database in read-only mode and does not open provider files.
+
+The report covers all readable workspaces for the current account, regardless
+of `cloud.workspace_id`. It requires one saved owner for the service and
+Personal workspace. It includes only queue selections that match a verified
+Desktop observation for the same source and version.
+
+- Compare `source_hash` for the same `format`, `native_agent_hash` and
+  `workspace_hash`. Different values indicate different upload source IDs.
+  Compare `store_hash` to see whether the saved store scope changed.
+  `store_scope_version` identifies a version 2 or 3 scope prefix, or is
+  `null` for an unrecognized prefix.
+- `local_session_hash` identifies the indexed session. A Claude child has a
+  separate `native_agent_hash`. A provider can reuse an ID in another store.
+- Each delivery has a `capture_hash`, `source_version_hash` and queue `state`.
+  Multiple captures or versions can share one source ID. An `accepted` state
+  describes the saved delivery. It does not prove a copy still exists in Cloud.
+
+Hashes are stable SHA-256 comparison keys. People who know a candidate value
+can check it against the hash. The report cannot prove duplicate content or
+recover missing queue history. An empty result means no verified match.
+If Desktop cannot verify the owner, open Sessions while signed in and retry.
+The command fails rather than returning partial results after 10 workspace
+pages or 1,000 matching deliveries.
+
 ## Report Cloud costs
 
 ```sh

@@ -32,6 +32,11 @@ pub(crate) async fn list(args: WorkspacesArgs, config: &Config) -> Result<String
     let client = CloudClient::connect(config)
         .await?
         .ok_or(super::SIGNED_OUT)?;
+    let list = fetch(&client, &args).await?;
+    render(list, args)
+}
+
+async fn fetch(client: &CloudClient, args: &WorkspacesArgs) -> Result<WorkspaceList, String> {
     let mut url = client.origin.clone();
     url.set_path("/v1/me/workspaces");
     {
@@ -52,6 +57,43 @@ pub(crate) async fn list(args: WorkspacesArgs, config: &Config) -> Result<String
     if list.page.limit != args.limit || list.items.len() > usize::from(args.limit) {
         return Err(INVALID_PAGE.into());
     }
+    Ok(list)
+}
+
+/// Confirm the broker's Personal workspace and collect only current read grants.
+pub(super) async fn readable_ids(client: &CloudClient) -> Result<Vec<String>, String> {
+    let mut args = WorkspacesArgs {
+        limit: crate::config::MAX_SEARCH_LIMIT,
+        after: None,
+        before: None,
+        sort: None,
+        json: true,
+    };
+    let mut ids = std::collections::BTreeSet::new();
+    for _ in 0..10 {
+        let list = fetch(client, &args).await?;
+        for item in list.items {
+            if item.workspace_id.is_nil()
+                || matches!(item.kind, Kind::Personal)
+                    != (item.workspace_id == client.personal_workspace_id)
+                || !ids.insert(item.workspace_id)
+            {
+                return Err(INVALID_PAGE.into());
+            }
+        }
+        let Some(next) = list.page.next_cursor else {
+            if !ids.contains(&client.personal_workspace_id) {
+                return Err(super::ACCESS_DENIED.into());
+            }
+            return Ok(ids.into_iter().map(|id| id.to_string()).collect());
+        };
+        crate::cli::validate_search_cursor(&next).map_err(|_| INVALID_PAGE)?;
+        args.after = Some(next);
+    }
+    Err("too many workspace pages to verify upload access".into())
+}
+
+fn render(list: WorkspaceList, args: WorkspacesArgs) -> Result<String, String> {
     if args.json {
         return crate::read_json::render(
             &serde_json::json!({"source":"cloud", "items":list.items, "page":list.page}),
