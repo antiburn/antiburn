@@ -1,6 +1,8 @@
 //! Project admission. Stored grants describe policy, not operating-system permission.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectAccessDecision {
@@ -181,50 +183,133 @@ pub fn project_path_access_in(
     path: &Path,
     granted: &HashSet<String>,
 ) -> ProjectAccessDecision {
-    path_access_with(home, path, granted, &mut |p| {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW,
-            };
-            use windows_sys::Win32::System::WindowsProgramming::{
-                DRIVE_NO_ROOT_DIR, DRIVE_REMOTE, DRIVE_UNKNOWN,
-            };
-
-            if p.parent().is_none()
-                && let Some(Component::Prefix(prefix)) = p.components().next()
-                && let std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) =
-                    prefix.kind()
-            {
-                let root = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
-                // SAFETY: The drive root is a null-terminated UTF-16 string.
-                if matches!(
-                    unsafe { GetDriveTypeW(root.as_ptr()) },
-                    DRIVE_NO_ROOT_DIR | DRIVE_REMOTE | DRIVE_UNKNOWN
-                ) {
-                    return Ok(true);
-                }
-            }
-            std::fs::symlink_metadata(p)
-                .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-        }
-        #[cfg(not(windows))]
-        std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink())
-    })
+    path_access_with(home, path, granted, &mut is_link)
 }
+
+/// Return `Ok(true)` when `p` is a link that the walk must not follow.
+fn is_link(p: &Path) -> std::io::Result<bool> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW,
+        };
+        use windows_sys::Win32::System::WindowsProgramming::{
+            DRIVE_NO_ROOT_DIR, DRIVE_REMOTE, DRIVE_UNKNOWN,
+        };
+
+        if p.parent().is_none()
+            && let Some(Component::Prefix(prefix)) = p.components().next()
+            && let std::path::Prefix::Disk(drive) | std::path::Prefix::VerbatimDisk(drive) =
+                prefix.kind()
+        {
+            let root = [u16::from(drive), b':' as u16, b'\\' as u16, 0];
+            // SAFETY: The drive root is a null-terminated UTF-16 string.
+            if matches!(
+                unsafe { GetDriveTypeW(root.as_ptr()) },
+                DRIVE_NO_ROOT_DIR | DRIVE_REMOTE | DRIVE_UNKNOWN
+            ) {
+                return Ok(true);
+            }
+        }
+        std::fs::symlink_metadata(p)
+            .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink())
+}
+
+/// A walk can start below a parent that another walk resolved this long ago.
+/// A link that replaces a resolved directory inside this time is not seen.
+const PARENT_REUSE: Duration = Duration::from_secs(5);
+/// The resolved-parent cache removes old entries when it reaches this size.
+const PARENT_CACHE_LIMIT: usize = 4096;
+
+/// Map each path that a walk fully resolved to the time and resolved path.
+type ResolvedPaths = Mutex<HashMap<PathBuf, (Instant, PathBuf)>>;
+
+static RESOLVED_PATHS: LazyLock<ResolvedPaths> = LazyLock::new(Default::default);
+
+/// Check a path that needs no project grant, such as agent storage.
+///
+/// The result is the same as [`project_path_access`] with no grants. When a
+/// walk resolved the parent in the last [`PARENT_REUSE`], this walk starts
+/// from that parent and checks only the last component. Scans check many
+/// files in the same directories, so most checks then need one `lstat`.
+pub fn ungranted_path_access(path: &Path) -> ProjectAccessDecision {
+    ungranted_path_access_with(
+        &RESOLVED_PATHS,
+        super::home_dir().as_deref(),
+        path,
+        Instant::now(),
+        &mut is_link,
+    )
+}
+
+fn ungranted_path_access_with(
+    cache: &ResolvedPaths,
+    home: Option<&Path>,
+    path: &Path,
+    now: Instant,
+    metadata: &mut impl FnMut(&Path) -> std::io::Result<bool>,
+) -> ProjectAccessDecision {
+    let fresh = |at: &Instant| now.saturating_duration_since(*at) < PARENT_REUSE;
+    let parent = path.parent().and_then(|parent| {
+        let cache = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .get(parent)
+            .filter(|(at, _)| fresh(at))
+            .map(|(_, resolved)| resolved.clone())
+    });
+    let (decision, resolved) = walk_path_access(home, path, &HashSet::new(), parent, metadata);
+    if let Some(resolved) = resolved {
+        let mut cache = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() >= PARENT_CACHE_LIMIT {
+            cache.retain(|_, (at, _)| fresh(at));
+            if cache.len() >= PARENT_CACHE_LIMIT {
+                cache.clear();
+            }
+        }
+        cache.insert(path.to_path_buf(), (now, resolved));
+    }
+    decision
+}
+
 fn path_access_with(
     home: Option<&Path>,
     path: &Path,
     granted: &HashSet<String>,
     metadata: &mut impl FnMut(&Path) -> std::io::Result<bool>,
 ) -> ProjectAccessDecision {
+    walk_path_access(home, path, granted, None, metadata).0
+}
+
+/// Check each prefix of `path` from the root, or only the last component when
+/// the caller gives the resolved parent.
+///
+/// Return the decision and, when every component exists and none is a link
+/// that stops the walk, the resolved path. The caller must give a resolved
+/// parent only when an earlier walk of `path.parent()` returned it.
+fn walk_path_access(
+    home: Option<&Path>,
+    path: &Path,
+    granted: &HashSet<String>,
+    resolved_parent: Option<PathBuf>,
+    metadata: &mut impl FnMut(&Path) -> std::io::Result<bool>,
+) -> (ProjectAccessDecision, Option<PathBuf>) {
     let decision = project_access_decision_in(home, path, granted);
     if !decision.is_allowed() {
-        return decision;
+        return (decision, None);
     }
-    let mut prefix = PathBuf::new();
-    for component in path.components() {
+    let (mut prefix, components) = match resolved_parent {
+        Some(parent) => (parent, path.components().next_back().into_iter().collect()),
+        None => (PathBuf::new(), path.components().collect::<Vec<_>>()),
+    };
+    for component in components {
         prefix.push(component.as_os_str());
         // Windows can report a verbatim drive prefix as absolute.
         if matches!(component, Component::Prefix(_)) || !prefix.is_absolute() {
@@ -232,7 +317,7 @@ fn path_access_with(
         }
         let decision = project_access_decision_in(home, &prefix, granted);
         if !decision.is_allowed() {
-            return decision;
+            return (decision, None);
         }
         match metadata(&prefix) {
             Ok(false) => {}
@@ -242,7 +327,7 @@ fn path_access_with(
                     && matches!(prefix.to_str(), Some("/var" | "/tmp" | "/etc")) =>
             {
                 let Ok(suffix) = prefix.strip_prefix("/") else {
-                    return ProjectAccessDecision::DeferredUncertain;
+                    return (ProjectAccessDecision::DeferredUncertain, None);
                 };
                 let expected = Path::new("/private").join(suffix);
                 if std::fs::read_link(&prefix)
@@ -257,23 +342,24 @@ fn path_access_with(
                     .as_deref()
                     != Some(expected.as_path())
                 {
-                    return ProjectAccessDecision::DeferredUncertain;
+                    return (ProjectAccessDecision::DeferredUncertain, None);
                 }
                 let decision = project_access_decision_in(home, &expected, granted);
                 if !decision.is_allowed() {
-                    return decision;
+                    return (decision, None);
                 }
                 prefix = expected;
             }
-            Ok(true) => return ProjectAccessDecision::DeferredUncertain,
+            Ok(true) => return (ProjectAccessDecision::DeferredUncertain, None),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && prefix.parent().is_some() => {
-                return ProjectAccessDecision::Allowed;
+                return (ProjectAccessDecision::Allowed, None);
             }
-            Err(_) => return ProjectAccessDecision::DeferredUncertain,
+            Err(_) => return (ProjectAccessDecision::DeferredUncertain, None),
         }
     }
-    ProjectAccessDecision::Allowed
+    (ProjectAccessDecision::Allowed, Some(prefix))
 }
+
 fn resolve_git_reference(base: &Path, value: &str, granted: &HashSet<String>) -> Option<PathBuf> {
     let raw = Path::new(value);
     let joined = if raw.is_absolute() {
@@ -716,6 +802,70 @@ mod tests {
         );
         assert_eq!(decision, ProjectAccessDecision::DeferredUncertain);
         assert_eq!(visited.last().unwrap(), &alias);
+    }
+
+    /// Run an ungranted check and return the decision and the number of
+    /// components that the walk read from disk.
+    fn counted_check(
+        cache: &ResolvedPaths,
+        path: &Path,
+        now: Instant,
+    ) -> (ProjectAccessDecision, usize) {
+        let mut reads = 0;
+        let home = crate::paths::home_dir();
+        let decision = ungranted_path_access_with(cache, home.as_deref(), path, now, &mut |p| {
+            reads += 1;
+            is_link(p)
+        });
+        (decision, reads)
+    }
+
+    #[test]
+    fn a_recent_parent_walk_lets_siblings_read_only_their_own_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        for name in ["a.jsonl", "b.jsonl"] {
+            std::fs::write(store.join(name), "{}").unwrap();
+        }
+        let cache = ResolvedPaths::default();
+        let now = Instant::now();
+
+        let (decision, full) = counted_check(&cache, &store, now);
+        assert!(decision.is_allowed());
+        assert!(full > 2);
+        for name in ["a.jsonl", "b.jsonl", "missing.jsonl"] {
+            let path = store.join(name);
+            let (decision, reads) = counted_check(&cache, &path, now);
+            assert_eq!(decision, project_path_access(&path, &HashSet::new()));
+            assert_eq!(reads, 1);
+        }
+
+        let later = now + PARENT_REUSE;
+        let (decision, reads) = counted_check(&cache, &store.join("a.jsonl"), later);
+        assert!(decision.is_allowed());
+        assert_eq!(reads, full + 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_below_a_resolved_parent_still_defers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        std::os::unix::fs::symlink(dir.path(), store.join("link")).unwrap();
+        let cache = ResolvedPaths::default();
+        let now = Instant::now();
+
+        assert!(counted_check(&cache, &store, now).0.is_allowed());
+        let link = store.join("link");
+        assert_eq!(
+            counted_check(&cache, &link, now),
+            (ProjectAccessDecision::DeferredUncertain, 1)
+        );
+        let (decision, reads) = counted_check(&cache, &link.join("child.jsonl"), now);
+        assert_eq!(decision, ProjectAccessDecision::DeferredUncertain);
+        assert!(reads > 1);
     }
 
     #[test]

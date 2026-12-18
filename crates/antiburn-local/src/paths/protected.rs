@@ -6,7 +6,7 @@
 
 pub use super::project_access::{
     ProjectAccessDecision, git_project_access, project_access_decision, project_access_decision_in,
-    project_path_access, project_path_access_in,
+    project_path_access, project_path_access_in, ungranted_path_access,
 };
 use std::collections::HashSet;
 use std::path::Path;

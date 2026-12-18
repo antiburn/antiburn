@@ -35,7 +35,7 @@ mod source_fs;
 
 /// Admit native source paths without deriving authority from project grants.
 pub fn source_path_access(path: &Path) -> crate::paths::protected::ProjectAccessDecision {
-    crate::paths::protected::project_path_access(path, &Default::default())
+    crate::paths::protected::ungranted_path_access(path)
 }
 
 /// Open a native companion database for read-only session analysis.
