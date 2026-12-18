@@ -451,9 +451,7 @@ it("offers another browser attempt after a failed first sign-in and a fresh acco
 
   const signIn = await screen.findByRole("button", { name: "Sign in with GitHub" })
   expect(screen.getByRole("heading", { name: "Sign in to Antiburn" })).toHaveFocus()
-  expect(
-    screen.getByText(/signing in requires analytics linked to your account.*userId/i),
-  ).toBeVisible()
+  expect(screen.queryByText(/signing in requires analytics/i)).not.toBeInTheDocument()
   fireEvent.click(signIn)
   expect(await screen.findByRole("button", { name: "Cancel sign-in" })).toBeEnabled()
   expect(port.begin).toHaveBeenCalledOnce()
