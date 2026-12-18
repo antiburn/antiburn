@@ -51,7 +51,7 @@ impl Fixture {
     }
 
     fn proposed(&self) -> Vec<u8> {
-        render_skill(SKILL, &self.runtime().executable, None).unwrap()
+        SKILL.as_bytes().to_vec()
     }
 
     /// Stop with a durable stage and pending receipt, before the skill is visible.
@@ -391,6 +391,51 @@ fn refuses_release_skill_binding_with_a_different_runtime_path() {
 }
 
 #[test]
+fn installed_search_runs_on_path_and_with_the_documented_fallbacks() {
+    let f = Fixture::new();
+    f.install().unwrap();
+    let skill = fs::read_to_string(f.skill()).unwrap();
+    let search = skill
+        .lines()
+        .find(|line| line.starts_with("antiburn search "))
+        .unwrap();
+    let args = search.strip_prefix("antiburn").unwrap();
+    let bin = f.home.join("terminal");
+    fs::create_dir(&bin).unwrap();
+    symlink("/bin/echo", bin.join("antiburn")).unwrap();
+    let run = |command: &str, path: &Path| {
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", command])
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", &f.home)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        output.stdout
+    };
+    let expected = run(search, &bin);
+    assert!(!expected.is_empty());
+    for (platform, root) in [
+        ("macOS", "Library/Application Support"),
+        ("Linux", ".local/share"),
+    ] {
+        let directory = f.home.join(root).join(RELEASE_IDENTIFIER).join("cli/bin");
+        fs::create_dir_all(&directory).unwrap();
+        symlink("/bin/echo", directory.join("antiburn-cli")).unwrap();
+        let prefix = format!("- {platform}: `");
+        let fallback = skill
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap()
+            .split('`')
+            .next()
+            .unwrap();
+        assert_eq!(run(&format!("{fallback}{args}"), Path::new("")), expected);
+    }
+}
+
+#[test]
 fn upgrade_replaces_only_receipt_owned_bytes() {
     let f = Fixture::new();
     let profile = f.home.join(".claude");
@@ -399,11 +444,16 @@ fn upgrade_replaces_only_receipt_owned_bytes() {
     let settings = profile.join("settings.json");
     fs::write(&settings, b"{}").unwrap();
     ensure_directory(f.receipt().parent().unwrap()).unwrap();
-    reconcile_profile(profile, &f.receipt(), b"previous canonical skill").unwrap();
-    assert_eq!(fs::read(f.skill()).unwrap(), b"previous canonical skill");
+    let previous = b"```sh\n'/old path/antiburn-cli' search 'invoice retry'\n```\n";
+    reconcile_profile(profile, &f.receipt(), previous).unwrap();
+    assert_eq!(fs::read(f.skill()).unwrap(), previous);
     f.install().unwrap();
-    assert_eq!(fs::read(f.skill()).unwrap(), f.proposed());
-    assert_eq!(fs::read(f.shared_skill()).unwrap(), f.proposed());
+    for path in [f.skill(), f.shared_skill()] {
+        let installed = fs::read_to_string(path).unwrap();
+        assert_eq!(installed, SKILL);
+        assert!(installed.contains("\nantiburn search 'invoice retry'"));
+        assert_eq!(installed.matches("## Find the CLI").count(), 1);
+    }
     assert_eq!(fs::read(settings).unwrap(), b"{}");
 
     fs::write(f.skill(), b"user edit").unwrap();

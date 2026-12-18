@@ -11,7 +11,7 @@ use tauri::Manager;
 use super::Reason;
 use super::installation::{
     FileReceipt, SKILL, check_owned, checked_directory, ensure_directory, present, publish,
-    read_optional, render_skill,
+    read_optional,
 };
 use crate::agent_integrations::transaction;
 use crate::cli_install::CliRuntime;
@@ -146,8 +146,7 @@ fn reconcile_bound(data: &Path, home: &Path, runtime: &CliRuntime) -> Result<(),
     if runtime.executable != data.join("cli/bin").join(antiburn_cli_runtime::file_name()) {
         return Err(Reason::SetupUnavailable);
     }
-    let proposed = render_skill(SKILL, &runtime.executable, None)?;
-    reconcile(data, home, &proposed)
+    reconcile(data, home, SKILL.as_bytes())
 }
 
 /// Try both destinations under one lock. Each receipt owns only its own copy.
