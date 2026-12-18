@@ -95,7 +95,9 @@ pub enum AccessUpdate {
 impl From<Failure> for AuthStatus {
     fn from(value: Failure) -> Self {
         match value {
-            Failure::Offline | Failure::OfflineBeforeSend => Self::Offline,
+            Failure::Offline | Failure::OfflineBeforeSend | Failure::Temporary { .. } => {
+                Self::Offline
+            }
             Failure::Rejected => Self::Rejected,
             Failure::InvalidResponse => Self::InvalidResponse,
             Failure::CredentialFailed => Self::CredentialFailed,

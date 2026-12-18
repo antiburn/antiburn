@@ -2200,7 +2200,7 @@ async fn retry_hints_hold_the_delivery_or_its_destination_after_restart() {
         .unwrap()
         .expect("worker did not save both service retry deadlines");
     assert!((50_000.0..=60_000.0).contains(&denied));
-    assert!((290_000.0..=300_000.0).contains(&limited));
+    assert!((3_590_000.0..=3_600_000.0).contains(&limited));
     for id in ["denied", "rate-limited"] {
         let record = tokio::fs::read(tree.spool().join(id).join("record.json"))
             .await
@@ -2238,6 +2238,183 @@ async fn retry_hints_hold_the_delivery_or_its_destination_after_restart() {
             .collect::<Vec<_>>(),
         ["healthy", "another-personal-job"]
     );
+}
+
+#[tokio::test]
+async fn api_and_storage_throttles_survive_restart_and_resume_exact_uploads() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    {
+        let mut state = server.state.lock().unwrap();
+        state
+            .reservation_failures
+            .insert("api".into(), ("503 Unavailable", "900"));
+        state
+            .fail_next_put
+            .insert("storage".into(), ("429 Too Many Requests", &["1800"]));
+    }
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue
+        .enqueue(vec![
+            tree.pi(&server.service, "storage", 6),
+            tree.pi(&server.service, "api", 5),
+            tree.pi(&server.service, "healthy", 3),
+        ])
+        .await
+        .unwrap();
+    let authority = Arc::new(BearerRejectionAuthority::default());
+    let run = async |queue: &Queue| {
+        let factory = HttpTransportFactory::new(server.service.clone(), authority.clone()).unwrap();
+        start(
+            Runtime::open(
+                queue.clone(),
+                tree.spool(),
+                Limits::default(),
+                providers(),
+                factory,
+            )
+            .await
+            .unwrap(),
+        )
+    };
+    let (stop, worker) = run(&queue).await;
+    until_checked(&server, async || {
+        released(&queue, "healthy").await
+            && read_live_queue(
+                async || test_failures(&queue, "storage").await,
+                QueueError::Unavailable,
+            )
+            .await
+                > 0
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue
+        .read::<_, QueueError>(|tx| {
+            for (id, delay) in [("api", 900_000.0), ("storage", 1_800_000.0)] {
+                let remaining: f64 = tx.query_row(
+                    "SELECT ready_at_ms - unixepoch('subsec') * 1000
+                     FROM sync_delivery_retries WHERE capture_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )?;
+                assert!(
+                    (delay - 30_000.0..=delay).contains(&remaining),
+                    "{id}: {remaining}"
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let failed_bytes = {
+        let mut state = server.state.lock().unwrap();
+        state.reservation_failures.clear();
+        state.put_bytes["storage"]
+    };
+    queue
+        .enqueue(vec![tree.pi(&server.service, "after-restart", 8)])
+        .await
+        .unwrap();
+    let (stop, worker) = run(&queue).await;
+    until_checked(&server, async || released(&queue, "after-restart").await).await;
+    {
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.put_bytes["storage"], failed_bytes);
+        assert!(
+            !state
+                .reserves
+                .iter()
+                .any(|(request, _)| request.identity.capture_id == "api")
+        );
+    }
+    // Expire both saved deadlines without waiting for wall time.
+    queue
+        .write::<_, QueueError>(|tx| {
+            tx.execute("UPDATE sync_delivery_retries SET ready_at_ms = 0", [])?;
+            tx.execute(
+                "UPDATE sync_deliveries SET ready_at_ms = 0 WHERE capture_id IN ('storage', 'api')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    until_checked(&server, async || {
+        released(&queue, "storage").await && released(&queue, "api").await
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let receipt = queue
+        .status("storage")
+        .await
+        .unwrap()
+        .unwrap()
+        .receipt
+        .unwrap();
+    assert!(receipt.status.integrity_accepted);
+    assert_eq!(receipt.required_bytes, receipt.confirmed_bytes);
+    let state = server.state.lock().unwrap();
+    assert_eq!(
+        state.put_bytes["storage"],
+        failed_bytes + receipt.required_bytes
+    );
+    assert_eq!(
+        state
+            .reserves
+            .iter()
+            .filter(|(request, _)| request.identity.capture_id == "storage")
+            .count(),
+        1
+    );
+    assert!(authority.rejected_captures.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn invalid_storage_retry_hints_allow_recovery_with_local_backoff() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    {
+        let mut state = server.state.lock().unwrap();
+        state
+            .fail_next_put
+            .insert("duplicate".into(), ("503 Unavailable", &["600", "900"]));
+        state
+            .fail_next_put
+            .insert("malformed".into(), ("429 Too Many Requests", &["600s"]));
+    }
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue
+        .enqueue(vec![
+            tree.pi(&server.service, "duplicate", 2),
+            tree.pi(&server.service, "malformed", 1),
+        ])
+        .await
+        .unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || {
+        released(&queue, "duplicate").await && released(&queue, "malformed").await
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    for id in ["duplicate", "malformed"] {
+        assert_eq!(
+            state
+                .put_order
+                .iter()
+                .filter(|capture| *capture == id)
+                .count(),
+            3
+        );
+    }
 }
 
 #[tokio::test]

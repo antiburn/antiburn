@@ -99,7 +99,9 @@ fn workspace_lookup(
     let result = fetch();
     if matches!(
         result,
-        Err(auth::Failure::Offline | auth::Failure::OfflineBeforeSend)
+        Err(auth::Failure::Offline
+            | auth::Failure::OfflineBeforeSend
+            | auth::Failure::Temporary { .. })
     ) && let Ok(mut timeout) = timeout.lock()
     {
         *timeout = Some(WorkspaceTimeout {
@@ -1012,7 +1014,11 @@ fn classify_workspace_result(
         Ok(()) | Err(auth::Failure::Rejected) => cached()
             .map(TeamAccess::Current)
             .ok_or_else(|| "Could not verify Cloud workspace access.".to_owned()),
-        Err(auth::Failure::Offline | auth::Failure::OfflineBeforeSend) => {
+        Err(
+            auth::Failure::Offline
+            | auth::Failure::OfflineBeforeSend
+            | auth::Failure::Temporary { .. },
+        ) => {
             let ids = cached()
                 .map(Ok)
                 .unwrap_or_else(|| saved_workspaces(store, principal))

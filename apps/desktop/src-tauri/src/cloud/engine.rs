@@ -73,13 +73,103 @@ struct Access {
 /// Keep a bounded retry delay and reuse the rotated access proof while it is fresh.
 /// The vault already holds the successor. This state never grants request authority.
 struct RefreshRetry {
-    epoch: String,
-    at: i64,
-    delay: i64,
+    schedule: RetrySchedule,
     verification: Option<RefreshVerification>,
 }
 
-const MAX_REFRESH_RETRY_SECONDS: i64 = 30;
+/// Only this nonsecret part survives restart. The active record and vault must
+/// independently confirm the generation before a retry can use any proof.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct RetrySchedule {
+    epoch: String,
+    started: i64,
+    attempts: u32,
+    at: i64,
+    server_at: i64,
+    manual_used: bool,
+    failure: Failure,
+    #[serde(skip)]
+    timer: Option<(std::time::Instant, i64)>,
+}
+
+impl RetrySchedule {
+    fn next(
+        previous: Option<&Self>,
+        epoch: &str,
+        now: i64,
+        failure: Failure,
+        monotonic: bool,
+    ) -> Self {
+        let previous = previous.filter(|retry| retry.epoch == epoch);
+        let attempts = previous.map_or(1, |retry| retry.attempts.saturating_add(1));
+        let ceiling = match attempts {
+            1..=5 => 1_i64 << (attempts - 1),
+            6..=9 => 30_i64 << (attempts - 6),
+            _ => 300,
+        };
+        let jitter = getrandom::u32().map_or(0, |random| i64::from(random) % ((ceiling + 1) / 2));
+        let server_delay = match failure {
+            Failure::Temporary {
+                retry_after: Some(seconds),
+                ..
+            } => seconds.max(0),
+            _ => 0,
+        };
+        let delay = (ceiling - jitter).max(server_delay);
+        let started = previous.map_or(now, |retry| retry.started);
+        if (failure != Failure::ReauthRequired || previous.is_some())
+            && (previous.is_none_or(|retry| retry.failure != failure) || attempts.is_power_of_two())
+        {
+            tracing::info!(
+                ?failure,
+                attempts,
+                delay,
+                elapsed = now.saturating_sub(started),
+                "Cloud retry scheduled"
+            );
+        }
+        Self {
+            epoch: epoch.to_owned(),
+            attempts,
+            started,
+            at: now.saturating_add(delay),
+            server_at: now.saturating_add(server_delay),
+            manual_used: previous.is_some_and(|retry| retry.manual_used),
+            failure,
+            timer: monotonic.then(|| (std::time::Instant::now(), now)),
+        }
+    }
+
+    fn now(&self, wall: i64) -> i64 {
+        self.timer.map_or(wall, |(timer, start)| {
+            start.saturating_add_unsigned(timer.elapsed().as_secs())
+        })
+    }
+
+    /// Concurrent replies can extend a wait, but cannot shorten it or count as
+    /// another retry attempt.
+    fn extend(&mut self, wall: i64, failure: Failure) {
+        if let Failure::Temporary {
+            retry_after: Some(seconds),
+            ..
+        } = failure
+        {
+            let deadline = self.now(wall).saturating_add(seconds);
+            self.server_at = self.server_at.max(deadline);
+            self.at = self.at.max(deadline);
+        }
+    }
+
+    fn persist(&self, guard: &Guard) {
+        if serde_json::to_vec(self)
+            .map_err(|_| Failure::CredentialFailed)
+            .and_then(|bytes| guard.write_retry(&bytes))
+            .is_err()
+        {
+            tracing::warn!("Cloud could not save the retry schedule");
+        }
+    }
+}
 
 struct RefreshVerification {
     tokens: auth::Tokens,
@@ -135,7 +225,9 @@ impl AccessRequest {
         use antiburn_cloud_capture::TransportError;
         if let Some(generation) = membership_generation {
             let eligible = read_workspaces().map_err(|error| match error {
-                Failure::Offline | Failure::OfflineBeforeSend => TransportError::Offline,
+                Failure::Offline | Failure::OfflineBeforeSend | Failure::Temporary { .. } => {
+                    TransportError::Offline
+                }
                 _ => TransportError::Unauthorized,
             })?;
             if !eligible.iter().any(|entry| {
@@ -189,23 +281,38 @@ pub(super) trait RequestAuthority {
         current: &dyn Fn() -> bool,
     ) -> Result<(Vec<EligibleWorkspace>, u64), Failure> {
         let generation = self.expected_generation();
-        let (request, transport) = self.with_engine_mut(|engine| {
-            if engine.generation != generation {
+        let mut rejected_epoch = None;
+        loop {
+            let (request, transport) = self.with_engine_mut(|engine| {
+                if engine.generation != generation {
+                    return Err(Failure::Cancelled);
+                }
+                engine.workspace_request(binding, account_current, current)
+            })??;
+            if rejected_epoch
+                .as_ref()
+                .is_some_and(|epoch| epoch != &request.access.epoch)
+            {
                 return Err(Failure::Cancelled);
             }
-            engine.workspace_request(binding, account_current, current)
-        })??;
-        let observation = super::session_sync::begin_workspace_check();
-        let result = request.workspaces(transport.as_ref(), &|| {
-            current()
-                && self
-                    .with_engine(|engine| engine.request_current(&request))
-                    .unwrap_or(false)
-        });
-        let result =
-            self.with_engine_mut(|engine| engine.finish_workspaces(&request, current, result))?;
-        self.observe_workspaces(&request.access.session, observation, &result, current);
-        result.map(|workspaces| (workspaces, request.revision))
+            let observation = super::session_sync::begin_workspace_check();
+            let result = request.workspaces(transport.as_ref(), &|| {
+                current()
+                    && self
+                        .with_engine(|engine| engine.request_current(&request))
+                        .unwrap_or(false)
+            });
+            let result =
+                self.with_engine_mut(|engine| engine.finish_workspaces(&request, current, result))?;
+            self.observe_workspaces(&request.access.session, observation, &result, current);
+            if !matches!(result, Err(Failure::ReauthRequired)) {
+                return result.map(|workspaces| (workspaces, request.revision));
+            }
+            if rejected_epoch.is_some() {
+                return Err(Failure::Offline);
+            }
+            rejected_epoch = Some(request.access.epoch.clone());
+        }
     }
 
     /// Retain validated workspace-list evidence for local display.
@@ -235,6 +342,7 @@ pub(super) trait RequestAuthority {
         transport: &dyn Transport,
         current: &dyn Fn() -> bool,
     ) -> Result<Vec<EligibleWorkspace>, Failure> {
+        self.with_engine(|engine| engine.workspace_ready(request))??;
         let check = super::session_sync::begin_workspace_check();
         let result = request.workspaces(transport, &|| {
             current()
@@ -242,16 +350,9 @@ pub(super) trait RequestAuthority {
                     .with_engine(|engine| engine.request_current(request))
                     .unwrap_or(false)
         });
-        if current() {
-            self.observe_workspaces(&request.access.session, check, &result, current);
-            if matches!(result, Err(Failure::ReauthRequired)) {
-                self.with_engine_mut(|engine| {
-                    if current() {
-                        engine.reject_bearer(request.generation, &request.access.token);
-                    }
-                })?;
-            }
-        }
+        let result =
+            self.with_engine_mut(|engine| engine.finish_workspaces(request, current, result))?;
+        self.observe_workspaces(&request.access.session, check, &result, current);
         result
     }
 
@@ -443,6 +544,9 @@ pub struct Engine {
     access_revision: u64,
     access_observer: Option<Box<dyn Fn() + Send>>,
     refresh_retry: Option<RefreshRetry>,
+    workspace_retry: Option<RetrySchedule>,
+    rejected_access: Option<RetrySchedule>,
+    monotonic_retries: bool,
     offline_receipt_principal: Option<(u64, Session)>,
     clock: Box<dyn Fn() -> i64 + Send>,
     pub status: AuthStatus,
@@ -474,6 +578,9 @@ impl Engine {
             access_revision: 0,
             access_observer: None,
             refresh_retry: None,
+            workspace_retry: None,
+            rejected_access: None,
+            monotonic_retries: true,
             offline_receipt_principal: None,
             clock: Box::new(super::now),
             status: AuthStatus::Idle,
@@ -500,6 +607,7 @@ impl Engine {
     #[cfg(test)]
     pub(super) fn with_clock(mut self, clock: impl Fn() -> i64 + Send + 'static) -> Self {
         self.clock = Box::new(clock);
+        self.monotonic_retries = false;
         self
     }
 
@@ -543,7 +651,40 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|access| access.token == bearer)
         {
-            self.access = None;
+            let Some(access) = self.access.take() else {
+                return;
+            };
+            let now = (self.clock)();
+            self.offline_receipt_principal = Some((self.generation, access.session.clone()));
+            let previous = self
+                .rejected_access
+                .as_ref()
+                .filter(|retry| retry.epoch == access.epoch && now.saturating_sub(retry.at) < 300);
+            let mut schedule = RetrySchedule::next(
+                previous,
+                &access.epoch,
+                now,
+                Failure::ReauthRequired,
+                self.monotonic_retries,
+            );
+            if let Some(retry) = &self.workspace_retry
+                && retry.epoch == access.epoch
+            {
+                schedule.server_at = schedule
+                    .server_at
+                    .max(now.saturating_add(retry.server_at.saturating_sub(retry.now(now))));
+                schedule.at = schedule.at.max(schedule.server_at);
+            }
+            if previous.is_some() || schedule.server_at > now {
+                if let Ok(guard) = self.state.lock() {
+                    schedule.persist(&guard);
+                }
+                self.refresh_retry = Some(RefreshRetry {
+                    schedule: schedule.clone(),
+                    verification: None,
+                });
+            }
+            self.rejected_access = Some(schedule);
         }
     }
 
@@ -582,7 +723,17 @@ impl Engine {
         if !current() || !binding.matches(&request.access.session) {
             return Err(Failure::Cancelled);
         }
+        self.workspace_ready(&request)?;
         Ok((request, self.transport.clone()))
+    }
+
+    fn workspace_ready(&self, request: &AccessRequest) -> Result<(), Failure> {
+        if self.workspace_retry.as_ref().is_some_and(|retry| {
+            retry.epoch == request.access.epoch && retry.now((self.clock)()) < retry.at
+        }) {
+            return Err(Failure::Offline);
+        }
+        Ok(())
     }
 
     fn finish_workspaces(
@@ -591,14 +742,52 @@ impl Engine {
         current: &dyn Fn() -> bool,
         result: Result<Vec<EligibleWorkspace>, Failure>,
     ) -> Result<Vec<EligibleWorkspace>, Failure> {
-        if !current() || !self.request_grant_current(request) {
+        if !current() || !self.request_current(request) {
             return Err(Failure::Cancelled);
         }
-        if matches!(result, Err(Failure::ReauthRequired)) {
-            if !self.request_current(request) {
-                return Err(Failure::Cancelled);
+        match &result {
+            Err(Failure::ReauthRequired) => {
+                self.reject_bearer(request.generation, &request.access.token)
             }
-            self.access = None;
+            Err(
+                failure @ (Failure::Offline
+                | Failure::OfflineBeforeSend
+                | Failure::Temporary { .. }),
+            ) => {
+                let now = (self.clock)();
+                if let Some(retry) = &mut self.workspace_retry
+                    && retry.epoch == request.access.epoch
+                    && retry.now(now) < retry.at
+                {
+                    retry.extend(now, *failure);
+                } else {
+                    self.workspace_retry = Some(RetrySchedule::next(
+                        self.workspace_retry.as_ref(),
+                        &request.access.epoch,
+                        now,
+                        *failure,
+                        self.monotonic_retries,
+                    ));
+                }
+                if let Some(retry) = &self.workspace_retry
+                    && let Ok(guard) = self.state.lock()
+                {
+                    retry.persist(&guard);
+                }
+                return Err(Failure::Offline);
+            }
+            Ok(_) if self.workspace_retry.is_some() && self.workspace_ready(request).is_ok() => {
+                self.workspace_retry = None;
+                if self
+                    .state
+                    .lock()
+                    .and_then(|guard| guard.write_retry(b"null"))
+                    .is_err()
+                {
+                    tracing::warn!("Cloud could not clear the workspace retry schedule");
+                }
+            }
+            _ => {}
         }
         result
     }
@@ -654,7 +843,9 @@ impl Engine {
             // the account's rotation.
             self.refresh((self.clock)(), account_current)
                 .map_err(|failure| match failure {
-                    Failure::Offline | Failure::OfflineBeforeSend => TransportError::Offline,
+                    Failure::Offline | Failure::OfflineBeforeSend | Failure::Temporary { .. } => {
+                        TransportError::Offline
+                    }
                     _ => TransportError::Unauthorized,
                 })?;
         }
@@ -687,7 +878,7 @@ impl Engine {
             return Err(TransportError::Unauthorized);
         }
         if response.status == 401 && self.request_current(request) {
-            self.access = None;
+            self.reject_bearer(request.generation, &request.access.token);
         }
         if !current() || self.session().is_none() {
             return Err(TransportError::Unauthorized);
@@ -1282,6 +1473,10 @@ impl Engine {
                         "Cloud verification failed"
                     );
                 })
+                .map_err(|failure| match failure {
+                    Failure::InvalidResponse => Failure::Unavailable,
+                    other => other,
+                })
             })
             .and_then(|account| {
                 if !tokens.matches_session(&account) {
@@ -1310,6 +1505,10 @@ impl Engine {
                             ?failure,
                             "Cloud verification failed"
                         );
+                    })
+                    .map_err(|failure| match failure {
+                        Failure::InvalidResponse | Failure::Rejected => Failure::Unavailable,
+                        other => other,
                     })?;
                 let session = account.with_personal(personal_anchor(&eligible)?.clone())?;
                 let checked_at = lifetime.started_at.max((self.clock)());
@@ -1520,10 +1719,20 @@ impl Engine {
         started_at: i64,
         current: impl Fn() -> bool,
     ) -> Result<(), Failure> {
-        if current()
-            && let Some(retry) = &mut self.refresh_retry
-        {
-            retry.at = started_at;
+        if current() {
+            let checked_at = started_at.max((self.clock)());
+            for schedule in self
+                .refresh_retry
+                .iter_mut()
+                .map(|retry| &mut retry.schedule)
+                .chain(self.workspace_retry.iter_mut())
+            {
+                let now = schedule.now(checked_at);
+                if !schedule.manual_used && now >= schedule.server_at && now < schedule.at {
+                    schedule.manual_used = true;
+                    schedule.at = now;
+                }
+            }
         }
         self.refresh(started_at, current)
     }
@@ -1533,7 +1742,7 @@ impl Engine {
         started_at: i64,
         current: &impl Fn() -> bool,
     ) -> Result<(), Failure> {
-        self.offline_receipt_principal = None;
+        let previous_principal = self.offline_receipt_principal.take();
         let Some(config) = self.config.clone() else {
             return Ok(());
         };
@@ -1598,8 +1807,78 @@ impl Engine {
             self.status = AuthStatus::SignedIn;
             return Ok(());
         }
-        self.access = None;
-        let Some(saved) = self.vault.read()? else {
+        let principal = self
+            .access
+            .take()
+            .filter(|access| access.epoch == record.epoch)
+            .map(|access| (self.generation, access.session.clone()))
+            .or(previous_principal);
+        if self
+            .refresh_retry
+            .as_ref()
+            .is_none_or(|retry| retry.schedule.epoch != record.epoch)
+        {
+            let schedule = match self.workspace_retry.take() {
+                Some(retry) if retry.epoch == record.epoch => Some(retry),
+                _ => guard.read_retry()?.and_then(|bytes| {
+                    match serde_json::from_slice::<Option<RetrySchedule>>(&bytes) {
+                        Ok(schedule) => schedule.filter(|retry| retry.epoch == record.epoch),
+                        Err(_) => {
+                            tracing::warn!("Cloud ignored a damaged retry schedule");
+                            None
+                        }
+                    }
+                }),
+            };
+            self.refresh_retry = schedule.map(|mut schedule| {
+                if schedule.timer.is_none() && self.monotonic_retries {
+                    schedule.timer = Some((std::time::Instant::now(), checked_at));
+                }
+                RefreshRetry {
+                    schedule,
+                    verification: None,
+                }
+            });
+        }
+        if let Some(retry) = &self.refresh_retry
+            && retry.schedule.now(checked_at) < retry.schedule.at
+            && (principal.is_some() || retry.schedule.failure == Failure::CredentialFailed)
+        {
+            if principal
+                .as_ref()
+                .is_some_and(|(_, session)| session.expires_at <= checked_at)
+            {
+                return Err(Failure::ReauthRequired);
+            }
+            self.offline_receipt_principal = principal;
+            return Err(Failure::Offline);
+        }
+        let saved = match self.vault.read() {
+            Ok(saved) => saved,
+            Err(Failure::CredentialFailed) => {
+                if self
+                    .refresh_retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.schedule.now(checked_at) < retry.schedule.at)
+                {
+                    return Err(Failure::Offline);
+                }
+                self.offline_receipt_principal = principal;
+                let verification = self
+                    .refresh_retry
+                    .as_mut()
+                    .and_then(|retry| retry.verification.take());
+                return Err(self.defer_refresh(
+                    &guard,
+                    &record.epoch,
+                    verification,
+                    checked_at,
+                    Failure::CredentialFailed,
+                ));
+            }
+            Err(failure) => return Err(failure),
+        };
+        let Some(saved) = saved else {
             guard.replace(Phase::SignedOut)?;
             self.refresh_retry = None;
             self.status = AuthStatus::SignedOut;
@@ -1626,11 +1905,7 @@ impl Engine {
             return Err(Failure::ReauthRequired);
         }
         if let Some(retry) = &mut self.refresh_retry {
-            if retry.epoch != record.epoch {
-                self.refresh_retry = None;
-            } else if retry.at > checked_at
-                && retry.at <= checked_at.saturating_add(MAX_REFRESH_RETRY_SECONDS)
-            {
+            if retry.schedule.at > retry.schedule.now(checked_at) {
                 self.offline_receipt_principal = Some((self.generation, credential.session));
                 return Err(Failure::Offline);
             } else if let Some(verification) = retry.verification.take()
@@ -1696,12 +1971,15 @@ impl Engine {
                     guard.write(&record)?;
                     return Err(Failure::Cancelled);
                 }
-                tracing::debug!(
-                    stage = "token_exchange",
-                    failure = "before_send",
-                    "Cloud refresh deferred"
-                );
-                return Err(self.defer_refresh(credential, None, started_at));
+                self.offline_receipt_principal =
+                    Some((self.generation, credential.session.clone()));
+                return Err(self.defer_refresh(
+                    guard,
+                    &credential.epoch,
+                    None,
+                    started_at,
+                    Failure::OfflineBeforeSend,
+                ));
             }
             Err(_) if !current() => return Err(Failure::Cancelled),
             Err(failure) => {
@@ -1761,21 +2039,24 @@ impl Engine {
     /// worker or the engine lock between attempts.
     fn defer_refresh(
         &mut self,
-        credential: &Credential,
+        guard: &Guard,
+        epoch: &str,
         verification: Option<RefreshVerification>,
         checked_at: i64,
+        failure: Failure,
     ) -> Failure {
-        let delay = self
-            .refresh_retry
-            .as_ref()
-            .map_or(1, |retry| (retry.delay * 2).min(MAX_REFRESH_RETRY_SECONDS));
+        let schedule = RetrySchedule::next(
+            self.refresh_retry.as_ref().map(|retry| &retry.schedule),
+            epoch,
+            checked_at.max((self.clock)()),
+            failure,
+            self.monotonic_retries,
+        );
+        schedule.persist(guard);
         self.refresh_retry = Some(RefreshRetry {
-            epoch: credential.epoch.clone(),
-            at: checked_at.max((self.clock)()).saturating_add(delay),
-            delay,
+            schedule,
             verification,
         });
-        self.offline_receipt_principal = Some((self.generation, credential.session.clone()));
         Failure::Offline
     }
 
@@ -1796,6 +2077,21 @@ impl Engine {
         let expired_bearer = verification.lifetime.expires_at <= (self.clock)();
         match verified {
             Ok((session, expires_at)) if current() && successor.session.same_grant(&session) => {
+                if let Some(retry) = &self.refresh_retry {
+                    tracing::info!(
+                        attempts = retry.schedule.attempts,
+                        elapsed = checked_at
+                            .max((self.clock)())
+                            .saturating_sub(retry.schedule.started),
+                        "Cloud access verified after retry"
+                    );
+                    if guard.write_retry(b"null").is_err() {
+                        tracing::warn!("Cloud could not clear the retry schedule");
+                    }
+                    if !current() {
+                        return self.reject_refresh(guard, config, tokens, successor, current);
+                    }
+                }
                 self.install_access(
                     verification.tokens.access_token,
                     expires_at,
@@ -1804,11 +2100,24 @@ impl Engine {
                 );
                 Ok(())
             }
-            Err(Failure::Offline | Failure::OfflineBeforeSend) if current() => {
-                Err(self.defer_refresh(successor, Some(verification), checked_at))
-            }
-            Err(Failure::ReauthRequired) if current() && expired_bearer => {
-                Err(self.defer_refresh(successor, None, checked_at))
+            Err(failure)
+                if current()
+                    && (matches!(
+                        failure,
+                        Failure::Offline
+                            | Failure::OfflineBeforeSend
+                            | Failure::Temporary { .. }
+                            | Failure::Unavailable
+                    ) || (failure == Failure::ReauthRequired && expired_bearer)) =>
+            {
+                self.offline_receipt_principal = Some((self.generation, successor.session.clone()));
+                Err(self.defer_refresh(
+                    guard,
+                    &successor.epoch,
+                    (!expired_bearer).then_some(verification),
+                    checked_at,
+                    failure,
+                ))
             }
             _ => self.reject_refresh(guard, config, tokens, successor, current),
         }

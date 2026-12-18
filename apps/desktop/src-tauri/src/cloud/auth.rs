@@ -192,6 +192,11 @@ fn debug_loopback_http(url: &Url) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
     Offline,
+    /// HTTP dispatch occurred. Only a replay-safe operation can use this delay.
+    Temporary {
+        status: u16,
+        retry_after: Option<i64>,
+    },
     /// Token exchange failed during connection setup before sending HTTP proof.
     /// Timeouts and failures after dispatch cannot use this retry-safe outcome.
     OfflineBeforeSend,
@@ -859,6 +864,26 @@ pub(super) fn client(url: &Url) -> Result<reqwest::blocking::Client, Failure> {
     builder.build().map_err(|_| Failure::Offline)
 }
 
+/// Accept delta seconds or an IMF-fixdate. Reject dates with a wrong weekday.
+fn retry_after(value: &str, now: i64) -> Option<i64> {
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.parse().ok();
+    }
+    Some(http_timestamp(value)?.saturating_sub(now).max(0))
+}
+
+fn http_timestamp(value: &str) -> Option<i64> {
+    use time::{OffsetDateTime, format_description::well_known::Rfc2822};
+
+    let date = value.strip_suffix(" GMT")?;
+    let timestamp = OffsetDateTime::parse(value, &Rfc2822).ok()?;
+    if timestamp.format(&Rfc2822).ok()?.strip_suffix(" +0000")? != date {
+        return None;
+    }
+    Some(timestamp.unix_timestamp())
+}
+
 /// Bound successful JSON and map status/read errors to closed safe failures.
 fn decode<T: serde::de::DeserializeOwned>(
     response: reqwest::blocking::Response,
@@ -866,6 +891,22 @@ fn decode<T: serde::de::DeserializeOwned>(
     let status = response.status();
     if [400, 401, 403].contains(&status.as_u16()) {
         return Err(Failure::Rejected);
+    }
+    if matches!(status.as_u16(), 408 | 429 | 500..=599) {
+        let now = response
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|header| http_timestamp(header.to_str().ok()?))
+            .unwrap_or_else(super::now);
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|header| header.to_str().ok())
+            .and_then(|value| retry_after(value, now));
+        return Err(Failure::Temporary {
+            status: status.as_u16(),
+            retry_after,
+        });
     }
     if status != reqwest::StatusCode::OK {
         return Err(Failure::Offline);

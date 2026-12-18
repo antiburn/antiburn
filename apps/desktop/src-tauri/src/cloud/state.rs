@@ -291,28 +291,9 @@ impl Guard {
     }
 
     fn read_record(&self, closing: bool) -> Result<Record, Failure> {
-        #[cfg(windows)]
-        let file = self.owner.directory.file("state.json", false);
-        #[cfg(not(windows))]
-        let file = private_options()
-            .read(true)
-            .open(self.owner.directory.join("state.json"));
-        let file = match file {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Record::default());
-            }
-            Err(_) => return Err(Failure::CredentialFailed),
+        let Some(bytes) = self.read_bytes("state.json")? else {
+            return Ok(Record::default());
         };
-        #[cfg(not(windows))]
-        verify_file(&file)?;
-        let mut bytes = Vec::new();
-        file.take(4097)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Failure::CredentialFailed)?;
-        if bytes.len() > 4096 {
-            return Err(Failure::CredentialFailed);
-        }
         let parsed: StateFields = match serde_json::from_slice(&bytes) {
             Ok(value) => value,
             Err(_) if closing => return Ok(Record::default()),
@@ -326,31 +307,66 @@ impl Guard {
         {
             return Err(Failure::CredentialFailed);
         }
-        let record = match serde_json::from_slice(&bytes) {
-            Ok(record) => record,
-            Err(_) if closing => Record::default(),
+        match serde_json::from_slice(&bytes) {
+            Ok(record) => Ok(record),
+            Err(_) if closing => Ok(Record::default()),
+            Err(_) => Err(Failure::CredentialFailed),
+        }
+    }
+
+    /// Retry metadata cannot grant access or change the committed generation.
+    pub(super) fn read_retry(&self) -> Result<Option<Vec<u8>>, Failure> {
+        self.read_bytes("retry.json")
+    }
+
+    /// Keep the retry schedule separate so older clients can still read state.json.
+    pub(super) fn write_retry(&self, bytes: &[u8]) -> Result<(), Failure> {
+        self.write_bytes("retry.tmp", "retry.json", bytes)
+    }
+
+    fn read_bytes(&self, name: &str) -> Result<Option<Vec<u8>>, Failure> {
+        #[cfg(windows)]
+        let file = self.owner.directory.file(name, false);
+        #[cfg(not(windows))]
+        let file = private_options()
+            .read(true)
+            .open(self.owner.directory.join(name));
+        let file = match file {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
             Err(_) => return Err(Failure::CredentialFailed),
         };
-        Ok(record)
+        #[cfg(not(windows))]
+        verify_file(&file)?;
+        let mut bytes = Vec::new();
+        file.take(4097)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Failure::CredentialFailed)?;
+        if bytes.len() > 4096 {
+            return Err(Failure::CredentialFailed);
+        }
+        Ok(Some(bytes))
     }
 
     /// Flush a private replacement before rename and directory sync. A failure
     /// must leave the engine closed; it cannot establish successful credential cleanup.
     pub fn write(&mut self, value: &Record) -> Result<(), Failure> {
         let bytes = serde_json::to_vec(value).map_err(|_| Failure::CredentialFailed)?;
-        self.write_bytes(&bytes)
+        self.write_bytes("state.tmp", "state.json", &bytes)
     }
 
     #[cfg(windows)]
-    fn write_bytes(&self, bytes: &[u8]) -> Result<(), Failure> {
-        replace_private_file(&self.owner.directory, "state.tmp", "state.json", bytes)
+    fn write_bytes(&self, temporary: &str, name: &str, bytes: &[u8]) -> Result<(), Failure> {
+        replace_private_file(&self.owner.directory, temporary, name, bytes)
             .map_err(|_| Failure::CredentialFailed)
     }
 
     #[cfg(not(windows))]
-    fn write_bytes(&self, bytes: &[u8]) -> Result<(), Failure> {
+    fn write_bytes(&self, temporary: &str, name: &str, bytes: &[u8]) -> Result<(), Failure> {
         let directory = &self.owner.directory;
-        let temporary = directory.join("state.tmp");
+        let temporary = directory.join(temporary);
         // The owner lock excludes other writers. Discard any uncommitted write.
         match fs::remove_file(&temporary) {
             Ok(()) => (),
@@ -367,8 +383,7 @@ impl Guard {
                 .and_then(|()| file.sync_all())
                 .map_err(|_| Failure::CredentialFailed)?;
             drop(file);
-            fs::rename(&temporary, directory.join("state.json"))
-                .map_err(|_| Failure::CredentialFailed)?;
+            fs::rename(&temporary, directory.join(name)).map_err(|_| Failure::CredentialFailed)?;
             sync_directory(directory)
         })();
         if result.is_err() {

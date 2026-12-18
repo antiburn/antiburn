@@ -760,7 +760,12 @@ async fn check_access(
                     }
                     Err(error) => (
                         Availability::WorkspaceAccess,
-                        matches!(error, Failure::Offline | Failure::OfflineBeforeSend),
+                        matches!(
+                            error,
+                            Failure::Offline
+                                | Failure::OfflineBeforeSend
+                                | Failure::Temporary { .. }
+                        ),
                     ),
                 }
             };

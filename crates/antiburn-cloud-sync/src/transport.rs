@@ -32,6 +32,9 @@ use tokio::{
 use tokio_util::io::ReaderStream;
 
 #[cfg(test)]
+#[path = "tests/transport_retry_tests.rs"]
+mod retry_tests;
+#[cfg(test)]
 #[path = "tests/transport_saved_part_tests.rs"]
 mod saved_part_tests;
 mod signed;
@@ -779,9 +782,7 @@ impl HttpTransport {
             None,
         )?;
         self.dispatch.check_owner()?;
-        if !response.status().is_success() {
-            return Err(TransportError::Offline.into());
-        }
+        check_put(response.status(), response.headers(), &mut self.retry_wait)?;
         Ok(())
     }
 
@@ -1244,6 +1245,20 @@ fn debug_loopback_http(url: &Url) -> bool {
         }
 }
 
+/// A signed URL rejection says nothing about the API bearer. The next turn
+/// checks saved status before it requests another URL for a missing part.
+fn check_put(
+    status: StatusCode,
+    headers: &HeaderMap,
+    retry_wait: &mut Option<RetryWait>,
+) -> Result<(), TransportError> {
+    if status.is_success() {
+        return Ok(());
+    }
+    *retry_wait = retry_after(headers).map(RetryWait::Delivery);
+    Err(TransportError::Offline)
+}
+
 async fn read_api(
     mut response: Response,
     route: Route<'_>,
@@ -1251,7 +1266,10 @@ async fn read_api(
 ) -> Result<ApiResponse, TransportError> {
     let status = response.status().as_u16();
     match status {
-        401 => return Err(TransportError::Unauthorized),
+        401 => {
+            *retry_wait = retry_after(response.headers()).map(RetryWait::Delivery);
+            return Err(TransportError::Unauthorized);
+        }
         403 => {
             let minimum = Duration::from_secs(60);
             let delay = retry_after(response.headers())
@@ -1261,7 +1279,7 @@ async fn read_api(
             return Err(TransportError::Unauthorized);
         }
         409 => return Err(TransportError::Conflict),
-        429 | 500..=599 => {
+        408 | 429 | 500..=599 => {
             *retry_wait = retry_after(response.headers()).map(RetryWait::Delivery);
             if status != 429 {
                 return Err(TransportError::Offline);
@@ -1298,24 +1316,43 @@ async fn read_api(
     })
 }
 
-/// Accept one delay or HTTP date and bound the service-directed wait.
+/// Accept one delay or HTTP date. Only local backoff has a five-minute cap.
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let mut values = headers.get_all(reqwest::header::RETRY_AFTER).iter();
-    let value = values.next()?.to_str().ok()?;
+    let value = values.next()?.to_str().ok()?.trim();
     if values.next().is_some() {
         return None;
     }
-    let seconds = value.parse::<u64>().ok().or_else(|| {
-        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822)
-            .ok()
-            .map(|deadline| {
-                deadline
-                    .unix_timestamp()
-                    .saturating_sub(time::OffsetDateTime::now_utc().unix_timestamp())
-                    .max(1) as u64
-            })
-    })?;
-    Some(Duration::from_secs(seconds.clamp(1, 300)))
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let seconds = if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        value.parse::<i64>().ok()?
+    } else {
+        // Use the server clock when available so a fast local clock cannot
+        // shorten the wait. The queue starts this delay after the request.
+        let server_time = headers
+            .get(reqwest::header::DATE)
+            .and_then(|date| http_timestamp(date.to_str().ok()?))
+            .unwrap_or(now);
+        http_timestamp(value)?.checked_sub(server_time)?
+    };
+    let seconds = seconds.max(1);
+    // The durable deadline must fit in SQLite as Unix milliseconds.
+    now.checked_add(seconds)?
+        .checked_add(1)?
+        .checked_mul(1_000)?;
+    Some(Duration::from_secs(seconds as u64))
+}
+
+fn http_timestamp(value: &str) -> Option<i64> {
+    if value.len() != 29 || !value.ends_with(" GMT") {
+        return None;
+    }
+    let date =
+        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822).ok()?;
+    // The mail date parser ignores the weekday.
+    let weekday = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        [usize::from(date.weekday().number_days_from_monday())];
+    value.starts_with(weekday).then(|| date.unix_timestamp())
 }
 
 async fn read_bounded(response: &mut Response) -> Result<Vec<u8>, TransportError> {

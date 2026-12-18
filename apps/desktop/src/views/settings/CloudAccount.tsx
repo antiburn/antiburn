@@ -295,7 +295,9 @@ export function CloudAccount({
                     ? "Folder sync setup is unavailable."
                     : "Could not verify your workspaces."
                 : offline
-                  ? "Folder sync is unavailable."
+                  ? cloud.reconnecting
+                    ? "Folder settings will return when Antiburn reconnects."
+                    : "Folder sync is unavailable."
                   : cloud.authEnabled
                     ? "Sign in to choose folders to sync."
                     : "Uploads are unavailable on this device."

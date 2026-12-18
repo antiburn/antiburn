@@ -363,16 +363,19 @@ Before sending a refresh, Desktop saves a reauthentication state. A lost reply
 cannot cause a second exchange with the same proof. A connection failure known
 to occur before dispatch permits retry. An HTTP error such as `429` or `503`
 does not establish that the proof is unused. If Desktop cannot read the
-credential before dispatch, the credential remains unused.
+credential before dispatch, the credential remains unused. Without a matching
+successor, an uncertain exchange requires sign-in. The public API does not
+provide a way to recover the result of that exchange.
 
 When Desktop gets a matching rotation reply, it saves the new refresh proof
 in the OS credential store and commits the active generation. Recovery after
 restart requires both writes to complete. A temporary failure during account
 or workspace verification keeps the saved proof. It does not permit service
 reads or uploads with the new access token. Desktop
-retries verification with increasing delays of up to 30 seconds between
-attempts, and checks for recovery in the background. **Check again** requests
-an immediate attempt. If Desktop restarts
+retries verification in the background with increasing delays of up to five
+minutes. A valid `Retry-After` can extend the delay. Desktop saves the retry
+schedule for the current grant. **Check again** can shorten a local delay
+once, but cannot override a server deadline. If Desktop restarts
 or the unverified access token expires, it uses only the saved successor on
 the next exchange. A rejected or mismatched verification still closes the grant.
 Settings and the CLI distinguish temporary unavailability from a requirement
