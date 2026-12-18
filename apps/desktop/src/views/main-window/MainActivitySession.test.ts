@@ -1520,6 +1520,46 @@ describe("MainActivitySession", () => {
     },
   )
 
+  it("keeps an enabled visit during initial account binding and isolates logout or identity changes", async () => {
+    mocks.watchCloudAccount.mockImplementation(async (handler) => {
+      mocks.events.set("cloudAccount", handler)
+    })
+    const { session } = start()
+    await ready(session)
+    const key = commitDetail(session)
+    const account = mocks.events.get("cloudAccount")!
+    const views = () =>
+      mocks.noteInteraction.mock.calls
+        .map(([event]) => event)
+        .filter(({ kind }) => kind === "sessionDetailViewed")
+
+    account({
+      status: "signed_in",
+      identity: { id: "first", login: "fixture" },
+      analyticsRequired: true,
+    })
+    commitDetail(session)
+    expect(views()).toHaveLength(1)
+    session.noteDetailAction(key, { kind: "sessionDetailTabSelected", tab: "tools" })
+    expect(mocks.noteInteraction).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "sessionDetailTabSelected", visit: views()[0].visit }),
+    )
+
+    account({
+      status: "signed_in",
+      identity: { id: "second", login: "fixture" },
+      analyticsRequired: true,
+    })
+    commitDetail(session)
+    expect(views()).toHaveLength(2)
+    expect(views()[1].visit).not.toBe(views()[0].visit)
+
+    account({ status: "signed_out", identity: null, analyticsRequired: false })
+    commitDetail(session)
+    expect(views()).toHaveLength(3)
+    expect(views()[2].visit).not.toBe(views()[1].visit)
+  })
+
   it("retires the visible visit and any pending visit ID across consent changes", async () => {
     const { session } = start()
     await ready(session)

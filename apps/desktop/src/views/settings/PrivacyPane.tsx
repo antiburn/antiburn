@@ -209,15 +209,22 @@ export function PrivacyPane({
       {analyticsSupported ? (
         <SectionGroup title="Analytics">
           <Card>
-            <SettingsToggleRow
-              searchId="analytics"
-              description={
-                policyUnknown
-                  ? account.accountReadFailed
-                    ? "Could not check your account. Check your sign-in in Sessions."
-                    : "Checking sign-in…"
-                  : required
-                    ? `On. Antiburn sends analytics linked to your Cloud account${operator ? ` to ${operator}` : ""}. While signed in, you can’t turn off analytics with this switch or ANTIBURN_ANALYTICS_ENABLED=false.`
+            {required && !policyUnknown ? (
+              <SettingsRow
+                searchId="analytics"
+                description={`Antiburn sends analytics linked to your Cloud account${operator ? ` to ${operator}` : ""}. While signed in, you can’t turn off analytics or use ANTIBURN_ANALYTICS_ENABLED=false to stop it.`}
+                trailing={
+                  <StatusText tone="secondary">On · Required by your Cloud account</StatusText>
+                }
+              />
+            ) : (
+              <SettingsToggleRow
+                searchId="analytics"
+                description={
+                  policyUnknown
+                    ? account.accountReadFailed
+                      ? "Could not check your account."
+                      : "Checking sign-in…"
                     : analyticsEnvironmentDisabled
                       ? "Off for this launch because ANTIBURN_ANALYTICS_ENABLED=false. Remove it to use this setting."
                       : loaded && !settings.analyticsEnabled
@@ -225,20 +232,27 @@ export function PrivacyPane({
                         : `Sends app launches, first-run progress, feature use, error categories, coarse Claude reset status, and hourly bands for antiburn's own resource use${
                             operator ? ` to ${operator}` : ""
                           }. Never prompts, sessions, source code, filenames, or paths.`
-              }
-              // Gated on `loaded` as well as support. The controller starts from
-              // DEFAULT_SETTINGS, where this is on, so an unguarded row would
-              // paint "on" for an upgraded install whose stored answer is off —
-              // and a click in that window would write the default back as
-              // though the reader had chosen it.
-              checked={
-                required ||
-                (!analyticsEnvironmentDisabled && loaded && settings.analyticsEnabled)
-              }
-              onChange={(next) => void update({ analyticsEnabled: next })}
-              dimmed={!loaded}
-              disabled={required || policyUnknown || analyticsEnvironmentDisabled || !loaded}
-            />
+                }
+                // Gated on `loaded` as well as support. The controller starts from
+                // DEFAULT_SETTINGS, where this is on, so an unguarded row would
+                // paint "on" for an upgraded install whose stored answer is off —
+                // and a click in that window would write the default back as
+                // though the reader had chosen it.
+                checked={!analyticsEnvironmentDisabled && loaded && settings.analyticsEnabled}
+                onChange={(next) => void update({ analyticsEnabled: next })}
+                dimmed={!loaded}
+                disabled={policyUnknown || analyticsEnvironmentDisabled || !loaded}
+              >
+                {policyUnknown && account.accountReadFailed && (
+                  <PushButton
+                    disabled={account.accountLoading}
+                    onClick={() => void cloudSession.load({ retryNow: true })}
+                  >
+                    Check again
+                  </PushButton>
+                )}
+              </SettingsToggleRow>
+            )}
           </Card>
           <p className="type-body px-1 text-pretty text-label-secondary">
             Signing in links this installation to your Cloud user ID, including events collected
@@ -247,7 +261,7 @@ export function PrivacyPane({
             can still send pending events and account links with their original IDs, even when
             analytics is off.
           </p>
-          {/* The switch's terms sit below the card rather than inside it, which
+          {/* The analytics terms sit below the card rather than inside it, which
             is the same shape the Privacy group above uses. A `Disclosure`
             owns its own hairline and its own 4px inset; nesting the group in
             a `Card` lands a second border directly on the card's own. */}

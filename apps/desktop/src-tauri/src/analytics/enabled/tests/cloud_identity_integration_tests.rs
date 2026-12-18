@@ -13,6 +13,13 @@ fn locked_vault_defers_disabled_startup_cleanup_until_the_account_is_known() {
         store.analytics_user_id().unwrap().as_deref(),
         Some("restored")
     );
+    assert!(cloud_identity_needs_recovery());
+    assert!(
+        account_bound(&store),
+        "a paused account still requires analytics"
+    );
+    reconcile_after_resolution(&store, None, false, true).unwrap();
+    assert!(!account_bound(&store));
     let (signed_out, _directory) = opt_out_transition_store();
     reconcile_after_resolution(&signed_out, None, false, true).unwrap();
     assert!(signed_out.analytics_identity().unwrap().is_none());

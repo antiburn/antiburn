@@ -154,6 +154,7 @@ export class MainActivitySession {
   private initialized = false
   private listRunning = false
   private analyticsRequired = false
+  private cloudIdentityId: string | null = null
   private analyticsEnvironmentDisabled = false
   private analyticsSupported = true
   private cloudReceiptScope: NonNullable<CloudSnapshot["sessionReceiptScope"]> | null = null
@@ -448,11 +449,29 @@ export class MainActivitySession {
   private applyCloudAccount(account: CloudSnapshot | null): void {
     // Receipt expiry alone does not end the account's analytics requirement.
     const required = account?.analyticsRequired === true
+    const identityId = account?.identity?.id ?? null
+    const identityRetired =
+      this.cloudIdentityId !== null &&
+      (account?.status === "signed_out" ||
+        (identityId !== null && identityId !== this.cloudIdentityId))
+    if (account?.status === "signed_out" || identityId !== null)
+      this.cloudIdentityId = identityId
     if (account && required !== this.analyticsRequired) {
+      const captureWasEnabled =
+        this.analyticsRequired ||
+        (!this.analyticsEnvironmentDisabled && this.snapshot.settings.analyticsEnabled)
       this.analyticsRequired = required
+      const captureIsEnabled =
+        required ||
+        (!this.analyticsEnvironmentDisabled && this.snapshot.settings.analyticsEnabled)
+      if (captureWasEnabled !== captureIsEnabled || identityRetired) {
+        this.pendingVisit = null
+        this.concealDetail()
+      }
+      this.update({})
+    } else if (identityRetired) {
       this.pendingVisit = null
       this.concealDetail()
-      this.update({})
     }
     const scope = account?.sessionReceiptScope
     const next = scope && scope.expiresAt * 1000 > Date.now() ? scope : null
@@ -964,6 +983,7 @@ export class MainActivitySession {
     this.cancelAllocationRead()
     this.generation += 1
     this.analyticsRequired = false
+    this.cloudIdentityId = null
     this.applyCloudAccount(null)
     this.workVersion += 1
     this.listWorkVersion += 1

@@ -1814,12 +1814,22 @@ mod enabled {
     }
 
     #[cfg(feature = "cloud")]
+    pub(crate) fn cloud_identity_needs_recovery() -> bool {
+        IDENTITY_UNCERTAIN.load(Ordering::Acquire)
+    }
+
+    /// Settings follows the durable binding even while a locked vault pauses capture.
+    #[cfg(feature = "cloud")]
     pub(crate) fn cloud_required(app: &tauri::AppHandle) -> bool {
         available()
-            && !IDENTITY_UNCERTAIN.load(Ordering::Acquire)
             && app
                 .try_state::<Store>()
-                .is_some_and(|store| store.analytics_user_id().ok().flatten().is_some())
+                .is_some_and(|store| account_bound(&store))
+    }
+
+    #[cfg(feature = "cloud")]
+    fn account_bound(store: &Store) -> bool {
+        store.analytics_user_id().ok().flatten().is_some()
     }
 
     /// Called by the serialized Cloud controller. Never wait for HTTP here:

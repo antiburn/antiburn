@@ -931,9 +931,10 @@ describe("SettingsView", () => {
       })
       render(<SettingsView />)
       fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
-      const toggle = await screen.findByRole("switch", { name: "Share product analytics" })
-      await waitFor(() => expect(toggle).toBeChecked())
-      expect(toggle).toBeDisabled()
+      await screen.findByText("On · Required by your Cloud account")
+      expect(
+        screen.queryByRole("switch", { name: "Share product analytics" }),
+      ).not.toBeInTheDocument()
       expect(screen.getByText(/including events collected before sign-in/i)).toHaveTextContent(
         /can still send pending events and account links/i,
       )
@@ -943,16 +944,49 @@ describe("SettingsView", () => {
         analyticsRequired: true,
         identity: { id: "test", login: "test" },
       })
-      expect(toggle).toBeChecked()
-      expect(toggle).toBeDisabled()
-      fireEvent.click(toggle)
+      expect(screen.getByText("On · Required by your Cloud account")).toBeInTheDocument()
+      expect(
+        screen.queryByRole("switch", { name: "Share product analytics" }),
+      ).not.toBeInTheDocument()
       emit("cloud:changed", signedOut)
+      const toggle = screen.getByRole("switch", { name: "Share product analytics" })
       expect(toggle).not.toBeChecked()
       if (analyticsEnvironmentDisabled) expect(toggle).toBeDisabled()
       else expect(toggle).toBeEnabled()
       expect(invoke).not.toHaveBeenCalledWith("set_settings", expect.anything())
     },
   )
+
+  it("offers a local retry when the analytics account check fails", async () => {
+    let reads = 0
+    mockCommands({
+      app_info: { ...INFO, cloudEnabled: true },
+      cloud_status: () => {
+        if (++reads === 1) throw new Error("Account read failed")
+        return {
+          authEnabled: true,
+          status: "signed_out",
+          analyticsRequired: false,
+          identity: null,
+          draft: { screen: "handoff" },
+        }
+      },
+    })
+    render(<SettingsView />)
+    fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
+
+    const retry = await screen.findByRole("button", { name: "Check again" })
+    expect(screen.getByText("Could not check your account.")).toBeInTheDocument()
+    expect(screen.getByRole("switch", { name: "Share product analytics" })).toBeDisabled()
+    fireEvent.click(retry)
+
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cloud_status", { retryNow: true }))
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Check again" })).not.toBeInTheDocument(),
+    )
+    expect(screen.getByRole("switch", { name: "Share product analytics" })).toBeEnabled()
+    expect(invoke).not.toHaveBeenCalledWith("set_settings", expect.anything())
+  })
 
   it("shows the process-level analytics opt-out", async () => {
     mockCommands({
