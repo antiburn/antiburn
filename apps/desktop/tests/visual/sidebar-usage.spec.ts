@@ -23,7 +23,7 @@ for (const appearance of ["Dials", "Bars"] as const) {
     await page.goto(
       "/tests/visual/?surface=main&state=populated&onboarding=complete&promoAge=0",
     )
-    const promo = page.getByRole("button", { name: "antiburn for teams" })
+    const promo = page.getByRole("button", { name: "antiburn for teams", exact: true })
     const usage = page.locator(".sidebar-usage-limits")
     const meter = usage.getByRole("button", { name: /^Codex/ })
     const empty = usage.getByRole("button", { name: "Pin usage limits" })
@@ -154,7 +154,9 @@ test("the last-unpin fade starts with the empty pin visible and focused", async 
   const dialog = page.getByRole("dialog", { name: "Usage limits" })
   const empty = usage.locator(".sidebar-pin-usage")
   await page.getByRole("button", { name: "Hide antiburn for teams promotion" }).press("Enter")
-  await expect(page.getByRole("button", { name: "antiburn for teams" })).toHaveCount(0)
+  await expect(
+    page.getByRole("button", { name: "antiburn for teams", exact: true }),
+  ).toHaveCount(0)
   await usage.getByRole("button", { name: /^Codex/ }).click()
   await dialog.getByRole("button", { name: /^Unpin Codex/ }).click()
   await empty.locator("svg").evaluate((icon) => {
@@ -178,7 +180,7 @@ test("the empty pin reveals from the left when the sidebar promo is dismissed", 
   await page.goto(
     "/tests/visual/?surface=main&state=populated&onboarding=complete&promoAge=0&usage=off",
   )
-  const launcher = page.getByRole("button", { name: "antiburn for teams" })
+  const launcher = page.getByRole("button", { name: "antiburn for teams", exact: true })
   const empty = page.getByRole("button", { name: "Pin usage limits" })
   const icon = empty.locator("svg")
   const label = empty.getByText("Pin usage limits")
