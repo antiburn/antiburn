@@ -27,6 +27,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   delete document.documentElement.dataset.theme
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -117,4 +118,55 @@ it("retains the animated source when the window loses focus", () => {
     window.dispatchEvent(new Event("focus"))
   })
   expect(image).toHaveAttribute("src", "/dark.gif")
+})
+
+const sequence = {
+  ...media,
+  loop: { src: "/dark-idle.webp", after_ms: 3600 },
+  light: { ...media.light, loop: { src: "/light-idle.webp", after_ms: 3600 } },
+}
+
+it("hands off the intro to the looping result without replaying the intro", () => {
+  vi.useFakeTimers()
+  render(<PromotionMedia media={sequence} />)
+  const image = preview().querySelector("img")!
+  // The delay starts when the intro loads, not when the card mounts.
+  act(() => vi.advanceTimersByTime(5000))
+  expect(image).toHaveAttribute("src", "/light.webp")
+  fireEvent.load(image)
+  act(() => vi.advanceTimersByTime(3599))
+  expect(image).toHaveAttribute("src", "/light.webp")
+  act(() => vi.advanceTimersByTime(1))
+  expect(image).toHaveAttribute("src", "/light-idle.webp")
+  fireEvent.load(image)
+  act(() => vi.advanceTimersByTime(10_000))
+  expect(image).toHaveAttribute("src", "/light-idle.webp")
+  act(() => {
+    reduced = true
+    changes.dispatchEvent(new Event("change"))
+  })
+  expect(image).toHaveAttribute("src", "/light.png")
+  act(() => {
+    reduced = false
+    changes.dispatchEvent(new Event("change"))
+  })
+  expect(image).toHaveAttribute("src", "/light-idle.webp")
+  fireEvent.error(image)
+  expect(image).toHaveAttribute("src", "/light.png")
+})
+
+it("cancels the prior intro timer when the theme changes", async () => {
+  vi.useFakeTimers()
+  const view = render(<PromotionMedia media={sequence} />)
+  fireEvent.load(preview().querySelector("img")!)
+  await act(async () => {
+    document.documentElement.dataset.theme = "dark"
+  })
+  const image = preview().querySelector("img")!
+  expect(image).toHaveAttribute("src", "/dark.gif")
+  act(() => vi.advanceTimersByTime(3600))
+  expect(image).toHaveAttribute("src", "/dark.gif")
+  fireEvent.load(image)
+  view.unmount()
+  expect(vi.getTimerCount()).toBe(0)
 })

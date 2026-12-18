@@ -1974,13 +1974,18 @@ covering the sidebar footer while open. The covered footer stays hidden and leav
 the tab order until the panel closes. Settings remains below the footer separator.
 One YAML-defined promo card appears above the usage controls when its audience
 matches. Highest priority wins, with ascending promotion ID as the tie-breaker.
-The shipped Claude Mod card targets detected Claude users.
+The antiburn for teams card appears in local-only builds and uses `team`.
 Use `rounded-popover`, `surface-card`, `p-3` padding and `gap-1` between
-its content rows. The header uses a 14px icon, a `type-body font-medium` label,
-and an optional neutral badge. YAML `icon` accepts an agent slug or `megaphone`;
-omission uses the generic megaphone in secondary ink. The Claude mark keeps its
-orange. Let the heading wrap within the card. The `type-caption` subtitle uses `label-secondary`
-and wraps naturally: Usage, resets, and pace above your prompt.
+its content rows. The header uses a decorative icon, a `type-body font-medium`
+label, and an optional neutral badge. YAML `icon` accepts an agent slug,
+`megaphone`, `team`, or `team-avatars`. The default megaphone and the team
+workspace icon use 14px in secondary ink. Agent marks use 14px and the Claude
+mark keeps its orange.
+`team-avatars` pairs the two bundled portraits from the announcement. Use
+`--control-height-small` (17px) circles with two spacing units of overlap and a
+1px `surface-overlay` ring on the front portrait. Keep the pair static.
+Let the heading wrap within the card. The `type-caption` subtitle uses
+`label-secondary` and balanced wrapping.
 Keep this in one text block. Append the optional YAML link label with a 12px right arrow inline,
 using `font-medium`, secondary `label-secondary` ink and a `space-xs` label-to-icon gap. Keep the
 affordance label and arrow together as the description wraps.
@@ -2013,8 +2018,10 @@ What’s new is reserved for recent changes. Small windows constrain the frame a
 its content. The media cell uses a 32:15 ratio (150px tall at the default width) and bottom-aligned cover fitting.
 Light-mode media and its poster switch together through the optional YAML `media.light` variant.
 The base source remains the dark-mode fallback. Theme changes reset media failures;
-reduced motion still shows the poster. Animated images keep looping across focus
+reduced motion still shows the poster. Animated images keep their playback state across focus
 changes without swapping sources or resetting playback.
+An optional media loop starts after the intro loads and its configured delay elapses.
+Keep explanatory results readable while any continuing decorative motion runs.
 Use the opaque `surface-overlay`, `rounded-promotion`, and `shadow-promotion`
 tokens. The promotion shadow retains the popover shadow in light mode. In dark mode,
 it uses `6px 0 18px rgb(0 0 0 / 0.32), 0 2px 6px rgb(0 0 0 / 0.18)`
@@ -2028,7 +2035,7 @@ The first visible panel appearance uses the Web Animations API: opacity 0 to 1,
 `scale(0.96)` to `scale(1)` from `left bottom`, `duration-medium` (180ms), and `ease-out-quart`.
 It plays once per opening, without replaying on focus, screen changes, or overlay restoration.
 Keyboard activation opens immediately. Reduced motion uses opacity only for `duration-quick` (100ms). Closing cancels the reveal immediately.
-The announcement eyebrow says Now available and uses `type-footnote` with `brand` ink.
+The optional announcement eyebrow uses `type-footnote` with `brand` ink.
 The body uses 16px horizontal padding.
 The footer uses 12px horizontal padding, 4px vertical padding, and a 48px minimum height.
 Both footer actions use `space-xs` (4px) between their label and icon.

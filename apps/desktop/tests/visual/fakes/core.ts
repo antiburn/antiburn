@@ -4,6 +4,7 @@ import type {
   CloudFolderSyncStatus,
 } from "../../../src/lib/cloudFolderSync"
 import { AGENT_SLUGS, agentDisplayName } from "../../../src/lib/presentation/agents"
+import type { Interaction } from "../../../src/lib/ipc"
 import type {
   AllowanceUsageSummaryPayload,
   LiveUsageSummaryPayload,
@@ -23,6 +24,11 @@ import {
 declare global {
   interface Window {
     __ANTIBURN_ONBOARDING_CALLS__?: string[]
+    __ANTIBURN_PROMOTION_URLS__?: string[]
+    __ANTIBURN_PROMOTION_INTERACTIONS__?: Extract<
+      Interaction,
+      { kind: "promotionInteraction" }
+    >[]
     __ANTIBURN_VISUAL_SETTINGS_CALLS__?: Array<{
       command: string
       args: Record<string, unknown> | undefined
@@ -31,7 +37,7 @@ declare global {
 }
 
 type FixtureState = "populated" | "empty" | "loading" | "error" | "long"
-type FixtureFault = "session-analysis" | "scale-save" | "peek-data"
+type FixtureFault = "session-analysis" | "scale-save" | "peek-data" | "promotion-open"
 
 const promotionHistoryKey = "antiburn.fixture.native-promotion-history"
 const retiredPromotionsKey = "antiburn.fixture.retired-promotions"
@@ -50,7 +56,10 @@ function fixtureFault(): FixtureFault | null {
   const override = window.__ANTIBURN_VISUAL_FAULT__
   const value =
     override === undefined ? new URLSearchParams(window.location.search).get("fault") : override
-  return value === "session-analysis" || value === "scale-save" || value === "peek-data"
+  return value === "session-analysis" ||
+    value === "scale-save" ||
+    value === "peek-data" ||
+    value === "promotion-open"
     ? value
     : null
 }
@@ -612,7 +621,20 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
       return new URLSearchParams(window.location.search).get("onboardingCloud") === "enabled"
         ? { ...emptyCloudSnapshot, authEnabled: true, status: "waiting" }
         : emptyCloudSnapshot
+    case "note_interaction": {
+      const interaction = args?.interaction as Interaction | undefined
+      if (interaction?.kind === "promotionInteraction") {
+        window.__ANTIBURN_PROMOTION_INTERACTIONS__ ??= []
+        window.__ANTIBURN_PROMOTION_INTERACTIONS__.push(interaction)
+      }
+      return null
+    }
     case "plugin:opener|open_url":
+      if (fault === "promotion-open") throw new Error("Fixture browser handoff failed")
+      if (typeof args?.url === "string") {
+        window.__ANTIBURN_PROMOTION_URLS__ ??= []
+        window.__ANTIBURN_PROMOTION_URLS__.push(args.url)
+      }
       return null
     case "cloud_cancel":
       return { ...emptyCloudSnapshot, status: "cancelled" }

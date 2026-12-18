@@ -1,5 +1,7 @@
-import { ArrowRight, Megaphone, X } from "lucide-react"
+import { ArrowRight, Megaphone, Users, X } from "lucide-react"
 import { useState, useSyncExternalStore, type Ref } from "react"
+import meiAvatar from "../../assets/promotions/team-mei.webp"
+import samAvatar from "../../assets/promotions/team-sam.webp"
 import { renderAgentIcon } from "../../lib/agentIcon"
 import { createExternalStore } from "../../lib/externalStore"
 import { EMPTY_LIVE_USAGE, getLiveUsage, onLiveUsageChanged } from "../../lib/ipc"
@@ -11,6 +13,31 @@ import {
   agentSessionCounts,
   subscribeAgentSessionCounts,
 } from "../../views/main-window/overview/stepSettings/agentSessionCounts"
+
+/** Render the validated sidebar artwork inside the decorative header slot. */
+function renderSidebarIcon(icon: string) {
+  if (icon === "team") return <Users size={14} className="text-label-secondary" />
+  if (icon === "megaphone") return <Megaphone size={14} className="text-label-secondary" />
+  if (icon === "team-avatars") {
+    return (
+      <>
+        <img
+          className="size-(--control-height-small) rounded-full"
+          src={samAvatar}
+          alt=""
+          draggable={false}
+        />
+        <img
+          className="-ms-2 size-(--control-height-small) rounded-full ring-1 ring-surface-overlay"
+          src={meiAvatar}
+          alt=""
+          draggable={false}
+        />
+      </>
+    )
+  }
+  return renderAgentIcon(icon, 14)
+}
 
 /** Render the eligible card and keep focus in the sidebar after retirement. */
 export function PromotionLauncher({
@@ -77,11 +104,7 @@ export function PromotionLauncher({
       >
         <span className="promotion-launcher-header flex w-full flex-wrap items-center gap-x-2 gap-y-1">
           <span aria-hidden="true" className="flex shrink-0">
-            {sidebar.icon === "megaphone" ? (
-              <Megaphone size={14} className="text-label-secondary" />
-            ) : (
-              renderAgentIcon(sidebar.icon, 14)
-            )}
+            {renderSidebarIcon(sidebar.icon)}
           </span>
           <span className="min-w-0 break-words font-medium">{sidebar.title}</span>
           {sidebar.badge && (
@@ -93,7 +116,7 @@ export function PromotionLauncher({
             </span>
           )}
         </span>
-        <span className="promotion-launcher-description w-full type-caption text-label-secondary">
+        <span className="promotion-launcher-description w-full type-caption text-balance text-label-secondary">
           {sidebar.description}
           {sidebar.link_label && (
             <>

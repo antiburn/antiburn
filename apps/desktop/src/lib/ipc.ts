@@ -22,6 +22,7 @@ import {
   type InterfaceScaleChange,
   type InterfaceScaleSource,
 } from "./interfaceScale"
+import type { PromotionCampaign } from "../promotions/types"
 import type { OnboardingInteraction } from "./onboardingAnalytics"
 import type { SettingsPane } from "./settingsPanes"
 import type { FolderAccessOutcome, FolderPermissions, ProbeRecord } from "./types/repository"
@@ -416,7 +417,7 @@ export type Interaction =
     }
   | {
       kind: "promotionInteraction"
-      campaign: "claude_mod"
+      campaign: PromotionCampaign
       action:
         | "announcement_viewed"
         | "setup_viewed"

@@ -1,4 +1,4 @@
-export type PromotionCampaign = "claude_mod"
+export type PromotionCampaign = "claude_mod" | "antiburn_cloud"
 
 export type PromotionAction =
   | { type: "screen"; label: string; target: "announcement" | "setup" }
@@ -9,6 +9,7 @@ type PromotionMediaSource = {
   kind: "image"
   src: string
   poster?: string
+  loop?: { src: string; after_ms: number }
 }
 
 export type PromotionMedia = PromotionMediaSource & {
@@ -17,7 +18,7 @@ export type PromotionMedia = PromotionMediaSource & {
 }
 
 export type PromotionFeature = {
-  icon: "gauge" | "clock"
+  icon: "gauge" | "clock" | "file-search" | "folder-check" | "cloud-check"
   title: string
   description: string
 }

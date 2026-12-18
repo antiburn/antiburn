@@ -68,7 +68,7 @@ function action(value: unknown, location: string): PromotionAction {
     if (!isAllowedPromotionUrl(parsed)) {
       fail(
         `${location}.url`,
-        "only credential-free HTTPS links within the antiburn GitHub repository are supported",
+        "expected a credential-free HTTPS link to the antiburn GitHub repository, Teams overview, or Teams signup",
       )
     }
     return { type, label: text(entry.label, `${location}.label`), url }
@@ -123,7 +123,7 @@ function parseMedia(value: unknown, location: string): PromotionMedia {
   const entry = object(
     value,
     location,
-    ["kind", "src", "poster", "alt", "light"],
+    ["kind", "src", "poster", "alt", "light", "loop"],
     ["kind", "src", "alt"],
   )
   if (entry.kind !== "image") fail(`${location}.kind`, "expected image")
@@ -133,10 +133,15 @@ function parseMedia(value: unknown, location: string): PromotionMedia {
     entry.poster === undefined ? undefined : mediaSource(entry.poster, `${location}.poster`)
   if (ANIMATED_EXTENSIONS.includes(extensionOf(src)) && poster === undefined)
     fail(`${location}.poster`, "an animated image requires a static poster")
+  const loop = entry.loop === undefined ? undefined : parseMediaLoop(entry.loop, location)
+  if (loop && !ANIMATED_EXTENSIONS.includes(extensionOf(src)))
+    fail(`${location}.src`, "a media loop requires an animated intro image")
+  if (loop?.src === src) fail(`${location}.loop.src`, "expected a separate loop image")
   return {
     kind,
     src,
     ...(poster ? { poster } : {}),
+    ...(loop ? { loop } : {}),
     alt: text(entry.alt, `${location}.alt`),
     ...(entry.light === undefined
       ? {}
@@ -144,10 +149,31 @@ function parseMedia(value: unknown, location: string): PromotionMedia {
   }
 }
 
+function parseMediaLoop(value: unknown, location: string) {
+  const entry = object(value, `${location}.loop`, ["src", "after_ms"], ["src", "after_ms"])
+  const src = mediaSource(entry.src, `${location}.loop.src`)
+  if (!ANIMATED_EXTENSIONS.includes(extensionOf(src)))
+    fail(`${location}.loop.src`, "expected an animated image")
+  const after_ms = entry.after_ms
+  if (
+    typeof after_ms !== "number" ||
+    !Number.isInteger(after_ms) ||
+    after_ms < 1 ||
+    after_ms > 2_147_483_647
+  )
+    fail(`${location}.loop.after_ms`, "expected an integer from 1 to 2147483647")
+  return { src, after_ms }
+}
+
 function parseMediaVariant(value: unknown, location: string) {
-  const entry = object(value, location, ["kind", "src", "poster"], ["kind", "src"])
+  const entry = object(value, location, ["kind", "src", "poster", "loop"], ["kind", "src"])
   const media = parseMedia({ ...entry, alt: "Theme variant" }, location)
-  return { kind: media.kind, src: media.src, ...(media.poster ? { poster: media.poster } : {}) }
+  return {
+    kind: media.kind,
+    src: media.src,
+    ...(media.poster ? { poster: media.poster } : {}),
+    ...(media.loop ? { loop: media.loop } : {}),
+  }
 }
 
 function parseFeature(value: unknown, location: string): PromotionFeature {
@@ -157,7 +183,13 @@ function parseFeature(value: unknown, location: string): PromotionFeature {
     ["icon", "title", "description"],
     ["icon", "title", "description"],
   )
-  if (entry.icon !== "gauge" && entry.icon !== "clock")
+  if (
+    entry.icon !== "gauge" &&
+    entry.icon !== "clock" &&
+    entry.icon !== "file-search" &&
+    entry.icon !== "folder-check" &&
+    entry.icon !== "cloud-check"
+  )
     fail(`${location}.icon`, "unsupported icon")
   return {
     icon: entry.icon,
@@ -224,10 +256,10 @@ function parseSidebar(value: unknown): PromotionSidebar {
   )
   const priority = entry.priority === undefined ? 0 : entry.priority
   if (!Number.isSafeInteger(priority)) fail("sidebar.priority", "expected a safe integer")
-  const icon =
-    entry.icon === undefined || entry.icon === "megaphone"
-      ? "megaphone"
-      : agentSlug(entry.icon, "sidebar.icon")
+  const icon = entry.icon === undefined ? "megaphone" : text(entry.icon, "sidebar.icon")
+  if (!["megaphone", "team", "team-avatars"].includes(icon) && !AGENT_SLUGS.includes(icon)) {
+    fail("sidebar.icon", "expected megaphone, team, team-avatars, or a known agent slug")
+  }
   return {
     title: text(entry.title, "sidebar.title"),
     description: text(entry.description, "sidebar.description"),
@@ -275,7 +307,7 @@ export function validatePromotionDefinition(value: unknown): PromotionDefinition
   let analytics: PromotionDefinition["analytics"]
   if (root.analytics !== undefined) {
     const entry = object(root.analytics, "analytics", ["campaign"], ["campaign"])
-    if (entry.campaign !== "claude_mod")
+    if (entry.campaign !== "claude_mod" && entry.campaign !== "antiburn_cloud")
       fail("analytics.campaign", "unsupported registered campaign")
     analytics = { campaign: entry.campaign }
   }

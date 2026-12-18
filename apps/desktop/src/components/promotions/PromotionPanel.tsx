@@ -1,4 +1,15 @@
-import { ArrowRight, ArrowUpRight, ChevronLeft, Clock3, Copy, Gauge, X } from "lucide-react"
+import {
+  ArrowRight,
+  ArrowUpRight,
+  ChevronLeft,
+  Clock3,
+  CloudCheck,
+  Copy,
+  FileSearch,
+  FolderCheck,
+  Gauge,
+  X,
+} from "lucide-react"
 import { useCallback, useId, useState, type Ref } from "react"
 import type { PromotionAction } from "../../promotions/types"
 import { writeClipboardText } from "../../lib/clipboard"
@@ -7,7 +18,13 @@ import type { PromotionSession, PromotionSnapshot } from "../../lib/promotions/P
 import { PromotionMedia } from "./PromotionMedia"
 import "./promotion.css"
 
-const icons = { gauge: Gauge, clock: Clock3 }
+const icons = {
+  gauge: Gauge,
+  clock: Clock3,
+  "file-search": FileSearch,
+  "folder-check": FolderCheck,
+  "cloud-check": CloudCheck,
+}
 
 class CopyFeedback {
   private timer: ReturnType<typeof setTimeout> | null = null
