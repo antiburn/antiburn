@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use super::{CloudClient, receipt::safe_capture_id, workspaces};
 use crate::{config::Config, search::open_session_database};
 
+#[cfg(test)]
+#[path = "tests/upload_locator_tests.rs"]
+mod tests;
+
 const UNAVAILABLE: &str = "could not verify local upload bindings; check Desktop sync and retry";
 
 /// Only the workspace list goes over the network. Keep the local read in one snapshot.
@@ -149,22 +153,28 @@ fn owner(db: &Connection, origin: &str, personal: &str) -> rusqlite::Result<(Str
 }
 
 /// Require both the discovery binding for this version and the queue's frozen identity.
+/// CASE keeps malformed selections out of every JSON read, regardless of predicate order.
 const SELECTIONS: &str = "
+    WITH deliveries AS (
+        SELECT issuer, resource, account_id, destination_id, source_id, capture_id, state,
+               CASE WHEN json_valid(CAST(selection AS TEXT)) THEN CAST(selection AS TEXT) END AS selection
+        FROM sync_deliveries
+        WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
+          AND destination_id IN (SELECT value FROM json_each(?4))
+    )
     SELECT d.destination_id, d.source_id, b.session_id, b.agent,
-           json_extract(CAST(d.selection AS TEXT), '$.locator'),
+           json_extract(d.selection, '$.locator'),
            d.capture_id, b.source_version, d.state
-    FROM sync_deliveries d
+    FROM deliveries d
     JOIN cloud_session_observation_binding b USING (issuer, resource, account_id, source_id)
-    WHERE d.issuer = ?1 AND d.resource = ?2 AND d.account_id = ?3
-      AND d.destination_id IN (SELECT value FROM json_each(?4))
-      AND json_extract(CAST(d.selection AS TEXT), '$.locator.native_session_id') = ?5
-      AND json_extract(CAST(d.selection AS TEXT), '$.source_version') = b.source_version
-      AND json_extract(CAST(d.selection AS TEXT), '$.service.issuer') = d.issuer
-      AND json_extract(CAST(d.selection AS TEXT), '$.service.resource') = d.resource
-      AND json_extract(CAST(d.selection AS TEXT), '$.identity.account_id') = d.account_id
-      AND json_extract(CAST(d.selection AS TEXT), '$.identity.destination_id') = d.destination_id
-      AND json_extract(CAST(d.selection AS TEXT), '$.identity.source_id') = d.source_id
-      AND json_extract(CAST(d.selection AS TEXT), '$.identity.capture_id') = d.capture_id
+    WHERE json_extract(d.selection, '$.locator.native_session_id') = ?5
+      AND json_extract(d.selection, '$.source_version') = b.source_version
+      AND json_extract(d.selection, '$.service.issuer') = d.issuer
+      AND json_extract(d.selection, '$.service.resource') = d.resource
+      AND json_extract(d.selection, '$.identity.account_id') = d.account_id
+      AND json_extract(d.selection, '$.identity.destination_id') = d.destination_id
+      AND json_extract(d.selection, '$.identity.source_id') = d.source_id
+      AND json_extract(d.selection, '$.identity.capture_id') = d.capture_id
       AND b.source_revision <> '' AND b.session_id <> '' AND b.source_version <> ''
       AND d.capture_id <> ''
       AND d.state IN ('selected','frozen','accepted','stale','blocked','revoked','recovery_required','cancelled')

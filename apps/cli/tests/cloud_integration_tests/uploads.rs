@@ -146,6 +146,89 @@ fn compares_scoped_sources_without_disclosing_queue_fields_or_writing_the_databa
 }
 
 #[test]
+fn skips_malformed_selections_beside_valid_deliveries() {
+    let (fixture, server, path) = setup();
+    populate(&path, &fixture.origin);
+    let db = Connection::open(path).unwrap();
+    db.execute(
+        "INSERT INTO sync_deliveries SELECT issuer, resource, account_id, destination_id,
+            'other/codex/other-session', 'broken', 'selected', CAST('{broken' AS BLOB)
+         FROM sync_deliveries WHERE capture_id = 'private-capture-0'",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO cloud_session_observation_binding SELECT issuer, resource, account_id,
+            source_id, 'v1', 'codex', 'other-session', 'revision'
+         FROM sync_deliveries WHERE capture_id = 'broken'",
+        [],
+    )
+    .unwrap();
+    let body = read_success(fixture.run(ARGS));
+    assert_cloud_request(server, "/v1/me/workspaces?limit=100");
+    assert_eq!(body["delivery_count"], 4);
+    assert_eq!(body["source_count"], 2);
+}
+
+fn check_workspace_pages(pages: Vec<Value>, error: &str) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let server = thread::spawn(move || {
+        for (index, page) in pages.into_iter().enumerate() {
+            let request = handle_request(&listener, |stream, _| {
+                stream
+                    .write_all(http("200 OK", &page.to_string()).as_bytes())
+                    .unwrap();
+            });
+            let mut target = "/v1/me/workspaces?limit=100".to_owned();
+            if index > 0 {
+                target.push_str(&format!("&after=page{index}"));
+            }
+            assert_request_headers(&request, "GET", &target);
+        }
+    });
+    let output = fixture.run(ARGS);
+    server.join().unwrap();
+    assert_private_error(output, error);
+}
+
+fn page(id: &str, kind: &str, next: Option<usize>) -> Value {
+    json!({
+        "items":[{"workspace_id":id, "kind":kind, "display_name":NATIVE}],
+        "page":{"limit":100,"next_cursor":next.map(|n| format!("page{n}")),"previous_cursor":null}
+    })
+}
+
+#[test]
+fn rejects_missing_personal_access_and_duplicate_ids_across_pages() {
+    check_workspace_pages(
+        vec![page(OTHER, "team", Some(1)), page(THIRD, "team", None)],
+        "access denied",
+    );
+    check_workspace_pages(
+        vec![
+            page(WORKSPACE, "personal", Some(1)),
+            page(OTHER, "team", Some(2)),
+            page(OTHER, "team", None),
+        ],
+        "invalid workspace page",
+    );
+}
+
+#[test]
+fn rejects_incomplete_workspace_access_at_the_page_limit() {
+    let mut pages = vec![page(WORKSPACE, "personal", Some(1))];
+    for n in 2..=10 {
+        pages.push(page(
+            &format!("00000000-0000-4000-8000-{n:012}"),
+            "team",
+            Some(n),
+        ));
+    }
+    check_workspace_pages(pages, "too many workspace pages");
+}
+
+#[test]
 fn refuses_ambiguous_local_owners_and_unverified_access() {
     let (fixture, server, path) = setup();
     Connection::open(path)
