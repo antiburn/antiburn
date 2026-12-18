@@ -529,12 +529,17 @@ impl<'a> SharedEngine<'a> {
     }
 }
 
-/// A worker can restore access before the next account check. Notify the folder editor when access returns.
+/// Notify views when background work changes account access. Temporary disconnects keep their existing retry path.
 fn background_auth_transition(previous: AuthStatus, next: AuthStatus) -> bool {
     previous != next
         && (previous == AuthStatus::ReauthRequired
-            || next == AuthStatus::ReauthRequired
-            || next == AuthStatus::SignedIn)
+            || matches!(
+                next,
+                AuthStatus::ReauthRequired
+                    | AuthStatus::SignedIn
+                    | AuthStatus::SignedOut
+                    | AuthStatus::CredentialFailed
+            ))
 }
 
 impl RequestAuthority for SharedEngine<'_> {

@@ -16,6 +16,7 @@ export class SidebarSignInSession {
   private report: Report | undefined
   private reportAttempt: Report | undefined
   private viewed = false
+  private reauthRequired = false
   private recoverSignIn: (() => void) | undefined
   private confirmation: ReturnType<typeof setTimeout> | undefined
 
@@ -56,9 +57,9 @@ export class SidebarSignInSession {
   }
 
   private publish(state: SidebarSignInState) {
+    if (!this.reauthRequired) this.viewed = false
     if (this.state === state) return
     this.state = state
-    if (state === null || state === "confirmed") this.viewed = false
     this.onChange(state)
   }
 
@@ -103,9 +104,14 @@ export class SidebarSignInSession {
       this.onReply?.(account)
     } catch {
       if (revision !== this.revision) return
+      // A failed cancel command does not tell us how the approval ended.
+      if (this.state === "cancelling") {
+        this.publish("waiting")
+        return
+      }
       const recover = this.recoverSignIn
       this.recoverSignIn = undefined
-      this.publish(this.state === "cancelling" ? null : "required")
+      this.publish("required")
       if (recover) this.fail(recover)
     }
   }
@@ -123,13 +129,14 @@ export class SidebarSignInSession {
       if (authEnabled && status === "signed_in") return
       this.clearConfirmation()
     }
-    let cloudSignIn: SidebarSignInState = null
-    if (authEnabled && status === "reauth_required") cloudSignIn = "required"
-    if (
-      recover &&
+    const pending = status === "opening" || status === "waiting" || status === "returned"
+    const retryable =
+      status === "cancelled" || status === "expired" || status === "browser_failed"
+    // Settings can also start approval. Keep the requirement without taking ownership of that attempt.
+    this.reauthRequired =
       authEnabled &&
-      (status === "opening" || status === "waiting" || status === "returned")
-    ) {
+      (status === "reauth_required" || (this.reauthRequired && (pending || retryable)))
+    if (recover && authEnabled && pending) {
       if (this.state === "cancelling" || status === "opening") return
       this.revision++
       this.publish(status === "waiting" ? "waiting" : "checking")
@@ -148,8 +155,7 @@ export class SidebarSignInSession {
     }
     const cancelled =
       status === "cancelled" || (status === "reauth_required" && this.state === "cancelling")
-    if (authEnabled && cancelled && this.state) cloudSignIn = "required"
-    this.publish(cloudSignIn)
+    this.publish(this.reauthRequired && !pending ? "required" : null)
     if (!recover) return
     if (cancelled) this.reportAttempt?.({ kind: "sidebarReauth", step: "cancelled" })
     else if (
@@ -168,6 +174,7 @@ export class SidebarSignInSession {
     this.clearConfirmation()
     this.recoverSignIn = undefined
     this.state = null
+    this.reauthRequired = false
     this.setAnalytics(undefined, false)
   }
 }

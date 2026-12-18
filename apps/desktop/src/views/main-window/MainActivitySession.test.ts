@@ -324,6 +324,75 @@ describe("MainActivitySession", () => {
     expect(recover).toHaveBeenCalledOnce()
   })
 
+  it("keeps the pending approval and its outcome when a cancel command fails", async () => {
+    const { session, recover, emit } = await startRecovery()
+    mocks.beginCloud.mockResolvedValueOnce({ authEnabled: true, status: "waiting" })
+    await session.beginSignIn(recover)
+    mocks.cancelCloud.mockRejectedValueOnce(new Error("command unavailable"))
+    await session.cancelSignIn()
+    expect(session.getSnapshot().cloudSignIn).toBe("waiting")
+    expect(sidebarSteps()).toEqual(["prompt_viewed", "sign_in", "cancel"])
+    expect(recover).not.toHaveBeenCalled()
+    emit("signed_in")
+    expect(session.getSnapshot().cloudSignIn).toBe("confirmed")
+    expect(sidebarSteps()).toEqual(["prompt_viewed", "sign_in", "cancel", "success"])
+  })
+
+  it("allows a second cancellation and ignores a late command error", async () => {
+    const { session, recover, emit } = await startRecovery()
+    mocks.beginCloud.mockResolvedValueOnce({ authEnabled: true, status: "waiting" })
+    await session.beginSignIn(recover)
+    mocks.cancelCloud.mockRejectedValueOnce(new Error("command unavailable"))
+    await session.cancelSignIn()
+    const cancellation = deferred<CloudSnapshot>()
+    mocks.cancelCloud.mockReturnValueOnce(cancellation.promise)
+    const pending = session.cancelSignIn()
+    emit("cancelled")
+    cancellation.reject(new Error("late"))
+    await pending
+    expect(session.getSnapshot().cloudSignIn).toBe("required")
+    expect(sidebarSteps()).toEqual([
+      "prompt_viewed",
+      "sign_in",
+      "cancel",
+      "cancel",
+      "cancelled",
+    ])
+    expect(recover).not.toHaveBeenCalled()
+  })
+
+  it.each(["cancelled", "expired", "browser_failed"] as const)(
+    "restores only a prior requirement after Settings reports %s",
+    async (status) => {
+      const { session, emit } = await startRecovery()
+      session.setSignInButtonVisible(true)
+      emit("waiting")
+      expect(session.getSnapshot().cloudSignIn).toBeNull()
+      session.setSignInButtonVisible(false)
+      emit(status)
+      emit(status)
+      expect(session.getSnapshot().cloudSignIn).toBe("required")
+      session.setSignInButtonVisible(true)
+      expect(sidebarSteps()).toEqual(["prompt_viewed"])
+      emit("signed_out")
+      emit("waiting")
+      emit(status)
+      expect(session.getSnapshot().cloudSignIn).toBeNull()
+      expect(sidebarSteps()).toEqual(["prompt_viewed"])
+    },
+  )
+
+  it("counts a new requirement after Settings completes sign-in with the prompt hidden", async () => {
+    const { session, emit } = await startRecovery()
+    session.setSignInButtonVisible(true)
+    emit("waiting")
+    session.setSignInButtonVisible(false)
+    emit("signed_in")
+    emit("reauth_required")
+    session.setSignInButtonVisible(true)
+    expect(sidebarSteps()).toEqual(["prompt_viewed", "prompt_viewed"])
+  })
+
   it("starts once, allows cancellation and ignores late launch replies", async () => {
     const { session, recover, emit } = await startRecovery()
     const launch = deferred<CloudSnapshot>()
@@ -359,6 +428,8 @@ describe("MainActivitySession", () => {
     await session.beginSignIn(recover)
     emit(status)
     emit(status)
+    if (status === "expired" || status === "browser_failed")
+      expect(session.getSnapshot().cloudSignIn).toBe("required")
     expect(recover).toHaveBeenCalledOnce()
     expect(sidebarSteps()).toEqual(["prompt_viewed", "sign_in", "failure", "open_recovery"])
   })
