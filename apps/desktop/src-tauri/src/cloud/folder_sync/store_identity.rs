@@ -4,10 +4,13 @@ use std::path::Path;
 
 /// Run on a blocking worker. Missing evidence cannot prove a volume match.
 pub(super) fn volume_key(path: &Path) -> Option<String> {
-    let key = volume_id(path).and_then(|id| normalize_id(&id));
+    // A sandbox can hide the device links on a later launch. Prefer the ID
+    // from the mount itself so link visibility cannot change a saved scope.
     #[cfg(target_os = "linux")]
-    let key = key.or_else(|| filesystem_id(path));
-    key
+    if let Some(id) = filesystem_id(path) {
+        return Some(id);
+    }
+    volume_id(path).and_then(|id| normalize_id(&id))
 }
 
 /// Containers can expose a filesystem ID without a block device link.
