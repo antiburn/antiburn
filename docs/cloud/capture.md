@@ -183,7 +183,7 @@ failures delay the affected delivery only. These waits survive a worker restart.
 
 ### Verify receipts
 
-Desktop can skip OpenCode export measurement when the current activity and
+Desktop can skip OpenCode and Cursor IDE export measurement when the current activity and
 routes match accepted receipts for every destination. An indexed session
 also needs a binding to the accepted version for its current local revision.
 Desktop checks the receipts again when it routes the observation. A new

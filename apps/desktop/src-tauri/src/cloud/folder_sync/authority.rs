@@ -24,6 +24,64 @@ use tauri::{AppHandle, Manager};
 /// for current authority for the exact original delivery before each request.
 pub(super) struct DesktopAuthority(pub(super) AppHandle);
 
+impl DesktopAuthority {
+    /// Lookups have no queued capture ID. Recheck their approved route instead
+    /// of looking for the policy row that only a reserved delivery can have.
+    pub(super) fn lookup_metadata(
+        &self,
+        delivery: &Delivery,
+        candidate: &Candidate,
+    ) -> Option<CaptureObservations> {
+        let generation = lookup_generation(&self.0, delivery)?;
+        let current = || lookup_generation(&self.0, delivery) == Some(generation);
+        let metadata = self.metadata(delivery, candidate, current);
+        current().then_some(metadata)
+    }
+
+    fn metadata(
+        &self,
+        delivery: &Delivery,
+        candidate: &Candidate,
+        authorized: impl Fn() -> bool,
+    ) -> CaptureObservations {
+        let mut observed = CaptureObservations::default();
+        match checkout_section(candidate, |cwd| {
+            let (root, source) = approved_checkout(&self.0, delivery, cwd)?;
+            Ok((root, source.local_generation, source.ignored_paths))
+        }) {
+            Ok(section) => {
+                observed
+                    .sections
+                    .insert("antiburn.git-checkout".into(), section);
+            }
+            Err(CheckoutError::Retry) => observed.retry_checkout = true,
+            Err(CheckoutError::Absent) => {}
+        }
+        if delivery.selected_title_fingerprint().is_some() && authorized() {
+            let controller = self.0.state::<Controller>();
+            let generation = controller.account_generation.load(Ordering::Acquire);
+            let current = || controller.account_generation.load(Ordering::Acquire) == generation;
+            let owner = owner(delivery);
+            let codex_title_home = saved_title_home(&self.0, &owner, delivery);
+            if let Some(section) = super::source_scan::observe_title(
+                &self.0,
+                &owner,
+                &delivery.locator,
+                candidate,
+                || codex_title_home.as_ref(),
+                &antiburn_cloud_capture::Limits::default(),
+                &current,
+            ) && authorized()
+            {
+                observed
+                    .sections
+                    .insert(antiburn_cloud_capture::title::SECTION_KEY.into(), section);
+            }
+        }
+        observed
+    }
+}
+
 struct AccountRequestFence {
     app: AppHandle,
     generation: u64,
@@ -151,41 +209,7 @@ impl Authority for DesktopAuthority {
     }
 
     fn observe_capture(&self, delivery: &Delivery, candidate: &Candidate) -> CaptureObservations {
-        let mut observed = CaptureObservations::default();
-        match checkout_section(candidate, |cwd| {
-            let (root, source) = approved_checkout(&self.0, delivery, cwd)?;
-            Ok((root, source.local_generation, source.ignored_paths))
-        }) {
-            Ok(section) => {
-                observed
-                    .sections
-                    .insert("antiburn.git-checkout".into(), section);
-            }
-            Err(CheckoutError::Retry) => observed.retry_checkout = true,
-            Err(CheckoutError::Absent) => {}
-        }
-        if delivery.selected_title_fingerprint().is_some() && self.check_source(delivery).is_ok() {
-            let controller = self.0.state::<Controller>();
-            let generation = controller.account_generation.load(Ordering::Acquire);
-            let current = || controller.account_generation.load(Ordering::Acquire) == generation;
-            let owner = owner(delivery);
-            let codex_title_home = saved_title_home(&self.0, &owner, delivery);
-            if let Some(section) = super::source_scan::observe_title(
-                &self.0,
-                &owner,
-                &delivery.locator,
-                candidate,
-                || codex_title_home.as_ref(),
-                &antiburn_cloud_capture::Limits::default(),
-                &current,
-            ) && self.check_source(delivery).is_ok()
-            {
-                observed
-                    .sections
-                    .insert(antiburn_cloud_capture::title::SECTION_KEY.into(), section);
-            }
-        }
-        observed
+        self.metadata(delivery, candidate, || self.check_source(delivery).is_ok())
     }
 
     async fn authorize(

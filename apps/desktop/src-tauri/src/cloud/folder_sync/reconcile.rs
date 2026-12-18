@@ -14,7 +14,6 @@ use antiburn_cloud_capture::Limits;
 use antiburn_cloud_sync::{
     policy::{CoverageGap, PolicySnapshot, Workspace},
     queue::{Delivery, LookupAcceptance, Queue, SourceObservation},
-    transport::Authority,
 };
 use std::{
     collections::BTreeMap,
@@ -135,9 +134,9 @@ impl Page<'_> {
         }
     }
 
-    async fn restore(&self, pending: &[Pending]) -> Result<(), CoverageGap> {
+    async fn restore(&self, pending: &mut [Pending]) -> Result<(), CoverageGap> {
         let mut batches = BTreeMap::<Workspace, Vec<Item>>::new();
-        for source in pending {
+        for source in pending.iter() {
             let read = &source.observation;
             if read.verified_no_work {
                 continue;
@@ -183,7 +182,7 @@ impl Page<'_> {
         &self,
         workspace: &Workspace,
         mut items: Vec<Item>,
-        pending: &[Pending],
+        pending: &mut [Pending],
     ) -> Result<(), CoverageGap> {
         for pass in 0..2 {
             let mut selections = Vec::new();
@@ -217,10 +216,13 @@ impl Page<'_> {
                     }),
                     Status::Unknown if pass == 0 => {
                         if let Some(source) = pending
-                            .iter()
+                            .iter_mut()
                             .find(|p| p.observation.source_id == request.source_id)
-                            && let Some(hash) = self.fingerprint(source, delivery).await
+                            && let Some((measurement, hash)) =
+                                self.fingerprint(source, delivery).await
                         {
+                            source.observation.source_version = measurement.version().to_owned();
+                            source.measurement = Some(measurement);
                             request.source_fingerprint = Some(hash);
                             verify.push(request);
                         }
@@ -244,7 +246,12 @@ impl Page<'_> {
 
     /// Older captures can have an exact fingerprint without an activity hint.
     /// Never approximate a missing metadata section as a positive match.
-    async fn fingerprint(&self, pending: &Pending, delivery: Delivery) -> Option<String> {
+    async fn fingerprint(
+        &self,
+        pending: &mut Pending,
+        delivery: Delivery,
+    ) -> Option<(antiburn_cloud_capture::LookupMeasurement, String)> {
+        let measured = pending.measurement.take();
         let read = pending.observation.clone();
         let candidate = pending.candidate.clone();
         let limits = self.limits.clone();
@@ -258,7 +265,7 @@ impl Page<'_> {
                     if !super::source_scan::matches_open_store(&owner, &read.locator, &candidate) {
                         return None;
                     }
-                    let mut admitted = if delivery.approved_folders.is_empty() {
+                    let admitted = if delivery.approved_folders.is_empty() {
                         let routing = candidate.routing_evidence(&limits).ok()??;
                         if !read.matches_lookup_route(&delivery, &routing) {
                             return None;
@@ -276,11 +283,9 @@ impl Page<'_> {
                         }
                         admitted
                     };
-                    let version = admitted.capture_version(&limits).ok()?;
-                    if !read.source_version.is_empty() && read.source_version != version {
-                        return None;
-                    }
-                    let metadata = authority.observe_capture(&delivery, &admitted);
+                    let version =
+                        (!read.source_version.is_empty()).then_some(read.source_version.as_str());
+                    let metadata = authority.lookup_metadata(&delivery, &admitted)?;
                     let title = metadata
                         .sections
                         .get(antiburn_cloud_capture::title::SECTION_KEY)
@@ -293,9 +298,12 @@ impl Page<'_> {
                     if metadata.retry_checkout || title != read.title_fingerprint.as_deref() {
                         return None;
                     }
-                    admitted
-                        .source_fingerprint(&limits, &version, metadata.sections)
-                        .ok()
+                    let measurement = match measured {
+                        Some(saved) => saved,
+                        None => admitted.measure_lookup(&limits, version).ok()?,
+                    };
+                    let fingerprint = measurement.fingerprint(metadata.sections).ok()?;
+                    Some((measurement, fingerprint))
                 })())
             })
             .await
@@ -362,7 +370,7 @@ pub(super) async fn preview(
         policy,
         limits: &limits,
     };
-    let result = page.restore(&pending).await;
+    let result = page.restore(&mut pending).await;
     for mut source in pending {
         let fence = if result.is_ok()
             && queue
@@ -401,7 +409,7 @@ pub(super) async fn finish_page(
         limits,
     };
     let result = async {
-        page.restore(&pending).await?;
+        page.restore(&mut pending).await?;
         let mut restored = Vec::new();
         for source in &mut pending {
             let bound = !source.observation.verified_no_work

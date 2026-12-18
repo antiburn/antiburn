@@ -1494,6 +1494,33 @@ fn pin_claude(
     Ok((files, pinned, native_bytes))
 }
 
+/// Stream digests for one pinned observation. Keep these only for its lookup
+/// batch. Each destination must authorize its own metadata before comparison.
+pub struct LookupMeasurement {
+    version: String,
+    streams: Vec<CapturedStream>,
+    metadata: CaptureMetadata,
+}
+
+impl LookupMeasurement {
+    /// The measured version can also select a delivery when lookup misses.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Bind the same measured streams to this destination's authorized sections.
+    pub fn fingerprint(&self, sections: MetadataSections) -> Result<String> {
+        validate_section_bindings(&sections, &self.streams)?;
+        let mut metadata = self.metadata.clone();
+        metadata.sections = sections;
+        CaptureManifest::fingerprint(
+            CAPTURE_VERSION,
+            &metadata.stable_fingerprint()?,
+            &self.streams,
+        )
+    }
+}
+
 impl Candidate {
     /// Rebuild an admitted source fingerprint for a receipt comparison. The
     /// caller must verify full content access and supply the original source
@@ -1504,24 +1531,48 @@ impl Candidate {
         version: &str,
         sections: MetadataSections,
     ) -> Result<String> {
+        if self.project_selection.is_none() {
+            return Err(Error::InvalidSource);
+        }
+        self.measure_lookup(limits, Some(version))?
+            .fingerprint(sections)
+    }
+
+    /// Measure the source once for all lookup destinations. Supply the
+    /// pinned generation for files. Only SQLite can omit the version. For Pi
+    /// without folder admission, first verify the repository route and pin.
+    pub fn measure_lookup(
+        &self,
+        limits: &Limits,
+        version: Option<&str>,
+    ) -> Result<LookupMeasurement> {
+        let sections = MetadataSections::default();
         limits.validate()?;
-        let selection = self
-            .project_selection
-            .as_ref()
-            .ok_or(Error::InvalidSource)?;
-        selection.verify_directories()?;
+        let selection = self.project_selection.as_ref();
+        if let Some(selection) = selection {
+            selection.verify_directories()?;
+        } else if self.source_kind() != CaptureSourceKind::PiJsonl {
+            return Err(Error::InvalidSource);
+        }
+        let sqlite = matches!(
+            self.source_kind(),
+            CaptureSourceKind::OpenCodeSqliteV2 | CaptureSourceKind::CursorIdeComposer
+        );
+        if !sqlite && version.is_none() {
+            return Err(Error::InvalidSource);
+        }
         let (streams, metadata) = match &self.source {
             CandidateSource::Claude(source) => {
                 let (files, pinned, bytes) = pin_claude(source, limits)?;
                 if bytes >= limits.capture_bytes {
                     return Err(Error::Limit);
                 }
-                verify_file_generation(Some(version), &pinned)?;
+                verify_file_generation(version, &pinned)?;
                 capture_claude(None, self, source, files, pinned, sections)?
             }
             CandidateSource::Codex(source, _) | CandidateSource::Pi(source) => {
                 let (file, pinned) = source.pin(limits)?;
-                verify_file_generation(Some(version), std::slice::from_ref(&pinned))?;
+                verify_file_generation(version, std::slice::from_ref(&pinned))?;
                 capture_header_file(None, self, file, pinned, sections, limits.capture_bytes)?
             }
             #[cfg(any(unix, windows))]
@@ -1532,28 +1583,27 @@ impl Candidate {
             CandidateSource::Cursor(source) => {
                 let pin = source.pin(limits)?;
                 if let Some(pin) = &pin {
-                    verify_file_generation(Some(version), std::slice::from_ref(pin.generation()))?;
+                    verify_file_generation(version, std::slice::from_ref(pin.generation()))?;
                 }
                 capture_cursor(
                     None,
                     limits,
                     source,
-                    selection,
+                    selection.ok_or(Error::InvalidSource)?,
                     pin,
                     limits.source_bytes,
                     sections,
                 )?
             }
         };
-        if matches!(
-            self.source_kind(),
-            CaptureSourceKind::OpenCodeSqliteV2 | CaptureSourceKind::CursorIdeComposer
-        ) && streams[0].expanded_sha256 != version
-        {
+        if sqlite && version.is_some_and(|expected| streams[0].expanded_sha256 != expected) {
             return Err(Error::SourceChanged);
         }
-        validate_section_bindings(&metadata.sections, &streams)?;
-        CaptureManifest::fingerprint(CAPTURE_VERSION, &metadata.stable_fingerprint()?, &streams)
+        Ok(LookupMeasurement {
+            version: version.unwrap_or(&streams[0].expanded_sha256).to_owned(),
+            streams,
+            metadata,
+        })
     }
 }
 

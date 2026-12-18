@@ -29,6 +29,7 @@ use tauri::{AppHandle, Manager};
 pub(super) struct Pending {
     pub observation: SourceObservation,
     pub candidate: Candidate,
+    pub measurement: Option<antiburn_cloud_capture::LookupMeasurement>,
     binding: Option<IndexedBinding>,
     measure: bool,
 }
@@ -351,6 +352,7 @@ async fn prepare(
     Ok(Pending {
         observation,
         candidate,
+        measurement: None,
         binding,
         measure,
     })
@@ -363,7 +365,7 @@ async fn measure(pending: Pending, limits: Limits, reads: &BlockingWork) -> Sour
         measure,
         ..
     } = pending;
-    if measure && !observation.verified_no_work {
+    if measure && !observation.verified_no_work && observation.source_version.is_empty() {
         let recorded_cwds = observation.recorded_cwds.clone().unwrap_or_default();
         let folders = observation.capture_folders.clone();
         let version = reads

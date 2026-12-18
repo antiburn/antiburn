@@ -407,8 +407,10 @@ impl Queue {
         + 'static,
     ) -> Result<()> {
         observation.verified_no_work = false;
-        if observation.locator.format != CaptureSourceKind::OpenCodeSqliteV2
-            || observation.title_fingerprint.is_some()
+        if !matches!(
+            observation.locator.format,
+            CaptureSourceKind::OpenCodeSqliteV2 | CaptureSourceKind::CursorIdeComposer
+        ) || observation.title_fingerprint.is_some()
             || !observation.source_version.is_empty()
         {
             return Ok(());
@@ -461,6 +463,23 @@ impl Queue {
                     return Ok(false);
                 }
                 for workspace in destinations.keys() {
+                    if let Some(digest) = read.lookup_digest()
+                        && super::lookup::restored(
+                            tx,
+                            workspace,
+                            &read.source_id,
+                            &digest,
+                            revision,
+                        )?
+                        && bound(
+                            tx,
+                            &workspace.owner,
+                            &read.source_id,
+                            &format!("lookup-v1:{digest}"),
+                        )?
+                    {
+                        continue;
+                    }
                     let Some(version) = accepted_activity_version(tx, workspace, &read)? else {
                         return Ok(false);
                     };
@@ -1235,8 +1254,10 @@ fn accepted_activity_version(
     let Some(activity) = &read.evidence.activity else {
         return Ok(None);
     };
-    if read.locator.format != CaptureSourceKind::OpenCodeSqliteV2
-        || antiburn_cloud_capture::title::supports(read.locator.format)
+    if !matches!(
+        read.locator.format,
+        CaptureSourceKind::OpenCodeSqliteV2 | CaptureSourceKind::CursorIdeComposer
+    ) || antiburn_cloud_capture::title::supports(read.locator.format)
         || read.title.is_some()
     {
         return Ok(None);

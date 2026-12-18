@@ -579,6 +579,11 @@ async fn lookup_only_skips_the_restored_destination_and_keeps_pending_work() {
         .await
         .unwrap();
     accept_opencode(&fixture).await;
+    queue
+        .verify_accepted_activity(&policy, &mut repeat)
+        .await
+        .unwrap();
+    assert!(repeat.verified_no_work);
     assert!(
         queue
             .lookup_needed(&policy, &repeat)
@@ -772,6 +777,55 @@ async fn lookup_checks_membership_pause_and_the_exact_title() {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn cursor_combines_restored_and_local_receipts_only_for_the_same_activity() {
+    let fixture = Fixture::new().await;
+    let policy = fixture
+        .save(
+            0,
+            [
+                ("one".into(), "a".into(), None),
+                ("two".into(), "b".into(), None),
+            ],
+        )
+        .await;
+    let time = now_ms() - 100;
+    let mut read = opencode_read(&fixture, &policy, time).await;
+    read.locator.format = CaptureSourceKind::CursorIdeComposer;
+    let queue = &fixture.queue;
+    let routes = queue.lookup_needed(&policy, &read).await.unwrap();
+    queue
+        .restore_acceptances(
+            policy.revision,
+            vec![lookup_receipt(&read, routes[0].clone())],
+        )
+        .await
+        .unwrap();
+    read.source_version = "composer-stream".into();
+    assert_eq!(
+        fixture
+            .submit(policy.revision, vec![read])
+            .await
+            .new_deliveries,
+        1
+    );
+    accept_opencode(&fixture).await;
+    let mut repeat = opencode_read(&fixture, &policy, time).await;
+    repeat.locator.format = CaptureSourceKind::CursorIdeComposer;
+    queue
+        .verify_accepted_activity(&policy, &mut repeat)
+        .await
+        .unwrap();
+    assert!(repeat.verified_no_work);
+    repeat.evidence.activity.as_mut().unwrap().id = "new-bubble".into();
+    queue
+        .verify_accepted_activity(&policy, &mut repeat)
+        .await
+        .unwrap();
+    assert!(!repeat.verified_no_work);
+    queue.abandon_observation(repeat.fence).await.unwrap();
 }
 
 #[tokio::test]
