@@ -1336,6 +1336,12 @@ fn route_observation(
                     invalid = true;
                     break;
                 }
+                if read.policy_revision != Some(policy.revision)
+                    && super::lookup::requires_refresh(tx, &workspace, &read.source_id)?
+                {
+                    position.incomplete = true;
+                    continue;
+                }
                 if let Some(digest) = &lookup
                     && super::lookup::restored(
                         tx,

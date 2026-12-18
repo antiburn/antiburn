@@ -448,6 +448,49 @@ async fn deferred_lookup_survives_restart_and_only_blocks_its_destination_until_
 }
 
 #[tokio::test]
+async fn editing_approvals_cannot_replay_a_measured_partial_lookup() {
+    let fixture = Fixture::new().await;
+    let first = ("one".into(), "a".into(), None);
+    let second = ("two".into(), "b".into(), None);
+    let policy = fixture.save(0, [first.clone(), second.clone()]).await;
+    let queue = &fixture.queue;
+    let mut read = opencode_read(&fixture, &policy, now_ms() - 10).await;
+    let routes = queue.lookup_needed(&policy, &read).await.unwrap();
+    queue
+        .restore_acceptances(
+            policy.revision,
+            vec![lookup_receipt(&read, routes[0].clone())],
+        )
+        .await
+        .unwrap();
+    queue
+        .defer_lookup(
+            &routes[1],
+            vec![read.source_id.clone()],
+            policy.revision,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    read.source_version = "measured".into();
+    assert_eq!(
+        fixture
+            .submit(policy.revision, vec![read])
+            .await
+            .new_deliveries,
+        0
+    );
+    fixture
+        .save(
+            policy.revision,
+            [first, second, ("other".into(), "c".into(), None)],
+        )
+        .await;
+    while queue.reevaluate_saved_page().await.unwrap() {}
+    assert_eq!(fixture.delivery_totals().await.0, 0);
+}
+
+#[tokio::test]
 async fn lookup_only_skips_the_restored_destination_and_keeps_pending_work() {
     let fixture = Fixture::new().await;
     let queue = &fixture.queue;

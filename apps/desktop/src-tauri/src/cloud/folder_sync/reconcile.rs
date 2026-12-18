@@ -69,9 +69,8 @@ impl Page<'_> {
     async fn request(
         &self,
         workspace: &Workspace,
-        items: Vec<Item>,
-        selections: Vec<Delivery>,
-    ) -> Result<Vec<Match>, CoverageGap> {
+        selections: Vec<(Item, Delivery)>,
+    ) -> Result<Vec<(Item, Match, Delivery)>, CoverageGap> {
         let app = self.app.clone();
         let controller = app.state::<Controller>();
         let delays = &controller.folder_sync.lookup_delays;
@@ -82,42 +81,52 @@ impl Page<'_> {
         let revision = self.policy.revision;
         let destination = workspace.clone();
         let handle = app.clone();
-        let result = controller
+        let (result, rejected, approved) = controller
             .sync_work
             .run(move || {
-                let Some(local) = selections
-                    .first()
-                    .and_then(|d| lookup_generation(&handle, d))
-                else {
-                    return Ok(Err(Failure::Unauthorized));
-                };
-                if selections
-                    .iter()
-                    .skip(1)
-                    .any(|d| lookup_generation(&handle, d) != Some(local))
-                {
-                    return Ok(Err(Failure::Unauthorized));
+                let mut rejected = Vec::new();
+                let mut approved = Vec::new();
+                let mut local = None;
+                for (item, delivery) in selections {
+                    if let Some(verified) = lookup_generation(&handle, &delivery)
+                        && *local.get_or_insert(verified) == verified
+                    {
+                        approved.push((item, delivery));
+                    } else {
+                        rejected.push(item.source_id);
+                    }
                 }
+                if approved.is_empty() {
+                    return Ok((Ok(None), rejected, approved));
+                }
+                let items = approved
+                    .iter()
+                    .map(|(item, _)| item.clone())
+                    .collect::<Vec<_>>();
                 let current = || {
                     let store = handle.state::<Store>();
                     store.lock().transaction().is_ok_and(|tx| {
                         observe::codex_title_policy_is_current(&tx, &destination.owner, revision)
-                            && crate::store::read_repository_policy_generation(&tx).ok()
-                                == Some(local)
+                            && crate::store::read_repository_policy_generation(&tx).ok() == local
                     })
                 };
-                Ok(lookup::lookup(
-                    &handle,
-                    generation,
-                    &destination,
-                    &items,
-                    &current,
-                ))
+                let result = lookup::lookup(&handle, generation, &destination, &items, &current);
+                Ok((result, rejected, approved))
             })
             .await
             .map_err(|_| CoverageGap::WorkspaceAccess)?;
+        if !rejected.is_empty() {
+            self.queue
+                .defer_lookup(workspace, rejected, revision, Duration::from_secs(30))
+                .await
+                .map_err(|_| CoverageGap::StorageUnavailable)?;
+        }
         match result {
-            Ok(rows) => Ok(rows.unwrap_or_default()),
+            Ok(rows) => Ok(approved
+                .into_iter()
+                .zip(rows.unwrap_or_default())
+                .map(|((item, delivery), row)| (item, row, delivery))
+                .collect()),
             Err(Failure::Retry { retry_after }) => {
                 delays.defer(workspace, retry_after);
                 Err(CoverageGap::WorkspaceAccess)
@@ -178,25 +187,24 @@ impl Page<'_> {
     ) -> Result<(), CoverageGap> {
         for pass in 0..2 {
             let mut selections = Vec::new();
-            for item in &items {
+            for item in items {
                 let source = pending
                     .iter()
                     .find(|p| p.observation.source_id == item.source_id)
                     .ok_or(CoverageGap::IncompleteEvidence)?;
-                selections.push(
-                    self.queue
-                        .lookup_delivery(self.policy, &source.observation, workspace)
-                        .await
-                        .map_err(|_| CoverageGap::StorageUnavailable)?
-                        .ok_or(CoverageGap::WorkspaceAccess)?,
-                );
+                if let Some(delivery) = self
+                    .queue
+                    .lookup_delivery(self.policy, &source.observation, workspace)
+                    .await
+                    .map_err(|_| CoverageGap::StorageUnavailable)?
+                {
+                    selections.push((item, delivery));
+                }
             }
-            let results = self
-                .request(workspace, items.clone(), selections.clone())
-                .await?;
+            let results = self.request(workspace, selections).await?;
             let mut receipts = Vec::new();
             let mut verify = Vec::new();
-            for ((mut request, row), delivery) in items.into_iter().zip(results).zip(selections) {
+            for (mut request, row, delivery) in results {
                 match row.status {
                     Status::Accepted => receipts.push(LookupAcceptance {
                         workspace: workspace.clone(),
@@ -250,13 +258,24 @@ impl Page<'_> {
                     if !super::source_scan::matches_open_store(&owner, &read.locator, &candidate) {
                         return None;
                     }
-                    let selection =
-                        antiburn_cloud_capture::ProjectSelection::new(read.capture_folders).ok()?;
-                    let (mut admitted, cwds) =
-                        selection.admit_for_routing(&candidate, &limits).ok()??;
-                    if Some(cwds) != read.recorded_cwds {
-                        return None;
-                    }
+                    let mut admitted = if delivery.approved_folders.is_empty() {
+                        let routing = candidate.routing_evidence(&limits).ok()??;
+                        if !read.matches_lookup_route(&delivery, &routing) {
+                            return None;
+                        }
+                        candidate
+                    } else {
+                        let selection = antiburn_cloud_capture::ProjectSelection::new(
+                            delivery.approved_folders.clone(),
+                        )
+                        .ok()?;
+                        let (admitted, cwds) =
+                            selection.admit_for_routing(&candidate, &limits).ok()??;
+                        if Some(cwds) != read.recorded_cwds {
+                            return None;
+                        }
+                        admitted
+                    };
                     let version = admitted.capture_version(&limits).ok()?;
                     if !read.source_version.is_empty() && read.source_version != version {
                         return None;

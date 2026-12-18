@@ -60,6 +60,37 @@ pub(super) fn digest(
 }
 
 impl SourceObservation {
+    /// Check the pinned Pi file and the exact route selected for a lookup
+    /// before comparing an older capture without folder admission.
+    pub fn matches_lookup_route(
+        &self,
+        delivery: &Delivery,
+        read: &antiburn_cloud_capture::routing::RoutingEvidence,
+    ) -> bool {
+        let mut routes = self
+            .evidence
+            .routes
+            .iter()
+            .filter(|route| match route {
+                crate::policy::RouteEvidence::PiOrigin(..) => delivery.pi_origin_cwd.is_some(),
+                crate::policy::RouteEvidence::PiRepositoryAction(..) => {
+                    delivery.pi_origin_cwd.is_none()
+                }
+                _ => false,
+            })
+            .peekable();
+        self.locator.format == antiburn_cloud_capture::CaptureSourceKind::PiJsonl
+            && self.source_id == delivery.identity.source_id
+            && self.source_version == read.file_generation
+            && delivery.source_version == read.file_generation
+            && delivery
+                .pi_origin_cwd
+                .as_ref()
+                .is_none_or(|cwd| cwd == &read.recorded_cwd)
+            && routes.peek().is_some()
+            && routes.all(|route| route.matches_pi(read))
+    }
+
     /// Compute the lookup key before measuring the export.
     pub fn lookup_digest(&self) -> Option<String> {
         let activity = self.evidence.activity.as_ref()?;
@@ -359,6 +390,30 @@ fn clear_retry(tx: &Transaction<'_>, workspace: &Workspace, source: &str) -> Res
         params![serde_json::to_string(workspace)?, source],
     )?;
     Ok(())
+}
+
+/// A policy edit cannot turn a restored or deferred observation into a new
+/// upload. Only fresh discovery can check the current destination again.
+pub(super) fn requires_refresh(
+    tx: &Transaction<'_>,
+    workspace: &Workspace,
+    source: &str,
+) -> Result<bool> {
+    let owner = &workspace.owner;
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_lookup_receipts WHERE issuer=?1 AND resource=?2
+            AND account_id=?3 AND source_id=?4 AND destination_id=?5)
+         OR EXISTS(SELECT 1 FROM sync_lookup_retries WHERE workspace=?6 AND source_id=?4)",
+        params![
+            owner.issuer,
+            owner.resource,
+            owner.account_id,
+            source,
+            workspace.id,
+            serde_json::to_string(workspace)?
+        ],
+        |row| row.get(0),
+    )?)
 }
 
 /// A delayed routing turn must not convert an earlier failed read into a
