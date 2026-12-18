@@ -1,0 +1,45 @@
+schema_version: 1
+id: antiburn-cloud
+revision: 1
+title: antiburn for teams
+local_only: true
+analytics:
+  campaign: antiburn_cloud
+
+sidebar:
+  title: antiburn for teams
+  description: Find fixes in your team’s past sessions.
+  link_label: See how
+  icon: team
+  audience:
+    type: all
+
+screens:
+  announcement:
+    eyebrow: antiburn for teams
+    title: A time machine for AI.
+    description: Solve today's problems using yesterday's sessions.
+    media:
+      kind: image
+      src: ./assets/team-fix-dark.webp
+      poster: ./assets/team-fix-dark.png
+      alt: Has anyone solved this already? Yes. Sam and Mei did. For webhook retries, use exponential backoff and deduplicate by event ID.
+      light:
+        kind: image
+        src: ./assets/team-fix-light.webp
+        poster: ./assets/team-fix-light.png
+    features:
+      - icon: file-search
+        title: Find a teammate’s fix
+        description: Ask your agent what worked before.
+      - icon: cloud-check
+        title: Choose what to share
+        description: Pick the repos you want to sync.
+    primary_action:
+      label: Start for free
+      type: external
+      url: https://dash.antiburn.com/sign-up?case=teams&utm_source=desktop&utm_medium=in_app&utm_campaign=antiburn_cloud&utm_content=start_for_free
+    secondary_action:
+      label: How it works
+      type: external
+      url: https://antiburn.com/for/teams/

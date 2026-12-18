@@ -80,6 +80,7 @@ async function collectMediaPaths(
     const sources = variants.flatMap((source) => [
       source.src,
       ...(source.poster ? [source.poster] : []),
+      ...(source.loop ? [source.loop.src] : []),
     ])
     const realDirectory = await realpath(definitionDirectory)
     for (const source of sources) {
@@ -180,6 +181,10 @@ export async function generatePromotionModule({
         definitions.push(
           `${name}.screens.announcement.media.poster = ${replacements.get(media.poster)};`,
         )
+      if (media.loop)
+        definitions.push(
+          `${name}.screens.announcement.media.loop.src = ${replacements.get(media.loop.src)};`,
+        )
       if (media.light) {
         definitions.push(
           `${name}.screens.announcement.media.light.src = ${replacements.get(media.light.src)};`,
@@ -187,6 +192,10 @@ export async function generatePromotionModule({
         if (media.light.poster)
           definitions.push(
             `${name}.screens.announcement.media.light.poster = ${replacements.get(media.light.poster)};`,
+          )
+        if (media.light.loop)
+          definitions.push(
+            `${name}.screens.announcement.media.light.loop.src = ${replacements.get(media.light.loop.src)};`,
           )
       }
     }

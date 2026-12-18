@@ -460,6 +460,16 @@ describe("YAML-driven sidebar selection", () => {
     ).toBeNull()
   })
 
+  it("renders two decorative portraits for the team-avatars icon without agent detection", async () => {
+    const general = generalPromo()
+    await mount([generalPromo({ sidebar: { ...general.sidebar, icon: "team-avatars" } })])
+    const card = screen.getByRole("button", { name: "A different feature" })
+    const portraits = card.querySelectorAll('img[alt=""]')
+    expect(portraits).toHaveLength(2)
+    expect(portraits[0]?.getAttribute("src")).not.toBe(portraits[1]?.getAttribute("src"))
+    expect(card.querySelector(".lucide-megaphone")).toBeNull()
+  })
+
   it("renders no card when every definition omits sidebar metadata", async () => {
     const { sidebar: _sidebar, ...withoutSidebar } = promo
     await mount([withoutSidebar])

@@ -104,6 +104,12 @@
       "allow": [
         {
           "url": "https://github.com/antiburn/antiburn/*"
+        },
+        {
+          "url": "https://antiburn.com/for/teams/"
+        },
+        {
+          "url": "https://dash.antiburn.com/sign-up[?]case=teams&utm_source=desktop&utm_medium=in_app&utm_campaign=antiburn_cloud&utm_content=start_for_free"
         }
       ]
     }

@@ -2133,6 +2133,21 @@ fn promotion_interactions_resolve_only_closed_actions_and_origins() {
     });
     let decoded = serde_json::from_value::<Interaction>(valid.clone()).unwrap();
     assert_eq!(decoded.resolve().1.detail, Some("claude_mod"));
+    let mut teams = serde_json::json!({
+        "kind": "promotionInteraction",
+        "campaign": "antiburn_cloud",
+        "action": "primary_activated",
+        "origin": "automatic"
+    });
+    let (name, facts) = serde_json::from_value::<Interaction>(teams.clone())
+        .unwrap()
+        .resolve();
+    assert_eq!(name, EventName::PromotionInteraction);
+    assert_eq!(facts.detail, Some("antiburn_cloud"));
+    assert_eq!(facts.label, Some("primary_activated"));
+    assert_eq!(facts.origin, Some("automatic"));
+    teams["url"] = serde_json::json!("https://example.com/");
+    assert!(serde_json::from_value::<Interaction>(teams).is_err());
     for campaign in [
         serde_json::json!("unregistered"),
         serde_json::json!(null),

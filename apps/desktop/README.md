@@ -692,42 +692,41 @@ See the [promotion authoring guide](docs/promotions.md) for the YAML schema,
 actions, media rules, display lifecycle, analytics, and verification workflow.
 
 Promotions appear automatically. An optional YAML `sidebar` block supplies a
-mini panel above Settings. The generic launcher shows one audience-matching,
+mini panel above the usage controls. The generic launcher shows one audience-matching,
 non-development promotion: highest priority first, then ascending promotion ID.
 Card copy, optional badge/link label, icon, priority, and audience come from YAML.
-The single optional `icon` string accepts existing agent slugs or `megaphone`
-(the default); artwork and audience are independent. Audiences support everyone
-or any specified detected agent. Clicking opens the enclosing promotion by ID.
+The optional `icon` string accepts `megaphone` (the default), `team` (the team
+workspace icon), `team-avatars` (two bundled portraits), or an existing agent slug.
+Artwork and audience are independent. Audiences support everyone or any specified
+detected agent. Clicking opens the enclosing promotion by ID.
 Definitions without `sidebar` create no card. A future eligible promo with higher
 priority replaces the current card without React changes. Sidebar selection does
 not change automatic announcement selection or timing.
 
-The shipped Claude Mod card targets detected Claude users. It uses the same detection as Settings →
-Agents: Claude sessions, installation/sign-in, or Claude Desktop; a Pi-only login does not qualify.
-Agent visibility switches do not hide the action. Unknown or failed detection without
-other evidence keeps it hidden. The action opens the Claude Mod announcement directly,
-even after closing the announcement, automatic viewing, or plugin installation, without changing the
-selected app view. The desktop saves presentation history in its local settings store
-and skips automatic display when the Claude Code registry records the plugin.
+The antiburn for teams card appears in local-only builds and uses the team
+workspace icon. Cloud-enabled builds, including official releases, exclude
+both the card and the automatic announcement.
+Claude Mod stays available for future updates as a development-only definition.
+
 Pointer opening grows the panel from its bottom-left corner over 180ms; keyboard
 opening is immediate. Reduced motion uses a 100ms fade.
-Its **NEW** badge remains visible for as long as the promo card is available, including
-after activation and app restarts. Activation history is still saved separately under
+A configured badge remains visible for as long as the promo card is available. Activation history is still saved separately under
 `antiburn.promotions.launcher-opened.v1`; it does not control the badge.
 The launcher stays available after activation and does not wait for setup. The X
 on the sidebar card hides the campaign and its future revisions for that profile.
 **What’s new** is reserved for a future recent-changes panel. Add each promotion in `src/promotions/<id>/promo.yaml` with relative assets in that
 folder. The Vite catalog validates the YAML and imports media as hashed assets.
-The Claude Mod definition provides announcement and setup examples.
+The Teams definition shows local-only targeting. The archived Claude Mod definition provides a setup example.
 
-Definitions support plain-text content, gauge/clock feature icons, image media,
+Definitions support plain-text content, gauge, clock, file-search, folder-check, and cloud-check feature icons, image media,
 copyable commands, screen navigation, HTTPS links, and the Settings Usage destination.
 WebP and GIF sources require still posters. Posters must be still PNG, JPEG, GIF,
 or WebP files; they appear for reduced motion or an image load failure. Animated
-images keep looping across window focus changes. The optional `media.light` object
+images keep their playback state across window focus changes. The optional `media.light` object
 overrides `kind`, `src`, and `poster` in light mode; the base media remains the
 dark-mode and legacy fallback. Each WebP or GIF variant requires its own poster.
 Theme changes select the source and poster together and reset media failure state.
+Both Teams themes use a looping 640 × 300 WebP and a matching still poster of the answer.
 Both Claude Mod themes use label-free animated WebPs at 800 × 416 with matching
 PNG posters. No command executes.
 
@@ -748,15 +747,15 @@ earlier revision and still receive the campaign.
 
 ### Promotion analytics
 
-The YAML definition opts into a registered campaign:
+The Teams definition opts into a registered campaign.
 
 ```yaml
 analytics:
-  campaign: claude_mod
+  campaign: antiburn_cloud
 ```
 
 Omit `analytics` to disable promotion events. `campaign` accepts only
-`claude_mod` in schema version 1. The validator rejects unknown campaigns,
+`antiburn_cloud` and `claude_mod` in schema version 1. The validator rejects unknown campaigns,
 event names, and tracking properties. Development-only fixtures emit nothing,
 even when they include an analytics block. The generated dummy YAML and media
 live under the ignored `.agent-artifacts/promotions/` directory; they are not
@@ -774,6 +773,7 @@ registered campaign; `label` contains one of:
 | `learn_more_activated` | The secondary action completes successfully. |
 | `command_copied`       | The clipboard write succeeds.                |
 | `dismissed`            | The reader closes the panel.                 |
+| `launcher_dismissed`   | The profile saves a new sidebar dismissal.   |
 
 Each screen view is counted at most once per opening. Each action label is counted at most once per opening after a successful
 activation. `origin` preserves how the opening began:
@@ -781,6 +781,12 @@ activation. `origin` preserves how the opening began:
 screens do not report views. Failed clipboard/link actions do not report
 success. Async actions retain their original campaign and opening origin.
 Copying an install command does not prove installation or activation.
+Sidebar dismissal has `user` origin and counts once per saved campaign retirement.
+
+For Teams, `primary_activated` means the browser accepted **Start for free**.
+`learn_more_activated` records the same outcome for **How it works**. The
+[signup URL](docs/promotions.md#actions) includes fixed attribution parameters.
+Only the signup service can confirm registration.
 
 All events pass through the existing consent/configuration gate. YAML content,
 promotion IDs, revisions, URLs, command text, asset paths, and work data are not
@@ -789,13 +795,12 @@ The complete payload and measurement contract lives in
 [analytics](../../docs/analytics.md) and
 [analytics measurement](../../docs/analytics-measurement.md).
 
-To register another campaign, update the YAML campaign type and validator,
-the IPC payload type, Rust campaign enum and fixed wire mapping, tests, and
-measurement documentation together. Do not add arbitrary YAML event names or
-free-form tracking properties. External URLs are currently limited to HTTPS
-pages in the Antiburn GitHub repository, matching the native opener permission;
-adding another destination requires updating that scope and the shared link
-validator together.
+To register another campaign, update the shared YAML and IPC campaign type,
+validator, Rust campaign enum and fixed wire mapping, tests, and measurement
+documentation together. Do not add arbitrary YAML event names or free-form
+tracking properties. The shared link validator and native opener permit the
+Antiburn GitHub repository, `https://antiburn.com/for/teams/` and the exact Teams signup link.
+Update both when a destination changes.
 
 ### Cloud Dev previews
 

@@ -1096,6 +1096,7 @@ impl ModelCheckLifecycle {
 #[serde(rename_all = "snake_case")]
 pub enum PromotionCampaign {
     ClaudeMod,
+    AntiburnCloud,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -2022,7 +2023,10 @@ wire_values!(FirstRunActionKind, {
 });
 
 #[cfg(feature = "analytics")]
-wire_values!(PromotionCampaign, { PromotionCampaign::ClaudeMod => "claude_mod" });
+wire_values!(PromotionCampaign, {
+    PromotionCampaign::ClaudeMod => "claude_mod",
+    PromotionCampaign::AntiburnCloud => "antiburn_cloud",
+});
 #[cfg(feature = "analytics")]
 wire_values!(PromotionAction, {
     PromotionAction::AnnouncementViewed => "announcement_viewed",

@@ -33,7 +33,10 @@ for (const theme of ["light", "dark"] as const) {
       "visibility",
       "hidden",
     )
-    await expect(panel.locator(".promotion-eyebrow")).toHaveText("Now available")
+    await expect(panel.locator(".promotion-eyebrow")).toHaveText("antiburn for teams")
+    await expect(panel.getByRole("heading", { name: "A time machine for AI." })).toBeVisible()
+    await expect(panel.locator(".promotion-features .lucide-file-search")).toBeVisible()
+    await expect(panel.locator(".promotion-features .lucide-cloud-check")).toBeVisible()
     await expect(panel.locator(".promotion-eyebrow")).toHaveClass(/text-brand/)
     await expect(panel).not.toHaveCSS("box-shadow", "none")
     await expect(panel).toHaveCSS("transform", "none")
@@ -57,7 +60,7 @@ for (const theme of ["light", "dark"] as const) {
         .locator(".promotion-media img")
         .evaluate((node) => getComputedStyle(node).objectFit),
     ).toBe("cover")
-    const primary = page.getByRole("button", { name: "Set up" })
+    const primary = page.getByRole("button", { name: "Start for free" })
     const contrast = () =>
       primary.evaluate((node) => {
         const style = getComputedStyle(node.querySelector(".promotion-primary-fill")!)
@@ -96,37 +99,14 @@ for (const theme of ["light", "dark"] as const) {
     await page.mouse.move(600, 40)
     await page.mouse.up()
     await page.screenshot({ path: testInfo.outputPath(`${theme}-announcement.png`) })
-    await page.getByRole("button", { name: "Set up" }).click()
-    expect(await panel.boundingBox()).toEqual(before)
-    await expect(panel.locator(".promotion-step-number").first()).not.toHaveCSS(
-      "border-radius",
-      "0px",
-    )
-    expect(await overflow()).toBeLessThanOrEqual(1)
-    await expect(page.getByText(/Run claude in terminal or desktop/)).toBeVisible()
-    await page.screenshot({ path: testInfo.outputPath(`${theme}-setup.png`) })
-    for (const step of await panel.locator(".promotion-steps > li").all()) {
-      const command = step.locator(".promotion-command")
-      if ((await command.count()) === 0) continue
-      const commandBox = await command.boundingBox()
-      const faceBox = await step.locator(".promotion-copy-fill").boundingBox()
-      expect(faceBox!.x + faceBox!.width).toBeCloseTo(commandBox!.x + commandBox!.width, 1)
-    }
-    const copyButton = page.getByRole("button", { name: "Copy Install Claude Mod" })
-    await copyButton.hover()
-    await expect(copyButton).toHaveCSS("background-color", "rgba(0, 0, 0, 0)")
-    const copyFill = copyButton.locator(".promotion-copy-fill")
-    await expect(copyFill).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)")
-    const copyFace = await copyFill.boundingBox()
-    expect(copyFace?.width).toBe(28)
-    expect(copyFace?.height).toBe(28)
-    const copyTarget = await copyButton.boundingBox()
-    expect(copyTarget?.width).toBe(60)
-    expect(copyTarget?.height).toBe(40)
-    await page.getByRole("button", { name: "Copy Install Claude Mod" }).click()
-    await expect(page.getByRole("button", { name: "Copied Install Claude Mod" })).toHaveText(
-      "Copied!",
-    )
+    await panel.getByRole("button", { name: "How it works" }).click()
+    await primary.click()
+    await expect
+      .poll(() => page.evaluate(() => window.__ANTIBURN_PROMOTION_URLS__))
+      .toEqual([
+        "https://antiburn.com/for/teams/",
+        "https://dash.antiburn.com/sign-up?case=teams&utm_source=desktop&utm_medium=in_app&utm_campaign=antiburn_cloud&utm_content=start_for_free",
+      ])
     await page.getByRole("button", { name: "Close promotion" }).click()
     await expect(panel).toBeHidden()
     await expect(page.getByRole("button", { name: "What’s new" })).toHaveCount(0)
@@ -140,18 +120,18 @@ test("reduced motion and failed animation retain a full-bleed accessible poster"
   await page.goto(
     "/tests/visual/?surface=main&theme=dark&scale=100&state=populated&onboarding=complete&promoAge=0",
   )
-  await page.getByRole("button", { name: "Claude Mod, new", exact: true }).press("Enter")
+  await page.getByRole("button", { name: "antiburn for teams", exact: true }).press("Enter")
   const media = page.locator(".promotion-media")
   const before = await media.boundingBox()
   await expect(media).toHaveAttribute("role", "img")
   await expect(media).toHaveAttribute("aria-label", /.+/)
   const image = media.locator("img")
-  await expect(image).toHaveAttribute("src", /claude-mod-desktop-dark-no-label-poster/)
+  await expect(image).toHaveAttribute("src", /team-fix-dark.*\.png/)
   await page.emulateMedia({ reducedMotion: "no-preference" })
-  await expect(image).toHaveAttribute("src", /claude-mod-desktop-dark-no-label-800.*\.webp/)
+  await expect(image).toHaveAttribute("src", /team-fix-dark.*\.webp/)
   await expect(image).toHaveCSS("visibility", "visible")
   await image.dispatchEvent("error")
-  await expect(image).toHaveAttribute("src", /claude-mod-desktop-dark-no-label-poster/)
+  await expect(image).toHaveAttribute("src", /team-fix-dark.*\.png/)
   await expect(media.locator("img")).toBeVisible()
   await expect(media.locator("img")).toHaveCSS("object-fit", "cover")
   expect(await media.boundingBox()).toEqual(before)
@@ -162,11 +142,10 @@ test("small viewport keeps the panel and footer reachable", async ({ page }) => 
   await page.goto(
     "/tests/visual/?surface=main&theme=dark&scale=100&state=populated&onboarding=complete",
   )
-  await page.getByRole("button", { name: "Set up" }).click()
+  await expect(page.getByRole("button", { name: "Start for free" })).toBeVisible()
   const box = await page.locator(".promotion-panel").boundingBox()
   expect(box!.y).toBeGreaterThanOrEqual(0)
   expect(box!.y + box!.height).toBeLessThanOrEqual(480)
-  await expect(page.getByRole("button", { name: "Learn more" })).toBeVisible()
 })
 
 test("new users wait 24 hours after onboarding before automatic display", async ({ page }) => {
@@ -192,7 +171,7 @@ test("automatic promotion waits for a later native process but manual opening st
   )
   await expect(page.locator(".main-window")).toBeVisible()
   await expect(page.locator(".promotion-panel")).toBeHidden()
-  await page.getByRole("button", { name: "Claude Mod, new", exact: true }).click()
+  await page.getByRole("button", { name: "antiburn for teams", exact: true }).click()
   await expect(page.locator(".promotion-panel")).toBeVisible()
 })
 
@@ -267,8 +246,6 @@ for (const reduced of [false, true]) {
     await expect.poll(async () => (await reveal()).status).toBe("finish")
     await expect(panel).toHaveCSS("opacity", "1")
     await expect(panel).toHaveCSS("transform", "none")
-    await page.getByRole("button", { name: "Set up", exact: true }).click()
-    await panel.getByRole("button", { name: "Back", exact: true }).click()
     await page.evaluate(() => {
       window.dispatchEvent(new Event("blur"))
       window.dispatchEvent(new Event("focus"))
@@ -277,7 +254,7 @@ for (const reduced of [false, true]) {
   })
 }
 
-test("label-free animations and posters switch together between themes", async ({ page }) => {
+test("Teams animations and posters switch together between themes", async ({ page }) => {
   await page.emulateMedia({ colorScheme: "light" })
   await page.goto(
     "/tests/visual/?surface=main&theme=light&scale=100&state=populated&onboarding=complete",
@@ -287,7 +264,7 @@ test("label-free animations and posters switch together between themes", async (
   const image = panel.locator(".promotion-media img")
   // Chromium can decode the WebP at its canvas size. This does not prove animation advances.
   const expectDecoded = async (theme: "light" | "dark") => {
-    const source = new RegExp(`claude-mod-desktop-${theme}-no-label-800.*\\.webp`)
+    const source = new RegExp(`team-fix-${theme}.*\\.webp`)
     await expect
       .poll(() =>
         image.evaluate(async (node: HTMLImageElement) => {
@@ -303,7 +280,7 @@ test("label-free animations and posters switch together between themes", async (
           }
         }),
       )
-      .toEqual({ src: expect.stringMatching(source), width: 800, height: 416 })
+      .toEqual({ src: expect.stringMatching(source), width: 640, height: 300 })
   }
   await expectDecoded("light")
   await page.evaluate(() => {
@@ -314,20 +291,41 @@ test("label-free animations and posters switch together between themes", async (
   await page.evaluate(() => {
     document.documentElement.dataset.theme = "light"
   })
-  await expect(image).toHaveAttribute("src", /claude-mod-desktop-light-no-label-800.*\.webp/)
+  await expect(image).toHaveAttribute("src", /team-fix-light.*\.webp/)
   // Reduced motion keeps the image element and shows the still poster in it.
   await page.emulateMedia({ reducedMotion: "reduce" })
-  await expect(image).toHaveAttribute("src", /claude-mod-desktop-light-no-label-poster.*\.png/)
+  await expect(image).toHaveAttribute("src", /team-fix-light.*\.png/)
   await expect(image).toBeVisible()
   await page.evaluate(() => {
     delete document.documentElement.dataset.theme
   })
   await page.emulateMedia({ colorScheme: "dark" })
-  await expect(image).toHaveAttribute("src", /claude-mod-desktop-dark-no-label-poster.*\.png/)
+  await expect(image).toHaveAttribute("src", /team-fix-dark.*\.png/)
+})
+
+test("Teams plays the full animation and resumes it after reduced motion", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" })
+  await page.goto(
+    "/tests/visual/?surface=main&theme=light&scale=100&state=populated&onboarding=complete&promoAge=0",
+  )
+  const launcher = page.getByRole("button", { name: "antiburn for teams", exact: true })
+  await expect(launcher).toBeVisible({ timeout: 20_000 })
+  await launcher.getByText("See how", { exact: true }).click()
+  const image = page.locator(".promotion-media img")
+  await expect(image).toHaveAttribute("src", /team-fix-light\.webp/)
+  await image.evaluate((node: HTMLImageElement) => node.decode())
+  const before = await image.screenshot()
+  await expect.poll(() => image.screenshot()).not.toEqual(before)
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  await expect(image).toHaveAttribute("src", /team-fix-light.*\.png/)
+  await page.emulateMedia({ reducedMotion: "no-preference" })
+  await expect(image).toHaveAttribute("src", /team-fix-light\.webp/)
+  const resumed = await image.screenshot()
+  await expect.poll(() => image.screenshot()).not.toEqual(resumed)
 })
 
 for (const theme of ["light", "dark"] as const) {
-  test(`${theme}: Claude sidebar launcher reopens the promo, retains NEW and restores focus`, async ({
+  test(`${theme}: Teams sidebar launcher reopens the promo and restores focus`, async ({
     page,
   }, testInfo) => {
     await page.emulateMedia({ colorScheme: theme })
@@ -347,36 +345,28 @@ for (const theme of ["light", "dark"] as const) {
     await page.bringToFront()
     const panel = page.locator(".promotion-panel")
     await expect(panel).toBeHidden()
-    const launcher = page.getByRole("button", { name: "Claude Mod, new", exact: true })
+    const launcher = page.getByRole("button", { name: "antiburn for teams", exact: true })
     await expect(launcher).toBeVisible()
     await expect(
-      launcher.getByText("Usage, resets, and pace above your prompt.", {
+      launcher.getByText("Find fixes in your team’s past sessions.", {
         exact: false,
       }),
     ).toBeVisible()
+    await expect(launcher.locator(".lucide-users")).toBeVisible()
+    await expect(launcher.locator("img")).toHaveCount(0)
     const footer = page.locator(".sidebar-nav-footer")
     const settings = page.getByRole("button", { name: "Settings", exact: true })
     const launcherBox = await launcher.boundingBox()
     const settingsBox = await settings.boundingBox()
     expect(launcherBox!.y + launcherBox!.height).toBeLessThan(settingsBox!.y)
     expect(await launcher.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true)
-    expect(
-      await launcher
-        .locator(".promotion-launcher-badge")
-        .evaluate((node) => node.scrollWidth <= node.clientWidth),
-    ).toBe(true)
     const card = page.locator(".promotion-launcher")
     const restSurface = await card.evaluate((node) => {
       const style = getComputedStyle(node)
       return { fill: style.backgroundColor, edge: style.boxShadow }
     })
-    await expect(launcher.getByText("Find out more", { exact: true })).toBeVisible()
+    await expect(launcher.getByText("See how", { exact: true })).toBeVisible()
     expect(restSurface.fill).not.toBe("rgba(0, 0, 0, 0)")
-    if (theme === "light")
-      await expect(launcher.locator(".promotion-launcher-badge")).toHaveCSS(
-        "background-color",
-        "color(srgb 1 1 1 / 0.5)",
-      )
     await launcher.hover()
     if (theme === "light") {
       await expect(card).not.toHaveCSS("background-color", restSurface.fill)
@@ -389,15 +379,15 @@ for (const theme of ["light", "dark"] as const) {
     await expect(panel).toBeVisible()
     await expect(panel).toBeFocused()
     expect(await page.evaluate(() => sessionStorage.getItem("manual-reveal"))).toBeNull()
-    await expect(panel.getByRole("heading", { name: "antiburn Claude Mod" })).toBeVisible()
+    await expect(
+      panel.getByRole("heading", { name: "A time machine for AI.", exact: true }),
+    ).toBeVisible()
     await expect(footer).toHaveCSS("visibility", "hidden")
-    await panel.getByRole("button", { name: "Set up", exact: true }).click()
     await page.keyboard.press("Escape")
     await expect(panel).toBeHidden()
-    const reopened = page.getByRole("button", { name: "Claude Mod, new", exact: true })
+    const reopened = page.getByRole("button", { name: "antiburn for teams", exact: true })
     await expect(reopened).toBeVisible()
     await expect(reopened).toBeFocused()
-    await expect(reopened.locator(".promotion-launcher-badge")).toHaveCount(1)
     await expect(page.getByRole("tab", { name: "Sessions", exact: true })).toHaveAttribute(
       "aria-selected",
       "true",
@@ -406,22 +396,23 @@ for (const theme of ["light", "dark"] as const) {
       await page.evaluate(() =>
         JSON.parse(localStorage.getItem("antiburn.promotions.launcher-opened.v1")!),
       ),
-    ).toEqual(["claude-mod@1"])
+    ).toEqual(["antiburn-cloud@1"])
     await page.screenshot({ path: testInfo.outputPath(`${theme}-launcher-used.png`) })
     await page.reload()
     await expect(
-      page.getByRole("button", { name: "Claude Mod, new", exact: true }),
+      page.getByRole("button", { name: "antiburn for teams", exact: true }),
     ).toBeVisible()
-    await expect(page.locator(".promotion-launcher-badge")).toHaveCount(1)
-    await page.getByRole("button", { name: "Claude Mod, new", exact: true }).click()
-    await expect(panel.getByRole("heading", { name: "antiburn Claude Mod" })).toBeVisible()
+    await page.getByRole("button", { name: "antiburn for teams", exact: true }).click()
+    await expect(
+      panel.getByRole("heading", { name: "A time machine for AI.", exact: true }),
+    ).toBeVisible()
     await expect
       .poll(() => page.evaluate(() => sessionStorage.getItem("manual-reveal")))
       .toBe("yes")
   })
 }
 
-test("automatic viewing retains NEW and incomplete onboarding hides the launcher", async ({
+test("automatic viewing keeps the launcher and incomplete onboarding hides it", async ({
   page,
 }) => {
   await page.goto("/tests/visual/?surface=main&state=populated&onboarding=complete")
@@ -430,21 +421,25 @@ test("automatic viewing retains NEW and incomplete onboarding hides the launcher
   const panel = page.locator(".promotion-panel")
   await expect(panel).toBeVisible()
   await page.getByRole("button", { name: "Close promotion" }).click()
-  await expect(page.getByRole("button", { name: "Claude Mod, new" })).toBeVisible()
+  await expect(
+    page.getByRole("button", { name: "antiburn for teams", exact: true }),
+  ).toBeVisible()
   expect(
     await page.evaluate(() => localStorage.getItem("antiburn.promotions.launcher-opened.v1")),
   ).toBeNull()
   await page.goto("/tests/visual/?surface=main&state=populated&onboarding=firstRun")
   await expect(page.locator(".main-window")).toBeVisible()
-  const launcher = page.getByRole("button", { name: "Claude Mod, new", exact: true })
+  const launcher = page.getByRole("button", { name: "antiburn for teams", exact: true })
   await expect(launcher).toHaveCount(0)
-  await expect(page.getByRole("button", { name: "Hide Claude Mod promotion" })).toHaveCount(0)
+  await expect(
+    page.getByRole("button", { name: "Hide antiburn for teams promotion" }),
+  ).toHaveCount(0)
   await expect(panel).toBeHidden()
   expect(
     await page.evaluate(() => localStorage.getItem("antiburn.promotions.launcher-opened.v1")),
   ).toBeNull()
   expect(await page.evaluate((key) => sessionStorage.getItem(key), fixtureHistoryKey)).toBe(
-    '["claude-mod@1"]',
+    '["antiburn-cloud@1"]',
   )
 })
 
@@ -457,24 +452,20 @@ test("an automatic announcement stays closed after reload without WebView seen h
   await page.getByRole("button", { name: "Close promotion" }).click()
   await expect
     .poll(() => page.evaluate((key) => sessionStorage.getItem(key), fixtureHistoryKey))
-    .toBe('["claude-mod@1"]')
+    .toBe('["antiburn-cloud@1"]')
   await page.evaluate(() => localStorage.clear())
   await page.reload()
-  const launcher = page.getByRole("button", { name: "Claude Mod, new", exact: true })
+  const launcher = page.getByRole("button", { name: "antiburn for teams", exact: true })
   await expect(launcher).toBeVisible()
   await expect(panel).toBeHidden()
   await launcher.click()
   await expect(panel).toBeVisible()
 })
 
-test("an installed Claude plugin skips automatic display but keeps the sidebar card", async ({
-  page,
-}) => {
-  await page.goto(
-    "/tests/visual/?surface=main&state=populated&onboarding=complete&claudeModInstalled=true",
-  )
+test("Teams is available without detected agents", async ({ page }) => {
+  await page.goto("/tests/visual/?surface=main&state=empty&onboarding=complete&promoAge=0")
   const panel = page.locator(".promotion-panel")
-  const launcher = page.getByRole("button", { name: "Claude Mod, new", exact: true })
+  const launcher = page.getByRole("button", { name: "antiburn for teams", exact: true })
   await expect(launcher).toBeVisible()
   await expect(panel).toBeHidden()
   expect(
@@ -489,14 +480,14 @@ test("a failed seen write survives reload without repeating the announcement", a
 }) => {
   const eligible = "/tests/visual/?surface=main&state=populated&onboarding=complete"
   const pendingKey = "antiburn.promotions.pending-seen.v1"
-  const panel = page.locator('[data-promotion-id="claude-mod"]')
+  const panel = page.locator('[data-promotion-id="antiburn-cloud"]')
   await page.goto(`${eligible}&promoSeenWrite=fail`)
   await expect(page.locator(".main-window")).toBeVisible({ timeout: 20_000 })
   await page.bringToFront()
   await expect(panel).toBeVisible()
   await expect
     .poll(() => page.evaluate((key) => localStorage.getItem(key), pendingKey))
-    .toBe('["claude-mod@1"]')
+    .toBe('["antiburn-cloud@1"]')
   expect(
     await page.evaluate((key) => sessionStorage.getItem(key), fixtureHistoryKey),
   ).toBeNull()
@@ -505,30 +496,74 @@ test("a failed seen write survives reload without repeating the announcement", a
   await page.goto(eligible)
   await expect(page.locator(".main-window")).toBeVisible({ timeout: 20_000 })
   await page.bringToFront()
-  await expect(page.getByRole("button", { name: "Claude Mod, new", exact: true })).toBeVisible()
+  await expect(
+    page.getByRole("button", { name: "antiburn for teams", exact: true }),
+  ).toBeVisible()
   await expect
     .poll(() => page.evaluate((key) => sessionStorage.getItem(key), fixtureHistoryKey))
-    .toBe('["claude-mod@1"]')
+    .toBe('["antiburn-cloud@1"]')
   await expect
     .poll(() => page.evaluate((key) => localStorage.getItem(key), pendingKey))
     .toBeNull()
   await expect(panel).toHaveCount(0)
 })
 
-for (const build of ["local-only", "Cloud-enabled"] as const) {
-  test(`the ${build} build can show both Claude Mod surfaces`, async ({ page }) => {
-    const eligible = "/tests/visual/?surface=main&state=populated&onboarding=complete"
-    await page.goto(
-      build === "Cloud-enabled" ? `${eligible}&onboardingCloud=enabled` : eligible,
-    )
-    await page.bringToFront()
-    await expect(page.locator('[data-promotion-id="claude-mod"]')).toBeVisible()
-    await page.getByRole("button", { name: "Close promotion" }).click()
-    await expect(
-      page.getByRole("button", { name: "Claude Mod, new", exact: true }),
-    ).toBeVisible()
+test("Teams counts successful actions once per opening and keeps the opening origin", async ({
+  page,
+}) => {
+  await page.goto(
+    "/tests/visual/?surface=main&state=populated&onboarding=complete&fault=promotion-open",
+  )
+  const interactions = () => page.evaluate(() => window.__ANTIBURN_PROMOTION_INTERACTIONS__)
+  const campaign = { kind: "promotionInteraction", campaign: "antiburn_cloud" }
+  const automatic = { ...campaign, origin: "automatic" }
+  const user = { ...campaign, origin: "user" }
+  const signup = page.getByRole("button", { name: "Start for free" })
+  await signup.click()
+  await expect(page.getByText("Could not open the destination. Try again.")).toBeVisible()
+  expect(await interactions()).toEqual([{ ...automatic, action: "announcement_viewed" }])
+
+  await page.evaluate(() => {
+    window.__ANTIBURN_VISUAL_FAULT__ = null
   })
-}
+  await page.getByRole("button", { name: "How it works" }).click()
+  await signup.click()
+  await signup.click()
+  await page.getByRole("button", { name: "Close promotion" }).click()
+
+  const launcher = page.getByRole("button", { name: "antiburn for teams", exact: true })
+  await launcher.click()
+  await signup.click()
+  await page.keyboard.press("Escape")
+  await launcher.hover()
+  await page.getByRole("button", { name: "Hide antiburn for teams promotion" }).click()
+  await expect(launcher).toHaveCount(0)
+  expect(await interactions()).toEqual([
+    { ...automatic, action: "announcement_viewed" },
+    { ...automatic, action: "learn_more_activated" },
+    { ...automatic, action: "primary_activated" },
+    { ...automatic, action: "dismissed" },
+    { ...user, action: "announcement_viewed" },
+    { ...user, action: "primary_activated" },
+    { ...user, action: "dismissed" },
+    { ...user, action: "launcher_dismissed" },
+  ])
+})
+
+test("Cloud-enabled builds exclude both Teams surfaces", async ({ page }) => {
+  await page.goto(
+    "/tests/visual/?surface=main&state=populated&onboarding=complete&onboardingCloud=enabled",
+  )
+  await expect(page.getByRole("button", { name: "Settings", exact: true })).toBeVisible()
+  await expect(page.locator(".promotion-panel")).toHaveCount(0)
+  await expect(
+    page.getByRole("button", { name: "antiburn for teams", exact: true }),
+  ).toHaveCount(0)
+  await expect(page.getByRole("button", { name: /Claude Mod/ })).toHaveCount(0)
+  expect(await page.evaluate(() => window.__ANTIBURN_PROMOTION_INTERACTIONS__ ?? [])).toEqual(
+    [],
+  )
+})
 
 for (const input of ["pointer", "keyboard"] as const) {
   test(`mini promo dismissal works with ${input} and survives reload`, async ({
@@ -537,11 +572,14 @@ for (const input of ["pointer", "keyboard"] as const) {
   }) => {
     await page.setViewportSize({ width: 850, height: 640 })
     await page.goto(
-      `/tests/visual/?surface=main&state=populated&onboarding=complete&${input === "pointer" ? "theme=dark&claudeModInstalled=true" : "theme=light&promoAge=0&usage=off"}`,
+      `/tests/visual/?surface=main&state=populated&onboarding=complete&${input === "pointer" ? "theme=dark&promoAge=0" : "theme=light&promoAge=0&usage=off"}`,
     )
     const navigation = page.getByRole("tablist", { name: "Main sections" })
-    const launcher = page.getByRole("button", { name: "Claude Mod, new", exact: true })
-    const hide = page.getByRole("button", { name: "Hide Claude Mod promotion", exact: true })
+    const launcher = page.getByRole("button", { name: "antiburn for teams", exact: true })
+    const hide = page.getByRole("button", {
+      name: "Hide antiburn for teams promotion",
+      exact: true,
+    })
     const usage = page.locator(".sidebar-usage-limits")
     const usageControl = usage.getByRole("button", {
       name: input === "pointer" ? /^Codex/ : "Pin usage limits",
@@ -572,16 +610,14 @@ for (const input of ["pointer", "keyboard"] as const) {
       await expect(hide).toHaveCSS("opacity", "1")
       const glyph = await hide.locator("svg").boundingBox()
       const headerCenters = await launcher
-        .locator(
-          ".promotion-launcher-header > span:not(:first-child), .promotion-launcher-header img:visible",
-        )
+        .locator(".promotion-launcher-header > span")
         .evaluateAll((nodes) =>
           nodes.map((node) => {
             const rect = node.getBoundingClientRect()
             return rect.y + rect.height / 2
           }),
         )
-      expect(headerCenters).toHaveLength(3)
+      expect(headerCenters).toHaveLength(2)
       for (const center of headerCenters)
         expect(center).toBeCloseTo(glyph!.y + glyph!.height / 2, 1)
       const rows = await launcher.evaluate((button) => {
@@ -644,7 +680,7 @@ for (const input of ["pointer", "keyboard"] as const) {
     await expect(page.locator(".promotion-panel")).toHaveCount(0)
     expect(
       await page.evaluate(() => sessionStorage.getItem("antiburn.fixture.retired-promotions")),
-    ).toBe('["claude-mod"]')
+    ).toBe('["antiburn-cloud"]')
   })
 }
 
@@ -655,7 +691,10 @@ test.describe("mini promo dismissal without hover", () => {
     await page.goto(
       "/tests/visual/?surface=main&state=populated&onboarding=complete&promoAge=0",
     )
-    const hide = page.getByRole("button", { name: "Hide Claude Mod promotion", exact: true })
+    const hide = page.getByRole("button", {
+      name: "Hide antiburn for teams promotion",
+      exact: true,
+    })
     expect(await page.evaluate(() => matchMedia("(hover: none)").matches)).toBe(true)
     await expect(hide).toHaveCSS("opacity", "1")
     await hide.tap()

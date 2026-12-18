@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import catalog from "virtual:promotions"
+import bundledPromotions from "virtual:promotions"
 import { writeClipboardText } from "../../lib/clipboard"
 import { openSettingsWindow } from "../../lib/ipc"
 import {
@@ -16,6 +16,11 @@ vi.mock("../../lib/ipc", () => ({
   openSettingsWindow: vi.fn().mockResolvedValue(undefined),
   noteInteraction: vi.fn(),
 }))
+
+// Enable the archived campaign in this test to exercise its setup screen.
+const catalog = bundledPromotions
+  .filter((promo) => promo.id !== "antiburn-cloud")
+  .map((promo) => (promo.id === "claude-mod" ? { ...promo, development_only: false } : promo))
 
 async function ready(session: PromotionSession) {
   render(<PromotionHost session={session} />)
