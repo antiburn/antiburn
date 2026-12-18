@@ -281,12 +281,17 @@ fn bound_skill_command_preserves_exact_arguments_with_an_empty_path() {
     .unwrap();
     fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
     let generated = fs::read_to_string(i.skill_directory().join("SKILL.md")).unwrap();
+    let fallback = generated
+        .lines()
+        .find(|line| line.contains(" --config "))
+        .unwrap();
     let command = generated
         .lines()
-        .find(|line| line.contains(" search 'invoice retry'"))
-        .unwrap();
+        .find(|line| line.starts_with("antiburn-dev search 'invoice retry'"))
+        .unwrap()
+        .replacen("antiburn-dev", fallback, 1);
     let output = std::process::Command::new("/bin/sh")
-        .args(["-c", command])
+        .args(["-c", &command])
         .env_clear()
         .env("PATH", "")
         .output()
@@ -352,98 +357,29 @@ fn installs_profile_bound_files_and_does_not_rewrite_healthy_setup() {
 }
 
 #[test]
-fn generated_skill_uses_the_canonical_body_and_an_absolute_bound_command() {
+fn debug_skill_uses_the_same_examples_and_one_debug_fallback() {
     let fixture = Fixture::new();
     let i = &fixture.installation;
     i.reconcile(&fixture.runtime).unwrap();
     let generated = fs::read_to_string(i.skill_directory().join("SKILL.md")).unwrap();
-    let launcher = format!(
-        "{} --config {} ",
-        quote(&fixture.runtime.executable).unwrap(),
-        quote(&i.tools().join("config.json")).unwrap()
-    );
     assert!(generated.starts_with("---\nname: antiburn-debug\n"));
-    assert!(generated.contains(&format!("{launcher}search 'invoice retry'")));
-    assert!(!generated.contains(&format!("{launcher}checks ")));
+    assert_eq!(generated.matches(" --config ").count(), 1);
+    assert!(generated.contains("## Find the CLI"));
+    assert!(!generated.contains("ai.antiburn.desktop/cli"));
+    let heading = "## Choose the source";
+    let body = generated.split_once(heading).unwrap().1;
+    assert!(!body.contains("antiburn "));
     assert_eq!(
-        generated
-            .replacen("name: antiburn-debug\n", "name: antiburn\n", 1)
-            .replace(&launcher, "antiburn "),
-        SKILL,
+        body.replace("antiburn-dev ", "antiburn "),
+        SKILL.split_once(heading).unwrap().1,
     );
     assert_eq!(i.skill_directory(), i.profile.join("skills/antiburn-debug"));
 }
 
 #[test]
-fn binds_multiple_shell_examples_without_editing_prose_or_markdown() {
-    let fixture = Fixture::new();
-    let executable = &fixture.runtime.executable;
-    fs::create_dir(executable.parent().unwrap()).unwrap();
-    fs::write(executable, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
-    fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
-    let source = concat!(
-        "Do not edit `antiburn` in prose.\n",
-        "```sh\nantiburn checks 'session'\nantiburn capabilities --json\n```\n",
-        "```markdown\nantiburn footer\n```\n",
-        "```sh\nantiburn checks 'another session'\n```\n",
-    );
-    let config = fixture.installation.tools().join("config.json");
-    for config in [None, Some(config.as_path())] {
-        let rendered =
-            String::from_utf8(render_skill(source, executable, config).unwrap()).unwrap();
-        assert_eq!(
-            rendered
-                .lines()
-                .filter(|line| line.starts_with("```"))
-                .collect::<Vec<_>>(),
-            ["```sh", "```", "```markdown", "```", "```sh", "```"]
-        );
-        assert!(rendered.contains("`antiburn` in prose."));
-        assert!(rendered.contains("```markdown\nantiburn footer\n```"));
-        let commands = rendered.lines().filter(|line| line.starts_with("'/"));
-        let arguments = [
-            ["checks", "session"],
-            ["capabilities", "--json"],
-            ["checks", "another session"],
-        ];
-        assert_eq!(commands.clone().count(), arguments.len());
-        for (command, args) in commands.zip(arguments) {
-            let output = std::process::Command::new("/bin/sh")
-                .args(["-c", command])
-                .env_clear()
-                .env("PATH", "")
-                .output()
-                .unwrap();
-            assert!(output.status.success());
-            assert!(output.stderr.is_empty());
-            let mut expected = Vec::new();
-            if let Some(config) = config {
-                expected.extend(["--config", config.to_str().unwrap()]);
-            }
-            expected.extend(args);
-            assert_eq!(
-                String::from_utf8(output.stdout)
-                    .unwrap()
-                    .lines()
-                    .collect::<Vec<_>>(),
-                expected,
-            );
-        }
-    }
-}
-
-#[test]
-fn rejects_unbound_shell_examples_and_multiline_paths() {
+fn rejects_multiline_fallback_paths() {
     assert_eq!(
-        render_skill(
-            "```sh\ncommand antiburn checks id\n```\n",
-            Path::new("/cli"),
-            None
-        ),
-        Err(Reason::SetupUnavailable)
-    );
-    assert_eq!(
-        render_skill(SKILL, Path::new("/home\n```\n/cli"), None),
+        quote(Path::new("/home\n```\n/cli")),
         Err(Reason::SetupUnavailable)
     );
 }

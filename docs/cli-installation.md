@@ -166,10 +166,11 @@ outside the agent's skills directory to use the shared one.
 The generated skill uses the canonical
 [`apps/cli/skills/antiburn/SKILL.md`](../apps/cli/skills/antiburn/SKILL.md) body.
 Use it to find and cite evidence from local or Cloud sessions.
-Only its name and command binding differ. The command names the absolute internal
-CLI and passes `--config <debug-data>/cli/tools/config.json`. This config binds
+The examples use `antiburn-dev` on PATH. If the shell cannot find it, the
+skill lists the private debug CLI with `--config <debug-data>/cli/tools/config.json`
+once under **Find the CLI**. This config binds
 `ai.antiburn.desktop.debug` and `antiburn-debug.sqlite3` under the debug data
-directory's parent. CLI state and logs stay in `cli/tools`; prices use the debug
+directory's parent. Fallback state and logs stay in `cli/tools`; prices use the debug
 profile's `model-pricing.json`. Skill setup does not change global CLI config,
 shell startup files, the release skill, or vendor hooks. The terminal command
 `antiburn-dev` works without this skill and keeps its own state and log.
@@ -205,8 +206,10 @@ removes an ACL.
 The macOS release app installs the
 [canonical skill](../apps/cli/skills/antiburn/SKILL.md) as
 `~/.agents/skills/antiburn/SKILL.md` and `~/.claude/skills/antiburn/SKILL.md`.
-It binds each command example to the validated absolute path of the private CLI after successful
-staging at launch or after CLI Repair. You do not need to open Claude Code, run
+It copies the skill unchanged after staging at launch or after CLI Repair.
+Agents use `antiburn` on their own PATH. If the shell cannot find it, the
+skill lists the Desktop executable for macOS, Linux and Windows in one section.
+You do not need to open Claude Code, run
 a setup command, or change PATH. The app creates missing directories for both
 skill paths. It does not edit Claude settings, install hooks, or write
 to a custom Claude configuration directory.
@@ -387,9 +390,9 @@ Do not copy private session data or captured machine paths into public docs.
    the durable CLI. Record Gatekeeper behavior for both app and internal CLI.
    Confirm no sudo/admin/chown/chmod broadening, Full Disk Access or Accessibility
    request is required by installation. Denials must be actionable and bounded.
-   In the disposable profile, confirm first launch installs the bound Claude
-   Code skill without opening Claude Code. With an empty PATH, confirm its
-   command names the validated private CLI. Upgrade from a build that installed
+   In the disposable profile, confirm first launch installs the Claude
+   Code skill without opening Claude Code. Check `antiburn` on PATH, then
+   use the documented fallback with an empty PATH. Upgrade from a build that installed
    the skill and verify that only receipt-owned bytes change. Repeat with an
    unmanaged skill, an edited skill, and a symbolic link. Verify they stay intact.
 6. Linux: stage from an AppImage, unmount/remount or replace it, and execute the
