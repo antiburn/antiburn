@@ -8,7 +8,8 @@ workspace or a model provider, and what we collect through product analytics.
 Send privacy questions and requests to [support@teamcadence.ai](mailto:support@teamcadence.ai).
 
 Official releases start with [product analytics](#analytics-we-collect) on,
-even if you use Antiburn locally. You can [turn analytics off](#your-choices-and-rights)
+even if you use Antiburn locally. Cloud sign-in requires analytics linked to
+your account. While signed out, you can [turn off new collection](#your-choices-and-rights)
 in **Settings > Privacy**. [Workspace uploads](#optional-cloud-workspaces)
 and [model-based checks](#model-based-checks) have separate controls.
 
@@ -180,7 +181,28 @@ launch and progress through setup. We also receive hourly ranges for the app's
 resource use. Analytics exclude transcripts, prompts, titles, file paths,
 repository and branch names, token counts, costs, and credentials.
 
-The event schema contains thirty-three fields:
+Signing in links your installation ID to your Cloud user ID. This can link
+earlier events, including activity from multiple accounts on an upgraded
+installation. Signed-in events carry your user ID from the first event.
+
+When Antiburn verifies a sign-in, restores a connection or verifies a profile
+change, it can also send a separate account link. This includes the desktop
+platform and your installation, analytics-session and Cloud user IDs. It can
+include your display name, primary or pending primary email address (even if
+unverified), email verification status and time, GitHub username, account time
+zone and whether you previously approved Desktop. Existing connections use
+this information after upgrade without asking you to approve again.
+
+Desktop analytics keeps profile details in memory and adds them only when
+sending an account link for the current verified sign-in. It does not put
+them in usage events, logs or the local analytics queue. Sign-out or account
+changes stop further sends of those profile details for the previous sign-in,
+but cannot recall requests already sent.
+
+Unlinked usage events can use up to thirty-three fields. The complete schema
+has thirty-four fields:
+
+- your Cloud user ID for linked events;
 
 - the constant product surface `desktop`;
 - random message, installation, and analytics-session identifiers;
@@ -241,12 +263,9 @@ The separate provider assessment request is not a first-party analytics event.
 
 The installation identifier is random and persists across restarts and upgrades
 without scheduled replacement. This lets us group events from one installation
-over months or years. Turning analytics off deletes the local identifier;
-enabling analytics again creates a fresh one. Removing local analytics state also
-removes the identifier. If local cleanup fails, analytics stays blocked and startup
-retries cleanup. Re-enabling analytics requires successful deletion of the old
-identifier and queued events. Upgrading preserves the current identifier and queued
-events.
+over months or years. Signing out or switching accounts starts new installation
+and analytics-session IDs for future events. Upgrading preserves the current
+installation ID and pending events.
 
 Antiburn creates the analytics-session identifier in memory. It changes when the app
 restarts, when a new installation identifier is created, or after 30 minutes without
@@ -260,7 +279,7 @@ visit or time spent. Neither identifier comes from your hardware, account, name,
 address.
 
 The complete field list, event catalog, and verification steps are in
-[Anonymised analytics](analytics.md).
+[Product analytics](analytics.md).
 
 ## First-party analytics network information
 
@@ -273,18 +292,18 @@ type, and app runtime. We store them with the raw event.
 We use these events to understand whether first-run setup works, which product
 features are useful, which operations fail, whether fix-prompt actions work,
 when Claude makes its session-limit reset available, whether antiburn can keep
-reading your Claude login, and whether antiburn has resource regressions. We do not use them
-for advertising, user profiling, or decisions about a person.
+reading your Claude login, and whether antiburn has resource regressions.
+Account links let us associate app use with a Cloud account. We do not use
+analytics for advertising or decisions about a person.
 
 We process this data for our legitimate interest in maintaining and improving
-Antiburn. You can object at any time by turning analytics off.
+Antiburn. See [your choices and rights](#your-choices-and-rights) to object.
 
 ## When analytics starts
 
 Official releases start analytics automatically. Antiburn can record launch
-and setup events before you finish setup. The welcome text in Overview
-explains analytics. Turn analytics off in **Settings > Privacy** to keep it
-off across restarts.
+and setup events before you finish setup. Your signed-out preference persists
+across restarts.
 
 Default source and development builds exclude the analytics client. A builder
 must select the `analytics` Cargo feature and provide an endpoint and operator
@@ -295,11 +314,10 @@ name to include it.
 Raw events, including their request IP address and user-agent, have no automatic
 deletion schedule. We retain them until we delete them.
 
-Turning analytics off deletes the installation identifier and unsent events on
-your computer. It does not delete events that have already reached us. Contact
+Signing out or turning analytics off does not delete data we received. Contact
 [support@teamcadence.ai](mailto:support@teamcadence.ai) to request deletion
-of data we received. Because the installation identifier is random, we may
-not be able to identify which events belong to you.
+of data we received. We may not be able to identify unlinked events because
+the installation identifier is random.
 
 ## Who receives the data
 
@@ -313,10 +331,16 @@ providers and processing locations used for this endpoint.
 
 ## Your choices and rights
 
-Turn analytics off in **Settings > Privacy**. This takes effect immediately and
-clears the local analytics queue and installation identifier. You can also set
-`ANTIBURN_ANALYTICS_ENABLED=false` in the app's launch environment to disable
-analytics for that process.
+While signed out, turn analytics off in **Settings > Privacy**. Antiburn can
+send a final opt-out signal, then removes the current installation ID and
+pending unlinked events. Re-enabling creates a fresh ID. You can also set
+`ANTIBURN_ANALYTICS_ENABLED=false` to stop new signed-out collection for that
+launch. Neither setting stops required signed-in analytics. Both apply again
+after sign-out.
+
+Pending linked events and account links can still arrive after sign-out or
+opt-out, with their original IDs. Delayed links for a previous sign-in carry
+no profile details.
 
 Depending on your location, you can ask us to access, correct, delete, or
 restrict personal information, or object to its processing. You can also
@@ -331,7 +355,7 @@ event catalog before release.
 
 ### Private CLI operation outcomes
 
-Anonymised analytics may record completion of automatic CLI startup reconciliation
+Product analytics may record completion of automatic CLI startup reconciliation
 and explicit Test or Repair. The event adds only the fixed operation
 (`startup`, `test`, `repair`) and outcome (`succeeded`, `failed`). It adds no
 CLI paths, CLI versions, payload digests, command output or diagnostic messages.

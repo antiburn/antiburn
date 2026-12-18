@@ -12,6 +12,7 @@ use super::{
     loopback::Listener,
     state::{Guard, Phase, Record, StateStore},
 };
+use crate::analytics::IdentifyTraits;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -606,7 +607,7 @@ mod execution_http_tests;
 
 /// A local read error pauses capture without retiring the previous account.
 pub(super) enum IdentityChange<'a> {
-    Resolved(Option<&'a str>, bool),
+    Resolved(Option<&'a str>, bool, Option<IdentifyTraits>),
     Uncertain,
 }
 
@@ -629,6 +630,9 @@ pub struct Engine {
     access_revision: u64,
     access_observer: Option<Box<dyn Fn() + Send>>,
     identity_observer: Option<IdentityObserver>,
+    // Move traits to the observer only after the controller confirms the
+    // generation. Never copy them into credentials or shared request access.
+    pub(super) pending_traits: Option<IdentifyTraits>,
     refresh_retry: Option<RefreshRetry>,
     workspace_retry: Option<RetrySchedule>,
     rejected_access: Option<RetrySchedule>,
@@ -664,6 +668,7 @@ impl Engine {
             access_revision: 0,
             access_observer: None,
             identity_observer: None,
+            pending_traits: None,
             refresh_retry: None,
             workspace_retry: None,
             rejected_access: None,
@@ -705,7 +710,7 @@ impl Engine {
     /// verified locally. A later refresh can recover a temporarily locked vault.
     pub(super) fn restore_identity(&self) {
         match self.saved_user_id() {
-            Ok(id) => self.observe_identity(IdentityChange::Resolved(id.as_deref(), false)),
+            Ok(id) => self.observe_identity(IdentityChange::Resolved(id.as_deref(), false, None)),
             Err(_) => self.observe_identity(IdentityChange::Uncertain),
         }
     }
@@ -1383,7 +1388,7 @@ impl Engine {
             Ok((config, saved, prior_workspace, tokens))
         })()?;
         let result = (|| {
-            let (session, expires_at) = self.verify_tokens(
+            let (session, expires_at, traits) = self.verify_tokens(
                 &config,
                 &tokens,
                 &mut AccessLifetime::new(started_at, &tokens),
@@ -1431,9 +1436,9 @@ impl Engine {
             if !current() || expires_at <= (self.clock)() {
                 return Err(Failure::Cancelled);
             }
-            Ok((session, expires_at, replacement))
+            Ok((session, expires_at, replacement, traits))
         })();
-        let (session, expires_at, replacement) = match result {
+        let (session, expires_at, replacement, traits) = match result {
             Ok(value) => value,
             Err(error) => {
                 self.revoke_access_update_grant(&config, &tokens.refresh_token);
@@ -1453,7 +1458,13 @@ impl Engine {
             return Err(Failure::Cancelled);
         }
         self.track_obsolete_grant(&config, &saved.epoch, &saved.refresh_token);
-        self.install_access(tokens.access_token, expires_at, replacement.epoch, session);
+        self.install_access(
+            tokens.access_token,
+            expires_at,
+            replacement.epoch,
+            session,
+            traits,
+        );
         self.access_update = None;
         Ok(())
     }
@@ -1581,7 +1592,7 @@ impl Engine {
         tokens: &auth::Tokens,
         lifetime: &mut AccessLifetime,
         current: &impl Fn() -> bool,
-    ) -> Result<(Session, i64), Failure> {
+    ) -> Result<(Session, i64, Option<IdentifyTraits>), Failure> {
         tokens
             .validate(config, lifetime.started_at)
             .and_then(|()| {
@@ -1643,13 +1654,20 @@ impl Engine {
                         Failure::InvalidResponse | Failure::Rejected => Failure::Unavailable,
                         other => other,
                     })?;
+                #[cfg(feature = "analytics")]
+                let traits = self
+                    .identity_observer
+                    .as_ref()
+                    .map(|_| account.profile.traits(account.display_name.as_deref()));
+                #[cfg(not(feature = "analytics"))]
+                let traits = None;
                 let session = account.with_personal(personal_anchor(&eligible)?.clone())?;
                 let checked_at = lifetime.started_at.max((self.clock)());
                 session.validate_grant(config, checked_at)?;
                 if lifetime.expires_at <= checked_at {
                     return Err(Failure::Offline);
                 }
-                Ok((session, lifetime.expires_at))
+                Ok((session, lifetime.expires_at, traits))
             })
     }
 
@@ -1679,7 +1697,7 @@ impl Engine {
                 Failure::Cancelled
             });
         }
-        let (session, expires_at) = session?;
+        let (session, expires_at, traits) = session?;
         let credential = Credential {
             version: 1,
             epoch: record.epoch.clone(),
@@ -1713,11 +1731,25 @@ impl Engine {
                 Failure::ReauthRequired
             });
         }
-        self.install_access(tokens.access_token, expires_at, record.epoch, session);
+        self.install_access(
+            tokens.access_token,
+            expires_at,
+            record.epoch,
+            session,
+            traits,
+        );
         Ok(())
     }
 
-    fn install_access(&mut self, token: String, expires_at: i64, epoch: String, session: Session) {
+    fn install_access(
+        &mut self,
+        token: String,
+        expires_at: i64,
+        epoch: String,
+        session: Session,
+        traits: Option<IdentifyTraits>,
+    ) {
+        self.pending_traits = traits;
         self.access_revision += 1;
         self.access = Some(Arc::new(Access {
             token,
@@ -1834,6 +1866,7 @@ impl Engine {
     /// before exchange; never retry a predecessor after an uncertain response.
     pub fn refresh(&mut self, started_at: i64, current: impl Fn() -> bool) -> Result<(), Failure> {
         let result = self.refresh_grant(started_at, &current);
+        let traits = self.pending_traits.take();
         if matches!(result, Err(Failure::ReauthRequired | Failure::Cancelled)) {
             self.refresh_retry = None;
         }
@@ -1847,7 +1880,7 @@ impl Engine {
         if self.identity_observer.is_some() && self.config.is_some() && current() {
             let change = match self.status {
                 AuthStatus::SignedOut | AuthStatus::ReauthRequired | AuthStatus::Waiting => {
-                    IdentityChange::Resolved(None, false)
+                    IdentityChange::Resolved(None, false, None)
                 }
                 // A locked vault also reports Offline during its retry delay.
                 AuthStatus::Offline
@@ -1858,7 +1891,9 @@ impl Engine {
                     IdentityChange::Uncertain
                 }
                 _ => match self.session_receipt_principal() {
-                    Some(session) => IdentityChange::Resolved(Some(&session.user.id), false),
+                    Some(session) => {
+                        IdentityChange::Resolved(Some(&session.user.id), false, traits)
+                    }
                     None => IdentityChange::Uncertain,
                 },
             };
@@ -2251,7 +2286,9 @@ impl Engine {
         let verified = self.verify_tokens(config, tokens, &mut verification.lifetime, current);
         let expired_bearer = verification.lifetime.expires_at <= (self.clock)();
         match verified {
-            Ok((session, expires_at)) if current() && successor.session.same_grant(&session) => {
+            Ok((session, expires_at, traits))
+                if current() && successor.session.same_grant(&session) =>
+            {
                 if let Some(retry) = &self.refresh_retry {
                     tracing::info!(
                         attempts = retry.schedule.attempts,
@@ -2272,6 +2309,7 @@ impl Engine {
                     expires_at,
                     successor.epoch.clone(),
                     session,
+                    traits,
                 );
                 Ok(())
             }
@@ -2402,7 +2440,8 @@ impl Engine {
     pub(super) fn sign_out(&mut self) -> Result<Option<RemoteLogout>, Failure> {
         let result = self.close_grant();
         // Even a failed marker or vault write closes access in this process.
-        self.observe_identity(IdentityChange::Resolved(None, false));
+        self.pending_traits = None;
+        self.observe_identity(IdentityChange::Resolved(None, false, None));
         result
     }
 

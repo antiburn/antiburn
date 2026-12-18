@@ -830,6 +830,15 @@ describe("SettingsView", () => {
     // and the id is the component's actual contract.
     const body = document.getElementById(enumeration.getAttribute("aria-controls") ?? "")
     expect(body?.querySelectorAll("li")).toHaveLength(34)
+    const link = screen.getByText(/only a separate account link/i)
+    expect(link).toHaveTextContent(/display name, email address \(even if unverified\)/i)
+    expect(link).toHaveTextContent(/email verification status and time, GitHub username/i)
+    expect(link).toHaveTextContent(/account time zone and prior Desktop approval status/i)
+    expect(link).toHaveTextContent(/restores your account or verifies a change/i)
+    expect(link).toHaveTextContent(/only when sending the link for the current sign-in/i)
+    expect(link).toHaveTextContent(
+      /never saves them in the analytics queue or adds them to usage events/i,
+    )
     // The exclusions live in the same body as the list, so a reader checking
     // one against the other does not have to open a second row to find them.
     expect(
@@ -935,8 +944,13 @@ describe("SettingsView", () => {
       expect(
         screen.queryByRole("switch", { name: "Share product analytics" }),
       ).not.toBeInTheDocument()
-      expect(screen.getByText(/including events collected before sign-in/i)).toHaveTextContent(
-        /can still send pending events and account links/i,
+      const disclosure = screen.getByText(/including events collected before sign-in/i)
+      expect(disclosure).toHaveTextContent(/accounts connected before an upgrade/i)
+      expect(disclosure).toHaveTextContent(
+        /can still send pending linked events and account links/i,
+      )
+      expect(disclosure).toHaveTextContent(
+        /original IDs, but without profile details, even when analytics is off/i,
       )
       emit("cloud:changed", {
         ...signedOut,
@@ -950,6 +964,7 @@ describe("SettingsView", () => {
       ).not.toBeInTheDocument()
       emit("cloud:changed", signedOut)
       const toggle = screen.getByRole("switch", { name: "Share product analytics" })
+      expect(disclosure).toBeVisible()
       expect(toggle).not.toBeChecked()
       if (analyticsEnvironmentDisabled) expect(toggle).toBeDisabled()
       else expect(toggle).toBeEnabled()

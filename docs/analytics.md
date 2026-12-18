@@ -1,6 +1,6 @@
-# Anonymised analytics
+# Product analytics
 
-antiburn sends anonymised product events — which features get used, what
+Antiburn sends product events — which features get used, what
 breaks, a coarse diagnostic of Claude's session-limit reset, how close a
 connected provider's own usage windows run to their limit, and coarse hourly
 ranges for antiburn's own resource use. This document is
@@ -9,9 +9,11 @@ excluded, what antiburn cannot promise, and how to verify all of it yourself
 without trusting this page.
 
 Official release builds start with analytics on. This includes launch and
-onboarding events. The permanent opt-out is in **Settings →
-Privacy**. Set `ANTIBURN_ANALYTICS_ENABLED=false` in the app's launch
-environment for a second, process-level opt-out.
+onboarding events. **Cloud sign-in requires account-linked analytics.**
+While signed out, turn off new collection in **Settings → Privacy** or set
+`ANTIBURN_ANALYTICS_ENABLED=false` for that launch. These choices apply again
+after sign-out. They do not stop delivery of previously linked events or
+account links.
 
 ## The short version
 
@@ -29,14 +31,18 @@ environment for a second, process-level opt-out.
 - The installation identifier is random and is not derived from anything about
   your machine. It persists across restarts and upgrades without scheduled
   replacement, so events from one installation can be grouped over time.
-- Turning the control off deletes the identifier and everything queued.
+- Signing in links this installation's history to your Cloud user ID. A separate
+  [account link](#account-links) can also send profile details.
+- Turning the switch off while signed out removes the current installation ID
+  and pending unlinked events, not records already linked to an account.
 - A build with no endpoint configured sends nothing at all. That includes every
   development build and **every build made from a clean checkout of this
   repository** — the endpoint is injected at build time and is not in the tree.
 
 ## Exactly what the event schema can carry
 
-Thirty-three fields, and this is the whole list. Fourteen are the established
+Unlinked events can use up to thirty-three fields. The full schema has
+thirty-four fields including `userId`. Fourteen are the established
 event envelope and general properties. The nine Claude reset fields are optional
 and appear only on `antiburn.claude_limit_reset_observed`. The three limit-factor
 fields are optional and appear only on `antiburn.limit_factor_observed`. The
@@ -52,6 +58,7 @@ Session context uses fixed categories and the visit identifier is a random UUID.
 | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
 | `platform`                      | Constant. The surface class the collector partitions on.                                                                                                                                                                                                                                                                                                                                                                                                          | `desktop`                               |
 | `messageId`                     | Random per-event id, so a redelivered event is not counted twice.                                                                                                                                                                                                                                                                                                                                                                                                 | `9f2c…`                                 |
+| `userId`                        | Cloud user ID on account-linked events. | `a42b…` |
 | `anonymousId`                   | The persistent installation identifier.                                                                                                                                                                                                                                                                                                                                                                                                                           | `4b81…`                                 |
 | `sessionId`                     | Groups a window of captured analytics events. Its generator is held in memory, but the value is written into each event queued on disk. Replaced after 30 minutes without a user-oriented event; background telemetry does not refresh the timeout. Also replaced whenever antiburn restarts or a new installation identifier is created.                                                                                                                         | `7d10…`                                 |
 | `event`                         | The event name, from the closed catalog below.                                                                                                                                                                                                                                                                                                                                                                                                                    | `antiburn.scan_completed`               |
@@ -100,11 +107,10 @@ ranges can indicate coarse work intensity and data volume. This is stated
 because an enumeration that lists fields without saying what they enable is
 not really an enumeration.
 
-### Why there are two identifiers
+### Installation and session identifiers
 
-The receiving server's contract requires both, and they are not equally
-durable. `anonymousId` is stored on disk and has no scheduled expiry. Turning
-analytics off removes it; enabling analytics again starts with a fresh ID.
+`anonymousId` is stored on disk and has no scheduled expiry. Turning
+analytics off while signed out removes it; enabling analytics again starts with a fresh ID.
 Removing the app's local analytics state also removes the ID. The live
 `sessionId` generator exists only in memory. Each serialized event also contains
 its `sessionId`, so a queued event keeps that value on disk until it is sent or
@@ -112,12 +118,40 @@ removed. Restarting antiburn or creating a new installation identifier creates
 a new session value for newly captured events. Events already in the queue keep
 their original values. Upgrading preserves the existing installation ID and queue.
 
-Withdrawal stays pending if local cleanup fails, including after the final
-opt-out event has been delivered. Pending withdrawal blocks ordinary capture and
-delivery. Startup retries cleanup without another final delivery attempt.
-Re-enabling analytics clears the old identifier, queue, and pending withdrawal in
-the same transaction that saves the enabled preference. A cleanup failure rolls
-back that save, so the withdrawn identity and events cannot be reused.
+### Account links
+
+Sign-in associates the current installation ID with the Cloud user ID. This
+can link earlier activity, including activity from multiple accounts on an
+upgraded installation. Pending unlinked usage events for that installation
+get `userId`. Signed-in events include it from the first event, without waiting
+for delivery of the account link. Sign-out or account switching starts fresh
+installation and session IDs for future events, not for pending linked records.
+
+On verified sign-in, restoration or verified profile changes, Desktop can send
+`/v1/identify` with `platform` (`desktop`), `anonymousId`, `sessionId` and
+`userId`. This applies to existing connections after upgrade without another
+approval. The [current grant](cloud/desktop-contract.md) supplies optional
+`traits`:
+
+- `name`: the supplied display name, not a generated label.
+- `email`, `email_verified`, `email_verified_at`: primary or pending primary
+  address, verification status and RFC 3339 verification time. An unverified
+  address sends `false` and `null`; an explicit absence sends `null`, `false`,
+  `null` to clear the address and verification. Missing data does not clear it.
+- `identity_github`: GitHub username.
+- `timezone`: the account time zone, never a system default.
+- `desktop_approved`: whether the account previously approved Desktop.
+
+Desktop omits blanks and unknowns and preserves `false`. Older responses can
+still supply a name. Analytics keeps traits in memory only. It attaches them
+at dispatch only for the matching current verified sign-in, never to track or
+page events, logs or stored rows. Sign-out or account changes invalidate stale
+results and retries with traits. Requests already sent cannot be recalled.
+Pending links can still arrive with IDs alone, even after restart or opt-out.
+
+Turning the switch off can send one final opt-out signal. If local cleanup
+fails, startup retries cleanup without repeating that signal. Cleanup removes
+the withdrawn installation ID and unlinked events, not linked records.
 
 ### Agent and provider categories
 
@@ -140,8 +174,7 @@ whichever ones an ordinary pass produces a reading for. These, plus the
 agent-carrying events above, identify agent or live-usage provider categories.
 Decision-provider setup/test events separately identify the fixed route category
 `jev`, `cloudflare`, `ollama`, or `custom`, without endpoints or model names.
-If that is more than you want to share, the switch
-turns all analytics off.
+To stop collecting new analytics, sign out and turn the switch off.
 
 ### Why counts are bucketed
 
@@ -218,8 +251,8 @@ single-flight rules are the cross-platform operational bound.
 
 Session content, transcripts, prompts, messages, tool activity, session titles, file
 paths, repository or branch names, working directories, agent identities, token
-counts, cost figures, credentials or tokens of any kind, your name, your email
-address, your locale, and your hostname or username.
+counts, cost figures, credentials or tokens of any kind, your locale, and your
+computer's hostname or local username.
 
 There is also **no third-party analytics, telemetry, or crash-reporting SDK** in
 antiburn — no crash reporter, no session replay, no product-metrics vendor. The
@@ -273,7 +306,8 @@ Generic prompt preparation/copy events have no check label and cannot identify
 an authored definition. Individual deterministic check preferences use
 `antiburn.check_enablement_saved` separately from the master switch.
 
-Only the closed `label` and `detail` values above are sent. No selected text,
+Only the closed `label` and `detail` values above are added to the event
+envelope. These properties include no selected text,
 instruction, finding, evidence, prompt, approval, path, URL, endpoint, model name,
 account, credential reference, key, private error, work identifier, exact count,
 cost, response, or token value is included. Existing analytics consent and
@@ -629,7 +663,9 @@ Each event sets `label` to `sidebar`. The Cloud Dev simulator emits none of thes
 - `antiburn.reauth_action_taken` records each accepted `sign_in` or `cancel` action in `detail`. A failed attempt also records `open_recovery` when Desktop requests **Settings → Sessions**. This request does not confirm the window opened.
 - `antiburn.reauth_outcome` reports at most one `success`, `cancelled`, or `failure` in `detail` for each sidebar attempt. Independent account changes and automatic reconnects do not count as attempts.
 
-Only deliberate sign-in and cancel actions extend the analytics session. These events carry no account, request, error, or credential data.
+Only deliberate sign-in and cancel actions extend the analytics session.
+Beyond the standard envelope, these events carry no account, request, error,
+or credential data.
 
 ### Desktop onboarding
 
@@ -725,8 +761,9 @@ Everything above is checkable on your own machine.
 `apps/desktop`. The analytics client is excluded from the build, so no analytics
 UI appears and nothing is queued or sent.
 
-**Watch what a configured build actually sends.** Start a collector that prints
-each request:
+**Watch what a configured build actually sends.** Use an isolated test profile
+and synthetic data only. This local collector prints request bodies, which
+can contain account IDs and profile details. Do not share its output.
 
 ```bash
 node --input-type=module <<'JS'
@@ -772,8 +809,8 @@ pill, and activate a detail control. Compare the POST bodies for the click,
 view, readiness, and action. They share a visit ID. Reopen the detail and
 confirm the new ID. Use search and filters and verify their events omit the
 visit ID. Switch a list metric and exercise a Burn Check reminder. After
-turning analytics off in the test profile, repeat these actions and confirm
-that ordinary events stop.
+signing out and turning analytics off in the test profile, repeat these
+actions and confirm that new usage events stop.
 
 An empty queue makes no periodic network request. The first queued event starts
 a one-minute delivery timer; later arrivals do not move it. Reaching 50 queued
@@ -782,10 +819,8 @@ rows remain after a successful pass, the next pass waits a protected minute.
 
 A failed request stops the pass and retries after 1, 2, 4, 8, then at most 15
 minutes. Five failed attempts discard a row. The queue keeps the newest 500
-rows. Consent is checked before every request. If consent, configuration, or the
-store cannot be read while a backlog remains, no request is sent and another
-check is scheduled after 15 minutes. Opt-out clears the queue and delivery
-parks.
+rows. Desktop checks delivery eligibility before each request. Linked events
+and ID-only account links remain eligible after signed-out opt-out.
 
 **Read the queue on disk.** Nothing is hidden from you; the events wait in the
 app's own database:
@@ -794,10 +829,11 @@ app's own database:
 sqlite3 ~/Library/Application\ Support/ai.antiburn.desktop/antiburn-debug.sqlite3 "SELECT id, name, attempts, payload FROM analytics_event; SELECT install_id, minted_at FROM analytics_identity;"
 ```
 
-**Confirm opting out is a withdrawal, not a pause.** Turn the control off in
-Settings → Privacy. Wait up to 30 seconds, then re-run the query above. Both
-tables are empty: the queue is discarded and the identifier destroyed, so a
-later opt-in starts an identity that cannot be linked to the old one.
+**Check opt-out.** While signed out, turn the control off in Settings → Privacy.
+After cleanup, repeat the query. The current installation ID and unlinked rows
+should be gone. Previously linked rows can remain with their original IDs.
+Use synthetic accounts and a local test endpoint to check that only matching
+identify requests carry traits and delayed links after sign-out carry none.
 
 ## Where this lives in the code
 
@@ -828,7 +864,7 @@ its native operation settles. `properties.label` is `open` or `copy`;
 session identifier, or error text. Hover and keyboard inspection emit nothing.
 A successful open means the OS accepted the request, not that the user viewed
 the folder. Failed requests remain retryable. This event measures action use and
-failure rates among consenting, configured builds, not folder-panel exposure.
+failure rates among reporting installations, not folder-panel exposure.
 
 ### Agents summary exposure
 

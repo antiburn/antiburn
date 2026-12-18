@@ -47,8 +47,9 @@ what Antiburn stores and sends.
   Antiburn can send selected session data to your chosen endpoint.
   Model requests exclude private thinking.
 - Official releases start with [product analytics](docs/analytics.md) on.
-  Analytics exclude transcripts and credentials. You can turn analytics off
-  in **Settings > Privacy**.
+  Analytics exclude transcripts and credentials. Cloud sign-in requires
+  account-linked analytics and can send profile details. **Settings > Privacy**
+  lets you stop new signed-out collection, not pending linked delivery.
 
 ## Supported versions
 

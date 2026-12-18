@@ -7,6 +7,7 @@
 //!   events can be sent before setup finishes. Settings and
 //!   `ANTIBURN_ANALYTICS_ENABLED=false` govern anonymous capture only.
 //!   Cloud sign-in binds the installation to the verified account until logout.
+//!   Only identify can include profile fields, added in memory at dispatch.
 //! - **A build with no endpoint sends nothing.** See [`config`]; every build
 //!   from a clean checkout of this repository is in that state.
 //! - **The payload cannot carry the reader's work.** See [`event`], where the
@@ -27,6 +28,12 @@ pub mod config;
 #[cfg(feature = "analytics")]
 mod delivery;
 pub mod event;
+#[cfg(all(feature = "cloud", feature = "analytics"))]
+pub(crate) mod identify;
+#[cfg(all(feature = "cloud", feature = "analytics"))]
+pub(crate) use identify::Traits as IdentifyTraits;
+#[cfg(all(feature = "cloud", not(feature = "analytics")))]
+pub(crate) enum IdentifyTraits {}
 pub mod ingested_incidents;
 #[cfg(feature = "analytics")]
 mod resources;
@@ -429,7 +436,13 @@ pub fn lock_settings_transition() -> SettingsTransitionGuard {
 }
 
 #[cfg(all(feature = "cloud", not(feature = "analytics")))]
-pub(crate) fn cloud_identity(_: &tauri::AppHandle, _: Option<&str>, _: bool) {}
+pub(crate) fn cloud_identity(
+    _: &tauri::AppHandle,
+    _: Option<&str>,
+    _: bool,
+    _: Option<IdentifyTraits>,
+) {
+}
 
 #[cfg(all(feature = "cloud", not(feature = "analytics")))]
 pub(crate) fn cloud_identity_uncertain() {}
@@ -1813,6 +1826,7 @@ mod enabled {
     #[cfg(feature = "cloud")]
     pub(crate) fn cloud_identity_uncertain() {
         let _lifecycle = lock_settings_transition();
+        super::identify::clear();
         IDENTITY_UNCERTAIN.store(true, Ordering::Release);
     }
 
@@ -1845,7 +1859,12 @@ mod enabled {
     /// Called by the serialized Cloud controller. Never wait for HTTP here:
     /// capture and account changes share the same lock order, not the flush lock.
     #[cfg(feature = "cloud")]
-    pub(crate) fn cloud_identity(app: &tauri::AppHandle, user_id: Option<&str>, interactive: bool) {
+    pub(crate) fn cloud_identity(
+        app: &tauri::AppHandle,
+        user_id: Option<&str>,
+        interactive: bool,
+        traits: Option<super::IdentifyTraits>,
+    ) {
         let Some(store) = app.try_state::<Store>() else {
             return;
         };
@@ -1854,7 +1873,7 @@ mod enabled {
         }
         let _lifecycle = lock_settings_transition();
         let recovering = IDENTITY_UNCERTAIN.load(Ordering::Acquire);
-        let result = apply_resolution(&store, user_id, interactive, environment_disabled());
+        let result = apply_resolution(&store, user_id, interactive, environment_disabled(), traits);
         match result {
             Ok(changed) if changed || recovering => {
                 resources::settings_changed(app);
@@ -1873,8 +1892,15 @@ mod enabled {
         user_id: Option<&str>,
         interactive: bool,
         disabled: bool,
+        traits: Option<super::IdentifyTraits>,
     ) -> anyhow::Result<bool> {
-        let result = reconcile_after_resolution(store, user_id, interactive, disabled);
+        if traits.as_ref().is_some_and(super::identify::stale) {
+            return Ok(false);
+        }
+        let result = reconcile_after_resolution(store, user_id, interactive, disabled, traits);
+        if result.is_err() {
+            super::identify::clear();
+        }
         RETIREMENT_PENDING.store(user_id.is_none() && result.is_err(), Ordering::Release);
         IDENTITY_UNCERTAIN.store(result.is_err(), Ordering::Release);
         result
@@ -1888,10 +1914,11 @@ mod enabled {
         user_id: Option<&str>,
         interactive: bool,
         disabled: bool,
+        traits: Option<super::IdentifyTraits>,
     ) -> anyhow::Result<bool> {
         let changed = {
             let _capture = CAPTURE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-            reconcile_identity(store, user_id, interactive)?
+            reconcile_identity(store, user_id, interactive, traits)?
         };
         if user_id.is_none() && IDENTITY_UNCERTAIN.load(Ordering::Acquire) {
             clear_pending_withdrawal(store, disabled)?;
@@ -1906,11 +1933,19 @@ mod enabled {
         store: &Store,
         user_id: Option<&str>,
         interactive: bool,
+        traits: Option<super::IdentifyTraits>,
     ) -> anyhow::Result<bool> {
         let previous = store.analytics_user_id()?;
-        if previous.as_deref() == user_id && !interactive {
+        let binding = previous.as_deref() != user_id || interactive;
+        if !binding
+            && let Some(user) = user_id
+            && traits
+                .as_ref()
+                .is_none_or(|next| !super::identify::changed(user, next))
+        {
             return Ok(false);
         }
+        super::identify::clear();
         if previous.is_some() && previous.as_deref() != user_id {
             store.retire_analytics_identity()?;
             reset_session();
@@ -1923,9 +1958,16 @@ mod enabled {
             }
             let (installation, session) = current_identity_pair(store, interactive)
                 .ok_or_else(|| anyhow::anyhow!("analytics installation unavailable"))?;
-            store.bind_analytics_user(user_id, &installation, &session)?;
+            let row = if binding {
+                store.bind_analytics_user(user_id, &installation, &session)?
+            } else {
+                store.queue_identify(user_id, &installation, &session)?
+            };
+            if let Some(traits) = traits {
+                super::identify::remember(row, user_id, installation, session, traits);
+            }
         }
-        Ok(true)
+        Ok(binding || user_id.is_some())
     }
 
     /// Reuse the stored installation identifier or create one if none exists.
@@ -2394,7 +2436,11 @@ mod enabled {
                     && nonempty("anonymousId")
                     && nonempty("sessionId")
                 {
-                    (&identify, payload.clone())
+                    #[cfg(feature = "cloud")]
+                    let body = super::identify::body(id, value);
+                    #[cfg(not(feature = "cloud"))]
+                    let body = payload.clone();
+                    (&identify, body)
                 } else if let Some(body) = stamp_sent_at(&payload) {
                     (&track, body)
                 } else {

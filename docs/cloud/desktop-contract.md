@@ -142,6 +142,23 @@ strings. Desktop uses the avatar only for display in onboarding and
 **Settings > Sessions**. It accepts HTTPS images on `avatars.githubusercontent.com`
 under `/u/` and requests a 128-pixel image. If the field is absent, invalid, or the image fails to load, Desktop
 shows the default account icon. The avatar does not affect grant checks.
+`GET /v1/devices/grants/current` returns the owner's `user_id` (the same as
+`/v1/me` user `id`) and keeps `display_name`. For full device grants, including
+existing grants with any action subset, the same response can include these
+top-level account fields. Delegated tokens do not get this extension.
+
+- `identities` with optional `github.username`.
+- `email` (primary, otherwise pending primary, never secondary), `email_verified`
+  and `email_verified_at` (RFC 3339 or null) for that address.
+- `desktop_approved` (prior Desktop approval), `time_zone` and `time_zone_unset`.
+
+An explicit null `email` means no address. If profile data is unavailable,
+the service can omit the extension. Missing fields mean unknown and do not
+invalidate the grant or clear known traits. Older clients ignore the extension.
+[Analytics account links](../analytics.md#account-links) use this response
+without a new permission, approval, browser credential or profile request.
+This does not change folder approvals or workspace access.
+
 Desktop checks each action in the space-delimited `scope` field:
 
 - `capture:write` permits session uploads to workspaces that allow uploads.

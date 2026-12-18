@@ -257,9 +257,10 @@ export function PrivacyPane({
           <p className="type-body px-1 text-pretty text-label-secondary">
             Signing in links this installation to your Cloud user ID, including events collected
             before sign-in. On upgraded installations, that history can span multiple accounts.
-            After you sign out, your saved preference and launch setting apply again. Antiburn
-            can still send pending events and account links with their original IDs, even when
-            analytics is off.
+            Antiburn also sends available profile details, even for accounts connected before an
+            upgrade. After you sign out, your saved preference and launch setting apply again.
+            Antiburn can still send pending linked events and account links with their original
+            IDs, but without profile details, even when analytics is off.
           </p>
           {/* The analytics terms sit below the card rather than inside it, which
             is the same shape the Privacy group above uses. A `Disclosure`
@@ -365,11 +366,18 @@ export function PrivacyPane({
                   one question, and answering it two accordions apart made them
                   open both to find out. */}
               <p className="mt-2">
+                Only a separate account link can include your display name, email address (even
+                if unverified), email verification status and time, GitHub username, account
+                time zone and prior Desktop approval status. Antiburn sends these details when
+                it verifies your sign-in, restores your account or verifies a change. It adds
+                them only when sending the link for the current sign-in. It never saves them in
+                the analytics queue or adds them to usage events.
+              </p>
+              <p className="mt-2">
                 Analytics never includes your session content, transcripts, prompts, titles,
-                file paths, repository or branch names, token counts, costs, credentials, name,
-                or email address. Not even exact counts: a precise number, repeated week after
-                week, identifies a machine on its own. Resource ranges can reveal coarse app
-                work intensity and local data volume, but not the work itself.
+                file paths, repository or branch names, token counts, costs or credentials.
+                Resource ranges can reveal coarse app work intensity and local data volume, but
+                not the work itself.
               </p>
             </Disclosure>
             {/* Keep the identifier lifetimes and timestamp limits together. */}

@@ -126,8 +126,10 @@ shows cards and navigation only for definitions it finds.
   version. Development builds do not register it.
 - **Analytics:** Official release builds send closed product events through the
   [analytics channel](src-tauri/src/analytics). Events contain no session or
-  instruction content. Settings →
-  Privacy provides the opt-out. Default source and development builds exclude
+  instruction content. Cloud sign-in requires linked analytics. Only separate
+  [account links](../../docs/analytics.md#account-links) can send profile details.
+  Settings → Privacy stops new signed-out collection, not pending linked delivery.
+  Default source and development builds exclude
   the analytics client.
 
 ## Sessions navigation and optional Cloud builds

@@ -21,7 +21,10 @@ cannot be split retrospectively.
 
 The opt-out withdrawal event belongs to the consent transition. Its
 durable queue row records the fixed signal before the stored preference changes;
-one bounded final drain may deliver it, then local analytics state is deleted.
+one bounded final drain may deliver it, then Desktop removes the current
+installation ID and pending unlinked events. Signed-in analytics is required.
+The preference and environment override apply again after sign-out, but pending
+linked events and ID-only account links can still arrive.
 An offline or failed drain is an accepted miss and never retries after disable.
 Use `antiburn.analytics_opted_out` to count observed withdrawals among
 configured installations that had analytics enabled, and exclude it from
@@ -36,8 +39,8 @@ The event name `antiburn.cloud_waitlist_opened` also covers earlier builds
 that linked to a waitlist. Group results by app version. Compare
 distinct reporting installations that emitted it with those that viewed the
 Sessions Settings pane in the same period. Browser handoff does not establish
-page load, sign-up, or upload consent. Failed opens emit nothing. The event has
-no URL, account, session, or error fields.
+page load, sign-up, or upload consent. Failed opens emit nothing. The event adds
+no URL, account, session, or error fields to the standard envelope.
 
 ### Sidebar Usage limits interactions
 
@@ -46,8 +49,8 @@ limits sidebar and its modal. It records modal open/close, pin add/remove,
 dials/bars selection, and success/failure for refresh, live-usage enablement,
 and opening Usage settings. Automatic default pins, repeated appearance values,
 rendering, hover, and provider state changes emit nothing. Each label is from a
-fixed native enum. The event carries no provider, account, display name, usage
-reading, path, or error text. Async outcome events count completed operations;
+fixed native enum. The properties carry no provider, account, display name,
+usage reading, path, or error text. Async outcome events count completed operations;
 they do not count actions interrupted before a result. Reports must segment at
 the first app version that ships this event.
 
@@ -105,9 +108,12 @@ public catalog for exact properties and delivery gates.
 ## Measurement definitions
 
 Use reporting installations, not people. Installation IDs persist across restarts
-and upgrades without scheduled replacement. They reset after opt-out/re-enable or
-removal of local analytics state. Do not add account or hardware identifiers or
-use IP, user-agent, or device information to join different installation IDs.
+and upgrades without scheduled replacement. They reset on sign-out, account
+switch, signed-out opt-out/re-enable or removal of local analytics state.
+Account-linked events carry `userId` in the envelope, not in feature properties.
+[Profile traits](analytics.md#account-links) belong only on identify requests.
+Do not use account details, IP, user-agent, or device information to join
+different installation IDs for installation metrics.
 
 Segment reports at the first shipping app version without ID rotation. Earlier
 builds replace IDs after 30 days; an upgrade preserves the current ID but cannot
@@ -949,7 +955,7 @@ unexplained under the shared-meter model? The metric is the distribution of
 provider, lane, and mapped plan, using reporting installations as the
 denominator. This supports decisions about factor-learning accuracy and the
 shared-meter model without sending dollar amounts, exact percentages, or
-account identifiers.
+provider account identifiers.
 
 The background factor-learning pass checks each `(provider, account, lane)`
 it touched. If no learning is due, the scheduled usage check in `usage_alerts.rs`
