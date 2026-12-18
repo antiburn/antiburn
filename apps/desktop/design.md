@@ -1223,6 +1223,18 @@ Notes for what isn't expressible as a token:
   charts, and explicit `data-no-window-drag` regions keep their own input behavior.
   The overlay passes pointer input through to the view; there is no blocking drag sheet.
   Windows and Linux reserve 40px above the detail pane, Overview, and Limits content for right-side caption controls.
+  When Cloud requires reauthentication, a separate “Sign in” button beside Settings
+  starts GitHub sign-in. Keep the amber dot static. Use system-orange-tint at 10%,
+  20% on hover and 30% on press. Mix 80% system-orange with label ink for contrast.
+  Keep the label opaque on press and follow the pill shape with the keyboard focus ring.
+  Keep both pointer targets 40px tall within the 28px row. Show the sign-in tooltip
+  on focus or after 400ms of hover, 8px beyond the divider or above the drawer button.
+  Offer “Cancel sign-in” during browser approval. Keep Settings navigation independent.
+  Sign-in failures open the recovery control in Settings > Sessions.
+  After a successful sidebar sign-in, replace the action with a noninteractive “Signed in”
+  status for 1.5 seconds once the window has focus. Use a checkmark, system-green at 10%
+  for the pill and 70% system-green mixed with label ink for the text. Background account
+  checks and automatic reconnects do not display a confirmation.
   The sidebar stays visible at 220 CSS pixels when the CSS viewport is at least 720px wide.
   Narrower viewports use a modal navigation drawer; its trigger sits below the shared toolbar.
   Navigation starts below the toolbar

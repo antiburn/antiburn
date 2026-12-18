@@ -261,3 +261,25 @@ fn cloud_capabilities_reject_changed_authority_before_dispatch() {
     assert!(engine.session().is_some());
     assert!(engine.state.lock().unwrap().read().unwrap().phase == Phase::Active);
 }
+
+#[test]
+fn background_auth_notifies_required_sign_in_and_recovered_access_once() {
+    for (before, after, expected) in [
+        (AuthStatus::SignedIn, AuthStatus::ReauthRequired, true),
+        (AuthStatus::Offline, AuthStatus::ReauthRequired, true),
+        (AuthStatus::ReauthRequired, AuthStatus::SignedIn, true),
+        (AuthStatus::ReauthRequired, AuthStatus::SignedOut, true),
+        (
+            AuthStatus::ReauthRequired,
+            AuthStatus::ReauthRequired,
+            false,
+        ),
+        (AuthStatus::SignedIn, AuthStatus::Offline, false),
+        (AuthStatus::Offline, AuthStatus::SignedIn, true),
+        (AuthStatus::CredentialFailed, AuthStatus::SignedIn, true),
+        (AuthStatus::SignedIn, AuthStatus::SignedIn, false),
+        (AuthStatus::Offline, AuthStatus::Offline, false),
+    ] {
+        assert_eq!(background_auth_transition(before, after), expected);
+    }
+}

@@ -1,6 +1,7 @@
 /** Debug-only preview surface selected by desktop code, with no real Cloud port. */
 import { useState, useSyncExternalStore } from "react"
 import { invoke } from "@tauri-apps/api/core"
+import { SidebarSignInPreview } from "./SidebarSignInPreview"
 import { CloudFolderSyncPreview } from "./CloudFolderSyncPreview"
 import { CloudOnboarding } from "./CloudOnboarding"
 import { createCloudDevPort, isCloudDevScenario, type CloudDevScenario } from "./cloudDevPort"
@@ -66,7 +67,9 @@ export function CloudDev() {
           void invoke("cloud_preview_window", { action: "drag" })
       }}
     >
-      {selected.scenario === "folders" ? (
+      {selected.scenario === "sidebar-sign-in" ? (
+        <SidebarSignInPreview key={selected.revision} />
+      ) : selected.scenario === "folders" ? (
         <CloudFolderSyncPreview key={selected.revision} />
       ) : (
         <Preview key={selected.revision} scenario={selected.scenario} />

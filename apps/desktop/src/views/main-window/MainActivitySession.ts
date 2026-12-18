@@ -1,3 +1,4 @@
+import { SidebarSignInSession } from "./SidebarSignInSession"
 import type { SessionListEntry } from "../../components/session/SessionList"
 import { VisitAnalytics } from "./visitAnalytics"
 import {
@@ -156,6 +157,11 @@ export class MainActivitySession {
   private listRunning = false
   private analytics = new VisitAnalytics()
   private cloudReceiptScope: NonNullable<CloudSnapshot["sessionReceiptScope"]> | null = null
+  private readonly sidebarSignIn = new SidebarSignInSession(
+    desktopCloudPort,
+    (cloudSignIn) => this.update({ cloudSignIn }),
+    (account) => this.applyReceiptScope(account),
+  )
   private cloudReceiptExpiry: ReturnType<typeof setTimeout> | null = null
   private cloudRevision = 0
   private cloudReadTask: Promise<void> | null = null
@@ -442,6 +448,9 @@ export class MainActivitySession {
     this.cloudReadQueued = null
   }
 
+  beginSignIn = (recover: () => void) => this.sidebarSignIn.beginSignIn(recover)
+  cancelSignIn = () => this.sidebarSignIn.cancelSignIn()
+
   private applyCloudAccount(account: CloudSnapshot | null): void {
     if (account) {
       const policy = this.analytics.apply(account, this.snapshot.settings.analyticsEnabled)
@@ -450,7 +459,12 @@ export class MainActivitySession {
         this.concealDetail()
       }
       if (policy.changed) this.update({})
+      this.sidebarSignIn.receive(account)
     }
+    this.applyReceiptScope(account)
+  }
+
+  private applyReceiptScope(account: CloudSnapshot | null): void {
     const scope = account?.sessionReceiptScope
     const next = scope && scope.expiresAt * 1000 > Date.now() ? scope : null
     const previous = this.cloudReceiptScope
@@ -957,6 +971,7 @@ export class MainActivitySession {
     this.cancelAllocationRead()
     this.generation += 1
     this.analytics = new VisitAnalytics()
+    this.sidebarSignIn.dispose()
     this.applyCloudAccount(null)
     this.workVersion += 1
     this.listWorkVersion += 1
@@ -970,7 +985,7 @@ export class MainActivitySession {
     liveSessions.clearInterest(this)
     if (this.timer) clearInterval(this.timer)
     this.timer = null
-    this.update({ active: false, refreshing: false })
+    this.update({ active: false, refreshing: false, cloudSignIn: null })
   }
 
   refreshList = (): void => {

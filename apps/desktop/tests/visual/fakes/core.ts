@@ -29,6 +29,7 @@ declare global {
       Interaction,
       { kind: "promotionInteraction" }
     >[]
+    __ANTIBURN_VISUAL_RESUME_AUTH__?: () => void
     __ANTIBURN_VISUAL_SETTINGS_CALLS__?: Array<{
       command: string
       args: Record<string, unknown> | undefined
@@ -457,6 +458,9 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     case "hud_island_available":
       return new URLSearchParams(window.location.search).get("hud") !== "floating"
     case "cloud_status":
+      if (new URLSearchParams(window.location.search).get("cloudSettings") === "reauth") {
+        return { ...emptyCloudSnapshot, authEnabled: true, status: "reauth_required" }
+      }
       if (new URLSearchParams(window.location.search).has("cloudRows")) {
         return {
           ...emptyCloudSnapshot,
@@ -637,7 +641,7 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
       }
       return null
     case "cloud_cancel":
-      return { ...emptyCloudSnapshot, status: "cancelled" }
+      return { ...emptyCloudSnapshot, authEnabled: true, status: "cancelled" }
     case "get_local_tools_status":
       return {
         revision: 0,
@@ -1058,6 +1062,15 @@ export async function invoke<T>(command: string, args?: Record<string, unknown>)
       ...(args ?? {}),
       bodyPresent: document.querySelector('[data-testid="island-body"]') !== null,
     })
+  }
+  if (
+    (command === "cloud_begin" || command === "cloud_cancel") &&
+    new URLSearchParams(window.location.search).has("holdAuth")
+  ) {
+    await new Promise<void>((resolve) => {
+      window.__ANTIBURN_VISUAL_RESUME_AUTH__ = resolve
+    })
+    delete window.__ANTIBURN_VISUAL_RESUME_AUTH__
   }
   return dataFor(command, args) as T
 }

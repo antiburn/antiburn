@@ -1,5 +1,6 @@
+import { SidebarSettings } from "./main-window/SidebarSignIn"
 import { SidebarUsage } from "../components/providerUsage/SidebarUsageLimits"
-import { Bot, Brain, Flame, Gauge, MessagesSquare, Settings } from "lucide-react"
+import { Bot, Brain, Flame, Gauge, MessagesSquare } from "lucide-react"
 import { useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 
@@ -109,6 +110,12 @@ export function MainWindowView({ sections }: { sections?: readonly MainWindowSec
         : activitySession.subscribeList,
     readAgents,
     readAgents,
+  )
+  const readSignIn = () => activitySession.getSnapshot().cloudSignIn
+  const signIn = useSyncExternalStore(
+    sections ? neverSubscribe : activitySession.subscribeInactive,
+    readSignIn,
+    readSignIn,
   )
   const usage = useSyncExternalStore(
     sections ? neverSubscribe : overviewSession.subscribe,
@@ -318,18 +325,20 @@ export function MainWindowView({ sections }: { sections?: readonly MainWindowSec
                   </p>
                 )}
 
-                <button
-                  ref={settingsButtonRef}
-                  type="button"
-                  onClick={() => {
+                <SidebarSettings
+                  settingsRef={settingsButtonRef}
+                  state={signIn}
+                  onSettings={() => {
                     closeNavigation()
                     void openSettings()
                   }}
-                  className="flex h-[var(--main-window-nav-row-height)] w-full items-center gap-2 rounded-control px-2 type-body text-label enabled:hover:bg-surface-hover disabled:text-label-tertiary disabled:opacity-50"
-                >
-                  <Settings size={14} strokeWidth={2} aria-hidden="true" />
-                  <span>Settings</span>
-                </button>
+                  onBegin={() =>
+                    void activitySession.beginSignIn(
+                      () => void openSettings("sessions", "cloudUpload"),
+                    )
+                  }
+                  onCancel={() => void activitySession.cancelSignIn()}
+                />
               </div>
             }
           />

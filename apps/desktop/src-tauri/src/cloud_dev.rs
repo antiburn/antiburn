@@ -7,6 +7,7 @@ const LABEL: &str = "cloud-dev";
 const SCENARIOS: &[(&str, &str)] = &[
     ("walkthrough", "Full Walkthrough"),
     ("marketing", "Learn More"),
+    ("sidebar-sign-in", "Sidebar sign-in"),
     ("auth", "GitHub Sign-in"),
     ("waiting", "Waiting for GitHub"),
     ("cancelled", "Sign-in Cancelled"),

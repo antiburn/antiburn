@@ -359,6 +359,14 @@ Only the credential for the committed active generation can restore access.
 If Desktop stops after saving the first credential but before committing active
 state, restart closes that pending generation and cleans up its proof.
 
+When the account requires sign-in again, the main window shows **Sign in**
+beside **Settings**. Select **Sign in** to start GitHub approval in your browser.
+Select **Cancel sign-in** to stop waiting. After approval, the sidebar briefly
+shows **Signed in**. If sign-in fails, Desktop opens
+**Settings > Sessions** for recovery. Temporary reconnects do not show this button.
+Desktop logs can identify the failed refresh step, the type of failure,
+the HTTP status when available, and elapsed milliseconds.
+
 Before sending a refresh, Desktop saves a reauthentication state. A lost reply
 cannot cause a second exchange with the same proof. A connection failure known
 to occur before dispatch permits retry. An HTTP error such as `429` or `503`

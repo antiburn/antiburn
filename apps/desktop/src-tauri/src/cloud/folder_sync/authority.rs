@@ -243,7 +243,8 @@ impl Authority for DesktopAuthority {
                             && (reconcile || upload_allowed(&app, &delivery).unwrap_or(false))
                     };
                     let mut engine = SharedEngine::new(&controller.engine, generation)
-                        .with_session_sync_app(&app);
+                        .with_session_sync_app(&app)
+                        .with_background_auth_notifications();
                     let bearer = match engine.capture_token(&delivery, &account_current, &current) {
                         Ok(bearer) => bearer,
                         Err(error) => return Ok(Err(error)),

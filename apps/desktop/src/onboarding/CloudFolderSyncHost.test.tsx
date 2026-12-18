@@ -140,6 +140,41 @@ function SettingsCloud({ session }: { session: CloudSession }) {
   return <CloudAccount session={session} value={value} />
 }
 
+it.each(["offline", "reauth_required"] as const)(
+  "restores paused folder sync after %s without changing consent",
+  async (status) => {
+    const { port, folderSync, publishStatus, emit } = fixture()
+    const account = await port.read()
+    publishStatus({ hasApprovals: true, paused: true })
+    render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
+    const upload = () => screen.findByRole("switch", { name: "Upload sessions" })
+    expect(await upload()).not.toBeChecked()
+    act(() =>
+      emit({
+        status,
+        reconnecting: status === "offline",
+        identity: null,
+        destination: null,
+        grantId: null,
+        grantExpiresAt: null,
+      }),
+    )
+    expect(screen.queryByRole("switch", { name: "Upload sessions" })).toBeNull()
+    const signIn = screen.queryByRole("button", { name: "Sign in with GitHub" })
+    if (status === "offline") expect(signIn).toBeNull()
+    else expect(signIn).toBeVisible()
+
+    const grantId = status === "offline" ? binding.grantId : "replacement-grant"
+    act(() => emit({ ...account, grantId, reconnecting: false }))
+    expect(await upload()).not.toBeChecked()
+    expect(folderSync.readStatus).toHaveBeenLastCalledWith({ ...binding, grantId })
+    expect(folderSync.save).not.toHaveBeenCalled()
+    expect(folderSync.setPaused).not.toHaveBeenCalled()
+    expect(folderSync.syncNow).not.toHaveBeenCalled()
+    expect(port.begin).not.toHaveBeenCalled()
+  },
+)
+
 it("shows the empty folder editor while Settings waits for the first snapshot", async () => {
   const { port, folderSync } = fixture()
   const initial = await folderSync.read(binding)

@@ -1,3 +1,4 @@
+import type { SidebarSignInState } from "./SidebarSignInSession"
 import { groupActivityByDay } from "../../components/activity/activityFeedGrouping"
 import type { SessionListEntry } from "../../components/session/SessionList"
 import type { SessionCloudSyncStatus } from "../../lib/cloud"
@@ -46,6 +47,7 @@ export interface MainActivitySnapshot {
   /** The memories the open subject read or wrote, loaded beside its quota. */
   sessionMemories: SessionMemoriesPayload | null
   filters: SessionFilters
+  cloudSignIn: SidebarSignInState
   cloudSyncAvailable: boolean
   cloudSyncStatuses: ReadonlyMap<string, SessionCloudSyncStatus>
   cloudSyncReading: boolean
@@ -80,6 +82,7 @@ export function initialActivitySnapshot(): MainActivitySnapshot {
     sessionQuota: null,
     sessionMemories: null,
     filters: parseSessionFilters(DEFAULT_SETTINGS.sessionFilter),
+    cloudSignIn: null,
     cloudSyncAvailable: false,
     cloudSyncStatuses: new Map(),
     cloudSyncReading: false,

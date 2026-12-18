@@ -144,6 +144,20 @@
   );
 }
 
+.main-settings-action {
+  position: relative;
+}
+
+/* Extend each pointer target without changing the visible row. */
+.main-settings-action::before {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  inset-block-start: 50%;
+  block-size: calc(var(--space-2xl) + var(--space-lg));
+  transform: translateY(-50%);
+}
+
 .main-window-sidebar [role="tab"] {
   block-size: var(--main-window-nav-row-height);
   flex-shrink: 0;
