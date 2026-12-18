@@ -498,7 +498,7 @@ it("saves a Settings change only on confirmation and publishes one durable statu
   publishStatus({
     uploading: 0,
     discovering: true,
-    coverageGaps: ["SourceAccess"],
+    coverageGaps: ["IncompleteEvidence"],
   })
   expect(
     await screen.findByTitle(
@@ -521,12 +521,10 @@ it("saves a Settings change only on confirmation and publishes one durable statu
     sessionsUploaded: 45,
     sessionsLeft: 0,
     coverageComplete: false,
-    coverageGaps: ["SourceAccess"],
+    coverageGaps: ["UnknownActivity"],
     lastCheckedAt: 1,
   })
-  expect(
-    await screen.findByTitle("More sessions to check · 45 sessions uploaded"),
-  ).toBeVisible()
+  expect(await screen.findByTitle("Check complete · 45 sessions uploaded")).toBeVisible()
   publishStatus({ coverageComplete: true, coverageGaps: [] })
   expect(await screen.findByTitle("Up to date · 45 sessions uploaded")).toBeVisible()
   expect(folderSync.read).toHaveBeenCalledTimes(catalogReads)
@@ -539,9 +537,90 @@ it("saves a Settings change only on confirmation and publishes one durable statu
   expect(folderSync.save).toHaveBeenCalledTimes(2)
 })
 
+it("allows another check after a quiet skip and a fresh idle read without a request", async () => {
+  const { port, folderSync, publishStatus } = fixture()
+  publishStatus({ hasApprovals: true, syncing: true, sessionsLeft: 1 })
+  render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
+  const sync = await screen.findByRole("button", { name: "Syncing.." })
+  const result = {
+    coveragePending: false,
+    coverageGaps: ["IncompleteEvidence"],
+    sessionsLeft: 0,
+  } as const
+  publishStatus({ ...result, syncing: false, sessionsUploaded: 1, lastCheckedAt: 1 })
+  expect(await screen.findByTitle("Check complete · 1 session uploaded")).toBeVisible()
+  expect(
+    screen.getByText("Check complete", { selector: '[role="status"]' }),
+  ).toBeInTheDocument()
+  expect(sync).not.toHaveAttribute("aria-disabled")
+  folderSync.syncNow.mockImplementationOnce(async () => {
+    publishStatus({
+      check: { id: 1, phase: "finished", acceptedAt: 2, startedAt: 3, finishedAt: 4, result },
+    })
+    return 1
+  })
+  await act(async () => fireEvent.click(sync))
+  expect(
+    screen.queryByText(/missing details|more sessions|could not be checked|up to date/i),
+  ).toBeNull()
+  expect(sync).not.toHaveAttribute("aria-disabled")
+  publishStatus({ coverageGaps: [], coverageComplete: true })
+  expect(await screen.findByTitle("Up to date · 1 session uploaded")).toBeVisible()
+  expect(screen.getByText("Check complete.")).toBeVisible()
+  folderSync.syncNow.mockResolvedValueOnce(2)
+  await act(async () => fireEvent.click(sync))
+  expect(folderSync.syncNow).toHaveBeenCalledTimes(2)
+  expect(screen.getByRole("button", { name: "Sync now" })).toBe(sync)
+  expect(sync).not.toHaveAttribute("aria-disabled")
+})
+
+it("shows file-read details only in the manual result when no uploads remain", async () => {
+  const { port, folderSync, publishStatus } = fixture()
+  publishStatus({ hasApprovals: true })
+  const result = {
+    coverageGaps: ["SourceAccess", "IncompleteEvidence"],
+    coveragePending: false,
+    sessionsLeft: 0,
+  } as const
+  folderSync.syncNow.mockImplementationOnce(async () => {
+    publishStatus({
+      ...result,
+      lastCheckedAt: 3,
+      check: { id: 1, phase: "finished", acceptedAt: 1, startedAt: 2, finishedAt: 3, result },
+    })
+    return 1
+  })
+  render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
+  await screen.findByRole("switch", { name: "Upload sessions" })
+  fireEvent.click(screen.getByRole("button", { name: "Sync now" }))
+  expect(await screen.findByTitle("Will check again")).toBeVisible()
+  expect(
+    screen.getByText("Will check again", { selector: ".sr-only[role=status]" }),
+  ).toBeInTheDocument()
+  expect(screen.getByText(/session sources could not be read/i)).toHaveAttribute(
+    "role",
+    "status",
+  )
+  expect(screen.getByText("Some session sources could not be read.")).toBeVisible()
+})
+
 it("shows the result of Sync now while the queue continues in the background", async () => {
   const { port, folderSync, publishStatus } = fixture()
-  publishStatus({ hasApprovals: true, coverageGaps: ["SourceAccess"] })
+  publishStatus({ hasApprovals: true })
+  folderSync.syncNow.mockImplementationOnce(async () => {
+    publishStatus({
+      syncing: true,
+      check: {
+        id: 1,
+        phase: "requested",
+        acceptedAt: 1,
+        startedAt: null,
+        finishedAt: null,
+        result: null,
+      },
+    })
+    return 1
+  })
   render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
   await screen.findByRole("switch", { name: "Upload sessions" })
   const sync = screen.getByRole("button", { name: "Sync now" })
@@ -551,6 +630,7 @@ it("shows the result of Sync now while the queue continues in the background", a
   publishStatus({
     syncing: true,
     preparing: true,
+    coverageGaps: ["SourceAccess"],
     sessionsLeft: 1,
     check: {
       id: 1,
@@ -592,7 +672,8 @@ it("uses a fresh status when Sync now races automatic work and returns no reques
   await screen.findByRole("switch", { name: "Upload sessions" })
   const sync = screen.getByRole("button", { name: "Sync now" })
   await act(async () => fireEvent.click(sync))
-  expect(screen.getByRole("button", { name: "Syncing.." })).toBe(sync)
+  expect(screen.getByRole("button", { name: "Sync now" })).toBe(sync)
+  expect(sync).toHaveAttribute("aria-disabled", "true")
   fireEvent.click(sync, { detail: 0 })
   expect(folderSync.syncNow).toHaveBeenCalledTimes(1)
 

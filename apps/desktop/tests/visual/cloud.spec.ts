@@ -48,6 +48,23 @@ for (const theme of ["light", "dark"] as const) {
   })
 }
 
+test("a skipped session leaves Sync now available after a manual check", async ({ page }) => {
+  await page.goto(
+    "/tests/visual/?surface=settings&onboardingCloud=enabled&cloudSettings=ready&sync=skipped",
+  )
+  await page.getByRole("tab", { name: "Sessions", exact: true }).click()
+  const upload = page.locator('[data-settings-control="cloudUpload"]')
+  await expect(upload.getByTitle("Check complete · 42 sessions uploaded")).toBeVisible()
+  const sync = upload.getByRole("button", { name: "Sync now" })
+  await sync.click()
+  await expect(page.locator("body")).toHaveAttribute("data-sync-request", "1")
+  await expect(upload.getByRole("status")).toHaveText("Check complete")
+  await expect(sync).toBeEnabled()
+  await sync.click()
+  await expect(page.locator("body")).toHaveAttribute("data-sync-request", "2")
+  await expect(upload).not.toContainText(/missing details|more sessions|up to date/i)
+})
+
 test("shows only the primary checkout with a worktree count in narrow Settings", async ({
   page,
 }) => {

@@ -458,7 +458,11 @@ impl<'a> RootScan<'a> {
         self.pages += 1;
         self.visited += page.visited;
         if page.partial {
-            gaps.insert(CoverageGap::SourceAccess);
+            gaps.insert(if root.source_kind == SourceKind::OpenCodeSqliteV2 {
+                CoverageGap::IncompleteEvidence
+            } else {
+                CoverageGap::SourceAccess
+            });
         }
         let mut observations = Vec::with_capacity(page.sources.len());
         for source in page.sources {

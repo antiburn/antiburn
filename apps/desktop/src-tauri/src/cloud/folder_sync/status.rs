@@ -128,6 +128,19 @@ pub(super) struct Checks {
 }
 
 impl Checks {
+    fn pending(&self) -> Option<(Scope, u64)> {
+        let (scope, check) = self.check.as_ref()?;
+        (check.phase == CheckPhase::Requested).then(|| (scope.clone(), check.id))
+    }
+
+    fn fail_pending(&mut self, expected: &(Scope, u64)) -> bool {
+        if self.pending().as_ref() != Some(expected) {
+            return false;
+        }
+        self.reset();
+        true
+    }
+
     fn syncing(&self, scope: &Scope) -> bool {
         self.scanning
             .as_ref()
@@ -367,6 +380,18 @@ pub(super) async fn finish(
 
 fn discovery_idle(progress: &SyncProgress) -> bool {
     !progress.coverage.discovering && !progress.routing_pending
+}
+
+/// Capture the request before waiting for account or queue access.
+pub(super) fn pending(host: &Host) -> Option<(Scope, u64)> {
+    checks(host).pending()
+}
+
+/// A refused pass cannot end a request that arrived while it waited.
+pub(super) fn fail_pending(host: &Host, app: &AppHandle, expected: Option<(Scope, u64)>) {
+    if expected.is_some_and(|request| checks(host).fail_pending(&request)) {
+        notify(app);
+    }
 }
 
 pub(super) fn reset(host: &Host, app: &AppHandle) {
@@ -642,25 +667,14 @@ pub(crate) async fn cloud_folder_sync_status(
                 let uploading = uploading_session_count(tx, owner, active)?;
                 let worker_ready = host.ready.load(Ordering::Acquire);
                 let paused = Queue::paused_in(tx, owner)?;
-                let syncing = worker_ready
-                    && (active_sync
-                        || (!paused
-                            && (transfers.confirming || Queue::routing_ready_in(tx, owner)?)));
+                let routing = worker_ready && !paused && Queue::routing_ready_in(tx, owner)?;
+                let syncing =
+                    worker_ready && (active_sync || (!paused && transfers.confirming) || routing);
                 let waiting_for_cloud = worker_ready
                     && !paused
                     && !syncing
                     && progress.sessions_left > 0
                     && transfers.waiting_for_cloud;
-                let routing = progress.routing_pending
-                    && last_scan.is_none_or(|scan| scan.succeeded)
-                    && !progress
-                        .coverage
-                        .gaps
-                        .contains(&CoverageGap::WorkspaceAccess)
-                    && !progress
-                        .coverage
-                        .gaps
-                        .contains(&CoverageGap::StorageUnavailable);
                 let discovering = worker_ready && !paused && (scanning || routing);
                 let coverage_complete = worker_ready
                     && !scanning

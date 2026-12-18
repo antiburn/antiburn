@@ -44,20 +44,41 @@ it("distinguishes more work to check from a verified empty upload list", () => {
 })
 
 it.each([
-  ["SourceAccess", "More sessions to check"],
+  ["SourceAccess", "Will check again"],
   ["UnsupportedSource", "Some session formats aren't supported for sync"],
-  ["IncompleteEvidence", "Some sessions are missing details needed to sync"],
-  ["UnknownActivity", "More sessions to check"],
+  ["IncompleteEvidence", "Check complete"],
+  ["UnknownActivity", "Check complete"],
   ["WorkspaceAccess", "Some workspaces need access"],
-  ["StorageUnavailable", "Some sessions need another check"],
+  ["StorageUnavailable", "Sync storage is unavailable"],
 ] as const)("explains the %s gap without claiming the queue is complete", (gap, phase) => {
   expect(
     cloudUploadMessage(
       { ...initial, lastCheckedAt: 100, coverageComplete: true, coverageGaps: [gap] },
       false,
       null,
-    ).text,
-  ).toBe(phase)
+    ),
+  ).toEqual({ text: phase, announcement: phase })
+})
+
+it.each([
+  ["WorkspaceAccess", "Some workspaces need access"],
+  ["StorageUnavailable", "Sync storage is unavailable"],
+] as const)("keeps %s visible when the check also skips a session", (gap, notice) => {
+  const result = {
+    coveragePending: false,
+    coverageGaps: ["IncompleteEvidence", "SourceAccess", gap, "UnknownActivity"],
+    sessionsLeft: 0,
+  } as const
+  const status: CloudFolderSyncStatus = {
+    ...initial,
+    ...result,
+    check: { id: 1, phase: "finished", acceptedAt: 1, startedAt: 2, finishedAt: 3, result },
+  }
+  expect(cloudUploadMessage(status, false, null)).toEqual({
+    text: notice,
+    announcement: notice,
+  })
+  expect(cloudSyncCheckMessage(status, 1)).toBe(`${notice}.`)
 })
 
 it("keeps checking after the source scan while routing is active", () => {
@@ -95,9 +116,7 @@ it("reports the matching request's partial result even after the queue changes",
   } as const
   const status = { ...initial, coverageComplete: true, check }
   expect(cloudSyncCheckMessage(status, 1)).toBeUndefined()
-  expect(cloudSyncCheckMessage(status, 2)).toBe(
-    "At least 2 sessions left after the check. Some sessions could not be checked.",
-  )
+  expect(cloudSyncCheckMessage(status, 2)).toBe("At least 2 sessions left after the check.")
   expect(
     cloudSyncCheckMessage(
       {

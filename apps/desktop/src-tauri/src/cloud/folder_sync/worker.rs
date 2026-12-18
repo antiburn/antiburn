@@ -201,6 +201,7 @@ async fn discovery_loop(app: &AppHandle, host: &Host, queue: &Queue) {
     let mut idle: Option<IdleDiscovery> = None;
     let mut schedule = DiscoverySchedule::default();
     loop {
+        let pending = super::status::pending(host);
         match connected_account(app).await {
             Ok(Some(account))
                 if idle.as_ref().is_some_and(|last| {
@@ -214,7 +215,7 @@ async fn discovery_loop(app: &AppHandle, host: &Host, queue: &Queue) {
                     schedule = DiscoverySchedule::default();
                 }
                 let started = Instant::now();
-                let result = scan(app, queue, &account, &mut schedule.complete).await;
+                let result = scan(app, queue, &account, &mut schedule.complete, pending).await;
                 let delay = schedule.after_pass(matches!(result, Ok(true)), Instant::now());
                 tracing::debug!(
                     event = "cloud_discovery_finished",
@@ -229,7 +230,10 @@ async fn discovery_loop(app: &AppHandle, host: &Host, queue: &Queue) {
                     delay,
                 });
             }
-            _ => idle = None,
+            _ => {
+                super::status::fail_pending(host, app, pending);
+                idle = None;
+            }
         }
         if wait_for_discovery(host, idle.as_ref()).await {
             idle = None;
@@ -290,10 +294,12 @@ async fn scan(
     queue: &Queue,
     account: &Access,
     complete: &mut BTreeSet<String>,
+    pending: Option<(super::status::Scope, u64)>,
 ) -> Result<bool, String> {
     let owner = account.owner.clone();
     let handle = app.clone();
     let access = account.clone();
+    let host = &app.state::<Controller>().folder_sync;
     let admitted = queue
         .read(move |tx| {
             let policy = PolicyStore::load(tx, &owner)?;
@@ -320,11 +326,14 @@ async fn scan(
             Ok::<_, anyhow::Error>(Some((policy, saved, request)))
         })
         .await
-        .map_err(|_| "Could not read saved folder choices.")?;
+        .map_err(|_| {
+            super::status::fail_pending(host, app, pending.clone());
+            "Could not read saved folder choices."
+        })?;
     let Some((policy, saved, request)) = admitted else {
+        super::status::fail_pending(host, app, pending);
         return Ok(false);
     };
-    let host = &app.state::<Controller>().folder_sync;
     if request.is_some() {
         complete.clear();
     }
