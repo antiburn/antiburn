@@ -776,6 +776,7 @@ fn sample() -> Event {
         platform: PLATFORM,
         message_id: "11111111-1111-4111-8111-111111111111".into(),
         anonymous_id: "22222222-2222-4222-8222-222222222222".into(),
+        user_id: None,
         session_id: "33333333-3333-4333-8333-333333333333".into(),
         event: EventName::ScanCompleted.as_str().into(),
         original_timestamp: "2026-08-18T00:00:00Z".into(),
@@ -1075,10 +1076,20 @@ fn a_captured_event_carries_no_sent_at() {
     assert!(!json.contains("sentAt"), "{json}");
 }
 
-/// Nothing about the reader's account, because there is no account. The
-/// contract's identify half is deliberately unimplemented.
 #[test]
-fn no_user_or_organisation_identity_is_ever_carried() {
+fn authenticated_track_adds_only_the_cloud_user_id() {
+    let mut event = sample();
+    event.user_id = Some("cloud-user".into());
+    let mut wire = serde_json::to_value(event).unwrap();
+    assert_eq!(
+        wire.as_object_mut().unwrap().remove("userId").unwrap(),
+        "cloud-user"
+    );
+    assert_eq!(wire, serde_json::to_value(sample()).unwrap());
+}
+
+#[test]
+fn anonymous_tracks_have_no_user_or_organisation_identity() {
     let json = serde_json::to_string(&sample()).expect("serializes");
     // `sessionId` is deliberately absent from this list. It identifies a
     // run of the process rather than a person.

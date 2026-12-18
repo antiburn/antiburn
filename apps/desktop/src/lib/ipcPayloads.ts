@@ -128,7 +128,7 @@ export interface AppSettings {
    */
   disabledAgents: string[]
   /**
-   * The consented analytics channel.
+   * The signed-out analytics preference. Signing in overrides it without changing it.
    *
    * On by default for a new install. No build without the analytics feature
    * and an injected endpoint transmits at all; see `AppInfo.analyticsSupported`.
@@ -214,7 +214,7 @@ export interface AppInfo {
   updatesSupported: boolean
   /** Whether this build includes a configured analytics client. */
   analyticsSupported: boolean
-  /** Whether `ANTIBURN_ANALYTICS_ENABLED=false` overrides the stored setting. */
+  /** Whether `ANTIBURN_ANALYTICS_ENABLED=false` overrides the signed-out preference. */
   analyticsEnvironmentDisabled: boolean
   /** Who receives those events. Null when this build has no endpoint. */
   analyticsOperator: string | null

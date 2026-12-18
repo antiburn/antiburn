@@ -20,6 +20,7 @@ import { MainOverviewSession, type MainOverviewAdapter } from "./MainOverviewSes
 import { parseSessionFilters, serializeSessionFilters } from "../../lib/sessionFilters"
 
 const mocks = vi.hoisted(() => ({
+  appInfo: vi.fn(),
   getSettings: vi.fn(),
   setSettings: vi.fn(),
   listRecentSessions: vi.fn(),
@@ -140,6 +141,7 @@ async function ready(session: MainActivitySession) {
 }
 beforeEach(() => {
   vi.clearAllMocks()
+  mocks.appInfo.mockReset().mockResolvedValue(null)
   mocks.readCloudAccount.mockReset().mockResolvedValue(null)
   mocks.watchCloudAccount.mockReset().mockResolvedValue(undefined)
   mocks.readSessionCloudSync.mockReset()
@@ -1481,6 +1483,99 @@ describe("MainActivitySession", () => {
       stop()
       vi.unstubAllGlobals()
     }
+  })
+
+  it.each([true, false])(
+    "tracks detail visits only during the Cloud session when signed-out analytics is off (environment disabled: %s)",
+    async (analyticsEnvironmentDisabled) => {
+      mocks.appInfo.mockResolvedValue({
+        analyticsSupported: true,
+        analyticsEnvironmentDisabled,
+      })
+      mocks.watchCloudAccount.mockImplementation(async (handler) => {
+        mocks.events.set("cloudAccount", handler)
+      })
+      const { session } = start()
+      await ready(session)
+      mocks.events.get("settings")!({
+        ...DEFAULT_SETTINGS,
+        analyticsEnabled: analyticsEnvironmentDisabled,
+      })
+      const account = mocks.events.get("cloudAccount")!
+      commitDetail(session)
+      account({
+        status: "offline",
+        analyticsRequired: true,
+      })
+      const key = commitDetail(session)
+      session.noteDetailAction(key, { kind: "sessionDetailTabSelected", tab: "tools" })
+      account({ status: "signed_out", identity: null, analyticsRequired: false })
+      commitDetail(session)
+      session.noteDetailAction(key, { kind: "sessionDetailTabSelected", tab: "cost" })
+      const events = mocks.noteInteraction.mock.calls.map(([event]) => event)
+      expect(events.filter(({ kind }) => kind === "sessionDetailViewed")).toHaveLength(1)
+      expect(events.filter(({ kind }) => kind === "sessionDetailTabSelected")).toEqual([
+        expect.objectContaining({ tab: "tools" }),
+      ])
+    },
+  )
+
+  it("keeps an enabled visit during initial account binding and isolates logout or identity changes", async () => {
+    mocks.watchCloudAccount.mockImplementation(async (handler) => {
+      mocks.events.set("cloudAccount", handler)
+    })
+    const { session } = start()
+    await ready(session)
+    const key = commitDetail(session)
+    const account = mocks.events.get("cloudAccount")!
+    const views = () =>
+      mocks.noteInteraction.mock.calls
+        .map(([event]) => event)
+        .filter(({ kind }) => kind === "sessionDetailViewed")
+
+    account({
+      status: "signed_in",
+      identity: { id: "first", login: "fixture" },
+      analyticsRequired: true,
+    })
+    commitDetail(session)
+    expect(views()).toHaveLength(1)
+    session.noteDetailAction(key, { kind: "sessionDetailTabSelected", tab: "tools" })
+    expect(mocks.noteInteraction).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "sessionDetailTabSelected", visit: views()[0].visit }),
+    )
+
+    account({
+      status: "signed_in",
+      identity: { id: "second", login: "fixture" },
+      analyticsRequired: true,
+    })
+    commitDetail(session)
+    expect(views()).toHaveLength(2)
+    expect(views()[1].visit).not.toBe(views()[0].visit)
+
+    account({ status: "signed_out", identity: null, analyticsRequired: false })
+    commitDetail(session)
+    expect(views()).toHaveLength(3)
+    expect(views()[2].visit).not.toBe(views()[1].visit)
+  })
+
+  it("ends an offline account visit on logout without a visible identity", async () => {
+    mocks.watchCloudAccount.mockImplementation(async (handler) => {
+      mocks.events.set("cloudAccount", handler)
+    })
+    const { session } = start()
+    await ready(session)
+    const account = mocks.events.get("cloudAccount")!
+    account({ status: "offline", identity: null, analyticsRequired: true })
+    commitDetail(session)
+    account({ status: "signed_out", identity: null, analyticsRequired: false })
+    commitDetail(session)
+    const views = mocks.noteInteraction.mock.calls
+      .map(([event]) => event)
+      .filter(({ kind }) => kind === "sessionDetailViewed")
+    expect(views).toHaveLength(2)
+    expect(views[1].visit).not.toBe(views[0].visit)
   })
 
   it("retires the visible visit and any pending visit ID across consent changes", async () => {

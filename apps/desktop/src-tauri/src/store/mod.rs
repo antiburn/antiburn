@@ -28,6 +28,8 @@
 //! commit or together with the rows a read returns. An [`Incarnation`] is
 //! the persisted creation identity of one session row.
 
+#[cfg(feature = "analytics")]
+mod analytics_identity;
 mod check_preferences;
 #[cfg(feature = "cloud")]
 pub(crate) mod cloud_capture;
@@ -1465,7 +1467,8 @@ impl Store {
         self.lock().execute(
             "INSERT INTO analytics_identity (id, install_id, minted_at) VALUES (1, ?1, ?2)
              ON CONFLICT(id) DO UPDATE SET install_id = excluded.install_id,
-                                           minted_at  = excluded.minted_at",
+                                           minted_at  = excluded.minted_at,
+                                           user_id = CASE WHEN install_id = excluded.install_id THEN user_id END",
             params![install_id, minted_at],
         )?;
         Ok(())
@@ -1480,11 +1483,8 @@ impl Store {
         self.set_analytics_identity_with_time(install_id, minted_at)
     }
 
-    /// Opting out: the queue and the identity go together, in one transaction.
-    ///
-    /// Both halves matter. Leaving the queue would send, on a later opt-in,
-    /// events the reader withdrew consent for; leaving the identity would let
-    /// a later opt-in reuse the identity that the reader withdrew.
+    /// Withdraw anonymous events and the active identity together. Authenticated
+    /// events retain their original identity for delivery after logout.
     pub fn clear_analytics(&self) -> Result<()> {
         let mut connection = self.lock();
         Self::mark_analytics_withdrawal_in(&connection)?;
@@ -1510,7 +1510,13 @@ impl Store {
     ///
     /// A delete error must roll back the settings change and retain the marker.
     pub(crate) fn clear_analytics_in(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
-        transaction.execute("DELETE FROM analytics_event", [])?;
+        transaction.execute(
+            "DELETE FROM analytics_event WHERE CASE WHEN json_valid(payload) THEN
+                 json_type(payload, '$.userId') IS NOT 'text'
+                 OR trim(json_extract(payload, '$.userId')) = ''
+             ELSE 1 END",
+            [],
+        )?;
         transaction.execute("DELETE FROM analytics_identity", [])?;
         transaction.execute(
             "DELETE FROM setting WHERE key = 'analytics_withdrawal_pending'",

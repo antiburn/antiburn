@@ -419,7 +419,7 @@ impl EventName {
 /// One event, in the collector's wire envelope.
 ///
 /// The shape matches the collector's documented `POST /v1/track` contract.
-/// antiburn does not send `identify`, `userId`, or `orgId` values.
+/// Only native Cloud authentication can supply a user ID. Never accept it from UI facts.
 ///
 /// `sentAt` is absent here on purpose. It is stamped at delivery, not at
 /// capture, so the server can correct for clock skew against
@@ -440,6 +440,9 @@ pub struct Event {
     /// installation across restarts and upgrades. Opt-out removes the local
     /// identifier; re-enable creates a fresh identifier.
     pub anonymous_id: String,
+    /// Snapshot the verified account at capture so retries cannot change owners.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
     /// The run identifier the contract requires on every track call.
     ///
     /// Required by the collector, not optional: a payload without it is

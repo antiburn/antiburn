@@ -1,0 +1,210 @@
+use super::*;
+
+#[derive(Debug, PartialEq)]
+enum Event {
+    Resolved(Option<String>, bool),
+    Uncertain,
+}
+
+fn observe(fixture: &mut Fixture) -> std::sync::mpsc::Receiver<Event> {
+    let (send, receive) = std::sync::mpsc::channel();
+    fixture.engine = fixture.reopen().with_identity_observer(move |change| {
+        send.send(match change {
+            engine::IdentityChange::Resolved(id, interactive) => {
+                Event::Resolved(id.map(str::to_owned), interactive)
+            }
+            engine::IdentityChange::Uncertain => Event::Uncertain,
+        })
+        .unwrap();
+    });
+    receive
+}
+
+#[test]
+fn cloud_identity_only_marks_committed_browser_sign_in_interactive() {
+    let mut fixture = Fixture::new();
+    let events = observe(&mut fixture);
+    let (_, _listener, attempt) = fixture.engine.begin(100, 0).unwrap();
+    complete_browser_return(
+        &mut fixture.engine,
+        &attempt,
+        auth::Callback::Code("synthetic-code".into()),
+        101,
+        || true,
+        |_| assert!(events.try_recv().is_err()),
+    );
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Event::Resolved(Some(session().user.id), true)
+    );
+    let attempt = begin_session_access_update(&mut fixture);
+    offer_session_access_update(&fixture, "synthetic-user");
+    assert!(complete_browser_return(
+        &mut fixture.engine,
+        &attempt,
+        auth::Callback::Code("synthetic-upgrade".into()),
+        103,
+        || true,
+        |_| panic!("upgrade is not a sign-in"),
+    ));
+    fixture.engine.wait_remote_logout();
+    fixture.engine.refresh(200, || true).unwrap();
+    let reconciles: Vec<_> = events.try_iter().collect();
+    assert!(!reconciles.is_empty());
+    assert!(
+        reconciles
+            .iter()
+            .all(|event| *event == Event::Resolved(Some(session().user.id), false))
+    );
+    fixture.engine.sign_out().unwrap();
+    assert_eq!(events.try_recv().unwrap(), Event::Resolved(None, false));
+}
+
+#[test]
+fn cloud_identity_ignores_stale_cancelled_and_unsaved_browser_returns() {
+    for (current, callback, fail_write) in [
+        (false, auth::Callback::Code("stale".into()), false),
+        (true, auth::Callback::Cancelled, false),
+        (true, auth::Callback::Code("unsaved".into()), true),
+    ] {
+        let mut fixture = Fixture::new();
+        let events = observe(&mut fixture);
+        let (_, _listener, attempt) = fixture.engine.begin(100, 0).unwrap();
+        fixture
+            .vault
+            .fail_write
+            .store(fail_write, Ordering::Release);
+        complete_browser_return(
+            &mut fixture.engine,
+            &attempt,
+            callback,
+            101,
+            || current,
+            |_| {},
+        );
+        assert!(fixture.engine.session().is_none());
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[test]
+fn cloud_identity_restores_offline_without_live_access_and_retires_on_rejection() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    let events = observe(&mut fixture);
+    fixture.engine = fixture.engine.with_clock(|| 1_000);
+    fixture.engine.restore_identity();
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Event::Resolved(Some(session().user.id), false)
+    );
+    assert!(fixture.engine.session().is_none());
+    assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 1);
+    fixture
+        .transport
+        .fail_before_send
+        .store(true, Ordering::Release);
+    assert_eq!(
+        fixture.engine.refresh(1_000, || true),
+        Err(Failure::Offline)
+    );
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Event::Resolved(Some(session().user.id), false)
+    );
+    fixture
+        .transport
+        .fail_before_send
+        .store(false, Ordering::Release);
+    fixture
+        .transport
+        .fail_exchange
+        .store(true, Ordering::Release);
+    assert_eq!(
+        fixture.engine.refresh(1_500, || true),
+        Err(Failure::ReauthRequired)
+    );
+    assert_eq!(events.try_recv().unwrap(), Event::Resolved(None, false));
+    fixture.engine.restore_identity();
+    assert_eq!(events.try_recv().unwrap(), Event::Resolved(None, false));
+}
+
+#[test]
+fn cloud_identity_pauses_during_vault_and_state_failures_then_recovers() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    let events = observe(&mut fixture);
+    let bound = Event::Resolved(Some(session().user.id), false);
+    fixture.vault.fail_read.store(true, Ordering::Release);
+    fixture.engine.restore_identity();
+    assert_eq!(events.try_recv().unwrap(), Event::Uncertain);
+    fixture.vault.fail_read.store(false, Ordering::Release);
+    fixture.engine.restore_identity();
+    assert_eq!(events.try_recv().unwrap(), bound);
+    fixture.engine.refresh(200, || true).unwrap();
+    assert_eq!(events.try_recv().unwrap(), bound);
+    fixture.vault.fail_read.store(true, Ordering::Release);
+    // A cached principal is not proof that the vault is still readable.
+    for _ in 0..2 {
+        assert_eq!(fixture.engine.refresh(300, || true), Err(Failure::Offline));
+        assert_eq!(events.try_recv().unwrap(), Event::Uncertain);
+    }
+    fixture.vault.fail_read.store(false, Ordering::Release);
+    fixture.engine.refresh(400, || true).unwrap();
+    assert_eq!(events.try_recv().unwrap(), bound);
+
+    let marker = fixture.directory.path().join("cloud/auth/state.json");
+    let saved = std::fs::read(&marker).unwrap();
+    std::fs::write(&marker, b"{torn").unwrap();
+    fixture.engine.restore_identity();
+    assert_eq!(events.try_recv().unwrap(), Event::Uncertain);
+    assert_eq!(
+        fixture.engine.refresh(401, || true),
+        Err(Failure::CredentialFailed)
+    );
+    assert_eq!(events.try_recv().unwrap(), Event::Uncertain);
+    std::fs::write(&marker, saved).unwrap();
+    fixture.engine.refresh(500, || true).unwrap();
+    assert_eq!(events.try_recv().unwrap(), bound);
+}
+
+#[test]
+fn cloud_identity_requires_the_committed_epoch_and_a_readable_unexpired_grant() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    let events = observe(&mut fixture);
+    let saved = fixture.vault.read().unwrap().unwrap();
+    for change in [
+        (|c: &mut Credential| c.logout_only = true) as fn(&mut Credential),
+        |c| c.epoch.push('x'),
+        |c| c.session.expires_at = 100,
+        |c| c.issuer = "https://other.example".into(),
+        |c| c.refresh_token.clear(),
+    ] {
+        let mut invalid = saved.clone();
+        change(&mut invalid);
+        fixture.vault.write(Some(&invalid)).unwrap();
+        fixture.engine.restore_identity();
+        assert_eq!(events.try_recv().unwrap(), Event::Resolved(None, false));
+    }
+    let mut staged = saved.clone();
+    staged.epoch.push('x');
+    staged.session.user.id = "not-committed".into();
+    staged.replacement = Some(auth::ReplacementCredential {
+        epoch: saved.epoch.clone(),
+        refresh_token: saved.refresh_token.clone(),
+        session: saved.session.clone(),
+    });
+    fixture.vault.write(Some(&staged)).unwrap();
+    fixture.engine.restore_identity();
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Event::Resolved(Some(session().user.id), false)
+    );
+    fixture.vault.write(Some(&saved)).unwrap();
+    fixture.engine.refresh(200, || true).unwrap();
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Event::Resolved(Some(session().user.id), false)
+    );
+}

@@ -652,6 +652,11 @@ pub(super) struct ReplacementCredential {
 }
 
 impl Credential {
+    /// Check the saved proof without sending it or requiring a live bearer.
+    pub(super) fn has_refresh_proof(&self) -> bool {
+        bounded(&self.refresh_token, 16_384)
+    }
+
     /// Select only the committed proof. Keep the other proof for revocation after a crash.
     pub(super) fn for_epoch(mut self, epoch: &str) -> Option<Self> {
         if self.logout_only {

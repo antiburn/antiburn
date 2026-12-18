@@ -5,6 +5,8 @@ use auth::{
 };
 use std::sync::{Arc, atomic::AtomicBool};
 
+#[path = "tests/identity_tests.rs"]
+mod identity_tests;
 #[path = "tests/refresh_tests.rs"]
 mod refresh_tests;
 
@@ -2296,6 +2298,7 @@ fn cloud_lock_serializes_separate_processes() {
 fn cloud_snapshot_includes_grant_identifier_without_credentials() {
     let value = Snapshot {
         auth_enabled: true,
+        analytics_required: true,
         dashboard_available: true,
         access_update_available: false,
         access_update: None,
@@ -2314,6 +2317,7 @@ fn cloud_snapshot_includes_grant_identifier_without_credentials() {
     };
     let encoded = serde_json::to_value(&value).unwrap();
     assert_eq!(encoded["accessUpdateAvailable"], false);
+    assert_eq!(encoded["analyticsRequired"], true);
     assert_eq!(encoded["reconnecting"], false);
     // Onboarding uses this identifier to ignore workspace results for an old grant.
     assert_eq!(encoded["grantId"], "synthetic-grant");

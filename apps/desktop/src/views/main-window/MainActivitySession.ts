@@ -1,4 +1,5 @@
 import type { SessionListEntry } from "../../components/session/SessionList"
+import { VisitAnalytics } from "./visitAnalytics"
 import {
   desktopCloudPort,
   readSessionCloudSync,
@@ -10,6 +11,7 @@ import { activityDayAge, isWithinActivityDays } from "../../components/activity/
 import { toActivityEntries, toActivityEntry } from "../../lib/activityEntries"
 import {
   DEFAULT_SETTINGS,
+  appInfo,
   getSettings,
   setSettings,
   openSessionActivityStream,
@@ -152,6 +154,7 @@ export class MainActivitySession {
   private visible = false
   private initialized = false
   private listRunning = false
+  private analytics = new VisitAnalytics()
   private cloudReceiptScope: NonNullable<CloudSnapshot["sessionReceiptScope"]> | null = null
   private cloudReceiptExpiry: ReturnType<typeof setTimeout> | null = null
   private cloudRevision = 0
@@ -232,7 +235,7 @@ export class MainActivitySession {
       !context ||
       !this.snapshot.active ||
       !this.snapshot.subject ||
-      !this.snapshot.settings.analyticsEnabled
+      !this.analytics.enabled(this.snapshot.settings.analyticsEnabled)
     ) {
       this.concealDetail()
       return
@@ -440,6 +443,14 @@ export class MainActivitySession {
   }
 
   private applyCloudAccount(account: CloudSnapshot | null): void {
+    if (account) {
+      const policy = this.analytics.apply(account, this.snapshot.settings.analyticsEnabled)
+      if (policy.reset) {
+        this.pendingVisit = null
+        this.concealDetail()
+      }
+      if (policy.changed) this.update({})
+    }
     const scope = account?.sessionReceiptScope
     const next = scope && scope.expiresAt * 1000 > Date.now() ? scope : null
     const previous = this.cloudReceiptScope
@@ -556,6 +567,17 @@ export class MainActivitySession {
   private async start(): Promise<void> {
     const generation = ++this.generation
     void this.watchCloudSync(generation)
+    // The shell still enforces capture policy while this window loads its launch settings.
+    void appInfo()
+      .then((info) => {
+        if (generation !== this.generation || !info) return
+        this.analytics.configure(info.analyticsSupported, info.analyticsEnvironmentDisabled)
+        if (!this.analytics.enabled(this.snapshot.settings.analyticsEnabled)) {
+          this.pendingVisit = null
+          this.concealDetail()
+        }
+      })
+      .catch(() => {})
     let visibilityRevision = 0
     const applyVisibility = (visible: boolean, revision: number) => {
       const commit = () => {
@@ -812,7 +834,7 @@ export class MainActivitySession {
     const scopeChanged =
       next.activityWindowDays !== previous.activityWindowDays ||
       next.disabledAgents.join() !== previous.disabledAgents.join()
-    if (next.analyticsEnabled !== previous.analyticsEnabled) {
+    if (!this.analytics.required && next.analyticsEnabled !== previous.analyticsEnabled) {
       this.pendingVisit = null
       this.concealDetail()
     }
@@ -934,6 +956,7 @@ export class MainActivitySession {
     this.resetDetailReads()
     this.cancelAllocationRead()
     this.generation += 1
+    this.analytics = new VisitAnalytics()
     this.applyCloudAccount(null)
     this.workVersion += 1
     this.listWorkVersion += 1

@@ -10,6 +10,7 @@ import {
   type FolderSyncSettingsControls,
 } from "../../onboarding/CloudFolderSyncHost"
 import {
+  cloudAnalyticsNotice,
   cloudGithubSignInLabel,
   cloudOfflineTitle,
   cloudStatusMessage,
@@ -174,6 +175,15 @@ export function CloudAccount({
       </div>
     )
 
+  const showSignIn =
+    !checkingAccount &&
+    cloud.authEnabled &&
+    !readFailed &&
+    !offline &&
+    !cloud.identity &&
+    !accessUpdateWaiting &&
+    !checkingSignIn
+
   const renderAccount = (workspaces?: FolderSyncSettingsAccount) => (
     <>
       <div className="flex flex-wrap items-start justify-between gap-3 px-4 py-3">
@@ -199,6 +209,9 @@ export function CloudAccount({
                       ? "Not signed in"
                       : "Sign-in is unavailable"}
           </p>
+          {showSignIn && (
+            <p className="type-footnote text-label-secondary">{cloudAnalyticsNotice}</p>
+          )}
           {workspaces?.workspaceCount != null && (
             <p className="type-footnote text-label-secondary" aria-live="polite">
               {new Intl.NumberFormat().format(workspaces.workspaceCount)}{" "}
@@ -236,24 +249,18 @@ export function CloudAccount({
             Learn more <ArrowUpRight size={13} aria-hidden />
           </button>
         )}
-        {!checkingAccount &&
-          cloud.authEnabled &&
-          !readFailed &&
-          !offline &&
-          !cloud.identity &&
-          !accessUpdateWaiting &&
-          !checkingSignIn && (
-            <button
-              className="ui-push-button shrink-0 aria-disabled:opacity-50"
-              aria-disabled={accountBusy || undefined}
-              onClick={() => {
-                if (accountBusy) return
-                void (waitingForBrowser ? session.cancel() : session.begin())
-              }}
-            >
-              {waitingForBrowser ? "Cancel sign-in" : cloudGithubSignInLabel}
-            </button>
-          )}
+        {showSignIn && (
+          <button
+            className="ui-push-button shrink-0 aria-disabled:opacity-50"
+            aria-disabled={accountBusy || undefined}
+            onClick={() => {
+              if (accountBusy) return
+              void (waitingForBrowser ? session.cancel() : session.begin())
+            }}
+          >
+            {waitingForBrowser ? "Cancel sign-in" : cloudGithubSignInLabel}
+          </button>
+        )}
         {needsSignOut && (
           <CloudAccountActions
             key={JSON.stringify(binding)}

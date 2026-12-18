@@ -210,6 +210,7 @@ fn validate_draft_grant(
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     auth_enabled: bool,
+    analytics_required: bool,
     dashboard_available: bool,
     access_update_available: bool,
     access_update: Option<AccessUpdateStatus>,
@@ -305,6 +306,7 @@ fn snapshot(app: &tauri::AppHandle, engine: &Engine) -> Snapshot {
     if session.is_none() {
         draft.screen = Screen::Handoff;
     }
+    let analytics_required = crate::analytics::cloud_required(app);
     let current = current();
     let session = session.filter(|_| current && engine.session().is_some());
     if !current || session.is_none() {
@@ -313,6 +315,7 @@ fn snapshot(app: &tauri::AppHandle, engine: &Engine) -> Snapshot {
     }
     Snapshot {
         auth_enabled: engine.config.is_some(),
+        analytics_required,
         dashboard_available: engine
             .config
             .as_ref()
@@ -406,19 +409,9 @@ fn publish(app: &tauri::AppHandle, engine: &Engine) -> Snapshot {
     emit_snapshot(app, result)
 }
 
-/// Register capabilities and memory-only state during Tauri setup. The first
-/// account-bound store access initializes SQLite in admitted blocking work.
-pub fn initialize(
-    app: &tauri::AppHandle,
-    directory: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    app.add_capability(include_str!("../../cloud-capabilities/account.json"))?;
-    app.add_capability(include_str!("../../cloud-capabilities/session-sync.json"))?;
-    app.add_capability(include_str!(
-        "../../cloud-capabilities/onboarding-folder-access.json"
-    ))?;
-    #[cfg(debug_assertions)]
-    app.add_capability(include_str!("../../cloud-capabilities/dev.json"))?;
+/// Restore the analytics binding on the startup worker before analytics can
+/// clean the queue or record launch. Do not start Cloud requests here.
+pub(crate) fn prepare(app: &tauri::AppHandle, directory: &Path) {
     let config = Config::from_build();
     let state = state::StateStore::new(directory);
     let vault = KeyringVault::new(
@@ -428,16 +421,23 @@ pub fn initialize(
         #[cfg(windows)]
         state.clone(),
     );
-    let engine = Engine::new(
-        config.clone(),
-        Box::new(vault),
-        Box::new(HttpTransport),
-        state,
-    )
-    .with_access_observer({
-        let app = app.clone();
-        move || folder_sync::notify_access_changed(&app)
-    });
+    let engine = Engine::new(config, Box::new(vault), Box::new(HttpTransport), state)
+        .with_identity_observer({
+            let app = app.clone();
+            move |change| match change {
+                engine::IdentityChange::Resolved(user_id, interactive) => {
+                    crate::analytics::cloud_identity(&app, user_id, interactive)
+                }
+                engine::IdentityChange::Uncertain => crate::analytics::cloud_identity_uncertain(),
+            }
+        })
+        .with_access_observer({
+            let app = app.clone();
+            move || folder_sync::notify_access_changed(&app)
+        });
+    if cfg!(feature = "analytics") {
+        engine.restore_identity();
+    }
     app.manage(Controller {
         auth_changes: BlockingWork::default(),
         sync_work: BlockingWork::default(),
@@ -452,6 +452,27 @@ pub fn initialize(
         account_admission: Arc::default(),
         recorded_status: Mutex::new(AuthStatus::Idle),
     });
+}
+
+/// Register capabilities on the main thread before starting account workers.
+pub fn initialize(
+    app: &tauri::AppHandle,
+    directory: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    app.add_capability(include_str!("../../cloud-capabilities/account.json"))?;
+    app.add_capability(include_str!("../../cloud-capabilities/session-sync.json"))?;
+    app.add_capability(include_str!(
+        "../../cloud-capabilities/onboarding-folder-access.json"
+    ))?;
+    #[cfg(debug_assertions)]
+    app.add_capability(include_str!("../../cloud-capabilities/dev.json"))?;
+    let config = app
+        .state::<Controller>()
+        .engine
+        .try_lock()
+        .map_err(|_| "Cloud is unavailable.")?
+        .config
+        .clone();
     #[cfg(any(unix, windows))]
     device_broker::start(app.clone(), directory.to_path_buf());
     if config.is_some() {
@@ -514,6 +535,16 @@ async fn recover_account(app: tauri::AppHandle) {
                     .map_err(|_| "Cloud is unavailable.")?;
                 if engine.needs_refresh() {
                     refresh_account(&app, &mut engine, false);
+                }
+                // A failed local retirement must not leave Settings locked until restart.
+                #[cfg(feature = "analytics")]
+                if crate::analytics::retirement_pending()
+                    && engine.generation == controller.account_generation.load(Ordering::Acquire)
+                {
+                    crate::analytics::cloud_identity(&app, None, false);
+                    if !crate::analytics::retirement_pending() {
+                        emit_snapshot(&app, snapshot(&app, &engine));
+                    }
                 }
                 Ok(())
             })
@@ -822,8 +853,21 @@ fn complete_browser_return(
         engine.status = AuthStatus::Returned;
         notify_returned(engine);
     }
-    match engine.callback(attempt, callback, returned_at, current) {
-        Ok(()) => attempt.upgrade.is_some() && engine.access_update.is_none(),
+    match engine.callback(attempt, callback, returned_at, &current) {
+        Ok(()) => {
+            let upgraded = attempt.upgrade.is_some() && engine.access_update.is_none();
+            if (attempt.upgrade.is_none() || upgraded)
+                && current()
+                && engine.status == AuthStatus::SignedIn
+                && let Some(session) = engine.session()
+            {
+                engine.observe_identity(engine::IdentityChange::Resolved(
+                    Some(&session.user.id),
+                    !upgraded,
+                ));
+            }
+            upgraded
+        }
         Err(_) if attempt.upgrade.is_some() => {
             engine.access_update = Some(AccessUpdateStatus::Failed);
             false

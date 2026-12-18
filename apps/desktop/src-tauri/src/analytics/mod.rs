@@ -1,11 +1,12 @@
-//! Anonymised product events behind build and opt-out gates.
+//! Product events behind build and account-aware capture gates.
 //!
 //! This is the one place antiburn sends anything of its own beyond the update
 //! check. The properties below define its privacy boundary.
 //!
 //! - **Official builds start enabled.** App launch and fixed onboarding
 //!   events can be sent before setup finishes. Settings and
-//!   `ANTIBURN_ANALYTICS_ENABLED=false` provide independent opt-outs.
+//!   `ANTIBURN_ANALYTICS_ENABLED=false` govern anonymous capture only.
+//!   Cloud sign-in binds the installation to the verified account until logout.
 //! - **A build with no endpoint sends nothing.** See [`config`]; every build
 //!   from a clean checkout of this repository is in that state.
 //! - **The payload cannot carry the reader's work.** See [`event`], where the
@@ -424,6 +425,17 @@ pub fn lock_settings_transition() -> SettingsTransitionGuard {
     SettingsTransitionGuard
 }
 
+#[cfg(all(feature = "cloud", not(feature = "analytics")))]
+pub(crate) fn cloud_identity(_: &tauri::AppHandle, _: Option<&str>, _: bool) {}
+
+#[cfg(all(feature = "cloud", not(feature = "analytics")))]
+pub(crate) fn cloud_identity_uncertain() {}
+
+#[cfg(all(feature = "cloud", not(feature = "analytics")))]
+pub(crate) fn cloud_required(_: &tauri::AppHandle) -> bool {
+    false
+}
+
 #[cfg(feature = "analytics")]
 mod enabled {
 
@@ -539,6 +551,7 @@ mod enabled {
             platform: event::PLATFORM,
             message_id: random_identifier(),
             anonymous_id,
+            user_id: None,
             session_id: current_session_id(true),
             event: EventName::AnalyticsOptedOut.as_str().to_string(),
             original_timestamp: crate::store::now_rfc3339(),
@@ -600,14 +613,23 @@ mod enabled {
     /// Read fresh, and default to *not* acting: an unreadable preference is not
     /// permission, the same rule every notifier in this app follows. The
     pub fn allowed(app: &tauri::AppHandle) -> bool {
-        capture_allowed(available(), environment_disabled(), || {
-            app.try_state::<Store>().and_then(|store| {
-                Some(
-                    store.settings().ok()?.analytics_enabled
-                        && !store.analytics_opt_out_pending().ok()?,
-                )
-            })
-        })
+        if !available() || IDENTITY_UNCERTAIN.load(Ordering::Acquire) {
+            return false;
+        }
+        app.try_state::<Store>()
+            .is_some_and(|store| capture_permitted(&store, environment_disabled()).unwrap_or(false))
+    }
+
+    fn capture_permitted(store: &Store, disabled: bool) -> anyhow::Result<bool> {
+        if store.analytics_user_id()?.is_some() {
+            return Ok(cfg!(feature = "cloud"));
+        }
+        Ok(capture_allowed(available(), disabled, || {
+            Some(
+                store.settings().ok()?.analytics_enabled
+                    && !store.analytics_opt_out_pending().ok()?,
+            )
+        }))
     }
 
     fn capture_allowed(
@@ -646,8 +668,12 @@ mod enabled {
         let Some((install_id, session_id)) = current_identity_pair(&store, user_oriented) else {
             return false;
         };
+        let Ok(user_id) = store.analytics_user_id() else {
+            return false;
+        };
         let payload = Event {
             platform: event::PLATFORM,
+            user_id,
             // Generated at capture, not at send: it is the collector's dedup key,
             // so it has to survive a retry unchanged or a redelivered batch counts
             // twice.
@@ -1776,6 +1802,129 @@ mod enabled {
         cancel_hud_exposure();
     }
 
+    // A failed local transition must never attribute new activity to the prior account.
+    static IDENTITY_UNCERTAIN: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// A locked vault is not a logout. Pause capture until Cloud reconciles it.
+    #[cfg(feature = "cloud")]
+    pub(crate) fn cloud_identity_uncertain() {
+        let _lifecycle = lock_settings_transition();
+        IDENTITY_UNCERTAIN.store(true, Ordering::Release);
+    }
+
+    // A failed local retirement is distinct from an unreadable grant. Only
+    // the former authorizes retrying a logout without another vault read.
+    #[cfg(feature = "cloud")]
+    static RETIREMENT_PENDING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(feature = "cloud")]
+    pub(crate) fn retirement_pending() -> bool {
+        RETIREMENT_PENDING.load(Ordering::Acquire)
+    }
+
+    /// Settings follows the durable binding even while a locked vault pauses capture.
+    #[cfg(feature = "cloud")]
+    pub(crate) fn cloud_required(app: &tauri::AppHandle) -> bool {
+        available()
+            && app
+                .try_state::<Store>()
+                .is_some_and(|store| account_bound(&store))
+    }
+
+    #[cfg(feature = "cloud")]
+    fn account_bound(store: &Store) -> bool {
+        // Never offer a preference change unless the store confirms no binding.
+        !matches!(store.analytics_user_id(), Ok(None))
+    }
+
+    /// Called by the serialized Cloud controller. Never wait for HTTP here:
+    /// capture and account changes share the same lock order, not the flush lock.
+    #[cfg(feature = "cloud")]
+    pub(crate) fn cloud_identity(app: &tauri::AppHandle, user_id: Option<&str>, interactive: bool) {
+        let Some(store) = app.try_state::<Store>() else {
+            return;
+        };
+        if !available() {
+            return;
+        }
+        let _lifecycle = lock_settings_transition();
+        let recovering = IDENTITY_UNCERTAIN.load(Ordering::Acquire);
+        let result = apply_resolution(&store, user_id, interactive, environment_disabled());
+        match result {
+            Ok(changed) if changed || recovering => {
+                resources::settings_changed(app);
+                if let Some(wake) = app.try_state::<DeliveryWake>() {
+                    wake.0.notify_one();
+                }
+            }
+            Ok(_) => {}
+            Err(_) => ::tracing::warn!(event = "analytics_binding_failed"),
+        }
+    }
+
+    #[cfg(feature = "cloud")]
+    fn apply_resolution(
+        store: &Store,
+        user_id: Option<&str>,
+        interactive: bool,
+        disabled: bool,
+    ) -> anyhow::Result<bool> {
+        let result = reconcile_after_resolution(store, user_id, interactive, disabled);
+        RETIREMENT_PENDING.store(user_id.is_none() && result.is_err(), Ordering::Release);
+        IDENTITY_UNCERTAIN.store(result.is_err(), Ordering::Release);
+        result
+    }
+
+    /// Finish any cleanup deferred by a locked vault only after confirming
+    /// that the installation is signed out. Caller holds the lifecycle lock.
+    #[cfg(feature = "cloud")]
+    fn reconcile_after_resolution(
+        store: &Store,
+        user_id: Option<&str>,
+        interactive: bool,
+        disabled: bool,
+    ) -> anyhow::Result<bool> {
+        let changed = {
+            let _capture = CAPTURE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            reconcile_identity(store, user_id, interactive)?
+        };
+        if user_id.is_none() && IDENTITY_UNCERTAIN.load(Ordering::Acquire) {
+            clear_pending_withdrawal(store, disabled)?;
+        }
+        Ok(changed)
+    }
+
+    /// Keep a legacy anonymous installation on upgrade. Only a previously
+    /// bound account can retire its installation. Queued identities are final.
+    #[cfg(feature = "cloud")]
+    fn reconcile_identity(
+        store: &Store,
+        user_id: Option<&str>,
+        interactive: bool,
+    ) -> anyhow::Result<bool> {
+        let previous = store.analytics_user_id()?;
+        if previous.as_deref() == user_id && !interactive {
+            return Ok(false);
+        }
+        if previous.is_some() && previous.as_deref() != user_id {
+            store.retire_analytics_identity()?;
+            reset_session();
+            reset_suppression();
+        }
+        if let Some(user_id) = user_id {
+            if store.analytics_opt_out_pending()? {
+                store.clear_analytics()?;
+                finish_reenabled_opt_out();
+            }
+            let (installation, session) = current_identity_pair(store, interactive)
+                .ok_or_else(|| anyhow::anyhow!("analytics installation unavailable"))?;
+            store.bind_analytics_user(user_id, &installation, &session)?;
+        }
+        Ok(true)
+    }
+
     /// Reuse the stored installation identifier or create one if none exists.
     ///
     /// Preserve existing identifiers across upgrades, regardless of their mint
@@ -1982,8 +2131,8 @@ mod enabled {
 
     /// Remove all analytics state after either opt-out mechanism is used.
     fn clear_local_state(store: &Store) -> anyhow::Result<()> {
-        // Final cleanup withdraws anything that was not delivered. The run
-        // identifier lives in memory, so it also needs a separate reset.
+        // Withdrawal leaves authenticated requests intact. The run identifier
+        // lives in memory, so it also needs a separate reset.
         let result = {
             let _capture = CAPTURE_LOCK
                 .lock()
@@ -1998,6 +2147,9 @@ mod enabled {
 
     /// Retry incomplete withdrawal before startup can capture or deliver events.
     fn clear_pending_withdrawal(store: &Store, environment_disabled: bool) -> anyhow::Result<()> {
+        if store.analytics_user_id()?.is_some() {
+            return Ok(());
+        }
         if environment_disabled
             || !store.settings()?.analytics_enabled
             || store.analytics_opt_out_pending()?
@@ -2023,14 +2175,13 @@ mod enabled {
 
     /// Start the background flusher. A no-op in any build that cannot transmit.
     pub fn install(app: &tauri::AppHandle) {
-        if let Some(store) = app.try_state::<Store>()
+        if !IDENTITY_UNCERTAIN.load(Ordering::Acquire)
+            && let Some(store) = app.try_state::<Store>()
             && let Err(error) = clear_pending_withdrawal(&store, environment_disabled())
         {
             ::tracing::warn!(event = "analytics_cleanup_failed", error = %error);
         }
-        if environment_disabled() {
-            return;
-        }
+        // Even with anonymous delivery disabled, a later sign-in can wake us.
         if !available() {
             return;
         }
@@ -2103,7 +2254,7 @@ mod enabled {
         );
     }
 
-    /// Deliver what is queued, if the reader still allows it.
+    /// Deliver authenticated requests and any still-permitted anonymous events.
     ///
     /// One request per event, which is the contract's shape, but drained from a
     /// local queue rather than fired at the call site: an event captured while the
@@ -2135,28 +2286,8 @@ mod enabled {
         app: &tauri::AppHandle,
         opt_out_generation: Option<u64>,
     ) -> FlushOutcome {
-        let permitted = |app: &tauri::AppHandle| match opt_out_generation {
-            Some(generation) => {
-                opt_out_is_active(generation)
-                    && available()
-                    && !environment_disabled()
-                    && app
-                        .try_state::<Store>()
-                        .and_then(|store| store.settings().ok())
-                        .is_some_and(|settings| !settings.analytics_enabled)
-            }
-            None => allowed(app),
-        };
-        if !permitted(app) {
+        if !available() {
             return FlushOutcome::Suspended;
-        }
-        if opt_out_generation.is_some()
-            && !app
-                .try_state::<Store>()
-                .and_then(|store| store.analytics_opt_out_pending().ok())
-                .unwrap_or(false)
-        {
-            return FlushOutcome::Empty;
         }
         let Some(base) = config::endpoint() else {
             return FlushOutcome::Suspended;
@@ -2164,7 +2295,28 @@ mod enabled {
         let Some(store) = app.try_state::<Store>() else {
             return FlushOutcome::Suspended;
         };
-        flush_pending_events(&store, base, || permitted(app)).await
+        // The current account never confers consent on an anonymous row.
+        let anonymous_permitted = || {
+            if IDENTITY_UNCERTAIN.load(Ordering::Acquire)
+                || environment_disabled()
+                || !matches!(store.analytics_user_id(), Ok(None))
+            {
+                return false;
+            }
+            let Ok(settings) = store.settings() else {
+                return false;
+            };
+            let Ok(pending) = store.analytics_opt_out_pending() else {
+                return false;
+            };
+            match opt_out_generation {
+                Some(generation) => {
+                    opt_out_is_active(generation) && !settings.analytics_enabled && pending
+                }
+                None => settings.analytics_enabled && !pending,
+            }
+        };
+        flush_pending_events(&store, base, anonymous_permitted).await
     }
 
     async fn flush_pending_events(
@@ -2175,6 +2327,18 @@ mod enabled {
         flush_pending_events_with_timeout(store, base, permitted, REQUEST_TIMEOUT).await
     }
 
+    /// RequestBuilder::send is lazy. Serialize the first poll (selection and
+    /// request admission) with account transitions, never the network wait.
+    async fn admit_delivery<T>(dispatch: impl Future<Output = T>) -> T {
+        let mut dispatch = std::pin::pin!(dispatch);
+        let mut starting = true;
+        std::future::poll_fn(|cx| {
+            let _guard = std::mem::take(&mut starting).then(lock_settings_transition);
+            dispatch.as_mut().poll(cx)
+        })
+        .await
+    }
+
     async fn flush_pending_events_with_timeout(
         store: &Store,
         base: &str,
@@ -2182,7 +2346,9 @@ mod enabled {
         request_timeout: Duration,
     ) -> FlushOutcome {
         let _flush = FLUSH_LOCK.lock().await;
-        let Ok(pending) = store.pending_analytics_events(delivery::REQUEST_BUDGET) else {
+        // A withdrawn prefix must not starve authenticated rows behind it.
+        // The store caps the queue at 500; the budget limits requests, not reads.
+        let Ok(pending) = store.pending_analytics_events(u32::MAX) else {
             return FlushOutcome::Suspended;
         };
         if pending.is_empty() {
@@ -2195,61 +2361,93 @@ mod enabled {
             };
         };
 
-        let track = format!("{}/v1/track", base.trim_end_matches('/'));
+        let base = base.trim_end_matches('/');
+        let track = format!("{base}/v1/track");
+        let identify = format!("{base}/v1/identify");
         let mut delivered = Vec::new();
         let mut failed = Vec::new();
         let mut suspended = false;
-        for (id, payload) in pending {
-            // Re-checked every iteration, not once before the loop. A drain of 50
-            // events with a 10-second timeout each can outlive the reader's
-            // decision, and the Privacy pane promises that switching the control
-            // off withdraws what is queued — a batch that kept posting after the
-            // switch moved would make that promise false in exactly the moment it
-            // matters most.
-            if !permitted() {
-                suspended = true;
+        for (id, _) in pending {
+            if delivered.len() >= delivery::REQUEST_BUDGET as usize {
                 break;
             }
-            match stamp_sent_at(&payload) {
-                // A row that cannot be parsed will never become parseable, so it
-                // is dropped rather than retried until it ages out.
-                None => delivered.push(id),
-                Some(body) => {
-                    let sent = client
-                        .post(&track)
+            let dispatch = async {
+                // Sign-in can backfill a loaded batch while the previous request
+                // is in flight. Serialize selection and dispatch with identity
+                // changes, but never hold the lifecycle lock across network I/O.
+                let Ok(Some(payload)) = store.analytics_payload(id) else {
+                    return None;
+                };
+                let value = serde_json::from_str::<serde_json::Value>(&payload).unwrap_or_default();
+                let nonempty =
+                    |key: &str| value[key].as_str().is_some_and(|id| !id.trim().is_empty());
+                let authenticated = nonempty("userId");
+                if !authenticated && !permitted() {
+                    return None;
+                }
+                let (endpoint, body) = if authenticated
+                    && value.get("event").is_none()
+                    && value["platform"] == "desktop"
+                    && nonempty("anonymousId")
+                    && nonempty("sessionId")
+                {
+                    (&identify, payload.clone())
+                } else if let Some(body) = stamp_sent_at(&payload) {
+                    (&track, body)
+                } else {
+                    // Drop an unparseable payload; retry cannot repair it.
+                    return Some((payload, true));
+                };
+                Some((
+                    payload,
+                    client
+                        .post(endpoint)
                         .header("content-type", "application/json")
                         .body(body)
                         .send()
                         .await
-                        .is_ok_and(|response| response.status().is_success());
-                    if sent {
-                        delivered.push(id);
-                    } else {
-                        failed.push(id);
-                        // One unreachable collector means the rest of this drain
-                        // will fail too; stop rather than burning the attempt
-                        // budget of every queued row on the same outage.
-                        break;
-                    }
+                        .is_ok_and(|response| response.status().is_success()),
+                ))
+            };
+            match admit_delivery(dispatch).await {
+                Some((payload, true)) => delivered.push((id, payload)),
+                None => suspended = true,
+                Some((payload, false)) => {
+                    failed.push((id, payload));
+                    // Don't spend the whole batch's attempts on a single outage.
+                    break;
                 }
             }
         }
 
+        // The same row can acquire a user ID while HTTP is in flight. Neither
+        // success nor failure acknowledges that new payload. Serialize the
+        // comparison and settlement with binding, not with network I/O.
+        let _transition = lock_settings_transition();
+        let unchanged = |batch: &[(i64, String)]| {
+            batch
+                .iter()
+                .filter_map(|(id, sent)| {
+                    (store.analytics_payload(*id).ok().flatten().as_ref() == Some(sent))
+                        .then_some(*id)
+                })
+                .collect::<Vec<_>>()
+        };
         if !delivered.is_empty() {
-            let _ = store.drop_analytics_events(&delivered);
+            let _ = store.drop_analytics_events(&unchanged(&delivered));
         }
         if !failed.is_empty() {
-            let _ = store.fail_analytics_events(&failed, MAX_ATTEMPTS);
+            let _ = store.fail_analytics_events(&unchanged(&failed), MAX_ATTEMPTS);
         }
         let remaining = store.analytics_event_count().unwrap_or(0);
         if remaining == 0 {
             FlushOutcome::Empty
-        } else if suspended {
-            FlushOutcome::Suspended
-        } else if failed.is_empty() {
-            FlushOutcome::Delivered { remaining }
-        } else {
+        } else if !failed.is_empty() {
             FlushOutcome::Failed { remaining }
+        } else if suspended && delivered.is_empty() {
+            FlushOutcome::Suspended
+        } else {
+            FlushOutcome::Delivered { remaining }
         }
     }
 
@@ -2277,6 +2475,10 @@ mod enabled {
 
         #[path = "identity_integration_tests.rs"]
         mod identity;
+
+        #[cfg(feature = "cloud")]
+        #[path = "cloud_identity_integration_tests.rs"]
+        mod cloud_identity;
 
         fn unrecognized_summary(
             sessions: u64,
@@ -3463,12 +3665,18 @@ mod enabled {
             reset_suppression();
         }
 
+        struct CollectedRequest {
+            line: String,
+            body: serde_json::Value,
+        }
+
         fn collector(
             expected_requests: usize,
             response_delay: Duration,
+            before_response: impl Fn(usize) + Send + 'static,
         ) -> (
             String,
-            std::sync::mpsc::Receiver<Vec<u8>>,
+            std::sync::mpsc::Receiver<CollectedRequest>,
             std::thread::JoinHandle<()>,
         ) {
             use std::io::{Read, Write};
@@ -3481,7 +3689,7 @@ mod enabled {
             );
             let (sent, received) = std::sync::mpsc::channel();
             let worker = std::thread::spawn(move || {
-                for _ in 0..expected_requests {
+                for index in 0..expected_requests {
                     let (mut stream, _) = listener.accept().unwrap();
                     let mut request = Vec::new();
                     let mut buffer = [0_u8; 4096];
@@ -3498,6 +3706,7 @@ mod enabled {
                         }
                     };
                     let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let line = headers.lines().next().unwrap().to_owned();
                     let length = headers
                         .lines()
                         .find_map(|line| line.strip_prefix("content-length:"))
@@ -3510,13 +3719,15 @@ mod enabled {
                         }
                         request.extend_from_slice(&buffer[..read]);
                     }
-                    sent.send(request[header_end..header_end + length].to_vec())
-                        .unwrap();
+                    let body =
+                        serde_json::from_slice(&request[header_end..header_end + length]).unwrap();
+                    sent.send(CollectedRequest { line, body }).unwrap();
+                    before_response(index);
                     if !response_delay.is_zero() {
                         std::thread::sleep(response_delay);
                     }
                     let _ = stream.write_all(
-                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     );
                 }
             });
@@ -3581,6 +3792,8 @@ mod enabled {
             );
         }
 
+        mod authenticated_delivery_tests;
+
         #[test]
         fn final_transition_delivery_drains_the_signal_and_backlog_before_cleanup() {
             let _lock = SUPPRESSION_TEST_LOCK.lock().unwrap();
@@ -3596,7 +3809,7 @@ mod enabled {
                     prepare_opt_out_payload(transaction, previous, saved, "antiburn:test")
                 })
                 .unwrap();
-            let (endpoint, received, worker) = collector(2, Duration::ZERO);
+            let (endpoint, received, worker) = collector(2, Duration::ZERO, |_| {});
 
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -3609,9 +3822,9 @@ mod enabled {
                 Duration::from_secs(2),
             ));
             assert_eq!(outcome, FlushOutcome::Empty);
-            let first: serde_json::Value =
-                serde_json::from_slice(&received.recv().unwrap()).unwrap();
-            assert_eq!(first["event"], "antiburn.analytics_opted_out");
+            let first = received.recv().unwrap();
+            assert_eq!(first.line, "POST /v1/track HTTP/1.1");
+            assert_eq!(first.body["event"], "antiburn.analytics_opted_out");
             let _second = received.recv().unwrap();
             worker.join().unwrap();
             assert_eq!(store.analytics_event_count().unwrap(), 0);
@@ -3651,7 +3864,7 @@ mod enabled {
                     drop(listener);
                     endpoint
                 } else {
-                    let (endpoint, _received, worker) = collector(1, delay);
+                    let (endpoint, _received, worker) = collector(1, delay, |_| {});
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()

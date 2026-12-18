@@ -11,6 +11,8 @@ use super::model::{
 use super::*;
 
 mod activity_tests;
+#[cfg(feature = "analytics")]
+mod analytics_identity_integration_tests;
 mod claim_fence_tests;
 mod coverage_tests;
 mod evidence_backlog_integration_tests;
