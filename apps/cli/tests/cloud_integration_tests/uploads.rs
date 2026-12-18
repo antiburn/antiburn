@@ -164,10 +164,37 @@ fn skips_malformed_selections_beside_valid_deliveries() {
         [],
     )
     .unwrap();
+    db.execute_batch(
+        "UPDATE sync_deliveries SET selection = CAST(
+            json_remove(CAST(selection AS TEXT), '$.locator.location') AS BLOB)
+         WHERE capture_id = 'private-capture-0';
+         UPDATE sync_deliveries SET selection = CAST(
+            json_set(CAST(selection AS TEXT), '$.locator.location', 'relative.jsonl') AS BLOB)
+         WHERE capture_id = 'private-capture-1';",
+    )
+    .unwrap();
     let body = read_success(fixture.run(ARGS));
     assert_cloud_request(server, "/v1/me/workspaces?limit=100");
-    assert_eq!(body["delivery_count"], 4);
+    assert_eq!(body["delivery_count"], 2);
     assert_eq!(body["source_count"], 2);
+}
+
+#[test]
+fn counts_skipped_locators_toward_the_query_limit() {
+    let (fixture, server, path) = setup();
+    populate(&path, &fixture.origin);
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE copies(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM copies WHERE n < 997)
+         INSERT INTO sync_deliveries
+         SELECT issuer, resource, account_id, destination_id, source_id, 'bad-' || n, state,
+                CAST(json_set(json_remove(CAST(selection AS TEXT), '$.locator.location'),
+                              '$.identity.capture_id', 'bad-' || n) AS BLOB)
+         FROM sync_deliveries CROSS JOIN copies WHERE capture_id = 'private-capture-0';",
+    )
+    .unwrap();
+    assert_private_error(fixture.run(ARGS), "cannot report complete bindings");
+    assert_cloud_request(server, "/v1/me/workspaces?limit=100");
 }
 
 fn check_workspace_pages(pages: Vec<Value>, error: &str) {

@@ -30,12 +30,7 @@ use windows_sys::Win32::{
     },
 };
 
-pub(super) async fn connect(data: &Path) -> Result<Option<NamedPipeClient>, String> {
-    let directory = match tokio::fs::canonicalize(data).await {
-        Ok(directory) => directory,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(UNAVAILABLE.into()),
-    };
+fn pipe_name(directory: &Path) -> String {
     // Hash the canonical UTF-16 path so a profile cannot select a remote pipe.
     let path: Vec<_> = directory
         .as_os_str()
@@ -46,6 +41,16 @@ pub(super) async fn connect(data: &Path) -> Result<Option<NamedPipeClient>, Stri
     for byte in Sha256::digest(path) {
         write!(name, "{byte:02x}").expect("writing to a string cannot fail");
     }
+    name
+}
+
+pub(super) async fn connect(data: &Path) -> Result<Option<NamedPipeClient>, String> {
+    let directory = match tokio::fs::canonicalize(data).await {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(UNAVAILABLE.into()),
+    };
+    let name = pipe_name(&directory);
     loop {
         match ClientOptions::new()
             .security_qos_flags(SECURITY_IDENTIFICATION)
@@ -159,3 +164,7 @@ unsafe fn copy_sid(sid: PSID) -> Vec<u8> {
 #[cfg(test)]
 #[path = "tests/windows_tests.rs"]
 mod tests;
+
+#[cfg(all(test, debug_assertions))]
+#[path = "tests/windows_uploads_integration_tests.rs"]
+mod uploads_tests;

@@ -613,12 +613,28 @@ Desktop observation for the same source and version.
   Multiple captures or versions can share one source ID. An `accepted` state
   describes the saved delivery. It does not prove a copy still exists in Cloud.
 
-Hashes are stable SHA-256 comparison keys. People who know a candidate value
-can check it against the hash. The report cannot prove duplicate content or
+To check a candidate value, compute SHA-256 over the UTF-8 bytes of the input
+below. Compare the digest as lowercase hexadecimal. Each `\0` represents one
+NUL byte. `source_hash` has no label or separator.
+
+| Field | Input |
+| --- | --- |
+| `native_session_hash` | `native_session\0` followed by the provider session ID |
+| `account_hash` | `account\0` followed by the account ID |
+| `source_hash` | Source ID alone |
+| `native_agent_hash` | `native_agent\0` followed by the native agent ID, or `null` for the field if the ID is absent |
+| `workspace_hash` | `workspace\0` followed by the destination workspace ID |
+| `store_hash` | `store\0` followed by the source scope ID |
+| `local_session_hash` | `local_session\0` followed by the indexed session ID |
+| `capture_hash` | `capture\0` followed by the capture ID |
+| `source_version_hash` | `version\0` followed by the source version |
+
+The report cannot prove duplicate content or
 recover missing queue history. An empty result means no verified match.
 If Desktop cannot verify the owner, open Sessions while signed in and retry.
 The command fails rather than returning partial results after 10 workspace
-pages or 1,000 matching deliveries.
+pages or 1,000 matching deliveries. Deliveries with missing or invalid locator
+fields count toward this limit but do not appear in the report.
 
 ## Report Cloud costs
 

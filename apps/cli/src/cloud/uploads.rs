@@ -193,13 +193,14 @@ fn bindings(
     let rows = stmt
         .query_map(params![issuer, origin, account, ids, native_id], |row| {
             let value: String = row.get(4)?;
-            let locator: Locator =
-                serde_json::from_str(&value).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let Ok(locator) = serde_json::from_str::<Locator>(&value) else {
+                return Ok(None);
+            };
             let source: String = row.get(1)?;
             if !locator.matches(&row.get::<_, String>(3)?, &source, native_id) {
-                return Err(rusqlite::Error::InvalidQuery);
+                return Ok(None);
             }
-            Ok((
+            Ok(Some((
                 Identity {
                     store_scope_version: locator.store_scope_version(),
                     format: locator.format,
@@ -214,18 +215,21 @@ fn bindings(
                     source_version_hash: hash("version", row.get_ref(6)?.as_str()?),
                     state: row.get(7)?,
                 },
-            ))
+            )))
         })
         .map_err(|_| UNAVAILABLE)?;
     let mut groups = BTreeMap::<Identity, Vec<Delivery>>::new();
     let mut delivery_count = 0;
-    for row in rows {
-        let (key, delivery) = row.map_err(|_| UNAVAILABLE)?;
-        delivery_count += 1;
-        if delivery_count > 1000 {
+    for (index, row) in rows.enumerate() {
+        let candidate = row.map_err(|_| UNAVAILABLE)?;
+        // Skipped locators also use rows in the SQL limit.
+        if index == 1000 {
             return Err("more than 1000 matching deliveries; cannot report complete bindings");
         }
-        groups.entry(key).or_default().push(delivery);
+        if let Some((key, delivery)) = candidate {
+            delivery_count += 1;
+            groups.entry(key).or_default().push(delivery);
+        }
     }
     let source_count = groups
         .keys()
