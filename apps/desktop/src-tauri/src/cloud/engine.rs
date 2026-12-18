@@ -16,6 +16,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+use tauri::Manager;
 use tokio::sync::Semaphore;
 
 /// A best-effort logout owns only old proofs and their original service.
@@ -458,6 +459,7 @@ pub(super) struct SharedEngine<'a> {
     engine: &'a Mutex<Engine>,
     generation: u64,
     session_sync_app: Option<&'a tauri::AppHandle>,
+    notify_background_auth: bool,
 }
 
 impl<'a> SharedEngine<'a> {
@@ -466,12 +468,19 @@ impl<'a> SharedEngine<'a> {
             engine,
             generation,
             session_sync_app: None,
+            notify_background_auth: false,
         }
     }
 
     /// Connect passive workspace and transfer evidence to Sessions.
     pub(super) fn with_session_sync_app(mut self, app: &'a tauri::AppHandle) -> Self {
         self.session_sync_app = Some(app);
+        self
+    }
+
+    /// Notify background auth transitions when no command publishes their result.
+    pub(super) fn with_background_auth_notifications(mut self) -> Self {
+        self.notify_background_auth = true;
         self
     }
 
@@ -520,6 +529,19 @@ impl<'a> SharedEngine<'a> {
     }
 }
 
+/// Notify views when background work changes account access. Temporary disconnects keep their existing retry path.
+fn background_auth_transition(previous: AuthStatus, next: AuthStatus) -> bool {
+    previous != next
+        && (previous == AuthStatus::ReauthRequired
+            || matches!(
+                next,
+                AuthStatus::ReauthRequired
+                    | AuthStatus::SignedIn
+                    | AuthStatus::SignedOut
+                    | AuthStatus::CredentialFailed
+            ))
+}
+
 impl RequestAuthority for SharedEngine<'_> {
     fn expected_generation(&self) -> u64 {
         self.generation
@@ -539,7 +561,21 @@ impl RequestAuthority for SharedEngine<'_> {
         operation: impl FnOnce(&mut Engine) -> T,
     ) -> Result<T, Failure> {
         let mut engine = self.engine.lock().map_err(|_| Failure::Unavailable)?;
-        Ok(operation(&mut engine))
+        let previous = engine.status;
+        let result = operation(&mut engine);
+        if self.notify_background_auth
+            && background_auth_transition(previous, engine.status)
+            && engine.generation == self.generation
+            && let Some(app) = self.session_sync_app
+            && engine.generation
+                == app
+                    .state::<super::Controller>()
+                    .account_generation
+                    .load(Ordering::Acquire)
+        {
+            super::emit_snapshot(app, super::snapshot(app, &engine));
+        }
+        Ok(result)
     }
 }
 
@@ -2067,15 +2103,22 @@ impl Engine {
         record.phase = Phase::ReauthRequired;
         guard.write(&record)?;
         let refresh = credential.refresh_token.clone();
+        let exchange_started = std::time::Instant::now();
+        let diagnostic = Arc::new(std::sync::OnceLock::new());
+        let request_diagnostic = Arc::clone(&diagnostic);
         let tokens = match self.exchange(
             config,
             move |transport, origin| {
-                transport.exchange(
+                let mut detail = None;
+                let result = transport.exchange_diagnosed(
                     origin,
                     &TokenRequest::RefreshToken {
                         refresh_token: &refresh,
                     },
-                )
+                    &mut detail,
+                );
+                let _ = request_diagnostic.set(detail);
+                result
             },
             None,
             current,
@@ -2090,6 +2133,15 @@ impl Engine {
                     guard.write(&record)?;
                     return Err(Failure::Cancelled);
                 }
+                let detail = diagnostic.get().copied().flatten();
+                tracing::debug!(
+                    stage = "token_exchange",
+                    failure = "before_send",
+                    cause = detail.map(|detail| detail.cause.label()),
+                    http_status = detail.and_then(|detail| detail.status),
+                    elapsed_ms = exchange_started.elapsed().as_millis() as u64,
+                    "Cloud refresh deferred"
+                );
                 self.offline_receipt_principal =
                     Some((self.generation, credential.session.clone()));
                 return Err(self.defer_refresh(
@@ -2102,9 +2154,13 @@ impl Engine {
             }
             Err(_) if !current() => return Err(Failure::Cancelled),
             Err(failure) => {
+                let detail = diagnostic.get().copied().flatten();
                 tracing::warn!(
                     stage = "token_exchange",
                     ?failure,
+                    cause = detail.map(|detail| detail.cause.label()),
+                    http_status = detail.and_then(|detail| detail.status),
+                    elapsed_ms = exchange_started.elapsed().as_millis() as u64,
                     "Cloud refresh requires sign-in"
                 );
                 return Err(Failure::ReauthRequired);

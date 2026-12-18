@@ -304,6 +304,12 @@ The debug `dev` and `dev:bundle` commands, including their `:cli` variants, pass
 local service at `http://localhost:3000` before testing a real connection. If it is
 not running, local sessions still work and Cloud requests report offline.
 The Cloud Dev menu offers separate simulated previews without a service.
+Choose **View → Cloud Dev → Sidebar sign-in** on macOS or **Cloud Dev → Sidebar
+sign-in** from the debug tray menu. Selecting a state updates the preview
+immediately. To replay an outcome, choose **Test from start**, then **Sign in**
+beside Settings. **Sign-in progress** highlights the current step while the
+selected scenario stays fixed. **Reset** returns to **Sign in required**. The preview uses a
+sample account and keeps the app's real account, appearance and uploads unchanged.
 
 These launchers use the debug app identifier and its own data directory.
 Debug settings, current folder choices, and Cloud state stay separate

@@ -66,6 +66,60 @@ fn assert_closed_payload(
 }
 
 #[test]
+fn sidebar_reauthentication_has_closed_properties_and_only_clicks_extend_activity() {
+    for (step, event, detail, active) in [
+        (
+            "prompt_viewed",
+            "antiburn.reauth_prompt_viewed",
+            None,
+            false,
+        ),
+        (
+            "sign_in",
+            "antiburn.reauth_action_taken",
+            Some("sign_in"),
+            true,
+        ),
+        (
+            "cancel",
+            "antiburn.reauth_action_taken",
+            Some("cancel"),
+            true,
+        ),
+        (
+            "open_recovery",
+            "antiburn.reauth_action_taken",
+            Some("open_recovery"),
+            false,
+        ),
+        ("success", "antiburn.reauth_outcome", Some("success"), false),
+        (
+            "cancelled",
+            "antiburn.reauth_outcome",
+            Some("cancelled"),
+            false,
+        ),
+        ("failure", "antiburn.reauth_outcome", Some("failure"), false),
+    ] {
+        let interaction: Interaction = serde_json::from_value(serde_json::json!({
+            "kind": "sidebarReauth", "step": step,
+        }))
+        .unwrap();
+        assert!(!interaction.is_retired());
+        let resolved = interaction.resolve();
+        assert_eq!(resolved.0.is_user_oriented(&resolved.1), active);
+        assert_closed_payload(resolved, event, Some("sidebar"), detail);
+    }
+    for invalid in [
+        serde_json::json!({"kind":"sidebarReauth","step":"unknown"}),
+        serde_json::json!({"kind":"sidebarReauth","step":"failure","error":"private"}),
+        serde_json::json!({"kind":"sidebarReauth","step":"sign_in","source":"simulator"}),
+    ] {
+        assert!(serde_json::from_value::<Interaction>(invalid).is_err());
+    }
+}
+
+#[test]
 fn onboarding_interactions_serialize_only_closed_properties() {
     for (screen, label) in [
         ("welcome", "welcome"),
@@ -1357,6 +1411,9 @@ fn no_variant_escapes_the_catalog() {
             | EventName::InterfaceScaleChanged
             | EventName::OnboardingScreenViewed
             | EventName::OnboardingActionTaken
+            | EventName::ReauthPromptViewed
+            | EventName::ReauthActionTaken
+            | EventName::ReauthOutcome
             | EventName::OnboardingCloudOutcome
             | EventName::OnboardingCompleted
             | EventName::FirstRunStepReached
@@ -1369,7 +1426,7 @@ fn no_variant_escapes_the_catalog() {
     }
     assert_eq!(
         EVERY_EVENT.len(),
-        58,
+        61,
         "a variant was added to the match above but not to EVERY_EVENT"
     );
     assert!(EVERY_EVENT.iter().copied().all(listed));

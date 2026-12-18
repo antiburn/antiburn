@@ -1,4 +1,5 @@
 import { useState } from "react"
+import { SidebarSignInPreview } from "../../src/onboarding/SidebarSignInPreview"
 import { CloudOnboarding } from "../../src/onboarding/CloudOnboarding"
 import { createCloudDevPort, isCloudDevScenario } from "../../src/onboarding/cloudDevPort"
 
@@ -8,6 +9,8 @@ export function CloudFixture() {
     const scenario = new URLSearchParams(window.location.search).get("cloud")
     return createCloudDevPort(isCloudDevScenario(scenario) ? scenario : "marketing")
   })
+  if (new URLSearchParams(window.location.search).get("cloud") === "sidebar-sign-in")
+    return <SidebarSignInPreview />
   return (
     <CloudOnboarding
       port={port}

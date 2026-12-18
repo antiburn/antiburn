@@ -1,3 +1,4 @@
+import type { SidebarSignInState } from "./SidebarSignInSession"
 import { groupActivityByDay } from "../../components/activity/activityFeedGrouping"
 import type { SessionListEntry } from "../../components/session/SessionList"
 import type { SessionCloudSyncStatus } from "../../lib/cloud"
@@ -46,6 +47,7 @@ export interface MainActivitySnapshot {
   /** The memories the open subject read or wrote, loaded beside its quota. */
   sessionMemories: SessionMemoriesPayload | null
   filters: SessionFilters
+  cloudSignIn: SidebarSignInState
   cloudSyncAvailable: boolean
   cloudSyncStatuses: ReadonlyMap<string, SessionCloudSyncStatus>
   cloudSyncReading: boolean
@@ -80,6 +82,7 @@ export function initialActivitySnapshot(): MainActivitySnapshot {
     sessionQuota: null,
     sessionMemories: null,
     filters: parseSessionFilters(DEFAULT_SETTINGS.sessionFilter),
+    cloudSignIn: null,
     cloudSyncAvailable: false,
     cloudSyncStatuses: new Map(),
     cloudSyncReading: false,
@@ -125,6 +128,38 @@ export function hasUnlistedPatch(
 export function cloudStatusKey(entry: SessionListEntry): string {
   const key = activityEntryKey(entry)
   return entry.sourceRevision ? JSON.stringify([key, entry.sourceRevision]) : key
+}
+
+export function cloudSyncSubject(entry: SessionListEntry) {
+  return {
+    agent: entry.agent,
+    sessionId: entry.sessionId ?? "",
+    wslDistro: entry.wslDistro ?? null,
+    remoteHostId: entry.remoteHostId ?? null,
+    ...(entry.sourceRevision ? { sourceRevision: entry.sourceRevision } : {}),
+  }
+}
+
+/** The list can change while the desktop reads a page of sync results. */
+export function cloudSyncRows(
+  entries: readonly SessionListEntry[],
+  known: ReadonlyMap<string, SessionCloudSyncStatus>,
+) {
+  const statuses = new Map<string, SessionCloudSyncStatus>()
+  let missing = false
+  let checkPending = false
+  for (const entry of entries) {
+    if (!entry.sessionId) continue
+    const key = cloudStatusKey(entry)
+    const status = known.get(key)
+    if (status) {
+      statuses.set(key, status)
+      checkPending ||= !!status.workspaceCheckPending
+    } else {
+      missing = true
+    }
+  }
+  return { statuses, missing, checkPending }
 }
 
 /** Use the displayed day groups for default selection and adjacent navigation. */

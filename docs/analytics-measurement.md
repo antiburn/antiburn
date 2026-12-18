@@ -518,6 +518,24 @@ maintainer. Review this diagnostic by 2027-01-31.
 
 ## Event review contract
 
+### Sidebar GitHub sign-in
+
+Can readers find the sign-in button and restore access? Use the
+[sidebar events](analytics.md#sidebar-github-sign-in) with `label=sidebar`.
+For discovery, divide distinct reporting installations that choose `sign_in`
+by those that saw a prompt. For recovery, divide installations reporting
+`success` by those that chose `sign_in`. Use the same reporting period,
+platform and supporting versions for each cohort. Compare failures,
+cancellations and recovery requests separately. A request to open Settings
+is automatic and does not establish that the reader used Settings.
+
+Count one impression per visible requirement in the main window. A retry
+can add another attempt without a new impression. Deduplicate deliveries by
+`messageId` and use capture time. No attempt identifier links these events.
+Window disposal, interrupted sign-in, opt-out and delivery loss can leave
+an attempt without an outcome. Do not combine these counts with general
+Cloud status changes or treat them as evidence that uploads resumed.
+
 ### Desktop onboarding
 
 | Product question and decision                                                         | Metric and denominator                                                                                                                                                                             | Capture boundary                                                                                                                                                                                                                                                                                                                      |

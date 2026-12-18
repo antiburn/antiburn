@@ -621,6 +621,16 @@ contains no user, installation, or session identifier. The
 [measurement contract](analytics-measurement.md#desktop-promotions) describes
 what these events and tags can establish.
 
+### Sidebar GitHub sign-in
+
+Each event sets `label` to `sidebar`. The Cloud Dev simulator emits none of these events.
+
+- `antiburn.reauth_prompt_viewed` records the first visible **Sign in** button during a sign-in requirement. It has no `detail`. Hiding the window, closing the drawer, or cancelling and retrying does not repeat the view.
+- `antiburn.reauth_action_taken` records each accepted `sign_in` or `cancel` action in `detail`. A failed attempt also records `open_recovery` when Desktop requests **Settings → Sessions**. This request does not confirm the window opened.
+- `antiburn.reauth_outcome` reports at most one `success`, `cancelled`, or `failure` in `detail` for each sidebar attempt. Independent account changes and automatic reconnects do not count as attempts.
+
+Only deliberate sign-in and cancel actions extend the analytics session. These events carry no account, request, error, or credential data.
+
 ### Desktop onboarding
 
 | Event                               | When it is captured                                                                                                                                                                                                                    | Event-specific properties                                                                                                                                                                                                                                                                                                         |

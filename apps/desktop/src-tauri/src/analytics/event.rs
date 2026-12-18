@@ -157,6 +157,15 @@ pub enum EventName {
     UsageLimitsInteraction,
     /// The reader saved a different application interface size preset.
     InterfaceScaleChanged,
+    /// The main window shows the required sign-in button.
+    #[cfg(feature = "analytics")]
+    ReauthPromptViewed,
+    /// The sidebar accepts a sign-in action or requests recovery.
+    #[cfg(feature = "analytics")]
+    ReauthActionTaken,
+    /// A sign-in attempt from the sidebar ends.
+    #[cfg(feature = "analytics")]
+    ReauthOutcome,
     /// A fixed onboarding screen became visible.
     #[cfg(feature = "analytics")]
     OnboardingScreenViewed,
@@ -247,6 +256,9 @@ pub const EVERY_EVENT: &[EventName] = &[
     EventName::PromotionInteraction,
     EventName::UsageLimitsInteraction,
     EventName::InterfaceScaleChanged,
+    EventName::ReauthPromptViewed,
+    EventName::ReauthActionTaken,
+    EventName::ReauthOutcome,
     EventName::OnboardingScreenViewed,
     EventName::OnboardingActionTaken,
     EventName::OnboardingCloudOutcome,
@@ -311,6 +323,9 @@ impl EventName {
             EventName::PromotionInteraction => "antiburn.promotion_interaction",
             EventName::UsageLimitsInteraction => "antiburn.usage_limits_interaction",
             EventName::InterfaceScaleChanged => "antiburn.interface_scale_changed",
+            EventName::ReauthPromptViewed => "antiburn.reauth_prompt_viewed",
+            EventName::ReauthActionTaken => "antiburn.reauth_action_taken",
+            EventName::ReauthOutcome => "antiburn.reauth_outcome",
             EventName::OnboardingScreenViewed => "antiburn.onboarding_screen_viewed",
             EventName::OnboardingActionTaken => "antiburn.onboarding_action_taken",
             EventName::OnboardingCloudOutcome => "antiburn.onboarding_cloud_outcome",
@@ -360,6 +375,7 @@ impl EventName {
             | EventName::FirstRunAction
             | EventName::CheckEnablementSaved
             | EventName::StepSettingsViewed => true,
+            EventName::ReauthActionTaken => matches!(facts.detail, Some("sign_in" | "cancel")),
             EventName::PromotionInteraction => matches!(
                 facts.label,
                 Some(
@@ -408,6 +424,8 @@ impl EventName {
             | EventName::ProviderIncidentsObserved
             | EventName::ProviderIncidentsIngested
             | EventName::QuotaWindowClosed
+            | EventName::ReauthPromptViewed
+            | EventName::ReauthOutcome
             | EventName::OnboardingScreenViewed
             | EventName::OnboardingCloudOutcome
             | EventName::OnboardingCompleted
@@ -908,6 +926,9 @@ pub enum Interaction {
         action: OnboardingAction,
     },
     OnboardingCloudUnavailable {},
+    SidebarReauth {
+        step: SidebarReauthStep,
+    },
     /// The first-run Overview reached a fixed funnel step.
     FirstRunStepReached {
         step: FirstRunStep,
@@ -1424,6 +1445,19 @@ pub enum OnboardingAction {
     SignOut,
 }
 
+/// Only the main window reports these steps. The shell supplies the source label.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarReauthStep {
+    PromptViewed,
+    SignIn,
+    Cancel,
+    OpenRecovery,
+    Success,
+    Cancelled,
+    Failure,
+}
+
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg(any(feature = "cloud", all(test, feature = "analytics")))]
@@ -1796,6 +1830,27 @@ impl Interaction {
                     ..Facts::default()
                 },
             ),
+            Interaction::SidebarReauth { step } => {
+                let (event, detail) = match step {
+                    SidebarReauthStep::PromptViewed => (EventName::ReauthPromptViewed, None),
+                    SidebarReauthStep::SignIn => (EventName::ReauthActionTaken, Some("sign_in")),
+                    SidebarReauthStep::Cancel => (EventName::ReauthActionTaken, Some("cancel")),
+                    SidebarReauthStep::OpenRecovery => {
+                        (EventName::ReauthActionTaken, Some("open_recovery"))
+                    }
+                    SidebarReauthStep::Success => (EventName::ReauthOutcome, Some("success")),
+                    SidebarReauthStep::Cancelled => (EventName::ReauthOutcome, Some("cancelled")),
+                    SidebarReauthStep::Failure => (EventName::ReauthOutcome, Some("failure")),
+                };
+                (
+                    event,
+                    Facts {
+                        label: Some("sidebar"),
+                        detail,
+                        ..Facts::default()
+                    },
+                )
+            }
             Interaction::OnboardingCloudUnavailable {} => (
                 EventName::OnboardingCloudOutcome,
                 Facts {

@@ -818,6 +818,43 @@ pub enum TokenRequest<'a> {
     },
 }
 
+/// Closed diagnostic categories contain no service or credential data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExchangeCause {
+    ClientSetup,
+    Connect,
+    Timeout,
+    Transport,
+    HttpStatus,
+    ResponseRead,
+    ResponseTooLarge,
+    ResponseDecode,
+    InvalidRefreshProof,
+}
+
+impl ExchangeCause {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::ClientSetup => "client_setup",
+            Self::Connect => "connect",
+            Self::Timeout => "timeout",
+            Self::Transport => "transport",
+            Self::HttpStatus => "http_status",
+            Self::ResponseRead => "response_read",
+            Self::ResponseTooLarge => "response_too_large",
+            Self::ResponseDecode => "response_decode",
+            Self::InvalidRefreshProof => "invalid_refresh_proof",
+        }
+    }
+}
+
+/// Attach bounded diagnostic data without changing authentication failures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExchangeDiagnostic {
+    pub(super) cause: ExchangeCause,
+    pub(super) status: Option<u16>,
+}
+
 /// Send the desktop engine's first-party requests without retries or redirects.
 ///
 /// Implementors must bound responses and keep cookies, Origin, and raw errors
@@ -830,6 +867,17 @@ pub trait Transport: Send + Sync {
     /// logout. Return `OfflineBeforeSend` only when no HTTP proof was sent.
     /// An uncertain exchange must not retry the predecessor.
     fn exchange(&self, config: &Config, request: &TokenRequest<'_>) -> Result<Tokens, Failure>;
+    /// Report safe transport detail when available without changing retry decisions.
+    fn exchange_diagnosed(
+        &self,
+        config: &Config,
+        request: &TokenRequest<'_>,
+        diagnostic: &mut Option<ExchangeDiagnostic>,
+    ) -> Result<Tokens, Failure> {
+        *diagnostic = None;
+        self.exchange(config, request)
+    }
+
     /// Read current server authority; the engine checks all returned bindings.
     fn session(&self, config: &Config, access: &str) -> Result<AccountSession, Failure>;
     /// Return the current eligible list. A missing route or invalid list is an error.
@@ -893,9 +941,15 @@ fn http_timestamp(value: &str) -> Option<i64> {
 fn decode<T: serde::de::DeserializeOwned>(
     response: reqwest::blocking::Response,
 ) -> Result<T, Failure> {
+    decode_diagnosed(response).map_err(|(failure, _)| failure)
+}
+
+fn decode_diagnosed<T: serde::de::DeserializeOwned>(
+    response: reqwest::blocking::Response,
+) -> Result<T, (Failure, ExchangeCause)> {
     let status = response.status();
     if [400, 401, 403].contains(&status.as_u16()) {
-        return Err(Failure::Rejected);
+        return Err((Failure::Rejected, ExchangeCause::HttpStatus));
     }
     if matches!(status.as_u16(), 408 | 429 | 500..=599) {
         let now = response
@@ -908,30 +962,63 @@ fn decode<T: serde::de::DeserializeOwned>(
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|header| header.to_str().ok())
             .and_then(|value| retry_after(value, now));
-        return Err(Failure::Temporary {
-            status: status.as_u16(),
-            retry_after,
-        });
+        return Err((
+            Failure::Temporary {
+                status: status.as_u16(),
+                retry_after,
+            },
+            ExchangeCause::HttpStatus,
+        ));
     }
     if status != reqwest::StatusCode::OK {
-        return Err(Failure::Offline);
+        return Err((Failure::Offline, ExchangeCause::HttpStatus));
     }
-    decode_json(response)
+    decode_json_diagnosed(response)
 }
 
 /// Decode a successful response after the caller checks its HTTP status.
 pub(super) fn decode_json<T: serde::de::DeserializeOwned>(
     response: reqwest::blocking::Response,
 ) -> Result<T, Failure> {
+    decode_json_diagnosed(response).map_err(|(failure, _)| failure)
+}
+
+fn response_read_cause(error: &std::io::Error) -> ExchangeCause {
+    if error.kind() == std::io::ErrorKind::TimedOut
+        || error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<reqwest::Error>())
+            .is_some_and(reqwest::Error::is_timeout)
+    {
+        ExchangeCause::Timeout
+    } else {
+        ExchangeCause::ResponseRead
+    }
+}
+
+fn decode_json_diagnosed<T: serde::de::DeserializeOwned>(
+    response: reqwest::blocking::Response,
+) -> Result<T, (Failure, ExchangeCause)> {
     let mut bytes = Vec::new();
     response
         .take(65_537)
         .read_to_end(&mut bytes)
-        .map_err(|_| Failure::Offline)?;
+        .map_err(|error| (Failure::Offline, response_read_cause(&error)))?;
     if bytes.len() > 65_536 {
-        return Err(Failure::InvalidResponse);
+        return Err((Failure::InvalidResponse, ExchangeCause::ResponseTooLarge));
     }
-    serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidResponse)
+    serde_json::from_slice(&bytes)
+        .map_err(|_| (Failure::InvalidResponse, ExchangeCause::ResponseDecode))
+}
+
+fn exchange_cause(timeout: bool, connect: bool) -> ExchangeCause {
+    if timeout {
+        ExchangeCause::Timeout
+    } else if connect {
+        ExchangeCause::Connect
+    } else {
+        ExchangeCause::Transport
+    }
 }
 
 /// Permit a later exchange only when connection setup failed before HTTP dispatch.
@@ -947,25 +1034,54 @@ fn exchange_failure(error: reqwest::Error) -> Failure {
 
 impl Transport for HttpTransport {
     fn exchange(&self, config: &Config, request: &TokenRequest<'_>) -> Result<Tokens, Failure> {
+        let mut diagnostic = None;
+        let result = self.exchange_diagnosed(config, request, &mut diagnostic);
+        if let Some(ExchangeDiagnostic {
+            cause: ExchangeCause::HttpStatus,
+            status: Some(status),
+        }) = diagnostic
+        {
+            tracing::debug!(status, "Cloud token exchange failed");
+        }
+        result
+    }
+
+    fn exchange_diagnosed(
+        &self,
+        config: &Config,
+        request: &TokenRequest<'_>,
+        diagnostic: &mut Option<ExchangeDiagnostic>,
+    ) -> Result<Tokens, Failure> {
+        *diagnostic = None;
+        let mut fail = |failure, cause, status| {
+            *diagnostic = Some(ExchangeDiagnostic { cause, status });
+            failure
+        };
         let response = client(&config.token)
-            .map_err(|failure| match failure {
-                Failure::Offline => Failure::OfflineBeforeSend,
-                other => other,
+            .map_err(|failure| {
+                let failure = match failure {
+                    Failure::Offline => Failure::OfflineBeforeSend,
+                    other => other,
+                };
+                fail(failure, ExchangeCause::ClientSetup, None)
             })?
             .post(config.token.clone())
             .json(request)
             .send()
-            .map_err(exchange_failure)?;
-        if response.status() != reqwest::StatusCode::OK {
-            tracing::debug!(
-                status = response.status().as_u16(),
-                "Cloud token exchange failed"
-            );
-        }
-        let tokens: Tokens = decode(response)?;
+            .map_err(|error| {
+                let cause = exchange_cause(error.is_timeout(), error.is_connect());
+                fail(exchange_failure(error), cause, None)
+            })?;
+        let status = response.status().as_u16();
+        let tokens: Tokens = decode_diagnosed(response)
+            .map_err(|(failure, cause)| fail(failure, cause, Some(status)))?;
         // Keep usable logout proof until the engine decides whether to accept it.
         if !bounded(&tokens.refresh_token, 16_384) {
-            return Err(Failure::InvalidResponse);
+            return Err(fail(
+                Failure::InvalidResponse,
+                ExchangeCause::InvalidRefreshProof,
+                Some(status),
+            ));
         }
         Ok(tokens)
     }

@@ -969,3 +969,56 @@ fn retry_after_checks_the_http_date_and_rejects_invalid_delays() {
         assert_eq!(super::retry_after(value, now), delay, "{value}");
     }
 }
+
+#[test]
+fn refresh_diagnostic_timeout_takes_priority_over_connect() {
+    for (timeout, connect, expected) in [
+        (true, true, super::ExchangeCause::Timeout),
+        (true, false, super::ExchangeCause::Timeout),
+        (false, true, super::ExchangeCause::Connect),
+        (false, false, super::ExchangeCause::Transport),
+    ] {
+        assert_eq!(super::exchange_cause(timeout, connect), expected);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn refresh_response_body_timeout_keeps_received_status_and_uncertain_delivery() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/token", listener.local_addr().unwrap());
+    let (release, wait) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut request = [0; 4096];
+        assert!(stream.read(&mut request).unwrap() > 0);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+            .unwrap();
+        wait.recv_timeout(Duration::from_secs(3)).unwrap();
+    });
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let response = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(300))
+        .build()
+        .unwrap()
+        .get(url)
+        .send()
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(
+        super::decode_diagnosed::<serde_json::Value>(response).unwrap_err(),
+        (Failure::Offline, super::ExchangeCause::Timeout)
+    );
+    release.send(()).unwrap();
+    worker.join().unwrap();
+}

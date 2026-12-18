@@ -212,6 +212,9 @@ pub fn record_interaction(_app: &tauri::AppHandle, interaction: event::Interacti
             let _ = (screen, action);
         }
         event::Interaction::OnboardingCloudUnavailable {} => {}
+        event::Interaction::SidebarReauth { step } => {
+            let _ = step;
+        }
         event::Interaction::FirstRunStepReached {
             step,
             sessions,

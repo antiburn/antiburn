@@ -580,3 +580,79 @@ fn offline_sign_out_uses_the_saved_successor_for_revocation() {
     assert!(fixture.engine.session().is_none());
     assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 2);
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn refresh_warning_contains_only_bounded_diagnostics() {
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<String>>>);
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write;
+                    write!(&mut self.0, " {}={value:?}", field.name()).unwrap();
+                }
+            }
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    let (config, worker) = super::super::http_tests::server(503, "private-response-sentinel");
+    fixture.engine.config.as_mut().unwrap().token = config.token;
+    fixture.engine.transport = Arc::new(auth::HttpTransport);
+    let captured = Capture::default();
+    tracing::subscriber::with_default(captured.clone(), || {
+        assert_eq!(
+            fixture.engine.refresh(200, || true),
+            Err(Failure::ReauthRequired)
+        );
+    });
+    worker.join().unwrap();
+    let events = captured.0.lock().unwrap();
+    let warnings: Vec<_> = events
+        .iter()
+        .filter(|event| event.contains("Cloud refresh requires sign-in"))
+        .collect();
+    assert_eq!(warnings.len(), 1);
+    let warning = warnings[0];
+    assert!(warning.contains("cause=\"http_status\""), "{warning}");
+    assert!(warning.contains("http_status=503"), "{warning}");
+    assert!(warning.contains("elapsed_ms="), "{warning}");
+    assert!(warning.contains("stage=\"token_exchange\""), "{warning}");
+    for forbidden in [
+        "private-response-sentinel",
+        "synthetic-refresh",
+        "synthetic-access",
+        "api.example",
+        "127.0.0.1",
+        "grant-synthetic",
+        "account-synthetic",
+    ] {
+        assert!(!events.iter().any(|event| event.contains(forbidden)));
+    }
+    drop(events);
+    assert!(
+        fixture.engine.state.lock().unwrap().read().unwrap().phase == state::Phase::ReauthRequired
+    );
+    fixture.engine.refresh(201, || true).unwrap();
+    assert!(fixture.engine.status == AuthStatus::ReauthRequired);
+}

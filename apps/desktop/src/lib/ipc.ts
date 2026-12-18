@@ -408,6 +408,17 @@ export async function openPrivacyPolicy(): Promise<void> {
 export type Interaction =
   | { kind: "navigationHistoryMoved"; direction: "back" | "forward" }
   | { kind: "appSearchOpened" }
+  | {
+      kind: "sidebarReauth"
+      step:
+        | "prompt_viewed"
+        | "sign_in"
+        | "cancel"
+        | "open_recovery"
+        | "success"
+        | "cancelled"
+        | "failure"
+    }
   | { kind: "appSearchResultOpened"; category: "view" | "setting" | "check" }
   | { kind: "projectFolderAction"; action: "open" | "copy"; outcome: "succeeded" | "failed" }
   | {

@@ -16,6 +16,7 @@ import { inspectPreviewFolder } from "./folderSyncPicker"
 export const cloudDevScenarios = [
   "walkthrough",
   "marketing",
+  "sidebar-sign-in",
   "auth",
   "waiting",
   "cancelled",
@@ -58,11 +59,14 @@ export function createCloudDevPort(
   let value: CloudSnapshot = {
     ...emptyCloudSnapshot,
     authEnabled: scenario !== "marketing",
-    status: signedIn
-      ? "signed_in"
-      : ["walkthrough", "auth", "marketing"].includes(scenario)
-        ? "idle"
-        : (scenario as CloudStatus),
+    status:
+      scenario === "sidebar-sign-in"
+        ? "reauth_required"
+        : signedIn
+          ? "signed_in"
+          : ["walkthrough", "auth", "marketing"].includes(scenario)
+            ? "idle"
+            : (scenario as CloudStatus),
     ...(signedIn && { identity, ...grant }),
     draft: {
       screen: completion

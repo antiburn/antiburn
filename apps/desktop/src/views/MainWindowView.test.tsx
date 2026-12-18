@@ -101,6 +101,7 @@ const activityMocks = vi.hoisted(() => {
   class FakeMainActivitySession {
     revealDetail = vi.fn()
     snapshot: {
+      cloudSignIn?: string | null
       entries: SessionListEntry[] | null
       filters: SessionFilters
       subject: SessionSubject | null
@@ -141,6 +142,12 @@ const activityMocks = vi.hoisted(() => {
       return this.subscribe(listener)
     }
     subscribeLocalEntries = vi.fn(this.subscribe)
+    beginSignIn = vi.fn()
+    cancelSignIn = vi.fn()
+    requireSignIn(required: boolean) {
+      this.snapshot = { ...this.snapshot, cloudSignIn: required ? "required" : null }
+      this.notify()
+    }
     setEntries(entries: SessionListEntry[] | null) {
       this.snapshot = { ...this.snapshot, entries }
       this.notify()
@@ -546,6 +553,25 @@ describe("MainWindowView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Range settings" }))
     expect(openSettingsWindow).toHaveBeenCalledExactlyOnceWith("sessions", "recentDays")
     expect(screen.getByRole("tabpanel", { name: "Sessions" })).toBeVisible()
+  })
+
+  it("keeps Settings navigation separate from the GitHub recovery button", async () => {
+    render(<MainWindowView />)
+    await openView("Agents")
+    const button = screen.getByRole("button", { name: "Settings" })
+    act(() => activitySession().requireSignIn(true))
+    const signIn = screen.getByRole("button", { name: "Sign in with GitHub" })
+    expect(button).toHaveAccessibleName("Settings")
+    expect(button.parentElement).toBe(signIn.parentElement)
+    fireEvent.click(button)
+    expect(openSettingsWindow).toHaveBeenCalledExactlyOnceWith()
+    fireEvent.click(signIn)
+    expect(activitySession().beginSignIn).toHaveBeenCalledOnce()
+    expect(openSettingsWindow).toHaveBeenCalledOnce()
+    act(() => activitySession().beginSignIn.mock.calls[0]![0]())
+    expect(openSettingsWindow).toHaveBeenLastCalledWith("sessions", "cloudUpload")
+    act(() => activitySession().requireSignIn(false))
+    expect(signIn).not.toBeInTheDocument()
   })
 
   it("shows a recoverable Settings error", async () => {

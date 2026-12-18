@@ -1,3 +1,4 @@
+import { SidebarSignInSession } from "./SidebarSignInSession"
 import type { SessionListEntry } from "../../components/session/SessionList"
 import { VisitAnalytics } from "./visitAnalytics"
 import {
@@ -5,7 +6,6 @@ import {
   readSessionCloudSync,
   watchSessionCloudSync,
   type CloudSnapshot,
-  type SessionCloudSyncStatus,
 } from "../../lib/cloud"
 import { activityDayAge, isWithinActivityDays } from "../../components/activity/activityWindow"
 import { toActivityEntries, toActivityEntry } from "../../lib/activityEntries"
@@ -61,6 +61,8 @@ import {
   activityEntryKey,
   analysisSurfaceState,
   cloudStatusKey,
+  cloudSyncRows,
+  cloudSyncSubject,
   hasUnlistedPatch,
   initialActivitySnapshot,
   orderedActivityEntries,
@@ -156,6 +158,15 @@ export class MainActivitySession {
   private listRunning = false
   private analytics = new VisitAnalytics()
   private cloudReceiptScope: NonNullable<CloudSnapshot["sessionReceiptScope"]> | null = null
+  private signInButtonVisible = false
+  private readonly sidebarSignIn = new SidebarSignInSession(
+    desktopCloudPort,
+    (cloudSignIn) => {
+      this.update({ cloudSignIn })
+      if (cloudSignIn === "required") this.syncSignInAnalytics()
+    },
+    (account) => this.applyReceiptScope(account),
+  )
   private cloudReceiptExpiry: ReturnType<typeof setTimeout> | null = null
   private cloudRevision = 0
   private cloudReadTask: Promise<void> | null = null
@@ -380,49 +391,21 @@ export class MainActivitySession {
         continue
       }
       const isCurrent = () => this.snapshot.active && this.cloudRevision === revision
-      const statuses = new Map<string, SessionCloudSyncStatus>()
-      for (const entry of loaded) {
-        const key = cloudStatusKey(entry)
-        const status = previous.get(key)
-        if (status) statuses.set(key, status)
-      }
-      const publish = (reading: boolean, failed = false) => {
-        const current = new Map<string, SessionCloudSyncStatus>()
-        let missing = false
-        let checkPending = false
-        for (const entry of this.snapshot.entries ?? []) {
-          if (!entry.sessionId) continue
-          const key = cloudStatusKey(entry)
-          const status = statuses.get(key)
-          if (status) {
-            current.set(key, status)
-            checkPending ||= !!status.workspaceCheckPending
-          } else {
-            missing = true
-          }
-        }
+      const { statuses, missing } = cloudSyncRows(loaded, previous)
+      const publish = (reading: boolean, failed: boolean) => {
+        const current = cloudSyncRows(this.snapshot.entries ?? [], statuses)
         this.update({
-          cloudSyncStatuses: current,
-          cloudSyncReading: reading && missing,
-          cloudSyncError: checkPending || (failed && missing),
+          cloudSyncStatuses: current.statuses,
+          cloudSyncReading: reading && current.missing,
+          cloudSyncError: current.checkPending || (failed && current.missing),
         })
       }
-      if (entries.some((entry) => !statuses.has(cloudStatusKey(entry)))) {
-        this.update({ cloudSyncReading: true })
-      }
+      if (missing) this.update({ cloudSyncReading: true })
       let failed = false
       for (let offset = 0; offset < entries.length && isCurrent(); offset += 50) {
         const page = entries.slice(offset, offset + 50)
         try {
-          const result = await readSessionCloudSync(
-            page.map((entry) => ({
-              agent: entry.agent,
-              sessionId: entry.sessionId ?? "",
-              wslDistro: entry.wslDistro ?? null,
-              remoteHostId: entry.remoteHostId ?? null,
-              ...(entry.sourceRevision ? { sourceRevision: entry.sourceRevision } : {}),
-            })),
-          )
+          const result = await readSessionCloudSync(page.map(cloudSyncSubject))
           if (!isCurrent()) break
           if (result === null) {
             this.applyCloudAccount(null)
@@ -442,6 +425,21 @@ export class MainActivitySession {
     this.cloudReadQueued = null
   }
 
+  setSignInButtonVisible = (visible: boolean) => {
+    this.signInButtonVisible = visible
+    this.syncSignInAnalytics()
+  }
+
+  private syncSignInAnalytics() {
+    this.sidebarSignIn.setAnalytics(
+      this.initialized && this.snapshot.settings.analyticsEnabled ? noteInteraction : undefined,
+      this.visible && this.signInButtonVisible,
+    )
+  }
+
+  beginSignIn = (recover: () => void) => this.sidebarSignIn.beginSignIn(recover)
+  cancelSignIn = () => this.sidebarSignIn.cancelSignIn()
+
   private applyCloudAccount(account: CloudSnapshot | null): void {
     if (account) {
       const policy = this.analytics.apply(account, this.snapshot.settings.analyticsEnabled)
@@ -450,7 +448,12 @@ export class MainActivitySession {
         this.concealDetail()
       }
       if (policy.changed) this.update({})
+      this.sidebarSignIn.receive(account)
     }
+    this.applyReceiptScope(account)
+  }
+
+  private applyReceiptScope(account: CloudSnapshot | null): void {
     const scope = account?.sessionReceiptScope
     const next = scope && scope.expiresAt * 1000 > Date.now() ? scope : null
     const previous = this.cloudReceiptScope
@@ -860,6 +863,7 @@ export class MainActivitySession {
           }
         : {}),
     })
+    if (next.analyticsEnabled !== previous.analyticsEnabled) this.syncSignInAnalytics()
     if (filterChanged && !this.restoringNavigation) this.onNavigation?.("automatic")
     if (scopeChanged) {
       if (this.listRunning) this.updateListInterests()
@@ -869,6 +873,7 @@ export class MainActivitySession {
   }
 
   private syncActive(): void {
+    this.syncSignInAnalytics()
     const listActive =
       this.initialized &&
       this.visible &&
@@ -957,6 +962,8 @@ export class MainActivitySession {
     this.cancelAllocationRead()
     this.generation += 1
     this.analytics = new VisitAnalytics()
+    this.signInButtonVisible = false
+    this.sidebarSignIn.dispose()
     this.applyCloudAccount(null)
     this.workVersion += 1
     this.listWorkVersion += 1
@@ -970,7 +977,7 @@ export class MainActivitySession {
     liveSessions.clearInterest(this)
     if (this.timer) clearInterval(this.timer)
     this.timer = null
-    this.update({ active: false, refreshing: false })
+    this.update({ active: false, refreshing: false, cloudSignIn: null })
   }
 
   refreshList = (): void => {

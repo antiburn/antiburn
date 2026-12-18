@@ -261,3 +261,65 @@ fn cloud_capabilities_reject_changed_authority_before_dispatch() {
     assert!(engine.session().is_some());
     assert!(engine.state.lock().unwrap().read().unwrap().phase == Phase::Active);
 }
+
+#[test]
+fn receipt_lookup_detects_required_sign_in_before_dispatch_without_a_later_refresh() {
+    let directory = tempfile::tempdir().unwrap();
+    let origin = "http://127.0.0.1:1";
+    let engine = connected(directory.path(), origin);
+    engine
+        .state
+        .lock()
+        .unwrap()
+        .replace(Phase::ReauthRequired)
+        .unwrap();
+    let generation = engine.generation;
+    let engine = Mutex::new(engine);
+    let mut worker = SharedEngine::new(&engine, generation).with_background_auth_notifications();
+    let before = engine.lock().unwrap().status;
+
+    assert!(matches!(
+        worker.send_capture_request(
+            ACCOUNT,
+            (PERSONAL, None),
+            origin,
+            (&|| true, &|| true),
+            upload::ApiRequest::LookupCapabilities(origin),
+        ),
+        Err(TransportError::Unauthorized)
+    ));
+    let engine = engine.lock().unwrap();
+    assert!(engine.status == AuthStatus::ReauthRequired);
+    assert!(background_auth_transition(before, engine.status));
+    assert!(!engine.needs_refresh());
+}
+
+#[test]
+fn background_auth_notifies_required_sign_in_and_recovered_access_once() {
+    for (before, after, expected) in [
+        (AuthStatus::SignedIn, AuthStatus::ReauthRequired, true),
+        (AuthStatus::Offline, AuthStatus::ReauthRequired, true),
+        (AuthStatus::ReauthRequired, AuthStatus::SignedIn, true),
+        (AuthStatus::ReauthRequired, AuthStatus::SignedOut, true),
+        (
+            AuthStatus::ReauthRequired,
+            AuthStatus::ReauthRequired,
+            false,
+        ),
+        (AuthStatus::SignedIn, AuthStatus::Offline, false),
+        (AuthStatus::SignedIn, AuthStatus::SignedOut, true),
+        (AuthStatus::SignedIn, AuthStatus::CredentialFailed, true),
+        (AuthStatus::SignedOut, AuthStatus::SignedOut, false),
+        (
+            AuthStatus::CredentialFailed,
+            AuthStatus::CredentialFailed,
+            false,
+        ),
+        (AuthStatus::Offline, AuthStatus::SignedIn, true),
+        (AuthStatus::CredentialFailed, AuthStatus::SignedIn, true),
+        (AuthStatus::SignedIn, AuthStatus::SignedIn, false),
+        (AuthStatus::Offline, AuthStatus::Offline, false),
+    ] {
+        assert_eq!(background_auth_transition(before, after), expected);
+    }
+}
