@@ -11,7 +11,6 @@ import {
   type FolderSyncSettingsControls,
 } from "../../onboarding/CloudFolderSyncHost"
 import {
-  cloudAnalyticsNotice,
   cloudGithubSignInLabel,
   cloudOfflineTitle,
   cloudStatusMessage,
@@ -220,9 +219,6 @@ export function CloudAccount({
                         ? "Not signed in"
                         : "Sign-in is unavailable"}
           </p>
-          {showSignIn && (
-            <p className="type-footnote text-label-secondary">{cloudAnalyticsNotice}</p>
-          )}
           {workspaces?.workspaceCount != null && (
             <p className="type-footnote text-label-secondary" aria-live="polite">
               {new Intl.NumberFormat().format(workspaces.workspaceCount)}{" "}

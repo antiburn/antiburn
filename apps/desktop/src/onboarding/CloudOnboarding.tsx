@@ -16,7 +16,6 @@ import { noteCloudAction } from "../lib/onboardingAnalytics"
 import { CloudAccountCheckButton } from "./CloudAccountCheckButton"
 import {
   CloudSession,
-  cloudAnalyticsNotice,
   cloudGithubSignInLabel,
   cloudOfflineTitle,
   cloudStatusMessage,
@@ -68,9 +67,6 @@ function CloudHandoff({
               ? "Sign in with GitHub and approve this device in your browser. Signing in does not start session uploads."
               : "You can use Antiburn locally without uploading sessions."}
         </p>
-        {authEnabled && !offlineTitle && (
-          <p className="type-onboarding-body text-onboarding-muted">{cloudAnalyticsNotice}</p>
-        )}
         {children}
       </div>
     </section>
