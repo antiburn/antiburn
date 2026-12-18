@@ -93,6 +93,89 @@ async function chooseWorkspace(folder: string, workspace: string) {
   fireEvent.click(option)
 }
 
+it("offers a single picker before and after a manual pick without suggesting a path", async () => {
+  const actions = callbacks({
+    pickFolder: vi.fn(() => ({ kind: "picked" as const, folderId: "new" })),
+  })
+  render(<CloudFolderSyncStep inputs={{ ...inputs, suggestionIds: [] }} actions={actions} />)
+  const add = screen.getByRole("button", { name: "Add folder" })
+  expect(add).toHaveAccessibleDescription(
+    "Have a project you want to sync? Choose the folder where you keep it.",
+  )
+  expect(screen.queryByRole("heading", { name: "Suggested" })).not.toBeInTheDocument()
+  expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
+  fireEvent.click(within(add).getByText("Add folder"))
+  expect(
+    await screen.findByRole("button", { name: "Workspace for New project, Personal" }),
+  ).toBeVisible()
+  expect(actions.pickFolder).toHaveBeenCalledOnce()
+  expect(screen.getByRole("button", { name: "Add folder" })).toBe(add)
+  expect(add).toHaveAccessibleDescription(
+    "Have another project to sync? Choose the folder where you keep it.",
+  )
+  expect(screen.queryByRole("heading", { name: "Suggested" })).not.toBeInTheDocument()
+  expect(screen.getByRole("button", { name: "Start syncing" })).toBeEnabled()
+  expect(actions.startSync).not.toHaveBeenCalled()
+})
+
+it("keeps focus on Add folder when late suggestions move the action between the card and header", () => {
+  const actions = callbacks()
+  const seed = { roots: [{ folderId: "new", workspaceId: "personal" }] }
+  const editor = (catalog: FolderSyncInputs) => (
+    <CloudFolderSyncStep inputs={catalog} seed={seed} actions={actions} />
+  )
+  const empty = { ...inputs, suggestionIds: [] }
+  const view = render(editor(empty))
+  const add = () => screen.getByRole("button", { name: "Add folder" })
+  expect(add()).toHaveAccessibleDescription(/Have another project/)
+  add().focus()
+  view.rerender(editor(inputs))
+  expect(add()).not.toHaveAccessibleDescription()
+  expect(add()).toHaveFocus()
+  expect(screen.getByRole("heading", { name: "Suggested" })).toBeVisible()
+  expect(actions.pickFolder).not.toHaveBeenCalled()
+})
+
+it("replaces the final suggestion with a prompt for another folder", async () => {
+  render(<CloudFolderSyncStep inputs={inputs} actions={callbacks()} />)
+  const add = screen.getByRole("button", { name: "Add folder" })
+  expect(add).toHaveAccessibleDescription(
+    "Have a project you want to sync? Add your own folder or use a suggestion below.",
+  )
+  const suggestion = screen.getByRole("button", { name: "Add Studio" })
+  suggestion.focus()
+  fireEvent.click(suggestion)
+  expect(screen.queryByRole("heading", { name: "Suggested" })).not.toBeInTheDocument()
+  expect(add).toHaveAccessibleDescription(/Have another project to sync/)
+  await waitFor(() => expect(add).toHaveFocus())
+})
+
+it("returns picker errors to the header if a suggestion arrives during a pick", async () => {
+  let reject!: (reason: Error) => void
+  const actions = callbacks({
+    pickFolder: () =>
+      new Promise((_, fail) => {
+        reject = fail
+      }),
+  })
+  const seed = { roots: [{ folderId: "new", workspaceId: "personal" }] }
+  const view = render(
+    <CloudFolderSyncStep
+      inputs={{ ...inputs, suggestionIds: [] }}
+      seed={seed}
+      actions={actions}
+    />,
+  )
+  const card = screen.getByRole("button", { name: "Add folder" })
+  fireEvent.click(card)
+  view.rerender(<CloudFolderSyncStep inputs={inputs} seed={seed} actions={actions} />)
+  await act(async () => reject(new Error("Picker unavailable")))
+  const add = screen.getByRole("button", { name: "Add folder" })
+  expect(add).not.toBe(card)
+  expect(add).toHaveAccessibleDescription(/Could not choose a folder/)
+  expect(add).toHaveFocus()
+})
+
 it("uses distinct subtree and exact totals as the parent expands", () => {
   const folders = inputs.folders.map((folder) => {
     if (folder.id === "studio")
@@ -472,7 +555,7 @@ it("returns picker cancellation to its opener and ignores a late result after un
       }),
   })
   const view = render(<CloudFolderSyncStep inputs={inputs} actions={actions} />)
-  const opener = screen.getByRole("button", { name: "Add a folder" })
+  const opener = screen.getByRole("button", { name: "Add folder" })
   fireEvent.click(opener)
   await act(async () => resolve({ kind: "cancelled" }))
   expect(opener).toHaveFocus()
@@ -1212,7 +1295,7 @@ it("shows action failures next to their retry controls and clears them on retry"
   })
   render(<CloudFolderSyncStep inputs={inputs} actions={actions} />)
 
-  const add = screen.getByRole("button", { name: "Add a folder" })
+  const add = screen.getByRole("button", { name: "Add folder" })
   fireEvent.click(add)
   expect(await screen.findByRole("alert")).toHaveTextContent(/could not choose a folder/i)
   expect(add).toHaveAccessibleDescription(/could not choose a folder/i)
@@ -1430,7 +1513,7 @@ it("shows picker, access, and Start errors by their retry controls", async () =>
   })
   render(<CloudFolderSyncStep inputs={inputs} actions={actions} />)
 
-  const add = screen.getByRole("button", { name: "Add a folder" })
+  const add = screen.getByRole("button", { name: "Add folder" })
   fireEvent.click(add)
   expect(await screen.findByRole("alert")).toHaveTextContent(/could not choose a folder/i)
   expect(add).toHaveAccessibleDescription(/could not choose a folder/i)

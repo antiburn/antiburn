@@ -161,6 +161,7 @@ it("shows the empty folder editor while Settings waits for the first snapshot", 
   expect(screen.getByRole("button", { name: "Add folder" })).toBe(add)
   expect(add).toBeEnabled()
   await waitFor(() => expect(add).toHaveFocus())
+  expect(screen.queryByText("Have a project you want to sync?")).not.toBeInTheDocument()
   expect(folderSync.pick).not.toHaveBeenCalled()
 
   fireEvent.click(await screen.findByRole("button", { name: "Choose a folder" }))
@@ -183,15 +184,17 @@ it("loads saved onboarding folders into the empty editor and keeps later edits",
     <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
   )
   const add = await screen.findByRole("button", { name: "Add folder" })
-  expect(screen.getByText("No folders added yet")).toBeVisible()
+  expect(screen.getByText("Have a project you want to sync?")).toBeVisible()
   expect(screen.queryByText("Checking folders to sync…")).not.toBeInTheDocument()
   expect(screen.getByRole("button", { name: "Back" })).toBeEnabled()
   expect(screen.queryByRole("button", { name: "Continue locally" })).not.toBeInTheDocument()
   const start = screen.getByRole("button", { name: "Start syncing" })
   expect(start).toBeDisabled()
+  expect(screen.queryByText("Have another project to sync?")).not.toBeInTheDocument()
 
   await act(async () => deliver({ ...initial, inputs, saved }))
   expect(screen.getByRole("button", { name: "Add folder" })).toBe(add)
+  expect(screen.getByText("Have another project to sync?")).toBeVisible()
   const workspace = screen.getByRole("button", { name: "Workspace for Empty folder, Personal" })
   fireEvent.keyDown(workspace, { key: "ArrowDown" })
   fireEvent.click(await screen.findByRole("menuitemradio", { name: "Team" }))
@@ -323,6 +326,24 @@ it.each(["succeeds", "fails"])(
   },
 )
 
+it("keeps Add folder in its card while the catalog refreshes without suggestions", async () => {
+  const { port, publish } = fixture()
+  render(
+    <CloudOnboarding port={port} analytics={false} onBack={vi.fn()} onComplete={vi.fn()} />,
+  )
+  fireEvent.click(await screen.findByRole("button", { name: "Add folder" }))
+  await screen.findByText("Have another project to sync?")
+  const card = screen.getByRole("button", { name: "Add folder" })
+  card.focus()
+
+  for (const catalogPending of [true, false]) {
+    await act(async () => publish({ catalogPending }))
+    expect(screen.getByRole("button", { name: "Add folder" })).toBe(card)
+    expect(card).toHaveAccessibleDescription(/Have another project to sync/)
+    expect(card).toHaveFocus()
+  }
+})
+
 it("loads the final catalog page when its change event was missed", async () => {
   const { port, folderSync } = fixture()
   const initial = await folderSync.read(binding)
@@ -341,10 +362,12 @@ it("loads the final catalog page when its change event was missed", async () => 
     )
     await act(async () => {})
     expect(folderSync.read).toHaveBeenCalledOnce()
+    expect(screen.getByText("Choose the folder where you keep it.")).toBeVisible()
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000)
     })
     expect(screen.getByRole("button", { name: "Add Empty folder" })).toBeVisible()
+    expect(screen.getByText("Add your own folder or use a suggestion below.")).toBeVisible()
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2000)
     })
