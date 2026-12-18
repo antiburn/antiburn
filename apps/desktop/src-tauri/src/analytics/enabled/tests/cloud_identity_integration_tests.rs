@@ -13,7 +13,8 @@ fn locked_vault_defers_disabled_startup_cleanup_until_the_account_is_known() {
         store.analytics_user_id().unwrap().as_deref(),
         Some("restored")
     );
-    assert!(cloud_identity_needs_recovery());
+    assert!(IDENTITY_UNCERTAIN.load(Ordering::Acquire));
+    assert!(!retirement_pending());
     assert!(
         account_bound(&store),
         "a paused account still requires analytics"
@@ -25,6 +26,29 @@ fn locked_vault_defers_disabled_startup_cleanup_until_the_account_is_known() {
     assert!(signed_out.analytics_identity().unwrap().is_none());
     assert_eq!(signed_out.analytics_event_count().unwrap(), 0);
     IDENTITY_UNCERTAIN.store(false, Ordering::Release);
+}
+
+#[test]
+fn unreadable_binding_locks_settings_and_failed_retirement_retries_without_a_grant() {
+    let _lock = SUPPRESSION_TEST_LOCK.lock().unwrap();
+    let _transition = lock_settings_transition();
+    let (store, _directory) = opt_out_transition_store();
+    apply_resolution(&store, Some("alice"), true, false).unwrap();
+    store
+        .lock()
+        .execute_batch("ALTER TABLE analytics_identity RENAME TO unavailable")
+        .unwrap();
+    assert!(account_bound(&store));
+    assert!(apply_resolution(&store, None, false, false).is_err());
+    assert!(retirement_pending());
+    store
+        .lock()
+        .execute_batch("ALTER TABLE unavailable RENAME TO analytics_identity")
+        .unwrap();
+    apply_resolution(&store, None, false, false).unwrap();
+    assert!(!account_bound(&store));
+    assert!(!retirement_pending());
+    assert!(!IDENTITY_UNCERTAIN.load(Ordering::Acquire));
 }
 
 #[test]

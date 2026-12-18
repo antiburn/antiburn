@@ -1813,9 +1813,15 @@ mod enabled {
         IDENTITY_UNCERTAIN.store(true, Ordering::Release);
     }
 
+    // A failed local retirement is distinct from an unreadable grant. Only
+    // the former authorizes retrying a logout without another vault read.
     #[cfg(feature = "cloud")]
-    pub(crate) fn cloud_identity_needs_recovery() -> bool {
-        IDENTITY_UNCERTAIN.load(Ordering::Acquire)
+    static RETIREMENT_PENDING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(feature = "cloud")]
+    pub(crate) fn retirement_pending() -> bool {
+        RETIREMENT_PENDING.load(Ordering::Acquire)
     }
 
     /// Settings follows the durable binding even while a locked vault pauses capture.
@@ -1829,7 +1835,8 @@ mod enabled {
 
     #[cfg(feature = "cloud")]
     fn account_bound(store: &Store) -> bool {
-        store.analytics_user_id().ok().flatten().is_some()
+        // Never offer a preference change unless the store confirms no binding.
+        !matches!(store.analytics_user_id(), Ok(None))
     }
 
     /// Called by the serialized Cloud controller. Never wait for HTTP here:
@@ -1843,9 +1850,8 @@ mod enabled {
             return;
         }
         let _lifecycle = lock_settings_transition();
-        let result =
-            reconcile_after_resolution(&store, user_id, interactive, environment_disabled());
-        let recovering = IDENTITY_UNCERTAIN.swap(result.is_err(), Ordering::AcqRel);
+        let recovering = IDENTITY_UNCERTAIN.load(Ordering::Acquire);
+        let result = apply_resolution(&store, user_id, interactive, environment_disabled());
         match result {
             Ok(changed) if changed || recovering => {
                 resources::settings_changed(app);
@@ -1856,6 +1862,19 @@ mod enabled {
             Ok(_) => {}
             Err(_) => ::tracing::warn!(event = "analytics_binding_failed"),
         }
+    }
+
+    #[cfg(feature = "cloud")]
+    fn apply_resolution(
+        store: &Store,
+        user_id: Option<&str>,
+        interactive: bool,
+        disabled: bool,
+    ) -> anyhow::Result<bool> {
+        let result = reconcile_after_resolution(store, user_id, interactive, disabled);
+        RETIREMENT_PENDING.store(user_id.is_none() && result.is_err(), Ordering::Release);
+        IDENTITY_UNCERTAIN.store(result.is_err(), Ordering::Release);
+        result
     }
 
     /// Finish any cleanup deferred by a locked vault only after confirming

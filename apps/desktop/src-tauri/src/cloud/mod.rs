@@ -538,12 +538,11 @@ async fn recover_account(app: tauri::AppHandle) {
                 }
                 // A failed local retirement must not leave Settings locked until restart.
                 #[cfg(feature = "analytics")]
-                if engine.status == AuthStatus::SignedOut
-                    && crate::analytics::cloud_identity_needs_recovery()
+                if crate::analytics::retirement_pending()
                     && engine.generation == controller.account_generation.load(Ordering::Acquire)
                 {
                     crate::analytics::cloud_identity(&app, None, false);
-                    if !crate::analytics::cloud_identity_needs_recovery() {
+                    if !crate::analytics::retirement_pending() {
                         emit_snapshot(&app, snapshot(&app, &engine));
                     }
                 }

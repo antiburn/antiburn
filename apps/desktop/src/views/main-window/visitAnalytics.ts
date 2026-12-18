@@ -27,6 +27,9 @@ export class VisitAnalytics {
     const required = account.analyticsRequired === true
     const changed = required !== this.required
     this.required = required
-    return { changed, reset: retired || enabled !== this.enabled(preference) }
+    // Offline restoration can require analytics without exposing an identity.
+    const bindingEnded = changed && !required
+    if (bindingEnded) this.identityId = null
+    return { changed, reset: bindingEnded || retired || enabled !== this.enabled(preference) }
   }
 }

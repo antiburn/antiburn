@@ -1560,6 +1560,24 @@ describe("MainActivitySession", () => {
     expect(views()[2].visit).not.toBe(views()[1].visit)
   })
 
+  it("ends an offline account visit on logout without a visible identity", async () => {
+    mocks.watchCloudAccount.mockImplementation(async (handler) => {
+      mocks.events.set("cloudAccount", handler)
+    })
+    const { session } = start()
+    await ready(session)
+    const account = mocks.events.get("cloudAccount")!
+    account({ status: "offline", identity: null, analyticsRequired: true })
+    commitDetail(session)
+    account({ status: "signed_out", identity: null, analyticsRequired: false })
+    commitDetail(session)
+    const views = mocks.noteInteraction.mock.calls
+      .map(([event]) => event)
+      .filter(({ kind }) => kind === "sessionDetailViewed")
+    expect(views).toHaveLength(2)
+    expect(views[1].visit).not.toBe(views[0].visit)
+  })
+
   it("retires the visible visit and any pending visit ID across consent changes", async () => {
     const { session } = start()
     await ready(session)
