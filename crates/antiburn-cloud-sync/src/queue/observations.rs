@@ -39,6 +39,9 @@ pub struct SourceObservation {
     pub source_id: String,
     pub locator: SourceLocator,
     pub source_version: String,
+    /// Set only by `Queue::verify_accepted_activity`. This read has no measured
+    /// version and cannot supply a delivery, even after a policy change.
+    pub verified_no_work: bool,
     /// Digest of an exact provider title or clear. An unavailable read supplies
     /// `None` and does not replace the last verified title state.
     pub title_fingerprint: Option<String>,
@@ -78,6 +81,8 @@ struct SavedObservation {
     source_id: String,
     locator: SourceLocator,
     source_version: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    verified_no_work: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     title: Option<TitleSelection>,
     evidence: SourceEvidence,
@@ -346,6 +351,95 @@ impl Queue {
             Ok(activity)
         })
         .await
+    }
+
+    /// Skip export measurement only when the last complete observation and all
+    /// current receipts cover this OpenCode activity. Routing checks again.
+    pub async fn verify_accepted_activity(
+        &self,
+        policy: &PolicySnapshot,
+        observation: &mut SourceObservation,
+    ) -> Result<()> {
+        self.verify_accepted_activity_if(policy, observation, |_, _, _, _| Ok(true))
+            .await
+    }
+
+    /// Check each accepted version against the host's local index in the same
+    /// snapshot as its receipt. Return false from `bound` to require measurement.
+    pub async fn verify_accepted_activity_if(
+        &self,
+        policy: &PolicySnapshot,
+        observation: &mut SourceObservation,
+        bound: impl Fn(&Transaction<'_>, &PolicyOwner, &str, &str) -> rusqlite::Result<bool>
+        + Send
+        + 'static,
+    ) -> Result<()> {
+        observation.verified_no_work = false;
+        if observation.locator.format != CaptureSourceKind::OpenCodeSqliteV2
+            || observation.title_fingerprint.is_some()
+            || !observation.source_version.is_empty()
+        {
+            return Ok(());
+        }
+        let Routing::Matched(destinations) = resolve(policy, &observation.evidence) else {
+            return Ok(());
+        };
+        let Some(workspace) = destinations.keys().next() else {
+            return Ok(());
+        };
+        let owner = workspace.owner.clone();
+        if !observation
+            .fence
+            .matches(&observation_key(&owner, &observation.source_id)?)
+        {
+            return Err(PolicyError::InvalidActivity);
+        }
+        let revision = policy.revision;
+        let current = observation.clone();
+        observation.verified_no_work = self
+            .read(move |tx| -> Result<bool> {
+                if Queue::paused_in(tx, &owner)? || PolicyStore::revision(tx, &owner)? != revision {
+                    return Ok(false);
+                }
+                let owner_key = serde_json::to_string(&owner)?;
+                let previous: Option<Vec<u8>> = tx
+                    .query_row(
+                        "SELECT observation FROM sync_source_observations
+                         WHERE owner = ?1 AND source_id = ?2 AND gap IS NULL
+                           AND length(observation) <= ?3",
+                        params![owner_key, current.source_id, MAX_DELIVERY_BYTES],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(previous) = previous else {
+                    return Ok(false);
+                };
+                let mut read: SavedObservation = serde_json::from_slice(&previous)?;
+                read.evidence.read_at_ms = current.evidence.read_at_ms;
+                if read.policy_revision != Some(revision)
+                    || read.source_id != current.source_id
+                    || serde_json::to_vec(&read.locator)? != serde_json::to_vec(&current.locator)?
+                    || read.evidence != current.evidence
+                    || read.capture_folders != current.capture_folders
+                    || read.folder_proofs != current.folder_proofs
+                    || read.recorded_cwds != current.recorded_cwds
+                    || read.title.is_some()
+                    || (!read.verified_no_work && read.source_version.is_empty())
+                {
+                    return Ok(false);
+                }
+                for workspace in destinations.keys() {
+                    let Some(version) = accepted_activity_version(tx, workspace, &read)? else {
+                        return Ok(false);
+                    };
+                    if !bound(tx, &workspace.owner, &read.source_id, &version)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })
+            .await?;
+        Ok(())
     }
 
     /// Retry SQLite lock contention. If release still fails, leave the fence
@@ -972,6 +1066,7 @@ fn make_observation(
         source_id,
         locator,
         source_version,
+        verified_no_work,
         title_fingerprint,
         mut evidence,
         capture_folders,
@@ -986,6 +1081,7 @@ fn make_observation(
         || evidence.read_at_ms <= 0
         || evidence.read_at_ms > now_ms()
         || source_version.len() > 512
+        || (verified_no_work && !source_version.is_empty())
         || title_fingerprint.as_ref().is_some_and(|fingerprint| {
             !valid_fingerprint(fingerprint)
                 || !antiburn_cloud_capture::title::supports(locator.format)
@@ -1013,6 +1109,7 @@ fn make_observation(
         source_id,
         locator,
         source_version,
+        verified_no_work,
         title,
         evidence,
         capture_folders,
@@ -1059,6 +1156,71 @@ fn record_activity(
     Ok(None)
 }
 
+/// The plain provider key is sufficient only for readers without title
+/// revisions and receipts that already include the current checkout scan.
+fn accepted_activity_version(
+    tx: &Transaction<'_>,
+    workspace: &Workspace,
+    read: &SavedObservation,
+) -> Result<Option<String>> {
+    let Some(activity) = &read.evidence.activity else {
+        return Ok(None);
+    };
+    if read.locator.format != CaptureSourceKind::OpenCodeSqliteV2
+        || antiburn_cloud_capture::title::supports(read.locator.format)
+        || read.title.is_some()
+    {
+        return Ok(None);
+    }
+    let receipt: Option<(String, Vec<u8>, Option<String>)> = tx
+        .query_row(
+            "SELECT d.capture_id, d.receipt,
+                    json_extract(CAST(d.selection AS TEXT), '$.source_version')
+               FROM sync_deliveries d
+               JOIN sync_delivery_policy p USING (capture_id)
+              WHERE d.issuer = ?1 AND d.resource = ?2 AND d.account_id = ?3
+                AND d.destination_id = ?4 AND d.source_id = ?5 AND d.activity_key = ?6
+                AND d.activity_at_ms = ?7 AND d.state = 'accepted'
+                AND json_extract(CAST(p.evidence AS TEXT), '$.checkout_scan_version') = ?8
+                AND json_extract(CAST(d.selection AS TEXT), '$.membership_generation') IS ?9
+                AND json_extract(CAST(d.selection AS TEXT), '$.locator') = ?10
+                AND d.receipt IS NOT NULL",
+            params![
+                workspace.owner.issuer,
+                workspace.owner.resource,
+                workspace.owner.account_id,
+                workspace.id,
+                read.source_id,
+                activity.id,
+                activity.unix_millis,
+                super::CHECKOUT_SCAN_VERSION,
+                workspace.membership_generation,
+                serde_json::to_string(&read.locator)?,
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((capture_id, bytes, Some(version))) = receipt else {
+        return Ok(None);
+    };
+    let Ok(receipt) = serde_json::from_slice::<super::VerifiedReceipt>(&bytes) else {
+        return Ok(None);
+    };
+    let identity = &receipt.status.identity;
+    let accepted = receipt.status.integrity_accepted
+        && receipt.required_bytes == receipt.confirmed_bytes
+        && identity.capture_id == capture_id
+        && identity.account_id == workspace.owner.account_id
+        && identity.destination_id == workspace.id
+        && identity.source_id == read.source_id
+        && receipt.fingerprint.account_id == identity.account_id
+        && receipt.fingerprint.destination_id == identity.destination_id
+        && receipt.fingerprint.source_id == identity.source_id
+        && valid_fingerprint(&receipt.fingerprint.source_fingerprint)
+        && !version.is_empty();
+    Ok(accepted.then_some(version))
+}
+
 fn route_observation(
     tx: &Transaction<'_>,
     owner: &str,
@@ -1069,7 +1231,9 @@ fn route_observation(
 ) -> Result<RoutingTurn> {
     let (new_deliveries, gap) = match resolve(policy, &read.evidence) {
         Routing::Matched(destinations)
-            if !destinations.is_empty() && read.source_version.is_empty() =>
+            if !destinations.is_empty()
+                && read.source_version.is_empty()
+                && !(read.verified_no_work && read.policy_revision == Some(policy.revision)) =>
         {
             (0, Some(CoverageGap::IncompleteEvidence))
         }
@@ -1156,6 +1320,13 @@ fn route_observation(
                 if !destination_ids.insert(workspace.id.clone()) {
                     invalid = true;
                     break;
+                }
+                if read.verified_no_work {
+                    if accepted_activity_version(tx, &workspace, read)?.is_none() {
+                        invalid = true;
+                        break;
+                    }
+                    continue;
                 }
                 match prepare_delivery(tx, policy, read, workspace, ids, route) {
                     Ok(Some(selection)) if index < end => prepared.push(selection),
