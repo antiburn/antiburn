@@ -209,6 +209,7 @@ fi`,
     `import os from "node:os";
 import fs from "node:fs";
 import childProcess from "node:child_process";
+import {PassThrough} from "node:stream";
 import {syncBuiltinESMExports} from "node:module";
 import {basename, dirname, join} from "node:path";
 os.type = () => process.env.TEST_OS;
@@ -254,12 +255,19 @@ if (interruptDirectory) {
   };
 }
 const env = process.env;
-if (env.TEST_SECOND_CONFIRMATION) {
+if (env.TEST_SECOND_CONFIRMATION && process.stdin.isTTY) {
+  // Linux script can send EOF before the second prompt. Keep the test input open.
+  const terminal = process.stdin;
+  const input = new PassThrough();
+  input.isTTY = terminal.isTTY;
+  terminal.pipe(input, { end: false });
+  input.once("close", () => terminal.destroy());
+  Object.defineProperty(process, "stdin", { value: input });
   const write = process.stdout.write.bind(process.stdout);
   process.stdout.write = (message, ...args) => {
     const written = write(message, ...args);
     if (message === 'Type "reset com.github.wez.wezterm" to continue: ')
-      queueMicrotask(() => process.stdin.emit("data", Buffer.from(env.TEST_SECOND_CONFIRMATION + "\\n")));
+      queueMicrotask(() => input.end(env.TEST_SECOND_CONFIRMATION + "\\n"));
     return written;
   };
 }
