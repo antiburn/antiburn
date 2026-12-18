@@ -132,7 +132,7 @@ export function PrivacyPane({
           skill bodies. Selected tool results can still contain file text. Product analytics
           never includes that content.{" "}
           {analyticsSupported
-            ? "You can turn off product analytics when signed out. While signed in, Antiburn requires analytics and links them to your Cloud account."
+            ? "You can turn off product analytics when signed out."
             : "This build sends no analytics at all."}{" "}
           Each promise opens into the specifics a reader could reasonably want to check.
         </p>
@@ -212,7 +212,7 @@ export function PrivacyPane({
             {required && !policyUnknown ? (
               <SettingsRow
                 searchId="analytics"
-                description={`Antiburn sends analytics linked to your Cloud account${operator ? ` to ${operator}` : ""}. While signed in, you can’t turn off analytics or use ANTIBURN_ANALYTICS_ENABLED=false to stop it.`}
+                description="While you’re signed in to Antiburn Cloud, we use analytics to support your account."
                 trailing={
                   <StatusText tone="secondary">On · Required by your Cloud account</StatusText>
                 }
@@ -254,14 +254,6 @@ export function PrivacyPane({
               </SettingsToggleRow>
             )}
           </Card>
-          <p className="type-body px-1 text-pretty text-label-secondary">
-            Signing in links this installation to your Cloud user ID, including events collected
-            before sign-in. On upgraded installations, that history can span multiple accounts.
-            Antiburn also sends available profile details, even for accounts connected before an
-            upgrade. After you sign out, your saved preference and launch setting apply again.
-            Antiburn can still send pending linked events and account links with their original
-            IDs, but without profile details, even when analytics is off.
-          </p>
           {/* The analytics terms sit below the card rather than inside it, which
             is the same shape the Privacy group above uses. A `Disclosure`
             owns its own hairline and its own 4px inset; nesting the group in
@@ -366,12 +358,15 @@ export function PrivacyPane({
                   one question, and answering it two accordions apart made them
                   open both to find out. */}
               <p className="mt-2">
-                Only a separate account link can include your display name, email address (even
-                if unverified), email verification status and time, GitHub username, account
-                time zone and prior Desktop approval status. Antiburn sends these details when
-                it verifies your sign-in, restores your account or verifies a change. It adds
-                them only when sending the link for the current sign-in. It never saves them in
-                the analytics queue or adds them to usage events.
+                Signing in links your account to this installation’s analytics, including
+                earlier events. On upgraded installations, these may span multiple accounts.
+                Antiburn sends your profile separately{operator ? ` to ${operator}` : ""}: your
+                display name, email (even if unverified), verification status and time, GitHub
+                username, time zone and prior Desktop approval.
+              </p>
+              <p className="mt-2">
+                After sign-out, your settings apply again. Antiburn can still send pending
+                account links and events, but without profile details.
               </p>
               <p className="mt-2">
                 Analytics never includes your session content, transcripts, prompts, titles,
