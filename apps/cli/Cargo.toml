@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 antiburn-checks-store = { path = "../../crates/antiburn-checks-store" }
 antiburn-local = { path = "../../crates/antiburn-local" }
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 clap = { version = "4.5", features = ["derive", "wrap_help"] }
 terminal_size = "0.4"
 textwrap = { version = "0.16", default-features = false, features = ["unicode-width"] }
@@ -36,7 +36,7 @@ uuid = { version = "1", features = ["serde"], optional = true }
 cloud = ["dep:base64", "dep:reqwest", "dep:shlex", "dep:time", "dep:uuid", "dep:windows-sys", "tokio/net", "tokio/time"]
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", optional = true, features = [
+windows-sys = { version = "0.101", optional = true, features = [
   "Win32_Foundation",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
