@@ -8,7 +8,9 @@ use crate::store::{
     selected_source::{OpenCodeDatabaseBinding, opencode_v2_source_label},
 };
 use antiburn_cloud_capture::{Candidate, SourceLocator};
-use antiburn_cloud_sync::policy::{PolicyOwner, route_path_is_under, route_paths_equal};
+use antiburn_cloud_sync::policy::{
+    PolicyOwner, PolicyStore, route_path_is_under, route_paths_equal,
+};
 use antiburn_local::discovery::{SourceStat, source_path_access};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -38,6 +40,82 @@ pub(super) fn notify(app: &AppHandle) {
 pub(super) struct WorkspaceCache {
     evidence: Mutex<Option<WorkspaceEvidence>>,
     timeout: Mutex<Option<WorkspaceTimeout>>,
+    visible: Mutex<VisibleSessions>,
+}
+
+#[derive(Default)]
+struct VisibleSessions {
+    generation: u64,
+    owner: Option<PolicyOwner>,
+    requested: BTreeMap<String, Instant>,
+}
+
+impl VisibleSessions {
+    fn scope(&mut self, generation: u64, owner: &PolicyOwner, now: Instant) {
+        if self.generation != generation || self.owner.as_ref() != Some(owner) {
+            self.requested.clear();
+            self.generation = generation;
+            self.owner = Some(owner.clone());
+        }
+        self.requested
+            .retain(|_, time| now.duration_since(*time) < Duration::from_secs(60));
+    }
+
+    fn record(&mut self, sessions: &[SessionIdentity], now: Instant) {
+        for session in sessions {
+            if session.agent == "opencode"
+                && session.remote_host_id.is_none()
+                && session.wsl_distro.is_none()
+                && session.source_revision.is_some()
+            {
+                let key = SessionKey::new("native", "opencode", &session.session_id);
+                self.requested
+                    .insert(key.provider_session_id().to_owned(), now);
+            }
+        }
+        while self.requested.len() > 200 {
+            if let Some(id) = self
+                .requested
+                .iter()
+                .min_by_key(|(_, time)| **time)
+                .map(|(id, _)| id.clone())
+            {
+                self.requested.remove(&id);
+            }
+        }
+    }
+
+    fn prioritize(&self, ids: &mut [String]) -> usize {
+        ids.sort_by_key(|id| !self.requested.contains_key(id));
+        ids.partition_point(|id| self.requested.contains_key(id))
+    }
+}
+
+/// Order temporary OpenCode lookup work only. Inventory and cursor inputs must stay sorted.
+pub(super) fn prioritize_visible(app: &AppHandle, ids: &mut [String]) -> usize {
+    let controller = app.state::<Controller>();
+    let Ok(engine) = controller.engine.try_lock() else {
+        return 0;
+    };
+    let generation = controller.account_generation.load(Ordering::Acquire);
+    let Ok(mut visible) = controller.session_sync.visible.lock() else {
+        return 0;
+    };
+    let Some(account) = engine.session().filter(|_| engine.generation == generation) else {
+        *visible = VisibleSessions::default();
+        return 0;
+    };
+    visible.scope(generation, &receipt_owner(account), Instant::now());
+    drop(engine);
+    visible.prioritize(ids)
+}
+
+fn receipt_owner(account: &auth::Session) -> PolicyOwner {
+    PolicyOwner {
+        issuer: account.iss.clone(),
+        resource: account.resource.clone(),
+        account_id: account.user.id.clone(),
+    }
 }
 
 /// Invalidate in-flight renderer reads when an authoritative Team list changes.
@@ -120,8 +198,15 @@ enum TeamAccess {
     Saved(TeamWorkspaces),
 }
 
-/// Validated memberships with optional display names for older saved proof.
-type TeamWorkspaces = BTreeMap<String, Option<String>>;
+type TeamWorkspaces = BTreeMap<String, TeamProof>;
+
+/// Older saved names qualify delivery receipts but cannot prove a lookup generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum TeamProof {
+    Verified { name: String, generation: String },
+    Legacy(Option<String>),
+}
 
 impl TeamAccess {
     fn allows(&self, destination: &str) -> Option<bool> {
@@ -136,7 +221,10 @@ impl TeamAccess {
         match self {
             Self::Unchecked => None,
             Self::Current(teams) | Self::Saved(teams) => {
-                teams.get(destination).and_then(Option::as_deref)
+                teams.get(destination).and_then(|proof| match proof {
+                    TeamProof::Verified { name, .. } => Some(name.as_str()),
+                    TeamProof::Legacy(name) => name.as_deref(),
+                })
             }
         }
     }
@@ -149,15 +237,15 @@ fn team_workspaces(
         Ok(workspaces) => Some(
             workspaces
                 .iter()
-                .filter(|entry| {
-                    entry.workspace.kind == auth::WorkspaceKind::Team
-                        && entry.membership_generation.is_some()
-                })
-                .map(|entry| {
-                    (
+                .filter(|entry| entry.workspace.kind == auth::WorkspaceKind::Team)
+                .filter_map(|entry| {
+                    Some((
                         entry.workspace.id.clone(),
-                        Some(entry.workspace.name.clone()),
-                    )
+                        TeamProof::Verified {
+                            name: entry.workspace.name.clone(),
+                            generation: entry.membership_generation.clone()?,
+                        },
+                    ))
                 })
                 .collect(),
         ),
@@ -198,8 +286,8 @@ fn saved_workspaces(store: &Store, principal: &auth::Session) -> anyhow::Result<
     Ok(ids
         .into_iter()
         .map(|id| {
-            let name = names.remove(&id).flatten();
-            (id, name)
+            let proof = names.remove(&id).unwrap_or(TeamProof::Legacy(None));
+            (id, proof)
         })
         .collect())
 }
@@ -686,12 +774,100 @@ fn previous_receipt_revision(
     .optional()
 }
 
+/// Older queue stores have delivery receipts only.
+fn lookup_revision(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &PolicyOwner,
+) -> anyhow::Result<Option<i64>> {
+    let available: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_lookup_receipts')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !available {
+        return Ok(None);
+    }
+    Ok(Some(PolicyStore::revision(tx, owner)?))
+}
+
+/// Only the current indexed incarnation can use a server lookup. A lookup
+/// receipt never proves that this device has an active transfer.
+fn add_lookup_receipts(
+    db: &Connection,
+    account: &auth::Session,
+    teams: &TeamAccess,
+    session: &SessionIdentity,
+    policy_revision: i64,
+    status: &mut SessionStatus,
+) -> rusqlite::Result<()> {
+    let mut query = db.prepare_cached(
+        "SELECT receipt.destination_id, receipt.membership_generation
+         FROM sync_lookup_receipts AS receipt
+         JOIN cloud_session_observation_binding AS binding USING (issuer, resource, account_id, source_id)
+         WHERE binding.issuer = ?1 AND binding.resource = ?2 AND binding.account_id = ?3
+           AND binding.agent = ?4 AND binding.session_id = ?5 AND binding.source_revision = ?6
+           AND binding.source_version = 'lookup-v1:' || receipt.activity_sha256
+           AND receipt.revision = ?7
+           AND NOT EXISTS (
+               SELECT 1 FROM sync_deliveries AS delivery
+                WHERE delivery.capture_id = receipt.capture_id
+                 AND delivery.issuer = receipt.issuer AND delivery.resource = receipt.resource
+                 AND delivery.account_id = receipt.account_id AND delivery.destination_id = receipt.destination_id
+                 AND delivery.state IN ('cancelled', 'deleted', 'suppressed')
+           )",
+    )?;
+    let mut rows = query.query(params![
+        account.iss,
+        account.resource,
+        account.user.id,
+        session.agent,
+        session.session_id,
+        session.source_revision,
+        policy_revision
+    ])?;
+    while let Some(row) = rows.next()? {
+        let destination: String = row.get(0)?;
+        let membership: Option<String> = row.get(1)?;
+        let workspace = if destination == account.workspace.id {
+            if membership.is_some() {
+                continue;
+            }
+            SessionWorkspace::Personal
+        } else {
+            let Some(expected) = membership else { continue };
+            status.workspace_check_required = true;
+            let proof = match teams {
+                TeamAccess::Unchecked => None,
+                TeamAccess::Current(teams) if !teams.contains_key(&destination) => continue,
+                TeamAccess::Current(teams) | TeamAccess::Saved(teams) => teams.get(&destination),
+            };
+            let Some(TeamProof::Verified { name, generation }) = proof else {
+                status.workspace_check_pending = true;
+                if status.copy == CopyStatus::Local {
+                    status.copy = CopyStatus::Unknown;
+                }
+                continue;
+            };
+            if generation != &expected {
+                continue;
+            }
+            SessionWorkspace::Team {
+                name: Some(name.clone()),
+            }
+        };
+        status.copy = CopyStatus::Synced;
+        status.synced_workspaces.push(workspace);
+    }
+    Ok(())
+}
+
 fn classify(
     db: &Connection,
     account: &auth::Session,
     teams: &TeamAccess,
     transfers: &BTreeSet<String>,
     session: &SessionIdentity,
+    lookup_revision: Option<i64>,
 ) -> rusqlite::Result<SessionStatus> {
     let mut status = SessionStatus {
         copy: CopyStatus::Local,
@@ -786,6 +962,9 @@ fn classify(
             status.copy = CopyStatus::Synced;
             status.synced_workspaces.push(workspace);
         }
+    }
+    if let Some(revision) = lookup_revision {
+        add_lookup_receipts(db, account, teams, session, revision, &mut status)?;
     }
     status.synced_workspaces.sort_unstable();
     status.synced_workspaces.dedup();
@@ -900,14 +1079,18 @@ fn read(
     };
     let store = app.state::<Store>();
     ensure_cloud_setup(&controller.setup_ready, &store)?;
-    let owner = PolicyOwner {
-        issuer: account.iss.clone(),
-        resource: account.resource.clone(),
-        account_id: account.user.id.clone(),
-    };
+    let owner = receipt_owner(&account);
+    if let Ok(mut visible) = controller.session_sync.visible.lock()
+        && current()
+    {
+        let now = Instant::now();
+        visible.scope(generation, &owner, now);
+        visible.record(sessions, now);
+    }
     let classify_page = |teams: &TeamAccess| {
         let mut db = store.lock();
         let tx = db.transaction()?;
+        let revision = lookup_revision(&tx, &owner)?;
         let transfers = if live && !antiburn_cloud_sync::queue::Queue::paused_in(&tx, &owner)? {
             super::folder_sync::session_transfers(&controller.folder_sync, generation, &owner)
         } else {
@@ -915,7 +1098,7 @@ fn read(
         };
         sessions
             .iter()
-            .map(|session| classify(&tx, &account, teams, &transfers, session))
+            .map(|session| classify(&tx, &account, teams, &transfers, session, revision))
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(anyhow::Error::from)
     };

@@ -39,8 +39,8 @@ pub struct SourceObservation {
     pub source_id: String,
     pub locator: SourceLocator,
     pub source_version: String,
-    /// Set only by `Queue::verify_accepted_activity`. This read has no measured
-    /// version and cannot supply a delivery, even after a policy change.
+    /// Set by `Queue::verify_accepted_activity` or `Queue::verify_lookup`.
+    /// This read has no measured version and cannot supply a delivery.
     pub verified_no_work: bool,
     /// Digest of an exact provider title or clear. An unavailable read supplies
     /// `None` and does not replace the last verified title state.
@@ -77,7 +77,7 @@ pub struct SourcePageResult {
 }
 
 #[derive(Deserialize, Serialize)]
-struct SavedObservation {
+pub(super) struct SavedObservation {
     source_id: String,
     locator: SourceLocator,
     source_version: String,
@@ -104,6 +104,36 @@ struct TitleSelection {
     available: bool,
 }
 
+impl SavedObservation {
+    pub(super) fn activity_key(&self) -> Result<String> {
+        let activity = self
+            .evidence
+            .activity
+            .as_ref()
+            .ok_or(PolicyError::InvalidActivity)?;
+        Ok(match &self.title {
+            Some(title) if title.available => format!(
+                "{}:title-v1:{}:{}",
+                activity.id, title.sequence, title.fingerprint
+            ),
+            _ => activity.id.clone(),
+        })
+    }
+
+    fn lookup_digest(&self) -> Option<String> {
+        let activity = self.evidence.activity.as_ref()?;
+        super::lookup::digest(
+            &self.locator,
+            &activity.id,
+            activity.unix_millis,
+            self.title
+                .as_ref()
+                .filter(|title| title.available)
+                .map(|title| title.fingerprint.as_str()),
+        )
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct PendingPage {
     revision: i64,
@@ -120,6 +150,8 @@ struct PendingPage {
 struct RoutingPosition {
     next_workspace: usize,
     incomplete: bool,
+    #[serde(default)]
+    workspace_access: bool,
 }
 
 struct RoutingTurn {
@@ -760,7 +792,7 @@ pub(super) fn observation_key(owner: &PolicyOwner, source_id: &str) -> Result<St
     Ok(serde_json::to_string(&(owner, source_id))?)
 }
 
-fn require_revision(
+pub(super) fn require_revision(
     tx: &Transaction<'_>,
     owner: &PolicyOwner,
     revision: i64,
@@ -901,6 +933,26 @@ fn stage_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<()>> {
             ],
         )?;
         if changed == 1 {
+            // A title can return to its old value. Do not reuse a lookup
+            // from before the intervening change.
+            if read
+                .title
+                .as_ref()
+                .is_some_and(|title| title.available && title.sequence == sequence)
+            {
+                tx.execute(
+                    "DELETE FROM sync_lookup_receipts
+                     WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3 AND source_id = ?4
+                       AND activity_sha256 IS NOT ?5",
+                    params![
+                        page.owner.issuer,
+                        page.owner.resource,
+                        page.owner.account_id,
+                        read.source_id,
+                        read.lookup_digest()
+                    ],
+                )?;
+            }
             sources.insert(read.source_id);
         } else {
             let seen = tx.execute(
@@ -1061,6 +1113,22 @@ fn make_observation(
     sequence: i64,
     observation: SourceObservation,
 ) -> Result<SavedObservation> {
+    let (fence, mut read) =
+        validate_observation(owner, root, policy_revision, sequence, observation)?;
+    let evidence = &mut read.evidence;
+    evidence.activity = record_activity(tx, &fence, evidence.activity.take(), evidence.read_at_ms)?;
+    PolicyStore::finish_observation(tx, &fence)?;
+    Ok(read)
+}
+
+/// Validate the source without committing the read or releasing its fence.
+pub(super) fn validate_observation(
+    owner: &PolicyOwner,
+    root: &str,
+    policy_revision: i64,
+    sequence: i64,
+    observation: SourceObservation,
+) -> Result<(ObservationFence, SavedObservation)> {
     let SourceObservation {
         fence,
         source_id,
@@ -1068,7 +1136,7 @@ fn make_observation(
         source_version,
         verified_no_work,
         title_fingerprint,
-        mut evidence,
+        evidence,
         capture_folders,
         recorded_cwds,
         folder_proofs,
@@ -1098,26 +1166,27 @@ fn make_observation(
     {
         return Err(PolicyError::InvalidActivity);
     }
-    evidence.activity = record_activity(tx, &fence, evidence.activity.take(), evidence.read_at_ms)?;
     let title = title_fingerprint.map(|fingerprint| TitleSelection {
         fingerprint,
         sequence,
         available: true,
     });
-    PolicyStore::finish_observation(tx, &fence)?;
-    Ok(SavedObservation {
-        source_id,
-        locator,
-        source_version,
-        verified_no_work,
-        title,
-        evidence,
-        capture_folders,
-        recorded_cwds,
-        folder_proofs,
-        pi_origin_cwd,
-        policy_revision: Some(policy_revision),
-    })
+    Ok((
+        fence,
+        SavedObservation {
+            source_id,
+            locator,
+            source_version,
+            verified_no_work,
+            title,
+            evidence,
+            capture_folders,
+            recorded_cwds,
+            folder_proofs,
+            pi_origin_cwd,
+            policy_revision: Some(policy_revision),
+        },
+    ))
 }
 
 fn record_activity(
@@ -1239,35 +1308,12 @@ fn route_observation(
         }
         Routing::Matched(destinations) => {
             let workspace_count = destinations.len();
-            let folders_current = destinations.is_empty()
-                || !super::policy::unknown_reviewed_folders(
-                    tx,
-                    owner,
-                    policy,
-                    &read.folder_proofs,
-                    &read.evidence,
-                )?;
-            let resolve_pi = |keep: fn(&RouteEvidence) -> bool| {
-                let mut evidence = read.evidence.clone();
-                evidence.routes.retain(keep);
-                match resolve(policy, &evidence) {
-                    Routing::Matched(routes) => routes,
-                    _ => Default::default(),
-                }
-            };
-            let pi = read.locator.format == CaptureSourceKind::PiJsonl;
-            let pi_actions = if pi {
-                resolve_pi(|route| matches!(route, RouteEvidence::PiRepositoryAction(..)))
+            let lookup = if read.policy_revision == Some(policy.revision) {
+                read.lookup_digest()
             } else {
-                Default::default()
+                None
             };
-            let pi_origin = read
-                .pi_origin_cwd
-                .as_deref()
-                .filter(|_| pi && read.policy_revision == Some(policy.revision));
-            let pi_origins = pi_origin
-                .map(|_| resolve_pi(|route| matches!(route, RouteEvidence::PiOrigin(..))))
-                .unwrap_or_default();
+            let routes = DeliveryRoutes::new(tx, owner, policy, read)?;
             let start = position.next_workspace.min(workspace_count);
             let end = (start + *remaining).min(workspace_count);
             // Check every selection before the first routing turn writes rows.
@@ -1282,44 +1328,34 @@ fn route_observation(
                 .take(check_until)
                 .skip(start)
             {
-                let mut cwd_grants: BTreeSet<_> = policy
-                    .approvals
-                    .iter()
-                    .filter(|approval| {
-                        approvals.contains(&approval.id)
-                            && matches!(approval.rule, ApprovalRule::OwnedCwd(_))
-                    })
-                    .map(|approval| approval.id)
-                    .collect();
-                let live_origins = folders_current
-                    .then(|| live_origin_grants(policy, read, &workspace, &approvals))
-                    .flatten();
-                let plan = if folders_current
-                    && !cwd_grants.is_empty()
-                    && !read.capture_folders.is_empty()
-                {
-                    let proofs = match live_origins {
-                        Some((ids, proofs)) => {
-                            cwd_grants.extend(ids);
-                            proofs
-                        }
-                        None => Vec::new(),
-                    };
-                    Some((cwd_grants, DeliveryRoute::Cwd(proofs)))
-                } else if let Some(ids) = pi_actions.get(&workspace) {
-                    Some((ids.clone(), DeliveryRoute::PiAction))
-                } else if let Some((ids, proofs)) = live_origins {
-                    Some((ids, DeliveryRoute::LiveOrigin(proofs)))
-                } else if let Some((cwd, ids)) = pi_origin.zip(pi_origins.get(&workspace)) {
-                    Some((ids.clone(), DeliveryRoute::PiOrigin(cwd)))
-                } else {
+                let Some((ids, route)) = routes.select(&workspace, &approvals) else {
                     position.incomplete = true;
-                    None
+                    continue;
                 };
-                let Some((ids, route)) = plan else { continue };
                 if !destination_ids.insert(workspace.id.clone()) {
                     invalid = true;
                     break;
+                }
+                if let Some(digest) = &lookup
+                    && super::lookup::restored(
+                        tx,
+                        &workspace,
+                        &read.source_id,
+                        digest,
+                        policy.revision,
+                    )?
+                {
+                    continue;
+                }
+                if super::lookup::deferred(
+                    tx,
+                    &workspace,
+                    &read.source_id,
+                    policy.revision,
+                    read.evidence.read_at_ms,
+                )? {
+                    position.workspace_access = true;
+                    continue;
                 }
                 if read.verified_no_work {
                     if accepted_activity_version(tx, &workspace, read)?.is_none() {
@@ -1356,12 +1392,14 @@ fn route_observation(
                         complete: false,
                     });
                 }
-                (
-                    added,
+                let gap = if position.workspace_access {
+                    Some(CoverageGap::WorkspaceAccess)
+                } else {
                     position
                         .incomplete
-                        .then_some(CoverageGap::IncompleteEvidence),
-                )
+                        .then_some(CoverageGap::IncompleteEvidence)
+                };
+                (added, gap)
             }
         }
         Routing::UnknownActivity => (0, Some(CoverageGap::UnknownActivity)),
@@ -1412,11 +1450,106 @@ fn live_origin_grants(
     (!ids.is_empty()).then(|| (ids, proofs.into_iter().collect()))
 }
 
-enum DeliveryRoute<'a> {
+pub(super) enum DeliveryRoute<'a> {
     Cwd(Vec<LiveOriginProof>),
     LiveOrigin(Vec<LiveOriginProof>),
     PiAction,
     PiOrigin(&'a Path),
+}
+
+/// Use the same physical proofs and grant priority for lookup and export.
+pub(super) struct DeliveryRoutes<'a> {
+    policy: &'a PolicySnapshot,
+    read: &'a SavedObservation,
+    folders_current: bool,
+    pi_actions: std::collections::BTreeMap<Workspace, BTreeSet<i64>>,
+    pi_origins: std::collections::BTreeMap<Workspace, BTreeSet<i64>>,
+}
+
+impl<'a> DeliveryRoutes<'a> {
+    pub(super) fn new(
+        tx: &Transaction<'_>,
+        owner: &str,
+        policy: &'a PolicySnapshot,
+        read: &'a SavedObservation,
+    ) -> Result<Self> {
+        let folders_current = !super::policy::unknown_reviewed_folders(
+            tx,
+            owner,
+            policy,
+            &read.folder_proofs,
+            &read.evidence,
+        )?;
+        let resolve_pi = |keep: fn(&RouteEvidence) -> bool| {
+            let mut evidence = read.evidence.clone();
+            evidence.routes.retain(keep);
+            match resolve(policy, &evidence) {
+                Routing::Matched(routes) => routes,
+                _ => Default::default(),
+            }
+        };
+        let pi = read.locator.format == CaptureSourceKind::PiJsonl;
+        let pi_actions = if pi {
+            resolve_pi(|route| matches!(route, RouteEvidence::PiRepositoryAction(..)))
+        } else {
+            Default::default()
+        };
+        let pi_origins = if pi
+            && read.pi_origin_cwd.is_some()
+            && read.policy_revision == Some(policy.revision)
+        {
+            resolve_pi(|route| matches!(route, RouteEvidence::PiOrigin(..)))
+        } else {
+            Default::default()
+        };
+        Ok(Self {
+            policy,
+            read,
+            folders_current,
+            pi_actions,
+            pi_origins,
+        })
+    }
+
+    pub(super) fn select(
+        &self,
+        workspace: &Workspace,
+        approvals: &BTreeSet<i64>,
+    ) -> Option<(BTreeSet<i64>, DeliveryRoute<'a>)> {
+        let mut cwd_grants: BTreeSet<_> = self
+            .policy
+            .approvals
+            .iter()
+            .filter(|approval| {
+                approvals.contains(&approval.id)
+                    && matches!(approval.rule, ApprovalRule::OwnedCwd(_))
+            })
+            .map(|approval| approval.id)
+            .collect();
+        let live_origins = self
+            .folders_current
+            .then(|| live_origin_grants(self.policy, self.read, workspace, approvals))
+            .flatten();
+        if self.folders_current && !cwd_grants.is_empty() && !self.read.capture_folders.is_empty() {
+            let proofs = match live_origins {
+                Some((ids, proofs)) => {
+                    cwd_grants.extend(ids);
+                    proofs
+                }
+                None => Vec::new(),
+            };
+            Some((cwd_grants, DeliveryRoute::Cwd(proofs)))
+        } else if let Some(ids) = self.pi_actions.get(workspace) {
+            Some((ids.clone(), DeliveryRoute::PiAction))
+        } else if let Some((ids, proofs)) = live_origins {
+            Some((ids, DeliveryRoute::LiveOrigin(proofs)))
+        } else {
+            Some((
+                self.pi_origins.get(workspace)?.clone(),
+                DeliveryRoute::PiOrigin(self.read.pi_origin_cwd.as_deref()?),
+            ))
+        }
+    }
 }
 
 struct PreparedSelection {
@@ -1458,18 +1591,12 @@ fn prepare_delivery(
         .activity
         .as_ref()
         .ok_or(PolicyError::InvalidActivity)?;
-    let mut activity_key = match &read.title {
-        Some(title) if title.available => {
-            format!(
-                "{}:title-v1:{}:{}",
-                activity.id, title.sequence, title.fingerprint
-            )
-        }
-        Some(_) if has_started_title_delivery(tx, &workspace, &read.source_id, &activity.id)? => {
-            return Ok(None);
-        }
-        _ => activity.id.clone(),
-    };
+    if read.title.as_ref().is_some_and(|title| !title.available)
+        && has_started_title_delivery(tx, &workspace, &read.source_id, &activity.id)?
+    {
+        return Ok(None);
+    }
+    let mut activity_key = read.activity_key()?;
     if matches!(route, DeliveryRoute::Cwd(_))
         && let Some(accepted) =
             checkout_review_fingerprint(tx, policy, &workspace, &approval_ids, read, &activity_key)?
@@ -1517,6 +1644,41 @@ fn prepare_delivery(
         Some(capture_id) => capture_id.clone(),
         None => tx.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?,
     };
+    let delivery = routed_delivery(
+        read,
+        workspace,
+        approval_ids,
+        route,
+        capture_id,
+        activity_key,
+    )?;
+    if super::policy::prior_activity_delivery(tx, &delivery)? {
+        return Ok(None);
+    }
+    let selection = delivery.encode()?;
+    let insert = saved.is_none() || cancelled_id.is_some();
+    Ok(Some(PreparedSelection {
+        delivery,
+        selection,
+        stale_id,
+        cancelled_id,
+        insert,
+    }))
+}
+
+pub(super) fn routed_delivery(
+    read: &SavedObservation,
+    workspace: Workspace,
+    approval_ids: BTreeSet<i64>,
+    route: DeliveryRoute<'_>,
+    capture_id: String,
+    activity_key: String,
+) -> Result<Delivery> {
+    let activity = read
+        .evidence
+        .activity
+        .as_ref()
+        .ok_or(PolicyError::InvalidActivity)?;
     let (approved_folders, folder_proofs, live_origins, pi_origin_cwd, pi_origin_revision) =
         match route {
             DeliveryRoute::Cwd(proofs) => (
@@ -1542,7 +1704,7 @@ fn prepare_delivery(
                 read.policy_revision,
             ),
         };
-    let delivery = Delivery {
+    Ok(Delivery {
         identity: CaptureIdentity {
             capture_id,
             account_id: workspace.owner.account_id,
@@ -1565,19 +1727,7 @@ fn prepare_delivery(
         live_origins,
         pi_origin_cwd,
         pi_origin_revision,
-    };
-    if super::policy::prior_activity_delivery(tx, &delivery)? {
-        return Ok(None);
-    }
-    let selection = delivery.encode()?;
-    let insert = saved.is_none() || cancelled_id.is_some();
-    Ok(Some(PreparedSelection {
-        delivery,
-        selection,
-        stale_id,
-        cancelled_id,
-        insert,
-    }))
+    })
 }
 
 /// Only revisit an accepted generation under its original permissions. The
@@ -1842,6 +1992,7 @@ fn reevaluate_page(tx: &Transaction<'_>) -> Result<bool> {
         {
             position.next_workspace = saved_position.next_workspace;
             position.incomplete = saved_position.incomplete;
+            position.workspace_access = saved_position.workspace_access;
         }
         let turn = route_observation(tx, &owner, &policy, &read, &mut position, &mut remaining)?;
         last = Some(source);

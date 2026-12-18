@@ -1514,6 +1514,53 @@ async fn paused_account_yields_both_lanes_and_resumes_the_same_deliveries() {
 }
 
 #[tokio::test]
+async fn revoked_lost_reservation_replays_without_an_activity_header() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    server.state.lock().unwrap().lose_first_reservation = true;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let owner = policy_owner(&server);
+    let revision = save(
+        &queue,
+        &owner,
+        0,
+        [folder(&owner, "a", "synthetic-personal")].into(),
+    )
+    .await;
+    let source = tree.pi(&server.service, SCOPE, 1);
+    let read = observe(&queue, &owner, &source, READ_AT, vec![cwd("a")]).await;
+    let digest = read.lookup_digest().unwrap();
+    queue
+        .submit_source_page(page(&owner, revision, 0, read))
+        .await
+        .unwrap();
+    let (capture_id, _) = selected(&queue).await;
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || {
+        !server.state.lock().unwrap().reserves.is_empty()
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    save(&queue, &owner, revision, BTreeMap::new()).await;
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, Providers::new(), true)
+            .await,
+    );
+    until_checked(&server, async || released(&queue, &capture_id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.reserves.len(), 2);
+    assert_eq!(state.reserves[0], state.reserves[1]);
+    assert_eq!(state.reservation_digests, [digest]);
+    assert_eq!(state.confirmed_cancellations, [capture_id]);
+}
+
+#[tokio::test]
 async fn revocation_reconciles_the_original_id_and_releases_only_after_cancellation() {
     let tree = Tree::new();
     let server = Loopback::start().await;

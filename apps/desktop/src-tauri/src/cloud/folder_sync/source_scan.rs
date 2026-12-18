@@ -296,6 +296,7 @@ impl<'a> RootScan<'a> {
         queue: &Queue,
         account: &Access,
         policy: &PolicySnapshot,
+        saved: &SavedEditor,
         limits: &Limits,
     ) -> Result<Option<opencode_inventory::Page>, CoverageGap> {
         let reads = &app.state::<Controller>().sync_work;
@@ -367,6 +368,14 @@ impl<'a> RootScan<'a> {
                 _ => CoverageGap::SourceAccess,
             })?;
         tracing::info!(event = "cloud_opencode_inventory", candidates = ids.len());
+        if ids.len() > PAGE_SOURCES {
+            let mut later = ids[PAGE_SOURCES..].to_vec();
+            let visible = crate::cloud::session_sync::prioritize_visible(app, &mut later);
+            later.truncate(visible.min(PAGE_SOURCES));
+            if !later.is_empty() {
+                super::reconcile::preview(app, queue, account, policy, saved, root, later).await?;
+            }
+        }
         opencode_inventory::publish(
             queue,
             &account.owner,
@@ -395,7 +404,7 @@ impl<'a> RootScan<'a> {
             ..Limits::default()
         };
         let frozen = self
-            .inventory_page(app, queue, account, policy, &limits)
+            .inventory_page(app, queue, account, policy, saved, &limits)
             .await?;
         let reads = &app.state::<Controller>().sync_work;
         let root = self.root;
@@ -490,6 +499,9 @@ impl<'a> RootScan<'a> {
                 }
             }
         }
+        let observations =
+            super::reconcile::finish_page(app, queue, account, policy, &limits, observations)
+                .await?;
         let complete = page.complete;
         let page = SourcePage {
             owner: account.owner.clone(),

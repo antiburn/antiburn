@@ -4,6 +4,7 @@ mod authority;
 mod catalog;
 mod observe;
 mod opencode_inventory;
+mod reconcile;
 mod selection;
 mod source_scan;
 mod sources;
@@ -94,6 +95,7 @@ pub(super) struct Host {
     checks: std::sync::Mutex<status::Checks>,
     status_wake: tokio::sync::Notify,
     uploads: std::sync::Mutex<BTreeMap<u64, status::ActiveUpload>>,
+    lookup_delays: reconcile::Delays,
     wake: Notify,
 }
 
@@ -152,6 +154,7 @@ impl Host {
             checks: std::sync::Mutex::default(),
             status_wake: tokio::sync::Notify::new(),
             uploads: std::sync::Mutex::default(),
+            lookup_delays: reconcile::Delays::default(),
             wake: Notify::new(),
         }
     }

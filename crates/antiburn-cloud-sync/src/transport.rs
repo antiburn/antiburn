@@ -458,6 +458,13 @@ impl HttpTransport {
                 .header("content-type", "application/json")
                 .body(bytes)
         };
+        let request = if operation == Operation::Reserve
+            && let Some(digest) = self.delivery.lookup_digest()
+        {
+            request.header("Antiburn-Capture-Activity-SHA256", digest)
+        } else {
+            request
+        };
         check_spool()?;
         self.dispatch.check(&self.delivery)?;
         let RequestAuthorization { bearer, fence } = self.authorize(operation)?;

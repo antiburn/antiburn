@@ -13,7 +13,7 @@ use crate::cloud::{
     session_sync::IndexedBinding,
     work::BlockingWork,
 };
-use antiburn_cloud_capture::{Limits, ProjectSelection, activity::ActivityEvidence};
+use antiburn_cloud_capture::{Candidate, Limits, ProjectSelection, activity::ActivityEvidence};
 use antiburn_cloud_sync::policy::{PolicyOwner, PolicyStore};
 use antiburn_cloud_sync::{
     policy::{
@@ -25,6 +25,14 @@ use antiburn_cloud_sync::{
 use std::{collections::BTreeSet, path::Path};
 use tauri::{AppHandle, Manager};
 
+/// Keep the bounded page's read evidence until lookup decides which exports to measure.
+pub(super) struct Pending {
+    pub observation: SourceObservation,
+    pub candidate: Candidate,
+    binding: Option<IndexedBinding>,
+    measure: bool,
+}
+
 /// Check one candidate under an observation fence. If the store is busy, retain
 /// the input cursor. An unreadable source leaves a coverage gap.
 pub(super) async fn observe(
@@ -35,7 +43,7 @@ pub(super) async fn observe(
     policy: &PolicySnapshot,
     (source, root): (ListedSource, &Path),
     limits: Limits,
-) -> Result<Option<SourceObservation>, CoverageGap> {
+) -> Result<Option<Pending>, CoverageGap> {
     let controller = app.state::<Controller>();
     let reads = &controller.sync_work;
     let source_id = source.source_id().to_owned();
@@ -152,33 +160,48 @@ pub(super) async fn observe(
             return Err(CoverageGap::SourceAccess);
         }
     };
-    let observation = make_observation(
-        (source, read_at_ms, binding.clone()),
-        saved,
-        policy,
-        limits,
-        reads,
-        fence,
-        queue,
-    )
-    .await?;
-    if let Some(binding) = binding
-        && !observation.source_version.is_empty()
-    {
+    prepare((source, read_at_ms, binding), saved, policy, fence, queue)
+        .await
+        .map(Some)
+}
+
+pub(super) async fn finish(
+    app: &AppHandle,
+    account: &Access,
+    pending: Pending,
+    limits: Limits,
+    restored: bool,
+) -> SourceObservation {
+    let reads = &app.state::<Controller>().sync_work;
+    let generation = account.generation;
+    let binding = pending.binding.clone();
+    let observation = measure(pending, limits, reads).await;
+    let lookup = if restored {
+        observation
+            .lookup_digest()
+            .map(|digest| format!("lookup-v1:{digest}"))
+    } else {
+        None
+    };
+    if let Some(binding) = binding {
+        let measured =
+            (!observation.source_version.is_empty()).then(|| observation.source_version.clone());
         let handle = app.clone();
         let owner = account.owner.clone();
         let source_id = observation.source_id.clone();
-        let source_version = observation.source_version.clone();
         if reads
             .run(move || {
-                super::super::session_sync::bind_observation(
-                    &handle,
-                    &owner,
-                    generation,
-                    binding,
-                    &source_id,
-                    &source_version,
-                )
+                for source_version in lookup.into_iter().chain(measured) {
+                    super::super::session_sync::bind_observation(
+                        &handle,
+                        &owner,
+                        generation,
+                        binding.clone(),
+                        &source_id,
+                        &source_version,
+                    )?;
+                }
+                Ok(())
             })
             .await
             .is_err()
@@ -186,7 +209,7 @@ pub(super) async fn observe(
             tracing::warn!("Could not save the session Cloud observation");
         }
     }
-    Ok(Some(observation))
+    observation
 }
 
 /// The editor saves the home proof and its approvals in one transaction.
@@ -202,15 +225,13 @@ pub(super) fn codex_title_policy_is_current(
 
 /// Save the first-read boundary before measuring an export or checking CWDs.
 /// The caller must submit the observation under this same read fence.
-pub(super) async fn make_observation(
+async fn prepare(
     (read, read_at_ms, binding): (SourceRead, i64, Option<IndexedBinding>),
     saved: &SavedEditor,
     policy: &PolicySnapshot,
-    limits: Limits,
-    reads: &BlockingWork,
     fence: ObservationFence,
     queue: &Queue,
-) -> Result<SourceObservation, CoverageGap> {
+) -> Result<Pending, CoverageGap> {
     let SourceRead {
         locator,
         candidate,
@@ -307,20 +328,19 @@ pub(super) async fn make_observation(
         folder_proofs: folder_proofs.into_iter().collect(),
         pi_origin_cwd,
     };
-    if !measure {
-        return Ok(observation);
-    }
-    if queue
-        .verify_accepted_activity_if(
-            policy,
-            &mut observation,
-            move |tx, owner, source, version| match &binding {
-                Some(binding) => binding.matches_version(tx, owner, source, version),
-                None => Ok(true),
-            },
-        )
-        .await
-        .is_err()
+    let indexed = binding.clone();
+    if measure
+        && queue
+            .verify_accepted_activity_if(
+                policy,
+                &mut observation,
+                move |tx, owner, source, version| match &indexed {
+                    Some(binding) => binding.matches_version(tx, owner, source, version),
+                    None => Ok(true),
+                },
+            )
+            .await
+            .is_err()
     {
         queue
             .abandon_observation(observation.fence)
@@ -328,7 +348,23 @@ pub(super) async fn make_observation(
             .map_err(|_| CoverageGap::StorageUnavailable)?;
         return Err(CoverageGap::StorageUnavailable);
     }
-    if !observation.verified_no_work {
+    Ok(Pending {
+        observation,
+        candidate,
+        binding,
+        measure,
+    })
+}
+
+async fn measure(pending: Pending, limits: Limits, reads: &BlockingWork) -> SourceObservation {
+    let Pending {
+        mut observation,
+        candidate,
+        measure,
+        ..
+    } = pending;
+    if measure && !observation.verified_no_work {
+        let recorded_cwds = observation.recorded_cwds.clone().unwrap_or_default();
         let folders = observation.capture_folders.clone();
         let version = reads
             .run(move || {
@@ -348,7 +384,21 @@ pub(super) async fn make_observation(
             .await;
         observation.source_version = version.unwrap_or_default();
     }
-    Ok(observation)
+    observation
+}
+
+#[cfg(test)]
+pub(super) async fn make_observation(
+    input: (SourceRead, i64, Option<IndexedBinding>),
+    saved: &SavedEditor,
+    policy: &PolicySnapshot,
+    limits: Limits,
+    reads: &BlockingWork,
+    fence: ObservationFence,
+    queue: &Queue,
+) -> Result<SourceObservation, CoverageGap> {
+    let pending = prepare(input, saved, policy, fence, queue).await?;
+    Ok(measure(pending, limits, reads).await)
 }
 
 async fn save_read_activity(

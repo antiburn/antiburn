@@ -31,6 +31,7 @@ pub struct Loopback {
 #[derive(Default)]
 pub struct State {
     pub reserves: Vec<(ReservationRequest, Vec<u8>)>,
+    pub reservation_digests: Vec<String>,
     pub put_order: Vec<String>,
     pub put_bytes: BTreeMap<String, u64>,
     pub fail_next_put: BTreeMap<String, (&'static str, &'static [&'static str])>,
@@ -250,6 +251,14 @@ async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Reques
         }
         if name.eq_ignore_ascii_case("authorization") {
             bearer = Some(value.trim().to_owned());
+        }
+        if name.eq_ignore_ascii_case("Antiburn-Capture-Activity-SHA256") {
+            assert!(target.ends_with("/v1/captures"));
+            shared
+                .lock()
+                .unwrap()
+                .reservation_digests
+                .push(value.trim().to_owned());
         }
     }
     if method == "PUT" {

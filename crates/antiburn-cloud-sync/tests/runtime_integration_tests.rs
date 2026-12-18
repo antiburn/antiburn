@@ -1947,6 +1947,10 @@ async fn lost_reservation_replays_exact_request_after_restart() {
     assert_eq!(state.reserves.len(), 2);
     assert_eq!(state.reserves[0], state.reserves[1]);
     assert_eq!(state.reserves[1].0.identity, delivery.identity);
+    assert_eq!(
+        state.reservation_digests,
+        vec![delivery.lookup_digest().unwrap(); 2]
+    );
 }
 
 #[tokio::test]

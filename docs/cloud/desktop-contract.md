@@ -612,7 +612,12 @@ delivery. New approval cannot revive a revoked capture. A revoked capture can
 reconcile the old request with the service; it cannot send new content.
 
 If a reinstall removes the saved upload data, sign in and approve the folders
-again. Desktop can prepare a new capture from a source that is still available.
+again. When Cloud supports [capture lookup](capture.md#check-acceptance-after-reinstall),
+Desktop checks approved sessions in batches before export. It checks a page
+of visible OpenCode sessions first. A verified match restores sync status
+without counting a new upload. A prior upload under another store ID cannot
+prove acceptance after the local mapping is lost. Desktop can prepare a new
+capture from a source that is still available.
 It retries if the service still has a reservation for an earlier upload of that
 session.
 An accepted session does not depend on the saved upload data.

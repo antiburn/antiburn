@@ -453,6 +453,27 @@ struct SourceProofs {
     live_origins: Vec<LiveOriginProof>,
 }
 
+/// Recheck an unqueued lookup selection against the same local permissions
+/// as an upload. The caller checks the policy revisions again at dispatch.
+pub(super) fn lookup_generation(app: &AppHandle, delivery: &Delivery) -> Option<u64> {
+    if !upload_allowed(app, delivery).ok()? {
+        return None;
+    }
+    let proofs = current_source(app, delivery).ok()??;
+    if !delivery.live_origins.is_empty() {
+        let mut route = delivery.clone();
+        route.live_origins = proofs.live_origins;
+        if route.live_origins.is_empty()
+            || !tauri::async_runtime::block_on(verify_delivery_live_origins(&route))
+        {
+            return None;
+        }
+    } else if !proofs.cwd {
+        return None;
+    }
+    Some(proofs.local_generation)
+}
+
 /// Verify live checkout origins and bind a surviving route to both revisions.
 async fn verify_source_policy(
     app: &AppHandle,
