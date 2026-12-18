@@ -1456,6 +1456,78 @@ impl Store {
         Ok(rows.next().transpose()?)
     }
 
+    #[cfg(feature = "analytics")]
+    pub(crate) fn analytics_user_id(&self) -> Result<Option<String>> {
+        Ok(self.lock().query_row(
+            "SELECT (SELECT user_id FROM analytics_identity WHERE id = 1)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Bind only the installation the caller observed. An account change must
+    /// retire it first. The association and its queued events commit together.
+    #[cfg(all(feature = "analytics", any(feature = "cloud", test)))]
+    pub(crate) fn bind_analytics_user(
+        &self,
+        user_id: &str,
+        install_id: &str,
+        session_id: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !user_id.trim().is_empty()
+                && !install_id.trim().is_empty()
+                && !session_id.trim().is_empty(),
+            "missing analytics identifier"
+        );
+        let mut connection = self.lock();
+        let tx = connection.transaction()?;
+        let matched = tx.execute(
+            "UPDATE analytics_identity SET user_id = ?1
+             WHERE id = 1 AND install_id = ?2 AND (user_id IS NULL OR user_id = ?1)",
+            params![user_id, install_id],
+        )?;
+        anyhow::ensure!(matched == 1, "analytics identity changed");
+        tx.execute(
+            "UPDATE analytics_event SET payload = json_set(payload, '$.userId', ?1)
+             WHERE name NOT IN ('identify', 'antiburn.analytics_opted_out')
+               AND CASE WHEN json_valid(payload) THEN
+                   json_extract(payload, '$.anonymousId') = ?2
+                   AND coalesce(json_extract(payload, '$.userId'), '') = ''
+               ELSE 0 END",
+            params![user_id, install_id],
+        )?;
+        let payload = serde_json::json!({
+            "platform": "desktop",
+            "anonymousId": install_id,
+            "sessionId": session_id,
+            "userId": user_id,
+        });
+        Self::queue_analytics_event_in(&tx, "identify", &payload.to_string())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Leave already captured events attached to their original identities.
+    #[cfg(all(feature = "analytics", any(feature = "cloud", test)))]
+    pub(crate) fn retire_analytics_identity(&self) -> Result<()> {
+        self.lock().execute("DELETE FROM analytics_identity", [])?;
+        Ok(())
+    }
+
+    /// A loaded batch may predate a bind, withdrawal or queue eviction.
+    #[cfg(feature = "analytics")]
+    pub(crate) fn analytics_payload(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT payload FROM analytics_event WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Store the installation identifier and its creation time.
     pub fn set_analytics_identity(&self, install_id: &str) -> Result<()> {
         self.set_analytics_identity_with_time(install_id, &now_rfc3339())
@@ -1465,7 +1537,8 @@ impl Store {
         self.lock().execute(
             "INSERT INTO analytics_identity (id, install_id, minted_at) VALUES (1, ?1, ?2)
              ON CONFLICT(id) DO UPDATE SET install_id = excluded.install_id,
-                                           minted_at  = excluded.minted_at",
+                                           minted_at  = excluded.minted_at,
+                                           user_id = CASE WHEN install_id = excluded.install_id THEN user_id END",
             params![install_id, minted_at],
         )?;
         Ok(())
@@ -1480,11 +1553,8 @@ impl Store {
         self.set_analytics_identity_with_time(install_id, minted_at)
     }
 
-    /// Opting out: the queue and the identity go together, in one transaction.
-    ///
-    /// Both halves matter. Leaving the queue would send, on a later opt-in,
-    /// events the reader withdrew consent for; leaving the identity would let
-    /// a later opt-in reuse the identity that the reader withdrew.
+    /// Withdraw anonymous events and the active identity together. Authenticated
+    /// events retain their original identity for delivery after logout.
     pub fn clear_analytics(&self) -> Result<()> {
         let mut connection = self.lock();
         Self::mark_analytics_withdrawal_in(&connection)?;
@@ -1510,7 +1580,13 @@ impl Store {
     ///
     /// A delete error must roll back the settings change and retain the marker.
     pub(crate) fn clear_analytics_in(transaction: &rusqlite::Transaction<'_>) -> Result<()> {
-        transaction.execute("DELETE FROM analytics_event", [])?;
+        transaction.execute(
+            "DELETE FROM analytics_event WHERE CASE WHEN json_valid(payload) THEN
+                 json_type(payload, '$.userId') IS NOT 'text'
+                 OR trim(json_extract(payload, '$.userId')) = ''
+             ELSE 1 END",
+            [],
+        )?;
         transaction.execute("DELETE FROM analytics_identity", [])?;
         transaction.execute(
             "DELETE FROM setting WHERE key = 'analytics_withdrawal_pending'",

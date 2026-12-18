@@ -776,8 +776,8 @@ fn claude_limit_reset_diagnostic_allowed(
     analytics_allowed: bool,
     settings: &crate::store::AppSettings,
 ) -> bool {
+    // The effective analytics gate already accounts for Cloud and the anonymous preference.
     analytics_allowed
-        && settings.analytics_enabled
         && settings.live_usage_active()
         && !settings
             .live_usage_hidden_providers
@@ -1028,7 +1028,8 @@ mod tests {
         assert!(!claude_limit_reset_diagnostic_allowed(false, &settings));
 
         settings.analytics_enabled = false;
-        assert!(!claude_limit_reset_diagnostic_allowed(true, &settings));
+        assert!(!claude_limit_reset_diagnostic_allowed(false, &settings));
+        assert!(claude_limit_reset_diagnostic_allowed(true, &settings));
         settings.analytics_enabled = true;
         settings.live_usage_enabled = false;
         assert!(!claude_limit_reset_diagnostic_allowed(true, &settings));

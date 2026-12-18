@@ -2,7 +2,8 @@ import { pluralize } from "../../lib/presentation/text"
 import { Row } from "../../components/ui/Row"
 import { SettingsRow, SettingsToggleRow } from "./SettingsSearchRows"
 import { confirm, save } from "@tauri-apps/plugin-dialog"
-import { useCallback, useState } from "react"
+import { useCallback, useState, useSyncExternalStore } from "react"
+import type { CloudSession } from "../../onboarding/CloudSession"
 
 import { Card } from "../../components/ui/Card"
 import { Disclosure, DisclosureGroup } from "../../components/ui/Disclosure"
@@ -28,10 +29,7 @@ import type { AppSettingsController } from "./useAppSettings"
  * gesture at. It is deliberately specific — naming what can be stored, its
  * retention, and exactly what goes online and why — because
  * a local-first app's privacy page is worth nothing if it is written in the
- * same reassuring generalities as everyone else's. antiburn goes online as
- * the reader's own agent, with the reader's own credentials. What it never
- * does is need a service of ours, or hand what it
- * finds to one.
+ * same reassuring generalities as everyone else's.
  */
 
 /** What the "forget everything" action is currently doing. */
@@ -44,9 +42,22 @@ type ClearState =
 /** What the diagnostics export action is currently doing. */
 type DiagnosticsExportState = "idle" | "exporting" | "exported" | "failed"
 
-export type PrivacyPaneProps = AppSettingsController & { info: AppInfo | null }
+export type PrivacyPaneProps = AppSettingsController & {
+  info: AppInfo | null
+  cloudSession: CloudSession
+}
 
-export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps) {
+/** Show the current account policy without changing the saved signed-out preference. */
+export function PrivacyPane({
+  settings,
+  update,
+  loaded,
+  info,
+  cloudSession,
+}: PrivacyPaneProps) {
+  const account = useSyncExternalStore(cloudSession.subscribe, cloudSession.getSnapshot)
+  const required = account.cloud.analyticsRequired === true
+  const policyUnknown = info?.cloudEnabled && (!account.loaded || account.accountReadFailed)
   const [clearState, setClearState] = useState<ClearState>({ kind: "idle" })
   const [diagnosticsExportState, setDiagnosticsExportState] =
     useState<DiagnosticsExportState>("idle")
@@ -121,7 +132,7 @@ export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps
           skill bodies. Selected tool results can still contain file text. Product analytics
           never includes that content.{" "}
           {analyticsSupported
-            ? "The one thing antiburn reports to us is anonymised product analytics, which you can turn off below."
+            ? "You can turn off product analytics when signed out. While signed in, Antiburn requires analytics and links them to your Cloud account."
             : "This build sends no analytics at all."}{" "}
           Each promise opens into the specifics a reader could reasonably want to check.
         </p>
@@ -151,28 +162,27 @@ export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps
             policy. Clear index removes those readings.
           </Disclosure>
           <Disclosure label="When your work can leave this machine">
-            There is no antiburn account, and nothing of ours you have to reach for the app to
-            work. Product analytics does not contain session content, a prompt, title, file
-            path, repository name, token count, or cost figure. antiburn does make requests of
-            its own: it downloads public model prices from models.dev at startup and hourly
-            while running; it asks GitHub Releases whether a newer version exists; where a
-            source is enabled, it can ask a provider for your current plan limits using the
-            credentials your own tools already stored; and, in a released build with the switch
-            below on, it sends the anonymised product analytics listed below. Handing a provider
-            back a credential it issued you is not a disclosure — it already has it. Enabling
-            model-based checks in Settings → Checks sends selected public messages, tool data,
-            response-cycle or session facts, and current instruction/skill inventories to your
-            selected Jev, compatible Ollama, Cloudflare, or Custom connection, subject to source
-            availability. A local or remote endpoint determines where the request goes. These
-            inputs and their paths can contain private data. Skill inventory inputs contain
-            descriptions, not full bodies; selected tool results can still contain file text.
-            Provider usage charges can apply. Turning off model-based checks keeps saved
-            connections and credentials but stops new checks; remove a credential separately in
-            Settings → Checks. That pane shows bounded local token totals and estimated spend by
-            model price version, without session identifiers or request content. Session
-            deletion keeps these already-incurred totals; Clear index below removes them. The
-            analytics sent to us are listed field by field below, and they contain none of that
-            content. This build
+            You can use Antiburn locally without an account. Cloud sync can upload sessions from
+            folders you approve. Product analytics does not contain session content, a prompt,
+            title, file path, repository name, token count, or cost figure. antiburn does make
+            requests of its own: it downloads public model prices from models.dev at startup and
+            hourly while running; it asks GitHub Releases whether a newer version exists; where
+            a source is enabled, it can ask a provider for your current plan limits using the
+            credentials your own tools already stored; and it can send the product analytics
+            listed below. Handing a provider back a credential it issued you is not a disclosure
+            — it already has it. Enabling model-based checks in Settings → Checks sends selected
+            public messages, tool data, response-cycle or session facts, and current
+            instruction/skill inventories to your selected Jev, compatible Ollama, Cloudflare,
+            or Custom connection, subject to source availability. A local or remote endpoint
+            determines where the request goes. These inputs and their paths can contain private
+            data. Skill inventory inputs contain descriptions, not full bodies; selected tool
+            results can still contain file text. Provider usage charges can apply. Turning off
+            model-based checks keeps saved connections and credentials but stops new checks;
+            remove a credential separately in Settings → Checks. That pane shows bounded local
+            token totals and estimated spend by model price version, without session identifiers
+            or request content. Session deletion keeps these already-incurred totals; Clear
+            index below removes them. The analytics sent to us are listed field by field below,
+            and they contain none of that content. This build
             {analyticsSupported
               ? " can send them."
               : " has no analytics endpoint, so it cannot send them at all."}
@@ -202,25 +212,41 @@ export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps
             <SettingsToggleRow
               searchId="analytics"
               description={
-                analyticsEnvironmentDisabled
-                  ? "Off for this launch because ANTIBURN_ANALYTICS_ENABLED=false. Remove it to use this setting."
-                  : loaded && !settings.analyticsEnabled
-                    ? "Off. Antiburn deleted its analytics identifier and anything waiting to be sent."
-                    : `Sends app launches, first-run progress, feature use, error categories, coarse Claude reset status, and hourly bands for antiburn's own resource use${
-                        operator ? ` to ${operator}` : ""
-                      }. Never prompts, sessions, source code, filenames, or paths.`
+                policyUnknown
+                  ? account.accountReadFailed
+                    ? "Could not check your account. Check your sign-in in Sessions."
+                    : "Checking sign-in…"
+                  : required
+                    ? `On. Antiburn sends analytics linked to your Cloud account${operator ? ` to ${operator}` : ""}. While signed in, you can’t turn off analytics with this switch or ANTIBURN_ANALYTICS_ENABLED=false.`
+                    : analyticsEnvironmentDisabled
+                      ? "Off for this launch because ANTIBURN_ANALYTICS_ENABLED=false. Remove it to use this setting."
+                      : loaded && !settings.analyticsEnabled
+                        ? "Off. Antiburn collects no new analytics while signed out."
+                        : `Sends app launches, first-run progress, feature use, error categories, coarse Claude reset status, and hourly bands for antiburn's own resource use${
+                            operator ? ` to ${operator}` : ""
+                          }. Never prompts, sessions, source code, filenames, or paths.`
               }
               // Gated on `loaded` as well as support. The controller starts from
               // DEFAULT_SETTINGS, where this is on, so an unguarded row would
               // paint "on" for an upgraded install whose stored answer is off —
               // and a click in that window would write the default back as
               // though the reader had chosen it.
-              checked={!analyticsEnvironmentDisabled && loaded && settings.analyticsEnabled}
+              checked={
+                required ||
+                (!analyticsEnvironmentDisabled && loaded && settings.analyticsEnabled)
+              }
               onChange={(next) => void update({ analyticsEnabled: next })}
               dimmed={!loaded}
-              disabled={analyticsEnvironmentDisabled || !loaded}
+              disabled={required || policyUnknown || analyticsEnvironmentDisabled || !loaded}
             />
           </Card>
+          <p className="type-body px-1 text-pretty text-label-secondary">
+            Signing in links this installation to your Cloud user ID, including events collected
+            before sign-in. On upgraded installations, that history can span multiple accounts.
+            After you sign out, your saved preference and launch setting apply again. Antiburn
+            can still send pending events and account links with their original IDs, even when
+            analytics is off.
+          </p>
           {/* The switch's terms sit below the card rather than inside it, which
             is the same shape the Privacy group above uses. A `Disclosure`
             owns its own hairline and its own 4px inset; nesting the group in
@@ -235,7 +261,11 @@ export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps
                   the promise below stops being true.
 
                   The list lets a reader count every field. */}
-              <p>The schema has thirty-three fields, and these are all of them:</p>
+              <p>
+                Unlinked events can use up to thirty-three fields. Linked events also include
+                your Cloud user ID. The event schema has thirty-four fields, and these are all
+                of them:
+              </p>
               {/* `pl-7`, not the `pl-4` this started as. Root font-size here
                   is 13px, so `pl-4` is 13px of padding — less than the disc
                   marker's own 17.5px advance, which left the bullets painting
@@ -245,6 +275,7 @@ export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps
                 <li>The word &ldquo;desktop&rdquo;.</li>
                 <li>A random id for the message, so a retry is not counted twice.</li>
                 <li>A random installation id.</li>
+                <li>Your Cloud user ID (userId) for events linked to your account.</li>
                 <li>A random id for a window of captured analytics events.</li>
                 <li>A random id for events from one visible session detail visit.</li>
                 <li>
@@ -328,18 +359,20 @@ export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps
               </p>
             </Disclosure>
             {/* Keep the identifier lifetimes and timestamp limits together. */}
-            <Disclosure label="The two identifiers">
+            <Disclosure label="How identifiers link events">
               <p>
-                Both are random. Neither is derived from anything about you or your machine.
+                At sign-in, Antiburn sends your Cloud user ID with the desktop platform,
+                installation ID and analytics-session ID. Signing out or changing accounts
+                starts new random IDs for future events.
               </p>
               <p className="mt-2">
                 The <strong className="font-medium text-label">installation id</strong> is kept
                 across restarts and upgrades without scheduled replacement. Since every event
                 also carries a time, they do show roughly when analytics events were captured
                 and can group this installation&rsquo;s activity over months or years &mdash;
-                never what you were working on. Switching analytics off deletes the id and
-                anything still queued, so switching back on starts a new id. Removing local
-                analytics state also removes the id.
+                never what you were working on. Switching analytics off while signed out deletes
+                the current installation ID and pending unlinked events. It does not remove
+                events already linked to an account.
               </p>
               <p className="mt-2">
                 The <strong className="font-medium text-label">analytics-session id</strong> is
@@ -360,7 +393,8 @@ export function PrivacyPane({ settings, update, loaded, info }: PrivacyPaneProps
               </p>
               <p className="mt-2">
                 Set <code>ANTIBURN_ANALYTICS_ENABLED=false</code> in the app&rsquo;s launch
-                environment for a process-level opt-out that takes priority over this switch.
+                environment to override this switch while signed out. Neither setting turns off
+                analytics while signed in.
               </p>
             </Disclosure>
             {/* Deliberately not claimed by the app. Retention and IP handling

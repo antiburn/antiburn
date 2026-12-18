@@ -112,7 +112,9 @@ export function SettingsView() {
       </Pane>
     ),
     appearance: () => <AppearancePane {...controller} />,
-    privacy: () => <PrivacyPane {...controller} info={info} />,
+    privacy: () => (
+      <PrivacyPane {...controller} info={info} cloudSession={session.cloudFolders} />
+    ),
     notifications: () => <NotificationsPane {...controller} />,
     usage: () => <UsagePane {...controller} />,
     about: () => <AboutPane {...controller} info={info} onOpenPane={session.setPane} />,

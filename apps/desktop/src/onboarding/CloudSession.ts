@@ -15,6 +15,10 @@ import { cloudReadScopeMessage, retryCloudRead } from "./cloudReadRetry"
 /** Use the same browser sign-in label in onboarding and Settings. */
 export const cloudGithubSignInLabel = "Sign in with GitHub"
 
+/** Show this before browser approval, independently of folder sync consent. */
+export const cloudAnalyticsNotice =
+  "In builds with product analytics, signing in requires analytics linked to your account through your Cloud user ID (userId). This can include earlier events from this installation. Pending events can still be sent after you sign out."
+
 /** Use the same connection status in onboarding and Settings. */
 export const cloudOfflineTitle = (reconnecting?: boolean) =>
   reconnecting ? "Reconnecting to Antiburn" : "Cannot connect to Antiburn"

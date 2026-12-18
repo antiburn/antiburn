@@ -4,6 +4,7 @@ import { beforeEach, expect, it, vi } from "vitest"
 import { DEFAULT_SETTINGS } from "../../lib/ipc"
 import type * as Ipc from "../../lib/ipc"
 import { PrivacyPane } from "./PrivacyPane"
+import { CloudSession, cloudSettingsSessionOptions } from "../../onboarding/CloudSession"
 
 const mocks = vi.hoisted(() => ({ confirm: vi.fn(), clearLocalIndex: vi.fn() }))
 vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: mocks.confirm, save: vi.fn() }))
@@ -22,7 +23,13 @@ it.each([false, true])(
   async (approved) => {
     mocks.confirm.mockResolvedValue(approved)
     const { container } = render(
-      <PrivacyPane settings={DEFAULT_SETTINGS} loaded update={vi.fn()} info={null} />,
+      <PrivacyPane
+        settings={DEFAULT_SETTINGS}
+        loaded
+        update={vi.fn()}
+        info={null}
+        cloudSession={new CloudSession(undefined, cloudSettingsSessionOptions)}
+      />,
     )
     expect(container).toHaveTextContent(
       "Preferences, scan folders, and repository choices are kept",
@@ -38,7 +45,15 @@ it.each([false, true])(
 )
 
 it("explains the same fixed retention limit as Sessions", () => {
-  render(<PrivacyPane settings={DEFAULT_SETTINGS} loaded update={vi.fn()} info={null} />)
+  render(
+    <PrivacyPane
+      settings={DEFAULT_SETTINGS}
+      loaded
+      update={vi.fn()}
+      info={null}
+      cloudSession={new CloudSession(undefined, cloudSettingsSessionOptions)}
+    />,
+  )
 
   fireEvent.click(screen.getByRole("button", { name: "Session data stays for 30 days" }))
   const policy = screen.getByText(/30 days after their last activity/)
@@ -51,7 +66,13 @@ it("explains the same fixed retention limit as Sessions", () => {
 it("explains selected provider routing without changing saved settings", () => {
   const update = vi.fn()
   const { container } = render(
-    <PrivacyPane settings={DEFAULT_SETTINGS} loaded update={update} info={null} />,
+    <PrivacyPane
+      settings={DEFAULT_SETTINGS}
+      loaded
+      update={update}
+      info={null}
+      cloudSession={new CloudSession(undefined, cloudSettingsSessionOptions)}
+    />,
   )
 
   expect(container).toHaveTextContent(

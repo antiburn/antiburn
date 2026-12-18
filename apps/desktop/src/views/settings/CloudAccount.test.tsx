@@ -71,6 +71,9 @@ it("focuses the sign-in action when upload settings need account setup", async (
   new SettingsTargetFocus().attach(container, "sessions", "cloudUpload", 1)()
   expect(signIn).toHaveFocus()
   expect(signIn).toHaveTextContent("Sign in with GitHub")
+  expect(
+    screen.getByText(/signing in requires analytics linked to your account.*userId/i),
+  ).toBeVisible()
   expect(screen.queryByRole("switch")).toBeNull()
 })
 

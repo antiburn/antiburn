@@ -20,6 +20,7 @@ import { MainOverviewSession, type MainOverviewAdapter } from "./MainOverviewSes
 import { parseSessionFilters, serializeSessionFilters } from "../../lib/sessionFilters"
 
 const mocks = vi.hoisted(() => ({
+  appInfo: vi.fn(),
   getSettings: vi.fn(),
   setSettings: vi.fn(),
   listRecentSessions: vi.fn(),
@@ -140,6 +141,7 @@ async function ready(session: MainActivitySession) {
 }
 beforeEach(() => {
   vi.clearAllMocks()
+  mocks.appInfo.mockReset().mockResolvedValue(null)
   mocks.readCloudAccount.mockReset().mockResolvedValue(null)
   mocks.watchCloudAccount.mockReset().mockResolvedValue(undefined)
   mocks.readSessionCloudSync.mockReset()
@@ -1482,6 +1484,41 @@ describe("MainActivitySession", () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it.each([true, false])(
+    "tracks detail visits only during the Cloud session when signed-out analytics is off (environment disabled: %s)",
+    async (analyticsEnvironmentDisabled) => {
+      mocks.appInfo.mockResolvedValue({
+        analyticsSupported: true,
+        analyticsEnvironmentDisabled,
+      })
+      mocks.watchCloudAccount.mockImplementation(async (handler) => {
+        mocks.events.set("cloudAccount", handler)
+      })
+      const { session } = start()
+      await ready(session)
+      mocks.events.get("settings")!({
+        ...DEFAULT_SETTINGS,
+        analyticsEnabled: analyticsEnvironmentDisabled,
+      })
+      const account = mocks.events.get("cloudAccount")!
+      commitDetail(session)
+      account({
+        status: "offline",
+        analyticsRequired: true,
+      })
+      const key = commitDetail(session)
+      session.noteDetailAction(key, { kind: "sessionDetailTabSelected", tab: "tools" })
+      account({ status: "signed_out", identity: null, analyticsRequired: false })
+      commitDetail(session)
+      session.noteDetailAction(key, { kind: "sessionDetailTabSelected", tab: "cost" })
+      const events = mocks.noteInteraction.mock.calls.map(([event]) => event)
+      expect(events.filter(({ kind }) => kind === "sessionDetailViewed")).toHaveLength(1)
+      expect(events.filter(({ kind }) => kind === "sessionDetailTabSelected")).toEqual([
+        expect.objectContaining({ tab: "tools" }),
+      ])
+    },
+  )
 
   it("retires the visible visit and any pending visit ID across consent changes", async () => {
     const { session } = start()

@@ -113,7 +113,9 @@ struct TimedObservation {
 }
 
 pub(super) fn install(app: &tauri::AppHandle, schedulers: &Schedulers) {
-    if !super::available() || super::environment_disabled() {
+    // Cloud sign-in can enable the sampler after an anonymous opt-out.
+    // The run loop checks the effective capture gate before sampling.
+    if !super::available() {
         return;
     }
     app.manage(ResourceSamplerControl::default());
