@@ -36,11 +36,17 @@ repository cannot produce something that looks like a signed release.
 ### 1.1 The `release` environment
 
 Create an environment named exactly **`release`** (Settings → Environments).
-Store signing credentials in this environment. Only the six build jobs in
-[Application Release](../../.github/workflows/release-app.yml) request it.
-They run after the workflow verifies the source and version.
+Store signing credentials in this environment. Only the six jobs in
+[Build](../../.github/workflows/build.yml) request it. The application Release
+workflow calls Build after it verifies the source and version.
 
-Configure it as:
+When you add a build secret, declare it in `build.yml` under
+`on.workflow_call.secrets` and pass it by name in `release-app.yml` under
+`jobs.build.secrets`. [GitHub requires both steps](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow)
+even for secrets stored only in the environment. If a signing check reports
+a missing secret, check both workflows and the environment before replacing the key.
+
+Configure the `release` environment as follows:
 
 - **Deployment branches and tags:** _Selected branches and tags_ → add the tag
   rule `antiburn-v*` and branch rule `main`. Manual builds run only on `main`.
@@ -81,7 +87,7 @@ bundled CLI with `cloud` on every target. The local Cargo defaults omit Cloud.
 Keep both analytics secrets unset until the privacy policy is ready. A missing
 or invalid endpoint or operator leaves analytics unavailable.
 
-**The updater key is not optional.** Application Release fails if
+**The updater key is not optional.** `build.yml` fails immediately if
 `TAURI_SIGNING_PRIVATE_KEY` is absent, and it fails _before that_ if
 `plugins.updater.pubkey` in `apps/desktop/src-tauri/tauri.conf.json` is still
 empty. Both halves have to exist for an update to be verifiable, and an update

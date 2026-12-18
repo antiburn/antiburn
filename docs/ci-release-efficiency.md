@@ -104,8 +104,8 @@ can restore it. Validate skips debug information for development and test
 builds. Debug assertions and overflow checks stay enabled.
 If a cache is corrupt, delete the affected key and rerun the job.
 
-[Application Release](../.github/workflows/release-app.yml) runs its build
-matrix in the `release` environment after it verifies the release inputs.
+[Application Release](../.github/workflows/release-app.yml) calls
+[Build](../.github/workflows/build.yml) after it verifies the release inputs.
 It does not wait for Validate. Both tag and manual release builds sign all six
 targets: macOS, Linux and Windows on x64 and ARM64. Release also enables
 `windows_arm64` in Installer tests to check both Windows architectures.

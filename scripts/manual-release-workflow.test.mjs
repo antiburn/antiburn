@@ -16,7 +16,8 @@ function readWorkflow(name) {
 }
 
 const workflow = readWorkflow("release-app.yml");
-const matrix = workflow.jobs.build;
+const packaging = readWorkflow("build.yml");
+const matrix = packaging.jobs.build;
 const engine = readWorkflow("release-engine.yml");
 const checks = readWorkflow("dependency-checks.yml");
 
@@ -64,30 +65,35 @@ test("absent, pending, failed or canceled main validation cannot block app build
   );
   assert.equal(workflow.jobs.verify.needs, undefined);
   assert.equal(workflow.jobs.build.needs, "verify");
+  assert.equal(workflow.jobs.build.uses, "./.github/workflows/build.yml");
+  assert.deepEqual(Object.keys(packaging.on), ["workflow_call"]);
   assert.equal(matrix.environment, "release");
+  assert.equal(matrix.needs, undefined);
   assert.equal(matrix.if, undefined);
   assert.doesNotMatch(
-    JSON.stringify(workflow),
+    JSON.stringify([workflow, packaging]),
     /wait-for-main-ci|trusted-main-ci|windows-cloud|actions\/runs|ci\.yml|rust-cache/,
   );
 });
 
-test("only the six verified builds request release signing credentials", () => {
-  assert.equal(matrix.strategy.matrix.include.length, 6);
-  assert.deepEqual(
-    Object.keys(workflow.jobs).filter(
-      (name) => workflow.jobs[name].environment,
+test("the caller passes only the secrets the reusable build reads", () => {
+  const names = new Set(
+    Array.from(
+      JSON.stringify(matrix.steps).matchAll(/\bsecrets\.([A-Z0-9_]+)/g),
+      (match) => match[1],
     ),
-    ["build"],
   );
-  const signing = matrix.steps.find((step) => step.id === "signing");
-  assert.equal(
-    signing.env.UPDATER_KEY,
-    "${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}",
+  assert.ok(names.has("TAURI_SIGNING_PRIVATE_KEY"));
+  assert.deepEqual(
+    new Set(Object.keys(packaging.on.workflow_call.secrets)),
+    names,
   );
-  const collect = matrix.steps.find((step) => step.id === "collect");
-  assert.equal(collect.env.VERSION, "${{ needs.verify.outputs.version }}");
-  assert.equal(collect.env.TAG, "${{ needs.verify.outputs.tag }}");
+  assert.deepEqual(
+    workflow.jobs.build.secrets,
+    Object.fromEntries(
+      Array.from(names, (name) => [name, `\${{ secrets.${name} }}`]),
+    ),
+  );
 });
 
 test("release failures block assembly and drafts", () => {
@@ -233,7 +239,10 @@ test("manual builds use the complete desktop matrix", () => {
 });
 
 test("only tag-triggered drafts have repository write access and GitHub Releases commands", () => {
-  for (const [name, job] of Object.entries(workflow.jobs)) {
+  for (const [name, job] of Object.entries({
+    ...workflow.jobs,
+    packaging: matrix,
+  })) {
     if (job.permissions?.contents === "write") {
       assert.equal(name, "draft");
       assert.equal(job.if, "github.event_name == 'push'");
