@@ -274,6 +274,13 @@ fn ungranted_path_access_with(
                 cache.clear();
             }
         }
+        // A full walk also resolves the parent. Save it, so that the next
+        // file in the same folder checks only its own component.
+        if let (Some(parent), Some(resolved_parent)) = (path.parent(), resolved.parent())
+            && resolved_parent.is_absolute()
+        {
+            cache.insert(parent.to_path_buf(), (now, resolved_parent.to_path_buf()));
+        }
         cache.insert(path.to_path_buf(), (now, resolved));
     }
     decision
@@ -845,6 +852,25 @@ mod tests {
         let (decision, reads) = counted_check(&cache, &store.join("a.jsonl"), later);
         assert!(decision.is_allowed());
         assert_eq!(reads, full + 1);
+    }
+
+    #[test]
+    fn a_full_file_walk_lets_the_next_sibling_read_only_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        for name in ["a.jsonl", "b.jsonl"] {
+            std::fs::write(store.join(name), "{}").unwrap();
+        }
+        let cache = ResolvedPaths::default();
+        let now = Instant::now();
+
+        let (decision, full) = counted_check(&cache, &store.join("a.jsonl"), now);
+        assert!(decision.is_allowed());
+        assert!(full > 2);
+        let (decision, reads) = counted_check(&cache, &store.join("b.jsonl"), now);
+        assert!(decision.is_allowed());
+        assert_eq!(reads, 1);
     }
 
     #[test]
