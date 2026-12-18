@@ -29,6 +29,7 @@ declare global {
       Interaction,
       { kind: "promotionInteraction" }
     >[]
+    __ANTIBURN_SIDEBAR_STEPS__?: string[]
     __ANTIBURN_VISUAL_RESUME_AUTH__?: () => void
     __ANTIBURN_VISUAL_SETTINGS_CALLS__?: Array<{
       command: string
@@ -1030,6 +1031,13 @@ export function isTauri(): boolean {
 }
 
 export async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  if (command === "note_interaction") {
+    const interaction = args?.interaction as { kind: string; step: string } | undefined
+    if (interaction?.kind === "sidebarReauth") {
+      window.__ANTIBURN_SIDEBAR_STEPS__ ??= []
+      window.__ANTIBURN_SIDEBAR_STEPS__.push(interaction.step)
+    }
+  }
   if (new URLSearchParams(window.location.search).get("surface") === "onboarding") {
     window.__ANTIBURN_ONBOARDING_CALLS__ ??= []
     window.__ANTIBURN_ONBOARDING_CALLS__.push(command)

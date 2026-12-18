@@ -232,6 +232,67 @@ describe("MainActivitySession", () => {
     return { session, recover, emit }
   }
 
+  function sidebarSteps() {
+    return mocks.noteInteraction.mock.calls
+      .map(([event]) => event)
+      .filter((event) => event.kind === "sidebarReauth")
+      .map((event) => event.step)
+  }
+
+  it("counts the first visible prompt once per requirement, including a restored window", async () => {
+    const { session, emit } = await startRecovery()
+    const visibility = mocks.events.get("visibility")!
+    expect(sidebarSteps()).toEqual([])
+    visibility(false)
+    session.setSignInButtonVisible(true)
+    expect(sidebarSteps()).toEqual([])
+    visibility(true)
+    emit("reauth_required")
+    session.setSignInButtonVisible(false)
+    session.setSignInButtonVisible(true)
+    visibility(false)
+    visibility(true)
+    expect(sidebarSteps()).toEqual(["prompt_viewed"])
+    emit("signed_in")
+    session.setSignInButtonVisible(false)
+    emit("reauth_required")
+    session.setSignInButtonVisible(true)
+    expect(sidebarSteps()).toEqual(["prompt_viewed", "prompt_viewed"])
+  })
+
+  it("drops attribution on opt-out and does not replay a pending sign-in after opt-in", async () => {
+    const { session, recover, emit } = await startRecovery()
+    const settings = mocks.events.get("settings")!
+    const waiting = { authEnabled: true, status: "waiting" }
+    mocks.beginCloud.mockResolvedValueOnce(waiting).mockResolvedValueOnce(waiting)
+    settings({ ...DEFAULT_SETTINGS, analyticsEnabled: false })
+    session.setSignInButtonVisible(true)
+    await session.beginSignIn(recover)
+    settings(DEFAULT_SETTINGS)
+    emit("signed_in")
+    expect(sidebarSteps()).toEqual([])
+    emit("reauth_required")
+    await session.beginSignIn(recover)
+    settings({ ...DEFAULT_SETTINGS, analyticsEnabled: false })
+    settings(DEFAULT_SETTINGS)
+    emit("rejected")
+    expect(recover).toHaveBeenCalledOnce()
+    expect(sidebarSteps()).toEqual(["prompt_viewed", "sign_in"])
+  })
+
+  it("counts the visible prompt after opt-in without attributing the earlier attempt", async () => {
+    const { session, recover, emit } = await startRecovery()
+    const settings = mocks.events.get("settings")!
+    settings({ ...DEFAULT_SETTINGS, analyticsEnabled: false })
+    session.setSignInButtonVisible(true)
+    mocks.beginCloud.mockResolvedValueOnce({ authEnabled: true, status: "waiting" })
+    await session.beginSignIn(recover)
+    settings(DEFAULT_SETTINGS)
+    expect(sidebarSteps()).toEqual([])
+    emit("cancelled")
+    expect(sidebarSteps()).toEqual(["prompt_viewed"])
+  })
+
   it("keeps the current launch when another account read repeats the sign-in requirement", async () => {
     const { session, recover, emit } = await startRecovery()
     const launch = deferred<CloudSnapshot>()
@@ -279,6 +340,7 @@ describe("MainActivitySession", () => {
     expect(mocks.cancelCloud).toHaveBeenCalledOnce()
     launch.reject(new Error("late"))
     await pending
+    expect(sidebarSteps()).toEqual(["prompt_viewed", "sign_in", "cancel", "cancelled"])
     expect(session.getSnapshot().cloudSignIn).toBe("required")
     expect(recover).not.toHaveBeenCalled()
   })
@@ -298,6 +360,7 @@ describe("MainActivitySession", () => {
     emit(status)
     emit(status)
     expect(recover).toHaveBeenCalledOnce()
+    expect(sidebarSteps()).toEqual(["prompt_viewed", "sign_in", "failure", "open_recovery"])
   })
 
   it("offers recovery when the browser command fails and does not expose the error", async () => {
@@ -305,6 +368,7 @@ describe("MainActivitySession", () => {
     mocks.beginCloud.mockRejectedValueOnce(new Error("private"))
     await session.beginSignIn(recover)
     expect(recover).toHaveBeenCalledExactlyOnceWith()
+    expect(sidebarSteps()).toEqual(["prompt_viewed", "sign_in", "failure", "open_recovery"])
     expect(session.getSnapshot().cloudSignIn).toBe("required")
   })
 
@@ -329,6 +393,7 @@ describe("MainActivitySession", () => {
       expect(session.getSnapshot().cloudSignIn).toBeNull()
       emit("signed_in")
       expect(session.getSnapshot().cloudSignIn).toBeNull()
+      expect(sidebarSteps()).toEqual(["prompt_viewed", "sign_in", "success"])
       expect(recover).not.toHaveBeenCalled()
     } finally {
       vi.useRealTimers()
@@ -363,6 +428,7 @@ describe("MainActivitySession", () => {
       emit(status, status === "offline")
       launch.reject(new Error("late"))
       await pending
+      expect(sidebarSteps()).toEqual(["prompt_viewed", "sign_in"])
       expect(session.getSnapshot().cloudSignIn).toBeNull()
       expect(recover).not.toHaveBeenCalled()
     },

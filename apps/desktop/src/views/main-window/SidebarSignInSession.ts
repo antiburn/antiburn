@@ -1,4 +1,8 @@
 import type { CloudPort, CloudSnapshot } from "../../lib/cloud"
+import type { Interaction } from "../../lib/ipc"
+
+type SidebarEvent = Extract<Interaction, { kind: "sidebarReauth" }>
+type Report = (event: SidebarEvent) => void
 
 export type SidebarSignInState =
   "required" | "opening" | "waiting" | "checking" | "cancelling" | "confirmed" | null
@@ -9,6 +13,9 @@ const CONFIRMATION_MS = 1_500
 export class SidebarSignInSession {
   private state: SidebarSignInState = null
   private revision = 0
+  private report: Report | undefined
+  private reportAttempt: Report | undefined
+  private viewed = false
   private recoverSignIn: (() => void) | undefined
   private confirmation: ReturnType<typeof setTimeout> | undefined
 
@@ -26,9 +33,32 @@ export class SidebarSignInSession {
     this.onReply = onReply
   }
 
+  /** Only the main window supplies a reporter. Opt-out also ends attribution for the current attempt. */
+  setAnalytics(report: Report | undefined, visible: boolean) {
+    this.report = report
+    if (!report) {
+      this.reportAttempt = undefined
+      this.viewed = false
+    } else if (visible && this.state === "required") this.noteView()
+  }
+
+  private noteView() {
+    if (!this.report || this.viewed) return
+    this.viewed = true
+    this.report({ kind: "sidebarReauth", step: "prompt_viewed" })
+  }
+
+  private fail(recover: () => void) {
+    this.reportAttempt?.({ kind: "sidebarReauth", step: "failure" })
+    this.reportAttempt?.({ kind: "sidebarReauth", step: "open_recovery" })
+    this.reportAttempt = undefined
+    recover()
+  }
+
   private publish(state: SidebarSignInState) {
     if (this.state === state) return
     this.state = state
+    if (state === null || state === "confirmed") this.viewed = false
     this.onChange(state)
   }
 
@@ -47,6 +77,10 @@ export class SidebarSignInSession {
 
   async beginSignIn(recover: () => void): Promise<void> {
     if (this.state !== "required") return
+    // A click can precede the first intersection notification.
+    this.noteView()
+    this.reportAttempt = this.report
+    this.reportAttempt?.({ kind: "sidebarReauth", step: "sign_in" })
     this.recoverSignIn = recover
     this.publish("opening")
     await this.runSignInCommand(this.port.begin)
@@ -54,6 +88,7 @@ export class SidebarSignInSession {
 
   async cancelSignIn(): Promise<void> {
     if (this.state !== "waiting") return
+    this.reportAttempt?.({ kind: "sidebarReauth", step: "cancel" })
     this.publish("cancelling")
     await this.runSignInCommand(this.port.cancel)
   }
@@ -71,7 +106,7 @@ export class SidebarSignInSession {
       const recover = this.recoverSignIn
       this.recoverSignIn = undefined
       this.publish(this.state === "cancelling" ? null : "required")
-      recover?.()
+      if (recover) this.fail(recover)
     }
   }
 
@@ -103,6 +138,8 @@ export class SidebarSignInSession {
     this.revision++
     this.recoverSignIn = undefined
     if (recover && authEnabled && status === "signed_in") {
+      this.reportAttempt?.({ kind: "sidebarReauth", step: "success" })
+      this.reportAttempt = undefined
       this.publish("confirmed")
       // Keep the confirmation until the user returns from the browser.
       if (document.hasFocus()) this.startConfirmation()
@@ -113,14 +150,17 @@ export class SidebarSignInSession {
       status === "cancelled" || (status === "reauth_required" && this.state === "cancelling")
     if (authEnabled && cancelled && this.state) cloudSignIn = "required"
     this.publish(cloudSignIn)
-    if (
-      recover &&
-      !cancelled &&
+    if (!recover) return
+    if (cancelled) this.reportAttempt?.({ kind: "sidebarReauth", step: "cancelled" })
+    else if (
       status !== "signed_in" &&
       status !== "signed_out" &&
       !(status === "offline" && reconnecting)
-    )
-      recover()
+    ) {
+      this.fail(recover)
+      return
+    }
+    this.reportAttempt = undefined
   }
 
   dispose() {
@@ -128,5 +168,6 @@ export class SidebarSignInSession {
     this.clearConfirmation()
     this.recoverSignIn = undefined
     this.state = null
+    this.setAnalytics(undefined, false)
   }
 }

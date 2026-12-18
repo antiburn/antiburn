@@ -13,6 +13,7 @@ const labels = {
 
 interface SidebarActions {
   settingsRef: RefObject<HTMLButtonElement | null>
+  onVisibilityChange?: ((visible: boolean) => void) | undefined
   onBegin: () => void
   onCancel: () => void
 }
@@ -23,6 +24,7 @@ export function SidebarSettings({
   settingsRef,
   onBegin,
   onCancel,
+  onVisibilityChange,
 }: SidebarActions & { state: SidebarSignInState; onSettings: () => void }) {
   return (
     <div className="flex items-center gap-2">
@@ -39,6 +41,7 @@ export function SidebarSettings({
         <SidebarSignIn
           state={state}
           settingsRef={settingsRef}
+          onVisibilityChange={onVisibilityChange}
           onBegin={onBegin}
           onCancel={onCancel}
         />
@@ -60,18 +63,30 @@ function SidebarSignIn({
   settingsRef,
   onBegin,
   onCancel,
+  onVisibilityChange,
 }: SidebarActions & { state: keyof typeof labels }) {
   const [drawer, setDrawer] = useState<HTMLDialogElement | null>(null)
   const attach = useCallback(
     (button: HTMLButtonElement | null) => {
       if (!button) return
       setDrawer(button.closest("dialog"))
+      // The compact drawer keeps its controls mounted while closed.
+      const observer =
+        onVisibilityChange && typeof IntersectionObserver !== "undefined"
+          ? new IntersectionObserver((entries) => {
+              const entry = entries.at(-1)
+              if (entry && button.isConnected) onVisibilityChange(entry.isIntersecting)
+            })
+          : undefined
+      observer?.observe(button)
       return () => {
+        observer?.disconnect()
+        onVisibilityChange?.(false)
         if (document.activeElement === button)
           settingsRef.current?.focus({ preventScroll: true })
       }
     },
-    [settingsRef],
+    [settingsRef, onVisibilityChange],
   )
   const busy = state !== "required" && state !== "waiting"
   const tooltip =

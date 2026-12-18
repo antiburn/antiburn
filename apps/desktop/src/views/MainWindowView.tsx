@@ -328,6 +328,7 @@ export function MainWindowView({ sections }: { sections?: readonly MainWindowSec
                 <SidebarSettings
                   settingsRef={settingsButtonRef}
                   state={signIn}
+                  onVisibilityChange={activitySession.setSignInButtonVisible}
                   onSettings={() => {
                     closeNavigation()
                     void openSettings()

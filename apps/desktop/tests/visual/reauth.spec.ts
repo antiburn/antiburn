@@ -23,6 +23,10 @@ async function account(page: Page, status: CloudStatus) {
   )
 }
 
+function sidebarSteps(page: Page) {
+  return page.evaluate(() => window.__ANTIBURN_SIDEBAR_STEPS__ ?? [])
+}
+
 async function resumeAuth(page: Page) {
   await page.waitForFunction(() => !!window.__ANTIBURN_VISUAL_RESUME_AUTH__)
   await page.evaluate(() => window.__ANTIBURN_VISUAL_RESUME_AUTH__?.())
@@ -63,6 +67,7 @@ test("Cloud Dev exercises the sidebar without desktop account actions", async ({
   await expect(step).toHaveText("Cleared")
   await page.getByRole("button", { name: "Reset" }).click()
   await expect(action).toBeVisible()
+  expect(await sidebarSteps(page)).toEqual([])
   await page.goto("/tests/visual/?surface=cloud&cloud=sidebar-sign-in&theme=dark")
   await page.getByRole("radio", { name: "Success", exact: true }).check()
   await expect(success).toBeVisible()
@@ -106,6 +111,30 @@ test("Cloud Dev exercises the sidebar without desktop account actions", async ({
   await expect(step).toHaveText("Reconnected")
   await expect(success).toHaveCount(0)
   expect(await page.evaluate(() => window.__ANTIBURN_VISUAL_SETTINGS_CALLS__ ?? [])).toEqual([])
+  expect(await sidebarSteps(page)).toEqual([])
+})
+
+test("a closed navigation drawer does not count as a sign-in view", async ({ page }) => {
+  await page.setViewportSize({ width: 650, height: 690 })
+  await page.goto(
+    "/tests/visual/?surface=main&promoSession=current&onboarding=complete&onboardingCloud=enabled&cloudSettings=reauth",
+  )
+  const signIn = page.locator("#main-sidebar button[aria-label='Sign in with GitHub']")
+  await expect(signIn).toBeAttached()
+  await expect(signIn).toBeHidden()
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  )
+  expect(await sidebarSteps(page)).toEqual([])
+  await page.getByRole("button", { name: "Open Main navigation" }).click()
+  await expect.poll(() => sidebarSteps(page)).toEqual(["prompt_viewed"])
+  await page.getByRole("button", { name: "Close navigation" }).click()
+  await page.getByRole("button", { name: "Open Main navigation" }).click()
+  await expect(signIn).toBeVisible()
+  expect(await sidebarSteps(page)).toEqual(["prompt_viewed"])
 })
 
 for (const theme of ["light", "dark"] as const) {
@@ -122,6 +151,7 @@ for (const theme of ["light", "dark"] as const) {
     const cancel = page.getByRole("button", { name: "Cancel sign-in" })
     const tip = page.getByRole("tooltip", { name: "Sign in with GitHub to resume uploads." })
     await expect(button).toBeVisible({ timeout: 20_000 })
+    await expect.poll(() => sidebarSteps(page)).toEqual(["prompt_viewed"])
     await page.evaluate(() => document.fonts.ready)
     const bounds = await normal.boundingBox()
     expect(bounds?.height).toBe(28)
@@ -212,6 +242,18 @@ for (const theme of ["light", "dark"] as const) {
       command: "open_settings_window",
       args: { pane: "sessions#cloudUpload" },
     })
+    expect(await sidebarSteps(page)).toEqual([
+      "prompt_viewed",
+      "sign_in",
+      "cancel",
+      "cancelled",
+      "sign_in",
+      "success",
+      "prompt_viewed",
+      "sign_in",
+      "failure",
+      "open_recovery",
+    ])
     for (const [status, name] of [
       ["signed_out", "02-signed-out"],
       ["offline", "07-offline"],

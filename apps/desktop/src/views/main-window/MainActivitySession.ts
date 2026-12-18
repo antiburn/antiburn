@@ -157,9 +157,13 @@ export class MainActivitySession {
   private listRunning = false
   private analytics = new VisitAnalytics()
   private cloudReceiptScope: NonNullable<CloudSnapshot["sessionReceiptScope"]> | null = null
+  private signInButtonVisible = false
   private readonly sidebarSignIn = new SidebarSignInSession(
     desktopCloudPort,
-    (cloudSignIn) => this.update({ cloudSignIn }),
+    (cloudSignIn) => {
+      this.update({ cloudSignIn })
+      if (cloudSignIn === "required") this.syncSignInAnalytics()
+    },
     (account) => this.applyReceiptScope(account),
   )
   private cloudReceiptExpiry: ReturnType<typeof setTimeout> | null = null
@@ -446,6 +450,18 @@ export class MainActivitySession {
       if (isCurrent()) publish(false, failed)
     }
     this.cloudReadQueued = null
+  }
+
+  setSignInButtonVisible = (visible: boolean) => {
+    this.signInButtonVisible = visible
+    this.syncSignInAnalytics()
+  }
+
+  private syncSignInAnalytics() {
+    this.sidebarSignIn.setAnalytics(
+      this.initialized && this.snapshot.settings.analyticsEnabled ? noteInteraction : undefined,
+      this.visible && this.signInButtonVisible,
+    )
   }
 
   beginSignIn = (recover: () => void) => this.sidebarSignIn.beginSignIn(recover)
@@ -874,6 +890,7 @@ export class MainActivitySession {
           }
         : {}),
     })
+    if (next.analyticsEnabled !== previous.analyticsEnabled) this.syncSignInAnalytics()
     if (filterChanged && !this.restoringNavigation) this.onNavigation?.("automatic")
     if (scopeChanged) {
       if (this.listRunning) this.updateListInterests()
@@ -883,6 +900,7 @@ export class MainActivitySession {
   }
 
   private syncActive(): void {
+    this.syncSignInAnalytics()
     const listActive =
       this.initialized &&
       this.visible &&
@@ -971,6 +989,7 @@ export class MainActivitySession {
     this.cancelAllocationRead()
     this.generation += 1
     this.analytics = new VisitAnalytics()
+    this.signInButtonVisible = false
     this.sidebarSignIn.dispose()
     this.applyCloudAccount(null)
     this.workVersion += 1
