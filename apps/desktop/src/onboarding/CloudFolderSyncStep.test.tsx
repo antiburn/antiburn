@@ -1324,6 +1324,246 @@ it("shows action failures next to their retry controls and clears them on retry"
   expect(screen.queryByRole("alert")).not.toBeInTheDocument()
 })
 
+it("skips an unavailable inherited workspace when reviewing a new child", () => {
+  const { dialog, save } = settingsReview({
+    paused: false,
+    catalog: {
+      ...inputs,
+      folders: inputs.folders.map((f) => (f.id === "studio" ? { ...f, parentId: "new" } : f)),
+      workspaces: inputs.workspaces.map((w) =>
+        w.id === "team" ? { ...w, unavailableReason: "workspace-access" as const } : w,
+      ),
+    },
+    seed: { roots: [{ folderId: "new", workspaceId: "team" }], reviewedIds: ["new"] },
+  })
+  expect(dialog.getByRole("button", { name: "Workspace for Studio, Personal" })).toBeVisible()
+  expect(dialog.getByRole("button", { name: "Add and sync" })).toBeEnabled()
+  expect(save).not.toHaveBeenCalled()
+})
+
+function settingsReview(
+  props: {
+    catalog?: FolderSyncInputs
+    seed?: FolderSyncSeed
+    paused?: boolean
+    revision?: string
+  } = {},
+) {
+  const save = vi.fn<FolderSyncEditorConfirmation["save"]>(async (draft) => ({
+    revision: "1:saved",
+    saved: { ...draft, reviewedIds: draft.reviewedIds ?? [] },
+  }))
+  const actions = callbacks()
+  function editor({ catalog = inputs, seed, paused, revision = "0:initial" }: typeof props) {
+    return (
+      <CloudFolderSyncStep
+        settings
+        inputs={catalog}
+        {...(seed && { seed })}
+        actions={actions}
+        uploadPaused={paused}
+        confirmation={{ revision, available: true, needsApprovalIds: [], save }}
+      />
+    )
+  }
+  const view = render(editor(props))
+  fireEvent.click(screen.getByRole("button", { name: "Add Studio" }))
+  const dialog = within(screen.getByRole("dialog"))
+  return {
+    dialog,
+    save,
+    rerender: (patch: typeof props) => view.rerender(editor({ ...props, ...patch })),
+  }
+}
+
+it.each(["ready", "denied"] as const)(
+  "keeps a parent review open when a saved child's access check returns %s",
+  async (accessState) => {
+    const { dialog, save, rerender } = settingsReview({
+      paused: false,
+      seed: { roots: [{ folderId: "brand", workspaceId: "team" }], reviewedIds: ["brand"] },
+      catalog: {
+        ...inputs,
+        folders: inputs.folders.map((folder) =>
+          folder.id === "brand"
+            ? {
+                ...folder,
+                access: "requires-access",
+                accessState: "unavailable",
+                accessPending: true,
+                checkoutPending: true,
+              }
+            : folder,
+        ),
+      },
+    })
+    const confirm = dialog.getByRole("button", { name: "Add and sync" })
+    expect(confirm).toBeDisabled()
+    expect(dialog.getByText("Checking access...")).toBeVisible()
+    expect(dialog.queryByText("Access needed")).toBeNull()
+    expect(dialog.queryByRole("button", { name: "Check again for Brand" })).toBeNull()
+    expect(dialog.getByText("Campaigns")).toBeVisible()
+    rerender({
+      catalog: {
+        ...inputs,
+        folders: [
+          ...inputs.folders.map((folder): FolderSyncInputs["folders"][number] =>
+            folder.id === "brand"
+              ? {
+                  ...folder,
+                  accessState,
+                  access: accessState === "ready" ? "ready" : "requires-access",
+                }
+              : folder,
+          ),
+          {
+            id: "late",
+            parentId: "studio",
+            name: "Late",
+            displayPath: "~/Studio/Late",
+            kind: "repository",
+            access: "ready",
+          },
+        ],
+      },
+    })
+    expect(dialog.queryByText("Checking access...")).toBeNull()
+    expect(dialog.queryByText("Reload saved folders")).toBeNull()
+    expect(
+      dialog.getByRole("button", { name: "Workspace for Brand, Studio Team" }),
+    ).toBeVisible()
+    expect(dialog.queryByText("Late")).toBeNull()
+    expect(save).not.toHaveBeenCalled()
+    if (accessState === "denied") {
+      expect(confirm).toBeDisabled()
+      expect(dialog.getByRole("button", { name: "Check again for Brand" })).toBeVisible()
+      return
+    }
+    expect(confirm).toBeEnabled()
+    await chooseWorkspace("Studio", "Personal")
+    fireEvent.click(confirm)
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect(save).toHaveBeenCalledOnce()
+    expect(save.mock.calls[0]![0]).toMatchObject({
+      roots: [{ folderId: "studio", workspaceId: "personal" }],
+      assignments: { brand: "team" },
+      reviewedIds: ["brand", "studio", "campaigns"],
+    })
+  },
+)
+
+it("preselects the only workspace and waits for a current upload status", () => {
+  const { dialog, save, rerender } = settingsReview({
+    catalog: { ...inputs, workspaces: inputs.workspaces.slice(1) },
+  })
+  expect(
+    dialog.getByText("This folder and its subfolders will sync to Studio Team."),
+  ).toBeVisible()
+  expect(
+    dialog.getAllByRole("button", { name: /^Workspace for .*, Studio Team$/ }),
+  ).toHaveLength(3)
+  expect(dialog.getByRole("button", { name: "Add and sync" })).toBeDisabled()
+  rerender({ paused: false })
+  expect(dialog.getByRole("button", { name: "Add and sync" })).toBeEnabled()
+  rerender({ paused: false, revision: "1:new" })
+  expect(dialog.getByRole("button", { name: "Add and sync" })).toBeDisabled()
+  fireEvent.click(dialog.getByRole("button", { name: "Reload saved folders" }))
+  expect(screen.queryByRole("dialog")).toBeNull()
+  expect(save).not.toHaveBeenCalled()
+})
+
+it("requires an explicit team when no default applies without hiding children", async () => {
+  const { dialog, save } = settingsReview({
+    paused: false,
+    catalog: {
+      ...inputs,
+      workspaces: [
+        { id: "research", kind: "team", label: "Research" },
+        { id: "team", kind: "team", label: "Studio Team" },
+      ],
+    },
+  })
+  const confirm = dialog.getByRole("button", { name: "Add and sync" })
+  expect(
+    dialog.getByRole("button", { name: "Workspace for Brand, Choose workspace" }),
+  ).toBeDisabled()
+  expect(confirm).toBeDisabled()
+  await chooseWorkspace("Studio", "Studio Team")
+  expect(dialog.getByRole("button", { name: "Workspace for Brand, Studio Team" })).toBeEnabled()
+  expect(confirm).toBeEnabled()
+  expect(save).not.toHaveBeenCalled()
+  fireEvent.click(confirm)
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  expect(save.mock.calls[0]![0].roots).toEqual([{ folderId: "studio", workspaceId: "team" }])
+})
+
+it("applies a team that appears during review without including newly discovered folders", async () => {
+  const teams: FolderSyncInputs["workspaces"] = [
+    { id: "research", kind: "team", label: "Research" },
+    { id: "team", kind: "team", label: "Studio Team" },
+  ]
+  const { dialog, save, rerender } = settingsReview({
+    paused: false,
+    catalog: { ...inputs, workspaces: teams },
+  })
+  rerender({
+    catalog: {
+      ...inputs,
+      workspaces: [...teams, { id: "design", kind: "team", label: "Design" }],
+      folders: [
+        ...inputs.folders,
+        {
+          id: "late",
+          name: "Late",
+          displayPath: "~/Studio/Late",
+          kind: "repository",
+          access: "ready",
+          parentId: "studio",
+        },
+      ],
+    },
+  })
+  const confirm = dialog.getByRole("button", { name: "Add and sync" })
+  expect(confirm).toBeDisabled()
+  await chooseWorkspace("Studio", "Design")
+  expect(dialog.getByRole("button", { name: "Workspace for Brand, Design" })).toBeEnabled()
+  fireEvent.click(confirm)
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  expect(save.mock.calls[0]![0]).toMatchObject({
+    roots: [{ folderId: "studio", workspaceId: "design" }],
+    reviewedIds: ["studio", "brand", "campaigns"],
+  })
+})
+
+it("keeps an inaccessible saved team visible until the user replaces it", async () => {
+  const { dialog, save } = settingsReview({
+    paused: false,
+    catalog: {
+      ...inputs,
+      workspaces: [
+        { id: "personal", kind: "personal", label: "Personal" },
+        {
+          id: "team",
+          kind: "team",
+          label: "Studio Team",
+          unavailableReason: "workspace-access",
+        },
+      ],
+    },
+    seed: { roots: [{ folderId: "brand", workspaceId: "team" }], reviewedIds: ["brand"] },
+  })
+  const confirm = dialog.getByRole("button", { name: "Add and sync" })
+  expect(confirm).toBeDisabled()
+  expect(dialog.getByText("Campaigns")).toBeVisible()
+  fireEvent.keyDown(
+    dialog.getByRole("button", { name: "Workspace for Brand, Studio Team (access needed)" }),
+    { key: "ArrowDown" },
+  )
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: "Personal" }))
+  expect(confirm).toBeEnabled()
+  expect(save).not.toHaveBeenCalled()
+})
+
 it("keeps a late checkout out of the confirmation and offers it for review after saving", async () => {
   const save = vi.fn<FolderSyncEditorConfirmation["save"]>(async (draft) => ({
     revision: "0:initial",
@@ -1341,13 +1581,16 @@ it("keeps a late checkout out of the confirmation and offers it for review after
       inputs={inputs}
       actions={actions}
       settings
+      uploadPaused={false}
       confirmation={confirmation}
     />,
   )
   fireEvent.click(screen.getByRole("button", { name: "Add Studio" }))
   await chooseWorkspace("Studio", "Personal")
-  const dialog = screen.getByRole("dialog", { name: "Add this folder to sync?" })
-  const confirm = within(dialog).getByRole("button", { name: "Add folder" })
+  const dialog = screen.getByRole("dialog", {
+    name: "Choose where sessions from ‘Studio’ sync",
+  })
+  const confirm = within(dialog).getByRole("button", { name: "Add and sync" })
   confirm.focus()
   const latest: FolderSyncInputs = {
     ...inputs,
@@ -1368,6 +1611,7 @@ it("keeps a late checkout out of the confirmation and offers it for review after
       inputs={latest}
       actions={actions}
       settings
+      uploadPaused={false}
       confirmation={confirmation}
     />,
   )
@@ -1575,7 +1819,11 @@ it.each([
     )
     const add = screen.getByRole("button", { name: "Add folder" })
     fireEvent.click(add)
-    const dialog = await screen.findByRole("dialog", { name: "Add this folder to sync?" })
+    const dialog = await screen.findByRole("dialog", {
+      name: "Choose where sessions from ‘Documents’ sync",
+    })
+    expect(within(dialog).getByText("Notes")).toBeVisible()
+    expect(within(dialog).getByRole("button", { name: "Add and sync" })).toBeDisabled()
     const retry = within(dialog).getByRole("button", { name: `${action} for Documents` })
     fireEvent.click(retry)
     expect(await within(dialog).findByRole("alert")).toBeVisible()

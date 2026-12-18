@@ -165,7 +165,11 @@ it("shows the empty folder editor while Settings waits for the first snapshot", 
   expect(folderSync.pick).not.toHaveBeenCalled()
 
   fireEvent.click(await screen.findByRole("button", { name: "Choose a folder" }))
-  expect(await screen.findByRole("dialog", { name: "Add this folder to sync?" })).toBeVisible()
+  expect(
+    await screen.findByRole("dialog", {
+      name: "Choose where sessions from ‘Empty folder’ sync",
+    }),
+  ).toBeVisible()
   expect(folderSync.pick).toHaveBeenCalledExactlyOnceWith(binding)
   expect(folderSync.save).not.toHaveBeenCalled()
 })
@@ -454,6 +458,200 @@ it("restores confirmation after a lost Start reply and ignores stale folders und
   expect(screen.queryByRole("heading", { name: "Your folder choices are saved" })).toBeNull()
 })
 
+it("saves the reviewed destinations together while existing uploads continue", async () => {
+  const { port, folderSync, publish, publishStatus } = fixture()
+  const { inputs } = await folderSync.read(binding)
+  const team = "synthetic-team"
+  const personal = binding.destinationId
+  const projects = {
+    ...emptyFolder,
+    id: "projects",
+    name: "Projects",
+    displayPath: "~/Projects",
+  }
+  const folders = ["Brand", "Campaigns", "Website", "Notes"].map((name) => ({
+    ...emptyFolder,
+    id: name,
+    name,
+    parentId: projects.id,
+    displayPath: `~/Projects/${name}`,
+  }))
+  publish({
+    inputs: { ...inputs, folders: [projects, ...folders], suggestionIds: ["projects"] },
+    saved: {
+      roots: [
+        { folderId: "Brand", workspaceId: team },
+        { folderId: "Campaigns", workspaceId: personal },
+      ],
+      reviewedIds: ["Brand", "Campaigns"],
+    },
+  })
+  publishStatus({ hasApprovals: true, syncing: true })
+  render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
+  const add = await screen.findByRole("button", { name: "Add Projects" })
+  fireEvent.click(add)
+  function review() {
+    return within(screen.getByRole("dialog"))
+  }
+  async function select(
+    folder: string,
+    workspace: string,
+    prompt?: "cancel" | "remember" | "confirm",
+  ) {
+    fireEvent.keyDown(
+      review().getByRole("button", { name: new RegExp(`^Workspace for ${folder},`) }),
+      { key: "ArrowDown" },
+    )
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: workspace }))
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull())
+    if (prompt) {
+      const dialog = within(
+        review().getByRole("group", { name: `Confirm workspace for ${folder}` }),
+      )
+      expect(screen.getAllByRole("dialog")).toHaveLength(1)
+      expect(review().getByRole("button", { name: "Add and sync" })).toBeDisabled()
+      const skip = dialog.getByRole("checkbox", { name: "Don’t ask again for this workspace" })
+      expect(skip).not.toBeChecked()
+      if (prompt !== "confirm") fireEvent.click(skip)
+      fireEvent.click(
+        dialog.getByRole("button", {
+          name: prompt === "cancel" ? "Keep Team" : "Change workspace",
+        }),
+      )
+      expect(folderSync.save).not.toHaveBeenCalled()
+      if (prompt === "cancel") return
+    }
+    expect(
+      review().getByRole("button", { name: `Workspace for ${folder}, ${workspace}` }),
+    ).toBeVisible()
+  }
+  expect(review().getByText(/Saved choices stay in place/)).toBeVisible()
+  expect(review().queryByText("Saved")).toBeNull()
+  expect(review().getByText("4 subfolders")).toBeVisible()
+  expect(review().queryByRole("button", { name: /Remove|Collapse|Expand/ })).toBeNull()
+  await select("Projects", "Team")
+  expect(
+    review().getByRole("button", { name: "Workspace for Campaigns, Personal" }),
+  ).toBeVisible()
+  expect(review().getByRole("button", { name: "Workspace for Website, Team" })).toBeVisible()
+  await select("Website", "Personal", "cancel")
+  expect(review().getByRole("button", { name: "Workspace for Website, Team" })).toBeVisible()
+  await select("Website", "Personal", "remember")
+  await select("Notes", "Personal")
+  expect(folderSync.save).not.toHaveBeenCalled()
+  fireEvent.click(review().getByRole("button", { name: "Cancel" }))
+  expect(add).toHaveFocus()
+  expect(folderSync.save).not.toHaveBeenCalled()
+  fireEvent.click(add)
+  expect(
+    review().getByRole("button", { name: "Workspace for Projects, Personal" }),
+  ).toBeVisible()
+  await select("Projects", "Team")
+  await select("Website", "Personal", "confirm")
+  publishStatus({ sessionsUploaded: 3 })
+  expect(folderSync.save).not.toHaveBeenCalled()
+  expect(review().getByText("Sync starts immediately.")).toBeVisible()
+  expect(review().getByText(/Full sessions active in the last 30 days/)).toBeVisible()
+  fireEvent.click(review().getByRole("button", { name: "Add and sync" }))
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  expect(folderSync.save).toHaveBeenCalledExactlyOnceWith(
+    binding,
+    expect.objectContaining({
+      mode: "settings",
+      expectedRevision: "0:initial",
+      selection: {
+        roots: [{ folderId: "projects", workspaceId: team }],
+        assignments: { Brand: team, Campaigns: personal, Website: personal },
+        excludedIds: [],
+        reviewedIds: ["Brand", "Campaigns", "projects", "Website", "Notes"],
+      },
+      approveFolderIds: ["projects", "Website", "Notes"],
+      assignments: expect.arrayContaining([
+        expect.objectContaining({
+          folderId: "Website",
+          workspaceId: personal,
+          assignment: "explicit",
+        }),
+        expect.objectContaining({
+          folderId: "Notes",
+          workspaceId: team,
+          assignment: "inherited",
+        }),
+      ]),
+    }),
+  )
+  expect(folderSync.setPaused).not.toHaveBeenCalled()
+  expect(folderSync.syncNow).not.toHaveBeenCalled()
+})
+
+it("limits an ancestor access grant to the picked branch and waits for confirmation", async () => {
+  const { port, folderSync, publish } = fixture()
+  const { inputs } = await folderSync.read(binding)
+  const root = {
+    ...emptyFolder,
+    id: "home",
+    name: "Home",
+    accessState: "requires-access" as const,
+  }
+  const studio = { ...emptyFolder, id: "studio", name: "Studio", parentId: root.id }
+  const brand = { ...emptyFolder, id: "brand", name: "Brand", parentId: studio.id }
+  const sibling = { ...emptyFolder, id: "other", name: "Other", parentId: root.id }
+  publish({
+    inputs: { ...inputs, folders: [root, studio, brand, sibling], suggestionIds: ["studio"] },
+  })
+  folderSync.requestAccess.mockImplementationOnce(async () => {
+    publish({
+      inputs: {
+        ...inputs,
+        folders: [
+          { ...root, accessState: "ready" },
+          studio,
+          brand,
+          sibling,
+          { ...brand, id: "website", name: "Website" },
+        ],
+        suggestionIds: ["studio"],
+      },
+    })
+    return folderSync.read(binding)
+  })
+  render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
+  fireEvent.click(await screen.findByRole("button", { name: "Add Studio" }))
+  const dialog = within(screen.getByRole("dialog"))
+  const confirm = dialog.getByRole("button", { name: "Add and sync" })
+  expect(confirm).toBeDisabled()
+  expect(dialog.getByText("Brand")).toBeVisible()
+  fireEvent.click(dialog.getByRole("button", { name: "Allow access for Home" }))
+  expect(await dialog.findByText("Website")).toBeVisible()
+  expect(dialog.queryByText("Other")).toBeNull()
+  expect(folderSync.save).not.toHaveBeenCalled()
+  await waitFor(() => expect(confirm).toBeEnabled())
+  fireEvent.click(confirm)
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  expect(folderSync.save).toHaveBeenCalledExactlyOnceWith(
+    binding,
+    expect.objectContaining({
+      selection: expect.objectContaining({ reviewedIds: ["studio", "brand", "website"] }),
+      approveFolderIds: ["studio", "brand", "website"],
+    }),
+  )
+})
+
+it("adds a folder without resuming paused uploads", async () => {
+  const { port, folderSync, publishStatus } = fixture()
+  publishStatus({ paused: true })
+  render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
+  fireEvent.click(await screen.findByRole("button", { name: "Add folder" }))
+  const dialog = within(await screen.findByRole("dialog"))
+  expect(dialog.getByText("Uploads wait until you resume sync.")).toBeVisible()
+  expect(dialog.queryByText("Sync starts immediately.")).toBeNull()
+  fireEvent.click(dialog.getByRole("button", { name: "Add folder" }))
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  expect(folderSync.save).toHaveBeenCalledOnce()
+  expect(folderSync.setPaused).not.toHaveBeenCalled()
+  expect(folderSync.syncNow).not.toHaveBeenCalled()
+})
+
 it("saves a Settings change only on confirmation and publishes one durable status line", async () => {
   const { port, folderSync, publishStatus } = fixture()
   folderSync.save.mockRejectedValueOnce(new Error("database failed"))
@@ -466,7 +664,11 @@ it("saves a Settings change only on confirmation and publishes one durable statu
   expect(add).toHaveFocus()
   expect(folderSync.save).not.toHaveBeenCalled()
   fireEvent.click(add)
-  const dialog = await screen.findByRole("dialog", { name: "Add this folder to sync?" })
+  const dialog = await screen.findByRole("dialog", {
+    name: "Choose where sessions from ‘Empty folder’ sync",
+  })
+  expect(within(dialog).getByText("0 subfolders found.")).toBeVisible()
+  expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus()
   fireEvent.keyDown(
     within(dialog).getByRole("button", { name: /Workspace for Empty folder/ }),
     {
@@ -474,7 +676,7 @@ it("saves a Settings change only on confirmation and publishes one durable statu
     },
   )
   fireEvent.click(await screen.findByRole("menuitemradio", { name: "Team" }))
-  const confirm = within(dialog).getByRole("button", { name: "Add folder" })
+  const confirm = within(dialog).getByRole("button", { name: "Add and sync" })
   expect(folderSync.save).not.toHaveBeenCalled()
   fireEvent.click(confirm)
   expect(await within(dialog).findByRole("alert")).toHaveTextContent(
@@ -851,6 +1053,29 @@ it("keeps recent progress on a read failure and drops it when saved choices chan
   )
 })
 
+it("retries status inside the review without losing edits or starting uploads", async () => {
+  const { port, folderSync } = fixture()
+  const status = await folderSync.readStatus(binding)
+  folderSync.readStatus.mockRejectedValue(new Error("status unavailable"))
+  render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
+  expect(await screen.findByTitle("Could not check sync status")).toBeVisible()
+  fireEvent.click(await screen.findByRole("button", { name: "Add folder" }))
+  const dialog = within(await screen.findByRole("dialog"))
+  fireEvent.keyDown(
+    dialog.getByRole("button", { name: "Workspace for Empty folder, Personal" }),
+    { key: "ArrowDown" },
+  )
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: "Team" }))
+  expect(dialog.getByRole("button", { name: "Add and sync" })).toBeDisabled()
+  folderSync.readStatus.mockResolvedValue({ ...status, paused: true })
+  fireEvent.click(dialog.getByRole("button", { name: "Retry sync status" }))
+  expect(await dialog.findByRole("button", { name: "Add folder" })).toBeEnabled()
+  expect(dialog.getByRole("button", { name: "Workspace for Empty folder, Team" })).toBeVisible()
+  expect(folderSync.save).not.toHaveBeenCalled()
+  expect(folderSync.setPaused).not.toHaveBeenCalled()
+  expect(folderSync.syncNow).not.toHaveBeenCalled()
+})
+
 it("can retry a cold status failure without starting a check", async () => {
   const { port, folderSync, publishStatus } = fixture()
   publishStatus({ hasApprovals: true, coverageComplete: true })
@@ -1072,7 +1297,9 @@ it("keeps committed folder choices if the status refresh fails and an older read
   const { port, folderSync, publish } = fixture()
   render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
   fireEvent.click(await screen.findByRole("button", { name: "Add folder" }))
-  const dialog = await screen.findByRole("dialog", { name: "Add this folder to sync?" })
+  const dialog = await screen.findByRole("dialog", {
+    name: "Choose where sessions from ‘Empty folder’ sync",
+  })
   fireEvent.keyDown(
     within(dialog).getByRole("button", { name: /Workspace for Empty folder/ }),
     {
@@ -1091,7 +1318,7 @@ it("keeps committed folder choices if the status refresh fails and an older read
     )
     .mockRejectedValueOnce(new Error("Could not read status"))
   publish({})
-  fireEvent.click(within(dialog).getByRole("button", { name: "Add folder" }))
+  fireEvent.click(within(dialog).getByRole("button", { name: "Add and sync" }))
   expect(await screen.findByText("Could not check folders to sync.")).toBeVisible()
   expect(dialog).not.toBeInTheDocument()
   await act(async () => finishOldRead(oldSnapshot))
@@ -1135,7 +1362,9 @@ it("requires review after a stale Settings revision and reloads the confirmed ch
   const session = new CloudSession(port, cloudSettingsSessionOptions)
   render(<SettingsCloud session={session} />)
   fireEvent.click(await screen.findByRole("button", { name: "Add folder" }))
-  const dialog = await screen.findByRole("dialog", { name: "Add this folder to sync?" })
+  const dialog = await screen.findByRole("dialog", {
+    name: "Choose where sessions from ‘Empty folder’ sync",
+  })
   fireEvent.keyDown(
     within(dialog).getByRole("button", { name: /Workspace for Empty folder/ }),
     {
@@ -1143,6 +1372,8 @@ it("requires review after a stale Settings revision and reloads the confirmed ch
     },
   )
   fireEvent.click(await screen.findByRole("menuitemradio", { name: "Team" }))
+  const confirm = within(dialog).getByRole("button", { name: "Add and sync" })
+  fireEvent.click(confirm)
   publish({
     revision: "1:other-window",
     saved: {
@@ -1150,8 +1381,6 @@ it("requires review after a stale Settings revision and reloads the confirmed ch
       reviewedIds: ["empty"],
     },
   })
-  const confirm = within(dialog).getByRole("button", { name: "Add folder" })
-  fireEvent.click(confirm)
   expect(await within(dialog).findByRole("alert")).toHaveTextContent(
     "Saved folder choices changed",
   )

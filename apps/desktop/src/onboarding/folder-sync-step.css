@@ -551,6 +551,154 @@
   min-height: 36px;
   padding: 6px 12px;
 }
+/* Override the macOS scroll viewport rule while the review is open. */
+.settings-content:has(.folder-sync-dialog[data-folder-review][open]) {
+  overflow-y: hidden !important;
+}
+.folder-sync-dialog[data-folder-review][open] {
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: min(800px, calc(100% - 48px));
+  min-height: min(264px, calc(100% - 48px));
+  padding-block: 20px;
+  overflow-wrap: anywhere;
+}
+.folder-sync-dialog[data-folder-review] :where(h2, p, .folder-sync-dialog-actions) {
+  margin: 0;
+}
+.folder-sync-dialog[data-folder-review] h2 + p {
+  margin-top: -10px;
+}
+.folder-review-list {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  margin-block: auto;
+}
+.folder-review-list .folder-sync-row {
+  --folder-sync-disclosure-size: 14px;
+  flex: none;
+  padding-inline-end: 14px;
+}
+.folder-review-list .folder-sync-actions {
+  grid-template-columns: minmax(0, 187px);
+}
+@container (width > 460px) {
+  .folder-review-list .folder-sync-metadata:not(:has(> :nth-child(4))) {
+    flex-wrap: nowrap;
+  }
+}
+@container (max-width: 620px) {
+  .folder-review-list .folder-sync-row {
+    grid-template-columns: 20px minmax(0, 1fr) minmax(0, min(45%, 187px));
+    gap: 3px 8px;
+    padding-block: 7px;
+  }
+  .folder-review-list .folder-sync-identity {
+    display: contents;
+  }
+  .folder-review-list .folder-sync-title {
+    grid-area: 1 / 2;
+    min-width: 0;
+  }
+  .folder-review-list .folder-sync-title > strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .folder-review-list .folder-sync-actions {
+    grid-area: 1 / 3;
+    width: 100%;
+  }
+  .folder-review-list .folder-sync-metadata {
+    grid-area: 2 / 2 / auto / -1;
+  }
+}
+@container (max-width: 460px) {
+  .folder-review-list .folder-sync-metadata > .folder-sync-path {
+    flex-basis: 100%;
+  }
+  .folder-review-list .folder-sync-path + span::before {
+    content: none;
+  }
+}
+.folder-review-list .folder-sync-row[data-choosing] {
+  background: var(--color-onboarding-paper);
+  box-shadow:
+    inset 0 1px var(--color-onboarding-edge),
+    inset 0 -1px var(--color-onboarding-edge);
+  margin-inline: 1px;
+  padding-block: 9px 13px;
+  row-gap: 6px;
+}
+.folder-review-change {
+  grid-column: 2 / -1;
+  min-width: 0;
+  display: grid;
+  gap: 9px;
+}
+.folder-review-question .folder-sync-change-name {
+  vertical-align: middle;
+}
+.folder-review-change-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.folder-review-change-actions .folder-sync-skip-prompt {
+  margin: 0;
+  min-height: 0;
+}
+.folder-review-change-actions .folder-sync-dialog-actions {
+  scroll-margin-block: 16px;
+  margin-left: auto;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.folder-review-change-actions button {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@container (max-width: 460px) {
+  .folder-review-change {
+    grid-column: 1 / -1;
+  }
+}
+.folder-review-scroll {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 48px;
+  border-top: 1px solid var(--color-onboarding-edge);
+}
+.folder-review-viewport {
+  min-height: 0;
+  height: auto;
+}
+.folder-review-issue,
+.folder-review-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.folder-review-issue {
+  align-items: flex-start;
+}
+.folder-review-footer .folder-sync-dialog-actions {
+  flex: none;
+  flex-wrap: wrap;
+}
+@media (min-width: 800px) {
+  .folder-review-footer {
+    flex-direction: row;
+    align-items: center;
+  }
+}
 .folder-sync-dialog[data-fixed-actions][open] {
   display: flex;
   flex-direction: column;

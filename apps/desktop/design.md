@@ -2214,7 +2214,23 @@ Organization badges explain repository ownership. Blocked folders retain a
 Resolve access action and removal control. Parent removal with explicit
 descendants offers Remove all or Keep all subfolders in one native dialog.
 
-The folder review dialog uses **Add this folder to sync?** and **Add folder**.
+Setup uses **Add this folder to sync?** and **Add folder**. In Settings, use
+**Choose where sessions from ‘{folder}’ sync**. Keep the parent visible and
+scroll only the expanded subfolders. Lock the Settings scroll position while
+the review is open. Reuse folder identities and workspace
+pickers without disclosure, removal controls, or saved labels. Use an 800px
+width for every review, including a single folder. Start at 264px tall and
+center short lists between the header and footer. Grow with the list and
+cap both dimensions to keep 24px clear on every side. In narrow windows, keep the name beside
+the workspace and move the path and counts below both. Keep the
+30-day upload disclosure and **Add and sync** visible. Use **Add folder**
+when uploads are paused.
+
+Confirm an inherited workspace override inline beneath its row. Keep the folder details,
+scrolling and footer Cancel available. Disable the pickers and final action until
+the user chooses Keep or Change workspace. Focus Keep and reveal the row. Escape
+dismisses the inline choice first. Wrap actions in narrow windows.
+
 The **Change where this folder syncs?** dialog shows **Folder** and **Sync to**
 in two rows.
 Use full names in content-width pills with `surface-secondary` fill and a folder
@@ -2223,9 +2239,10 @@ available width. Reveal the complete name on hover or focus and keep it visible
 as a keyboard-focused pill scrolls into view. Use the shared 20px gap above the
 actions. In short windows,
 scroll the details and keep **Cancel** and **Change workspace** visible.
-Show the setup opt-out for Personal and team destinations when a subfolder
+Show the opt-out during setup and Add folder review for Personal and team destinations when a subfolder
 switches away from its parent's workspace. Keep it below the details and align
-its checkbox with the first line of the label.
+its checkbox with the first line of the label. During review, remember the destination only
+until the review closes. Return focus to the picker after confirmation or cancellation.
 
 Pointer disclosure uses duration-medium and ease-out-quart for linked height,
 opacity and chevron transitions. Keyboard reveals and dialogs are immediate.
