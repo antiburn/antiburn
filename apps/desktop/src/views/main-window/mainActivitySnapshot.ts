@@ -130,6 +130,38 @@ export function cloudStatusKey(entry: SessionListEntry): string {
   return entry.sourceRevision ? JSON.stringify([key, entry.sourceRevision]) : key
 }
 
+export function cloudSyncSubject(entry: SessionListEntry) {
+  return {
+    agent: entry.agent,
+    sessionId: entry.sessionId ?? "",
+    wslDistro: entry.wslDistro ?? null,
+    remoteHostId: entry.remoteHostId ?? null,
+    ...(entry.sourceRevision ? { sourceRevision: entry.sourceRevision } : {}),
+  }
+}
+
+/** The list can change while the desktop reads a page of sync results. */
+export function cloudSyncRows(
+  entries: readonly SessionListEntry[],
+  known: ReadonlyMap<string, SessionCloudSyncStatus>,
+) {
+  const statuses = new Map<string, SessionCloudSyncStatus>()
+  let missing = false
+  let checkPending = false
+  for (const entry of entries) {
+    if (!entry.sessionId) continue
+    const key = cloudStatusKey(entry)
+    const status = known.get(key)
+    if (status) {
+      statuses.set(key, status)
+      checkPending ||= !!status.workspaceCheckPending
+    } else {
+      missing = true
+    }
+  }
+  return { statuses, missing, checkPending }
+}
+
 /** Use the displayed day groups for default selection and adjacent navigation. */
 export function orderedActivityEntries(
   snapshot: Pick<MainActivitySnapshot, "entries" | "settings" | "now">,

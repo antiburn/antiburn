@@ -6,7 +6,6 @@ import {
   readSessionCloudSync,
   watchSessionCloudSync,
   type CloudSnapshot,
-  type SessionCloudSyncStatus,
 } from "../../lib/cloud"
 import { activityDayAge, isWithinActivityDays } from "../../components/activity/activityWindow"
 import { toActivityEntries, toActivityEntry } from "../../lib/activityEntries"
@@ -62,6 +61,8 @@ import {
   activityEntryKey,
   analysisSurfaceState,
   cloudStatusKey,
+  cloudSyncRows,
+  cloudSyncSubject,
   hasUnlistedPatch,
   initialActivitySnapshot,
   orderedActivityEntries,
@@ -390,49 +391,21 @@ export class MainActivitySession {
         continue
       }
       const isCurrent = () => this.snapshot.active && this.cloudRevision === revision
-      const statuses = new Map<string, SessionCloudSyncStatus>()
-      for (const entry of loaded) {
-        const key = cloudStatusKey(entry)
-        const status = previous.get(key)
-        if (status) statuses.set(key, status)
-      }
-      const publish = (reading: boolean, failed = false) => {
-        const current = new Map<string, SessionCloudSyncStatus>()
-        let missing = false
-        let checkPending = false
-        for (const entry of this.snapshot.entries ?? []) {
-          if (!entry.sessionId) continue
-          const key = cloudStatusKey(entry)
-          const status = statuses.get(key)
-          if (status) {
-            current.set(key, status)
-            checkPending ||= !!status.workspaceCheckPending
-          } else {
-            missing = true
-          }
-        }
+      const { statuses, missing } = cloudSyncRows(loaded, previous)
+      const publish = (reading: boolean, failed: boolean) => {
+        const current = cloudSyncRows(this.snapshot.entries ?? [], statuses)
         this.update({
-          cloudSyncStatuses: current,
-          cloudSyncReading: reading && missing,
-          cloudSyncError: checkPending || (failed && missing),
+          cloudSyncStatuses: current.statuses,
+          cloudSyncReading: reading && current.missing,
+          cloudSyncError: current.checkPending || (failed && current.missing),
         })
       }
-      if (entries.some((entry) => !statuses.has(cloudStatusKey(entry)))) {
-        this.update({ cloudSyncReading: true })
-      }
+      if (missing) this.update({ cloudSyncReading: true })
       let failed = false
       for (let offset = 0; offset < entries.length && isCurrent(); offset += 50) {
         const page = entries.slice(offset, offset + 50)
         try {
-          const result = await readSessionCloudSync(
-            page.map((entry) => ({
-              agent: entry.agent,
-              sessionId: entry.sessionId ?? "",
-              wslDistro: entry.wslDistro ?? null,
-              remoteHostId: entry.remoteHostId ?? null,
-              ...(entry.sourceRevision ? { sourceRevision: entry.sourceRevision } : {}),
-            })),
-          )
+          const result = await readSessionCloudSync(page.map(cloudSyncSubject))
           if (!isCurrent()) break
           if (result === null) {
             this.applyCloudAccount(null)
