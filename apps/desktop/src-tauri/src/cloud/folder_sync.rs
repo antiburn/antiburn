@@ -8,6 +8,8 @@ mod selection;
 mod source_scan;
 mod sources;
 pub(crate) mod status;
+mod store_identity;
+mod store_migration;
 mod worker;
 
 pub(super) use worker::start;
@@ -319,7 +321,11 @@ async fn open_queue(path: PathBuf) -> anyhow::Result<Queue> {
     queue
         .write(|transaction| {
             transaction.execute_batch(
-                "CREATE TABLE IF NOT EXISTS cloud_folder_editor (
+                "CREATE TABLE IF NOT EXISTS cloud_store_alias (
+                    stable TEXT PRIMARY KEY NOT NULL,
+                    original TEXT UNIQUE NOT NULL
+                ) STRICT;
+                CREATE TABLE IF NOT EXISTS cloud_folder_editor (
                     owner TEXT PRIMARY KEY NOT NULL,
                     json TEXT NOT NULL
                 ) STRICT;
@@ -345,6 +351,7 @@ async fn open_queue(path: PathBuf) -> anyhow::Result<Queue> {
                              json_extract(CAST(selection AS TEXT), '$.locator.native_session_id'))
                   ) WHERE state = 'accepted' AND receipt IS NOT NULL;",
             )?;
+            store_migration::restore(transaction)?;
             Ok::<_, anyhow::Error>(())
         })
         .await
