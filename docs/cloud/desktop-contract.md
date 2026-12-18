@@ -502,8 +502,19 @@ the nearest reviewed folder in the proved ancestry controls the match. A
 reviewed exclusion or blocked folder does not fall through to a parent rule.
 A path match cannot cross an unreviewed checkout boundary. Provider databases
 and the private upload directory still have separate replacement checks.
-On macOS a change in the mounted device number alone does not invalidate the
-same upload directory or provider store on that volume.
+Desktop identifies each provider store by account, provider, location, volume
+and file replacement evidence. It checks macOS volume UUIDs, Windows volume
+GUIDs and Linux filesystem UUIDs or filesystem IDs. A mounted device number
+does not identify a new store. A changed volume identifier needs verification.
+If volume evidence is missing, Desktop can still check an existing, unmigrated
+approval against its original identity. It cannot assign a new portable identity.
+
+On upgrade, an exact match to a previous approval keeps its original upload
+ID. Desktop saves that association before using it. It does not rewrite the
+approval date, pending requests or receipts. If the original device number
+changed before migration, Desktop can recover it on macOS for stores on the
+same volume as the saved upload directory. An unproved match cannot inherit
+an approval.
 
 An expanded folder or a folder without child rows counts sessions that touched
 that exact folder. A collapsed parent includes all descendants, even when the

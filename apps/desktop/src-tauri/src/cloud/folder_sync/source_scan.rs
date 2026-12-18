@@ -123,7 +123,9 @@ pub(super) async fn inventory(
                 if !antiburn_local::discovery::source_path_access(path).is_allowed() {
                     return Err(Error::InvalidSource);
                 }
-                scope_id(&owner, root).map(Some)
+                let keys = store_keys(&owner, root.source_kind, path)?;
+                super::store_migration::adopt(&store, &owner, keys.stable, keys.legacy, &current)
+                    .map(Some)
             };
             loop {
                 let page = discovery
@@ -532,20 +534,19 @@ fn current_account(app: &AppHandle, generation: u64) -> bool {
         == generation
 }
 
-fn scope_id(owner: &PolicyOwner, source: &SourceSelection) -> Result<String, Error> {
-    scope_at(owner, source.source_kind, Path::new(&source.path))
-}
-
 /// Find the original store behind a saved locator. File locators contain the
 /// transcript path, so identify their granted ancestor by its exact scope ID.
 /// A path-only scope cannot prove continuity after an upgrade.
 pub(super) fn matching_store(owner: &PolicyOwner, locator: &SourceLocator) -> Option<PathBuf> {
-    const SCOPE_PREFIX: &str = "source-v2-";
-    if !locator.source_scope_id.starts_with(SCOPE_PREFIX) {
+    if !locator.source_scope_id.starts_with("source-v2-")
+        && !locator.source_scope_id.starts_with("source-v3-")
+    {
         return None;
     }
     let kind = SourceKind::from(locator.format);
-    let matches = |path| scope_at(owner, kind, path).is_ok_and(|id| id == locator.source_scope_id);
+    let matches = |path| {
+        store_keys(owner, kind, path).is_ok_and(|keys| keys.matches(&locator.source_scope_id))
+    };
     if kind.is_codex_or_pi() {
         locator
             .location
@@ -571,11 +572,11 @@ pub(super) fn matches_open_store(
         return false;
     };
     let kind = SourceKind::from(locator.format);
-    scope_with_identities(owner, kind, &root).is_ok_and(|(scope, opened)| {
-        scope == locator.source_scope_id
+    store_keys(owner, kind, &root).is_ok_and(|keys| {
+        keys.matches(&locator.source_scope_id)
             && candidate
                 .store_identities(&root)
-                .is_ok_and(|ids| ids == opened)
+                .is_ok_and(|ids| ids == keys.opened)
     })
 }
 
@@ -672,6 +673,27 @@ fn scope_with_identities(
     kind: SourceKind,
     path: &Path,
 ) -> Result<(String, StoreFileIds), Error> {
+    let keys = store_keys(owner, kind, path)?;
+    Ok((
+        super::store_migration::resolve(keys.stable.unwrap_or(keys.legacy))?,
+        keys.opened,
+    ))
+}
+
+struct StoreKeys {
+    stable: Option<String>,
+    legacy: String,
+    opened: StoreFileIds,
+}
+
+impl StoreKeys {
+    fn matches(&self, expected: &str) -> bool {
+        super::store_migration::matches(self.stable.as_deref(), &self.legacy, expected)
+    }
+}
+
+/// Read replacement evidence for each store component, including mounted directories.
+fn store_keys(owner: &PolicyOwner, kind: SourceKind, path: &Path) -> Result<StoreKeys, Error> {
     #[cfg(unix)]
     fn identity(path: &Path, directory: bool) -> Result<(u64, u64, std::time::SystemTime), Error> {
         use std::os::unix::fs::MetadataExt;
@@ -706,19 +728,19 @@ fn scope_with_identities(
         Ok((first, second, file.metadata()?.created()?))
     }
 
-    let mut identities = vec![identity(path, kind != SourceKind::OpenCodeSqliteV2)?];
+    let mut paths = vec![(path.to_path_buf(), kind != SourceKind::OpenCodeSqliteV2)];
     match kind {
         SourceKind::CursorIdeComposer => {
             let user = path
                 .parent()
                 .and_then(Path::parent)
                 .ok_or(Error::InvalidSource)?;
-            identities.push(identity(&path.join("state.vscdb"), false)?);
-            identities.push(identity(&user.join("globalStorage/state.vscdb"), false)?);
+            paths.push((path.join("state.vscdb"), false));
+            paths.push((user.join("globalStorage/state.vscdb"), false));
         }
         SourceKind::CursorCliAgentJsonl => {
             let cursor = path.ancestors().nth(3).ok_or(Error::InvalidSource)?;
-            identities.push(identity(&cursor.join("chats"), true)?);
+            paths.push((cursor.join("chats"), true));
         }
         _ => {}
     }
@@ -726,7 +748,42 @@ fn scope_with_identities(
     let binding = super::legacy_spool_device();
     #[cfg(not(target_os = "macos"))]
     let binding = None;
-    store_scope(owner, kind, path, identities, binding)
+    let mut identities = Vec::new();
+    let mut evidence = Vec::new();
+    for (component, directory) in paths {
+        let id = identity(&component, directory)?;
+        let volume = super::store_identity::volume_key(&component);
+        if identity(&component, directory)? != id {
+            return Err(Error::InvalidSource);
+        }
+        evidence.push((volume, id.1, id.2));
+        identities.push(id);
+    }
+    let stable = evidence
+        .iter()
+        .all(|id| id.0.is_some())
+        .then(|| stable_scope(owner, kind, path, &evidence))
+        .transpose()?;
+    let (legacy, opened) = store_scope(owner, kind, path, identities, binding)?;
+    Ok(StoreKeys {
+        stable,
+        legacy,
+        opened,
+    })
+}
+
+fn stable_scope(
+    owner: &PolicyOwner,
+    kind: SourceKind,
+    path: &Path,
+    evidence: &[(Option<String>, u64, std::time::SystemTime)],
+) -> Result<String, Error> {
+    let input =
+        serde_json::to_vec(&(owner, kind, path, evidence)).map_err(|_| Error::InvalidIdentity)?;
+    Ok(format!(
+        "source-v3-{}",
+        URL_SAFE_NO_PAD.encode(Sha256::digest(input))
+    ))
 }
 
 /// Use the original spool device only when every component shares its
