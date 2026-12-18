@@ -43,6 +43,10 @@ pub(super) const MAX_SCHEMA_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_ID_BYTES: usize = 128;
 const EXPORT_TIME: Duration = Duration::from_secs(30);
 
+/// A complete inventory holds at most 8 MiB of native ID bytes.
+pub const MAX_OPENCODE_INVENTORY_IDS: usize = 65_536;
+const INVENTORY_TIME: Duration = Duration::from_secs(8);
+
 /// Own the SQLite read transaction and any pins it needs on the current OS.
 #[cfg(unix)]
 pub(crate) type Snapshot = Connection;
@@ -111,6 +115,66 @@ impl OpenCodeSource {
 pub(crate) struct OpenCodeExport {
     pub parent_session_id: Option<String>,
     pub fork_session_id: Option<String>,
+}
+
+/// List the exact IDs for one desktop sweep in binary order. The caller must
+/// authorize the database, run on a blocking worker and discard stale results.
+/// This reads no payload. The inventory has its own limit, independent of page
+/// size. An invalid row or an exceeded budget fails the entire inventory.
+pub fn opencode_inventory(
+    database: &Path,
+    limits: &Limits,
+    current: &dyn Fn() -> bool,
+) -> Result<Vec<String>> {
+    limits.validate()?;
+    if !current() {
+        return Err(Error::Busy);
+    }
+    let deadline = Instant::now() + INVENTORY_TIME;
+    let admitted = AdmittedDatabase::open(database)?;
+    let connection = admitted.connect(deadline)?;
+    selection::Schema::read(&connection, limits, deadline)?;
+    let mut ids = Vec::new();
+    {
+        // Sort validated IDs in memory. A SQL sort could spill oversized keys
+        // before we reject them. A lower bound would hide NULL and empty IDs.
+        let mut statement = connection
+            .prepare(
+                "SELECT CASE WHEN typeof(id) = 'text' AND octet_length(id) BETWEEN 1 AND ?1
+                             THEN id END FROM session_v2 LIMIT ?2",
+            )
+            .map_err(sql_error)?;
+        let mut rows = statement
+            .query(params![MAX_ID_BYTES, MAX_OPENCODE_INVENTORY_IDS + 1])
+            .map_err(sql_error)?;
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            check_deadline(deadline)?;
+            if ids.len() == MAX_OPENCODE_INVENTORY_IDS {
+                return Err(Error::Limit);
+            }
+            if !current() {
+                return Err(Error::Busy);
+            }
+            let id = row
+                .get_ref(0)
+                .map_err(sql_error)?
+                .as_str()
+                .map_err(|_| Error::InvalidSource)?;
+            validate_id(id)?;
+            ids.push(id.to_owned());
+        }
+    }
+    admitted.verify(Some(&connection))?;
+    connection.execute_batch("ROLLBACK").map_err(sql_error)?;
+    ids.sort_unstable();
+    if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(Error::InvalidSource);
+    }
+    check_deadline(deadline)?;
+    if !current() {
+        return Err(Error::Busy);
+    }
+    Ok(ids)
 }
 
 /// Discover every bounded native identity in one authorized OpenCode database.
@@ -186,28 +250,52 @@ pub(crate) fn discover_page(
 /// Reopen one exact native ID without reading other session rows or payload.
 pub(crate) fn reopen(database: &Path, session_id: &str, limits: &Limits) -> Result<OpenCodeSource> {
     validate_id(session_id)?;
+    reopen_ids(database, &[session_id], limits)?
+        .pop()
+        .ok_or(Error::SourceChanged)
+}
+
+/// Recheck a bounded page in one snapshot. Omit deleted IDs so the caller
+/// can record a gap and still process the surviving sessions.
+pub(crate) fn reopen_ids(
+    database: &Path,
+    ids: &[impl AsRef<str>],
+    limits: &Limits,
+) -> Result<Vec<OpenCodeSource>> {
+    limits.validate()?;
+    if ids.len() > limits.discovery_sessions {
+        return Err(Error::Limit);
+    }
     let database = Arc::new(AdmittedDatabase::open(database)?);
     let deadline = Instant::now() + EXPORT_TIME;
     let connection = database.connect(deadline)?;
     selection::Schema::read(&connection, limits, deadline)?;
-    let present: bool = connection
-        .query_row(
+    let mut statement = connection
+        .prepare(
             "SELECT EXISTS(SELECT 1 FROM session_v2 WHERE id = ?1 COLLATE BINARY
                 AND typeof(id) = 'text' AND octet_length(id) BETWEEN 1 AND ?2)",
-            params![session_id, MAX_ID_BYTES],
-            |row| row.get(0),
         )
         .map_err(sql_error)?;
-    if !present {
-        return Err(Error::SourceChanged);
+    let mut sources = Vec::with_capacity(ids.len());
+    for id in ids {
+        check_deadline(deadline)?;
+        let session_id = id.as_ref();
+        validate_id(session_id)?;
+        let present: bool = statement
+            .query_row(params![session_id, MAX_ID_BYTES], |row| row.get(0))
+            .map_err(sql_error)?;
+        if present {
+            sources.push(OpenCodeSource {
+                native_key: native_key(&database.filename, session_id)?,
+                database: Arc::clone(&database),
+                session_id: session_id.into(),
+            });
+        }
     }
+    drop(statement);
     database.verify(Some(&connection))?;
     connection.execute_batch("ROLLBACK").map_err(sql_error)?;
-    Ok(OpenCodeSource {
-        native_key: native_key(&database.filename, session_id)?,
-        database,
-        session_id: session_id.into(),
-    })
+    Ok(sources)
 }
 
 /// Export all proved session-owned source under one read-only SQLite snapshot.

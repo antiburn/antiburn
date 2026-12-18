@@ -23,19 +23,20 @@ use tokio::{sync::watch, time::Instant};
 const TURN_DELAY: Duration = Duration::from_secs(30);
 const RECONCILE_DELAY: Duration = Duration::from_secs(5 * 60);
 
-/// Local scans can miss companion files and stores outside the local index.
-/// Only a complete pass can set this deadline. Auth checks never extend it.
+/// Auth checks never extend the deadline. A retry revisits unfinished
+/// stores only. Local changes and manual requests start a new pass.
 struct IdleDiscovery {
     generation: u64,
     access_revision: u64,
     finished_at: Instant,
+    delay: Duration,
 }
 
 impl IdleDiscovery {
     fn can_wait(&self, generation: u64, access_revision: u64, now: Instant) -> bool {
         self.generation == generation
             && self.access_revision == access_revision
-            && now < self.finished_at + RECONCILE_DELAY
+            && now < self.finished_at + self.delay
     }
 }
 
@@ -43,7 +44,7 @@ impl IdleDiscovery {
 /// normal worker rate. Manual requests and approval changes bypass this limit.
 async fn wait_for_discovery(host: &Host, idle: Option<&IdleDiscovery>) -> bool {
     let next = Instant::now() + TURN_DELAY;
-    let deadline = idle.map_or(next, |last| next.min(last.finished_at + RECONCILE_DELAY));
+    let deadline = idle.map_or(next, |last| next.min(last.finished_at + last.delay));
     tokio::select! {
         _ = host.wake.notified() => true,
         _ = host.access_changed.notified() => false,
@@ -174,8 +175,31 @@ pub(super) fn providers() -> Providers {
     .collect()
 }
 
+/// A failing store must not extend the reconciliation deadline for healthy ones.
+#[derive(Default)]
+struct DiscoverySchedule {
+    complete: BTreeSet<String>,
+    reconcile: Option<Instant>,
+    retries: u32,
+}
+
+impl DiscoverySchedule {
+    fn after_pass(&mut self, finished: bool, now: Instant) -> Duration {
+        let deadline = *self.reconcile.get_or_insert(now + RECONCILE_DELAY);
+        let remaining = deadline.saturating_duration_since(now);
+        let delay = TURN_DELAY * (1 << self.retries.min(4));
+        if finished || delay >= remaining {
+            *self = Self::default();
+            return remaining;
+        }
+        self.retries += 1;
+        delay
+    }
+}
+
 async fn discovery_loop(app: &AppHandle, host: &Host, queue: &Queue) {
     let mut idle: Option<IdleDiscovery> = None;
+    let mut schedule = DiscoverySchedule::default();
     loop {
         match connected_account(app).await {
             Ok(Some(account))
@@ -183,14 +207,27 @@ async fn discovery_loop(app: &AppHandle, host: &Host, queue: &Queue) {
                     last.can_wait(account.generation, account.access_revision, Instant::now())
                 }) => {}
             Ok(Some(account)) => {
-                idle = match scan(app, queue, &account).await {
-                    Ok(true) => Some(IdleDiscovery {
-                        generation: account.generation,
-                        access_revision: account.access_revision,
-                        finished_at: Instant::now(),
-                    }),
-                    _ => None,
-                };
+                if idle.as_ref().is_none_or(|last| {
+                    last.generation != account.generation
+                        || last.access_revision != account.access_revision
+                }) {
+                    schedule = DiscoverySchedule::default();
+                }
+                let started = Instant::now();
+                let result = scan(app, queue, &account, &mut schedule.complete).await;
+                let delay = schedule.after_pass(matches!(result, Ok(true)), Instant::now());
+                tracing::debug!(
+                    event = "cloud_discovery_finished",
+                    success = result.is_ok(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    next_seconds = delay.as_secs()
+                );
+                idle = Some(IdleDiscovery {
+                    generation: account.generation,
+                    access_revision: account.access_revision,
+                    finished_at: Instant::now(),
+                    delay,
+                });
             }
             _ => idle = None,
         }
@@ -248,7 +285,12 @@ async fn connected_account(app: &AppHandle) -> Result<Option<Access>, String> {
         .await
 }
 
-async fn scan(app: &AppHandle, queue: &Queue, account: &Access) -> Result<bool, String> {
+async fn scan(
+    app: &AppHandle,
+    queue: &Queue,
+    account: &Access,
+    complete: &mut BTreeSet<String>,
+) -> Result<bool, String> {
     let owner = account.owner.clone();
     let handle = app.clone();
     let access = account.clone();
@@ -283,7 +325,10 @@ async fn scan(app: &AppHandle, queue: &Queue, account: &Access) -> Result<bool, 
         return Ok(false);
     };
     let host = &app.state::<Controller>().folder_sync;
-    let result = scan_approved(app, queue, account, &policy, &saved).await;
+    if request.is_some() {
+        complete.clear();
+    }
+    let result = scan_approved(app, queue, account, &policy, &saved, complete).await;
     let idle = super::status::finish(
         host,
         app,
@@ -294,7 +339,7 @@ async fn scan(app: &AppHandle, queue: &Queue, account: &Access) -> Result<bool, 
         result.is_ok(),
     )
     .await;
-    result.map(|()| idle)
+    result.map(|enumerated| enumerated && idle)
 }
 
 async fn scan_approved(
@@ -303,13 +348,9 @@ async fn scan_approved(
     account: &Access,
     policy: &antiburn_cloud_sync::policy::PolicySnapshot,
     saved: &super::SavedEditor,
-) -> Result<(), String> {
+    complete: &mut BTreeSet<String>,
+) -> Result<bool, String> {
     let reads = &app.state::<Controller>().sync_work;
-    let scopes: BTreeSet<_> = policy
-        .approvals
-        .iter()
-        .map(|approval| approval.source_scope.as_str())
-        .collect();
     let mut coverage = Coverage {
         discovering: true,
         gaps: BTreeSet::new(),
@@ -324,7 +365,7 @@ async fn scan_approved(
     match inventory {
         Ok(inventory) => {
             coverage =
-                source_scan::scan_roots(app, queue, account, saved, policy, &inventory, scopes)
+                source_scan::scan_roots(app, queue, account, saved, policy, &inventory, complete)
                     .await?;
         }
         Err(_) => {
@@ -335,11 +376,12 @@ async fn scan_approved(
     if !staged_complete {
         coverage.gaps.insert(CoverageGap::StorageUnavailable);
     }
+    let enumerated = !coverage.discovering && coverage.gaps.is_empty();
     queue
         .set_inventory_coverage(&account.owner, policy.revision, coverage)
         .await
         .map_err(|_| "Could not save Cloud discovery status.")?;
-    Ok(())
+    Ok(enumerated)
 }
 
 #[cfg(test)]

@@ -127,6 +127,105 @@ fn fixture() -> (tempfile::TempDir, PathBuf, Connection) {
 }
 
 #[test]
+fn inventory_rejects_invalid_ids_even_before_the_first_page_key() {
+    let (_directory, path, connection) = fixture();
+    let limits = Limits::default();
+    for invalid in [
+        "NULL",
+        "''",
+        "x'41'",
+        "CAST(x'ff' AS TEXT)",
+        "'session' || char(0) || 'tail'",
+        "printf('%0129d', 1)",
+    ] {
+        connection
+            .execute_batch(&format!("INSERT INTO session_v2(id) VALUES ({invalid})"))
+            .unwrap();
+        assert!(
+            matches!(
+                opencode_inventory(&path, &limits, &|| true),
+                Err(Error::InvalidSource)
+            ),
+            "{invalid}"
+        );
+        connection
+            .execute("DELETE FROM session_v2 WHERE directory IS NULL", [])
+            .unwrap();
+    }
+    connection
+        .execute_batch(
+            "DROP TABLE session_v2;
+         CREATE TABLE session_v2(id TEXT);
+         INSERT INTO session_v2 VALUES ('duplicate'), ('duplicate');",
+        )
+        .unwrap();
+    assert!(matches!(
+        opencode_inventory(&path, &limits, &|| true),
+        Err(Error::UnsupportedSource)
+    ));
+}
+
+#[test]
+fn inventory_fails_instead_of_publishing_a_prefix() {
+    let (_directory, path, connection) = fixture();
+    let limits = Limits::default();
+    let checks = std::cell::Cell::new(0);
+    assert!(matches!(
+        opencode_inventory(&path, &limits, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() < 100
+        }),
+        Err(Error::Busy)
+    ));
+    connection
+        .execute(
+            "WITH RECURSIVE sessions(n) AS (
+             VALUES(1025) UNION ALL SELECT n+1 FROM sessions WHERE n+1 < ?1
+         )
+         INSERT INTO session_v2(id) SELECT printf('session-%04d',n) FROM sessions",
+            [MAX_OPENCODE_INVENTORY_IDS],
+        )
+        .unwrap();
+    assert_eq!(
+        opencode_inventory(&path, &limits, &|| true).unwrap().len(),
+        MAX_OPENCODE_INVENTORY_IDS
+    );
+    connection
+        .execute("INSERT INTO session_v2(id) VALUES ('extra')", [])
+        .unwrap();
+    assert!(matches!(
+        opencode_inventory(&path, &limits, &|| true),
+        Err(Error::Limit)
+    ));
+}
+
+#[test]
+fn inventory_uses_one_wal_snapshot_and_releases_it_before_return() {
+    let (_directory, path, writer) = fixture();
+    writer.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+    let calls = std::cell::Cell::new(0);
+    let ids = opencode_inventory(&path, &Limits::default(), &|| {
+        calls.set(calls.get() + 1);
+        if calls.get() == 500 {
+            writer
+                .execute_batch(
+                    "UPDATE session_v2 SET id = 'session-0800-new' WHERE id = 'session-0800'",
+                )
+                .unwrap();
+        }
+        true
+    })
+    .unwrap();
+    assert_eq!(ids[800], "session-0800");
+    let busy: i64 = writer
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(busy, 0);
+    let next = opencode_inventory(&path, &Limits::default(), &|| true).unwrap();
+    assert_eq!(next[800], "session-0800-new");
+}
+
+#[test]
 fn opencode_read_snapshots_allow_temporary_sorts_to_spill_to_disk() {
     let (_directory, path, _connection) = fixture();
     let database = AdmittedDatabase::open(&path).unwrap();

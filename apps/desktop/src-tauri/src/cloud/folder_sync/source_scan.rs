@@ -3,6 +3,7 @@
 use super::{
     Access, SavedEditor,
     observe::observe,
+    opencode_inventory,
     sources::{ProviderScan, RootDiscovery},
 };
 use crate::{
@@ -30,7 +31,7 @@ use tauri::{AppHandle, Manager};
 
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_ROOTS: usize = 512;
-const PAGE_SOURCES: usize = 8;
+pub(super) const PAGE_SOURCES: usize = 8;
 const ACTIVE_TREE_SCANS: usize = 8;
 const SCAN_SLICE: Duration = Duration::from_millis(100);
 
@@ -178,8 +179,14 @@ pub(super) async fn scan_roots(
     saved: &SavedEditor,
     policy: &PolicySnapshot,
     inventory: &Inventory,
-    scopes: BTreeSet<&str>,
+    complete: &mut BTreeSet<String>,
 ) -> Result<Coverage, String> {
+    let scopes: BTreeSet<_> = policy
+        .approvals
+        .iter()
+        .map(|approval| approval.source_scope.as_str())
+        .filter(|scope| !complete.contains(*scope))
+        .collect();
     let mut coverage = inventory.coverage.clone();
     let mut pending_trees = VecDeque::new();
     let mut ready = VecDeque::new();
@@ -188,6 +195,11 @@ pub(super) async fn scan_roots(
             Some(root) if root.source_kind.is_codex_or_pi() => pending_trees.push_back(root),
             Some(root) => ready.push_back((root, None)),
             None => {
+                if inventory.coverage.is_complete() {
+                    opencode_inventory::retire(queue, scope.to_owned())
+                        .await
+                        .map_err(|_| "Could not retire the missing store inventory.")?;
+                }
                 coverage.gaps.insert(CoverageGap::SourceAccess);
             }
         }
@@ -232,6 +244,8 @@ pub(super) async fn scan_roots(
             _ => {
                 if let Err(gap) = turn {
                     coverage.gaps.insert(gap);
+                } else {
+                    complete.insert(root.source_scope_id.clone());
                 }
                 if root.source_kind.is_codex_or_pi()
                     && let Some(root) = pending_trees.pop_front()
@@ -248,6 +262,10 @@ struct RootScan<'a> {
     root: &'a RootScope,
     scan: ProviderScan,
     checkpoint: SourceCursor,
+    pages: usize,
+    visited: usize,
+    skipped: usize,
+    started: tokio::time::Instant,
 }
 
 impl<'a> RootScan<'a> {
@@ -262,12 +280,107 @@ impl<'a> RootScan<'a> {
             root,
             scan,
             checkpoint,
+            pages: 0,
+            visited: 0,
+            skipped: 0,
+            started: tokio::time::Instant::now(),
         })
     }
 
-    /// A busy source leaves the cursor on this page until the next pass.
+    /// A saved cursor resumes exactly the inventory that produced it.
+    async fn inventory_page(
+        &mut self,
+        app: &AppHandle,
+        queue: &Queue,
+        account: &Access,
+        policy: &PolicySnapshot,
+        limits: &Limits,
+    ) -> Result<Option<opencode_inventory::Page>, CoverageGap> {
+        let reads = &app.state::<Controller>().sync_work;
+        let root = self.root;
+        let checkpoint = &mut self.checkpoint;
+        if root.source_kind != SourceKind::OpenCodeSqliteV2 {
+            return Ok(None);
+        }
+        let scope = root.source_scope_id.clone();
+        if let Some(position) = checkpoint.cursor.as_deref()
+            && let Some(page) = opencode_inventory::resume(
+                queue,
+                scope.clone(),
+                policy.revision,
+                checkpoint.sequence,
+                position,
+            )
+            .await?
+        {
+            return Ok(Some(page));
+        }
+        if checkpoint.sequence > 0 && checkpoint.coverage.discovering {
+            // End the abandoned sweep without retiring unseen observations.
+            *checkpoint = queue
+                .submit_source_page(SourcePage {
+                    owner: account.owner.clone(),
+                    revision: policy.revision,
+                    root: scope.clone(),
+                    expected_sequence: checkpoint.sequence,
+                    next_cursor: None,
+                    coverage: Coverage {
+                        discovering: false,
+                        gaps: BTreeSet::from([CoverageGap::IncompleteEvidence]),
+                    },
+                    observations: Vec::new(),
+                })
+                .await
+                .map_err(|_| CoverageGap::StorageUnavailable)?
+                .cursor;
+        }
+        let handle = app.clone();
+        let owner = account.owner.clone();
+        let generation = account.generation;
+        let store = root.clone();
+        let budget = limits.clone();
+        let ids = reads
+            .run(move || {
+                let current = || current_account(&handle, generation);
+                let matches = || {
+                    scope_at(&owner, store.source_kind, Path::new(&store.path))
+                        .is_ok_and(|scope| scope == store.source_scope_id)
+                };
+                if !matches() {
+                    return Err("The session store changed.".into());
+                }
+                let ids = ProviderScan::new(store.clone())
+                    .and_then(|scan| scan.opencode_inventory(&budget, &current));
+                if !current() || !matches() {
+                    return Err("The session store changed.".into());
+                }
+                Ok(ids)
+            })
+            .await
+            .map_err(|_| CoverageGap::SourceAccess)?
+            .map_err(|error| match error {
+                Error::UnsupportedSource | Error::UnsupportedFormat => {
+                    CoverageGap::UnsupportedSource
+                }
+                _ => CoverageGap::SourceAccess,
+            })?;
+        tracing::info!(event = "cloud_opencode_inventory", candidates = ids.len());
+        opencode_inventory::publish(
+            queue,
+            &account.owner,
+            scope,
+            policy.revision,
+            checkpoint.sequence,
+            ids,
+        )
+        .await
+        .map(Some)
+    }
+
+    /// Keep each healthy sibling moving. A gap prevents this pass from
+    /// proving absence when a source is busy or cannot be read.
     async fn page(
-        self,
+        mut self,
         app: &AppHandle,
         queue: &Queue,
         account: &Access,
@@ -275,20 +388,21 @@ impl<'a> RootScan<'a> {
         policy: &PolicySnapshot,
         inventory: &Inventory,
     ) -> Result<Option<Self>, CoverageGap> {
+        let limits = Limits {
+            discovery_sessions: PAGE_SOURCES,
+            ..Limits::default()
+        };
+        let frozen = self
+            .inventory_page(app, queue, account, policy, &limits)
+            .await?;
         let reads = &app.state::<Controller>().sync_work;
-        let Self {
-            root,
-            mut scan,
-            checkpoint,
-        } = self;
+        let root = self.root;
+        let mut scan = self.scan;
+        let checkpoint = self.checkpoint;
         let mut gaps = if checkpoint.coverage.discovering {
             checkpoint.coverage.gaps.clone()
         } else {
             BTreeSet::new()
-        };
-        let limits = Limits {
-            discovery_sessions: PAGE_SOURCES,
-            ..Limits::default()
         };
         let worker_app = app.clone();
         let generation = account.generation;
@@ -307,10 +421,18 @@ impl<'a> RootScan<'a> {
                 if !current() || !check_store() {
                     return Err("The session store changed.".into());
                 }
-                let page =
-                    scan.read_page(cursor.as_deref(), &page_limits, &current, &|locator, _| {
-                        is_ignored(&locator.location, &ignored)
-                    });
+                let excluded =
+                    |locator: &SourceLocator, _: &str| is_ignored(&locator.location, &ignored);
+                let page = match frozen {
+                    Some(batch) => scan.read_opencode_page(
+                        &batch.ids,
+                        batch.next,
+                        &page_limits,
+                        &current,
+                        &excluded,
+                    ),
+                    None => scan.read_page(cursor.as_deref(), &page_limits, &current, &excluded),
+                };
                 if !current() || !check_store() {
                     return Err("The session store changed.".into());
                 }
@@ -333,11 +455,12 @@ impl<'a> RootScan<'a> {
             }
         })?;
         scan = next_scan;
+        self.pages += 1;
+        self.visited += page.visited;
         if page.partial {
             gaps.insert(CoverageGap::SourceAccess);
         }
         let mut observations = Vec::with_capacity(page.sources.len());
-        let mut defer = false;
         for source in page.sources {
             match observe(
                 app,
@@ -351,23 +474,23 @@ impl<'a> RootScan<'a> {
             .await
             {
                 Ok(Some(observation)) => observations.push(observation),
-                Ok(None) => defer = true,
+                Ok(None) | Err(CoverageGap::SourceAccess) => {
+                    self.skipped += 1;
+                    gaps.insert(CoverageGap::IncompleteEvidence);
+                }
                 Err(gap) => {
+                    self.skipped += 1;
                     gaps.insert(gap);
                 }
             }
         }
-        let complete = page.complete && !defer;
+        let complete = page.complete;
         let page = SourcePage {
             owner: account.owner.clone(),
             revision: policy.revision,
             root: root.source_scope_id.clone(),
             expected_sequence: checkpoint.sequence,
-            next_cursor: if defer {
-                checkpoint.cursor.clone()
-            } else {
-                page.next_cursor
-            },
+            next_cursor: page.next_cursor,
             coverage: Coverage {
                 discovering: !complete,
                 gaps,
@@ -378,11 +501,23 @@ impl<'a> RootScan<'a> {
             .submit_source_page(page)
             .await
             .map_err(|_| CoverageGap::StorageUnavailable)?;
-        Ok((!complete && !defer).then_some(Self {
-            root,
-            scan,
-            checkpoint: result.cursor,
-        }))
+        if complete {
+            if root.source_kind == SourceKind::OpenCodeSqliteV2 {
+                opencode_inventory::retire(queue, root.source_scope_id.clone()).await?;
+            }
+            tracing::info!(
+                event = "cloud_source_scan_finished",
+                format = root.source_kind.upload_names().1,
+                pages = self.pages,
+                visited = self.visited,
+                skipped = self.skipped,
+                elapsed_ms = self.started.elapsed().as_millis() as u64
+            );
+            return Ok(None);
+        }
+        self.scan = scan;
+        self.checkpoint = result.cursor;
+        Ok(Some(self))
     }
 }
 
