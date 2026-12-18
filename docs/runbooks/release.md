@@ -40,7 +40,13 @@ Store signing credentials in this environment. Only the six jobs in
 [Build](../../.github/workflows/build.yml) request it. The application Release
 workflow calls Build after it verifies the source and version.
 
-Configure it as:
+When you add a build secret, declare it in `build.yml` under
+`on.workflow_call.secrets` and pass it by name in `release-app.yml` under
+`jobs.build.secrets`. [GitHub requires both steps](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow)
+even for secrets stored only in the environment. If a signing check reports
+a missing secret, check both workflows and the environment before replacing the key.
+
+Configure the `release` environment as follows:
 
 - **Deployment branches and tags:** _Selected branches and tags_ → add the tag
   rule `antiburn-v*` and branch rule `main`. Manual builds run only on `main`.

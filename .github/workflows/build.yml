@@ -9,6 +9,31 @@ on:
       tag:
         required: true
         type: string
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: true
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
+      APPLE_CERTIFICATE:
+        required: true
+      APPLE_CERTIFICATE_PASSWORD:
+        required: false
+      APPLE_ID:
+        required: true
+      APPLE_PASSWORD:
+        required: true
+      APPLE_TEAM_ID:
+        required: true
+      APPLE_PROVISIONING_PROFILE:
+        required: true
+      ANTIBURN_ANALYTICS_URL:
+        required: false
+      ANTIBURN_ANALYTICS_OPERATOR:
+        required: false
+      GOOGLE_ANTIGRAVITY_2_IDE_AGY_OAUTH_CLIENT_ID:
+        required: false
+      GOOGLE_ANTIGRAVITY_2_IDE_AGY_OAUTH_CLIENT_SECRET:
+        required: false
 
 permissions:
   contents: read
