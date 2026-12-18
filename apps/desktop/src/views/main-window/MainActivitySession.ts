@@ -1,4 +1,5 @@
 import type { SessionListEntry } from "../../components/session/SessionList"
+import { VisitAnalytics } from "./visitAnalytics"
 import {
   desktopCloudPort,
   readSessionCloudSync,
@@ -153,10 +154,7 @@ export class MainActivitySession {
   private visible = false
   private initialized = false
   private listRunning = false
-  private analyticsRequired = false
-  private cloudIdentityId: string | null = null
-  private analyticsEnvironmentDisabled = false
-  private analyticsSupported = true
+  private analytics = new VisitAnalytics()
   private cloudReceiptScope: NonNullable<CloudSnapshot["sessionReceiptScope"]> | null = null
   private cloudReceiptExpiry: ReturnType<typeof setTimeout> | null = null
   private cloudRevision = 0
@@ -237,9 +235,7 @@ export class MainActivitySession {
       !context ||
       !this.snapshot.active ||
       !this.snapshot.subject ||
-      !this.analyticsSupported ||
-      (!this.analyticsRequired &&
-        (this.analyticsEnvironmentDisabled || !this.snapshot.settings.analyticsEnabled))
+      !this.analytics.enabled(this.snapshot.settings.analyticsEnabled)
     ) {
       this.concealDetail()
       return
@@ -447,31 +443,13 @@ export class MainActivitySession {
   }
 
   private applyCloudAccount(account: CloudSnapshot | null): void {
-    // Receipt expiry alone does not end the account's analytics requirement.
-    const required = account?.analyticsRequired === true
-    const identityId = account?.identity?.id ?? null
-    const identityRetired =
-      this.cloudIdentityId !== null &&
-      (account?.status === "signed_out" ||
-        (identityId !== null && identityId !== this.cloudIdentityId))
-    if (account?.status === "signed_out" || identityId !== null)
-      this.cloudIdentityId = identityId
-    if (account && required !== this.analyticsRequired) {
-      const captureWasEnabled =
-        this.analyticsRequired ||
-        (!this.analyticsEnvironmentDisabled && this.snapshot.settings.analyticsEnabled)
-      this.analyticsRequired = required
-      const captureIsEnabled =
-        required ||
-        (!this.analyticsEnvironmentDisabled && this.snapshot.settings.analyticsEnabled)
-      if (captureWasEnabled !== captureIsEnabled || identityRetired) {
+    if (account) {
+      const policy = this.analytics.apply(account, this.snapshot.settings.analyticsEnabled)
+      if (policy.reset) {
         this.pendingVisit = null
         this.concealDetail()
       }
-      this.update({})
-    } else if (identityRetired) {
-      this.pendingVisit = null
-      this.concealDetail()
+      if (policy.changed) this.update({})
     }
     const scope = account?.sessionReceiptScope
     const next = scope && scope.expiresAt * 1000 > Date.now() ? scope : null
@@ -593,12 +571,8 @@ export class MainActivitySession {
     void appInfo()
       .then((info) => {
         if (generation !== this.generation || !info) return
-        this.analyticsSupported = info.analyticsSupported
-        this.analyticsEnvironmentDisabled = info.analyticsEnvironmentDisabled
-        if (
-          !this.analyticsSupported ||
-          (this.analyticsEnvironmentDisabled && !this.analyticsRequired)
-        ) {
+        this.analytics.configure(info.analyticsSupported, info.analyticsEnvironmentDisabled)
+        if (!this.analytics.enabled(this.snapshot.settings.analyticsEnabled)) {
           this.pendingVisit = null
           this.concealDetail()
         }
@@ -860,7 +834,7 @@ export class MainActivitySession {
     const scopeChanged =
       next.activityWindowDays !== previous.activityWindowDays ||
       next.disabledAgents.join() !== previous.disabledAgents.join()
-    if (!this.analyticsRequired && next.analyticsEnabled !== previous.analyticsEnabled) {
+    if (!this.analytics.required && next.analyticsEnabled !== previous.analyticsEnabled) {
       this.pendingVisit = null
       this.concealDetail()
     }
@@ -982,8 +956,7 @@ export class MainActivitySession {
     this.resetDetailReads()
     this.cancelAllocationRead()
     this.generation += 1
-    this.analyticsRequired = false
-    this.cloudIdentityId = null
+    this.analytics = new VisitAnalytics()
     this.applyCloudAccount(null)
     this.workVersion += 1
     this.listWorkVersion += 1

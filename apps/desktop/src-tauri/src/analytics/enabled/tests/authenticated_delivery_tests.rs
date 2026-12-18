@@ -30,11 +30,17 @@ async fn loaded_track_uses_backfill_and_identify_survives_logout_and_environment
         "messageId": "original-message",
         "originalTimestamp": "2026-08-18T00:00:00Z"
     });
-    store
-        .queue_analytics_event("antiburn.app_launched", &track.to_string())
-        .unwrap();
+    let old = store.pending_analytics_events(1).unwrap()[0].0;
+    store.drop_analytics_events(&[old]).unwrap();
+    let mut in_flight = track.clone();
+    in_flight["messageId"] = json!("in-flight");
+    for event in [&in_flight, &track] {
+        store
+            .queue_analytics_event("antiburn.app_launched", &event.to_string())
+            .unwrap();
+    }
     let signing_in = store.clone();
-    let (endpoint, received, worker) = collector(3, Duration::ZERO, move |index| {
+    let (endpoint, received, worker) = collector(4, Duration::ZERO, move |index| {
         if index == 0 {
             // The flusher has already loaded both tracks. Commit the bind
             // before it can receive the first response and send the second.
@@ -50,7 +56,7 @@ async fn loaded_track_uses_backfill_and_identify_survives_logout_and_environment
             .unwrap()
             .is_none())
         .await,
-        FlushOutcome::Delivered { remaining: 1 }
+        FlushOutcome::Delivered { remaining: 2 }
     );
     let first = received.recv().unwrap();
     assert_eq!(first.line, "POST /v1/track HTTP/1.1");
@@ -76,6 +82,10 @@ async fn loaded_track_uses_backfill_and_identify_survives_logout_and_environment
         flush_pending_events(&store, &endpoint, || false).await,
         FlushOutcome::Empty
     );
+    let revised = received.recv().unwrap();
+    assert_eq!(revised.line, "POST /v1/track HTTP/1.1");
+    assert_eq!(revised.body["messageId"], "in-flight");
+    assert_eq!(revised.body["userId"], "user-a");
     let identify = received.recv().unwrap();
     assert_eq!(identify.line, "POST /v1/identify HTTP/1.1");
     assert_eq!(

@@ -2372,14 +2372,15 @@ mod enabled {
                     && nonempty("anonymousId")
                     && nonempty("sessionId")
                 {
-                    (&identify, payload)
+                    (&identify, payload.clone())
                 } else if let Some(body) = stamp_sent_at(&payload) {
                     (&track, body)
                 } else {
                     // Drop an unparseable payload; retry cannot repair it.
-                    return Some(true);
+                    return Some((payload, true));
                 };
-                Some(
+                Some((
+                    payload,
                     client
                         .post(endpoint)
                         .header("content-type", "application/json")
@@ -2387,24 +2388,37 @@ mod enabled {
                         .send()
                         .await
                         .is_ok_and(|response| response.status().is_success()),
-                )
+                ))
             };
             match admit_delivery(dispatch).await {
-                Some(true) => delivered.push(id),
+                Some((payload, true)) => delivered.push((id, payload)),
                 None => suspended = true,
-                Some(false) => {
-                    failed.push(id);
+                Some((payload, false)) => {
+                    failed.push((id, payload));
                     // Don't spend the whole batch's attempts on a single outage.
                     break;
                 }
             }
         }
 
+        // The same row can acquire a user ID while HTTP is in flight. Neither
+        // success nor failure acknowledges that new payload. Serialize the
+        // comparison and settlement with binding, not with network I/O.
+        let _transition = lock_settings_transition();
+        let unchanged = |batch: &[(i64, String)]| {
+            batch
+                .iter()
+                .filter_map(|(id, sent)| {
+                    (store.analytics_payload(*id).ok().flatten().as_ref() == Some(sent))
+                        .then_some(*id)
+                })
+                .collect::<Vec<_>>()
+        };
         if !delivered.is_empty() {
-            let _ = store.drop_analytics_events(&delivered);
+            let _ = store.drop_analytics_events(&unchanged(&delivered));
         }
         if !failed.is_empty() {
-            let _ = store.fail_analytics_events(&failed, MAX_ATTEMPTS);
+            let _ = store.fail_analytics_events(&unchanged(&failed), MAX_ATTEMPTS);
         }
         let remaining = store.analytics_event_count().unwrap_or(0);
         if remaining == 0 {
