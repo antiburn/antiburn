@@ -84,6 +84,238 @@ fn bind(store: &Store, account: &auth::Session, row: &SessionIdentity, version: 
         .unwrap();
 }
 
+fn classify(
+    db: &Connection,
+    account: &auth::Session,
+    teams: &TeamAccess,
+    transfers: &BTreeSet<String>,
+    session: &SessionIdentity,
+) -> anyhow::Result<SessionStatus> {
+    let tx = db.unchecked_transaction()?;
+    let revision = lookup_revision(&tx, &receipt_owner(account))?;
+    Ok(super::classify(
+        &tx, account, teams, transfers, session, revision,
+    )?)
+}
+
+fn verified_team(generation: &str) -> TeamWorkspaces {
+    TeamWorkspaces::from([(
+        "team".into(),
+        TeamProof::Verified {
+            name: "Design Studio".into(),
+            generation: generation.into(),
+        },
+    )])
+}
+
+fn personal_lookup(store: &Store, account: &auth::Session) {
+    store
+        .lock()
+        .execute(
+            "INSERT INTO sync_lookup_receipts
+         (issuer, resource, account_id, destination_id, membership_generation, source_id,
+          activity_sha256, capture_id, source_fingerprint, revision)
+         VALUES (?1, ?2, ?3, ?4, NULL, 'verified-source', 'activity', 'lookup', 'fingerprint', 0)",
+            params![
+                account.iss,
+                account.resource,
+                account.user.id,
+                account.workspace.id
+            ],
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn lookup_rebinds_after_reindex_only_when_fresh_discovery_succeeds() {
+    let (_directory, store, account) = fixture().await;
+    let mut session = row(&store, "claude-code", "/tmp/claude/session.jsonl", "file");
+    personal_lookup(&store, &account);
+    let owner = receipt_owner(&account);
+    let old = IndexedBinding {
+        key: SessionKey::new("native", "claude-code", ID),
+        revision: session.source_revision.clone().unwrap(),
+    };
+    let save = |binding: &IndexedBinding| {
+        save_observation_binding(
+            &store.lock(),
+            &owner,
+            binding,
+            "verified-source",
+            "lookup-v1:activity",
+        )
+    };
+    assert!(save(&old).unwrap());
+    store
+        .lock()
+        .execute("UPDATE session SET incarnation = 2", [])
+        .unwrap();
+    let local = local_source(&store.lock(), "claude-code", ID)
+        .unwrap()
+        .unwrap();
+    let current = IndexedBinding {
+        key: old.key.clone(),
+        revision: local_source_revision(&local, ID),
+    };
+    session.source_revision = Some(current.revision.clone());
+    let status = || {
+        classify(
+            &store.lock(),
+            &account,
+            &TeamAccess::Unchecked,
+            &BTreeSet::new(),
+            &session,
+        )
+        .unwrap()
+        .copy
+    };
+    assert_eq!(status(), CopyStatus::Local);
+    store
+        .lock()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_binding BEFORE UPDATE ON cloud_session_observation_binding
+         BEGIN SELECT RAISE(ABORT, 'binding unavailable'); END;",
+        )
+        .unwrap();
+    assert!(save(&current).is_err());
+    assert_eq!(status(), CopyStatus::Local);
+    store
+        .lock()
+        .execute_batch("DROP TRIGGER fail_binding")
+        .unwrap();
+    assert!(save(&current).unwrap());
+    assert!(!save(&current).unwrap());
+    assert!(save(&old).is_err());
+    assert_eq!(status(), CopyStatus::Synced);
+}
+
+#[tokio::test]
+async fn lookup_keeps_the_prior_copy_visible_during_a_title_update() {
+    let (_directory, store, account) = fixture().await;
+    let session = row(&store, "claude-code", "/tmp/claude/session.jsonl", "file");
+    personal_lookup(&store, &account);
+    bind(&store, &account, &session, "lookup-v1:activity");
+    delivery(
+        &store,
+        &account,
+        "update",
+        &account.workspace.id,
+        "new-title",
+    );
+    bind(&store, &account, &session, "new-title");
+    let status = classify(
+        &store.lock(),
+        &account,
+        &TeamAccess::Unchecked,
+        &BTreeSet::from(["update".into()]),
+        &session,
+    )
+    .unwrap();
+    assert!(status.uploading);
+    assert_eq!(status.copy, CopyStatus::Synced);
+    assert_eq!(status.synced_workspaces, [SessionWorkspace::Personal]);
+}
+
+#[tokio::test]
+async fn lookup_requires_current_policy_owner_activity_and_index_binding() {
+    let (_directory, store, account) = fixture().await;
+    let session = row(&store, "claude-code", "/tmp/claude/session.jsonl", "file");
+    let read = |account: &auth::Session, teams: &TeamAccess| {
+        classify(&store.lock(), account, teams, &BTreeSet::new(), &session).unwrap()
+    };
+    personal_lookup(&store, &account);
+    let personal = || read(&account, &TeamAccess::Unchecked);
+    bind(&store, &account, &session, "lookup-v1:other");
+    assert_eq!(personal().copy, CopyStatus::Local);
+    bind(&store, &account, &session, "lookup-v1:activity");
+    assert_eq!(personal().synced_workspaces, [SessionWorkspace::Personal]);
+    assert!(!personal().uploading);
+    let mut other = account.clone();
+    other.user.id.push('x');
+    assert_eq!(read(&other, &TeamAccess::Unchecked).copy, CopyStatus::Local);
+    store
+        .lock()
+        .execute("UPDATE sync_lookup_receipts SET revision = 1", [])
+        .unwrap();
+    assert_eq!(personal().copy, CopyStatus::Local);
+    store.lock().execute(
+        "UPDATE sync_lookup_receipts SET revision = 0, destination_id = 'team', membership_generation = 'current'", []
+    ).unwrap();
+    assert!(personal().workspace_check_pending);
+    assert_eq!(personal().copy, CopyStatus::Unknown);
+    for teams in [TeamWorkspaces::new(), verified_team("old")] {
+        assert_eq!(
+            read(&account, &TeamAccess::Current(teams)).copy,
+            CopyStatus::Local
+        );
+    }
+    let teams = verified_team("current");
+    assert_eq!(
+        read(&account, &TeamAccess::Current(teams.clone())).copy,
+        CopyStatus::Synced
+    );
+    persist_workspaces(&store, &account, &teams, &|| true).unwrap();
+    let saved = TeamAccess::Saved(saved_workspaces(&store, &account).unwrap());
+    assert_eq!(read(&account, &saved).copy, CopyStatus::Synced);
+    store
+        .lock()
+        .execute(
+            "UPDATE cloud_session_observation_binding SET source_revision = 'old'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(read(&account, &saved).copy, CopyStatus::Local);
+    store
+        .lock()
+        .execute("DROP TABLE sync_lookup_receipts", [])
+        .unwrap();
+    delivery(&store, &account, "local", &account.workspace.id, "one");
+    bind(&store, &account, &session, "one");
+    accept(&store, "local");
+    assert_eq!(personal().copy, CopyStatus::Synced);
+}
+
+#[tokio::test]
+async fn visible_priority_is_stable_and_scoped_to_recent_native_rows() {
+    let (_directory, store, account) = fixture().await;
+    let mut session = row(&store, "opencode", "database", "providerDb");
+    let owner = receipt_owner(&account);
+    let now = Instant::now();
+    let mut visible = VisibleSessions::default();
+    visible.scope(1, &owner, now);
+    for id in ["a", "b", "remote"] {
+        session.session_id = OpenCodeDatabaseBinding {
+            database_path: PathBuf::from("/test/opencode.db"),
+            file_identity: "identity".into(),
+        }
+        .session_key(id)
+        .session_id;
+        session.remote_host_id = (id == "remote").then(|| "host".into());
+        visible.record(std::slice::from_ref(&session), now);
+    }
+    let mut ids = ["remote", "b", "c", "a"].map(String::from);
+    visible.prioritize(&mut ids);
+    assert_eq!(ids, ["b", "a", "remote", "c"]);
+    for (generation, owner, at) in [
+        (2, owner.clone(), now),
+        (
+            1,
+            PolicyOwner {
+                account_id: "other".into(),
+                ..owner.clone()
+            },
+            now,
+        ),
+        (1, owner.clone(), now + Duration::from_secs(61)),
+    ] {
+        visible.scope(1, &receipt_owner(&account), now);
+        session.remote_host_id = None;
+        visible.record(std::slice::from_ref(&session), now);
+        visible.scope(generation, &owner, at);
+        assert!(visible.requested.is_empty());
+    }
+}
+
 #[tokio::test]
 async fn first_transfer_stays_local_and_later_transfer_keeps_the_personal_receipt() {
     let (_directory, store, account) = fixture().await;
@@ -151,7 +383,7 @@ async fn first_team_transfer_stays_local_during_workspace_timeout() {
         assert_eq!(status.upload_workspace, None);
     }
 
-    let current = TeamAccess::Current(TeamWorkspaces::from([("team".into(), None)]));
+    let current = TeamAccess::Current(verified_team("current"));
     let status = read(&current, "first");
     assert_eq!(status.copy, CopyStatus::Local);
     assert!(status.uploading);
@@ -235,6 +467,10 @@ async fn retained_receipt_needs_the_same_indexed_source_snapshot_and_service() {
         .unwrap();
     row.source_revision = activity_source_revision(&new_row, new_incarnation);
     indexed.revision = row.source_revision.clone().unwrap();
+    assert!(
+        !save_observation_binding(&store.lock(), &owner, &indexed, "verified-source", "one")
+            .unwrap()
+    );
     assert!(!matches(&indexed, "one"));
     assert_ne!(
         row.source_revision,
@@ -340,7 +576,7 @@ async fn opencode_receipt_repair_requires_the_original_key_and_incarnation() {
 async fn team_timeout_preserves_last_verified_proof_but_denial_survives_a_failed_write() {
     let (_directory, store, account) = fixture().await;
     let row = row(&store, "claude-code", "/tmp/claude/session.jsonl", "file");
-    let teams = TeamWorkspaces::from([("team".into(), Some("Design Studio".into()))]);
+    let teams = verified_team("current");
     let cache = Mutex::new(None);
     assert!(update_workspace_evidence(
         &store,
@@ -396,7 +632,7 @@ async fn team_timeout_preserves_last_verified_proof_but_denial_survives_a_failed
 #[tokio::test]
 async fn session_sync_workspace_notifications_resume_when_identical_evidence_expires() {
     let (_directory, store, account) = fixture().await;
-    let teams = TeamWorkspaces::from([("team".into(), Some("Design Studio".into()))]);
+    let teams = verified_team("current");
     let cache = Mutex::new(None);
     let record = |check| {
         update_workspace_evidence(&store, &cache, 1, &account, check, teams.clone(), &|| true)

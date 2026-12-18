@@ -179,7 +179,12 @@ fn inline_events_and_media_reconstruct_in_both_orders() {
             Default::default(),
         )
     };
-    fingerprint(&bytes).unwrap();
+    let measurement = admitted.measure_lookup(&limits, None).unwrap();
+    assert_eq!(measurement.version(), crate::contract::digest(&bytes));
+    assert_eq!(
+        measurement.fingerprint(Default::default()).unwrap(),
+        fingerprint(&bytes).unwrap()
+    );
     assert!(matches!(
         fingerprint(&candidate),
         Err(crate::Error::SourceChanged)

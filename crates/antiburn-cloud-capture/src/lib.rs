@@ -89,4 +89,4 @@ pub use project::{PROJECT_RECORD_BYTES, ProjectEvidence, ProjectSelection};
 #[cfg(feature = "cloud")]
 pub use provider::{BuiltinProvider, CaptureProvider, SourceLocator};
 #[cfg(feature = "cloud")]
-pub use spool::{ConcurrentSpool, Spool, SpoolClaim};
+pub use spool::{ConcurrentSpool, LookupMeasurement, Spool, SpoolClaim};

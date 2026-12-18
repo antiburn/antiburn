@@ -1916,6 +1916,7 @@ async fn blocked_export_leaves_saved_uploads_and_status_available() {
 async fn lost_reservation_replays_exact_request_after_restart() {
     let tree = Tree::new();
     let server = Loopback::start().await;
+    server.state.lock().unwrap().lookup_version = Some(1);
     server.state.lock().unwrap().lose_first_reservation = true;
     let queue = Queue::open(tree.db_path()).await.unwrap();
     let delivery = tree.pi(&server.service, "lost-reserve", 2);
@@ -1947,6 +1948,30 @@ async fn lost_reservation_replays_exact_request_after_restart() {
     assert_eq!(state.reserves.len(), 2);
     assert_eq!(state.reserves[0], state.reserves[1]);
     assert_eq!(state.reserves[1].0.identity, delivery.identity);
+    assert_eq!(
+        state.reservation_digests,
+        vec![delivery.lookup_digest().unwrap(); 2]
+    );
+}
+
+#[tokio::test]
+async fn older_services_receive_a_normal_reservation_without_an_activity_hint() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let delivery = tree.pi(&server.service, "legacy-service", 2);
+    assert!(delivery.lookup_digest().is_some());
+    queue.enqueue(vec![delivery]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || released(&queue, "legacy-service").await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.reserves.len(), 1);
+    assert!(state.reservation_digests.is_empty());
 }
 
 #[tokio::test]

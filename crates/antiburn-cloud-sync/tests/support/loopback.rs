@@ -31,6 +31,8 @@ pub struct Loopback {
 #[derive(Default)]
 pub struct State {
     pub reserves: Vec<(ReservationRequest, Vec<u8>)>,
+    pub reservation_digests: Vec<String>,
+    pub lookup_version: Option<u64>,
     pub put_order: Vec<String>,
     pub put_bytes: BTreeMap<String, u64>,
     pub fail_next_put: BTreeMap<String, (&'static str, &'static [&'static str])>,
@@ -251,6 +253,14 @@ async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Reques
         if name.eq_ignore_ascii_case("authorization") {
             bearer = Some(value.trim().to_owned());
         }
+        if name.eq_ignore_ascii_case("Antiburn-Capture-Activity-SHA256") {
+            assert!(target.ends_with("/v1/captures"));
+            shared
+                .lock()
+                .unwrap()
+                .reservation_digests
+                .push(value.trim().to_owned());
+        }
     }
     if method == "PUT" {
         assert!(bearer.is_none());
@@ -440,6 +450,7 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
             "200 OK",
             json!({
                 "enabled": true,
+                "lookup_version": state.lookup_version,
                 "max_expanded_bytes": state.limit.unwrap_or(16 * 1024 * 1024),
                 "chunk_expanded_bytes": CHUNK_BYTES,
                 "source_formats": [

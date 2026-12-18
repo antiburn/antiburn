@@ -1,4 +1,6 @@
-//! Read capture capabilities on the account's configured Cloud API origin.
+//! Read capture capabilities and matches on the account's Cloud API origin.
+
+pub(super) mod lookup;
 
 use super::{auth, engine::RequestAuthority};
 use crate::store::cloud_capture::SourceKind;
@@ -8,34 +10,53 @@ use std::{collections::BTreeSet, io::Read};
 
 const MAX_API_BYTES: u64 = 2 * 1024 * 1024;
 
+/// Pin both lookup calls to the grant that owns the folder policy.
+pub(super) enum ApiRequest<'a> {
+    Capabilities(Option<u64>),
+    LookupCapabilities(&'a str),
+    Lookup(&'a auth::Session, Vec<u8>),
+}
+
 /// A bounded response that lets the engine handle a current 401.
 pub(super) struct ApiResponse {
     pub status: u16,
     body: Vec<u8>,
+    retry_after: Option<std::time::Duration>,
 }
 
-/// Send the capability GET. The engine checks current authority before dispatch.
+/// Check current authority after building the request and before dispatch.
 pub(super) fn api_request(
     config: &auth::Config,
     access: &str,
+    operation: ApiRequest<'_>,
     before_dispatch: impl FnOnce() -> Result<(), TransportError>,
 ) -> Result<ApiResponse, TransportError> {
+    let path = match operation {
+        ApiRequest::Lookup(..) => "/v1/captures/lookup",
+        _ => "/v1/captures/capabilities",
+    };
     let url = url::Url::parse(&config.resource)
-        .and_then(|origin| origin.join("/v1/captures/capabilities"))
+        .and_then(|origin| origin.join(path))
         .map_err(|_| TransportError::Rejected)?;
     let client = auth::client(&url).map_err(|_| TransportError::Offline)?;
-    let request = client
-        .get(url)
-        .bearer_auth(access)
-        .build()
-        .map_err(|_| TransportError::Offline)?;
+    let request = match operation {
+        ApiRequest::Lookup(_, body) => client
+            .post(url)
+            .header("Content-Type", "application/json")
+            .body(body),
+        _ => client.get(url),
+    }
+    .bearer_auth(access)
+    .build()
+    .map_err(|_| TransportError::Offline)?;
     before_dispatch()?;
     let response = client
         .execute(request)
         .map_err(|_| TransportError::Offline)?;
     let status = response.status().as_u16();
+    let retry_after = lookup::retry_after(response.headers());
     let mut body = Vec::new();
-    if !matches!(status, 401 | 403) {
+    if status == 200 {
         response
             .take(MAX_API_BYTES + 1)
             .read_to_end(&mut body)
@@ -44,7 +65,11 @@ pub(super) fn api_request(
             return Err(TransportError::Rejected);
         }
     }
-    Ok(ApiResponse { status, body })
+    Ok(ApiResponse {
+        status,
+        body,
+        retry_after,
+    })
 }
 
 /// Closed failure reasons for the capability check.

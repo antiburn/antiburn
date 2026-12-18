@@ -29,11 +29,24 @@ impl OpenCodeSource {
         if present.is_none() {
             return Err(Error::SourceChanged);
         }
+        let evidence = self.snapshot_activity(&db, &schema, limits, deadline)?;
+        self.database.verify(Some(&db))?;
+        check_deadline(deadline)?;
+        Ok(evidence)
+    }
+
+    /// Use the caller's transaction so a lookup checks the rows it exports.
+    pub(super) fn snapshot_activity(
+        &self,
+        db: &Connection,
+        schema: &Schema,
+        limits: &Limits,
+        deadline: Instant,
+    ) -> Result<ActivityEvidence> {
         let timestamps = &["time_created", "time_updated"];
         if !schema.has_columns("session_message", timestamps)
             || (schema.has("session_part") && !schema.has_columns("session_part", timestamps))
         {
-            self.database.verify(Some(&db))?;
             return Ok(ActivityEvidence::Unknown);
         }
         let mut scan = MessageScan {
@@ -42,7 +55,7 @@ impl OpenCodeSource {
             rows_left: MAX_ROWS,
         };
         scan.rows(
-            &db,
+            db,
             "SELECT CASE WHEN octet_length(id) BETWEEN 1 AND ?3 THEN id END,
                             seq, CASE WHEN octet_length(type) BETWEEN 1 AND ?3 THEN type END,
                             time_created, time_updated, rowid
@@ -58,7 +71,7 @@ impl OpenCodeSource {
             // Read messages by session sequence, then parts by the message key.
             // A part must name the same owner as its selected message.
             scan.rows(
-                &db,
+                db,
                 "SELECT CASE WHEN octet_length(part.message_id) BETWEEN 1 AND ?3
                                       THEN part.message_id END,
                                 part.ordinal,
@@ -77,8 +90,6 @@ impl OpenCodeSource {
                 deadline,
             )?;
         }
-        self.database.verify(Some(&db))?;
-        check_deadline(deadline)?;
         Ok(scan.activity.finish(None))
     }
 }

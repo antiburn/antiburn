@@ -183,7 +183,7 @@ failures delay the affected delivery only. These waits survive a worker restart.
 
 ### Verify receipts
 
-Desktop can skip OpenCode export measurement when the current activity and
+Desktop can skip OpenCode and Cursor IDE export measurement when the current activity and
 routes match accepted receipts for every destination. An indexed session
 also needs a binding to the accepted version for its current local revision.
 Desktop checks the receipts again when it routes the observation. A new
@@ -859,6 +859,7 @@ Desktop uses these routes on the configured resource origin:
 | Route | Purpose |
 | --- | --- |
 | `GET /v1/captures/capabilities` | Read the supported source formats and capture limits. |
+| `POST /v1/captures/lookup` | Check the current acceptance of approved sources when capabilities include `lookup_version: 1`. |
 | `POST /v1/captures` | Reserve a capture before reading its full source. |
 | `POST /v1/captures/{capture_id}/manifest` | Register the manifest and get the upload plan. |
 | `GET /v1/captures/{capture_id}` | Read status for the saved `plan_id` and `manifest_sha256` query values. |
@@ -866,6 +867,45 @@ Desktop uses these routes on the configured resource origin:
 | `POST /v1/captures/{capture_id}/finalize` | Request verification of the stored capture. |
 | `POST /v1/captures/{capture_id}/renew-lease` | Renew the same capture lease. |
 | `POST /v1/captures/{capture_id}/cancel` | Cancel an unaccepted capture under its exact saved reservation. |
+
+### Check acceptance after reinstall
+
+Use a device bearer with capture permission. Send a JSON object with
+`version: 1`, `account_id`, `destination_id`, `membership_generation` and
+`items`. Send the current Team generation or explicit `null` for Personal.
+Send 1 to 500 distinct sources for one destination, up to 2 MiB. Each item
+has `source_id`, `agent`, `source_format`, `native_session_id`, `activity_sha256`
+and optionally `source_fingerprint`. Use 64 lowercase hexadecimal digits for
+each hash. Never send paths, credentials or session text as lookup evidence.
+
+The response repeats the version, account, destination and membership. Each
+item repeats its `source_id` in request order and gives one `status`:
+
+| Status | Client action |
+| --- | --- |
+| `accepted` | Check the returned `capture_id`, `source_fingerprint` and echoed `activity_sha256`. If the request included a fingerprint, it must match. Save acceptance for this source and destination only. |
+| `unknown` | When possible, compute the complete source fingerprint with the selected metadata and check again. |
+| `changed` or `missing` | Use normal capture selection. |
+| `ambiguous` | A native session ID alone cannot prove store continuity. Keep the stores separate. Do not infer acceptance. |
+
+Desktop can send `Antiburn-Capture-Activity-SHA256` on an authorized
+reservation when capabilities include `lookup_version: 1`. A replay to
+reconcile a revoked reservation omits the header. The service keeps the
+original hint even when a replay omits it. Version 1 hashes a compact
+JSON array with SHA-256. In order,
+the values are `"lookup-v1"`, the activity ID, Unix milliseconds, title
+fingerprint or `null`, source format, native session ID, native agent ID or
+`null`, and checkout reader version. A retry cannot change the first
+reservation's hint. A hint alone never proves acceptance. A supplied source
+fingerprint must match even when the activity matches.
+
+If capabilities omit lookup or the service rejects the batch with HTTP 400,
+use normal capture selection without restoring any acceptance from that batch.
+Other batches can still use lookup after a 400. Respect
+`Retry-After` on temporary failures. Never treat a failed request as proof of
+a missing capture.
+
+### Capture response headers
 
 Successful reserve, manifest, part-URL, status, renewal, and finalize responses
 can include `Antiburn-Upload-Attempt` and `Antiburn-Upload-Expires-At`. The

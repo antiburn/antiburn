@@ -46,7 +46,29 @@ impl IdeSource {
         }
         let (rows, bubbles_start) =
             self.conversation_rows(&global, locator, row, limits, deadline)?;
-        let composer = proof_bytes(&global, "cursorDiskKV", locator, row, limits.source_bytes)?;
+        let activity = self.snapshot_activity(
+            &global,
+            locator,
+            row,
+            &rows[bubbles_start..],
+            limits,
+            deadline,
+        )?;
+        self.verify_workspace(workspace, &global, &identity, &evidence, limits, deadline)?;
+        Ok(activity)
+    }
+
+    /// Read the selected composer and bubble rows in the caller's snapshot.
+    pub(super) fn snapshot_activity(
+        &self,
+        global: &rusqlite::Connection,
+        locator: &str,
+        row: i64,
+        bubbles: &[i64],
+        limits: &Limits,
+        deadline: Instant,
+    ) -> Result<ActivityEvidence> {
+        let composer = proof_bytes(global, "cursorDiskKV", locator, row, limits.source_bytes)?;
         let composer_bytes = composer.len() as u64;
         let composer: ComposerTime =
             serde_json::from_slice(&composer).map_err(|_| Error::UnsupportedSource)?;
@@ -59,9 +81,9 @@ impl IdeSource {
             .source_bytes
             .checked_sub(composer_bytes)
             .ok_or(Error::Limit)?;
-        for row in &rows[bubbles_start..] {
+        for row in bubbles {
             check_deadline(deadline)?;
-            let bytes = proof_bytes(&global, "cursorDiskKV", locator, *row, remaining)?;
+            let bytes = proof_bytes(global, "cursorDiskKV", locator, *row, remaining)?;
             remaining = remaining
                 .checked_sub(bytes.len() as u64)
                 .ok_or(Error::Limit)?;
@@ -74,7 +96,7 @@ impl IdeSource {
                 return Err(Error::UnsupportedSource);
             }
             let key = format!("bubbleId:{}:{}", self.id, bubble.bubble_id);
-            if exact_row(&global, "cursorDiskKV", locator, &key)? != *row {
+            if exact_row(global, "cursorDiskKV", locator, &key)? != *row {
                 return Err(Error::UnsupportedSource);
             }
             let at = bubble.created_at.as_ref().and_then(|value| {
@@ -85,7 +107,6 @@ impl IdeSource {
             let payload = event_fields(&bubble_value, &["text", "codeBlocks", "toolFormerData"])?;
             scan.event(at, &[bubble.bubble_id.as_bytes(), &[bubble.role], &payload]);
         }
-        self.verify_workspace(workspace, &global, &identity, &evidence, limits, deadline)?;
         Ok(scan.finish(session_time))
     }
 }

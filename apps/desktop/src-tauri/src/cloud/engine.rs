@@ -366,8 +366,38 @@ pub(super) trait RequestAuthority {
         authority: (&dyn Fn() -> bool, &dyn Fn() -> bool),
         expected_revision: Option<u64>,
     ) -> Result<super::upload::ApiResponse, antiburn_cloud_capture::TransportError> {
+        self.send_capture_request(
+            account_id,
+            destination,
+            resource_origin,
+            authority,
+            super::upload::ApiRequest::Capabilities(expected_revision),
+        )
+        .map(|(response, _)| response)
+    }
+
+    /// Check the grant and workspace for each request in a lookup batch.
+    fn send_capture_request(
+        &mut self,
+        account_id: &str,
+        destination: (&str, Option<&str>),
+        resource_origin: &str,
+        authority: (&dyn Fn() -> bool, &dyn Fn() -> bool),
+        operation: super::upload::ApiRequest<'_>,
+    ) -> Result<(super::upload::ApiResponse, Session), antiburn_cloud_capture::TransportError> {
+        use super::upload::ApiRequest;
         use antiburn_cloud_capture::TransportError;
-        let (account_current, current) = authority;
+        let expected_revision = match &operation {
+            ApiRequest::Capabilities(revision) => *revision,
+            _ => None,
+        };
+        let (account_current, dispatch_current) = authority;
+        // Lookup policy checks can lock the local store. Call them only
+        // outside the engine mutex, after workspace checks and before send.
+        let current = match &operation {
+            ApiRequest::Capabilities(_) => dispatch_current,
+            _ => account_current,
+        };
         let generation = self.expected_generation();
         let (request, transport) = self
             .with_engine_mut(|engine| {
@@ -383,6 +413,15 @@ pub(super) trait RequestAuthority {
                 )
             })
             .map_err(|_| TransportError::Unauthorized)??;
+        let session = &request.access.session;
+        let authorized = match &operation {
+            ApiRequest::Capabilities(_) => true,
+            ApiRequest::LookupCapabilities(issuer) => session.iss == *issuer,
+            ApiRequest::Lookup(grant, _) => grant.same_grant(session),
+        };
+        if !authorized {
+            return Err(TransportError::Unauthorized);
+        }
         request.verify_capture_workspace(
             || {
                 self.capture_workspaces(&request, transport.as_ref(), &|| {
@@ -394,20 +433,22 @@ pub(super) trait RequestAuthority {
         )?;
         let live = || {
             account_current()
-                && current()
+                && dispatch_current()
                 && self
                     .with_engine(|engine| engine.request_current(&request))
                     .unwrap_or(false)
         };
-        let response = super::upload::api_request(&request.config, &request.access.token, || {
-            if live() {
-                Ok(())
-            } else {
-                Err(TransportError::Unauthorized)
-            }
-        })?;
+        let response =
+            super::upload::api_request(&request.config, &request.access.token, operation, || {
+                if live() {
+                    Ok(())
+                } else {
+                    Err(TransportError::Unauthorized)
+                }
+            })?;
         self.with_engine_mut(|engine| engine.finish_capture_request(&request, current, response))
             .map_err(|_| TransportError::Unauthorized)?
+            .map(|response| (response, session.clone()))
     }
 }
 
