@@ -39,7 +39,9 @@ the full session.
 To upload your sessions, choose **Set up Sync** during the introduction or
 open **Settings > Sessions** later. After sign-in, select **Continue to folders**
 during setup. Add a folder, choose **Personal** or a team workspace, and
-review its subfolders before you select **Start syncing**.
+review its subfolders before you select **Start syncing**. In Settings,
+review all identified subfolders before you select **Add and sync**. If
+uploads are paused, **Add folder** saves your choices and leaves them paused.
 
 Each approval includes matching sessions active in the previous 30 days
 and new activity after approval. An older session active yesterday can

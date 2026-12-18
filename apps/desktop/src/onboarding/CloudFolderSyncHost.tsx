@@ -487,6 +487,8 @@ export function CloudFolderSyncHost({
     <CloudFolderSyncStep
       active={active}
       settings={settings}
+      onRetryUploadStatus={upload.failed ? statusReader.refreshFresh : undefined}
+      uploadPaused={upload.failed || pausing ? undefined : uploadStatus?.paused}
       addFolderButton={addFolderButton}
       inputs={snapshot?.inputs ?? emptyFolderInputs}
       notice={settings && !failed ? undefined : notice}
