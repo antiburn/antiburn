@@ -16,8 +16,7 @@ function readWorkflow(name) {
 }
 
 const workflow = readWorkflow("release-app.yml");
-const packaging = readWorkflow("build.yml");
-const matrix = packaging.jobs.build;
+const matrix = workflow.jobs.build;
 const engine = readWorkflow("release-engine.yml");
 const checks = readWorkflow("dependency-checks.yml");
 
@@ -65,15 +64,30 @@ test("absent, pending, failed or canceled main validation cannot block app build
   );
   assert.equal(workflow.jobs.verify.needs, undefined);
   assert.equal(workflow.jobs.build.needs, "verify");
-  assert.equal(workflow.jobs.build.uses, "./.github/workflows/build.yml");
-  assert.deepEqual(Object.keys(packaging.on), ["workflow_call"]);
   assert.equal(matrix.environment, "release");
-  assert.equal(matrix.needs, undefined);
   assert.equal(matrix.if, undefined);
   assert.doesNotMatch(
-    JSON.stringify([workflow, packaging]),
+    JSON.stringify(workflow),
     /wait-for-main-ci|trusted-main-ci|windows-cloud|actions\/runs|ci\.yml|rust-cache/,
   );
+});
+
+test("only the six verified builds request release signing credentials", () => {
+  assert.equal(matrix.strategy.matrix.include.length, 6);
+  assert.deepEqual(
+    Object.keys(workflow.jobs).filter(
+      (name) => workflow.jobs[name].environment,
+    ),
+    ["build"],
+  );
+  const signing = matrix.steps.find((step) => step.id === "signing");
+  assert.equal(
+    signing.env.UPDATER_KEY,
+    "${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}",
+  );
+  const collect = matrix.steps.find((step) => step.id === "collect");
+  assert.equal(collect.env.VERSION, "${{ needs.verify.outputs.version }}");
+  assert.equal(collect.env.TAG, "${{ needs.verify.outputs.tag }}");
 });
 
 test("release failures block assembly and drafts", () => {
@@ -219,10 +233,7 @@ test("manual builds use the complete desktop matrix", () => {
 });
 
 test("only tag-triggered drafts have repository write access and GitHub Releases commands", () => {
-  for (const [name, job] of Object.entries({
-    ...workflow.jobs,
-    packaging: matrix,
-  })) {
+  for (const [name, job] of Object.entries(workflow.jobs)) {
     if (job.permissions?.contents === "write") {
       assert.equal(name, "draft");
       assert.equal(job.if, "github.event_name == 'push'");
@@ -258,6 +269,11 @@ test("manual builds reject branch and tag refs other than main", () => {
 });
 
 test("tag builds retain the engine source release gate", () => {
+  const checkout = engine.jobs.verify.steps.find(({ uses }) =>
+    uses?.startsWith("actions/checkout@"),
+  );
+  assert.equal(checkout.with.ref, "${{ github.sha }}");
+  assert.equal(checkout.with["fetch-depth"], 0);
   const gate = workflow.jobs.verify.steps.find(
     (step) => step.run === "node scripts/verify-app-engine-release.mjs",
   );

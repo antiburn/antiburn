@@ -8,7 +8,7 @@ import { parse } from "yaml";
 
 const workflow = parse(
   readFileSync(
-    new URL("../.github/workflows/build.yml", import.meta.url),
+    new URL("../.github/workflows/release-app.yml", import.meta.url),
     "utf8",
   ),
 );
