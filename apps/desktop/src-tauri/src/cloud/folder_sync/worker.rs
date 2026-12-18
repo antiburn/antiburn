@@ -22,6 +22,10 @@ use tokio::{sync::watch, time::Instant};
 
 const TURN_DELAY: Duration = Duration::from_secs(30);
 const RECONCILE_DELAY: Duration = Duration::from_secs(5 * 60);
+/// A local change can start the next pass only after this many times the
+/// last pass duration. Large stores then spend at most about one fifth of
+/// the time in discovery. Small stores keep the normal turn delay.
+const PASS_PACING: u32 = 4;
 
 /// Local scans can miss companion files and stores outside the local index.
 /// Only a complete pass can set this deadline. Auth checks never extend it.
@@ -29,9 +33,17 @@ struct IdleDiscovery {
     generation: u64,
     access_revision: u64,
     finished_at: Instant,
+    /// Wall time of the pass that set this deadline.
+    pass_time: Duration,
 }
 
 impl IdleDiscovery {
+    /// Return the earliest time after the pass when a local change can start
+    /// discovery. The reconcile deadline still starts a pass when it is later.
+    fn local_change_delay(&self) -> Duration {
+        (self.pass_time * PASS_PACING).clamp(TURN_DELAY, RECONCILE_DELAY)
+    }
+
     fn can_wait(&self, generation: u64, access_revision: u64, now: Instant) -> bool {
         self.generation == generation
             && self.access_revision == access_revision
@@ -49,7 +61,7 @@ async fn wait_for_discovery(host: &Host, idle: Option<&IdleDiscovery>) -> bool {
         _ = host.access_changed.notified() => false,
         _ = async {
             if let Some(last) = idle {
-                tokio::time::sleep_until(last.finished_at + TURN_DELAY).await;
+                tokio::time::sleep_until(last.finished_at + last.local_change_delay()).await;
             }
             host.sources_changed.notified().await;
         }, if idle.is_some() => true,
@@ -158,11 +170,13 @@ async fn discovery_loop(app: &AppHandle, host: &Host, queue: &Queue) {
                     last.can_wait(account.generation, account.access_revision, Instant::now())
                 }) => {}
             Ok(Some(account)) => {
+                let started = Instant::now();
                 idle = match scan(app, queue, &account).await {
                     Ok(true) => Some(IdleDiscovery {
                         generation: account.generation,
                         access_revision: account.access_revision,
                         finished_at: Instant::now(),
+                        pass_time: started.elapsed(),
                     }),
                     _ => None,
                 };
