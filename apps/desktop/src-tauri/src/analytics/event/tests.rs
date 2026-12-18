@@ -1043,17 +1043,8 @@ fn reading_coverage_is_covered_within_an_hour_of_the_windows_end() {
     assert_eq!(reading_coverage(Some(10_000 - 3_601), 10_000), "stale");
 }
 
-/// The complete wire surface, pinned.
-///
-/// This test cannot read the Privacy pane, so it does not pretend to: it
-/// pins the exact set of keys that go out, and the pane's "Exactly what is
-/// sent" row has to be updated in the same change as any diff here. An
-/// earlier version of this test was named as though it checked the copy,
-/// which is worse than not checking it — the name asserted a guarantee
-/// nothing enforced, and five fields went unnamed in the pane for exactly
-/// that reason. Adding a field below without touching
-/// `apps/desktop/src/views/settings/PrivacyPane.tsx` is the bug this
-/// comment exists to prevent.
+/// Pin the keys for an unlinked event. Update the schema in `docs/analytics.md`
+/// when these keys change. The field count alone cannot detect a renamed key.
 #[test]
 fn the_wire_payload_is_exactly_these_thirty_three_fields() {
     let json = serde_json::to_value(sample()).expect("serializes");
@@ -1498,14 +1489,7 @@ fn the_documented_catalog_matches_the_code() {
     }
 }
 
-/// Every document that counts the fields counts the same number.
-///
-/// Three of them do, in the reader's own words, and none is generated
-/// from this struct — so the count is a hand-copied number in four
-/// places. It has already drifted once: `detail` was added, three
-/// documents were updated to thirteen, and the privacy policy went on
-/// saying twelve. Counting from the payload here is the only way that
-/// stays true without somebody remembering.
+/// Check each published count against the fields in an unlinked event.
 #[test]
 fn every_document_that_counts_the_fields_counts_the_same_number() {
     let json = serde_json::to_value(sample()).expect("serializes");
@@ -1540,7 +1524,6 @@ fn every_document_that_counts_the_fields_counts_the_same_number() {
         "/../../../docs/analytics.md",
         "/../../../docs/privacy-policy.md",
         "/../../../docs/support.md",
-        "/../src/views/settings/PrivacyPane.tsx",
     ] {
         let doc = std::fs::read_to_string(env!("CARGO_MANIFEST_DIR").to_owned() + path)
             .unwrap_or_else(|error| panic!("{path}: {error}"));

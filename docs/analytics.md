@@ -843,7 +843,7 @@ identify requests carry traits and delayed links after sign-out carry none.
 | The payload, and the closed field set                     | [`analytics/event.rs`](../apps/desktop/src-tauri/src/analytics/event.rs)   |
 | Endpoint configuration, and why a clean checkout is inert | [`analytics/config.rs`](../apps/desktop/src-tauri/src/analytics/config.rs) |
 | The setting, and the upgrade rule for existing installs   | [`store/mod.rs`](../apps/desktop/src-tauri/src/store/mod.rs)               |
-| The reader-facing copy                                    | [`PrivacyPane.tsx`](../apps/desktop/src/views/settings/PrivacyPane.tsx)    |
+| The reader-facing guide                                   | [Desktop analytics](https://antiburn.com/docs/analytics/)                  |
 
 ### Memory actions
 

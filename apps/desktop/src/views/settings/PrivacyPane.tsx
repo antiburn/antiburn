@@ -25,11 +25,8 @@ import type { AppSettingsController } from "./useAppSettings"
  * Privacy: what antiburn reads, what it keeps, what leaves the machine, and how
  * to make it forget.
  *
- * This pane is the long form of a promise the rest of the app only has room to
- * gesture at. It is deliberately specific — naming what can be stored, its
- * retention, and exactly what goes online and why — because
- * a local-first app's privacy page is worth nothing if it is written in the
- * same reassuring generalities as everyone else's.
+ * Keep analytics controls and account requirements here. Link to the public
+ * guide for collection, retention and account-linking details.
  */
 
 /** What the "forget everything" action is currently doing. */
@@ -168,24 +165,20 @@ export function PrivacyPane({
             requests of its own: it downloads public model prices from models.dev at startup and
             hourly while running; it asks GitHub Releases whether a newer version exists; where
             a source is enabled, it can ask a provider for your current plan limits using the
-            credentials your own tools already stored; and it can send the product analytics
-            listed below. Handing a provider back a credential it issued you is not a disclosure
-            — it already has it. Enabling model-based checks in Settings → Checks sends selected
-            public messages, tool data, response-cycle or session facts, and current
-            instruction/skill inventories to your selected Jev, compatible Ollama, Cloudflare,
-            or Custom connection, subject to source availability. A local or remote endpoint
-            determines where the request goes. These inputs and their paths can contain private
-            data. Skill inventory inputs contain descriptions, not full bodies; selected tool
-            results can still contain file text. Provider usage charges can apply. Turning off
-            model-based checks keeps saved connections and credentials but stops new checks;
-            remove a credential separately in Settings → Checks. That pane shows bounded local
-            token totals and estimated spend by model price version, without session identifiers
-            or request content. Session deletion keeps these already-incurred totals; Clear
-            index below removes them. The analytics sent to us are listed field by field below,
-            and they contain none of that content. This build
-            {analyticsSupported
-              ? " can send them."
-              : " has no analytics endpoint, so it cannot send them at all."}
+            credentials your own tools already stored; and it can send product analytics.
+            Handing a provider back a credential it issued you is not a disclosure — it already
+            has it. Enabling model-based checks in Settings → Checks sends selected public
+            messages, tool data, response-cycle or session facts, and current instruction/skill
+            inventories to your selected Jev, compatible Ollama, Cloudflare, or Custom
+            connection, subject to source availability. A local or remote endpoint determines
+            where the request goes. These inputs and their paths can contain private data. Skill
+            inventory inputs contain descriptions, not full bodies; selected tool results can
+            still contain file text. Provider usage charges can apply. Turning off model-based
+            checks keeps saved connections and credentials but stops new checks; remove a
+            credential separately in Settings → Checks. That pane shows bounded local token
+            totals and estimated spend by model price version, without session identifiers or
+            request content. Session deletion keeps these already-incurred totals; Clear index
+            below removes them.
           </Disclosure>
           <Disclosure label="Provider plan-limit access is optional">
             Settings &rarr; Usage has a switch, on by default once first-run setup is complete,
@@ -229,9 +222,7 @@ export function PrivacyPane({
                       ? "Off for this launch because ANTIBURN_ANALYTICS_ENABLED=false. Remove it to use this setting."
                       : loaded && !settings.analyticsEnabled
                         ? "Off. Antiburn collects no new analytics while signed out."
-                        : `Sends app launches, first-run progress, feature use, error categories, coarse Claude reset status, and hourly bands for antiburn's own resource use${
-                            operator ? ` to ${operator}` : ""
-                          }. Never prompts, sessions, source code, filenames, or paths.`
+                        : `Share usage data and error categories${operator ? ` with ${operator}` : ""}. This excludes session content.`
                 }
                 // Gated on `loaded` as well as support. The controller starts from
                 // DEFAULT_SETTINGS, where this is on, so an unguarded row would
@@ -254,179 +245,9 @@ export function PrivacyPane({
               </SettingsToggleRow>
             )}
           </Card>
-          {/* The analytics terms sit below the card rather than inside it, which
-            is the same shape the Privacy group above uses. A `Disclosure`
-            owns its own hairline and its own 4px inset; nesting the group in
-            a `Card` lands a second border directly on the card's own. */}
-          <DisclosureGroup>
-            <Disclosure label="Exactly what is sent">
-              {/* Every field, including the plumbing ones. An enumeration that
-                  quietly omits the dull fields is worth less than no
-                  enumeration, because it reads as complete.
-                  `analytics::event::Event` is the source of truth; if a
-                  field is added there, it is named here in the same change or
-                  the promise below stops being true.
-
-                  The list lets a reader count every field. */}
-              <p>
-                Unlinked events can use up to thirty-three fields. Linked events also include
-                your Cloud user ID. The event schema has thirty-four fields, and these are all
-                of them:
-              </p>
-              {/* `pl-7`, not the `pl-4` this started as. Root font-size here
-                  is 13px, so `pl-4` is 13px of padding — less than the disc
-                  marker's own 17.5px advance, which left the bullets painting
-                  4.5px *left* of the paragraph above and reading as an
-                  unindented list. 22.75px clears the marker and indents it. */}
-              <ul className="mt-2 list-disc space-y-0.5 pl-7">
-                <li>The word &ldquo;desktop&rdquo;.</li>
-                <li>A random id for the message, so a retry is not counted twice.</li>
-                <li>A random installation id.</li>
-                <li>Your Cloud user ID (userId) for events linked to your account.</li>
-                <li>A random id for a window of captured analytics events.</li>
-                <li>A random id for events from one visible session detail visit.</li>
-                <li>
-                  Coarse session context, including agent, environment, activity, session kind,
-                  entry route, recency range, and combined check badge category.
-                </li>
-                <li>The event name, such as &ldquo;a scan finished&rdquo;.</li>
-                <li>When it happened.</li>
-                <li>When it was delivered.</li>
-                <li>Your processor architecture.</li>
-                <li>A count rounded to a range, when the event has one.</li>
-                <li>
-                  A short label &mdash; which surface, Settings pane, provider, setting, agent
-                  category, navigation direction, sidebar state, search result category, or
-                  failure category. Never work content, search text, or a value you entered.
-                </li>
-                <li>
-                  A second such label when an event has two things to tell apart, such as native
-                  versus WSL.
-                </li>
-                <li>
-                  Whether a visible state followed a user or automatic exposure, or whether a
-                  Burn Check watch started passively or from an action.
-                </li>
-                <li>A range for Claude&rsquo;s current five-hour usage.</li>
-                <li>Whether Claude returned reset data, null, or a malformed value.</li>
-                <li>Claude&rsquo;s reset eligibility state.</li>
-                <li>An allowlisted reason when Claude says a reset is not eligible.</li>
-                <li>Claude&rsquo;s reset-experiment membership state.</li>
-                <li>Claude&rsquo;s reset experiment arm: reset, control, or other.</li>
-                <li>Claude&rsquo;s reset availability state.</li>
-                <li>Claude&rsquo;s weekly reset count rounded to zero, one, or two-plus.</li>
-                <li>Whether Claude supplied a next-reset date, never the date itself.</li>
-                <li>
-                  A learned session-limit factor&rsquo;s plan, mapped to a fixed list &mdash;
-                  never the provider&rsquo;s own plan string.
-                </li>
-                <li>
-                  That factor&rsquo;s dollars-per-percent value, reduced to a coarse band.
-                </li>
-                <li>
-                  How far that factor&rsquo;s estimate and the provider&rsquo;s own meter
-                  disagree, also reduced to a coarse band.
-                </li>
-                <li>
-                  For one finished usage window, whether a dollars-only estimate landed above or
-                  below the provider&rsquo;s own meter, and by how much, reduced to a coarse
-                  band.
-                </li>
-                <li>
-                  How much of that window&rsquo;s meter rise no local session could explain,
-                  reduced to a coarse band.
-                </li>
-                <li>
-                  Whether a reading covered that window&rsquo;s own end, or only an older one
-                  existed, or none did.
-                </li>
-                <li>
-                  An hourly summary of antiburn&rsquo;s own CPU, memory, process I/O, local
-                  database size, and database log size. Every value is a fixed range, with a
-                  coverage state that distinguishes missing measurements from zero.
-                </li>
-                <li>
-                  Up to 16 unknown transcript record type names, sanitized before they leave
-                  this machine &mdash; a rejected name is replaced by a fixed placeholder rather
-                  than sent as typed.
-                </li>
-                <li>The app version.</li>
-                <li>Your operating system.</li>
-              </ul>
-              {/* The complement belongs here rather than in a row of its own.
-                  A reader checking the list against their own worry is asking
-                  one question, and answering it two accordions apart made them
-                  open both to find out. */}
-              <p className="mt-2">
-                Signing in links your account to this installation’s analytics, including
-                earlier events. On upgraded installations, these may span multiple accounts.
-                Antiburn sends your profile separately{operator ? ` to ${operator}` : ""}: your
-                display name, email (even if unverified), verification status and time, GitHub
-                username, time zone and prior Desktop approval.
-              </p>
-              <p className="mt-2">
-                After sign-out, your settings apply again. Antiburn can still send pending
-                account links and events, but without profile details.
-              </p>
-              <p className="mt-2">
-                Analytics never includes your session content, transcripts, prompts, titles,
-                file paths, repository or branch names, token counts, costs or credentials.
-                Resource ranges can reveal coarse app work intensity and local data volume, but
-                not the work itself.
-              </p>
-            </Disclosure>
-            {/* Keep the identifier lifetimes and timestamp limits together. */}
-            <Disclosure label="How identifiers link events">
-              <p>
-                At sign-in, Antiburn sends your Cloud user ID with the desktop platform,
-                installation ID and analytics-session ID. Signing out or changing accounts
-                starts new random IDs for future events.
-              </p>
-              <p className="mt-2">
-                The <strong className="font-medium text-label">installation id</strong> is kept
-                across restarts and upgrades without scheduled replacement. Since every event
-                also carries a time, they do show roughly when analytics events were captured
-                and can group this installation&rsquo;s activity over months or years &mdash;
-                never what you were working on. Switching analytics off while signed out deletes
-                the current installation ID and pending unlinked events. It does not remove
-                events already linked to an account.
-              </p>
-              <p className="mt-2">
-                The <strong className="font-medium text-label">analytics-session id</strong> is
-                required by the receiving server. Its generator exists only in memory, but each
-                event waiting to be sent keeps a copy on disk. Newly captured events get a new
-                id after 30 minutes without a user-oriented analytics event, when antiburn
-                restarts, or when a new installation id is created. Background events do not
-                extend that timeout. A background-only session has no inactivity timeout; its id
-                changes with the first user-oriented event or another reset. One app run can
-                have more than one id, so it does not measure a visit or time spent.
-              </p>
-            </Disclosure>
-            <Disclosure label="How the starting default works">
-              <p>
-                Official release builds start with analytics on. Source builds do not include
-                the analytics client unless the builder selects its Cargo feature and configures
-                an endpoint and operator name.
-              </p>
-              <p className="mt-2">
-                Set <code>ANTIBURN_ANALYTICS_ENABLED=false</code> in the app&rsquo;s launch
-                environment to override this switch while signed out. Neither setting turns off
-                analytics while signed in.
-              </p>
-            </Disclosure>
-            {/* Deliberately not claimed by the app. Retention and IP handling
-                belong to whoever operates the endpoint, and a promise this
-                binary cannot keep is the exact drift the deviations register
-                exists to catch — so point at the party who can make it. */}
-            <Disclosure label="What happens after it arrives">
-              The first-party endpoint stores the request IP address and user-agent with the raw
-              event. Raw events are retained until the operator deletes them. The privacy policy
-              explains this processing in full.
-            </Disclosure>
-          </DisclosureGroup>
           <div className="flex gap-2 px-1">
             <PushButton onClick={() => void openAnalyticsDocumentation()}>
-              Analytics documentation
+              Learn more about analytics
             </PushButton>
             <PushButton onClick={() => void openPrivacyPolicy()}>Privacy policy</PushButton>
           </div>

@@ -752,140 +752,13 @@ describe("SettingsView", () => {
     expect(screen.getByText(/antiburn cannot do this, by design/i)).toBeInTheDocument()
   })
 
-  /// The analytics section is the one place this pane describes something
-  /// leaving the machine, so it is the one place vagueness would cost the most.
-  it("names every field the analytics channel sends, and what it never sends", async () => {
+  it("opens the analytics guide and privacy policy from Privacy settings", async () => {
     render(<SettingsView />)
     fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
-
-    expect(
-      await screen.findByRole("switch", { name: "Share product analytics" }),
-    ).toBeInTheDocument()
-    expect(screen.getByText(/Sends app launches, first-run progress/i)).toHaveTextContent(
-      "Never prompts, sessions, source code, filenames, or paths.",
-    )
-
-    // What a reader sees without clicking anything: four headlines and
-    // nothing else. Collapsed disclosures are unmounted, so this is the
-    // entire always-visible contract — worth an assertion of its own, because
-    // a label quietly renamed or dropped would otherwise only show up as a
-    // missing body far below.
-    for (const headline of [
-      "Exactly what is sent",
-      "How identifiers link events",
-      "How the starting default works",
-      "What happens after it arrives",
-    ]) {
-      expect(screen.getByRole("button", { name: headline })).toBeInTheDocument()
-    }
-
-    // The complete enumeration, one assertion per field on the wire. The
-    // earlier version of this test sampled two of them, which is how five
-    // fields went unnamed in the pane while the copy claimed to list them all.
-    // `analytics::event::Event` is the other half of this pair, and its
-    // `the_wire_payload_is_exactly_these_thirty_one_fields` pins the same number
-    // from the Rust side.
-    const enumeration = screen.getByRole("button", { name: "Exactly what is sent" })
-    fireEvent.click(enumeration)
-    // The count sits beside the list it counts. The Rust guard
-    // `every_document_that_counts_the_fields_counts_the_same_number` greps
-    // this pane for that phrase, so it has to survive edits to this section.
-    expect(
-      screen.getByText(/schema has thirty-four fields, and these are all of them/i),
-    ).toBeInTheDocument()
-    for (const field of [
-      /the word .desktop./i,
-      /a random id for the message, so a retry/i,
-      /a random installation id/i,
-      /your Cloud user ID \(userId\) for events linked to your account/i,
-      /a random id for a window of captured analytics events/i,
-      /the event name/i,
-      /when it happened/i,
-      /when it was delivered/i,
-      /your processor architecture/i,
-      /a count rounded to a range/i,
-      /a short label .* which surface, Settings pane, provider/i,
-      /a second such label when an event has two things/i,
-      /whether a visible state followed a user or automatic exposure/i,
-      /a learned session-limit factor.s plan, mapped to a fixed list/i,
-      /that factor.s dollars-per-percent value, reduced to a coarse band/i,
-      /how far that factor.s estimate and the provider.s own meter disagree/i,
-      /whether a dollars-only estimate landed above or below the provider.s own meter/i,
-      /how much of that window.s meter rise no local session could explain/i,
-      /whether a reading covered that window.s own end/i,
-      /an hourly summary of antiburn’s own CPU, memory, process I\/O/i,
-      /up to 16 unknown transcript record type names, sanitized/i,
-      /the app version/i,
-      /your operating system/i,
-    ]) {
-      expect(screen.getByText(field)).toBeInTheDocument()
-    }
-    // And the count itself, because the copy claims a number. A field added to
-    // the payload without a line here leaves the pane saying "thirteen" over a
-    // list of fourteen, which is the one way this enumeration can lie while
-    // every individual assertion above still passes.
-    //
-    // Anchored on the disclosure's own `aria-controls` rather than on a
-    // neighbouring paragraph: the body is a sibling of nothing predictable,
-    // and the id is the component's actual contract.
-    const body = document.getElementById(enumeration.getAttribute("aria-controls") ?? "")
-    expect(body?.querySelectorAll("li")).toHaveLength(34)
-    const link = screen.getByText(/Antiburn sends your profile separately/i)
-    expect(link).toHaveTextContent(/including earlier events/i)
-    expect(link).toHaveTextContent(/display name, email \(even if unverified\)/i)
-    expect(link).toHaveTextContent(/verification status and time, GitHub username/i)
-    expect(link).toHaveTextContent(/time zone and prior Desktop approval/i)
-    expect(screen.getByText(/after sign-out, your settings apply again/i)).toHaveTextContent(
-      /pending account links and events, but without profile details/i,
-    )
-    // The exclusions live in the same body as the list, so a reader checking
-    // one against the other does not have to open a second row to find them.
-    expect(
-      screen.getByText(/file paths, repository or branch names, token counts/i),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(/coarse app work intensity and local data volume/i),
-    ).toBeInTheDocument()
-
-    // The rest of the receipts, each behind its own label. Opening them is the
-    // assertion as much as the text is — a body that failed to mount would
-    // read here as missing copy.
-    const open = (name: string) => fireEvent.click(screen.getByRole("button", { name }))
-
-    // Keep persistent identity and session timeout disclosures together.
-    open("How identifiers link events")
-    expect(screen.getByText(/kept across restarts and upgrades/i)).toBeInTheDocument()
-    expect(screen.getByText(/months or years/i)).toBeInTheDocument()
-    expect(
-      screen.getByText(
-        /switching analytics off while signed out deletes the current installation ID and pending unlinked events/i,
-      ),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(/background events do not extend that timeout/i),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(/a background-only session has no inactivity timeout/i),
-    ).toBeInTheDocument()
-    expect(screen.getByText(/roughly when analytics events were captured/i)).toBeInTheDocument()
-    expect(
-      screen.getByText(/each event waiting to be sent keeps a copy on disk/i),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(/after 30 minutes without a user-oriented analytics event/i),
-    ).toBeInTheDocument()
-    expect(screen.getByText(/when a new installation id is created/i)).toBeInTheDocument()
-    expect(screen.getByText(/does not measure a visit or time spent/i)).toBeInTheDocument()
-    open("How the starting default works")
-    expect(
-      screen.getByText(/official release builds start with analytics on/i),
-    ).toBeInTheDocument()
-    // Retention is the operator's, and the pane says so rather than promising
-    // something this build cannot keep.
-    open("What happens after it arrives")
-    expect(
-      screen.getByText(/raw events are retained until the operator deletes them/i),
-    ).toBeInTheDocument()
+    fireEvent.click(await screen.findByRole("button", { name: "Learn more about analytics" }))
+    expect(invoke).toHaveBeenCalledWith("open_analytics_documentation")
+    fireEvent.click(screen.getByRole("button", { name: "Privacy policy" }))
+    expect(invoke).toHaveBeenCalledWith("open_privacy_policy")
   })
 
   it("omits analytics settings from a build without analytics", async () => {
@@ -897,7 +770,7 @@ describe("SettingsView", () => {
     expect(
       screen.queryByRole("switch", { name: "Share product analytics" }),
     ).not.toBeInTheDocument()
-    expect(screen.queryByText("Analytics documentation")).not.toBeInTheDocument()
+    expect(screen.queryByText("Learn more about analytics")).not.toBeInTheDocument()
   })
 
   it("persists an analytics opt-out from Settings", async () => {
@@ -948,9 +821,7 @@ describe("SettingsView", () => {
           /signed in to Antiburn Cloud, we use analytics to support your account/i,
         ),
       ).toBeInTheDocument()
-      expect(
-        screen.queryByText(/Antiburn sends your profile separately/i),
-      ).not.toBeInTheDocument()
+      expect(screen.getByRole("button", { name: "Learn more about analytics" })).toBeVisible()
       emit("cloud:changed", {
         ...signedOut,
         status: "signed_in",
