@@ -6,7 +6,10 @@ fn pending_legacy_requests_require_volume_proof_after_adoption() {
     let stable = "source-v3-verified";
     assert!(matches(None, legacy, legacy));
     assert!(matches(Some(stable), legacy, legacy));
-    ALIASES.write().unwrap().insert(stable.into(), legacy.into());
+    ALIASES
+        .write()
+        .unwrap()
+        .insert(stable.into(), legacy.into());
     assert!(matches(Some(stable), "renumbered", legacy));
     assert!(!matches(None, legacy, legacy));
     assert!(!matches(Some("other-volume"), legacy, legacy));
