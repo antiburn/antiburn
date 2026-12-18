@@ -727,6 +727,31 @@ impl Queue {
         Ok(queue)
     }
 
+    /// Return the original and current device numbers for a verified macOS
+    /// spool. Desktop uses the original number only to reproduce source keys.
+    #[cfg(target_os = "macos")]
+    pub async fn spool_devices(&self, path: PathBuf) -> Result<Option<(u64, u64)>> {
+        self.read(move |tx| {
+            let saved: Option<String> = tx
+                .query_row(
+                    "SELECT physical_id FROM sync_spool_identity JOIN sync_spool USING (id)
+                 WHERE id = 1 AND path = ?1",
+                    [path.to_str().ok_or(QueueError::InvalidState)?],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(saved) = saved else { return Ok(None) };
+            let current = owner::named_identity(&path, owner::IdentityKind::Directory)?;
+            owner::spool_binding(&path, Some(&saved), current)?;
+            let original = saved
+                .split_once(':')
+                .and_then(|(device, _)| device.parse().ok())
+                .ok_or(QueueError::InvalidState)?;
+            Ok(Some((original, current.0)))
+        })
+        .await
+    }
+
     /// Check a previously bound spool before opening its directory.
     pub(crate) async fn check_spool_binding(&self, path: &Path) -> Result<()> {
         let path = path.to_owned();
@@ -742,11 +767,8 @@ impl Queue {
                     return Err(QueueError::InvalidState);
                 }
                 if let Some(id) = physical_id {
-                    let (device, inode) =
-                        owner::named_identity(&path, owner::IdentityKind::Directory)?;
-                    if id != format!("{device}:{inode}") {
-                        return Err(QueueError::InvalidState);
-                    }
+                    let current = owner::named_identity(&path, owner::IdentityKind::Directory)?;
+                    owner::spool_binding(&path, Some(&id), current)?;
                 }
             }
             Ok(())
@@ -757,7 +779,6 @@ impl Queue {
     /// Bind the database to the admitted spool path and directory identity.
     pub(crate) async fn bind_spool(&self, path: &Path, (device, inode): (u64, u64)) -> Result<()> {
         let path = path.to_str().ok_or(QueueError::InvalidState)?.to_owned();
-        let physical_id = format!("{device}:{inode}");
         self.write(move |transaction| {
             transaction.execute(
                 "INSERT INTO sync_spool (id, path) VALUES (1, ?1) ON CONFLICT DO NOTHING",
@@ -770,17 +791,21 @@ impl Queue {
             if saved != path {
                 return Err(QueueError::InvalidState);
             }
-            transaction.execute(
-                "INSERT INTO sync_spool_identity (id, physical_id) VALUES (1, ?1) ON CONFLICT DO NOTHING",
-                [&physical_id],
-            )?;
-            let saved: String = transaction.query_row(
-                "SELECT physical_id FROM sync_spool_identity WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )?;
-            if saved != physical_id {
-                return Err(QueueError::InvalidState);
+            let saved: Option<String> = transaction
+                .query_row(
+                    "SELECT physical_id FROM sync_spool_identity WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let binding =
+                owner::spool_binding(Path::new(&path), saved.as_deref(), (device, inode))?;
+            if saved.as_ref() != Some(&binding) {
+                transaction.execute(
+                    "INSERT INTO sync_spool_identity (id, physical_id) VALUES (1, ?1)
+                     ON CONFLICT(id) DO UPDATE SET physical_id = excluded.physical_id",
+                    [&binding],
+                )?;
             }
             Ok(())
         })

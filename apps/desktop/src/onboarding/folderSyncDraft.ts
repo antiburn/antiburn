@@ -13,6 +13,7 @@ export type Folder = {
   kind: "folder" | "repository"
   access: "ready" | "requires-access"
   accessState?: FolderAccessState
+  accessPending?: boolean
   /** Display grouping only. This ID does not change ancestry or approval. */
   primaryCheckoutId?: FolderId
   /** Both checkouts report the same unambiguous fetch origin. The worker verifies it again. */

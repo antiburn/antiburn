@@ -153,7 +153,7 @@ async fn protected_folders_and_worktree_targets_stay_out_of_suggestions() {
 }
 
 #[tokio::test]
-async fn replacement_at_the_approved_path_cannot_match_the_saved_id() {
+async fn approval_stays_at_the_original_location_after_a_move_and_recreation() {
     let (_temp, home) = temporary_home();
     let checked = home.join("approved");
     fs::create_dir(&checked).unwrap();
@@ -172,7 +172,11 @@ async fn replacement_at_the_approved_path_cannot_match_the_saved_id() {
     let replacement = inspect_folder(&checked, &grants).await;
     assert_eq!(replacement.access, FolderAccess::Ready);
     assert_eq!(replacement.path, original.path);
-    assert_ne!(replacement.id, original.id);
+    assert_eq!(replacement.id, original.id);
+    assert_ne!(
+        inspect_folder(&home.join("moved"), &grants).await.id,
+        original.id
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

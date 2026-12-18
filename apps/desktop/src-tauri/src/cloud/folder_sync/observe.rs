@@ -7,7 +7,7 @@ use super::{
 };
 use crate::cloud::{
     Controller,
-    folder_catalog::{FolderAccess, inspect_folder, inspect_route_folders, missing_route_folder},
+    folder_catalog::{FolderAccess, inspect_route_folders, missing_route_folder, route_directory},
     repository_checkout::{is_git_metadata_path, lookup_checkout_origin},
     repository_origin::RepositoryOrigin,
     work::BlockingWork,
@@ -18,14 +18,10 @@ use antiburn_cloud_sync::{
     policy::{
         Activity, CoverageGap, FolderEvidence, ObservationFence, PolicySnapshot, RepositoryId,
         RouteEvidence, Routing, SourceEvidence, historical_path_is_under, resolve,
-        route_paths_equal,
     },
     queue::{FolderProof, LiveOriginProof, Queue, SourceObservation},
 };
-use std::{
-    collections::{BTreeSet, HashSet},
-    path::Path,
-};
+use std::{collections::BTreeSet, path::Path};
 use tauri::{AppHandle, Manager};
 
 /// Check one candidate under an observation fence. If the store is busy, retain
@@ -377,21 +373,16 @@ async fn cwd_route(
     if cfg!(windows) && is_git_metadata_path(path) {
         return Err(());
     }
-    let grants = HashSet::new();
-    let folder = inspect_folder(path, &grants).await;
-    match folder.access {
-        FolderAccess::Missing => return Ok(None),
-        FolderAccess::Ready if route_paths_equal(&folder.path, path) => {}
-        _ => return Err(()),
-    }
+    let before = match route_directory(path).await {
+        Err(FolderAccess::Missing) => return Ok(None),
+        Ok(directory) => directory,
+        Err(_) => return Err(()),
+    };
     let (checkout, origin) = lookup_checkout_origin(path).await.route()?;
     let proofs = inspect_route_folders(path.to_owned(), checkout)
         .await
         .ok_or(())?;
-    if proofs
-        .first()
-        .is_none_or(|proof| proof.directory_id != folder.id.as_str())
-    {
+    if route_directory(path).await != Ok(before) {
         return Err(());
     }
     let folders: Vec<_> = proofs
@@ -424,20 +415,11 @@ fn folder_key(
     saved: &SavedEditor,
     policy: &PolicySnapshot,
 ) -> Result<String, ()> {
-    let mut choices = saved.folders.iter().filter(|(id, folder)| {
-        route_paths_equal(&folder.path, &proof.path) && policy.choices.contains_key(*id)
-    });
-    let mut mismatched = false;
-    for (id, folder) in &mut choices {
-        if folder.directory_id.as_ref() == Some(&proof.directory_id) {
-            return Ok(id.clone());
-        }
-        mismatched = true;
+    match super::selection::choice_at(saved, policy, &proof.path)? {
+        Some(choice) => Ok(choice.id.clone()),
+        None if policy.choices.contains_key(&proof.directory_id) => Err(()),
+        None => Ok(proof.directory_id.clone()),
     }
-    if mismatched {
-        return Err(());
-    }
-    Ok(proof.directory_id.clone())
 }
 
 /// A historical route can use a repository approval only where it does not

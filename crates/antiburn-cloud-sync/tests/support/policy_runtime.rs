@@ -1618,6 +1618,57 @@ async fn revocation_reconciles_the_original_id_and_releases_only_after_cancellat
     assert_eq!(state.confirmed_cancellations, [capture_id]);
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_restores_a_legacy_spool_after_device_renumbering() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let open = || {
+        Runtime::open(
+            queue.clone(),
+            tree.spool(),
+            Limits::default(),
+            providers(),
+            factory(&server),
+        )
+    };
+    drop(open().await.unwrap());
+    let metadata = tokio::fs::metadata(tree.spool()).await.unwrap();
+    let old = metadata.dev() + 2;
+    let binding = format!("{old}:{}", metadata.ino());
+    queue
+        .write(move |tx| {
+            tx.execute("UPDATE sync_spool_identity SET physical_id = ?1", [binding])?;
+            Ok::<_, QueueError>(())
+        })
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        drop(open().await.unwrap());
+        assert_eq!(
+            queue.spool_devices(tree.spool()).await.unwrap(),
+            Some((old, metadata.dev()))
+        );
+    }
+    queue
+        .write(|tx| {
+            tx.execute(
+                "UPDATE sync_spool_identity SET physical_id = physical_id || '0'",
+                [],
+            )?;
+            Ok::<_, QueueError>(())
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        open().await,
+        Err(RuntimeError::Queue(QueueError::InvalidState))
+    ));
+}
+
 #[tokio::test]
 async fn a_replaced_spool_cannot_acquire_the_database_owner_or_restart() {
     let tree = Tree::new();

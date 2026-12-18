@@ -148,6 +148,8 @@ pub(super) async fn inventory(
                         && let Some(&sessions) = identities.first()
                         && let Ok(home) = CodexTitleHome::admit(Path::new(&root.path), sessions)
                     {
+                        #[cfg(target_os = "macos")]
+                        let home = saved_title_home(home, sessions.0, super::legacy_spool_device());
                         codex_title_homes.insert(scope, home);
                     }
                     roots.insert(root.source_scope_id.clone(), root);
@@ -464,9 +466,21 @@ pub(super) fn observe_title<'a>(
     if !allowed(&root) || !allowed(&locator.location) {
         return None;
     }
+    let home = codex_title_home();
+    #[cfg(target_os = "macos")]
+    let live_home = home.and_then(|proof| {
+        let sessions = *candidate.store_identities(&root).ok()?.first()?;
+        Some(live_title_home(
+            proof,
+            sessions.0,
+            super::legacy_spool_device(),
+        ))
+    });
+    #[cfg(target_os = "macos")]
+    let home = live_home.as_ref();
     let section = candidate.observe_title(
         &root,
-        codex_title_home(),
+        home,
         limits,
         &allowed,
         env!("CARGO_PKG_VERSION"),
@@ -476,6 +490,32 @@ pub(super) fn observe_title<'a>(
         && store.repository_policy_snapshot().ok()?.generation == local.generation
         && matches_open_store(owner, locator, candidate))
     .then_some(section)
+}
+
+#[cfg(target_os = "macos")]
+fn saved_title_home(
+    home: CodexTitleHome,
+    sessions_device: u64,
+    binding: Option<(u64, u64)>,
+) -> CodexTitleHome {
+    match binding {
+        Some((saved, current)) if sessions_device == current => home.map_device(current, saved),
+        _ => home,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn live_title_home(
+    home: &CodexTitleHome,
+    sessions_device: u64,
+    binding: Option<(u64, u64)>,
+) -> CodexTitleHome {
+    match binding {
+        Some((saved, current)) if sessions_device == current => {
+            home.clone().map_device(saved, current)
+        }
+        _ => home.clone(),
+    }
 }
 
 pub(super) fn scope_at(
@@ -543,19 +583,39 @@ fn scope_with_identities(
         }
         _ => {}
     }
+    #[cfg(target_os = "macos")]
+    let binding = super::legacy_spool_device();
+    #[cfg(not(target_os = "macos"))]
+    let binding = None;
+    store_scope(owner, kind, path, identities, binding)
+}
+
+/// Use the original spool device only when every component shares its
+/// volume. Keep the live identities for comparison with the open handles.
+fn store_scope(
+    owner: &PolicyOwner,
+    kind: SourceKind,
+    path: &Path,
+    mut identities: Vec<(u64, u64, std::time::SystemTime)>,
+    binding: Option<(u64, u64)>,
+) -> Result<(String, StoreFileIds), Error> {
+    let opened = identities.iter().map(|&(dev, ino, _)| (dev, ino)).collect();
+    let mut digest = Sha256::new();
+    if let Some((saved, current)) = binding {
+        if identities.iter().all(|id| id.0 == current) {
+            for id in &mut identities {
+                id.0 = saved;
+            }
+        } else if identities.iter().all(|id| id.0 == saved) {
+            // macOS can assign the old number to a different volume.
+            digest.update(b"other-volume:");
+        }
+    }
     let input = serde_json::to_vec(&(owner, kind, path, &identities))
         .map_err(|_| Error::InvalidIdentity)?;
-    let scope = format!(
-        "source-v2-{}",
-        URL_SAFE_NO_PAD.encode(Sha256::digest(input))
-    );
-    Ok((
-        scope,
-        identities
-            .into_iter()
-            .map(|(dev, ino, _)| (dev, ino))
-            .collect(),
-    ))
+    digest.update(input);
+    let scope = format!("source-v2-{}", URL_SAFE_NO_PAD.encode(digest.finalize()));
+    Ok((scope, opened))
 }
 
 #[cfg(test)]

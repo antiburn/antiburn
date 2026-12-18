@@ -345,6 +345,33 @@ it.each([
   },
 )
 
+it("waits for the first saved folder check before showing access recovery", () => {
+  const editor = (accessPending: boolean) => (
+    <CloudFolderSyncStep
+      settings
+      inputs={{
+        ...inputs,
+        folders: inputs.folders.map((folder) =>
+          folder.id === "studio"
+            ? { ...folder, access: "requires-access" as const, accessPending }
+            : folder,
+        ),
+      }}
+      actions={callbacks()}
+      seed={{
+        roots: [{ folderId: "studio", workspaceId: "personal" }],
+        reviewedIds: ["studio"],
+      }}
+    />
+  )
+  const view = render(editor(true))
+  expect(screen.getByText("Checking access...")).toBeVisible()
+  expect(screen.queryByText("Access needed")).toBeNull()
+  view.rerender(editor(false))
+  expect(screen.getByText("Access needed")).toBeVisible()
+  expect(screen.getByRole("button", { name: "Resolve access for Studio" })).toBeVisible()
+})
+
 it("keeps sync and access recovery available while inherited rows are grouped", () => {
   const folders = inputs.folders.map((folder) => {
     if (folder.id === "brand") return { ...folder, checkoutPending: true }

@@ -62,11 +62,10 @@ enum CheckoutGroup<'a> {
     CommonDirectory(&'a CommonDirectory),
 }
 
-/// A current editor row and its expected native directory identity.
+/// An opaque editor row and the canonical location to inspect.
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::cloud) struct CheckoutCandidate {
     pub(in crate::cloud) editor_id: FolderId,
-    pub(in crate::cloud) directory_id: FolderId,
     pub(in crate::cloud) path: PathBuf,
 }
 
@@ -127,7 +126,7 @@ pub(super) fn display(
         if Instant::now() >= deadline {
             break;
         }
-        let verified = verify_checkout(policy, &candidate.path, &candidate.directory_id);
+        let verified = verify_checkout(policy, &candidate.path);
         if Instant::now() >= deadline {
             break;
         }
@@ -197,7 +196,7 @@ pub(super) fn display(
 /// Verify a checkout for display without launching Git or looking for an
 /// ancestor checkout. All metadata reads use the caller's folder access rules.
 pub(super) fn check_checkout(policy: &AccessPolicy, folder: &Folder) -> CheckoutCheck {
-    match verify_checkout(policy, &folder.path, &folder.id) {
+    match verify_checkout(policy, &folder.path) {
         Ok(Some(_)) => CheckoutCheck::Verified,
         Ok(None) | Err(CheckoutError::Invalid) => CheckoutCheck::NotCheckout,
         Err(CheckoutError::Protected) => CheckoutCheck::Excluded,
@@ -207,19 +206,12 @@ pub(super) fn check_checkout(policy: &AccessPolicy, folder: &Folder) -> Checkout
 
 /// Bind the checkout and common metadata to guarded directory identities.
 /// Do not use the local repository name as evidence of a shared directory.
-fn verify_checkout(
-    policy: &AccessPolicy,
-    path: &Path,
-    expected: &FolderId,
-) -> Result<Option<Checkout>, CheckoutError> {
+fn verify_checkout(policy: &AccessPolicy, path: &Path) -> Result<Option<Checkout>, CheckoutError> {
     let marker = path.join(".git");
     let Some(kind) = marker_kind(policy, &marker)? else {
         return Ok(None);
     };
     let identity = policy.directory_identity(path)?;
-    if &FolderId::verified(path, &identity) != expected {
-        return Err(CheckoutError::Unavailable);
-    }
     let (git, common) = checkout_metadata(policy, path, marker, kind)?;
     let config = verify_config(policy, &common.path.join("config"), git != common.path)?;
     let worktree_config = verify_config(policy, &git.join("config.worktree"), false)?;
@@ -394,11 +386,11 @@ fn check(
     require_time(deadline)?;
     if !policy
         .inspect_folder(&folder.path)
-        .is_ok_and(|current| current.id == folder.id)
+        .is_ok_and(|current| current.path == folder.path)
     {
         return Err(WorktreeCount::Unavailable);
     }
-    let Some(checkout) = verify_checkout(policy, &folder.path, &folder.id)? else {
+    let Some(checkout) = verify_checkout(policy, &folder.path)? else {
         require_time(deadline)?;
         return Ok(None);
     };

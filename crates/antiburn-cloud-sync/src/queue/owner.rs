@@ -121,6 +121,63 @@ pub(super) enum IdentityKind {
     Directory,
 }
 
+/// macOS assigns device numbers at mount time. Retain the first number for
+/// legacy source scopes, but check the spool inode and birth time on restart.
+/// The open handle still has to match the current device and inode.
+pub(super) fn spool_binding(
+    path: &Path,
+    saved: Option<&str>,
+    opened: (u64, u64),
+) -> Result<String> {
+    let (device, inode) = named_identity(path, IdentityKind::Directory)?;
+    if (device, inode) != opened {
+        return Err(QueueError::InvalidState);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let metadata = path
+            .symlink_metadata()
+            .map_err(|_| QueueError::Unavailable)?;
+        if !metadata.is_dir() || identity(&metadata) != opened {
+            return Err(QueueError::InvalidState);
+        }
+        let birth = metadata
+            .created()
+            .map_err(|_| QueueError::Unavailable)?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| QueueError::InvalidState)?;
+        let original = match saved {
+            Some(value) => value
+                .split_once(':')
+                .and_then(|(id, _)| id.parse::<u64>().ok())
+                .ok_or(QueueError::InvalidState)?,
+            None => device,
+        };
+        let legacy = format!("{original}:{inode}");
+        if original != device {
+            // A mounted replacement can have the same inode as the private
+            // directory. Only accept renumbering on its parent volume.
+            let parent = path.parent().ok_or(QueueError::InvalidState)?;
+            if named_identity(parent, IdentityKind::Directory)?.0 != device {
+                return Err(QueueError::InvalidState);
+            }
+        }
+        let binding = format!("{legacy}:{}", birth.as_nanos());
+        if saved.is_some_and(|id| id != legacy && id != binding) {
+            return Err(QueueError::InvalidState);
+        }
+        Ok(binding)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let binding = format!("{device}:{inode}");
+        if saved.is_some_and(|id| id != binding) {
+            return Err(QueueError::InvalidState);
+        }
+        Ok(binding)
+    }
+}
+
 #[cfg(unix)]
 pub(super) fn named_identity(path: &Path, kind: IdentityKind) -> Result<(u64, u64)> {
     let metadata = path

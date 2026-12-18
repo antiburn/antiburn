@@ -259,7 +259,7 @@ fn an_unchanged_crawl_keeps_checkout_evidence_during_recheck() {
         assert!(cache.checked_at.is_none());
     }
 
-    let replacement = checkout("replacement", "repo");
+    let replacement = checkout("replacement", "other-repo");
     assert!(suggestions.merge(page(
         vec![replacement],
         &["replacement"],
@@ -370,7 +370,7 @@ fn only_settled_checkout_groups_replace_the_visible_rows() {
             .checkout_pending
     );
 
-    let replacement = checkout("replacement", "dev/repo");
+    let replacement = checkout("replacement", "dev/other-repo");
     suggestions.merge(page(vec![replacement], &[], CatalogStatus::Complete));
     catalog.merge_suggestions(&suggestions);
     assert!(!Arc::ptr_eq(&old_read.checkouts, &catalog.checkouts));
@@ -686,10 +686,100 @@ fn recovered_choice_and_suggestion_share_the_editor_id() {
     let child = rows.iter().find(|row| row.id == "child").unwrap();
     assert_eq!(child.parent_id.as_deref(), Some(id.as_str()));
     assert!(!child.checkout_pending);
+    let mut blocked = folder("display-key", "parent");
+    blocked.access = FolderAccess::Denied;
+    suggestions.merge(page(
+        vec![blocked],
+        &["display-key"],
+        CatalogStatus::Complete,
+    ));
+    catalog.merge_suggestions(&suggestions);
+    assert_eq!(catalog.suggestion_ids(), std::slice::from_ref(&id));
+    assert_eq!(catalog.folders()[&id].access, FolderAccess::Ready);
+}
+
+#[tokio::test(start_paused = true)]
+async fn saved_rows_recover_without_a_picker_and_merge_in_either_order() {
+    let parent = folder("current", "dev");
+    let child = folder("new-child", "dev/child");
+    let roots = FolderRoots {
+        home: parent.path.parent().map(Path::to_path_buf),
+        ..FolderRoots::default()
+    };
+    let saved: BTreeMap<String, SavedFolder> = serde_json::from_value(serde_json::json!({
+        "legacy": {"path": parent.path, "directory_id": "old-physical-key"},
+        "child": {"path": child.path}
+    }))
+    .unwrap();
+    assert!(
+        serde_json::to_value(&saved).unwrap()["legacy"]
+            .get("directory_id")
+            .is_none()
+    );
+    let mut suggestions = Suggestions::default();
+    suggestions.merge(page(
+        vec![parent.clone(), child.clone()],
+        &["current"],
+        CatalogStatus::Complete,
+    ));
+    for preload in [false, true] {
+        let mut catalog = Catalog::default();
+        if preload {
+            catalog.merge_suggestions(&suggestions);
+        }
+        catalog.restore(&saved, &roots);
+        if !preload {
+            assert_eq!(catalog.saved_checks().len(), 2);
+            assert!(
+                catalog
+                    .display_rows(None, None)
+                    .iter()
+                    .all(|row| row.access_pending)
+            );
+            let mut missing = parent.clone();
+            missing.access = FolderAccess::Missing;
+            assert!(catalog.refresh_saved_access("legacy", missing));
+            assert!(catalog.refresh_saved_access("child", child.clone()));
+            assert!(catalog.saved_checks().is_empty());
+            tokio::time::advance(CHECKOUT_RECHECK_TIME).await;
+            assert_eq!(
+                catalog.saved_checks(),
+                [("legacy".to_owned(), parent.path.clone())]
+            );
+            assert!(catalog.refresh_saved_access("legacy", parent.clone()));
+        }
+        catalog.merge_suggestions(&suggestions);
+        assert_eq!(catalog.suggestion_ids(), ["legacy"]);
+        assert_eq!(catalog.folders().len(), 2);
+        assert_eq!(
+            catalog.folders()["child"]
+                .parent_id
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "legacy"
+        );
+        assert!(
+            catalog
+                .display_rows(None, None)
+                .iter()
+                .all(|row| !row.access_pending && row.access == "ready")
+        );
+        assert_eq!(
+            catalog
+                .remember_pick(FolderPick {
+                    folder: parent.clone(),
+                    children: vec![child.clone()]
+                })
+                .unwrap(),
+            "legacy"
+        );
+        assert_eq!(catalog.folders().len(), 2);
+    }
 }
 
 #[test]
-fn a_replaced_manual_folder_needs_a_new_choice() {
+fn a_recreated_manual_folder_keeps_its_choice_only_at_the_same_path() {
     let mut catalog = Catalog::default();
     let first = catalog
         .remember_pick(FolderPick {
@@ -706,8 +796,12 @@ fn a_replaced_manual_folder_needs_a_new_choice() {
             },
         )
         .unwrap();
-    assert_eq!(catalog.folders()[&first].access, FolderAccess::Missing);
+    assert_eq!(catalog.folders()[&first].access, FolderAccess::Ready);
     assert!(!catalog.folders().contains_key("replacement"));
+    catalog
+        .recover_access(&first, folder("first", "Repo"))
+        .unwrap();
+    assert_eq!(catalog.folders()[&first].access, FolderAccess::Missing);
 }
 
 #[cfg(target_os = "macos")]

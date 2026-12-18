@@ -1,4 +1,5 @@
 use super::*;
+use antiburn_cloud_sync::policy::route_paths_equal;
 
 #[test]
 fn only_owned_cwds_can_supply_checkout_metadata() {

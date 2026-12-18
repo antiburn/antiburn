@@ -3,7 +3,7 @@
 use super::{
     FILESYSTEM_SLOTS, FolderAccess, INSPECT_TIME,
     access::{AccessPolicy, EntryKind},
-    background_grants, inspect_folder,
+    background_grants,
 };
 use crate::cloud::repository_checkout::{is_git_metadata_path, lookup_checkout_origin};
 use crate::store::cloud_capture::valid_project_path;
@@ -17,6 +17,32 @@ use std::{
     path::{Path, PathBuf},
 };
 use tokio::time::{Instant, timeout_at};
+
+/// Compare only within a single route read. This identity never enters a proof.
+#[derive(PartialEq, Eq)]
+pub(in crate::cloud) struct RouteDirectory(super::access::DirectoryIdentity);
+
+/// Guard the lookup of a Git origin against a swap of the directory it describes.
+pub(in crate::cloud) async fn route_directory(path: &Path) -> Result<RouteDirectory, FolderAccess> {
+    let deadline = Instant::now() + INSPECT_TIME;
+    let Ok(Ok(permit)) = timeout_at(deadline, FILESYSTEM_SLOTS.acquire()).await else {
+        return Err(FolderAccess::Unavailable);
+    };
+    let path = path.to_owned();
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let access = background_access();
+        let folder = access.inspect_folder(&path)?;
+        if !route_paths_equal(&folder.path, &path) {
+            return Err(FolderAccess::Unsupported);
+        }
+        access.directory_identity(&path).map(RouteDirectory)
+    });
+    timeout_at(deadline, task)
+        .await
+        .map_err(|_| FolderAccess::Unavailable)?
+        .map_err(|_| FolderAccess::Unavailable)?
+}
 
 /// Open each directory in nearest-first order. Stop at the verified checkout
 /// root. An unreadable or changed boundary invalidates the read.
@@ -73,8 +99,8 @@ pub(in crate::cloud) async fn missing_route_folder(path: PathBuf) -> bool {
     matches!(timeout_at(deadline, task).await, Ok(Ok(true)))
 }
 
-/// Recheck saved directory proofs on a blocking worker before content I/O.
-/// Old path-only selections need fresh evidence. A pinned Pi repository
+/// Reopen the exact path and check the boundary. Older proofs contain a
+/// boot-specific directory ID that cannot establish access. A pinned Pi repository
 /// action uses no live folder. A historical Pi origin requires continued absence.
 pub(in crate::cloud) fn verify_delivery_folders(
     delivery: &Delivery,
@@ -95,7 +121,6 @@ pub(in crate::cloud) fn verify_delivery_folders(
     }) && delivery.folder_proofs.iter().all(|proof| {
         inspect_proof(&access, &proof.path).is_some_and(|current| {
             route_paths_equal(&current.path, &proof.path)
-                && current.directory_id == proof.directory_id
                 && current.checkout_root == proof.checkout_root
         })
     })
@@ -104,21 +129,16 @@ pub(in crate::cloud) fn verify_delivery_folders(
 /// Recheck the live Git origin before dispatch. A missing or changed checkout
 /// cannot send content.
 pub(in crate::cloud) async fn verify_delivery_live_origins(delivery: &Delivery) -> bool {
-    let grants = HashSet::new();
     for proof in &delivery.live_origins {
-        let matches = |folder: super::Folder| {
-            folder.access == FolderAccess::Ready
-                && route_paths_equal(&folder.path, &proof.checkout.path)
-                && folder.id.as_str() == proof.checkout.directory_id
+        let Ok(before) = route_directory(&proof.checkout.path).await else {
+            return false;
         };
-        if !matches(inspect_folder(&proof.checkout.path, &grants).await)
-            || !matches!(
-                lookup_checkout_origin(&proof.cwd).await.verified_checkout(),
-                Some((checkout, Some(origin)))
-                    if route_paths_equal(&checkout, &proof.checkout.path)
-                        && origin.as_label() == proof.repository.0
-            )
-            || !matches(inspect_folder(&proof.checkout.path, &grants).await)
+        if !matches!(
+            lookup_checkout_origin(&proof.cwd).await.verified_checkout(),
+            Some((checkout, Some(origin)))
+                if route_paths_equal(&checkout, &proof.checkout.path)
+                    && origin.as_label() == proof.repository.0
+        ) || route_directory(&proof.checkout.path).await != Ok(before)
         {
             return false;
         }

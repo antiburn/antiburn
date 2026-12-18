@@ -1,15 +1,114 @@
 //! Validate a folder editor save against the native catalog.
 
-use super::super::folder_catalog::{Folder, FolderAccess};
+use super::{
+    super::folder_catalog::{Folder, FolderAccess},
+    SavedEditor,
+};
 use antiburn_cloud_sync::policy::{
     FolderChoice, FolderDecision, FolderRoutes, PolicySnapshot, RepositoryId, SaveAuthority,
-    Workspace,
+    Workspace, route_paths_equal,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 const MAX_CHOICES: usize = 100;
 const MAX_REVIEWED_FOLDERS: usize = 512;
+
+/// Choose the same row in the editor and in the worker. An exclusion wins.
+/// Prefer the oldest approval when equivalent rows have different cutoffs.
+fn preferred<'a>(
+    policy: &PolicySnapshot,
+    choices: impl Iterator<Item = &'a FolderChoice>,
+) -> Option<&'a FolderChoice> {
+    choices.min_by_key(|choice| {
+        let approved = policy
+            .approvals
+            .iter()
+            .filter(|approval| approval.folders.contains(&choice.id))
+            .map(|approval| approval.approved_at_ms)
+            .min();
+        (
+            choice.decision != FolderDecision::Excluded,
+            approved.unwrap_or(i64::MAX),
+            &choice.id,
+        )
+    })
+}
+
+/// Match only policy choices. A suggestion or an editor draft grants no access.
+pub(super) fn choice_at<'a>(
+    saved: &SavedEditor,
+    policy: &'a PolicySnapshot,
+    path: &Path,
+) -> Result<Option<&'a FolderChoice>, ()> {
+    let mut choices = saved.folders.iter().filter_map(|(id, folder)| {
+        route_paths_equal(path, &folder.path)
+            .then(|| policy.choices.get(id))
+            .flatten()
+    });
+    let Some(first) = choices.next() else {
+        return Ok(None);
+    };
+    let Some(second) = choices.next() else {
+        return Ok(Some(first));
+    };
+    let mut choices = [first, second].into_iter().chain(choices);
+    let selected = preferred(policy, choices.clone()).expect("two saved choices");
+    if selected.decision != FolderDecision::Excluded
+        && choices.any(|choice| choice.decision != selected.decision)
+    {
+        return Err(());
+    }
+    Ok(Some(selected))
+}
+
+/// Project duplicate legacy rows into one editor choice. Keep the durable
+/// policy, approval dates and revision intact until the user submits an edit.
+pub(super) fn restore(policy: &mut PolicySnapshot, saved: &mut SavedEditor) {
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    for (id, folder) in &saved.folders {
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|group| route_paths_equal(&saved.folders[&group[0]].path, &folder.path))
+        {
+            group.push(id.clone());
+        } else {
+            groups.push(vec![id.clone()]);
+        }
+    }
+    for group in groups.into_iter().filter(|group| group.len() > 1) {
+        let selected = preferred(policy, group.iter().filter_map(|id| policy.choices.get(id)));
+        let keep = selected.map_or(&group[0], |choice| &choice.id).clone();
+        let conflict = choice_at(saved, policy, &saved.folders[&keep].path).is_err();
+        if conflict
+            && let Some(choice) = policy.choices.get_mut(&keep)
+            && let FolderDecision::Approved { workspace, .. } = &choice.decision
+        {
+            choice.decision = FolderDecision::Blocked {
+                workspace: workspace.clone(),
+            };
+        }
+        let selection = &mut saved.selection;
+        for id in group.iter().filter(|id| **id != keep) {
+            saved.folders.remove(id);
+            policy.choices.remove(id);
+            selection.roots.retain(|root| &root.folder_id != id);
+            selection.assignments.remove(id);
+            selection.excluded_ids.remove(id);
+            if selection.reviewed_ids.remove(id) {
+                selection.reviewed_ids.insert(keep.clone());
+            }
+        }
+        if policy
+            .choices
+            .get(&keep)
+            .is_some_and(|choice| choice.decision == FolderDecision::Excluded)
+        {
+            selection.excluded_ids.insert(keep);
+        }
+    }
+}
 
 /// The renderer sends IDs and a saved revision. Filesystem locators and
 /// workspace authority come from the desktop.

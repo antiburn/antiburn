@@ -4,7 +4,7 @@ use super::{Delivery, DeliveryState, FolderProof, LiveOriginProof, Queue, QueueE
 use crate::policy::{
     BytesLeft, FolderChoice, PolicyError, PolicyOwner, PolicySnapshot, PolicyStore,
     RetryPermission, RouteEvidence, SaveAuthority, SourceEvidence, SyncProgress, Workspace,
-    historical_path_is_under, retry_permission,
+    historical_path_is_under, retry_permission, route_paths_equal,
 };
 use antiburn_cloud_capture::TransportError;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -836,8 +836,8 @@ fn permission(
     ))
 }
 
-/// A new editor ID can identify an ancestor recorded under its raw directory
-/// ID. Do not let that older evidence skip the choice. Let discovery rebuild it.
+/// A reviewed ancestor can have an older editor ID. Require evidence for the
+/// current choice at that location before routing a cached observation.
 pub(super) fn unknown_reviewed_folders(
     tx: &Transaction<'_>,
     owner_key: &str,
@@ -884,18 +884,29 @@ fn live_origin_folders<'a>(
 fn unknown_folder_paths<'a>(
     policy: &PolicySnapshot,
     paths: &BTreeMap<String, PathBuf>,
-    proofs: impl Iterator<Item = &'a FolderProof> + Clone,
+    mut proofs: impl Iterator<Item = &'a FolderProof>,
     ids: impl Iterator<Item = &'a String>,
 ) -> bool {
     let recorded: std::collections::BTreeSet<_> = ids.collect();
-    policy.choices.keys().any(|id| {
-        !recorded.contains(id)
-            && paths.get(id).is_some_and(|path| {
-                proofs.clone().any(|proof| {
-                    historical_path_is_under(&proof.path, path)
-                        && historical_path_is_under(path, &proof.path)
-                })
-            })
+    proofs.any(|proof| {
+        let mut choices = policy.choices.values().filter(|choice| {
+            paths
+                .get(&choice.id)
+                .is_some_and(|path| route_paths_equal(&proof.path, path))
+        });
+        let Some(first) = choices.next() else {
+            return false;
+        };
+        // An equivalent legacy row needs no second grant. A conflicting row
+        // cannot supply authority, even if both IDs occur in cached evidence.
+        let mut known = recorded.contains(&first.id);
+        for choice in choices {
+            if choice.decision != first.decision {
+                return true;
+            }
+            known |= recorded.contains(&choice.id);
+        }
+        !known
     })
 }
 

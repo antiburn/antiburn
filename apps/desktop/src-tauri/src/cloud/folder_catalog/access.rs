@@ -269,7 +269,7 @@ impl AccessPolicy {
         }
         Ok((
             Folder {
-                id: FolderId::verified(&path, &identity),
+                id: FolderId::verified(&path),
                 path,
                 access: FolderAccess::Ready,
                 parent_id: None,
@@ -418,8 +418,7 @@ fn check_windows_components(path: &Path) -> Result<(), FolderAccess> {
     Ok(())
 }
 
-/// Bind a saved folder ID to its creation time and, on Windows, its full
-/// 128-bit file ID. SourceStat uses change time and a 64-bit Windows file ID.
+/// Detect a directory swap during a read. Never persist this identity as consent.
 fn directory_identity(directory: &File) -> Result<DirectoryIdentity, FolderAccess> {
     let metadata = directory.metadata().map_err(access_error)?;
     if !metadata.is_dir() {
