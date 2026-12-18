@@ -3633,8 +3633,8 @@ async fn semantic_activity_for_log(
     let mut latest = previous
         .filter(|state| state.activity_source == "event")
         .and_then(|state| state.updated_at_epoch);
-    let mut consider = |content: &str| {
-        if let Some(epoch) = scanner::max_activity_event_epoch(content, log.agent_type) {
+    let mut consider = |epoch: Option<i64>| {
+        if let Some(epoch) = epoch {
             latest = Some(latest.map_or(epoch, |current| current.max(epoch)));
         }
     };
@@ -3643,12 +3643,18 @@ async fn semantic_activity_for_log(
     // metadata/title work. Reuse it for normal-sized files; larger files use
     // both the preview and a line-aligned tail so old activity can heal a
     // migrated mtime row even when the tail is housekeeping-only.
+    // The metadata read already parsed this preview, so the saved parse of
+    // the file covers all lines but the last partial one.
     if let Some(preview) = preview {
-        consider(preview);
+        consider(scanner::file_activity_event_epoch(
+            path,
+            preview,
+            log.agent_type,
+        ));
     }
     let preview_is_complete = preview.is_some_and(|content| size <= content.len() as u64);
     if !preview_is_complete && let Some(tail) = session_source_tail(&log.source).await {
-        consider(&tail);
+        consider(scanner::max_activity_event_epoch(&tail, log.agent_type));
     }
 
     // Child transcripts are separate append-only files. Their semantic work

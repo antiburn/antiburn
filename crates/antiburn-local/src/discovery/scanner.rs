@@ -4,7 +4,6 @@
 //! without loading unnecessary structure into the ingest pipeline.
 
 use super::Explorers;
-use std::io::{BufRead, BufReader, Cursor};
 use std::path::Path;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -13,6 +12,9 @@ use time::format_description::well_known::Rfc3339;
 /// one import for "metadata plus the agent it came from"; the canonical
 /// definition lives in [`crate::model`].
 pub use crate::model::AgentKind;
+pub use transcript_fold::{file_activity_event_epoch, file_session_metadata};
+
+mod transcript_fold;
 
 /// Minimal metadata parsed from a session log file.
 ///
@@ -186,8 +188,8 @@ pub async fn parse_session_metadata_with_agent_for(
     content: &str,
     agent_type: Option<AgentKind>,
 ) -> SessionMetadata {
-    let mut metadata = parse_session_metadata_str(content);
     let agent_type = agent_type.unwrap_or_else(|| explorers.infer_agent_type(file));
+    let mut metadata = file_session_metadata(file, content, agent_type);
 
     apply_metadata_from_path(explorers, &mut metadata, file, &agent_type).await;
     if agent_type == AgentKind::Antigravity {
@@ -200,26 +202,13 @@ pub async fn parse_session_metadata_with_agent_for(
 
 /// Parse minimal metadata from a session log string.
 pub fn parse_session_metadata_str(content: &str) -> SessionMetadata {
-    let metadata = SessionMetadata::default();
-    let metadata = parse_session_metadata_reader(BufReader::new(Cursor::new(content)), metadata);
-    let mut metadata = metadata;
-
-    if (metadata.session_id.is_none() || metadata.cwd.is_none() || metadata.title.is_none())
-        && let Ok(value) = serde_json::from_str::<serde_json::Value>(content)
-    {
-        apply_metadata_from_value(&mut metadata, &value);
-        // Diverged for Desktop: also try to extract a title from the
-        // whole-document JSON when the JSONL pass found nothing.
-        if metadata.title.is_none() {
-            let mut tier = TitleTier::None;
-            apply_title_from_value(&mut metadata, &mut tier, &value);
-            if metadata.title.is_some() {
-                metadata.title_source = tier.as_source();
-            }
+    let mut fold = MetadataFold::default();
+    for line in content.lines() {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+            fold.apply(&value);
         }
     }
-
-    metadata
+    fold.finish(content)
 }
 
 /// Parse a timestamp value into epoch seconds.
@@ -361,33 +350,48 @@ async fn infer_claude_project_cwd(project_dir: &Path) -> Option<String> {
     Some(decoded.to_string_lossy().to_string())
 }
 
-fn parse_session_metadata_reader<R: BufRead>(
-    reader: R,
-    mut metadata: SessionMetadata,
-) -> SessionMetadata {
+/// Metadata state after a sequence of transcript records.
+///
+/// [`parse_session_metadata_str`] applies every line to one fold. The
+/// transcript fold cache keeps a fold per file and applies only new lines.
+#[derive(Debug, Clone, Default)]
+struct MetadataFold {
+    metadata: SessionMetadata,
     // Diverged for Desktop: track which tier the current title came from.
-    let mut title_tier = TitleTier::None;
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => continue,
-        };
+    title_tier: TitleTier,
+}
 
-        // Attempt to parse as JSON
-        let value: serde_json::Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        apply_metadata_from_value(&mut metadata, &value);
-        apply_title_from_value(&mut metadata, &mut title_tier, &value);
+impl MetadataFold {
+    fn apply(&mut self, value: &serde_json::Value) {
+        apply_metadata_from_value(&mut self.metadata, value);
+        apply_title_from_value(&mut self.metadata, &mut self.title_tier, value);
     }
 
-    if metadata.title.is_some() {
-        metadata.title_source = title_tier.as_source();
-    }
+    /// Return the metadata of `content`. The fold must hold every line of
+    /// `content`, in order.
+    fn finish(self, content: &str) -> SessionMetadata {
+        let mut metadata = self.metadata;
+        if metadata.title.is_some() {
+            metadata.title_source = self.title_tier.as_source();
+        }
 
-    metadata
+        if (metadata.session_id.is_none() || metadata.cwd.is_none() || metadata.title.is_none())
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(content)
+        {
+            apply_metadata_from_value(&mut metadata, &value);
+            // Diverged for Desktop: also try to extract a title from the
+            // whole-document JSON when the JSONL pass found nothing.
+            if metadata.title.is_none() {
+                let mut tier = TitleTier::None;
+                apply_title_from_value(&mut metadata, &mut tier, &value);
+                if metadata.title.is_some() {
+                    metadata.title_source = tier.as_source();
+                }
+            }
+        }
+
+        metadata
+    }
 }
 
 // Codex `response_item` records carry the tool / event name in `payload.name`
@@ -1410,65 +1414,16 @@ pub fn max_event_epoch(content: &str) -> Option<i64> {
 /// the provider-specific allowlist small and fail-closed: callers can fall
 /// back to the source heartbeat when a format has no recognised event time.
 pub fn max_activity_event_epoch(content: &str, agent: AgentKind) -> Option<i64> {
-    fn timestamp(value: &serde_json::Value) -> Option<i64> {
-        [
-            value.get("timestamp"),
-            value.get("time"),
-            value.get("created_at"),
-            value.get("createdAt"),
-            value.get("creationDate"),
-            value.pointer("/payload/timestamp"),
-        ]
-        .into_iter()
-        .flatten()
-        .find_map(|candidate| {
-            parse_timestamp(candidate).or_else(|| parse_numeric_timestamp(candidate))
-        })
-    }
+    content
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .filter_map(|value| activity_event_epoch(&value, agent))
+        .max()
+}
 
-    fn claude_activity(value: &serde_json::Value) -> bool {
-        matches!(
-            value.get("type").and_then(serde_json::Value::as_str),
-            Some("user")
-                | Some("assistant")
-                | Some("tool_use")
-                | Some("tool_result")
-                | Some("function_call")
-                | Some("function_call_output")
-        )
-    }
-
-    fn codex_activity(value: &serde_json::Value) -> bool {
-        let top_type = value.get("type").and_then(serde_json::Value::as_str);
-        match top_type {
-            Some("function_call") | Some("function_call_output") => true,
-            Some("response_item") => {
-                let payload_type = value
-                    .pointer("/payload/type")
-                    .and_then(serde_json::Value::as_str);
-                matches!(
-                    payload_type,
-                    Some("message")
-                        | Some("reasoning")
-                        | Some("function_call")
-                        | Some("function_call_output")
-                        | Some("custom_tool_call")
-                        | Some("custom_tool_call_output")
-                        | Some("local_shell_call")
-                        | Some("local_shell_call_output")
-                )
-            }
-            Some("event_msg") => matches!(
-                value
-                    .pointer("/payload/type")
-                    .and_then(serde_json::Value::as_str),
-                Some("agent_message") | Some("task_started") | Some("task_complete")
-            ),
-            _ => false,
-        }
-    }
-
-    let is_activity = |value: &serde_json::Value| match agent {
+/// Return the timestamp of one record when it is agent work.
+fn activity_event_epoch(value: &serde_json::Value, agent: AgentKind) -> Option<i64> {
+    let is_activity = match agent {
         AgentKind::Claude => claude_activity(value),
         AgentKind::Codex => codex_activity(value),
         AgentKind::Pi => {
@@ -1482,13 +1437,63 @@ pub fn max_activity_event_epoch(content: &str, agent: AgentKind) -> Option<i64> 
         }
         _ => false,
     };
+    is_activity.then(|| activity_timestamp(value)).flatten()
+}
 
-    content
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
-        .filter(is_activity)
-        .filter_map(|value| timestamp(&value))
-        .max()
+fn activity_timestamp(value: &serde_json::Value) -> Option<i64> {
+    [
+        value.get("timestamp"),
+        value.get("time"),
+        value.get("created_at"),
+        value.get("createdAt"),
+        value.get("creationDate"),
+        value.pointer("/payload/timestamp"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|candidate| parse_timestamp(candidate).or_else(|| parse_numeric_timestamp(candidate)))
+}
+
+fn claude_activity(value: &serde_json::Value) -> bool {
+    matches!(
+        value.get("type").and_then(serde_json::Value::as_str),
+        Some("user")
+            | Some("assistant")
+            | Some("tool_use")
+            | Some("tool_result")
+            | Some("function_call")
+            | Some("function_call_output")
+    )
+}
+
+fn codex_activity(value: &serde_json::Value) -> bool {
+    let top_type = value.get("type").and_then(serde_json::Value::as_str);
+    match top_type {
+        Some("function_call") | Some("function_call_output") => true,
+        Some("response_item") => {
+            let payload_type = value
+                .pointer("/payload/type")
+                .and_then(serde_json::Value::as_str);
+            matches!(
+                payload_type,
+                Some("message")
+                    | Some("reasoning")
+                    | Some("function_call")
+                    | Some("function_call_output")
+                    | Some("custom_tool_call")
+                    | Some("custom_tool_call_output")
+                    | Some("local_shell_call")
+                    | Some("local_shell_call_output")
+            )
+        }
+        Some("event_msg") => matches!(
+            value
+                .pointer("/payload/type")
+                .and_then(serde_json::Value::as_str),
+            Some("agent_message") | Some("task_started") | Some("task_complete")
+        ),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
