@@ -275,8 +275,7 @@ impl Profile {
         }
         Traits {
             fields: traits,
-            discard_pending_zone: self.time_zone_unset == Value::Bool(true)
-                || (!self.time_zone.is_null() && self.time_zone_unset != Value::Bool(false)),
+            discard_pending_zone: self.time_zone_unset == Value::Bool(true),
             generation: current().generation,
         }
     }

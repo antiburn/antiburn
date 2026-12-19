@@ -167,17 +167,35 @@ fn omitted_verification_preserves_pending_details_only_for_the_same_address() {
         Some(json!({"email":"one@example.test"}))
     ));
     assert_eq!(collect(&store, 1)[0].body["traits"], email);
-    resolve(
-        &store,
-        user,
-        false,
-        Some(json!({"time_zone":"Europe/Paris", "time_zone_unset":false})),
+    resolve(&store, None, false, None);
+}
+
+#[test]
+fn only_explicit_unset_discards_a_pending_verified_timezone() {
+    let _lock = SUPPRESSION_TEST_LOCK.lock().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    let user = Some("alice");
+    let verified = json!({"time_zone":"Europe/Paris", "time_zone_unset":false});
+    resolve(&store, user, true, Some(verified.clone()));
+    for partial in [
+        json!({"time_zone":"Europe/Paris"}),
+        json!({"time_zone":"UTC"}),
+        json!({"time_zone":"UTC", "time_zone_unset":null}),
+    ] {
+        assert!(!resolve(&store, user, false, Some(partial)));
+    }
+    assert_eq!(
+        collect(&store, 1)[0].body["traits"],
+        json!({"timezone":"Europe/Paris"})
     );
+
+    resolve(&store, user, true, Some(verified));
     assert!(!resolve(
         &store,
         user,
         false,
-        Some(json!({"time_zone":"UTC"}))
+        Some(json!({"time_zone_unset":true}))
     ));
     assert!(collect(&store, 1)[0].body.get("traits").is_none());
     resolve(&store, None, false, None);

@@ -3760,10 +3760,12 @@ mod enabled {
             std::sync::mpsc::Receiver<CollectedRequest>,
             std::thread::JoinHandle<()>,
         ) {
-            use std::io::{Read, Write};
+            use std::io::{ErrorKind, Read, Write};
             use std::net::TcpListener;
+            use std::time::Instant;
 
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
             let endpoint = http_endpoint(
                 &listener.local_addr().unwrap().ip().to_string(),
                 listener.local_addr().unwrap().port(),
@@ -3771,15 +3773,35 @@ mod enabled {
             let (sent, received) = std::sync::mpsc::channel();
             let worker = std::thread::spawn(move || {
                 for index in 0..expected_requests {
-                    let (mut stream, _) = listener.accept().unwrap();
-                    let mut request = Vec::new();
-                    let mut buffer = [0_u8; 4096];
-                    let header_end = loop {
-                        let read = stream.read(&mut buffer).unwrap();
-                        if read == 0 {
-                            return;
+                    let progress =
+                        format!("collector received {index}/{expected_requests} requests");
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                                assert!(Instant::now() < deadline, "{progress}: accept timed out");
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(error) => panic!("{progress}: accept failed: {error}"),
                         }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    let mut read_more = |request: &mut Vec<u8>, part: &str| {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        assert!(!remaining.is_zero(), "{progress}: timed out reading {part}");
+                        stream.set_read_timeout(Some(remaining)).unwrap();
+                        let mut buffer = [0_u8; 4096];
+                        let read = stream.read(&mut buffer).unwrap_or_else(|error| {
+                            panic!("{progress}: failed to read {part}: {error}")
+                        });
+                        assert!(read > 0, "{progress}: unexpected EOF reading {part}");
                         request.extend_from_slice(&buffer[..read]);
+                    };
+                    let mut request = Vec::new();
+                    let header_end = loop {
+                        read_more(&mut request, "headers");
                         if let Some(end) =
                             request.windows(4).position(|window| window == b"\r\n\r\n")
                         {
@@ -3790,15 +3812,12 @@ mod enabled {
                     let line = headers.lines().next().unwrap().to_owned();
                     let length = headers
                         .lines()
-                        .find_map(|line| line.strip_prefix("content-length:"))
-                        .and_then(|value| value.trim().parse::<usize>().ok())
-                        .unwrap_or(0);
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                        .unwrap_or_else(|| panic!("{progress}: missing or invalid Content-Length"));
                     while request.len() < header_end + length {
-                        let read = stream.read(&mut buffer).unwrap();
-                        if read == 0 {
-                            return;
-                        }
-                        request.extend_from_slice(&buffer[..read]);
+                        read_more(&mut request, "body");
                     }
                     let body =
                         serde_json::from_slice(&request[header_end..header_end + length]).unwrap();

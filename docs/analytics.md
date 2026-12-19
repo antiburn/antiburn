@@ -140,7 +140,8 @@ approval. The [current grant](cloud/desktop-contract.md) supplies optional
   `null` to clear the address and verification. Missing data does not clear it.
 - `identity_github`: GitHub username.
 - `timezone`: the account time zone only when `time_zone_unset` is `false`.
-  An explicit `true` removes any pending time zone from the request.
+  A missing or null flag leaves a previously verified pending time zone unchanged.
+  Only an explicit `true` removes it from the pending request.
 - `desktop_approved`: whether the account previously approved Desktop.
 
 Desktop omits blanks and unknowns and preserves `false`. Older responses can
