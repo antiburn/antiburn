@@ -173,7 +173,11 @@ contact your provider. Desktop also downloads public model prices.
 
 Official builds send product analytics by default. Analytics can include
 unrecognized transcript record type names, but not the messages in those
-records. Turn analytics off in **Settings > Privacy**. See the
+records. Cloud sign-in requires analytics, links installation history to your
+account and can send profile details including your name and email. This also
+applies to existing connections after upgrade. While signed out, turn off new
+collection in **Settings > Privacy**. Pending linked events and ID-only account
+links can still arrive later. See the
 [privacy policy](docs/privacy-policy.md) and [analytics fields](docs/analytics.md).
 
 ## Development

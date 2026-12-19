@@ -144,7 +144,7 @@ macro_rules! with_app_commands {
             installed_checks::opener::open_installed_check_definition => "open_installed_check_definition",
             installed_checks::directories::open_installed_check_directory => "open_installed_check_directory",
             hud_commands::open_overlay_window => "open_overlay_window",
-            commands::open_privacy_policy => "open_privacy_policy",
+            commands::open_privacy_guide => "open_privacy_guide",
             commands::open_settings_window => "open_settings_window",
             commands::popover_content_ready => "popover_content_ready",
             commands::post_sample_notification => "post_sample_notification",

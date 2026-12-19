@@ -301,6 +301,8 @@ fn cloud_account_approval_requires_one_personal_anchor_and_rotation_cannot_chang
             Ok(AccountSession {
                 user_id: "synthetic-user".into(),
                 display_name: None,
+                #[cfg(feature = "analytics")]
+                profile: Default::default(),
                 avatar_url: None,
                 _legacy_workspace_id: (),
                 _legacy_workspace: (),

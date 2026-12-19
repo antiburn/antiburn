@@ -78,14 +78,15 @@ inventory cannot prove historical visibility or whole-session non-use. See
 Use [Burn Checks authoring](docs/burn-check/authoring.md) for YAML changes and
 [the architecture](docs/burn-check/architecture.md) for ownership boundaries.
 
-The update check and anonymised application analytics are project-operated
-network channels. Neither is required for the app to work.
+The update check and product analytics are project-operated network channels.
+Neither is required for local use.
 Analytics must keep all properties documented in [docs/analytics.md](docs/analytics.md):
 official configured builds can record launch and first-run progress before
-setup completes, Settings → Privacy provides the opt-out, payloads contain no
-work or credentials, installation identifiers persist across restarts and upgrades
-without scheduled rotation, opt-out removes the local identifier and queued events,
-re-enable creates a fresh identifier, and builds without a configured endpoint send nothing.
+setup completes. Cloud sign-in requires account-linked analytics. Attach profile
+traits only to matching identify requests at dispatch. Exclude work content and
+credentials. Installation IDs persist across restarts and upgrades. Signed-out
+opt-out removes the current ID and unlinked events, not pending linked records.
+Re-enable creates a fresh ID. Builds without a configured endpoint send nothing.
 
 Model-based check analytics record saved master enablement and provider
 setup/test outcomes with closed values. They do not classify authored YAML checks

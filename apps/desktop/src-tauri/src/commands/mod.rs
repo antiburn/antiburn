@@ -2615,11 +2615,14 @@ pub fn open_github_repo(app: tauri::AppHandle) -> CommandResult<()> {
         .map_err(fail)
 }
 
+const ANALYTICS_DOCUMENTATION_URL: &str = "https://antiburn.com/docs/analytics/";
+
 /// Open the public analytics documentation in the system browser.
 #[tauri::command]
 pub fn open_analytics_documentation(app: tauri::AppHandle) -> CommandResult<()> {
-    let url = analytics_documentation_url(&app.package_info().version.to_string());
-    app.opener().open_url(url, None::<&str>).map_err(fail)
+    app.opener()
+        .open_url(ANALYTICS_DOCUMENTATION_URL, None::<&str>)
+        .map_err(fail)
 }
 
 /// Open the page that explains why Claude Desktop alone shows no limits.
@@ -2647,19 +2650,18 @@ pub async fn open_cloud_waitlist(app: tauri::AppHandle) -> CommandResult<()> {
     .await
 }
 
-fn analytics_documentation_url(version: &str) -> String {
-    format!("https://github.com/antiburn/antiburn/blob/antiburn-v{version}/docs/analytics.md")
-}
-
-/// Open the public privacy policy in the system browser.
+/// Open the public privacy guide in the system browser.
 #[tauri::command]
-pub fn open_privacy_policy(app: tauri::AppHandle) -> CommandResult<()> {
-    app.opener()
-        .open_url(
-            "https://github.com/antiburn/antiburn/blob/main/docs/privacy-policy.md",
-            None::<&str>,
-        )
-        .map_err(fail)
+pub async fn open_privacy_guide(app: tauri::AppHandle) -> CommandResult<()> {
+    run_blocking(move || {
+        app.opener()
+            .open_url(
+                "https://antiburn.com/docs/privacy/privacy-and-data/",
+                None::<&str>,
+            )
+            .map_err(fail)
+    })
+    .await
 }
 
 /// Probe outcomes from this run, for the reader to copy into a bug report.
@@ -3339,10 +3341,10 @@ mod project_folder_tests {
     }
 
     #[test]
-    fn analytics_documentation_matches_the_installed_release() {
+    fn analytics_documentation_uses_the_public_guide() {
         assert_eq!(
-            analytics_documentation_url("0.1.0-rc.5"),
-            "https://github.com/antiburn/antiburn/blob/antiburn-v0.1.0-rc.5/docs/analytics.md"
+            ANALYTICS_DOCUMENTATION_URL,
+            "https://antiburn.com/docs/analytics/"
         );
     }
 

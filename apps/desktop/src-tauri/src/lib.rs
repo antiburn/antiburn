@@ -859,11 +859,11 @@ mod tests {
         );
     }
 
-    /// Settings → Agents, Sessions, and Checks use the app's
+    /// Settings → Agents, Sessions, Privacy, and Checks use the app's
     /// default set, so every command those panes call must be in it, or in
     /// a capability that names the settings window.
     #[test]
-    fn settings_window_can_call_the_step_settings_commands() {
+    fn settings_window_has_permissions_for_settings_commands() {
         let defaults = include_str!("../permissions/default.toml");
         for expected in [
             "allow-agent-session-locations",
@@ -881,6 +881,8 @@ mod tests {
             "allow-recheck-folder-permissions",
             "allow-get-consent-diagnostics",
             "allow-open-folder-access-settings",
+            "allow-open-analytics-documentation",
+            "allow-open-privacy-guide",
             "allow-request-folder-access",
             "allow-get-check-availability",
             "allow-open-main-window-section",

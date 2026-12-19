@@ -389,10 +389,10 @@ export async function openAnalyticsDocumentation(): Promise<void> {
   await invoke("open_analytics_documentation")
 }
 
-/** Open the public privacy policy in the system browser. */
-export async function openPrivacyPolicy(): Promise<void> {
+/** Open the public privacy guide in the system browser. */
+export async function openPrivacyGuide(): Promise<void> {
   if (!hasShell()) return
-  await invoke("open_privacy_policy")
+  await invoke("open_privacy_guide")
 }
 
 /**

@@ -425,8 +425,8 @@ pub(crate) fn prepare(app: &tauri::AppHandle, directory: &Path) {
         .with_identity_observer({
             let app = app.clone();
             move |change| match change {
-                engine::IdentityChange::Resolved(user_id, interactive) => {
-                    crate::analytics::cloud_identity(&app, user_id, interactive)
+                engine::IdentityChange::Resolved(user_id, interactive, traits) => {
+                    crate::analytics::cloud_identity(&app, user_id, interactive, traits)
                 }
                 engine::IdentityChange::Uncertain => crate::analytics::cloud_identity_uncertain(),
             }
@@ -541,7 +541,7 @@ async fn recover_account(app: tauri::AppHandle) {
                 if crate::analytics::retirement_pending()
                     && engine.generation == controller.account_generation.load(Ordering::Acquire)
                 {
-                    crate::analytics::cloud_identity(&app, None, false);
+                    crate::analytics::cloud_identity(&app, None, false, None);
                     if !crate::analytics::retirement_pending() {
                         emit_snapshot(&app, snapshot(&app, &engine));
                     }
@@ -700,6 +700,8 @@ pub async fn cloud_begin(
             if !advance_account_generation(&controller, &mut engine, account_generation) {
                 return Ok(snapshot(&app, &engine));
             }
+            #[cfg(feature = "analytics")]
+            crate::analytics::identify::end_session();
             engine.generation
         };
         if !launch_account_browser(
@@ -855,6 +857,7 @@ fn complete_browser_return(
     }
     match engine.callback(attempt, callback, returned_at, &current) {
         Ok(()) => {
+            let traits = engine.pending_traits.take();
             let upgraded = attempt.upgrade.is_some() && engine.access_update.is_none();
             if (attempt.upgrade.is_none() || upgraded)
                 && current()
@@ -864,6 +867,7 @@ fn complete_browser_return(
                 engine.observe_identity(engine::IdentityChange::Resolved(
                     Some(&session.user.id),
                     !upgraded,
+                    traits,
                 ));
             }
             upgraded
@@ -970,7 +974,10 @@ pub async fn cloud_sign_out(app: tauri::AppHandle) -> Result<Snapshot, String> {
     let controller = app.state::<Controller>();
     let generation = {
         let _admission = controller.account_admission.lock().await;
-        controller.account_generation.fetch_add(1, Ordering::AcqRel) + 1
+        let generation = controller.account_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        #[cfg(feature = "analytics")]
+        crate::analytics::identify::end_session();
+        generation
     };
     let work = controller.auth_changes.clone();
     work.run(move || {

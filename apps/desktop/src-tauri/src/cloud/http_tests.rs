@@ -533,6 +533,55 @@ fn session_json() -> serde_json::Value {
     })
 }
 
+#[cfg(feature = "analytics")]
+#[test]
+fn cloud_http_profile_is_optional_and_never_enters_saved_or_display_identity() {
+    use crate::analytics::identify::Profile;
+    let mut body = session_json();
+    body["email"] = serde_json::json!("contact@example.test");
+    body["email_verified"] = serde_json::json!(false);
+    body["identities"] = serde_json::json!({"github":{"username":"private-handle"}});
+    body["time_zone"] = serde_json::json!("Australia/Brisbane");
+    body["desktop_approved"] = serde_json::json!(false);
+    let expected: Profile = serde_json::from_value(body.clone()).unwrap();
+    let (config, worker) = server(200, &body.to_string());
+    let account = HttpTransport.session(&config, "synthetic-access").unwrap();
+    assert!(account.profile.traits(account.display_name.as_deref()) == expected.traits(None));
+    worker.join().unwrap();
+    let session = account
+        .with_personal(super::auth::Workspace {
+            id: "personal".into(),
+            name: "Personal".into(),
+            kind: super::auth::WorkspaceKind::Personal,
+        })
+        .unwrap();
+    let identity = super::auth::Identity::from(&session);
+    for data in [
+        serde_json::to_string(&session).unwrap(),
+        format!("{session:?}"),
+        serde_json::to_string(&identity).unwrap(),
+    ] {
+        for forbidden in [
+            "contact@example.test",
+            "private-handle",
+            "Australia/Brisbane",
+            "desktop_approved",
+            "email_verified",
+        ] {
+            assert!(!data.contains(forbidden));
+        }
+    }
+    let nested = format!("{}null{}", "[".repeat(256), "]".repeat(256));
+    let body = format!(
+        r#"{{"identities":{nested},{}"#,
+        &session_json().to_string()[1..]
+    );
+    let (config, worker) = server(200, &body);
+    let account = HttpTransport.session(&config, "synthetic-access").unwrap();
+    assert!(account.profile.traits(None) == Profile::default().traits(None));
+    worker.join().unwrap();
+}
+
 #[test]
 fn cloud_http_session_accepts_only_csp_avatar_urls_without_changing_grant_binding() {
     let tokens: super::auth::Tokens = serde_json::from_value(token_json()).unwrap();
