@@ -94,6 +94,8 @@ export interface CloudDraftGrantBinding {
 /** Desktop account state. The folder sync snapshot owns upload availability and status. */
 export interface CloudSnapshot {
   authEnabled: boolean
+  /** The shell reports the committed account policy even without a live session. */
+  analyticsRequired?: boolean
   dashboardAvailable?: boolean
   accessUpdateAvailable?: boolean
   accessUpdate?: "waiting" | "denied" | "failed" | null

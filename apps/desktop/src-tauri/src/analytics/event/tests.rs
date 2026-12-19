@@ -66,6 +66,60 @@ fn assert_closed_payload(
 }
 
 #[test]
+fn sidebar_reauthentication_has_closed_properties_and_only_clicks_extend_activity() {
+    for (step, event, detail, active) in [
+        (
+            "prompt_viewed",
+            "antiburn.reauth_prompt_viewed",
+            None,
+            false,
+        ),
+        (
+            "sign_in",
+            "antiburn.reauth_action_taken",
+            Some("sign_in"),
+            true,
+        ),
+        (
+            "cancel",
+            "antiburn.reauth_action_taken",
+            Some("cancel"),
+            true,
+        ),
+        (
+            "open_recovery",
+            "antiburn.reauth_action_taken",
+            Some("open_recovery"),
+            false,
+        ),
+        ("success", "antiburn.reauth_outcome", Some("success"), false),
+        (
+            "cancelled",
+            "antiburn.reauth_outcome",
+            Some("cancelled"),
+            false,
+        ),
+        ("failure", "antiburn.reauth_outcome", Some("failure"), false),
+    ] {
+        let interaction: Interaction = serde_json::from_value(serde_json::json!({
+            "kind": "sidebarReauth", "step": step,
+        }))
+        .unwrap();
+        assert!(!interaction.is_retired());
+        let resolved = interaction.resolve();
+        assert_eq!(resolved.0.is_user_oriented(&resolved.1), active);
+        assert_closed_payload(resolved, event, Some("sidebar"), detail);
+    }
+    for invalid in [
+        serde_json::json!({"kind":"sidebarReauth","step":"unknown"}),
+        serde_json::json!({"kind":"sidebarReauth","step":"failure","error":"private"}),
+        serde_json::json!({"kind":"sidebarReauth","step":"sign_in","source":"simulator"}),
+    ] {
+        assert!(serde_json::from_value::<Interaction>(invalid).is_err());
+    }
+}
+
+#[test]
 fn onboarding_interactions_serialize_only_closed_properties() {
     for (screen, label) in [
         ("welcome", "welcome"),
@@ -776,6 +830,7 @@ fn sample() -> Event {
         platform: PLATFORM,
         message_id: "11111111-1111-4111-8111-111111111111".into(),
         anonymous_id: "22222222-2222-4222-8222-222222222222".into(),
+        user_id: None,
         session_id: "33333333-3333-4333-8333-333333333333".into(),
         event: EventName::ScanCompleted.as_str().into(),
         original_timestamp: "2026-08-18T00:00:00Z".into(),
@@ -1075,10 +1130,20 @@ fn a_captured_event_carries_no_sent_at() {
     assert!(!json.contains("sentAt"), "{json}");
 }
 
-/// Nothing about the reader's account, because there is no account. The
-/// contract's identify half is deliberately unimplemented.
 #[test]
-fn no_user_or_organisation_identity_is_ever_carried() {
+fn authenticated_track_adds_only_the_cloud_user_id() {
+    let mut event = sample();
+    event.user_id = Some("cloud-user".into());
+    let mut wire = serde_json::to_value(event).unwrap();
+    assert_eq!(
+        wire.as_object_mut().unwrap().remove("userId").unwrap(),
+        "cloud-user"
+    );
+    assert_eq!(wire, serde_json::to_value(sample()).unwrap());
+}
+
+#[test]
+fn anonymous_tracks_have_no_user_or_organisation_identity() {
     let json = serde_json::to_string(&sample()).expect("serializes");
     // `sessionId` is deliberately absent from this list. It identifies a
     // run of the process rather than a person.
@@ -1346,6 +1411,9 @@ fn no_variant_escapes_the_catalog() {
             | EventName::InterfaceScaleChanged
             | EventName::OnboardingScreenViewed
             | EventName::OnboardingActionTaken
+            | EventName::ReauthPromptViewed
+            | EventName::ReauthActionTaken
+            | EventName::ReauthOutcome
             | EventName::OnboardingCloudOutcome
             | EventName::OnboardingCompleted
             | EventName::FirstRunStepReached
@@ -1358,7 +1426,7 @@ fn no_variant_escapes_the_catalog() {
     }
     assert_eq!(
         EVERY_EVENT.len(),
-        58,
+        61,
         "a variant was added to the match above but not to EVERY_EVENT"
     );
     assert!(EVERY_EVENT.iter().copied().all(listed));
@@ -2122,6 +2190,21 @@ fn promotion_interactions_resolve_only_closed_actions_and_origins() {
     });
     let decoded = serde_json::from_value::<Interaction>(valid.clone()).unwrap();
     assert_eq!(decoded.resolve().1.detail, Some("claude_mod"));
+    let mut teams = serde_json::json!({
+        "kind": "promotionInteraction",
+        "campaign": "antiburn_cloud",
+        "action": "primary_activated",
+        "origin": "automatic"
+    });
+    let (name, facts) = serde_json::from_value::<Interaction>(teams.clone())
+        .unwrap()
+        .resolve();
+    assert_eq!(name, EventName::PromotionInteraction);
+    assert_eq!(facts.detail, Some("antiburn_cloud"));
+    assert_eq!(facts.label, Some("primary_activated"));
+    assert_eq!(facts.origin, Some("automatic"));
+    teams["url"] = serde_json::json!("https://example.com/");
+    assert!(serde_json::from_value::<Interaction>(teams).is_err());
     for campaign in [
         serde_json::json!("unregistered"),
         serde_json::json!(null),

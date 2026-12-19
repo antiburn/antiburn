@@ -471,6 +471,14 @@ pub async fn set_settings(
             let _analytics_transition = crate::analytics::lock_settings_transition();
             let result = store
                 .replace_settings_preserving_interface_scale(&settings, |tx, previous, saved| {
+                    #[cfg(all(feature = "analytics", feature = "cloud"))]
+                    if previous.analytics_enabled != saved.analytics_enabled {
+                        let bound: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM analytics_identity WHERE user_id IS NOT NULL)",
+                            [], |row| row.get(0),
+                        )?;
+                        anyhow::ensure!(!bound, "Cloud requires analytics while signed in");
+                    }
                     let analytics_result = crate::analytics::prepare_opt_out_in_transaction(
                         &database_app,
                         tx,

@@ -20,6 +20,7 @@ import { MainOverviewSession, type MainOverviewAdapter } from "./MainOverviewSes
 import { parseSessionFilters, serializeSessionFilters } from "../../lib/sessionFilters"
 
 const mocks = vi.hoisted(() => ({
+  appInfo: vi.fn(),
   getSettings: vi.fn(),
   setSettings: vi.fn(),
   listRecentSessions: vi.fn(),
@@ -34,6 +35,8 @@ const mocks = vi.hoisted(() => ({
   getSessionMemories: vi.fn(),
   loadSessionAnalysis: vi.fn(),
   noteInteraction: vi.fn(),
+  beginCloud: vi.fn(),
+  cancelCloud: vi.fn(),
   readCloudAccount: vi.fn(),
   watchCloudAccount: vi.fn(),
   readSessionCloudSync: vi.fn(),
@@ -65,7 +68,12 @@ vi.mock("../../lib/memoriesIpc", async (importOriginal) => ({
   getSessionMemories: mocks.getSessionMemories,
 }))
 vi.mock("../../lib/cloud", () => ({
-  desktopCloudPort: { read: mocks.readCloudAccount, watch: mocks.watchCloudAccount },
+  desktopCloudPort: {
+    begin: mocks.beginCloud,
+    cancel: mocks.cancelCloud,
+    read: mocks.readCloudAccount,
+    watch: mocks.watchCloudAccount,
+  },
   readSessionCloudSync: mocks.readSessionCloudSync,
   watchSessionCloudSync: mocks.watchSessionCloudSync,
 }))
@@ -140,6 +148,7 @@ async function ready(session: MainActivitySession) {
 }
 beforeEach(() => {
   vi.clearAllMocks()
+  mocks.appInfo.mockReset().mockResolvedValue(null)
   mocks.readCloudAccount.mockReset().mockResolvedValue(null)
   mocks.watchCloudAccount.mockReset().mockResolvedValue(undefined)
   mocks.readSessionCloudSync.mockReset()
@@ -173,6 +182,328 @@ afterEach(() => sessions.forEach((session) => session.dispose()))
 
 describe("MainActivitySession", () => {
   const receiptScope = { key: "grant-one", expiresAt: 2_000_000_000, live: true }
+
+  it("restores sign-in attention without a receipt scope and clears it on sign-out", async () => {
+    mocks.readCloudAccount.mockResolvedValue({ authEnabled: true, status: "reauth_required" })
+    mocks.watchCloudAccount.mockImplementation(async (handler) => {
+      mocks.events.set("cloudAccount", handler)
+    })
+    const { session } = start(false)
+    await vi.waitFor(() => expect(session.getSnapshot().cloudSignIn).toBe("required"))
+    mocks.events.get("cloudAccount")?.({ authEnabled: true, status: "signed_out" })
+    expect(session.getSnapshot().cloudSignIn).toBeNull()
+  })
+
+  it("keeps the newest account status when the first read returns late", async () => {
+    const initial = deferred<CloudSnapshot>()
+    mocks.readCloudAccount.mockReturnValue(initial.promise)
+    mocks.watchCloudAccount.mockImplementation(async (handler) => {
+      mocks.events.set("cloudAccount", handler)
+    })
+    const { session } = start(false)
+    await vi.waitFor(() => expect(mocks.readCloudAccount).toHaveBeenCalledOnce())
+    const emit = mocks.events.get("cloudAccount")!
+    const account = { authEnabled: true, identity: null, draft: { screen: "handoff" as const } }
+    emit({ ...account, status: "reauth_required" })
+    initial.resolve({ ...account, status: "signed_out" })
+    await initial.promise
+    await Promise.resolve()
+    expect(session.getSnapshot().cloudSignIn).toBe("required")
+    for (const status of ["offline", "waiting", "credential_failed", "signed_in"]) {
+      emit({ ...account, status })
+      expect(session.getSnapshot().cloudSignIn).toBeNull()
+      emit({ ...account, status: "reauth_required" })
+      expect(session.getSnapshot().cloudSignIn).toBe("required")
+    }
+    emit({ ...account, authEnabled: false, status: "reauth_required" })
+    expect(session.getSnapshot().cloudSignIn).toBeNull()
+  })
+
+  async function startRecovery() {
+    mocks.readCloudAccount.mockResolvedValue({ authEnabled: true, status: "reauth_required" })
+    mocks.watchCloudAccount.mockImplementation(async (handler) => {
+      mocks.events.set("cloudAccount", handler)
+    })
+    const { session } = start(false)
+    await vi.waitFor(() => expect(session.getSnapshot().cloudSignIn).toBe("required"))
+    const recover = vi.fn()
+    const emit = (status: CloudSnapshot["status"], reconnecting = false) =>
+      mocks.events.get("cloudAccount")!({ authEnabled: true, status, reconnecting })
+    return { session, recover, emit }
+  }
+
+  function sidebarSteps() {
+    return mocks.noteInteraction.mock.calls
+      .map(([event]) => event)
+      .filter((event) => event.kind === "sidebarReauth")
+      .map((event) => event.step)
+  }
+
+  it("counts the first visible prompt once per requirement, including a restored window", async () => {
+    const { session, emit } = await startRecovery()
+    const visibility = mocks.events.get("visibility")!
+    expect(sidebarSteps()).toEqual([])
+    visibility(false)
+    session.setSignInButtonVisible(true)
+    expect(sidebarSteps()).toEqual([])
+    visibility(true)
+    emit("reauth_required")
+    session.setSignInButtonVisible(false)
+    session.setSignInButtonVisible(true)
+    visibility(false)
+    visibility(true)
+    expect(sidebarSteps()).toEqual(["prompt_viewed"])
+    emit("signed_in")
+    session.setSignInButtonVisible(false)
+    emit("reauth_required")
+    session.setSignInButtonVisible(true)
+    expect(sidebarSteps()).toEqual(["prompt_viewed", "prompt_viewed"])
+  })
+
+  it("drops attribution on opt-out and does not replay a pending sign-in after opt-in", async () => {
+    const { session, recover, emit } = await startRecovery()
+    const settings = mocks.events.get("settings")!
+    const waiting = { authEnabled: true, status: "waiting" }
+    mocks.beginCloud.mockResolvedValueOnce(waiting).mockResolvedValueOnce(waiting)
+    settings({ ...DEFAULT_SETTINGS, analyticsEnabled: false })
+    session.setSignInButtonVisible(true)
+    await session.beginSignIn(recover)
+    settings(DEFAULT_SETTINGS)
+    emit("signed_in")
+    expect(sidebarSteps()).toEqual([])
+    emit("reauth_required")
+    await session.beginSignIn(recover)
+    settings({ ...DEFAULT_SETTINGS, analyticsEnabled: false })
+    settings(DEFAULT_SETTINGS)
+    emit("rejected")
+    expect(recover).toHaveBeenCalledOnce()
+    expect(sidebarSteps()).toEqual(["prompt_viewed", "sign_in"])
+  })
+
+  it("counts the visible prompt after opt-in without attributing the earlier attempt", async () => {
+    const { session, recover, emit } = await startRecovery()
+    const settings = mocks.events.get("settings")!
+    settings({ ...DEFAULT_SETTINGS, analyticsEnabled: false })
+    session.setSignInButtonVisible(true)
+    mocks.beginCloud.mockResolvedValueOnce({ authEnabled: true, status: "waiting" })
+    await session.beginSignIn(recover)
+    settings(DEFAULT_SETTINGS)
+    expect(sidebarSteps()).toEqual([])
+    emit("cancelled")
+    expect(sidebarSteps()).toEqual(["prompt_viewed"])
+  })
+
+  it("keeps the current launch when another account read repeats the sign-in requirement", async () => {
+    const { session, recover, emit } = await startRecovery()
+    const launch = deferred<CloudSnapshot>()
+    mocks.beginCloud.mockReturnValueOnce(launch.promise)
+    const pending = session.beginSignIn(recover)
+    emit("reauth_required")
+    expect(session.getSnapshot().cloudSignIn).toBe("opening")
+    await session.beginSignIn(recover)
+    expect(mocks.beginCloud).toHaveBeenCalledOnce()
+    launch.resolve({
+      authEnabled: true,
+      status: "waiting",
+      identity: null,
+      draft: { screen: "handoff" },
+    })
+    await pending
+    expect(session.getSnapshot().cloudSignIn).toBe("waiting")
+    expect(recover).not.toHaveBeenCalled()
+    emit("rejected")
+    expect(recover).toHaveBeenCalledOnce()
+  })
+
+  it("handles a launch reply that still requires sign-in", async () => {
+    const { session, recover, emit } = await startRecovery()
+    mocks.beginCloud.mockResolvedValueOnce({ authEnabled: true, status: "reauth_required" })
+    await session.beginSignIn(recover)
+    emit("reauth_required")
+    expect(session.getSnapshot().cloudSignIn).toBe("required")
+    expect(recover).toHaveBeenCalledOnce()
+  })
+
+  it("keeps the pending approval and its outcome when a cancel command fails", async () => {
+    const { session, recover, emit } = await startRecovery()
+    mocks.beginCloud.mockResolvedValueOnce({ authEnabled: true, status: "waiting" })
+    await session.beginSignIn(recover)
+    mocks.cancelCloud.mockRejectedValueOnce(new Error("command unavailable"))
+    await session.cancelSignIn()
+    expect(session.getSnapshot().cloudSignIn).toBe("waiting")
+    expect(sidebarSteps()).toEqual(["prompt_viewed", "sign_in", "cancel"])
+    expect(recover).not.toHaveBeenCalled()
+    emit("signed_in")
+    expect(session.getSnapshot().cloudSignIn).toBe("confirmed")
+    expect(sidebarSteps()).toEqual(["prompt_viewed", "sign_in", "cancel", "success"])
+  })
+
+  it("allows a second cancellation and ignores a late command error", async () => {
+    const { session, recover, emit } = await startRecovery()
+    mocks.beginCloud.mockResolvedValueOnce({ authEnabled: true, status: "waiting" })
+    await session.beginSignIn(recover)
+    mocks.cancelCloud.mockRejectedValueOnce(new Error("command unavailable"))
+    await session.cancelSignIn()
+    const cancellation = deferred<CloudSnapshot>()
+    mocks.cancelCloud.mockReturnValueOnce(cancellation.promise)
+    const pending = session.cancelSignIn()
+    emit("cancelled")
+    cancellation.reject(new Error("late"))
+    await pending
+    expect(session.getSnapshot().cloudSignIn).toBe("required")
+    expect(sidebarSteps()).toEqual([
+      "prompt_viewed",
+      "sign_in",
+      "cancel",
+      "cancel",
+      "cancelled",
+    ])
+    expect(recover).not.toHaveBeenCalled()
+  })
+
+  it.each(["cancelled", "expired", "browser_failed"] as const)(
+    "restores only a prior requirement after Settings reports %s",
+    async (status) => {
+      const { session, emit } = await startRecovery()
+      session.setSignInButtonVisible(true)
+      emit("waiting")
+      expect(session.getSnapshot().cloudSignIn).toBeNull()
+      session.setSignInButtonVisible(false)
+      emit(status)
+      emit(status)
+      expect(session.getSnapshot().cloudSignIn).toBe("required")
+      session.setSignInButtonVisible(true)
+      expect(sidebarSteps()).toEqual(["prompt_viewed"])
+      emit("signed_out")
+      emit("waiting")
+      emit(status)
+      expect(session.getSnapshot().cloudSignIn).toBeNull()
+      expect(sidebarSteps()).toEqual(["prompt_viewed"])
+    },
+  )
+
+  it("counts a new requirement after Settings completes sign-in with the prompt hidden", async () => {
+    const { session, emit } = await startRecovery()
+    session.setSignInButtonVisible(true)
+    emit("waiting")
+    session.setSignInButtonVisible(false)
+    emit("signed_in")
+    emit("reauth_required")
+    session.setSignInButtonVisible(true)
+    expect(sidebarSteps()).toEqual(["prompt_viewed", "prompt_viewed"])
+  })
+
+  it("starts once, allows cancellation and ignores late launch replies", async () => {
+    const { session, recover, emit } = await startRecovery()
+    const launch = deferred<CloudSnapshot>()
+    mocks.beginCloud.mockReturnValueOnce(launch.promise)
+    const pending = session.beginSignIn(recover)
+    expect(session.getSnapshot().cloudSignIn).toBe("opening")
+    await session.beginSignIn(recover)
+    emit("waiting")
+    await session.beginSignIn(recover)
+    expect(mocks.beginCloud).toHaveBeenCalledExactlyOnceWith()
+    expect(session.getSnapshot().cloudSignIn).toBe("waiting")
+    mocks.cancelCloud.mockResolvedValueOnce({ authEnabled: true, status: "cancelled" })
+    await Promise.all([session.cancelSignIn(), session.cancelSignIn()])
+    expect(mocks.cancelCloud).toHaveBeenCalledOnce()
+    launch.reject(new Error("late"))
+    await pending
+    expect(sidebarSteps()).toEqual(["prompt_viewed", "sign_in", "cancel", "cancelled"])
+    expect(session.getSnapshot().cloudSignIn).toBe("required")
+    expect(recover).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    "browser_failed",
+    "expired",
+    "credential_failed",
+    "rejected",
+    "invalid_response",
+    "offline",
+    "reauth_required",
+  ] as const)("opens recovery once for %s after a sidebar launch", async (status) => {
+    const { session, recover, emit } = await startRecovery()
+    mocks.beginCloud.mockResolvedValueOnce({ authEnabled: true, status: "waiting" })
+    await session.beginSignIn(recover)
+    emit(status)
+    emit(status)
+    if (status === "expired" || status === "browser_failed")
+      expect(session.getSnapshot().cloudSignIn).toBe("required")
+    expect(recover).toHaveBeenCalledOnce()
+    expect(sidebarSteps()).toEqual(["prompt_viewed", "sign_in", "failure", "open_recovery"])
+  })
+
+  it("offers recovery when the browser command fails and does not expose the error", async () => {
+    const { session, recover } = await startRecovery()
+    mocks.beginCloud.mockRejectedValueOnce(new Error("private"))
+    await session.beginSignIn(recover)
+    expect(recover).toHaveBeenCalledExactlyOnceWith()
+    expect(sidebarSteps()).toEqual(["prompt_viewed", "sign_in", "failure", "open_recovery"])
+    expect(session.getSnapshot().cloudSignIn).toBe("required")
+  })
+
+  it("confirms a sidebar sign-in once after the window regains focus", async () => {
+    const { session, recover, emit } = await startRecovery()
+    const focused = vi.spyOn(document, "hasFocus").mockReturnValue(false)
+    vi.useFakeTimers()
+    try {
+      const launch = deferred<CloudSnapshot>()
+      mocks.beginCloud.mockReturnValueOnce(launch.promise)
+      const pending = session.beginSignIn(recover)
+      emit("signed_in")
+      launch.reject(new Error("late"))
+      await pending
+      vi.advanceTimersByTime(5000)
+      expect(session.getSnapshot().cloudSignIn).toBe("confirmed")
+      window.dispatchEvent(new Event("focus"))
+      vi.advanceTimersByTime(1000)
+      emit("signed_in")
+      expect(session.getSnapshot().cloudSignIn).toBe("confirmed")
+      vi.advanceTimersByTime(500)
+      expect(session.getSnapshot().cloudSignIn).toBeNull()
+      emit("signed_in")
+      expect(session.getSnapshot().cloudSignIn).toBeNull()
+      expect(sidebarSteps()).toEqual(["prompt_viewed", "sign_in", "success"])
+      expect(recover).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+      focused.mockRestore()
+    }
+  })
+
+  it("never dismisses a new sign-in request with an old confirmation timer", async () => {
+    const { session, recover, emit } = await startRecovery()
+    const focused = vi.spyOn(document, "hasFocus").mockReturnValue(true)
+    vi.useFakeTimers()
+    try {
+      mocks.beginCloud.mockResolvedValueOnce({ authEnabled: true, status: "signed_in" })
+      await session.beginSignIn(recover)
+      expect(session.getSnapshot().cloudSignIn).toBe("confirmed")
+      emit("reauth_required")
+      vi.advanceTimersByTime(2000)
+      expect(session.getSnapshot().cloudSignIn).toBe("required")
+    } finally {
+      vi.useRealTimers()
+      focused.mockRestore()
+    }
+  })
+
+  it.each(["offline", "signed_out"] as const)(
+    "clears the action on %s and ignores a late failure",
+    async (status) => {
+      const { session, recover, emit } = await startRecovery()
+      const launch = deferred<CloudSnapshot>()
+      mocks.beginCloud.mockReturnValueOnce(launch.promise)
+      const pending = session.beginSignIn(recover)
+      emit(status, status === "offline")
+      launch.reject(new Error("late"))
+      await pending
+      expect(sidebarSteps()).toEqual(["prompt_viewed", "sign_in"])
+      expect(session.getSnapshot().cloudSignIn).toBeNull()
+      expect(recover).not.toHaveBeenCalled()
+    },
+  )
 
   it("reads only the new page and refreshes later rows without reopening or leaking a stale grant", async () => {
     const account: CloudSnapshot = {
@@ -1481,6 +1812,99 @@ describe("MainActivitySession", () => {
       stop()
       vi.unstubAllGlobals()
     }
+  })
+
+  it.each([true, false])(
+    "tracks detail visits only during the Cloud session when signed-out analytics is off (environment disabled: %s)",
+    async (analyticsEnvironmentDisabled) => {
+      mocks.appInfo.mockResolvedValue({
+        analyticsSupported: true,
+        analyticsEnvironmentDisabled,
+      })
+      mocks.watchCloudAccount.mockImplementation(async (handler) => {
+        mocks.events.set("cloudAccount", handler)
+      })
+      const { session } = start()
+      await ready(session)
+      mocks.events.get("settings")!({
+        ...DEFAULT_SETTINGS,
+        analyticsEnabled: analyticsEnvironmentDisabled,
+      })
+      const account = mocks.events.get("cloudAccount")!
+      commitDetail(session)
+      account({
+        status: "offline",
+        analyticsRequired: true,
+      })
+      const key = commitDetail(session)
+      session.noteDetailAction(key, { kind: "sessionDetailTabSelected", tab: "tools" })
+      account({ status: "signed_out", identity: null, analyticsRequired: false })
+      commitDetail(session)
+      session.noteDetailAction(key, { kind: "sessionDetailTabSelected", tab: "cost" })
+      const events = mocks.noteInteraction.mock.calls.map(([event]) => event)
+      expect(events.filter(({ kind }) => kind === "sessionDetailViewed")).toHaveLength(1)
+      expect(events.filter(({ kind }) => kind === "sessionDetailTabSelected")).toEqual([
+        expect.objectContaining({ tab: "tools" }),
+      ])
+    },
+  )
+
+  it("keeps an enabled visit during initial account binding and isolates logout or identity changes", async () => {
+    mocks.watchCloudAccount.mockImplementation(async (handler) => {
+      mocks.events.set("cloudAccount", handler)
+    })
+    const { session } = start()
+    await ready(session)
+    const key = commitDetail(session)
+    const account = mocks.events.get("cloudAccount")!
+    const views = () =>
+      mocks.noteInteraction.mock.calls
+        .map(([event]) => event)
+        .filter(({ kind }) => kind === "sessionDetailViewed")
+
+    account({
+      status: "signed_in",
+      identity: { id: "first", login: "fixture" },
+      analyticsRequired: true,
+    })
+    commitDetail(session)
+    expect(views()).toHaveLength(1)
+    session.noteDetailAction(key, { kind: "sessionDetailTabSelected", tab: "tools" })
+    expect(mocks.noteInteraction).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "sessionDetailTabSelected", visit: views()[0].visit }),
+    )
+
+    account({
+      status: "signed_in",
+      identity: { id: "second", login: "fixture" },
+      analyticsRequired: true,
+    })
+    commitDetail(session)
+    expect(views()).toHaveLength(2)
+    expect(views()[1].visit).not.toBe(views()[0].visit)
+
+    account({ status: "signed_out", identity: null, analyticsRequired: false })
+    commitDetail(session)
+    expect(views()).toHaveLength(3)
+    expect(views()[2].visit).not.toBe(views()[1].visit)
+  })
+
+  it("ends an offline account visit on logout without a visible identity", async () => {
+    mocks.watchCloudAccount.mockImplementation(async (handler) => {
+      mocks.events.set("cloudAccount", handler)
+    })
+    const { session } = start()
+    await ready(session)
+    const account = mocks.events.get("cloudAccount")!
+    account({ status: "offline", identity: null, analyticsRequired: true })
+    commitDetail(session)
+    account({ status: "signed_out", identity: null, analyticsRequired: false })
+    commitDetail(session)
+    const views = mocks.noteInteraction.mock.calls
+      .map(([event]) => event)
+      .filter(({ kind }) => kind === "sessionDetailViewed")
+    expect(views).toHaveLength(2)
+    expect(views[1].visit).not.toBe(views[0].visit)
   })
 
   it("retires the visible visit and any pending visit ID across consent changes", async () => {

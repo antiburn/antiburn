@@ -72,6 +72,8 @@ async function loadSurface(surface: Surface): Promise<ComponentType> {
       const { CloudFolderSyncPreview } =
         await import("../../src/onboarding/CloudFolderSyncPreview")
       const requested = new URLSearchParams(window.location.search).get("state")
+      if (requested === "settings-review")
+        return (await import("./SettingsReviewFixture")).SettingsReviewFixture
       return function FolderSyncFixture() {
         return <CloudFolderSyncPreview scenario={requested} />
       }

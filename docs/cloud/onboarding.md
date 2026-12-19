@@ -55,7 +55,11 @@ for client work.
    that workspace, the checkmark stays on the subfolder's separate choice.
    Select the option with the **Follows** badge to use the parent's choice.
 4. During setup, select **Start syncing** to approve all your choices.
-   In Settings, confirm each folder or workspace change in its dialog.
+   In Settings, review the subfolders found and choose their workspaces before
+   selecting **Add and sync**. Existing choices stay in place unless you change
+   them. Sync starts immediately and can upload full sessions active in the
+   last 30 days, including sessions from matching Git checkouts. If uploads are
+   paused, **Add folder** saves the choices and leaves uploads paused.
 
 When switching a subfolder away from its parent's workspace during setup, select
 **Don’t ask again for this workspace** and then **Change workspace** to skip repeat
@@ -63,6 +67,11 @@ prompts for that destination in this setup. This applies to Personal and team
 workspaces. Desktop still asks you to confirm a change that also moves subfolders
 using the current folder's workspace. Select **Start syncing** when you are ready
 to approve the folder choices.
+
+In Settings, the same checkbox applies only while you review the folder you
+are adding. **Change workspace** updates the review. Only **Add and sync**
+or **Add folder** saves the new choices. Canceling the review discards them
+and clears the checkbox preference.
 
 Installing or upgrading Antiburn, joining a workspace, and granting file
 access do not approve folders. Model-based Burn Checks have

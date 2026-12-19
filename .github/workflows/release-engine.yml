@@ -40,6 +40,9 @@ jobs:
       - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          # With the default tag ref, checkout v4 can replace the annotated
+          # tag with the event commit. Fetch all tags and check out the SHA.
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Require an annotated engine tag at the checked-out commit

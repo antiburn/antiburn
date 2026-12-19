@@ -16,6 +16,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+use tauri::Manager;
 use tokio::sync::Semaphore;
 
 /// A best-effort logout owns only old proofs and their original service.
@@ -458,6 +459,7 @@ pub(super) struct SharedEngine<'a> {
     engine: &'a Mutex<Engine>,
     generation: u64,
     session_sync_app: Option<&'a tauri::AppHandle>,
+    notify_background_auth: bool,
 }
 
 impl<'a> SharedEngine<'a> {
@@ -466,12 +468,19 @@ impl<'a> SharedEngine<'a> {
             engine,
             generation,
             session_sync_app: None,
+            notify_background_auth: false,
         }
     }
 
     /// Connect passive workspace and transfer evidence to Sessions.
     pub(super) fn with_session_sync_app(mut self, app: &'a tauri::AppHandle) -> Self {
         self.session_sync_app = Some(app);
+        self
+    }
+
+    /// Notify background auth transitions when no command publishes their result.
+    pub(super) fn with_background_auth_notifications(mut self) -> Self {
+        self.notify_background_auth = true;
         self
     }
 
@@ -520,6 +529,19 @@ impl<'a> SharedEngine<'a> {
     }
 }
 
+/// Notify views when background work changes account access. Temporary disconnects keep their existing retry path.
+fn background_auth_transition(previous: AuthStatus, next: AuthStatus) -> bool {
+    previous != next
+        && (previous == AuthStatus::ReauthRequired
+            || matches!(
+                next,
+                AuthStatus::ReauthRequired
+                    | AuthStatus::SignedIn
+                    | AuthStatus::SignedOut
+                    | AuthStatus::CredentialFailed
+            ))
+}
+
 impl RequestAuthority for SharedEngine<'_> {
     fn expected_generation(&self) -> u64 {
         self.generation
@@ -539,7 +561,21 @@ impl RequestAuthority for SharedEngine<'_> {
         operation: impl FnOnce(&mut Engine) -> T,
     ) -> Result<T, Failure> {
         let mut engine = self.engine.lock().map_err(|_| Failure::Unavailable)?;
-        Ok(operation(&mut engine))
+        let previous = engine.status;
+        let result = operation(&mut engine);
+        if self.notify_background_auth
+            && background_auth_transition(previous, engine.status)
+            && engine.generation == self.generation
+            && let Some(app) = self.session_sync_app
+            && engine.generation
+                == app
+                    .state::<super::Controller>()
+                    .account_generation
+                    .load(Ordering::Acquire)
+        {
+            super::emit_snapshot(app, super::snapshot(app, &engine));
+        }
+        Ok(result)
     }
 }
 
@@ -568,6 +604,14 @@ mod device_grant;
 #[path = "tests/execution_http_integration_tests.rs"]
 mod execution_http_tests;
 
+/// A local read error pauses capture without retiring the previous account.
+pub(super) enum IdentityChange<'a> {
+    Resolved(Option<&'a str>, bool),
+    Uncertain,
+}
+
+type IdentityObserver = Box<dyn Fn(IdentityChange<'_>) + Send>;
+
 /// Synchronous grant state machine used only inside admitted blocking work.
 /// The controller serializes every call; filesystem, vault, and short blocking
 /// HTTP operations must not execute on UI or Tokio runtime threads.
@@ -584,6 +628,7 @@ pub struct Engine {
     access: Option<Arc<Access>>,
     access_revision: u64,
     access_observer: Option<Box<dyn Fn() + Send>>,
+    identity_observer: Option<IdentityObserver>,
     refresh_retry: Option<RefreshRetry>,
     workspace_retry: Option<RetrySchedule>,
     rejected_access: Option<RetrySchedule>,
@@ -598,7 +643,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Construct memory-only state. Credential/state restoration waits for `refresh`.
+    /// Construct memory-only state. Only `refresh` can restore live access.
     pub fn new(
         config: Option<Config>,
         vault: Box<dyn Vault>,
@@ -618,6 +663,7 @@ impl Engine {
             access: None,
             access_revision: 0,
             access_observer: None,
+            identity_observer: None,
             refresh_retry: None,
             workspace_retry: None,
             rejected_access: None,
@@ -637,6 +683,52 @@ impl Engine {
     pub(super) fn with_access_observer(mut self, observe: impl Fn() + Send + 'static) -> Self {
         self.access_observer = Some(Box::new(observe));
         self
+    }
+
+    /// Run under the engine lock before publishing an account change. The
+    /// observer cannot wait for Cloud, acquire the engine lock, or veto sign-in.
+    pub(super) fn with_identity_observer(
+        mut self,
+        observe: impl Fn(IdentityChange<'_>) + Send + 'static,
+    ) -> Self {
+        self.identity_observer = Some(Box::new(observe));
+        self
+    }
+
+    pub(super) fn observe_identity(&self, change: IdentityChange<'_>) {
+        if let Some(observe) = &self.identity_observer {
+            observe(change);
+        }
+    }
+
+    /// Never trust an old analytics binding if the committed grant cannot be
+    /// verified locally. A later refresh can recover a temporarily locked vault.
+    pub(super) fn restore_identity(&self) {
+        match self.saved_user_id() {
+            Ok(id) => self.observe_identity(IdentityChange::Resolved(id.as_deref(), false)),
+            Err(_) => self.observe_identity(IdentityChange::Uncertain),
+        }
+    }
+
+    fn saved_user_id(&self) -> Result<Option<String>, Failure> {
+        let Some(config) = self.config.as_ref() else {
+            return Ok(None);
+        };
+        let mut guard = self.state.lock()?;
+        let record = guard.read()?;
+        if record.phase != Phase::Active {
+            return Ok(None);
+        }
+        Ok(self
+            .vault
+            .read()?
+            .and_then(|saved| saved.for_epoch(&record.epoch))
+            .filter(|saved| {
+                self.owns_credential(saved)
+                    && saved.has_refresh_proof()
+                    && saved.session.validate_grant(config, (self.clock)()).is_ok()
+            })
+            .map(|saved| saved.session.user.id))
     }
 
     /// Identify the verified access token without exposing it.
@@ -1750,6 +1842,28 @@ impl Engine {
         {
             self.status = failure.into();
         }
+        // Background requests also refresh access without publishing a snapshot.
+        // A retry-safe offline grant remains bound even without a live bearer.
+        if self.identity_observer.is_some() && self.config.is_some() && current() {
+            let change = match self.status {
+                AuthStatus::SignedOut | AuthStatus::ReauthRequired | AuthStatus::Waiting => {
+                    IdentityChange::Resolved(None, false)
+                }
+                // A locked vault also reports Offline during its retry delay.
+                AuthStatus::Offline
+                    if self.refresh_retry.as_ref().is_some_and(|retry| {
+                        retry.schedule.failure == Failure::CredentialFailed
+                    }) =>
+                {
+                    IdentityChange::Uncertain
+                }
+                _ => match self.session_receipt_principal() {
+                    Some(session) => IdentityChange::Resolved(Some(&session.user.id), false),
+                    None => IdentityChange::Uncertain,
+                },
+            };
+            self.observe_identity(change);
+        }
         result
     }
 
@@ -1989,15 +2103,22 @@ impl Engine {
         record.phase = Phase::ReauthRequired;
         guard.write(&record)?;
         let refresh = credential.refresh_token.clone();
+        let exchange_started = std::time::Instant::now();
+        let diagnostic = Arc::new(std::sync::OnceLock::new());
+        let request_diagnostic = Arc::clone(&diagnostic);
         let tokens = match self.exchange(
             config,
             move |transport, origin| {
-                transport.exchange(
+                let mut detail = None;
+                let result = transport.exchange_diagnosed(
                     origin,
                     &TokenRequest::RefreshToken {
                         refresh_token: &refresh,
                     },
-                )
+                    &mut detail,
+                );
+                let _ = request_diagnostic.set(detail);
+                result
             },
             None,
             current,
@@ -2012,6 +2133,15 @@ impl Engine {
                     guard.write(&record)?;
                     return Err(Failure::Cancelled);
                 }
+                let detail = diagnostic.get().copied().flatten();
+                tracing::debug!(
+                    stage = "token_exchange",
+                    failure = "before_send",
+                    cause = detail.map(|detail| detail.cause.label()),
+                    http_status = detail.and_then(|detail| detail.status),
+                    elapsed_ms = exchange_started.elapsed().as_millis() as u64,
+                    "Cloud refresh deferred"
+                );
                 self.offline_receipt_principal =
                     Some((self.generation, credential.session.clone()));
                 return Err(self.defer_refresh(
@@ -2024,9 +2154,13 @@ impl Engine {
             }
             Err(_) if !current() => return Err(Failure::Cancelled),
             Err(failure) => {
+                let detail = diagnostic.get().copied().flatten();
                 tracing::warn!(
                     stage = "token_exchange",
                     ?failure,
+                    cause = detail.map(|detail| detail.cause.label()),
+                    http_status = detail.and_then(|detail| detail.status),
+                    elapsed_ms = exchange_started.elapsed().as_millis() as u64,
                     "Cloud refresh requires sign-in"
                 );
                 return Err(Failure::ReauthRequired);
@@ -2266,6 +2400,13 @@ impl Engine {
     /// Close local authority before returning any old proof for optional revocation.
     /// A durable closed marker permits retrying a failed keyring deletion.
     pub(super) fn sign_out(&mut self) -> Result<Option<RemoteLogout>, Failure> {
+        let result = self.close_grant();
+        // Even a failed marker or vault write closes access in this process.
+        self.observe_identity(IdentityChange::Resolved(None, false));
+        result
+    }
+
+    fn close_grant(&mut self) -> Result<Option<RemoteLogout>, Failure> {
         self.access = None;
         self.refresh_retry = None;
         self.attempt = None;

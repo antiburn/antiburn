@@ -223,7 +223,7 @@ it.each(["sign-out", "grant replacement"])(
     }
     act(() => emit({ ...connected, grantId: "replacement-grant", reconnecting: false }))
     expect(workspace).not.toBeInTheDocument()
-    expect(screen.getByText("No folders added yet")).toBeVisible()
+    expect(screen.getByText("Have a project you want to sync?")).toBeVisible()
     expect(screen.getByRole("button", { name: "Start syncing" })).toBeDisabled()
   },
 )

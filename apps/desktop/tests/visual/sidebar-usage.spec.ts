@@ -23,7 +23,7 @@ for (const appearance of ["Dials", "Bars"] as const) {
     await page.goto(
       "/tests/visual/?surface=main&state=populated&onboarding=complete&promoAge=0",
     )
-    const promo = page.getByRole("button", { name: "Claude Mod, new" })
+    const promo = page.getByRole("button", { name: "antiburn for teams", exact: true })
     const usage = page.locator(".sidebar-usage-limits")
     const meter = usage.getByRole("button", { name: /^Codex/ })
     const empty = usage.getByRole("button", { name: "Pin usage limits" })
@@ -153,8 +153,10 @@ test("the last-unpin fade starts with the empty pin visible and focused", async 
   const usage = page.locator(".sidebar-usage-limits")
   const dialog = page.getByRole("dialog", { name: "Usage limits" })
   const empty = usage.locator(".sidebar-pin-usage")
-  await page.getByRole("button", { name: "Hide Claude Mod promotion" }).press("Enter")
-  await expect(page.getByRole("button", { name: "Claude Mod, new" })).toHaveCount(0)
+  await page.getByRole("button", { name: "Hide antiburn for teams promotion" }).press("Enter")
+  await expect(
+    page.getByRole("button", { name: "antiburn for teams", exact: true }),
+  ).toHaveCount(0)
   await usage.getByRole("button", { name: /^Codex/ }).click()
   await dialog.getByRole("button", { name: /^Unpin Codex/ }).click()
   await empty.locator("svg").evaluate((icon) => {
@@ -178,7 +180,7 @@ test("the empty pin reveals from the left when the sidebar promo is dismissed", 
   await page.goto(
     "/tests/visual/?surface=main&state=populated&onboarding=complete&promoAge=0&usage=off",
   )
-  const launcher = page.getByRole("button", { name: "Claude Mod, new" })
+  const launcher = page.getByRole("button", { name: "antiburn for teams", exact: true })
   const empty = page.getByRole("button", { name: "Pin usage limits" })
   const icon = empty.locator("svg")
   const label = empty.getByText("Pin usage limits")
@@ -188,7 +190,7 @@ test("the empty pin reveals from the left when the sidebar promo is dismissed", 
   await expect(launcher).toBeVisible()
   await expect(label).toHaveCSS("opacity", "1")
   const left = (await icon.boundingBox())!.x
-  await page.getByRole("button", { name: "Hide Claude Mod promotion" }).press("Enter")
+  await page.getByRole("button", { name: "Hide antiburn for teams promotion" }).press("Enter")
   await expect(launcher).toHaveCount(0)
   await expect(settings).toBeFocused()
   await expect(empty).toHaveCSS("opacity", "0")
@@ -320,7 +322,10 @@ for (const theme of ["light", "dark"] as const) {
     test(`empty usage ${usage} approval capture in ${theme}`, async ({ page }) => {
       await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" })
       await page.addInitScript(() =>
-        sessionStorage.setItem("antiburn.fixture.native-promotion-history", '["claude-mod@1"]'),
+        sessionStorage.setItem(
+          "antiburn.fixture.native-promotion-history",
+          '["antiburn-cloud@1"]',
+        ),
       )
       await page.goto(`/tests/visual/?surface=main&state=empty&theme=${theme}&usage=${usage}`)
       const trigger = page.getByRole("button", { name: "Pin usage limits" })

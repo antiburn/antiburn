@@ -238,7 +238,9 @@ pub fn lookup(
     let controller = app.state::<Controller>();
     let account_current = || controller.account_generation.load(Ordering::Acquire) == generation;
     let live = || account_current() && current();
-    let mut engine = SharedEngine::new(&controller.engine, generation).with_session_sync_app(app);
+    let mut engine = SharedEngine::new(&controller.engine, generation)
+        .with_session_sync_app(app)
+        .with_background_auth_notifications();
     let owner = &workspace.owner;
     let batch = Batch {
         version: 1,

@@ -95,13 +95,17 @@ async fn packaged_debug_skill_finds_and_reads_a_local_session_after_reset() {
     )
     .unwrap();
     drop(db);
-    let run = |command: &str, arguments: &[&str]| -> Value {
+    let fallback = skill
+        .lines()
+        .find(|line| line.contains(" --config "))
+        .unwrap();
+    let run = |command: &str, arguments: &[&str], path: &Path| -> Value {
         let output = Command::new("/bin/sh")
             .args(["-c", command, "installed-skill"])
             .args(arguments)
             .env_clear()
             .env("HOME", &home)
-            .env("PATH", "")
+            .env("PATH", path)
             .output()
             .unwrap();
         assert!(
@@ -115,7 +119,13 @@ async fn packaged_debug_skill_finds_and_reads_a_local_session_after_reset() {
         .lines()
         .find(|line| line.contains(" search 'invoice retry'"))
         .unwrap();
-    let results = run(search, &[]);
+    let results = run(search, &[], terminal.parent().unwrap());
+    let direct = run(
+        &search.replacen("antiburn-dev", fallback, 1),
+        &[],
+        Path::new(""),
+    );
+    assert_eq!(results["items"], direct["items"]);
     assert_eq!(results["source"], "local");
     let identity = &results["items"][0]["identity"];
     let get = skill
@@ -126,12 +136,13 @@ async fn packaged_debug_skill_finds_and_reads_a_local_session_after_reset() {
         .replace("'<agent>'", "\"$2\"")
         .replace("'<environment_key>'", "\"$3\"");
     let document = run(
-        &get,
+        &get.replacen("antiburn-dev", fallback, 1),
         &[
             identity["session_id"].as_str().unwrap(),
             identity["agent"].as_str().unwrap(),
             identity["environment_key"].as_str().unwrap(),
         ],
+        Path::new(""),
     );
     assert_eq!(document["source"], "local");
     assert_eq!(document["session_id"], identity["session_id"]);

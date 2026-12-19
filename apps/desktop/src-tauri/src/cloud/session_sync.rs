@@ -1067,8 +1067,9 @@ fn read(
     let controller = app.state::<Controller>();
     let generation = controller.account_generation.load(Ordering::Acquire);
     let current = || controller.account_generation.load(Ordering::Acquire) == generation;
-    let mut authority =
-        SharedEngine::new(&controller.engine, generation).with_session_sync_app(app);
+    let mut authority = SharedEngine::new(&controller.engine, generation)
+        .with_session_sync_app(app)
+        .with_background_auth_notifications();
     let principal = authority
         .with_engine(|engine| {
             (current() && engine.generation == generation)

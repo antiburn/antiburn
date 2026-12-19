@@ -1223,6 +1223,18 @@ Notes for what isn't expressible as a token:
   charts, and explicit `data-no-window-drag` regions keep their own input behavior.
   The overlay passes pointer input through to the view; there is no blocking drag sheet.
   Windows and Linux reserve 40px above the detail pane, Overview, and Limits content for right-side caption controls.
+  When Cloud requires reauthentication, a separate “Sign in” button beside Settings
+  starts GitHub sign-in. Keep the amber dot static. Use system-orange-tint at 10%,
+  20% on hover and 30% on press. Mix 80% system-orange with label ink for contrast.
+  Keep the label opaque on press and follow the pill shape with the keyboard focus ring.
+  Keep both pointer targets 40px tall within the 28px row. Show the sign-in tooltip
+  on focus or after 400ms of hover, 8px beyond the divider or above the drawer button.
+  Offer “Cancel sign-in” during browser approval. Keep Settings navigation independent.
+  Sign-in failures open the recovery control in Settings > Sessions.
+  After a successful sidebar sign-in, replace the action with a noninteractive “Signed in”
+  status for 1.5 seconds once the window has focus. Use a checkmark, system-green at 10%
+  for the pill and 70% system-green mixed with label ink for the text. Background account
+  checks and automatic reconnects do not display a confirmation.
   The sidebar stays visible at 220 CSS pixels when the CSS viewport is at least 720px wide.
   Narrower viewports use a modal navigation drawer; its trigger sits below the shared toolbar.
   Navigation starts below the toolbar
@@ -1974,13 +1986,18 @@ covering the sidebar footer while open. The covered footer stays hidden and leav
 the tab order until the panel closes. Settings remains below the footer separator.
 One YAML-defined promo card appears above the usage controls when its audience
 matches. Highest priority wins, with ascending promotion ID as the tie-breaker.
-The shipped Claude Mod card targets detected Claude users.
+The antiburn for teams card appears in local-only builds and uses `team`.
 Use `rounded-popover`, `surface-card`, `p-3` padding and `gap-1` between
-its content rows. The header uses a 14px icon, a `type-body font-medium` label,
-and an optional neutral badge. YAML `icon` accepts an agent slug or `megaphone`;
-omission uses the generic megaphone in secondary ink. The Claude mark keeps its
-orange. Let the heading wrap within the card. The `type-caption` subtitle uses `label-secondary`
-and wraps naturally: Usage, resets, and pace above your prompt.
+its content rows. The header uses a decorative icon, a `type-body font-medium`
+label, and an optional neutral badge. YAML `icon` accepts an agent slug,
+`megaphone`, `team`, or `team-avatars`. The default megaphone and the team
+workspace icon use 14px in secondary ink. Agent marks use 14px and the Claude
+mark keeps its orange.
+`team-avatars` pairs the two bundled portraits from the announcement. Use
+`--control-height-small` (17px) circles with two spacing units of overlap and a
+1px `surface-overlay` ring on the front portrait. Keep the pair static.
+Let the heading wrap within the card. The `type-caption` subtitle uses
+`label-secondary` and balanced wrapping.
 Keep this in one text block. Append the optional YAML link label with a 12px right arrow inline,
 using `font-medium`, secondary `label-secondary` ink and a `space-xs` label-to-icon gap. Keep the
 affordance label and arrow together as the description wraps.
@@ -2013,8 +2030,10 @@ What’s new is reserved for recent changes. Small windows constrain the frame a
 its content. The media cell uses a 32:15 ratio (150px tall at the default width) and bottom-aligned cover fitting.
 Light-mode media and its poster switch together through the optional YAML `media.light` variant.
 The base source remains the dark-mode fallback. Theme changes reset media failures;
-reduced motion still shows the poster. Animated images keep looping across focus
+reduced motion still shows the poster. Animated images keep their playback state across focus
 changes without swapping sources or resetting playback.
+An optional media loop starts after the intro loads and its configured delay elapses.
+Keep explanatory results readable while any continuing decorative motion runs.
 Use the opaque `surface-overlay`, `rounded-promotion`, and `shadow-promotion`
 tokens. The promotion shadow retains the popover shadow in light mode. In dark mode,
 it uses `6px 0 18px rgb(0 0 0 / 0.32), 0 2px 6px rgb(0 0 0 / 0.18)`
@@ -2028,7 +2047,7 @@ The first visible panel appearance uses the Web Animations API: opacity 0 to 1,
 `scale(0.96)` to `scale(1)` from `left bottom`, `duration-medium` (180ms), and `ease-out-quart`.
 It plays once per opening, without replaying on focus, screen changes, or overlay restoration.
 Keyboard activation opens immediately. Reduced motion uses opacity only for `duration-quick` (100ms). Closing cancels the reveal immediately.
-The announcement eyebrow says Now available and uses `type-footnote` with `brand` ink.
+The optional announcement eyebrow uses `type-footnote` with `brand` ink.
 The body uses 16px horizontal padding.
 The footer uses 12px horizontal padding, 4px vertical padding, and a 48px minimum height.
 Both footer actions use `space-xs` (4px) between their label and icon.
@@ -2156,7 +2175,7 @@ editor with synthetic access and save outcomes.
 
 Keep the heading and 80px minimum footer pinned around one scroll region for
 Added and Suggested. Use type-title-3 for the Suggested heading. Use 39px horizontal
-body insets, an 8px heading gap, a 26px section gap, a bottom-only fade, and a stable
+body insets, an 8px heading gap, a 20px section gap, a bottom-only fade, and a stable
 scrollbar gutter. Rows have a 44px minimum height, 22px indentation per level, an
 8px trailing inset, a 20px folder glyph and a 12px identity gap. Reserve the
 privacy, workspace and removal columns as labels wrap. Center the disclosure
@@ -2171,6 +2190,21 @@ Mix 6% `onboarding-ink` into the face on fine-pointer hover and 12% on press.
 Disabled buttons use the common opacity and keep the resting fill. Reduced
 motion keeps the press fill and removes the scale. The header **Add folder**
 shares the same outline color. **Start syncing** uses the solid primary style.
+
+In onboarding, reserve the first folder position for a neutral **Add folder**
+card until the user adds a folder. Mention suggestions only when they appear
+below it. If the catalog settles with no suggestions, keep the card below any
+added folders and invite the user to add another project. Show **Suggested**
+only above real suggestions. When both lists have entries, put **Add folder**
+in the header. Keep the same outlined action in each position.
+
+The whole card is one button with one focus stop. Use a 72px minimum height,
+a 64px paper folder and subtle dots behind the action. At 490px or less,
+place the action below the copy. Keep the folder grounded as the papers
+rise on hover (`duration-medium`), press (`duration-quick`) and return
+(`duration-fast`). Use `ease-out-quart`. Fade in the first row after pointer
+selection without delaying focus. Reduced motion uses only opacity changes
+with `duration-reduced-motion`. Settings keeps its existing empty row.
 
 Nested **Review** and Settings Suggested **Add** use a 28px neutral fill on
 fine-pointer hover.
@@ -2199,7 +2233,23 @@ Organization badges explain repository ownership. Blocked folders retain a
 Resolve access action and removal control. Parent removal with explicit
 descendants offers Remove all or Keep all subfolders in one native dialog.
 
-The folder review dialog uses **Add this folder to sync?** and **Add folder**.
+Setup uses **Add this folder to sync?** and **Add folder**. In Settings, use
+**Choose where sessions from ‘{folder}’ sync**. Keep the parent visible and
+scroll only the expanded subfolders. Lock the Settings scroll position while
+the review is open. Reuse folder identities and workspace
+pickers without disclosure, removal controls, or saved labels. Use an 800px
+width for every review, including a single folder. Start at 264px tall and
+center short lists between the header and footer. Grow with the list and
+cap both dimensions to keep 24px clear on every side. In narrow windows, keep the name beside
+the workspace and move the path and counts below both. Keep the
+30-day upload disclosure and **Add and sync** visible. Use **Add folder**
+when uploads are paused.
+
+Confirm an inherited workspace override inline beneath its row. Keep the folder details,
+scrolling and footer Cancel available. Disable the pickers and final action until
+the user chooses Keep or Change workspace. Focus Keep and reveal the row. Escape
+dismisses the inline choice first. Wrap actions in narrow windows.
+
 The **Change where this folder syncs?** dialog shows **Folder** and **Sync to**
 in two rows.
 Use full names in content-width pills with `surface-secondary` fill and a folder
@@ -2208,9 +2258,10 @@ available width. Reveal the complete name on hover or focus and keep it visible
 as a keyboard-focused pill scrolls into view. Use the shared 20px gap above the
 actions. In short windows,
 scroll the details and keep **Cancel** and **Change workspace** visible.
-Show the setup opt-out for Personal and team destinations when a subfolder
+Show the opt-out during setup and Add folder review for Personal and team destinations when a subfolder
 switches away from its parent's workspace. Keep it below the details and align
-its checkbox with the first line of the label.
+its checkbox with the first line of the label. During review, remember the destination only
+until the review closes. Return focus to the picker after confirmation or cancellation.
 
 Pointer disclosure uses duration-medium and ease-out-quart for linked height,
 opacity and chevron transitions. Keyboard reveals and dialogs are immediate.

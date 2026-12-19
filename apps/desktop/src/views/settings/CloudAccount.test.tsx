@@ -74,6 +74,32 @@ it("focuses the sign-in action when upload settings need account setup", async (
   expect(screen.queryByRole("switch")).toBeNull()
 })
 
+it("targets GitHub recovery before Sign out without changing folder consent", async () => {
+  const { session, save, signOut } = fixture({
+    ...emptyCloudSnapshot,
+    authEnabled: true,
+    status: "reauth_required",
+  })
+  const container = document.createElement("div")
+  document.body.append(container)
+  render(<Account session={session} />, { container })
+  const signIn = await screen.findByRole("button", { name: "Sign in with GitHub" })
+  expect(screen.getByText("Sign in again to Antiburn")).toBeVisible()
+  expect(
+    screen.getByText("Session uploads are paused. Sign in with GitHub to reconnect."),
+  ).toBeVisible()
+  expect(screen.queryByText("Sign in to choose folders to sync.")).toBeNull()
+  container.querySelector<HTMLElement>(
+    '[data-settings-control="cloudUpload"]',
+  )!.scrollIntoView = vi.fn()
+  new SettingsTargetFocus().attach(container, "sessions", "cloudUpload", 1)()
+  expect(signIn).toHaveFocus()
+  expect(signOut).not.toHaveBeenCalled()
+  fireEvent.click(signIn)
+  expect(await screen.findByText("Signed in as Example")).toBeVisible()
+  expect(save).not.toHaveBeenCalled()
+})
+
 it("shows the signed-in avatar in Settings without moving focus from Sign out", async () => {
   const avatarUrl = "https://avatars.githubusercontent.com/u/42?v=4"
   const { session } = fixture({

@@ -54,6 +54,7 @@ fn upgraded_store_caps_sessions_and_preserves_provider_usage_retention() {
                  DROP TABLE opencode_legacy_database_key;
                  DROP INDEX opencode_v2_selection_native_id;
                  DROP TABLE excluded_session_group;
+                 ALTER TABLE analytics_identity DROP COLUMN user_id;
                  ALTER TABLE session DROP COLUMN project_root;
                  PRAGMA user_version = 97;
                  INSERT INTO setting (key, value) VALUES ('includeNonRepoFolders', 'false');",

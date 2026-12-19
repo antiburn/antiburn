@@ -4,6 +4,7 @@ import type {
   CloudFolderSyncStatus,
 } from "../../../src/lib/cloudFolderSync"
 import { AGENT_SLUGS, agentDisplayName } from "../../../src/lib/presentation/agents"
+import type { Interaction } from "../../../src/lib/ipc"
 import type {
   AllowanceUsageSummaryPayload,
   LiveUsageSummaryPayload,
@@ -23,6 +24,13 @@ import {
 declare global {
   interface Window {
     __ANTIBURN_ONBOARDING_CALLS__?: string[]
+    __ANTIBURN_PROMOTION_URLS__?: string[]
+    __ANTIBURN_PROMOTION_INTERACTIONS__?: Extract<
+      Interaction,
+      { kind: "promotionInteraction" }
+    >[]
+    __ANTIBURN_SIDEBAR_STEPS__?: string[]
+    __ANTIBURN_VISUAL_RESUME_AUTH__?: () => void
     __ANTIBURN_VISUAL_SETTINGS_CALLS__?: Array<{
       command: string
       args: Record<string, unknown> | undefined
@@ -31,7 +39,7 @@ declare global {
 }
 
 type FixtureState = "populated" | "empty" | "loading" | "error" | "long"
-type FixtureFault = "session-analysis" | "scale-save" | "peek-data"
+type FixtureFault = "session-analysis" | "scale-save" | "peek-data" | "promotion-open"
 
 const promotionHistoryKey = "antiburn.fixture.native-promotion-history"
 const retiredPromotionsKey = "antiburn.fixture.retired-promotions"
@@ -50,7 +58,10 @@ function fixtureFault(): FixtureFault | null {
   const override = window.__ANTIBURN_VISUAL_FAULT__
   const value =
     override === undefined ? new URLSearchParams(window.location.search).get("fault") : override
-  return value === "session-analysis" || value === "scale-save" || value === "peek-data"
+  return value === "session-analysis" ||
+    value === "scale-save" ||
+    value === "peek-data" ||
+    value === "promotion-open"
     ? value
     : null
 }
@@ -448,6 +459,9 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
     case "hud_island_available":
       return new URLSearchParams(window.location.search).get("hud") !== "floating"
     case "cloud_status":
+      if (new URLSearchParams(window.location.search).get("cloudSettings") === "reauth") {
+        return { ...emptyCloudSnapshot, authEnabled: true, status: "reauth_required" }
+      }
       if (new URLSearchParams(window.location.search).has("cloudRows")) {
         return {
           ...emptyCloudSnapshot,
@@ -612,10 +626,23 @@ function dataFor(command: string, args: Record<string, unknown> | undefined): un
       return new URLSearchParams(window.location.search).get("onboardingCloud") === "enabled"
         ? { ...emptyCloudSnapshot, authEnabled: true, status: "waiting" }
         : emptyCloudSnapshot
+    case "note_interaction": {
+      const interaction = args?.interaction as Interaction | undefined
+      if (interaction?.kind === "promotionInteraction") {
+        window.__ANTIBURN_PROMOTION_INTERACTIONS__ ??= []
+        window.__ANTIBURN_PROMOTION_INTERACTIONS__.push(interaction)
+      }
+      return null
+    }
     case "plugin:opener|open_url":
+      if (fault === "promotion-open") throw new Error("Fixture browser handoff failed")
+      if (typeof args?.url === "string") {
+        window.__ANTIBURN_PROMOTION_URLS__ ??= []
+        window.__ANTIBURN_PROMOTION_URLS__.push(args.url)
+      }
       return null
     case "cloud_cancel":
-      return { ...emptyCloudSnapshot, status: "cancelled" }
+      return { ...emptyCloudSnapshot, authEnabled: true, status: "cancelled" }
     case "get_local_tools_status":
       return {
         revision: 0,
@@ -1004,6 +1031,13 @@ export function isTauri(): boolean {
 }
 
 export async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  if (command === "note_interaction") {
+    const interaction = args?.interaction as { kind: string; step: string } | undefined
+    if (interaction?.kind === "sidebarReauth") {
+      window.__ANTIBURN_SIDEBAR_STEPS__ ??= []
+      window.__ANTIBURN_SIDEBAR_STEPS__.push(interaction.step)
+    }
+  }
   if (new URLSearchParams(window.location.search).get("surface") === "onboarding") {
     window.__ANTIBURN_ONBOARDING_CALLS__ ??= []
     window.__ANTIBURN_ONBOARDING_CALLS__.push(command)
@@ -1036,6 +1070,15 @@ export async function invoke<T>(command: string, args?: Record<string, unknown>)
       ...(args ?? {}),
       bodyPresent: document.querySelector('[data-testid="island-body"]') !== null,
     })
+  }
+  if (
+    (command === "cloud_begin" || command === "cloud_cancel") &&
+    new URLSearchParams(window.location.search).has("holdAuth")
+  ) {
+    await new Promise<void>((resolve) => {
+      window.__ANTIBURN_VISUAL_RESUME_AUTH__ = resolve
+    })
+    delete window.__ANTIBURN_VISUAL_RESUME_AUTH__
   }
   return dataFor(command, args) as T
 }

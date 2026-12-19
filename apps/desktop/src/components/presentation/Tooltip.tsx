@@ -19,6 +19,8 @@ export interface TooltipProps {
   /** The trigger. Must accept a ref and spread props (Radix uses `asChild`). */
   children: ReactNode
   side?: "top" | "right" | "bottom" | "left"
+  sideOffset?: number
+  contentClassName?: string
   /** Hover delay before opening, in milliseconds. */
   delayMs?: number
   /** Check whether the tooltip has information to reveal before it opens. */
@@ -90,6 +92,8 @@ function StandaloneTooltip({
   label,
   children,
   side,
+  sideOffset,
+  contentClassName,
   delayMs,
   interactive,
   showWhen,
@@ -98,7 +102,14 @@ function StandaloneTooltip({
 }: Required<
   Pick<
     TooltipProps,
-    "label" | "children" | "side" | "delayMs" | "interactive" | "keepOpenOnFocus"
+    | "label"
+    | "children"
+    | "side"
+    | "delayMs"
+    | "sideOffset"
+    | "contentClassName"
+    | "interactive"
+    | "keepOpenOnFocus"
   >
 > &
   Pick<TooltipProps, "showWhen" | "onEscapeKeyDown">) {
@@ -109,7 +120,7 @@ function StandaloneTooltip({
   const rootProps =
     interactive || showWhen || keepOpenOnFocus
       ? {
-          open,
+          open: open && label != null,
           onOpenChange: (next: boolean) =>
             setOpen((next || keyboardFocus.current) && (showWhen?.() ?? true)),
         }
@@ -148,10 +159,10 @@ function StandaloneTooltip({
         <TooltipPrimitive.Portal container={portalContainer ?? undefined}>
           <TooltipPrimitive.Content
             side={side}
-            sideOffset={4}
+            sideOffset={sideOffset}
             collisionPadding={8}
             collisionBoundary={portalContainer ?? undefined}
-            className="ui-tooltip max-w-[220px] whitespace-normal"
+            className={`ui-tooltip max-w-[220px] whitespace-normal ${contentClassName}`}
             onEscapeKeyDown={
               keepOpenOnFocus
                 ? (event) => {
@@ -180,6 +191,8 @@ export function Tooltip({
   label,
   children,
   side = "top",
+  sideOffset = 4,
+  contentClassName = "",
   delayMs = 600,
   interactive = false,
   showWhen,
@@ -187,7 +200,15 @@ export function Tooltip({
   keepOpenOnFocus = false,
 }: TooltipProps) {
   const owner = useContext(SharedTooltipOwnerContext)
-  if (owner && !interactive && !showWhen && !onEscapeKeyDown && !keepOpenOnFocus) {
+  if (
+    owner &&
+    sideOffset === 4 &&
+    !contentClassName &&
+    !interactive &&
+    !showWhen &&
+    !onEscapeKeyDown &&
+    !keepOpenOnFocus
+  ) {
     return (
       <SharedTooltip owner={owner} label={label} side={side} delayMs={delayMs}>
         {children}
@@ -199,6 +220,8 @@ export function Tooltip({
     <StandaloneTooltip
       label={label}
       side={side}
+      sideOffset={sideOffset}
+      contentClassName={contentClassName}
       delayMs={delayMs}
       interactive={interactive}
       showWhen={showWhen}

@@ -76,6 +76,26 @@ test("absent, pending, failed or canceled main validation cannot block app build
   );
 });
 
+test("the caller passes only the secrets the reusable build reads", () => {
+  const names = new Set(
+    Array.from(
+      JSON.stringify(matrix.steps).matchAll(/\bsecrets\.([A-Z0-9_]+)/g),
+      (match) => match[1],
+    ),
+  );
+  assert.ok(names.has("TAURI_SIGNING_PRIVATE_KEY"));
+  assert.deepEqual(
+    new Set(Object.keys(packaging.on.workflow_call.secrets)),
+    names,
+  );
+  assert.deepEqual(
+    workflow.jobs.build.secrets,
+    Object.fromEntries(
+      Array.from(names, (name) => [name, `\${{ secrets.${name} }}`]),
+    ),
+  );
+});
+
 test("release failures block assembly and drafts", () => {
   const { assemble, draft } = workflow.jobs;
   assert.deepEqual(
@@ -258,6 +278,11 @@ test("manual builds reject branch and tag refs other than main", () => {
 });
 
 test("tag builds retain the engine source release gate", () => {
+  const checkout = engine.jobs.verify.steps.find(({ uses }) =>
+    uses?.startsWith("actions/checkout@"),
+  );
+  assert.equal(checkout.with.ref, "${{ github.sha }}");
+  assert.equal(checkout.with["fetch-depth"], 0);
   const gate = workflow.jobs.verify.steps.find(
     (step) => step.run === "node scripts/verify-app-engine-release.mjs",
   );

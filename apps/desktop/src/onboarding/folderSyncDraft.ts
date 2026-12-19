@@ -259,6 +259,19 @@ export function getFolderSyncWorkspace(
 ): ReadyFolder | null {
   return effective(indexFolders(inputs), draft, folderId)
 }
+/** Find the nearest reviewed destination above a newly discovered folder. */
+export function inheritedFolderWorkspace(
+  inputs: FolderSyncInputs,
+  draft: FolderSyncDraft,
+  folderId: FolderId,
+) {
+  const index = indexFolders(inputs)
+  for (const id of ancestry(index, folderId).slice(0, -1).reverse()) {
+    if (draft.excludedIds.includes(id)) break
+    const parent = effective(index, draft, id)
+    if (parent) return parent.workspaceId
+  }
+}
 /** Roots expand by default; nested branches collapse by default. */
 function isFolderExpanded(draft: FolderSyncDraft, folderId: FolderId): boolean {
   return draft.expansion[folderId] ?? draft.roots.some((root) => root.folderId === folderId)
@@ -309,6 +322,7 @@ function hasReviewedCheckout(
 export function getFolderSyncRows(
   inputs: FolderSyncInputs,
   draft: FolderSyncDraft,
+  { showBlockedChildren = false } = {},
 ): readonly FolderSyncRow[] {
   const index = indexFolders(inputs)
   const eligible = eligibleWorkspaceIds(inputs.workspaces)
@@ -318,16 +332,17 @@ export function getFolderSyncRows(
     assignment: ReadyFolder["assignment"],
   ): FolderSyncRow {
     const blockedBy = blockingFolder(index, draft, ancestry(index, folder.id))
-    const children = blockedBy
-      ? []
-      : includedChildren(index, draft, folder.id).map((child) => {
-          const explicit = draft.assignments[child.id]
-          return build(
-            child,
-            explicit ?? workspaceId,
-            explicit === undefined ? "inherited" : "explicit",
-          )
-        })
+    const children =
+      blockedBy && !showBlockedChildren
+        ? []
+        : includedChildren(index, draft, folder.id).map((child) => {
+            const explicit = draft.assignments[child.id]
+            return build(
+              child,
+              explicit ?? workspaceId,
+              explicit === undefined ? "inherited" : "explicit",
+            )
+          })
     return {
       folder,
       workspaceId,
@@ -528,6 +543,14 @@ function reviewBranch(
   }
   visit(folderId)
   return { ...draft, reviewedIds: [...reviewed] }
+}
+/** Expand a pending review only after an explicit access check returns the branch. */
+export function reviewAccessibleBranch(
+  inputs: FolderSyncInputs,
+  draft: FolderSyncDraft,
+  id: FolderId,
+) {
+  return reviewBranch(indexFolders(inputs), draft, id)
 }
 /** Add a root, restore its exclusion, or reveal its existing row. Confirm overlaps separately. */
 export function addFolderToDraft(

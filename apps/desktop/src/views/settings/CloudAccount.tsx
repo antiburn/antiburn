@@ -2,6 +2,7 @@ import { ArrowUpRight } from "lucide-react"
 import { useRef, useState } from "react"
 import { CloudAccountAvatar } from "../../components/CloudAccountAvatar"
 import { PushButton } from "../../components/ui/PushButton"
+import { cn } from "../../lib/cn"
 import { cloudFolderSyncBinding } from "../../lib/cloudFolderSync"
 import { CloudAccountCheckButton } from "../../onboarding/CloudAccountCheckButton"
 import {
@@ -151,6 +152,12 @@ export function CloudAccount({
   const signedIn = cloud.status === "signed_in"
   const offline = cloud.status === "offline"
   const checkingAccount = accountLoading && !cloud.identity && !waitingForBrowser && !offline
+  const reauth =
+    cloud.authEnabled &&
+    cloud.status === "reauth_required" &&
+    !accessUpdateWaiting &&
+    !readFailed &&
+    !checkingAccount
   const accountHeadline = useRef<HTMLParagraphElement>(null)
   const needsSignOut =
     !!cloud.identity ||
@@ -159,11 +166,13 @@ export function CloudAccount({
   const accountMessage = readFailed
     ? "Could not check sign-in."
     : (value.error ??
-      (waitingForBrowser
-        ? cloudStatusMessage("waiting")
-        : !["idle", "signed_in", "signed_out"].includes(cloud.status)
-          ? cloudStatusMessage(cloud.status, cloud.reconnecting)
-          : null))
+      (reauth
+        ? "Session uploads are paused. Sign in with GitHub to reconnect."
+        : waitingForBrowser
+          ? cloudStatusMessage("waiting")
+          : !["idle", "signed_in", "signed_out"].includes(cloud.status)
+            ? cloudStatusMessage(cloud.status, cloud.reconnecting)
+            : null))
 
   if (!value.loaded)
     return (
@@ -173,6 +182,15 @@ export function CloudAccount({
         <span className="h-4 w-32 rounded-control bg-surface-secondary" aria-hidden />
       </div>
     )
+
+  const showSignIn =
+    !checkingAccount &&
+    cloud.authEnabled &&
+    !readFailed &&
+    !offline &&
+    !cloud.identity &&
+    !accessUpdateWaiting &&
+    !checkingSignIn
 
   const renderAccount = (workspaces?: FolderSyncSettingsAccount) => (
     <>
@@ -189,15 +207,17 @@ export function CloudAccount({
           >
             {checkingAccount
               ? "Checking sign-in…"
-              : offline
-                ? cloudOfflineTitle(cloud.reconnecting)
-                : cloud.identity
-                  ? `Signed in as ${cloud.identity.login}`
-                  : readFailed
-                    ? "Antiburn account"
-                    : cloud.authEnabled
-                      ? "Not signed in"
-                      : "Sign-in is unavailable"}
+              : reauth
+                ? "Sign in again to Antiburn"
+                : offline
+                  ? cloudOfflineTitle(cloud.reconnecting)
+                  : cloud.identity
+                    ? `Signed in as ${cloud.identity.login}`
+                    : readFailed
+                      ? "Antiburn account"
+                      : cloud.authEnabled
+                        ? "Not signed in"
+                        : "Sign-in is unavailable"}
           </p>
           {workspaces?.workspaceCount != null && (
             <p className="type-footnote text-label-secondary" aria-live="polite">
@@ -236,24 +256,21 @@ export function CloudAccount({
             Learn more <ArrowUpRight size={13} aria-hidden />
           </button>
         )}
-        {!checkingAccount &&
-          cloud.authEnabled &&
-          !readFailed &&
-          !offline &&
-          !cloud.identity &&
-          !accessUpdateWaiting &&
-          !checkingSignIn && (
-            <button
-              className="ui-push-button shrink-0 aria-disabled:opacity-50"
-              aria-disabled={accountBusy || undefined}
-              onClick={() => {
-                if (accountBusy) return
-                void (waitingForBrowser ? session.cancel() : session.begin())
-              }}
-            >
-              {waitingForBrowser ? "Cancel sign-in" : cloudGithubSignInLabel}
-            </button>
-          )}
+        {showSignIn && (
+          <button
+            className={cn(
+              "ui-push-button shrink-0 aria-disabled:opacity-50",
+              reauth && "border-transparent bg-accent-fill text-white hover:bg-accent-hover",
+            )}
+            aria-disabled={accountBusy || undefined}
+            onClick={() => {
+              if (accountBusy) return
+              void (waitingForBrowser ? session.cancel() : session.begin())
+            }}
+          >
+            {waitingForBrowser ? "Cancel sign-in" : cloudGithubSignInLabel}
+          </button>
+        )}
         {needsSignOut && (
           <CloudAccountActions
             key={JSON.stringify(binding)}
@@ -294,13 +311,13 @@ export function CloudAccount({
                   : binding
                     ? "Folder sync setup is unavailable."
                     : "Could not verify your workspaces."
-                : offline
-                  ? cloud.reconnecting
-                    ? "Folder settings will return when Antiburn reconnects."
-                    : "Folder sync is unavailable."
-                  : cloud.authEnabled
-                    ? "Sign in to choose folders to sync."
-                    : "Uploads are unavailable on this device."
+                : offline && cloud.reconnecting
+                  ? "Folder settings will return when Antiburn reconnects."
+                  : offline || reauth
+                    ? "Folder sync is unavailable."
+                    : cloud.authEnabled
+                      ? "Sign in to choose folders to sync."
+                      : "Uploads are unavailable on this device."
             }
           >
             {signedIn && !readFailed && (

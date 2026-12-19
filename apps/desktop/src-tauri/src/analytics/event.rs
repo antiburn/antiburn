@@ -157,6 +157,15 @@ pub enum EventName {
     UsageLimitsInteraction,
     /// The reader saved a different application interface size preset.
     InterfaceScaleChanged,
+    /// The main window shows the required sign-in button.
+    #[cfg(feature = "analytics")]
+    ReauthPromptViewed,
+    /// The sidebar accepts a sign-in action or requests recovery.
+    #[cfg(feature = "analytics")]
+    ReauthActionTaken,
+    /// A sign-in attempt from the sidebar ends.
+    #[cfg(feature = "analytics")]
+    ReauthOutcome,
     /// A fixed onboarding screen became visible.
     #[cfg(feature = "analytics")]
     OnboardingScreenViewed,
@@ -247,6 +256,9 @@ pub const EVERY_EVENT: &[EventName] = &[
     EventName::PromotionInteraction,
     EventName::UsageLimitsInteraction,
     EventName::InterfaceScaleChanged,
+    EventName::ReauthPromptViewed,
+    EventName::ReauthActionTaken,
+    EventName::ReauthOutcome,
     EventName::OnboardingScreenViewed,
     EventName::OnboardingActionTaken,
     EventName::OnboardingCloudOutcome,
@@ -311,6 +323,9 @@ impl EventName {
             EventName::PromotionInteraction => "antiburn.promotion_interaction",
             EventName::UsageLimitsInteraction => "antiburn.usage_limits_interaction",
             EventName::InterfaceScaleChanged => "antiburn.interface_scale_changed",
+            EventName::ReauthPromptViewed => "antiburn.reauth_prompt_viewed",
+            EventName::ReauthActionTaken => "antiburn.reauth_action_taken",
+            EventName::ReauthOutcome => "antiburn.reauth_outcome",
             EventName::OnboardingScreenViewed => "antiburn.onboarding_screen_viewed",
             EventName::OnboardingActionTaken => "antiburn.onboarding_action_taken",
             EventName::OnboardingCloudOutcome => "antiburn.onboarding_cloud_outcome",
@@ -360,6 +375,7 @@ impl EventName {
             | EventName::FirstRunAction
             | EventName::CheckEnablementSaved
             | EventName::StepSettingsViewed => true,
+            EventName::ReauthActionTaken => matches!(facts.detail, Some("sign_in" | "cancel")),
             EventName::PromotionInteraction => matches!(
                 facts.label,
                 Some(
@@ -408,6 +424,8 @@ impl EventName {
             | EventName::ProviderIncidentsObserved
             | EventName::ProviderIncidentsIngested
             | EventName::QuotaWindowClosed
+            | EventName::ReauthPromptViewed
+            | EventName::ReauthOutcome
             | EventName::OnboardingScreenViewed
             | EventName::OnboardingCloudOutcome
             | EventName::OnboardingCompleted
@@ -419,7 +437,7 @@ impl EventName {
 /// One event, in the collector's wire envelope.
 ///
 /// The shape matches the collector's documented `POST /v1/track` contract.
-/// antiburn does not send `identify`, `userId`, or `orgId` values.
+/// Only native Cloud authentication can supply a user ID. Never accept it from UI facts.
 ///
 /// `sentAt` is absent here on purpose. It is stamped at delivery, not at
 /// capture, so the server can correct for clock skew against
@@ -440,6 +458,9 @@ pub struct Event {
     /// installation across restarts and upgrades. Opt-out removes the local
     /// identifier; re-enable creates a fresh identifier.
     pub anonymous_id: String,
+    /// Snapshot the verified account at capture so retries cannot change owners.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
     /// The run identifier the contract requires on every track call.
     ///
     /// Required by the collector, not optional: a payload without it is
@@ -905,6 +926,9 @@ pub enum Interaction {
         action: OnboardingAction,
     },
     OnboardingCloudUnavailable {},
+    SidebarReauth {
+        step: SidebarReauthStep,
+    },
     /// The first-run Overview reached a fixed funnel step.
     FirstRunStepReached {
         step: FirstRunStep,
@@ -1093,6 +1117,7 @@ impl ModelCheckLifecycle {
 #[serde(rename_all = "snake_case")]
 pub enum PromotionCampaign {
     ClaudeMod,
+    AntiburnCloud,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -1418,6 +1443,19 @@ pub enum OnboardingAction {
     CancelSync,
     Done,
     SignOut,
+}
+
+/// Only the main window reports these steps. The shell supplies the source label.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarReauthStep {
+    PromptViewed,
+    SignIn,
+    Cancel,
+    OpenRecovery,
+    Success,
+    Cancelled,
+    Failure,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -1792,6 +1830,27 @@ impl Interaction {
                     ..Facts::default()
                 },
             ),
+            Interaction::SidebarReauth { step } => {
+                let (event, detail) = match step {
+                    SidebarReauthStep::PromptViewed => (EventName::ReauthPromptViewed, None),
+                    SidebarReauthStep::SignIn => (EventName::ReauthActionTaken, Some("sign_in")),
+                    SidebarReauthStep::Cancel => (EventName::ReauthActionTaken, Some("cancel")),
+                    SidebarReauthStep::OpenRecovery => {
+                        (EventName::ReauthActionTaken, Some("open_recovery"))
+                    }
+                    SidebarReauthStep::Success => (EventName::ReauthOutcome, Some("success")),
+                    SidebarReauthStep::Cancelled => (EventName::ReauthOutcome, Some("cancelled")),
+                    SidebarReauthStep::Failure => (EventName::ReauthOutcome, Some("failure")),
+                };
+                (
+                    event,
+                    Facts {
+                        label: Some("sidebar"),
+                        detail,
+                        ..Facts::default()
+                    },
+                )
+            }
             Interaction::OnboardingCloudUnavailable {} => (
                 EventName::OnboardingCloudOutcome,
                 Facts {
@@ -2019,7 +2078,10 @@ wire_values!(FirstRunActionKind, {
 });
 
 #[cfg(feature = "analytics")]
-wire_values!(PromotionCampaign, { PromotionCampaign::ClaudeMod => "claude_mod" });
+wire_values!(PromotionCampaign, {
+    PromotionCampaign::ClaudeMod => "claude_mod",
+    PromotionCampaign::AntiburnCloud => "antiburn_cloud",
+});
 #[cfg(feature = "analytics")]
 wire_values!(PromotionAction, {
     PromotionAction::AnnouncementViewed => "announcement_viewed",

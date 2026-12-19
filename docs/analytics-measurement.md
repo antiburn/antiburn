@@ -153,36 +153,49 @@ when the wire field count stays unchanged.
 
 <a id="claude-mod-promotion-implemented"></a>
 
-### Claude Mod promotion
+### Desktop promotions
 
-The product question is whether the Claude Mod announcement earns deliberate
-interest and where readers stop in its short setup path. The single
-`antiburn.promotion_interaction` event uses `label` for one of
-`announcement_viewed`, `setup_viewed`, `primary_activated`,
-`learn_more_activated`, `command_copied`, `dismissed`, or `launcher_dismissed`. Its `origin` is
-`automatic` when the panel was opened by the post-onboarding announcement gate,
-and `user` when opened from the Claude Code Mod sidebar launcher. The origin is carried through the
-panel opening, including later clicks.
+Can local-only users discover Teams and open signup? Use
+`antiburn.promotion_interaction` with `detail=antiburn_cloud` from the first
+release that ships this campaign. Split results by `origin`. An automatic
+announcement uses `automatic`, and a sidebar opening uses `user`. The panel
+keeps that origin for the opening, including asynchronous actions.
 
-The `launcher_dismissed` label records an explicit sidebar dismissal once per
-promotion ID in the local profile, after the local store commits the
-retirement. Its origin is `user`. Count it separately from panel dismissal.
+| Teams label            | Count when                                             |
+| ---------------------- | ------------------------------------------------------ |
+| `announcement_viewed`  | The announcement becomes visible.                      |
+| `learn_more_activated` | The browser opener succeeds for **How it works**.      |
+| `primary_activated`    | The browser opener succeeds for **Start for free**.    |
+| `dismissed`            | The reader explicitly closes the panel.                |
+| `launcher_dismissed`   | The profile saves a new dismissal of the sidebar card. |
 
-Emit screen views only after the screen is visible, at most once for each
-screen per panel opening. Emit each action label at most once per opening.
-Count the primary action and Learn more only after their destination action
-succeeds; count a command only after clipboard write succeeds; count dismissal
-only for an explicit close. Back navigation is not a dismissal. Do not emit for
-the development-only dummy promotion. This event
-measures exposure and setup intent, not successful installation or use of the
-Claude Mod. It carries no promotion identifier, revision, YAML text, asset
-path, URL, command, or other content. Maximum volume is two screen views and
-four action events per opening; repeated openings are separate exposures.
+For each campaign, release window, and origin, use distinct reporting
+installations with `announcement_viewed` as the denominator. Among those
+installations, measure the share that subsequently opened each link or closed
+the panel. These actions can overlap. **How it works** is optional. Report
+`launcher_dismissed` separately because it can happen without a panel view.
+It always has `user` origin and counts once per saved promotion ID per profile.
+There is no sidebar impression event.
 
-Use distinct reporting installations that viewed the announcement as the
-denominator for setup-screen reach, action rates, and explicit dismissal.
-Compare automatic and user-opened origins separately. A copied install command
-is intent only; no installation outcome is observable in this event contract.
+The shared renderer counts each visible screen and each successful action
+label at most once per opening. A new opening is a new exposure. Teams can
+emit one view and three actions per opening. Failed opens, hidden panels,
+back navigation, and development-only promotions produce no corresponding
+success, view, or dismissal. The existing analytics setting applies. The event
+omits promotion IDs, revisions, YAML content, URLs, commands, and asset paths.
+
+**Start for free** opens signup with `case=teams` and fixed tags
+`utm_source=desktop`, `utm_medium=in_app`, `utm_campaign=antiburn_cloud`, and
+`utm_content=start_for_free`. The link carries no Desktop identifier. A
+successful handoff cannot establish page load or registration. Measure
+completed signups separately on the website if it retains these tags through
+registration. Compare aggregate campaign results without joining identities.
+
+For Claude Mod (`detail=claude_mod`), use the same denominator to assess
+interest and setup reach. Its additional labels are `setup_viewed` for a
+visible setup screen and `command_copied` after a successful clipboard write.
+This allows up to two views and four actions per opening. A copy indicates
+intent only. Installation and use are outside the event contract.
 
 ### Visible use and value
 
@@ -504,6 +517,24 @@ states `sign_in_required` and `not_signed_in`. Owner: the live-usage
 maintainer. Review this diagnostic by 2027-01-31.
 
 ## Event review contract
+
+### Sidebar GitHub sign-in
+
+Can readers find the sign-in button and restore access? Use the
+[sidebar events](analytics.md#sidebar-github-sign-in) with `label=sidebar`.
+For discovery, divide distinct reporting installations that choose `sign_in`
+by those that saw a prompt. For recovery, divide installations reporting
+`success` by those that chose `sign_in`. Use the same reporting period,
+platform and supporting versions for each cohort. Compare failures,
+cancellations and recovery requests separately. A request to open Settings
+is automatic and does not establish that the reader used Settings.
+
+Count one impression per visible requirement in the main window. A retry
+can add another attempt without a new impression. Deduplicate deliveries by
+`messageId` and use capture time. No attempt identifier links these events.
+Window disposal, interrupted sign-in, opt-out and delivery loss can leave
+an attempt without an outcome. Do not combine these counts with general
+Cloud status changes or treat them as evidence that uploads resumed.
 
 ### Desktop onboarding
 
@@ -1156,7 +1187,8 @@ do not establish that a session link was followed.
 
 ## Promotion campaign registration
 
-A promotion opts in with `analytics: { campaign: claude_mod }` in its YAML.
+A promotion opts in with `analytics: { campaign: antiburn_cloud }` in its YAML.
+The registered values are `antiburn_cloud` for Teams and `claude_mod` for Claude Mod.
 Omitting this block disables promotion events. The schema and Rust boundary
 both reject unregistered campaigns. `detail` carries the fixed campaign value;
 `label` and `origin` retain the closed action and opening-source contracts

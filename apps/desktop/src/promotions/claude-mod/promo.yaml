@@ -1,6 +1,7 @@
 schema_version: 1
 id: claude-mod
 revision: 1
+development_only: true
 analytics:
   campaign: claude_mod
 title: antiburn Claude Mod

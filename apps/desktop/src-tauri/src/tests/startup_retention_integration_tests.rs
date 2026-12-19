@@ -212,6 +212,7 @@ async fn startup_expires_legacy_forever_sessions_and_leaves_transcripts_on_disk(
              DROP TABLE opencode_legacy_database_key;
              DROP INDEX opencode_v2_selection_native_id;
              DROP TABLE excluded_session_group;
+             ALTER TABLE analytics_identity DROP COLUMN user_id;
              ALTER TABLE session DROP COLUMN project_root;
              PRAGMA user_version = 97;",
         )

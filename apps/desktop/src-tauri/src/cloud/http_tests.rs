@@ -745,3 +745,182 @@ fn cloud_http_rejects_unusable_proof_and_old_or_malformed_session_shapes() {
         worker.join().unwrap();
     }
 }
+
+#[test]
+fn refresh_diagnostics_classify_http_and_body_failures_without_sensitive_data() {
+    use super::auth::ExchangeCause;
+    let mut invalid_proof = token_json();
+    invalid_proof["refresh_token"] = "".into();
+    for (status, body, cause, failure) in [
+        (
+            401,
+            "private server details".into(),
+            ExchangeCause::HttpStatus,
+            Failure::Rejected,
+        ),
+        (
+            503,
+            "private server details".into(),
+            ExchangeCause::HttpStatus,
+            Failure::Temporary {
+                status: 503,
+                retry_after: None,
+            },
+        ),
+        (
+            200,
+            "secret invalid json".into(),
+            ExchangeCause::ResponseDecode,
+            Failure::InvalidResponse,
+        ),
+        (
+            200,
+            "x".repeat(65_537),
+            ExchangeCause::ResponseTooLarge,
+            Failure::InvalidResponse,
+        ),
+        (
+            200,
+            invalid_proof.to_string(),
+            ExchangeCause::InvalidRefreshProof,
+            Failure::InvalidResponse,
+        ),
+    ] {
+        let (config, worker) = server(status, &body);
+        let mut diagnostic = None;
+        let result = HttpTransport.exchange_diagnosed(
+            &config,
+            &TokenRequest::RefreshToken {
+                refresh_token: "synthetic-private-refresh",
+            },
+            &mut diagnostic,
+        );
+        assert_eq!(result.err(), Some(failure));
+        let diagnostic = diagnostic.unwrap();
+        assert_eq!(diagnostic.cause, cause);
+        assert_eq!(diagnostic.status, Some(status));
+        let rendered = format!("{diagnostic:?}");
+        for sensitive in [
+            "private",
+            "secret",
+            "127.0.0.1",
+            "synthetic-private-refresh",
+        ] {
+            assert!(!rendered.contains(sensitive));
+        }
+        assert!(!cause.label().is_empty());
+        worker.join().unwrap().native_only();
+    }
+}
+
+#[test]
+fn refresh_diagnostics_keep_connect_failures_safe_to_retry() {
+    use super::auth::ExchangeCause;
+    let (config, listener) = server_listener();
+    drop(listener);
+    let mut diagnostic = None;
+    assert_eq!(
+        HttpTransport
+            .exchange_diagnosed(
+                &config,
+                &TokenRequest::RefreshToken {
+                    refresh_token: "synthetic-private-refresh",
+                },
+                &mut diagnostic
+            )
+            .err(),
+        Some(Failure::OfflineBeforeSend)
+    );
+    assert_eq!(diagnostic.unwrap().cause, ExchangeCause::Connect);
+    assert_eq!(diagnostic.unwrap().status, None);
+}
+
+#[test]
+fn refresh_diagnostics_keep_lost_responses_uncertain() {
+    use super::auth::ExchangeCause;
+    let (config, worker) = server_with_reply(None);
+    let mut diagnostic = None;
+    assert_eq!(
+        HttpTransport
+            .exchange_diagnosed(
+                &config,
+                &TokenRequest::RefreshToken {
+                    refresh_token: "synthetic-private-refresh",
+                },
+                &mut diagnostic
+            )
+            .err(),
+        Some(Failure::Offline)
+    );
+    assert_eq!(diagnostic.unwrap().cause, ExchangeCause::Transport);
+    assert_eq!(diagnostic.unwrap().status, None);
+    worker.join().unwrap().native_only();
+}
+
+#[test]
+fn refresh_diagnostics_distinguish_response_reads_from_dispatch() {
+    use super::auth::ExchangeCause;
+    use std::io::BufRead;
+    let (config, listener) = server_listener();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = std::io::BufReader::new(&mut stream);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse::<usize>().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{")
+            .unwrap();
+    });
+    let mut diagnostic = None;
+    assert_eq!(
+        HttpTransport
+            .exchange_diagnosed(
+                &config,
+                &TokenRequest::RefreshToken {
+                    refresh_token: "synthetic-private-refresh",
+                },
+                &mut diagnostic
+            )
+            .err(),
+        Some(Failure::Offline)
+    );
+    assert_eq!(diagnostic.unwrap().cause, ExchangeCause::ResponseRead);
+    assert_eq!(diagnostic.unwrap().status, Some(200));
+    worker.join().unwrap();
+}
+
+#[test]
+fn refresh_diagnostics_classify_client_setup_without_sending_proof() {
+    use super::auth::ExchangeCause;
+    let mut config = Config::parse("https://api.example", "https://api.example").unwrap();
+    config.token = url::Url::parse("http://invalid.example/token").unwrap();
+    let mut diagnostic = None;
+    assert_eq!(
+        HttpTransport
+            .exchange_diagnosed(
+                &config,
+                &TokenRequest::RefreshToken {
+                    refresh_token: "synthetic-private-refresh",
+                },
+                &mut diagnostic
+            )
+            .err(),
+        Some(Failure::Unavailable)
+    );
+    assert_eq!(diagnostic.unwrap().cause, ExchangeCause::ClientSetup);
+    assert_eq!(diagnostic.unwrap().status, None);
+}

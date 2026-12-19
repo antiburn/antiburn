@@ -359,6 +359,14 @@ Only the credential for the committed active generation can restore access.
 If Desktop stops after saving the first credential but before committing active
 state, restart closes that pending generation and cleans up its proof.
 
+When the account requires sign-in again, the main window shows **Sign in**
+beside **Settings**. Select **Sign in** to start GitHub approval in your browser.
+Select **Cancel sign-in** to stop waiting. After approval, the sidebar briefly
+shows **Signed in**. If sign-in fails, Desktop opens
+**Settings > Sessions** for recovery. Temporary reconnects do not show this button.
+Desktop logs can identify the failed refresh step, the type of failure,
+the HTTP status when available, and elapsed milliseconds.
+
 Before sending a refresh, Desktop saves a reauthentication state. A lost reply
 cannot cause a second exchange with the same proof. A connection failure known
 to occur before dispatch permits retry. An HTTP error such as `429` or `503`
@@ -419,8 +427,18 @@ team destination. A confirmed edit remembers the destination workspace ID with
 the in-memory draft. A change that also moves subfolders using the current
 folder's workspace still requires confirmation. The preference survives Back
 and return to the same draft and ends when that draft closes or setup completes.
-In Settings, confirm each addition,
-workspace change, removal, or renewed approval in its dialog. The editor stays
+In Settings, review each addition before **Add and sync**. The dialog lists
+identified subfolders and keeps existing workspace choices. Changing the parent
+updates only folders following it. Switching a subfolder away from its parent
+shows an inline choice. **Keep** or Escape dismisses it. **Change workspace**
+edits only the review. The final action stays disabled until the choice is resolved.
+**Don’t ask again for this workspace** skips later prompts for that destination
+within this review unless the change also moves inherited subfolders. Canceling
+the prompt keeps the previous choice. Closing the review clears the preference.
+Cancel discards the draft. Final confirmation saves
+the selection and approvals together. Previously approved sessions can continue
+syncing during review. With uploads paused, **Add folder** keeps them paused.
+Confirm a workspace change, removal, or renewed approval in its own dialog. The editor stays
 open after a save. If saved choices changed in another window, use **Reload
 saved folders** before trying again.
 

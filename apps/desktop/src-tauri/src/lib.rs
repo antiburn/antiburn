@@ -429,6 +429,8 @@ fn prepare_desktop(app: &tauri::AppHandle, store: Store) {
         scan::unix_now(),
     ));
     app.manage(store);
+    #[cfg(feature = "cloud")]
+    cloud::prepare(app, app.state::<Store>().state_dir());
     analytics::install(app);
     analytics::record(
         app,

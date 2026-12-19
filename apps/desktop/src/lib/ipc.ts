@@ -22,6 +22,7 @@ import {
   type InterfaceScaleChange,
   type InterfaceScaleSource,
 } from "./interfaceScale"
+import type { PromotionCampaign } from "../promotions/types"
 import type { OnboardingInteraction } from "./onboardingAnalytics"
 import type { SettingsPane } from "./settingsPanes"
 import type { FolderAccessOutcome, FolderPermissions, ProbeRecord } from "./types/repository"
@@ -407,6 +408,17 @@ export async function openPrivacyPolicy(): Promise<void> {
 export type Interaction =
   | { kind: "navigationHistoryMoved"; direction: "back" | "forward" }
   | { kind: "appSearchOpened" }
+  | {
+      kind: "sidebarReauth"
+      step:
+        | "prompt_viewed"
+        | "sign_in"
+        | "cancel"
+        | "open_recovery"
+        | "success"
+        | "cancelled"
+        | "failure"
+    }
   | { kind: "appSearchResultOpened"; category: "view" | "setting" | "check" }
   | { kind: "projectFolderAction"; action: "open" | "copy"; outcome: "succeeded" | "failed" }
   | {
@@ -416,7 +428,7 @@ export type Interaction =
     }
   | {
       kind: "promotionInteraction"
-      campaign: "claude_mod"
+      campaign: PromotionCampaign
       action:
         | "announcement_viewed"
         | "setup_viewed"

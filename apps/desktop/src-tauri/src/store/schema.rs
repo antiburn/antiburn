@@ -123,6 +123,7 @@ pub const MIGRATIONS: &[&str] = &[
     V105,
     V106,
     include_str!("selected_source_alias.sql"),
+    "ALTER TABLE analytics_identity ADD COLUMN user_id TEXT;",
 ];
 
 /// Older rows without a checkout need one scan with the current grouping rules.
