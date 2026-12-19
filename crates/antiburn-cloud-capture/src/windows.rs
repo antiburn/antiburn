@@ -815,7 +815,9 @@ impl PrivateDirectory {
             self.profile_acl,
             SHARE_ALL,
         )?;
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let disposition = FILE_DISPOSITION_INFO {
+            DeleteFile: u8::from(true),
+        };
         // SAFETY: file owns the handle. The operation uses the checked object,
         // and the buffer matches FileDispositionInfo.
         if unsafe {

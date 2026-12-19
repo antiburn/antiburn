@@ -154,10 +154,10 @@ pub(crate) async fn session_activity_stream(
     let zone = jiff::tz::TimeZone::system();
     let range_start = jiff::Timestamp::from_second(now)
         .map_err(fail)?
-        .to_zoned(zone.clone())
+        .to_zoned_datetime(zone.clone())
         .date()
         .checked_sub(jiff::Span::new().days(i64::from(stream.window_days - 1)))
-        .and_then(|date| date.to_zoned(zone))
+        .and_then(|date| date.to_zoned_datetime(zone))
         .map_err(fail)?
         .timestamp()
         .as_second();

@@ -351,7 +351,9 @@ fn queue_sidecar_open_retries_pending_deletion() {
         SHARE_ALL,
     )
     .unwrap();
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFO {
+        DeleteFile: u8::from(true),
+    };
     // SAFETY: the sidecar handle and disposition buffer stay live for the call.
     assert_ne!(
         unsafe {
