@@ -753,6 +753,45 @@ describe("SettingsView", () => {
     expect(screen.getByText("Local · 30 days")).toBeVisible()
   })
 
+  it("keeps Cloud retention while reconnecting or bound offline, but not after access expires", async () => {
+    const offline = {
+      authEnabled: true,
+      status: "offline",
+      identity: null,
+      draft: { screen: "handoff" },
+    }
+    mockCommands({ app_info: { ...INFO, cloudEnabled: true }, cloud_status: offline })
+    render(<SettingsView />)
+    fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
+    await screen.findByRole("switch", { name: "Share product analytics" })
+    await waitFor(() => expect(screen.queryByText("Checking sign-in…")).not.toBeInTheDocument())
+    expect(screen.queryByText("Cloud · Unlimited")).not.toBeInTheDocument()
+    emit("cloud:changed", { ...offline, reconnecting: true })
+    expect(screen.getByText("Cloud · Unlimited")).toBeVisible()
+    emit("cloud:changed", { ...offline, analyticsRequired: true })
+    expect(screen.getByText("Cloud · Unlimited")).toBeVisible()
+    expect(screen.getByText(/Antiburn Cloud stores unlimited synced sessions/)).toBeVisible()
+    emit("cloud:changed", { ...offline, status: "reauth_required", analyticsRequired: false })
+    expect(screen.queryByText("Cloud · Unlimited")).not.toBeInTheDocument()
+    expect(screen.getByText("Local · 30 days")).toBeVisible()
+  })
+
+  it.each([
+    ["privacy", "open_privacy_guide"],
+    ["analytics", "open_analytics_documentation"],
+  ])("clears the %s guide error when the user retries", async (guide, command) => {
+    mockCommands({ [command]: new Error("Browser unavailable") })
+    render(<SettingsView />)
+    fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
+    const link = await screen.findByRole("button", { name: `Learn more about ${guide}` })
+    fireEvent.click(link)
+    expect(await screen.findByText("Couldn’t open link.")).toBeVisible()
+    mockCommands()
+    fireEvent.click(link)
+    expect(invoke).toHaveBeenLastCalledWith(command)
+    expect(screen.queryByText("Couldn’t open link.")).not.toBeInTheDocument()
+  })
+
   it("opens the analytics and privacy guides without legal footer links", async () => {
     render(<SettingsView />)
     fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
@@ -818,6 +857,7 @@ describe("SettingsView", () => {
       render(<SettingsView />)
       fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
       await screen.findByText(/we use analytics to support your account/i)
+      expect(screen.getByText("Cloud · Unlimited")).toBeVisible()
       expect(
         screen.queryByRole("switch", { name: "Share product analytics" }),
       ).not.toBeInTheDocument()
@@ -845,36 +885,47 @@ describe("SettingsView", () => {
     },
   )
 
-  it("offers a local retry when the analytics account check fails", async () => {
-    let reads = 0
-    mockCommands({
-      app_info: { ...INFO, cloudEnabled: true },
-      cloud_status: () => {
-        if (++reads === 1) throw new Error("Account read failed")
-        return {
-          authEnabled: true,
-          status: "signed_out",
-          analyticsRequired: false,
-          identity: null,
-          draft: { screen: "handoff" },
-        }
-      },
-    })
-    render(<SettingsView />)
-    fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
+  it.each([true, false])(
+    "offers a local retry when the account check fails (analytics: %s)",
+    async (analyticsSupported) => {
+      let reads = 0
+      mockCommands({
+        app_info: { ...INFO, cloudEnabled: true, analyticsSupported },
+        cloud_status: () => {
+          if (++reads === 1) throw new Error("Account read failed")
+          return {
+            authEnabled: true,
+            status: "signed_out",
+            analyticsRequired: false,
+            identity: null,
+            draft: { screen: "handoff" },
+          }
+        },
+      })
+      render(<SettingsView />)
+      fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
 
-    const retry = await screen.findByRole("button", { name: "Check again" })
-    expect(screen.getByText("Could not check your account.")).toBeInTheDocument()
-    expect(screen.getByRole("switch", { name: "Share product analytics" })).toBeDisabled()
-    fireEvent.click(retry)
+      const retry = await screen.findByRole("button", { name: "Check again" })
+      expect(screen.getByText("Could not check your account.")).toBeInTheDocument()
+      if (analyticsSupported) {
+        expect(screen.getByRole("switch", { name: "Share product analytics" })).toBeDisabled()
+      } else {
+        expect(screen.queryByText("Analytics")).not.toBeInTheDocument()
+      }
+      fireEvent.click(retry)
 
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cloud_status", { retryNow: true }))
-    await waitFor(() =>
-      expect(screen.queryByRole("button", { name: "Check again" })).not.toBeInTheDocument(),
-    )
-    expect(screen.getByRole("switch", { name: "Share product analytics" })).toBeEnabled()
-    expect(invoke).not.toHaveBeenCalledWith("set_settings", expect.anything())
-  })
+      await waitFor(() =>
+        expect(invoke).toHaveBeenCalledWith("cloud_status", { retryNow: true }),
+      )
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "Check again" })).not.toBeInTheDocument(),
+      )
+      if (analyticsSupported) {
+        expect(screen.getByRole("switch", { name: "Share product analytics" })).toBeEnabled()
+      }
+      expect(invoke).not.toHaveBeenCalledWith("set_settings", expect.anything())
+    },
+  )
 
   it("shows the process-level analytics opt-out", async () => {
     mockCommands({

@@ -10,6 +10,7 @@ fn profile(wire: Value) -> Traits {
 fn resolve(store: &Store, user: Option<&str>, interactive: bool, wire: Option<Value>) -> bool {
     let _transition = lock_settings_transition();
     apply_resolution(store, user, interactive, false, wire.map(profile)).unwrap()
+        != Resolution::Unchanged
 }
 
 fn collect(store: &Store, count: usize) -> Vec<CollectedRequest> {
@@ -31,7 +32,7 @@ fn verified_profiles_only_enrich_current_identify_at_dispatch() {
     let pending = json!({
         "display_name":" Example ", "email":"pending@example.test", "email_verified":false,
         "email_verified_at":"2026-01-01T00:00:00Z", "identities":{"github":{"username":"example-user"}},
-        "time_zone":"Europe/Paris", "desktop_approved":false, "ignored":"not a trait"
+        "time_zone":"Europe/Paris", "time_zone_unset":false, "desktop_approved":false, "ignored":"not a trait"
     });
     assert!(resolve(&store, Some("alice"), true, Some(pending.clone())));
     assert!(!resolve(
@@ -77,13 +78,13 @@ fn verified_profiles_only_enrich_current_identify_at_dispatch() {
         assert!(resolve(&store, Some("alice"), false, Some(wire)));
         assert_eq!(collect(&store, 1)[0].body["traits"], expected);
     }
-    assert!(resolve(
+    assert!(!resolve(
         &store,
         Some("alice"),
         false,
         Some(json!({"email":" ", "display_name":null, "email_verified":false}))
     ));
-    assert!(collect(&store, 1)[0].body.get("traits").is_none());
+    assert_eq!(store.analytics_event_count().unwrap(), 0);
     cloud_identity_uncertain();
     drop(store);
     let store = Store::open(directory.path()).unwrap();
@@ -92,6 +93,146 @@ fn verified_profiles_only_enrich_current_identify_at_dispatch() {
     let restored = collect(&store, 1);
     assert_eq!(restored[0].body["anonymousId"], "legacy");
     assert_eq!(restored[0].body["traits"]["email"], "pending@example.test");
+    resolve(&store, None, false, None);
+}
+
+#[test]
+fn partial_refresh_retains_pending_clears_but_not_stale_verification_or_unset_zone() {
+    let _lock = SUPPRESSION_TEST_LOCK.lock().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    let user = Some("alice");
+    resolve(&store, user, true, Some(json!({"email":null})));
+    assert!(!resolve(&store, user, false, Some(json!({}))));
+    assert!(resolve(
+        &store,
+        user,
+        false,
+        Some(json!({"display_name":"Alice"}))
+    ));
+    let requests = collect(&store, 2);
+    assert!(requests[0].body.get("traits").is_none());
+    assert_eq!(
+        requests[1].body["traits"],
+        json!({"name":"Alice", "email":null,"email_verified":false,"email_verified_at":null})
+    );
+    resolve(
+        &store,
+        user,
+        false,
+        Some(
+            json!({"email":"old@example.test", "email_verified":true, "email_verified_at":"2026-01-01T00:00:00Z", "time_zone":"Europe/Paris", "time_zone_unset":false}),
+        ),
+    );
+    resolve(
+        &store,
+        user,
+        false,
+        Some(json!({"email":"new@example.test", "time_zone_unset":true})),
+    );
+    let requests = collect(&store, 2);
+    assert!(requests[0].body.get("traits").is_none());
+    assert_eq!(
+        requests[1].body["traits"],
+        json!({"email":"new@example.test"})
+    );
+    for wire in [
+        json!({"time_zone":"UTC"}),
+        json!({"time_zone":"UTC", "time_zone_unset":null}),
+    ] {
+        assert!(!resolve(&store, user, false, Some(wire)));
+    }
+    assert!(!resolve(
+        &store,
+        user,
+        false,
+        Some(json!({"email":"new@example.test"}))
+    ));
+    assert_eq!(store.analytics_event_count().unwrap(), 0);
+    resolve(&store, None, false, None);
+}
+
+#[test]
+fn omitted_verification_preserves_pending_details_only_for_the_same_address() {
+    let _lock = SUPPRESSION_TEST_LOCK.lock().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    let user = Some("alice");
+    let email = json!({"email":"one@example.test", "email_verified":true, "email_verified_at":"2026-01-01T00:00:00Z"});
+    resolve(&store, user, true, Some(email.clone()));
+    assert!(!resolve(
+        &store,
+        user,
+        false,
+        Some(json!({"email":"one@example.test"}))
+    ));
+    assert_eq!(collect(&store, 1)[0].body["traits"], email);
+    resolve(
+        &store,
+        user,
+        false,
+        Some(json!({"time_zone":"Europe/Paris", "time_zone_unset":false})),
+    );
+    assert!(!resolve(
+        &store,
+        user,
+        false,
+        Some(json!({"time_zone":"UTC"}))
+    ));
+    assert!(collect(&store, 1)[0].body.get("traits").is_none());
+    resolve(&store, None, false, None);
+}
+
+#[test]
+fn failed_refresh_preserves_capture_and_retries_only_when_verified() {
+    let _lock = SUPPRESSION_TEST_LOCK.lock().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_in_memory(directory.path()).unwrap();
+    let user = Some("alice");
+    resolve(
+        &store,
+        user,
+        true,
+        Some(json!({"email":"old@example.test"})),
+    );
+    store
+        .lock()
+        .execute_batch(
+            "CREATE TRIGGER fail_profile BEFORE INSERT ON analytics_event
+         BEGIN SELECT RAISE(FAIL, 'synthetic failure'); END;",
+        )
+        .unwrap();
+    let change = json!({"email":null});
+    assert!(!resolve(&store, user, false, Some(change.clone())));
+    assert!(!IDENTITY_UNCERTAIN.load(Ordering::Acquire));
+    assert!(capture_permitted(&store, true).unwrap());
+    store
+        .lock()
+        .execute_batch("DROP TRIGGER fail_profile")
+        .unwrap();
+    assert!(collect(&store, 1)[0].body.get("traits").is_none());
+    assert!(!resolve(&store, user, false, None));
+    {
+        let _transition = lock_settings_transition();
+        assert_eq!(
+            apply_resolution(&store, user, false, false, Some(profile(change.clone()))).unwrap(),
+            Resolution::ProfileQueued
+        );
+    }
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let offline = http_endpoint("127.0.0.1", listener.local_addr().unwrap().port());
+    drop(listener);
+    for _ in 0..MAX_ATTEMPTS {
+        assert!(!resolve(&store, user, false, Some(change.clone())));
+        tauri::async_runtime::block_on(flush_pending_events(&store, &offline, || false));
+    }
+    assert_eq!(store.analytics_event_count().unwrap(), 0);
+    assert!(resolve(&store, user, false, Some(change.clone())));
+    assert_eq!(
+        collect(&store, 1)[0].body["traits"],
+        json!({"email":null,"email_verified":false,"email_verified_at":null})
+    );
+    assert!(!resolve(&store, user, false, Some(change)));
     resolve(&store, None, false, None);
 }
 
@@ -150,7 +291,10 @@ fn logout_fence_rejects_an_observer_that_was_waiting_for_the_lifecycle_lock() {
     assert!(collect(&store, 1)[0].body.get("traits").is_none());
     {
         let _transition = lock_settings_transition();
-        assert!(!apply_resolution(&store, Some("alice"), false, false, Some(delayed)).unwrap());
+        assert_eq!(
+            apply_resolution(&store, Some("alice"), false, false, Some(delayed)).unwrap(),
+            Resolution::Unchanged
+        );
     }
     assert_eq!(store.analytics_event_count().unwrap(), 0);
     resolve(&store, None, false, None);
@@ -232,7 +376,10 @@ fn locked_vault_defers_disabled_startup_cleanup_until_the_account_is_known() {
     let legacy = store.analytics_identity().unwrap().unwrap();
     cloud_identity_uncertain();
     let _transition = lock_settings_transition();
-    assert!(reconcile_after_resolution(&store, Some("restored"), false, true, None).unwrap());
+    assert_eq!(
+        reconcile_after_resolution(&store, Some("restored"), false, true, None).unwrap(),
+        Resolution::Binding
+    );
     assert_eq!(store.analytics_identity().unwrap().unwrap(), legacy);
     assert_eq!(
         store.analytics_user_id().unwrap().as_deref(),
@@ -283,20 +430,32 @@ fn cloud_binding_survives_restart_and_separates_replacement_and_logout() {
     let store = Store::open(directory.path()).unwrap();
     store.set_analytics_identity("legacy").unwrap();
     assert!(!capture_permitted(&store, true).unwrap());
-    assert!(reconcile_identity(&store, Some("alice"), true, None).unwrap());
+    assert_eq!(
+        reconcile_identity(&store, Some("alice"), true, None).unwrap(),
+        Resolution::Binding
+    );
     let first = current_identity_pair(&store, false).unwrap();
     assert_eq!(first.0, "legacy");
     assert!(capture_permitted(&store, true).unwrap());
     drop(store);
     reset_session();
     let store = Store::open(directory.path()).unwrap();
-    assert!(!reconcile_identity(&store, Some("alice"), false, None).unwrap());
+    assert_eq!(
+        reconcile_identity(&store, Some("alice"), false, None).unwrap(),
+        Resolution::Unchanged
+    );
     assert_eq!(store.analytics_event_count().unwrap(), 1);
-    assert!(reconcile_identity(&store, Some("alice"), true, None).unwrap());
+    assert_eq!(
+        reconcile_identity(&store, Some("alice"), true, None).unwrap(),
+        Resolution::Binding
+    );
     let second = current_identity_pair(&store, false).unwrap();
     assert_eq!(second.0, first.0);
     assert_ne!(second.1, first.1);
-    assert!(reconcile_identity(&store, Some("bob"), true, None).unwrap());
+    assert_eq!(
+        reconcile_identity(&store, Some("bob"), true, None).unwrap(),
+        Resolution::Binding
+    );
     let third = current_identity_pair(&store, false).unwrap();
     assert_ne!(third.0, second.0);
     assert_ne!(third.1, second.1);

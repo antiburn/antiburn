@@ -36,17 +36,35 @@ fn text(value: &Value) -> Option<&str> {
 #[derive(PartialEq)]
 pub(crate) struct Traits {
     fields: Value,
+    discard_pending_zone: bool,
     generation: u64,
+}
+
+#[cfg(test)]
+impl Traits {
+    pub(crate) fn fields(&self) -> &Value {
+        &self.fields
+    }
 }
 
 /// A row ID separates repeated sign-ins even with the same user, installation
 /// and visit. Keep one current snapshot for retries and change detection.
 struct Active {
-    row: i64,
     user: String,
-    installation: String,
-    session: String,
     traits: Traits,
+    delivery: Delivery,
+}
+
+/// Only a queued snapshot can enrich a request. Check the IDs captured at
+/// verification, not a potentially newer binding read from the store.
+enum Delivery {
+    Queued {
+        row: i64,
+        installation: String,
+        session: String,
+    },
+    Delivered,
+    RetryOnVerification,
 }
 
 struct Session {
@@ -84,11 +102,90 @@ pub(super) fn stale(traits: &Traits) -> bool {
     traits.generation != current().generation
 }
 
-pub(super) fn changed(user: &str, traits: &Traits) -> bool {
-    current()
-        .active
-        .as_ref()
-        .is_none_or(|active| active.user != user || active.traits != *traits)
+/// Preserve unsent updates across partial responses for this binding only.
+/// A replacement address must never inherit the previous address's verification.
+/// The caller holds the lifecycle lock, including through the queue write.
+pub(super) fn refresh(
+    user: &str,
+    mut traits: Traits,
+    pending: impl FnOnce(i64) -> anyhow::Result<bool>,
+    enqueue: impl FnOnce() -> anyhow::Result<(i64, String, String)>,
+) -> anyhow::Result<bool> {
+    let previous = current().active.take().filter(|a| a.user == user);
+    if let Some(active) = &previous {
+        let fields = traits.fields.as_object_mut().expect("allowlisted fields");
+        let known = active
+            .traits
+            .fields
+            .as_object()
+            .expect("allowlisted fields");
+        if matches!(active.delivery, Delivery::Delivered) {
+            // Compare only with the most recent delivery. Do not retain older
+            // profile history or resend it to fill gaps in a partial update.
+            if fields
+                .iter()
+                .all(|(key, value)| known.get(key) == Some(value))
+            {
+                current().active = previous;
+                return Ok(false);
+            }
+        } else {
+            let replace_email =
+                fields.contains_key("email") && fields.get("email") != known.get("email");
+            for (key, value) in known {
+                if (replace_email && key.starts_with("email"))
+                    || (traits.discard_pending_zone && key == "timezone")
+                {
+                    continue;
+                }
+                fields.entry(key).or_insert_with(|| value.clone());
+            }
+            if fields == known
+                && let Delivery::Queued { row, .. } = active.delivery
+            {
+                // A missing row that was never acknowledged exhausted its
+                // attempts or was evicted. Retry only on verified refresh.
+                let exists = pending(row);
+                if !matches!(exists, Ok(false)) {
+                    current().active = previous;
+                    return exists.map(|_| false);
+                }
+            }
+        }
+    }
+    if traits
+        .fields
+        .as_object()
+        .is_some_and(|fields| fields.is_empty())
+    {
+        return Ok(false);
+    }
+    // Never admit the old row with superseded details if the new write fails.
+    let mut next = Active {
+        user: user.to_owned(),
+        traits,
+        delivery: Delivery::RetryOnVerification,
+    };
+    let result = enqueue().map(|(row, installation, session)| {
+        next.delivery = Delivery::Queued {
+            row,
+            installation,
+            session,
+        };
+        true
+    });
+    current().active = Some(next);
+    result
+}
+
+/// A late success must not acknowledge another session's replacement row.
+pub(super) fn delivered(rows: &[i64]) {
+    if let Some(active) = current().active.as_mut()
+        && let Delivery::Queued { row, .. } = active.delivery
+        && rows.contains(&row)
+    {
+        active.delivery = Delivery::Delivered;
+    }
 }
 
 /// Commit the in-memory snapshot only after the ID-only row commits.
@@ -104,10 +201,12 @@ pub(super) fn remember(
         return;
     }
     state.active = Some(Active {
-        row,
         user: user.to_owned(),
-        installation,
-        session,
+        delivery: Delivery::Queued {
+            row,
+            installation,
+            session,
+        },
         traits,
     });
 }
@@ -115,10 +214,15 @@ pub(super) fn remember(
 /// Caller holds the lifecycle lock until the first poll of the HTTP request.
 pub(super) fn body(row: i64, mut ids: Value) -> String {
     if let Some(active) = current().active.as_ref()
-        && active.row == row
+        && let Delivery::Queued {
+            row: queued,
+            installation,
+            session,
+        } = &active.delivery
+        && *queued == row
         && ids["userId"] == active.user
-        && ids["anonymousId"] == active.installation
-        && ids["sessionId"] == active.session
+        && ids["anonymousId"] == *installation
+        && ids["sessionId"] == *session
         && active
             .traits
             .fields
@@ -161,7 +265,7 @@ impl Profile {
         if let Some(username) = text(&self.identities["github"]["username"]) {
             traits["identity_github"] = json!(username);
         }
-        if matches!(self.time_zone_unset, Value::Null | Value::Bool(false))
+        if self.time_zone_unset == Value::Bool(false)
             && let Some(zone) = text(&self.time_zone)
         {
             traits["timezone"] = json!(zone);
@@ -171,6 +275,8 @@ impl Profile {
         }
         Traits {
             fields: traits,
+            discard_pending_zone: self.time_zone_unset == Value::Bool(true)
+                || (!self.time_zone.is_null() && self.time_zone_unset != Value::Bool(false)),
             generation: current().generation,
         }
     }

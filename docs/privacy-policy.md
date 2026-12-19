@@ -196,8 +196,9 @@ this information after upgrade without asking you to approve again.
 Desktop analytics keeps profile details in memory and adds them only when
 sending an account link for the current verified sign-in. It does not put
 them in usage events, logs or the local analytics queue. Sign-out or account
-changes stop further sends of those profile details for the previous sign-in,
-but cannot recall requests already sent.
+changes prevent new requests from including the previous account's details.
+A request already handed to the network client can still send those details
+after sign-out, even if it was waiting for a connection.
 
 Unlinked usage events can use up to thirty-three fields. The complete schema
 has thirty-four fields:
@@ -339,8 +340,8 @@ launch. Neither setting stops required signed-in analytics. Both apply again
 after sign-out.
 
 Pending linked events and account links can still arrive after sign-out or
-opt-out, with their original IDs. Delayed links for a previous sign-in carry
-no profile details.
+opt-out, with their original IDs. Links started after sign-out carry no
+profile details from the previous sign-in.
 
 Depending on your location, you can ask us to access, correct, delete, or
 restrict personal information, or object to its processing. You can also

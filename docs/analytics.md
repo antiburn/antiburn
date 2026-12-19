@@ -41,9 +41,9 @@ account links.
 
 ## Exactly what the event schema can carry
 
-Unlinked events can use up to thirty-three fields. The full schema has
-thirty-four fields including `userId`. Fourteen are the established
-event envelope and general properties. The nine Claude reset fields are optional
+Unlinked events can use up to thirty-three fields. Account-linked events add
+`userId`, bringing the full schema to thirty-four fields. Fifteen are envelope
+and general properties including `userId`. The other nineteen are event-specific. The nine Claude reset fields are optional
 and appear only on `antiburn.claude_limit_reset_observed`. The three limit-factor
 fields are optional and appear only on `antiburn.limit_factor_observed`. The
 three quota-window fields are optional and appear only on
@@ -139,14 +139,26 @@ approval. The [current grant](cloud/desktop-contract.md) supplies optional
   address sends `false` and `null`; an explicit absence sends `null`, `false`,
   `null` to clear the address and verification. Missing data does not clear it.
 - `identity_github`: GitHub username.
-- `timezone`: the account time zone, never a system default.
+- `timezone`: the account time zone only when `time_zone_unset` is `false`.
+  An explicit `true` removes any pending time zone from the request.
 - `desktop_approved`: whether the account previously approved Desktop.
 
 Desktop omits blanks and unknowns and preserves `false`. Older responses can
-still supply a name. Analytics keeps traits in memory only. It attaches them
-at dispatch only for the matching current verified sign-in, never to track or
-page events, logs or stored rows. Sign-out or account changes invalidate stale
-results and retries with traits. Requests already sent cannot be recalled.
+still supply a name. A verified refresh preserves pending values for omitted
+fields from the same sign-in. When an address changes, Desktop does not copy
+pending verification details from the previous address into the new request.
+If verification is unknown, Desktop omits it rather than reporting `false`.
+
+Desktop analytics keeps profile details in memory only. It stores only IDs
+for the account link and adds traits at dispatch only for the matching verified
+sign-in. Traits never appear in track or page events, logs or stored analytics
+records.
+
+If delivery exhausts its retries, Desktop can try again on the next verified
+profile refresh during the same sign-in, even if the details have not changed.
+Sign-out or account changes invalidate stale results and retries with traits.
+A request already handed to the HTTP client can still transmit profile details
+after sign-out, even if the connection was not yet established.
 Pending links can still arrive with IDs alone, even after restart or opt-out.
 
 Turning the switch off can send one final opt-out signal. If local cleanup
@@ -833,7 +845,7 @@ sqlite3 ~/Library/Application\ Support/ai.antiburn.desktop/antiburn-debug.sqlite
 After cleanup, repeat the query. The current installation ID and unlinked rows
 should be gone. Previously linked rows can remain with their original IDs.
 Use synthetic accounts and a local test endpoint to check that only matching
-identify requests carry traits and delayed links after sign-out carry none.
+identify requests carry traits and requests started after sign-out carry none.
 
 ## Where this lives in the code
 

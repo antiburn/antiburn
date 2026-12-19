@@ -21,6 +21,63 @@ fn observe(fixture: &mut Fixture) -> std::sync::mpsc::Receiver<Event> {
 }
 
 #[cfg(feature = "analytics")]
+#[tokio::test]
+async fn cloud_sign_out_keeps_admission_until_traits_retire_even_if_caller_cancels() {
+    use crate::analytics::identify::Profile;
+    use std::time::Duration;
+
+    let admission = Arc::new(tokio::sync::Mutex::new(()));
+    let generation = AtomicU64::new(1);
+    let (finished, cleanup) = tokio::sync::oneshot::channel();
+    let profile = Profile::default();
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let delivery = tokio::task::spawn_blocking(move || {
+        let _transition = crate::analytics::lock_settings_transition();
+        locked.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    ready.await.unwrap();
+    let before = profile.traits(Some("Example"));
+    {
+        let mut sign_out = std::pin::pin!(run_sign_out(
+            admission.clone(),
+            &generation,
+            BlockingWork::default(),
+            move |claimed| {
+                finished.send(claimed).unwrap();
+                Ok(())
+            },
+        ));
+        // Drop the command after its first poll while delivery still owns the lock.
+        assert!(
+            sign_out
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert_eq!(generation.load(Ordering::Acquire), 2);
+    assert!(admission.try_lock().is_err());
+    assert!(before == profile.traits(Some("Example")));
+    release.send(()).unwrap();
+    delivery.await.unwrap();
+    {
+        let _admission = tokio::time::timeout(Duration::from_secs(5), admission.lock())
+            .await
+            .unwrap();
+        assert!(before != profile.traits(Some("Example")));
+    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), cleanup)
+            .await
+            .unwrap()
+            .unwrap(),
+        2
+    );
+}
+
+#[cfg(feature = "analytics")]
 #[test]
 fn cloud_identity_supplies_traits_only_from_verified_browser_and_restoration_responses() {
     let mut fixture = Fixture::new();

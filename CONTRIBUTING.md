@@ -80,13 +80,9 @@ Use [Burn Checks authoring](docs/burn-check/authoring.md) for YAML changes and
 
 The update check and product analytics are project-operated network channels.
 Neither is required for local use.
-Analytics must keep all properties documented in [docs/analytics.md](docs/analytics.md):
-official configured builds can record launch and first-run progress before
-setup completes. Cloud sign-in requires account-linked analytics. Attach profile
-traits only to matching identify requests at dispatch. Exclude work content and
-credentials. Installation IDs persist across restarts and upgrades. Signed-out
-opt-out removes the current ID and unlinked events, not pending linked records.
-Re-enable creates a fresh ID. Builds without a configured endpoint send nothing.
+Document every analytics field in [docs/analytics.md](docs/analytics.md).
+Follow the [account link rules](docs/analytics.md#account-links) and keep work
+content and credentials out of analytics.
 
 Model-based check analytics record saved master enablement and provider
 setup/test outcomes with closed values. They do not classify authored YAML checks

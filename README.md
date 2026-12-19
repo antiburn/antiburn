@@ -171,14 +171,15 @@ npx skills add antiburn/antiburn --skill antiburn-checks
 Local analysis reads sessions on your computer. Provider usage meters can
 contact your provider. Desktop also downloads public model prices.
 
-Official builds send product analytics by default. Analytics can include
-unrecognized transcript record type names, but not the messages in those
-records. Cloud sign-in requires analytics, links installation history to your
-account and can send profile details including your name and email. This also
-applies to existing connections after upgrade. While signed out, turn off new
-collection in **Settings > Privacy**. Pending linked events and ID-only account
-links can still arrive later. See the
-[privacy policy](docs/privacy-policy.md) and [analytics fields](docs/analytics.md).
+Official releases send [product analytics](docs/analytics.md) by default.
+This can include unrecognized record type names, but not your messages.
+Cloud sign-in requires analytics and links your installation history to your
+account. A separate [account link](docs/analytics.md#account-links) can send
+your name and email, including for existing connections after an upgrade.
+
+While signed out, turn off new collection in **Settings > Privacy**. Pending
+linked events and ID-only account links can still arrive later. See the
+[privacy policy](docs/privacy-policy.md).
 
 ## Development
 

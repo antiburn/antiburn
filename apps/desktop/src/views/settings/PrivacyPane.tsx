@@ -68,9 +68,13 @@ export function PrivacyPane({
   cloudSession,
 }: PrivacyPaneProps) {
   const account = useSyncExternalStore(cloudSession.subscribe, cloudSession.getSnapshot)
-  const signedIn = account.cloud.status === "signed_in"
-  const required = account.cloud.analyticsRequired === true
-  const policyUnknown = info?.cloudEnabled && (!account.loaded || account.accountReadFailed)
+  const { status, reconnecting, analyticsRequired } = account.cloud
+  const required = analyticsRequired === true
+  const accountKnown = account.loaded && !account.accountReadFailed
+  const policyUnknown = info?.cloudEnabled && !accountKnown
+  const showCloudRetention =
+    accountKnown &&
+    (status === "signed_in" || (status === "offline" && (reconnecting || required)))
   const [clearState, setClearState] = useState<ClearState>({ kind: "idle" })
   const [diagnosticsExportState, setDiagnosticsExportState] =
     useState<DiagnosticsExportState>("idle")
@@ -127,6 +131,15 @@ export function PrivacyPane({
     }
   }
 
+  const retryAccount = policyUnknown && account.accountReadFailed && (
+    <PushButton
+      disabled={account.accountLoading}
+      onClick={() => void cloudSession.load({ retryNow: true })}
+    >
+      Check again
+    </PushButton>
+  )
+
   return (
     <Pane title="Privacy">
       <div className="space-y-2 px-1">
@@ -174,14 +187,7 @@ export function PrivacyPane({
                 dimmed={!loaded}
                 disabled={policyUnknown || analyticsEnvironmentDisabled || !loaded}
               >
-                {policyUnknown && account.accountReadFailed && (
-                  <PushButton
-                    disabled={account.accountLoading}
-                    onClick={() => void cloudSession.load({ retryNow: true })}
-                  >
-                    Check again
-                  </PushButton>
-                )}
+                {retryAccount}
               </SettingsToggleRow>
             )}
           </Card>
@@ -190,17 +196,20 @@ export function PrivacyPane({
 
       <SectionGroup title="Local data">
         <Card>
+          {!analyticsSupported && retryAccount && (
+            <Row label="Could not check your account." trailing={retryAccount} />
+          )}
           <Row
             label="Session retention"
             trailing={
               <span className="flex flex-wrap justify-end gap-x-4">
-                {signedIn && (
+                {showCloudRetention && (
                   <StatusText className="font-semibold!">Cloud · Unlimited</StatusText>
                 )}
                 <StatusText className="font-semibold!">Local · 30 days</StatusText>
               </span>
             }
-            description={`${signedIn ? "Antiburn Cloud stores unlimited synced sessions. " : ""}Local retention starts at each session’s last activity. Original transcripts stay on disk.`}
+            description={`${showCloudRetention ? "Antiburn Cloud stores unlimited synced sessions. " : ""}Local retention starts at each session’s last activity. Original transcripts stay on disk.`}
           />
           <SettingsRow
             searchId="clearIndex"

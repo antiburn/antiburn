@@ -542,11 +542,24 @@ fn cloud_http_profile_is_optional_and_never_enters_saved_or_display_identity() {
     body["email_verified"] = serde_json::json!(false);
     body["identities"] = serde_json::json!({"github":{"username":"private-handle"}});
     body["time_zone"] = serde_json::json!("Australia/Brisbane");
+    body["time_zone_unset"] = serde_json::json!(false);
     body["desktop_approved"] = serde_json::json!(false);
-    let expected: Profile = serde_json::from_value(body.clone()).unwrap();
     let (config, worker) = server(200, &body.to_string());
     let account = HttpTransport.session(&config, "synthetic-access").unwrap();
-    assert!(account.profile.traits(account.display_name.as_deref()) == expected.traits(None));
+    assert_eq!(
+        account
+            .profile
+            .traits(account.display_name.as_deref())
+            .fields(),
+        &serde_json::json!({
+            "email": "contact@example.test",
+            "email_verified": false,
+            "email_verified_at": null,
+            "identity_github": "private-handle",
+            "timezone": "Australia/Brisbane",
+            "desktop_approved": false,
+        })
+    );
     worker.join().unwrap();
     let session = account
         .with_personal(super::auth::Workspace {

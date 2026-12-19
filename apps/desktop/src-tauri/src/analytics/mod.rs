@@ -1875,8 +1875,10 @@ mod enabled {
         let recovering = IDENTITY_UNCERTAIN.load(Ordering::Acquire);
         let result = apply_resolution(&store, user_id, interactive, environment_disabled(), traits);
         match result {
-            Ok(changed) if changed || recovering => {
-                resources::settings_changed(app);
+            Ok(change) if change != Resolution::Unchanged || recovering => {
+                if change == Resolution::Binding || recovering {
+                    resources::settings_changed(app);
+                }
                 if let Some(wake) = app.try_state::<DeliveryWake>() {
                     wake.0.notify_one();
                 }
@@ -1886,6 +1888,15 @@ mod enabled {
         }
     }
 
+    /// Only binding transitions affect capture policy and resource sampling.
+    #[cfg(feature = "cloud")]
+    #[derive(Debug, PartialEq, Eq)]
+    enum Resolution {
+        Unchanged,
+        ProfileQueued,
+        Binding,
+    }
+
     #[cfg(feature = "cloud")]
     fn apply_resolution(
         store: &Store,
@@ -1893,9 +1904,9 @@ mod enabled {
         interactive: bool,
         disabled: bool,
         traits: Option<super::IdentifyTraits>,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Resolution> {
         if traits.as_ref().is_some_and(super::identify::stale) {
-            return Ok(false);
+            return Ok(Resolution::Unchanged);
         }
         let result = reconcile_after_resolution(store, user_id, interactive, disabled, traits);
         if result.is_err() {
@@ -1915,7 +1926,7 @@ mod enabled {
         interactive: bool,
         disabled: bool,
         traits: Option<super::IdentifyTraits>,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Resolution> {
         let changed = {
             let _capture = CAPTURE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
             reconcile_identity(store, user_id, interactive, traits)?
@@ -1934,16 +1945,34 @@ mod enabled {
         user_id: Option<&str>,
         interactive: bool,
         traits: Option<super::IdentifyTraits>,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Resolution> {
         let previous = store.analytics_user_id()?;
         let binding = previous.as_deref() != user_id || interactive;
-        if !binding
-            && let Some(user) = user_id
-            && traits
-                .as_ref()
-                .is_none_or(|next| !super::identify::changed(user, next))
-        {
-            return Ok(false);
+        if !binding && let Some(user) = user_id {
+            let Some(traits) = traits else {
+                return Ok(Resolution::Unchanged);
+            };
+            // The binding is already confirmed. Optional enrichment failures
+            // must not suspend capture or reset a resource reporting window.
+            let queued = super::identify::refresh(
+                user,
+                traits,
+                |row| Ok(store.analytics_payload(row)?.is_some()),
+                || {
+                    let (installation, session) = current_identity_pair(store, false)
+                        .ok_or_else(|| anyhow::anyhow!("analytics installation unavailable"))?;
+                    let row = store.queue_identify(user, &installation, &session)?;
+                    Ok((row, installation, session))
+                },
+            );
+            return Ok(match queued {
+                Ok(true) => Resolution::ProfileQueued,
+                Ok(false) => Resolution::Unchanged,
+                Err(_) => {
+                    ::tracing::warn!(event = "analytics_profile_refresh_failed");
+                    Resolution::Unchanged
+                }
+            });
         }
         super::identify::clear();
         if previous.is_some() && previous.as_deref() != user_id {
@@ -1958,16 +1987,16 @@ mod enabled {
             }
             let (installation, session) = current_identity_pair(store, interactive)
                 .ok_or_else(|| anyhow::anyhow!("analytics installation unavailable"))?;
-            let row = if binding {
-                store.bind_analytics_user(user_id, &installation, &session)?
-            } else {
-                store.queue_identify(user_id, &installation, &session)?
-            };
+            let row = store.bind_analytics_user(user_id, &installation, &session)?;
             if let Some(traits) = traits {
                 super::identify::remember(row, user_id, installation, session, traits);
             }
         }
-        Ok(binding || user_id.is_some())
+        Ok(if binding {
+            Resolution::Binding
+        } else {
+            Resolution::Unchanged
+        })
     }
 
     /// Reuse the stored installation identifier or create one if none exists.
@@ -2483,7 +2512,10 @@ mod enabled {
                 .collect::<Vec<_>>()
         };
         if !delivered.is_empty() {
-            let _ = store.drop_analytics_events(&unchanged(&delivered));
+            let rows = unchanged(&delivered);
+            let _ = store.drop_analytics_events(&rows);
+            #[cfg(feature = "cloud")]
+            super::identify::delivered(&rows);
         }
         if !failed.is_empty() {
             let _ = store.fail_analytics_events(&unchanged(&failed), MAX_ATTEMPTS);
