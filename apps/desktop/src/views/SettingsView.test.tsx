@@ -725,40 +725,44 @@ describe("SettingsView", () => {
     expect(invoke).not.toHaveBeenCalledWith("export_diagnostics", expect.anything())
   })
 
-  it("states the local data-handling contract", async () => {
-    render(<SettingsView />)
-
-    fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
-
-    // The contract's headlines are always on screen as disclosure labels…
-    const stored = await screen.findByRole("button", {
-      name: "The session index stays on this machine",
+  it("shows both retention periods when signed in, even without analytics or folder sync", async () => {
+    const signedOut = {
+      authEnabled: true,
+      status: "signed_out",
+      identity: null,
+      draft: { screen: "handoff" },
+    }
+    mockCommands({
+      app_info: { ...INFO, cloudEnabled: true, analyticsSupported: false },
+      cloud_status: {
+        ...signedOut,
+        status: "signed_in",
+        identity: { id: "test", login: "test" },
+      },
     })
+    render(<SettingsView />)
+    fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
+    expect(await screen.findByText("Cloud · Unlimited")).toBeVisible()
+    expect(screen.getByText("Local · 30 days")).toBeVisible()
+    expect(screen.getByText(/Antiburn Cloud stores unlimited synced sessions\./)).toBeVisible()
+    emit("cloud:changed", signedOut)
+    expect(screen.queryByText("Cloud · Unlimited")).not.toBeInTheDocument()
     expect(
-      screen.getByRole("button", { name: "When your work can leave this machine" }),
-    ).toBeInTheDocument()
-
-    // …and each opens into its receipts. Collapsed bodies are unmounted, so
-    // the specifics genuinely appear on expansion rather than being hidden.
-    fireEvent.click(stored)
-    expect(
-      await screen.findByText(/may keep session content and derived analysis/i),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(/optional Model-based Checks send selected public messages/i),
-    ).toBeInTheDocument()
-    // Deleting a provider's own files is named as a non-feature rather than
-    // left as a silence a reader would have to test for.
-    expect(screen.getByText(/antiburn cannot do this, by design/i)).toBeInTheDocument()
+      screen.queryByText(/Antiburn Cloud stores unlimited synced sessions/),
+    ).not.toBeInTheDocument()
+    expect(screen.getByText("Local · 30 days")).toBeVisible()
   })
 
-  it("opens the analytics guide and privacy policy from Privacy settings", async () => {
+  it("opens the analytics and privacy guides without legal footer links", async () => {
     render(<SettingsView />)
     fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
     fireEvent.click(await screen.findByRole("button", { name: "Learn more about analytics" }))
     expect(invoke).toHaveBeenCalledWith("open_analytics_documentation")
-    fireEvent.click(screen.getByRole("button", { name: "Privacy policy" }))
-    expect(invoke).toHaveBeenCalledWith("open_privacy_policy")
+    fireEvent.click(screen.getByRole("button", { name: "Learn more about privacy" }))
+    expect(invoke).toHaveBeenCalledWith("open_privacy_guide")
+    for (const label of ["Privacy policy", "Terms of service", "Security"]) {
+      expect(screen.queryByText(label)).not.toBeInTheDocument()
+    }
   })
 
   it("omits analytics settings from a build without analytics", async () => {
@@ -771,6 +775,7 @@ describe("SettingsView", () => {
       screen.queryByRole("switch", { name: "Share product analytics" }),
     ).not.toBeInTheDocument()
     expect(screen.queryByText("Learn more about analytics")).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Learn more about privacy" })).toBeVisible()
   })
 
   it("persists an analytics opt-out from Settings", async () => {
@@ -812,15 +817,11 @@ describe("SettingsView", () => {
       })
       render(<SettingsView />)
       fireEvent.click(screen.getByRole("tab", { name: "Privacy" }))
-      await screen.findByText("On · Required by your Cloud account")
+      await screen.findByText(/we use analytics to support your account/i)
       expect(
         screen.queryByRole("switch", { name: "Share product analytics" }),
       ).not.toBeInTheDocument()
-      expect(
-        screen.getByText(
-          /signed in to Antiburn Cloud, we use analytics to support your account/i,
-        ),
-      ).toBeInTheDocument()
+      expect(screen.queryByText(/required by your Cloud account/i)).not.toBeInTheDocument()
       expect(screen.getByRole("button", { name: "Learn more about analytics" })).toBeVisible()
       emit("cloud:changed", {
         ...signedOut,
@@ -828,7 +829,7 @@ describe("SettingsView", () => {
         analyticsRequired: true,
         identity: { id: "test", login: "test" },
       })
-      expect(screen.getByText("On · Required by your Cloud account")).toBeInTheDocument()
+      expect(screen.getByText(/we use analytics to support your account/i)).toBeVisible()
       expect(
         screen.queryByRole("switch", { name: "Share product analytics" }),
       ).not.toBeInTheDocument()
@@ -998,7 +999,7 @@ describe("SettingsView", () => {
     )
 
     expect(
-      await screen.findByRole("button", { name: "The session index stays on this machine" }),
+      await screen.findByRole("button", { name: "Learn more about privacy" }),
     ).toBeInTheDocument()
     expect(screen.getByRole("tab", { name: "Privacy" })).toHaveAttribute(
       "aria-selected",

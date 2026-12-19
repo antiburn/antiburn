@@ -2650,15 +2650,18 @@ pub async fn open_cloud_waitlist(app: tauri::AppHandle) -> CommandResult<()> {
     .await
 }
 
-/// Open the public privacy policy in the system browser.
+/// Open the public privacy guide in the system browser.
 #[tauri::command]
-pub fn open_privacy_policy(app: tauri::AppHandle) -> CommandResult<()> {
-    app.opener()
-        .open_url(
-            "https://github.com/antiburn/antiburn/blob/main/docs/privacy-policy.md",
-            None::<&str>,
-        )
-        .map_err(fail)
+pub async fn open_privacy_guide(app: tauri::AppHandle) -> CommandResult<()> {
+    run_blocking(move || {
+        app.opener()
+            .open_url(
+                "https://antiburn.com/docs/privacy/privacy-and-data/",
+                None::<&str>,
+            )
+            .map_err(fail)
+    })
+    .await
 }
 
 /// Probe outcomes from this run, for the reader to copy into a bug report.
