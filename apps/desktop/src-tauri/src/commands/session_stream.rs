@@ -46,7 +46,7 @@ fn repository_labels(
 pub(crate) fn keyed_activity_entries(
     store: &Store,
     repositories: &[RepositoryRecord],
-    rows: Vec<(SessionRecord, Option<i64>)>,
+    rows: &[(SessionRecord, Option<i64>)],
     now: i64,
 ) -> anyhow::Result<Vec<(SessionKey, ActivityEntry)>> {
     let keys = rows
@@ -300,9 +300,10 @@ pub(crate) async fn session_activity_stream(
         let entries = activity_entries(
             store,
             &repositories,
-            rows.into_iter()
+            &rows
+                .into_iter()
                 .map(|(row, incarnation)| (row, Some(incarnation)))
-                .collect(),
+                .collect::<Vec<_>>(),
             now,
         )
         .map_err(fail)?;

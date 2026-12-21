@@ -558,14 +558,16 @@ impl RowLoader for Store {
     /// Read details in one page. Isolate bad rows only if the page fails.
     fn load(&self, keys: &[SessionKey], now: i64) -> LoadResult {
         let repositories = self.repositories()?;
-        let records = self.activity_records_for_session_keys(keys)?;
+        // Retry with the original incarnations even if a scan replaces a row.
+        let records = self
+            .activity_records_for_session_keys(keys)?
+            .into_iter()
+            .map(|(record, incarnation)| (record, Some(incarnation)))
+            .collect::<Vec<_>>();
         let result = crate::commands::session_stream::keyed_activity_entries(
             self,
             &repositories,
-            records
-                .into_iter()
-                .map(|(record, incarnation)| (record, Some(incarnation)))
-                .collect(),
+            &records,
             now,
         );
         match result {
@@ -576,15 +578,9 @@ impl RowLoader for Store {
             }
         }
         let mut entries = HashMap::new();
-        for (record, incarnation) in self.activity_records_for_session_keys(keys)? {
+        for (record, incarnation) in records {
             let key = record.key.clone();
-            match crate::commands::activity_entry(
-                self,
-                &repositories,
-                record,
-                Some(incarnation),
-                now,
-            ) {
+            match crate::commands::activity_entry(self, &repositories, record, incarnation, now) {
                 Ok(entry) => {
                     entries.insert(key, entry);
                 }

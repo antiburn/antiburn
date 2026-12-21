@@ -1,5 +1,31 @@
 use super::*;
 
+// Use three statement shapes so single-row retries do not bind a full page.
+fn page_slots(count: usize) -> String {
+    let values = (0..count)
+        .map(|i| format!("({i}, ?, ?, ?)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "WITH slots(position, environment_key, agent, session_id) AS (VALUES {values}),
+              requested AS (SELECT * FROM slots WHERE environment_key IS NOT NULL)"
+    )
+}
+
+fn page_shape(len: usize) -> (usize, &'static str) {
+    use std::sync::LazyLock;
+    const SMALL: usize = 4;
+    const MEDIUM: usize = 64;
+    static FEW: LazyLock<String> = LazyLock::new(|| page_slots(SMALL));
+    static PAGE: LazyLock<String> = LazyLock::new(|| page_slots(MEDIUM));
+    static BATCH: LazyLock<String> = LazyLock::new(|| page_slots(SCAN_HISTORY_KEY_BATCH_SIZE));
+    match len {
+        ..=SMALL => (SMALL, &FEW),
+        ..=MEDIUM => (MEDIUM, &PAGE),
+        _ => (SCAN_HISTORY_KEY_BATCH_SIZE, &BATCH),
+    }
+}
+
 /// Only the cached fields that the activity list displays.
 pub(crate) struct ActivityDetails {
     pub(crate) breakdowns: Option<(String, String, String)>,
@@ -16,42 +42,38 @@ impl Store {
         select: &str,
         decode: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Vec<T>> {
-        let mut results = Vec::with_capacity(keys.len());
         if keys.is_empty() {
-            return Ok(results);
+            return Ok(Vec::new());
         }
-        let mut connection = self.lock();
-        let transaction = connection.transaction()?;
-        for chunk in keys.chunks(SCAN_HISTORY_KEY_BATCH_SIZE) {
-            let values = (0..chunk.len())
-                .map(|i| format!("({i}, ?, ?, ?)"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "WITH requested(position, environment_key, agent, session_id) AS (VALUES {values})
-                 {select}"
-            );
+        let (slots, prefix) = page_shape(keys.len());
+        let sql = format!("{prefix} {select}");
+        let mut ordered = std::iter::repeat_with(|| None)
+            .take(keys.len())
+            .collect::<Vec<_>>();
+        {
+            // Keep one snapshot across chunks. A writer can change a repeated
+            // key between queries if we release the connection earlier.
+            let mut connection = self.lock();
+            let transaction = connection.transaction()?;
             let mut statement = transaction.prepare_cached(&sql)?;
-            let bindings = chunk
-                .iter()
-                .flat_map(|key| [&key.environment_key, &key.agent, &key.session_id]);
-            let mut ordered = std::iter::repeat_with(|| None)
-                .take(chunk.len())
-                .collect::<Vec<_>>();
-            let rows = statement.query_map(rusqlite::params_from_iter(bindings), |row| {
-                Ok((row.get::<_, usize>("position")?, decode(row)?))
-            })?;
-            for row in rows {
-                let (position, value) = row?;
-                ordered[position] = Some(value);
+            for (chunk, output) in keys.chunks(slots).zip(ordered.chunks_mut(slots)) {
+                let bindings = chunk
+                    .iter()
+                    .flat_map(|key| [&key.environment_key, &key.agent, &key.session_id])
+                    .map(Some)
+                    .chain(std::iter::repeat_n(None, 3 * (slots - chunk.len())));
+                let mut rows = statement.query(rusqlite::params_from_iter(bindings))?;
+                while let Some(row) = rows.next()? {
+                    output[row.get::<_, usize>("position")?] = Some(decode(row)?);
+                }
             }
-            for value in ordered {
-                results
-                    .push(value.ok_or_else(|| anyhow::anyhow!("missing session page position"))?);
-            }
+            drop(statement);
+            transaction.commit()?;
         }
-        transaction.commit()?;
-        Ok(results)
+        ordered
+            .into_iter()
+            .map(|value| value.ok_or_else(|| anyhow::anyhow!("missing session page position")))
+            .collect()
     }
 
     /// Count children without loading their IDs or the full analysis.

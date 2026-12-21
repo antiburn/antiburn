@@ -1079,7 +1079,7 @@ pub(crate) fn sample_payloads_with_keys_from_store(
     let entries = crate::commands::session_stream::keyed_activity_entries(
         store,
         repositories,
-        rows,
+        &rows,
         now_epoch,
     )
     .map_err(|error| error.to_string())?;

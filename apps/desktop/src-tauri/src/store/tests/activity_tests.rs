@@ -5,6 +5,59 @@
 use super::*;
 
 #[test]
+fn projection_reuses_records_and_prepared_details_after_one_bad_row() {
+    use crate::session_projection::RowLoader;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let store = store();
+    let good = seed_current_session_evidence(&store, "good");
+    let bad = seed_current_session_evidence(&store, "bad");
+    store
+        .lock()
+        .execute(
+            "UPDATE session_analysis SET model_breakdown_json = CAST(x'80' AS TEXT)
+              WHERE session_id = 'bad'",
+            [],
+        )
+        .unwrap();
+
+    // SQLite authorizes column reads when it prepares a statement. The record
+    // query is uncached. The detail query should prepare once for both sizes.
+    let prepares = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let counts = Arc::clone(&prepares);
+    store
+        .lock()
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            match context.action {
+                AuthAction::Read {
+                    table_name: "session",
+                    column_name: "incarnation",
+                } => {
+                    counts[0].fetch_add(1, Ordering::Relaxed);
+                }
+                AuthAction::Read {
+                    table_name: "session_analysis",
+                    column_name: "model_breakdown_json",
+                } => {
+                    counts[1].fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            Authorization::Allow
+        }));
+
+    let entries = store
+        .load(&[bad.key.clone(), good.key.clone()], 1000)
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[&good.key].session_id, good.key.session_id);
+    assert_eq!(prepares[0].load(Ordering::Relaxed), 1);
+    assert_eq!(prepares[1].load(Ordering::Relaxed), 1);
+    assert!(store.load(&[bad.key], 1000).is_err());
+}
+
+#[test]
 fn unchanged_refreshes_do_not_claim_current_evidence() {
     let store = store();
     let record = seed_current_session_evidence(&store, "unchanged");
@@ -48,7 +101,7 @@ fn page_details_and_badges_preserve_full_identity_order_and_duplicates() {
         SessionKey::new("native", "codex", "first"),
         first.key.clone(),
     ];
-    for size in [0, 50, 500] {
+    for size in [0, 1, 50, 256, 257, 500] {
         let page = keys.iter().cycle().take(size).cloned().collect::<Vec<_>>();
         for _ in 0..2 {
             let start = std::time::Instant::now();

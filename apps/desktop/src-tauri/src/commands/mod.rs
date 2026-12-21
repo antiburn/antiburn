@@ -814,7 +814,10 @@ pub(crate) fn recent_activity_entries(
     activity_entries(
         store,
         &repositories,
-        sessions.into_iter().map(|row| (row, None)).collect(),
+        &sessions
+            .into_iter()
+            .map(|row| (row, None))
+            .collect::<Vec<_>>(),
         now,
     )
 }
@@ -831,21 +834,16 @@ pub(crate) fn activity_entry(
     source_incarnation: Option<i64>,
     now: i64,
 ) -> anyhow::Result<ActivityEntry> {
-    activity_entries(
-        store,
-        repositories,
-        vec![(session, source_incarnation)],
-        now,
-    )?
-    .pop()
-    .ok_or_else(|| anyhow::anyhow!("missing activity row"))
+    activity_entries(store, repositories, &[(session, source_incarnation)], now)?
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("missing activity row"))
 }
 
 /// Keep the cursor order and pair each row with its original incarnation.
 fn activity_entries(
     store: &Store,
     repositories: &[RepositoryRecord],
-    sessions: Vec<(SessionRecord, Option<i64>)>,
+    sessions: &[(SessionRecord, Option<i64>)],
     now: i64,
 ) -> anyhow::Result<Vec<ActivityEntry>> {
     let started = Instant::now();
@@ -855,7 +853,7 @@ fn activity_entries(
         .collect::<Vec<_>>();
     let details = store.activity_details(&keys)?;
     let entries = sessions
-        .into_iter()
+        .iter()
         .zip(details)
         .map(|((session, _source_incarnation), details)| {
             let (cost, models, total_tokens, model_runs) = details
@@ -890,7 +888,7 @@ fn activity_entries(
                 remote_host_id: session.key.remote_host_id().map(str::to_owned),
                 #[cfg(feature = "cloud")]
                 source_revision: _source_incarnation.and_then(|incarnation| {
-                    crate::cloud::session_sync::activity_source_revision(&session, incarnation)
+                    crate::cloud::session_sync::activity_source_revision(session, incarnation)
                 }),
                 title: session.title.clone(),
                 has_fork_parent: session.fork_parent_session_id.is_some(),
