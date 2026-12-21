@@ -1,6 +1,6 @@
 use super::*;
 use crate::queue::{Delivery, LookupAcceptance, Queue, SourceObservation, SourcePage, now_ms};
-use antiburn_cloud_capture::{CaptureSourceKind, Relationship, SourceLocator};
+use antiburn_cloud_capture::{Candidate, CaptureSourceKind, Limits, SourceLocator, reopen_pi};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -122,13 +122,46 @@ fn page(
 }
 
 #[tokio::test]
-async fn proved_parent_changes_lookup_and_selection_once_and_keeps_the_old_receipt() {
-    let (_temp, queue, policy) = setup(1, 1, false).await;
+async fn changing_only_the_pi_result_changes_lookup_and_selection_once() {
+    use serde_json::json;
+    use std::fs;
+    let (temp, queue, policy) = setup(1, 1, false).await;
+    let root = temp.path().canonicalize().unwrap();
+    let parent = root.join("time_parent.jsonl");
+    let child = root.join("time_parent/run/run-0/session.jsonl");
+    fs::create_dir_all(child.parent().unwrap()).unwrap();
+    let header =
+        json!({"type":"session","version":3,"id":"session-0","parentSession":parent,"cwd":root});
+    let event = json!({"type":"message","id":"owned","parentId":null,"timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"work"}});
+    fs::write(&child, format!("{header}\n{event}\n")).unwrap();
+    let open = |result_id: &str| {
+        let header = json!({"type":"session","version":3,"id":"parent","cwd":root});
+        let launch = json!({"type":"message","id":"launch","parentId":null,"message":{"role":"assistant",
+            "content":[{"type":"toolCall","name":"subagent","id":"call","arguments":{}}]}});
+        let result = json!({"type":"message","id":result_id,"parentId":"launch","message":{
+            "role":"toolResult","toolName":"subagent","toolCallId":"call",
+            "details":{"runId":"run","results":[{"sessionFile":child,"index":0}]}}});
+        fs::write(&parent, format!("{header}\n{launch}\n{result}\n")).unwrap();
+        let limits = Limits::default();
+        let parent = reopen_pi(&parent, "parent", &limits).unwrap();
+        let mut candidate = Candidate::reopen_pi_child(&child, "session-0", &parent, &limits)
+            .unwrap()
+            .in_source_scope(ROOT)
+            .unwrap();
+        let (activity, proof) = candidate.activity_with_proof(&limits).unwrap();
+        let version = candidate.capture_version(&limits).unwrap();
+        let measured = candidate.measure_lookup(&limits, Some(&version)).unwrap();
+        assert_eq!(proof, measured.relationship_proof().unwrap());
+        (activity, version, proof)
+    };
+    let (activity, version, old_proof) = open("answer");
     let time = now_ms() - 10;
     let mut first = observation(&queue, 0, time, CaptureSourceKind::PiJsonl).await;
+    first.locator.location = child.clone();
+    first.locator.pi_parent_ids = vec!["parent".into()];
+    first.source_version = version.clone();
+    first.bind_relationship(&old_proof).unwrap();
     let original = first.lookup_digest().unwrap();
-    first.bind_relationship(&Relationship::Unknown).unwrap();
-    assert_eq!(first.lookup_digest().unwrap(), original);
     queue
         .restore_acceptances(
             policy.revision,
@@ -151,13 +184,16 @@ async fn proved_parent_changes_lookup_and_selection_once_and_keeps_the_old_recei
             .new_deliveries,
         0
     );
+    let (current_activity, current_version, proof) = open("corrected");
+    assert_eq!((activity, &version), (current_activity, &current_version));
+    assert_eq!(old_proof.relationship(), proof.relationship());
+    assert_ne!(old_proof.digest(), proof.digest());
     for sequence in 1..=2 {
         let mut read = observation(&queue, 0, time, CaptureSourceKind::PiJsonl).await;
-        read.bind_relationship(&Relationship::Child {
-            parent_source_id: format!("{ROOT}/pi/parent"),
-            proof: "pi-subagents-v1".into(),
-        })
-        .unwrap();
+        read.locator.location = child.clone();
+        read.locator.pi_parent_ids = vec!["parent".into()];
+        read.source_version = version.clone();
+        read.bind_relationship(&proof).unwrap();
         assert!(!queue.verify_lookup(&policy, &mut read).await.unwrap());
         let digest = read.lookup_digest().unwrap();
         assert_ne!(digest, original);
@@ -166,6 +202,8 @@ async fn proved_parent_changes_lookup_and_selection_once_and_keeps_the_old_recei
             .await
             .unwrap();
         assert_eq!(result.new_deliveries, usize::from(sequence == 1));
+        let proof = proof.clone();
+        let old_proof = old_proof.clone();
         queue
             .read(move |tx| {
                 let bytes: Vec<u8> =
@@ -173,6 +211,8 @@ async fn proved_parent_changes_lookup_and_selection_once_and_keeps_the_old_recei
                         row.get(0)
                     })?;
                 let delivery: Delivery = serde_json::from_slice(&bytes)?;
+                assert!(delivery.matches_relationship(&proof));
+                assert!(!delivery.matches_relationship(&old_proof));
                 assert_eq!(delivery.lookup_digest(), Some(digest));
                 assert_eq!(delivery.identity.source_id, format!("{ROOT}/pi/session-0"));
                 Ok::<_, PolicyError>(())

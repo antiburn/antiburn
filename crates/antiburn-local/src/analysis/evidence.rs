@@ -1184,7 +1184,7 @@ pub struct ParseDiagnostics {
     #[serde(default)]
     pub records_replayed: u64,
     /// The aggregate includes input or output with no retained request.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub unallocated_usage: bool,
 }
 
