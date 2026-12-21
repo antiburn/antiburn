@@ -385,8 +385,7 @@ impl CliRoot {
             .project_path()
             .and_then(Path::to_str)
             .ok_or(Error::UnsupportedSource)?;
-        let project_key = project_key(cwd)?;
-        if self.project_key != project_key
+        if !project_key_matches(&self.project_key, cwd)?
             || name != crate::contract::hex(&Md5::digest(&metadata.cwd))
         {
             return Err(Error::SourceChanged);
@@ -518,7 +517,11 @@ impl crate::SourceLocator {
     ) -> Result<()> {
         limits.validate()?;
         let id = &self.native_session_id;
-        if self.format != crate::CaptureSourceKind::CursorCliAgentJsonl || !safe_id(id) {
+        if self.format != crate::CaptureSourceKind::CursorCliAgentJsonl
+            || self.native_agent_id.is_some()
+            || !self.pi_parent_ids.is_empty()
+            || !safe_id(id)
+        {
             return Err(Error::InvalidIdentity);
         }
         let (root, parent) = locator(&self.location, id)?;
@@ -536,8 +539,12 @@ impl crate::SourceLocator {
             return Err(Error::SourceExcluded);
         }
         let cwd = recorded_cwd.to_str().ok_or(Error::InvalidSource)?;
+        let root = CliRoot::open(root)?;
+        if !project_key_matches(&root.project_key, cwd)? {
+            return Err(Error::SourceChanged);
+        }
         let (current, _, _) =
-            CliRoot::open(root)?.chat_directory(id, limits, Instant::now() + super::SOURCE_TIME)?;
+            root.chat_directory(id, limits, Instant::now() + super::SOURCE_TIME)?;
         let mut matched = false;
         for spelling in chat_cwd_spellings(cwd) {
             let workspace = crate::contract::hex(&Md5::digest(spelling));
@@ -790,6 +797,17 @@ impl CliSource {
         }
         check_deadline(deadline)
     }
+}
+
+/// Unix project names can retain periods or replace all of them with hyphens.
+/// Only the project name uses this rule. The chat hash and approval use the CWD.
+fn project_key_matches(name: &str, cwd: &str) -> Result<bool> {
+    let key = project_key(cwd)?;
+    #[cfg(unix)]
+    if key.contains('.') && name == key.replace('.', "-") {
+        return Ok(true);
+    }
+    Ok(name == key)
 }
 
 /// Cursor uses a drive letter followed by two hyphens for Windows project

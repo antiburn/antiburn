@@ -102,7 +102,10 @@ ID. Its `schemaVersion` must be `1`, `hasConversation` must be true, and its
 top-level `cwd` must match an approved folder. In the observed
 `2026.11.22-e9042b2` sample, the chat workspace name is the lowercase MD5 of
 that exact CWD. On Unix the transcript project name drops the leading slash
-and replaces remaining slashes with hyphens. The Windows library recognizes
+and replaces remaining slashes with hyphens. The reader accepts either all
+periods preserved or all periods replaced with hyphens. A project name can
+match more than one CWD. The exact chat hash and folder approval still apply.
+The Windows library recognizes
 fixed-drive keys such as `C--Users-avery-work` for `C:\Users\avery\work`.
 Both bindings must
 match. The library rejects duplicate IDs across project roots, parent

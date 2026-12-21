@@ -66,7 +66,8 @@ and known optional tables. It does not copy a database, follow external paths or
 URLs, or treat a creation/import version as the runtime for the whole history.
 Each child and fork remains independent. The verified OpenCode `automation`
 table holds scheduler state and does not contribute capture rows or project
-evidence. The verified OpenCode 2.4.5 `blob_v2` catalog uses session labels
+evidence. This includes the observed 2.6.6 layout with nullable `timeout`
+and `event_position` text fields. The verified OpenCode 2.4.5 `blob_v2` catalog uses session labels
 and separate files. Neither the catalog nor those files enter capture.
 Owned `blob_ref` rows and proved in-store `blob` values remain available.
 Capture skips unknown tables and logs a warning. It still validates the
@@ -75,6 +76,8 @@ supported tables and does not read rows from unknown tables. See the
 This contract is separate from local parsing.
 
 For Cursor CLI uploads, Desktop needs the transcript's matching native sidecar.
+On Unix, the project directory can preserve periods or replace them all with
+hyphens. The chat hash and folder approval still require the exact working directory.
 An entry with no conversation does not qualify as a session and does not make
 discovery incomplete. See the [Cursor capture guide](cloud/cursor.md).
 

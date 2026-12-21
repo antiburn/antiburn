@@ -349,6 +349,100 @@ fn scoped_scan(kind: CaptureSourceKind, root: &Path) -> (PolicyOwner, ProviderSc
     (owner, scan)
 }
 
+/// Check the original store, durable locator and native export without a transport.
+#[test]
+#[ignore = "requires isolated, idle OpenCode and Cursor CLI sources"]
+fn recorded_store_exports_offline() {
+    use antiburn_cloud_capture::ProjectSelection;
+    let original = |key| {
+        let path = PathBuf::from(std::env::var_os(key).expect("missing isolated input"));
+        assert!(path.is_absolute() && path.canonicalize().is_ok_and(|p| p == path));
+        path
+    };
+    let cursor = original("AB_CURSOR_FILE");
+    let limits = Limits::default();
+    for (kind, root, project) in [
+        (
+            CaptureSourceKind::OpenCodeSqliteV2,
+            original("ANTIBURN_RECORDED_OPENCODE_DB"),
+            original("AB_OPENCODE_PROJECT"),
+        ),
+        (
+            CaptureSourceKind::CursorCliAgentJsonl,
+            cursor.ancestors().nth(2).unwrap().to_owned(),
+            original("AB_CURSOR_PROJECT"),
+        ),
+    ] {
+        let (owner, mut scan) = scoped_scan(kind, &root);
+        let selection = ProjectSelection::new(vec![project]).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut after = None;
+        let mut verified = 0;
+        let mut bytes = 0;
+        let mut excluded = 0;
+        loop {
+            let page = settled_page(&mut scan, after.as_deref(), &limits, &|_, _| false);
+            assert!(!page.partial);
+            for item in page.sources {
+                assert!(seen.insert(item.source_id().to_owned()));
+                let read = read_source(item, &limits, &|| true)
+                    .map_err(|(error, _)| error)
+                    .unwrap();
+                let locator =
+                    serde_json::from_slice(&serde_json::to_vec(&read.locator).unwrap()).unwrap();
+                let mut current = BuiltinProvider::new(kind, None)
+                    .reopen(&locator, &limits)
+                    .unwrap();
+                assert!(current.source_id() == read.candidate.source_id());
+                assert!(source_scan::matches_open_store(&owner, &locator, &current));
+                if selection.admit(&current).expect("check project").is_none() {
+                    excluded += 1;
+                    continue;
+                }
+                if kind == CaptureSourceKind::OpenCodeSqliteV2 {
+                    let (digest, size) = current
+                        .measure_sqlite_export(&limits, Some(&selection))
+                        .unwrap();
+                    assert!(
+                        size > 0
+                            && current
+                                .opencode_content_digest(&limits, &selection)
+                                .is_ok_and(|fresh| fresh == digest)
+                    );
+                    bytes += size;
+                } else {
+                    if current.source_path() != cursor {
+                        continue;
+                    }
+                    let digest = current.cursor_content_digest(&limits, &selection).unwrap();
+                    assert!(
+                        read.candidate
+                            .cursor_content_digest(&limits, &selection)
+                            .is_ok_and(|fresh| fresh == digest)
+                    );
+                    bytes += fs::metadata(&cursor).unwrap().len();
+                }
+                verified += 1;
+            }
+            if page.complete {
+                break;
+            }
+            assert!(page.next_cursor.is_some() && page.next_cursor != after);
+            after = page.next_cursor;
+        }
+        println!(
+            "store {kind:?} sources={} excluded={excluded} verified={verified} bytes={bytes}",
+            seen.len()
+        );
+        assert!(verified > 0);
+        if kind == CaptureSourceKind::OpenCodeSqliteV2 {
+            assert_eq!(verified + excluded, seen.len());
+        } else {
+            assert_eq!(verified, 1);
+        }
+    }
+}
+
 #[test]
 fn nested_pi_locators_reopen_the_exact_child_after_restart() {
     let store = TestStore::new();

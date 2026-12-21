@@ -7,6 +7,93 @@ use std::fs;
 
 const TRANSCRIPT: &[u8] = include_bytes!("../../../../../fixtures/cloud/cursor/cli-agent.jsonl");
 
+#[cfg(unix)]
+#[test]
+fn unix_project_keys_accept_only_complete_spellings() {
+    let cwd = "/work.dir/app.v2";
+    for key in ["work.dir-app.v2", "work-dir-app-v2"] {
+        assert!(project_key_matches(key, cwd).unwrap());
+    }
+    for key in ["work-dir-app.v2", "work.dir-app-v2", "work-dir-app-v20"] {
+        assert!(!project_key_matches(key, cwd).unwrap());
+    }
+    assert!(!project_key_matches("work.dir-app.v2", "/work-dir/app-v2").unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_project_key_collision_keeps_exact_cwd_and_chat_hash() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let project = base.join("app.v2");
+    let other = base.join("app-v2");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&other).unwrap();
+    let cwd = project.to_str().unwrap();
+    let key = cwd.strip_prefix('/').unwrap().replace(['/', '.'], "-");
+    let cursor = base.join(".cursor");
+    let root = cursor.join("projects").join(key).join("agent-transcripts");
+    let file = root.join("session/session.jsonl");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, TRANSCRIPT).unwrap();
+    let chat = cursor
+        .join("chats")
+        .join(crate::contract::hex(&Md5::digest(cwd)))
+        .join("session");
+    fs::create_dir_all(&chat).unwrap();
+    let write_metadata = |path: &Path| {
+        let record = json!({"schemaVersion":1, "hasConversation":true, "cwd":path});
+        fs::write(chat.join("meta.json"), record.to_string()).unwrap();
+    };
+    write_metadata(&project);
+    let limits = Limits::default();
+    let page = discover_cursor_cli_page(&root, None, &limits).unwrap();
+    assert!(!page.partial);
+    assert_eq!(page.candidates.len(), 1);
+    assert_eq!(page.candidates[0].source_path(), file);
+    let candidate = reopen_cursor_cli(&root, "session", &limits).unwrap();
+    let evidence = candidate.project_evidence().unwrap();
+    assert_eq!(evidence.project_path(), Some(project.as_path()));
+    let approved = ProjectSelection::new(vec![project.clone()]).unwrap();
+    let unrelated = ProjectSelection::new(vec![other.clone()]).unwrap();
+    assert!(approved.matches(&evidence).unwrap());
+    assert!(!unrelated.matches(&evidence).unwrap());
+    assert!(reopen_cursor_cli(&file, "session", &limits).is_err());
+
+    let mut locator = crate::SourceLocator {
+        format: crate::CaptureSourceKind::CursorCliAgentJsonl,
+        location: root.clone(),
+        native_session_id: "session".into(),
+        native_agent_id: None,
+        pi_parent_ids: Vec::new(),
+        source_scope_id: "test".into(),
+    };
+    let check = |saved: &crate::SourceLocator, path: &Path| {
+        saved.check_cursor_cli_access(&limits, path, false, &|_| true)
+    };
+    check(&locator, &project).unwrap();
+    assert!(matches!(check(&locator, &other), Err(Error::SourceChanged)));
+    locator.native_agent_id = Some("agent".into());
+    assert!(check(&locator, &project).is_err());
+    locator.native_agent_id = None;
+    locator.pi_parent_ids.push("parent".into());
+    assert!(check(&locator, &project).is_err());
+    locator.pi_parent_ids.clear();
+    locator.location = cursor.join("projects/unrelated/agent-transcripts");
+    fs::create_dir_all(&locator.location).unwrap();
+    assert!(matches!(
+        check(&locator, &project),
+        Err(Error::SourceChanged)
+    ));
+
+    write_metadata(&other);
+    assert!(candidate.project_evidence().is_err());
+    assert!(matches!(
+        reopen_cursor_cli(&root, "session", &limits),
+        Err(Error::SourceChanged)
+    ));
+}
+
 struct Child {
     _temp: tempfile::TempDir,
     root: PathBuf,
