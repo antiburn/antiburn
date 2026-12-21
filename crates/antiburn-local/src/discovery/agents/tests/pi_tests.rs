@@ -42,7 +42,7 @@ async fn replay_saved_pi_rosters_offline() {
 }
 
 async fn find_session_file_by_id(roots: &[PathBuf], id: &str) -> Option<PathBuf> {
-    match find_session_source(store_pages(roots.to_vec()), id).await {
+    match find_session_source(roots.to_vec(), id).await {
         DirectSessionSource::Found(SessionSource::File(path)) => Some(path),
         DirectSessionSource::Missing => None,
         _ => panic!("expected a Pi file or a missing source"),
@@ -97,6 +97,40 @@ async fn saved_workers_recover_after_arrival_and_recheck_replaced_headers() {
         find_session_file_by_id(roots, "one").await,
         Some(first.clone())
     );
+    // A same-length rewrite changes ownership without changing the roster paths.
+    let original = std::fs::read_to_string(&first).unwrap();
+    let changed = original.replace("time_parent.jsonl", "time_forged.jsonl");
+    assert_eq!(original.len(), changed.len());
+    std::fs::write(&first, changed).unwrap();
+    assert_eq!(
+        PiExplorer.list_subagents(&parent).await,
+        std::slice::from_ref(&second)
+    );
+    assert_eq!(find_session_file_by_id(roots, "one").await, None);
+    std::fs::write(&first, original).unwrap();
+    assert_eq!(PiExplorer.list_subagents(&parent).await.len(), 2);
+    #[cfg(unix)]
+    {
+        let directory = first.parent().unwrap();
+        let moved = directory.with_file_name("saved");
+        std::fs::rename(directory, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, directory).unwrap();
+        assert_eq!(
+            PiExplorer.list_subagents(&parent).await,
+            std::slice::from_ref(&second)
+        );
+        assert_eq!(find_session_file_by_id(roots, "one").await, None);
+        std::fs::remove_file(directory).unwrap();
+        std::fs::rename(moved, directory).unwrap();
+        let saved = first.with_extension("saved");
+        std::fs::rename(&first, &saved).unwrap();
+        std::os::unix::fs::symlink(&saved, &first).unwrap();
+        assert!(PiExplorer.list_subagents(&parent).await.is_empty());
+        assert_eq!(find_session_file_by_id(roots, "two").await, None);
+        std::fs::remove_file(&first).unwrap();
+        std::fs::rename(saved, &first).unwrap();
+        assert_eq!(PiExplorer.list_subagents(&parent).await.len(), 2);
+    }
     assert_eq!(find_session_file_by_id(roots, "log").await, None);
     let logs = store_pages(roots.to_vec())
         .collect(AgentKind::Pi, is_jsonl)
@@ -147,6 +181,7 @@ async fn saved_workers_recover_after_arrival_and_recheck_replaced_headers() {
     );
     save(&second, "two", &first).await;
     assert!(PiExplorer.locate_subagent(&parent, "two").await.is_none());
+    assert_eq!(find_session_file_by_id(roots, "two").await, None);
     let nested = first
         .with_extension("")
         .join("run")
@@ -165,6 +200,10 @@ async fn saved_workers_recover_after_arrival_and_recheck_replaced_headers() {
     save(&nested, "grandchild", &first).await;
     assert!(is_worker_path(&nested));
     assert_eq!(
+        find_session_file_by_id(roots, "grandchild").await,
+        Some(nested.clone())
+    );
+    assert_eq!(
         PiExplorer.locate_subagent(&first, "grandchild").await,
         Some(nested.clone())
     );
@@ -178,6 +217,10 @@ async fn saved_workers_recover_after_arrival_and_recheck_replaced_headers() {
         PiExplorer.list_subagents(&parent).await,
         [nested, first.clone()]
     );
+    write_rows(&parent, &[header("parent")]).await;
+    assert_eq!(find_session_file_by_id(roots, "new").await, None);
+    assert_eq!(find_session_file_by_id(roots, "grandchild").await, None);
+    write_rows(&parent, &[header("parent"), call("launch"), result(&first)]).await;
     tokio::fs::OpenOptions::new()
         .write(true)
         .open(&first)
@@ -290,6 +333,8 @@ async fn delegated_forks_require_a_matching_launch_and_an_exact_copied_branch() 
     ];
     write_rows(&parent, &rows).await;
     assert!(PiExplorer.list_subagents(&parent).await.is_empty());
+    let roots = [pi_sessions_dir(home.path())];
+    assert_eq!(find_session_file_by_id(&roots, "child").await, None);
     rows.extend([
         json!({"type":"message","id":"launch","parentId":"user","message":{"role":"assistant","content":[{"type":"toolCall","id":"call","name":"subagent"}]}}),
         json!({"type":"message","id":"result","parentId":"launch","message":{"role":"toolResult","toolName":"subagent","toolCallId":"call","details":{"asyncId":"run"}}}),
@@ -298,6 +343,18 @@ async fn delegated_forks_require_a_matching_launch_and_an_exact_copied_branch() 
     ]);
     write_rows(&parent, &rows).await;
     assert_eq!(
+        find_session_file_by_id(&roots, "child").await,
+        Some(path.clone())
+    );
+    let forged = path.with_file_name("time_forged.jsonl");
+    std::fs::copy(&path, &forged).unwrap();
+    crate::discovery::set_file_mtime(&path, 1_800_000_000);
+    crate::discovery::set_file_mtime(&forged, 1_800_000_001);
+    assert_eq!(
+        find_session_file_by_id(&roots, "child").await,
+        Some(path.clone())
+    );
+    assert_eq!(
         PiExplorer.list_subagents(&parent).await,
         std::slice::from_ref(&path)
     );
@@ -305,6 +362,7 @@ async fn delegated_forks_require_a_matching_launch_and_an_exact_copied_branch() 
     rewritten["message"]["content"] = json!("rewritten");
     write_rows(&path, &[copied, rewritten, owned]).await;
     assert!(PiExplorer.list_subagents(&parent).await.is_empty());
+    assert_eq!(find_session_file_by_id(&roots, "child").await, None);
 }
 
 #[test]

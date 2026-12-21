@@ -7,6 +7,10 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 
+mod journal;
+mod roster;
+use journal::{Action, Entry, Journal, journal};
+
 const MAX_HEADER: u64 = 64 * 1024;
 const MAX_JOURNAL: u64 = 16 * 1024 * 1024;
 const MAX_ENTRIES: usize = 65_536;
@@ -105,71 +109,31 @@ pub(super) fn header_id(path: &Path) -> Option<String> {
     (row["type"] == "session" && row["version"] == 3).then(|| identity(&row).map(str::to_owned))?
 }
 
-/// Read a complete generation. An interrupted final line cannot establish ownership.
-fn journal(path: &Path, budget: &mut u64) -> Option<(SourceStat, Vec<Value>)> {
-    let file = source_fs::open(path).ok()?;
-    let stat = SourceStat::from_open_std_file(&file)?;
-    if stat.size > MAX_JOURNAL {
-        return None;
-    }
-    *budget = budget.checked_sub(stat.size)?;
-    let mut rows = Vec::new();
-    let mut ids = HashSet::new();
-    for line in BufReader::new(file.take(stat.size)).lines() {
-        let line = line.ok()?;
-        let row: Value = serde_json::from_str(&line).ok()?;
-        let id = identity(&row)?;
-        if rows.is_empty() {
-            if row["type"] != "session" || row["version"] != 3 {
-                return None;
-            }
-        } else {
-            match row.get("parentId")? {
-                Value::Null if ids.is_empty() => {}
-                Value::String(parent) if ids.contains(parent) => {}
-                _ => return None,
-            }
-            if row["type"] == "session" || ids.len() == MAX_ENTRIES || !ids.insert(id.to_owned()) {
-                return None;
-            }
-        }
-        rows.push(row);
-    }
-    (!rows.is_empty() && generation(path)? == stat).then_some((stat, rows))
-}
-
 /// Retain the launch entry for each result so waits cannot cross branches.
-fn launches(rows: &[Value]) -> HashMap<(&str, &str), usize> {
+fn launches(rows: &[Entry]) -> HashMap<(&str, &str), usize> {
     let mut batches = HashMap::new();
     let mut launches = HashMap::new();
     let mut runs = HashMap::new();
     let mut parents = HashMap::new();
     let mut consumed = HashSet::new();
-    for (index, row) in rows.iter().enumerate().skip(1) {
-        let Some(id) = identity(row) else {
-            return HashMap::new();
-        };
-        let parent = row["parentId"].as_str();
+    for (index, row) in rows.iter().enumerate() {
+        let id = row.id.as_str();
+        let parent = row.parent.as_deref();
         parents.insert(id, parent);
-        let message = &row["message"];
         let batch = parent.and_then(|p| batches.get(p).copied());
-        if row["type"] == "usage" && matches!(row["kind"].as_str(), Some("subagent" | "cache_warm"))
-        {
+        if matches!(row.action, Action::ContinueBatch) {
             if let Some(batch) = batch {
                 batches.insert(id, batch);
             }
             continue;
         }
-        if row["type"] != "message" {
-            continue;
-        }
-        if message["role"] == "assistant" {
+        if matches!(row.action, Action::Assistant(_)) {
             batches.insert(id, index);
             continue;
         }
-        if message["role"] != "toolResult" {
+        let Action::Result(message) = &row.action else {
             continue;
-        }
+        };
         let Some(batch) = batch else { continue };
         batches.insert(id, batch);
         let Some(call) = message["toolCallId"].as_str() else {
@@ -178,13 +142,10 @@ fn launches(rows: &[Value]) -> HashMap<(&str, &str), usize> {
         let Some(name @ ("subagent" | "subagent_wait")) = message["toolName"].as_str() else {
             continue;
         };
-        let mut calls = rows[batch]["message"]["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|block| block["type"] == "toolCall" && block["id"] == call);
-        if !calls.next().is_some_and(|block| block["name"] == name)
-            || calls.next().is_some()
+        let Action::Assistant(calls) = &rows[batch].action else {
+            continue;
+        };
+        if calls.get(call).and_then(Option::as_deref) != Some(name)
             || !consumed.insert((batch, call))
             || message["isError"] == true
         {
@@ -259,27 +220,19 @@ fn launches(rows: &[Value]) -> HashMap<(&str, &str), usize> {
 }
 
 /// Require the exact copied branch prefix. Pruned and rewritten copies stay unresolved.
-fn owns_suffix(parent: &[Value], child: &[Value], launch: usize, fork: bool) -> bool {
-    let Some(start) = parse_ts(&child[0]["timestamp"]) else {
-        return false;
-    };
-    let Some(by_id) = parent
-        .iter()
-        .skip(1)
-        .map(|row| Some((identity(row)?, row)))
-        .collect::<Option<HashMap<_, _>>>()
-    else {
+fn owns_suffix(parent: &Journal, child: &Journal, launch: usize, fork: bool) -> bool {
+    let Some(start) = child.start else {
         return false;
     };
     let mut inherited = 0;
-    for row in &child[1..] {
-        let Some(original) = identity(row).and_then(|id| by_id.get(id)) else {
+    for row in &child.entries {
+        let Some(&original) = parent.by_id.get(&row.id) else {
             break;
         };
         if !fork
-            || *original != row
-            || (inherited > 0 && row["parentId"] != child[inherited]["id"])
-            || parse_ts(&row["timestamp"]).is_none_or(|ts| ts >= start)
+            || !parent.entries[original].same_record(row)
+            || (inherited > 0 && row.parent.as_ref() != Some(&child.entries[inherited - 1].id))
+            || row.timestamp.is_none_or(|ts| ts >= start)
         {
             return false;
         }
@@ -289,20 +242,26 @@ fn owns_suffix(parent: &[Value], child: &[Value], launch: usize, fork: bool) -> 
         if inherited == 0 {
             return false;
         }
-        let last = &child[inherited]["id"];
-        let mut cursor = &parent[launch];
-        while &cursor["id"] != last {
-            let Some(previous) = cursor["parentId"].as_str().and_then(|p| by_id.get(p)) else {
+        let last = &child.entries[inherited - 1].id;
+        if child
+            .entries
+            .get(inherited)
+            .and_then(|entry| entry.parent.as_ref())
+            != Some(last)
+        {
+            return false;
+        }
+        let mut cursor = &parent.entries[launch];
+        while &cursor.id != last {
+            let Some(&previous) = cursor.parent.as_ref().and_then(|p| parent.by_id.get(p)) else {
                 return false;
             };
-            cursor = previous;
+            cursor = &parent.entries[previous];
         }
     }
-    child.len() > inherited + 1
-        && (!fork || child[inherited + 1]["parentId"] == child[inherited]["id"])
-        && child[inherited + 1..].iter().all(|row| {
-            identity(row).is_some_and(|id| !by_id.contains_key(id))
-                && parse_ts(&row["timestamp"]).is_some_and(|ts| ts >= start)
+    child.entries.len() > inherited
+        && child.entries[inherited..].iter().all(|row| {
+            !parent.by_id.contains_key(&row.id) && row.timestamp.is_some_and(|ts| ts >= start)
         })
 }
 
@@ -326,15 +285,19 @@ pub(super) async fn verified(parent: &Path, descendants: bool) -> BTreeMap<Strin
                 return Vec::new();
             }
             files.extend(page.candidates);
+            if page.complete {
+                return files;
+            }
         }
-        files
+        // An unread directory can contain a second worker with the same ID.
+        Vec::new()
     };
     let (_, files) = tokio::join!(pages.send(AgentKind::Pi, 64, is_jsonl, send), collect);
     if files.is_empty() {
         return BTreeMap::new();
     }
     let parent = parent.to_owned();
-    match tokio::task::spawn_blocking(move || verify_tree(parent, files, MAX_JOURNAL * 4)).await {
+    match tokio::task::spawn_blocking(move || roster::verified_tree(parent, files)).await {
         Ok(roster) => roster,
         Err(error) => {
             tracing::warn!(%error, "Pi worker verification stopped");
@@ -381,14 +344,17 @@ fn verify(
     files: Vec<PathBuf>,
     budget: &mut u64,
 ) -> Option<BTreeMap<String, PathBuf>> {
-    let (stat, rows) = journal(parent, budget)?;
-    let id = identity(&rows[0])?;
+    let has_fork = files
+        .iter()
+        .any(|path| layout(path).is_some_and(|(_, fork)| fork));
+    let rows = journal(parent, budget, true, has_fork)?;
+    let id = rows.id.as_str();
     if layout(parent).is_none()
         && PiExplorer.recover_session_id_from_path(parent).as_deref() != Some(id)
     {
         return None;
     }
-    let launches = launches(&rows);
+    let launches = launches(&rows.entries);
     let mut found = BTreeMap::new();
     let mut seen = HashSet::new();
     for path in files {
@@ -398,13 +364,13 @@ fn verify(
         let Some(&launch) = launches.get(&(run, path.to_str()?)) else {
             continue;
         };
-        let Some((child_stat, child)) = journal(&path, budget) else {
+        let Some(child) = journal(&path, budget, false, fork) else {
             continue;
         };
-        let child_id = identity(&child[0])?;
-        if child_stat.identity == stat.identity
+        let child_id = child.id.as_str();
+        if child.stat.identity == rows.stat.identity
             || child_id == id
-            || child[0]["parentSession"].as_str() != parent.to_str()
+            || child.parent_session.as_deref() != parent.to_str()
             || !owns_suffix(&rows, &child, launch, fork)
         {
             continue;
@@ -415,5 +381,5 @@ fn verify(
             found.remove(child_id);
         }
     }
-    (generation(parent)? == stat).then_some(found)
+    (generation(parent)? == rows.stat).then_some(found)
 }

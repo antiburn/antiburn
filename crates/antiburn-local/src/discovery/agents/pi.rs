@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use crate::discovery::file_pages::{FilePages, is_jsonl};
 use crate::discovery::scanner::AgentKind;
 use crate::discovery::{
-    AgentExplorer, DirectSessionSource, DiscoveryBatch, SessionLog, SurfacePaths, WatchRoot,
-    env_path_when_real_home, home_dir,
+    AgentExplorer, DirectSessionSource, DiscoveryBatch, SessionLog, SessionSource, SurfacePaths,
+    WatchRoot, env_path_when_real_home, home_dir,
 };
 use async_trait::async_trait;
 use tokio::sync::mpsc;
@@ -64,7 +64,7 @@ impl AgentExplorer for PiExplorer {
 
     /// Find the newest file with the exact native ID across the Pi stores.
     async fn direct_session_source(&self, session_id: &str) -> DirectSessionSource {
-        find_session_source(session_pages(), session_id).await
+        find_session_source(configured_roots(), session_id).await
     }
 
     fn supports_subagents(&self) -> bool {
@@ -140,7 +140,21 @@ impl AgentExplorer for PiExplorer {
     }
 }
 
-async fn find_session_source(pages: FilePages, session_id: &str) -> DirectSessionSource {
+/// Derive the parent from the store layout. A worker can forge `parentSession`
+/// or launch a real descendant without a launch in the top-level session.
+fn top_level_parent(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let stem = path.ancestors().skip(3).step_by(3).find(|stem| {
+        stem.parent()
+            .and_then(Path::parent)
+            .is_some_and(|store| roots.iter().any(|root| root == store))
+    })?;
+    let mut parent = stem.as_os_str().to_owned();
+    parent.push(".jsonl");
+    Some(parent.into())
+}
+
+async fn find_session_source(roots: Vec<PathBuf>, session_id: &str) -> DirectSessionSource {
+    let pages = store_pages(roots.clone());
     let (send, mut receive) = mpsc::channel::<DiscoveryBatch>(1);
     let id = session_id.to_owned();
     let matches = move |path: &Path| {
@@ -155,8 +169,26 @@ async fn find_session_source(pages: FilePages, session_id: &str) -> DirectSessio
     };
     let select = async {
         let mut selected: Option<SessionLog> = None;
+        let mut last_parent = None;
+        let mut verified_path = None;
         while let Some(batch) = receive.recv().await {
             for candidate in batch.candidates {
+                let SessionSource::File(path) = &candidate.source else {
+                    continue;
+                };
+                if children::layout(path).is_some() {
+                    let Some(parent) = top_level_parent(path, &roots) else {
+                        continue;
+                    };
+                    // FilePages walks each tree depth first. Verify it once per lookup.
+                    if last_parent.as_ref() != Some(&parent) {
+                        verified_path = children::verified(&parent, true).await.remove(session_id);
+                        last_parent = Some(parent);
+                    }
+                    if verified_path.as_ref() != Some(path) {
+                        continue;
+                    }
+                }
                 if selected.as_ref().is_none_or(|current| {
                     candidate.updated_at > current.updated_at
                         || (candidate.updated_at == current.updated_at
@@ -184,8 +216,11 @@ pub(crate) fn sample_log_path(home: &Path) -> PathBuf {
 }
 
 fn session_pages() -> FilePages {
-    let roots = home_dir().map_or_else(Vec::new, |home| session_roots(&home));
-    store_pages(roots)
+    store_pages(configured_roots())
+}
+
+fn configured_roots() -> Vec<PathBuf> {
+    home_dir().map_or_else(Vec::new, |home| session_roots(&home))
 }
 
 fn store_pages(roots: Vec<PathBuf>) -> FilePages {
