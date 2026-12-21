@@ -1190,6 +1190,54 @@ fn cloud_final_refresh_failure_fences_the_proof_when_the_state_write_fails() {
 }
 
 #[test]
+fn cloud_refresh_sends_no_proof_when_auth_state_cannot_be_written() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    let temporary = fixture.directory.path().join("cloud/auth/state.tmp");
+    std::fs::create_dir(&temporary).unwrap();
+    for now in [200, 300] {
+        assert_eq!(
+            fixture.engine.refresh(now, || true),
+            Err(Failure::CredentialFailed)
+        );
+    }
+    assert_eq!(fixture.transport.calls.load(Ordering::Acquire), 1);
+    std::fs::remove_dir(&temporary).unwrap();
+    fixture.engine.refresh(400, || true).unwrap();
+    assert!(fixture.engine.status == AuthStatus::SignedIn);
+    assert_eq!(
+        *fixture.transport.seen.lock().unwrap(),
+        ["code", "synthetic-refresh-0"]
+    );
+}
+
+#[test]
+fn cloud_rejected_proof_is_not_resent_while_both_stores_fail() {
+    let mut fixture = Fixture::new();
+    fixture.sign_in();
+    let temporary = fixture.directory.path().join("cloud/auth/state.tmp");
+    let blocked = temporary.clone();
+    let vault = fixture.vault.clone();
+    let transport = Arc::new(FakeTransport {
+        exchange_failure: Mutex::new(Some(Failure::Rejected)),
+        on_exchange: Some(Arc::new(move || {
+            std::fs::create_dir(&blocked).unwrap();
+            vault.fail_write.store(true, Ordering::Release);
+        })),
+        ..FakeTransport::default()
+    });
+    fixture.engine.transport = Arc::new(transport.clone());
+    for now in [200, 1_000, 2_000] {
+        assert_eq!(
+            fixture.engine.refresh(now, || true),
+            Err(Failure::CredentialFailed)
+        );
+        assert!(fixture.engine.session().is_none());
+    }
+    assert_eq!(transport.calls.load(Ordering::Acquire), 1);
+}
+
+#[test]
 fn cloud_sign_out_during_a_refresh_delay_stops_later_exchanges() {
     let mut fixture = Fixture::new();
     fixture.sign_in();

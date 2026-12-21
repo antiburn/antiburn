@@ -2122,6 +2122,10 @@ impl Engine {
     /// unknown result or a restart sends the same proof again after a delay. The
     /// service decides: it returns a successor, or it rejects a spent proof and
     /// Desktop requires sign-in.
+    ///
+    /// Desktop sends no proof if it cannot write auth state. On a full or
+    /// read-only disk, the saved proof stays unused. A rejected proof that
+    /// Desktop cannot mark is not sent again while writes fail.
     fn rotate_refresh(
         &mut self,
         guard: &mut Guard,
@@ -2131,6 +2135,13 @@ impl Engine {
         started_at: i64,
         current: &impl Fn() -> bool,
     ) -> Result<(), Failure> {
+        guard.write(&record).inspect_err(|failure| {
+            tracing::warn!(
+                stage = "save_state",
+                ?failure,
+                "Cloud refresh could not save auth state"
+            );
+        })?;
         let refresh = credential.refresh_token.clone();
         let exchange_started = std::time::Instant::now();
         let diagnostic = Arc::new(std::sync::OnceLock::new());

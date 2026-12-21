@@ -368,6 +368,8 @@ Desktop logs can identify the failed refresh step, the type of failure,
 the HTTP status when available, and elapsed milliseconds. They also identify
 the step that stops sign-in before the browser opens.
 
+Before it sends a refresh, Desktop writes auth state. If that write fails,
+Desktop sends nothing and keeps the saved proof for a later attempt.
 Desktop keeps the active generation and the saved proof while it sends a
 refresh. A lost reply, a timeout, or an HTTP error such as `429` or `503` does
 not show whether the service used the proof. Desktop stops service reads and
