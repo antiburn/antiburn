@@ -300,6 +300,24 @@ async fn parallel_workers_use_their_own_run_and_exact_saved_path() {
         [first.clone(), second]
     );
     for index in [2, 4] {
+        let mut mixed = waited.clone();
+        let call = &waited[index]["message"]["toolCallId"];
+        let previous = &waited[index]["parentId"];
+        mixed[index]["parentId"] = json!("interleaved");
+        mixed.insert(
+            index,
+            json!({"type":"message","id":"interleaved","parentId":previous,
+            "message":{"role":"toolResult","toolName":"read","toolCallId":call}}),
+        );
+        write_rows(&parent, &mixed);
+        assert!(PiExplorer.list_subagents(&parent).await.is_empty());
+        mixed[index]["message"]["toolCallId"] = json!("other");
+        mixed[index - 1]["message"]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"toolCall","name":"read","id":"other"}));
+        write_rows(&parent, &mixed);
+        assert_eq!(PiExplorer.list_subagents(&parent).await.len(), 2);
         waited[index]["message"]["isError"] = json!(true);
         write_rows(&parent, &waited);
         assert!(PiExplorer.list_subagents(&parent).await.is_empty());

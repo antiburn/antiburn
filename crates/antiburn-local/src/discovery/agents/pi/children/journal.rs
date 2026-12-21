@@ -22,6 +22,7 @@ pub(super) struct Entry {
 pub(super) enum Action {
     Assistant(HashMap<String, Option<String>>),
     Result(Value),
+    OtherResult(Option<String>),
     ContinueBatch,
     Other,
 }
@@ -54,13 +55,12 @@ impl Action {
                 Self::Assistant(calls)
             }
             Some("toolResult") => {
-                // Other tools can sit between the launch and its result.
-                // Keep their position in the batch, but discard their output.
+                // Another tool can claim a pending delegation ID. Discard its output.
                 if !matches!(
                     message["toolName"].as_str(),
                     Some("subagent" | "subagent_wait")
                 ) {
-                    return Self::ContinueBatch;
+                    return Self::OtherResult(message["toolCallId"].as_str().map(str::to_owned));
                 }
                 if let Some(fields) = message.as_object_mut() {
                     fields.retain(|key, _| {

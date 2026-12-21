@@ -111,7 +111,7 @@ pub(super) fn header_id(path: &Path) -> Option<String> {
 
 /// Retain the launch entry for each result so waits cannot cross branches.
 fn launches(rows: &[Entry]) -> Option<HashMap<(&str, &str), usize>> {
-    let mut batches = HashMap::new();
+    let mut batches = HashMap::<&str, usize>::new();
     let mut launches = HashMap::new();
     let mut runs = HashMap::new();
     let mut parents = HashMap::new();
@@ -126,7 +126,20 @@ fn launches(rows: &[Entry]) -> Option<HashMap<(&str, &str), usize>> {
         let parent = row.parent.as_deref();
         parents.insert(id, parent);
         let batch = parent.and_then(|p| batches.get(p).copied());
-        if matches!(row.action, Action::ContinueBatch) {
+        if matches!(row.action, Action::ContinueBatch | Action::OtherResult(_)) {
+            if let Action::OtherResult(call) = &row.action {
+                let call = call.as_deref()?;
+                if let Some(batch) = batch
+                    && let Action::Assistant(calls) = &rows[batch].action
+                    && matches!(
+                        calls.get(call).and_then(Option::as_deref),
+                        Some("subagent" | "subagent_wait")
+                    )
+                    && !consumed.contains(&(batch, call))
+                {
+                    return None;
+                }
+            }
             if let Some(batch) = batch {
                 batches.insert(id, batch);
             }

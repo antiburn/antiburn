@@ -317,6 +317,44 @@ fn failed_launch_cannot_prove_a_saved_child() {
 }
 
 #[test]
+fn another_tool_cannot_claim_a_launch_or_wait_call_id() {
+    for wait in [false, true] {
+        let mut pair = Pair::new(false);
+        if wait {
+            pair.launch[4]["message"]["details"] = json!({"asyncId":"run"});
+            pair.launch.extend([
+                call("wait", "answer", "subagent_wait"),
+                result(
+                    "done",
+                    "wait",
+                    "subagent_wait",
+                    "wait",
+                    json!({"completions":[{"runId":"run","results":[{"sessionFile":pair.child}]}]}),
+                ),
+            ]);
+        }
+        let mut valid = pair.launch.pop().unwrap();
+        let mut other = result(
+            "other",
+            valid["parentId"].as_str().unwrap(),
+            "read",
+            valid["message"]["toolCallId"].as_str().unwrap(),
+            json!({}),
+        );
+        valid["parentId"] = json!("other");
+        pair.launch.extend([other.clone(), valid]);
+        assert!(matches!(pair.open(), Err(Error::InvalidSource)));
+        other["message"]["toolCallId"] = json!("read");
+        pair.launch[if wait { 5 } else { 2 }]["message"]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"toolCall","id":"read","name":"read"}));
+        pair.launch[if wait { 6 } else { 4 }] = other;
+        pair.open().unwrap();
+    }
+}
+
+#[test]
 fn sibling_results_for_the_same_call_are_ambiguous() {
     let mut pair = Pair::new(false);
     let mut failed = result("failed", "launch", "subagent", "launch", json!({}));
