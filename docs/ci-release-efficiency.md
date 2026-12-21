@@ -43,6 +43,8 @@ full coverage. The `rust_platforms` output lists the Cargo arguments per host.
   Shared source, fixtures and build scripts also select consumers, including
   optional, development, build and platform dependencies. Update
   `CROSS_WORKSPACE_INPUTS` when Rust reads a file outside this graph.
+  Changes to `scripts/desktop-family-replay.sh` select `antiburn` because
+  the Desktop folder sync tests read that script.
 - Backend validation runs Clippy, Nextest and doctests for the selected
   packages. Linux checks formatting. Native checks use Windows and macOS for
   shared code and platform inputs. Full runs also include Linux ARM64.
