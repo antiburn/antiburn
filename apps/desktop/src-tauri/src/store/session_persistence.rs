@@ -594,6 +594,14 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
                       AND excluded.activity_source <> 'event'
                      THEN session.updated_at_epoch
                  WHEN excluded.activity_source = 'event'
+                      AND excluded.updated_at_epoch IS NOT NULL
+                      AND excluded.environment_key = 'native'
+                      AND excluded.source_kind = 'file'
+                      AND excluded.activity_cursor <> ''
+                      AND (excluded.activity_cursor <> session.activity_cursor
+                           OR excluded.source_fingerprint <> session.source_fingerprint)
+                     THEN excluded.updated_at_epoch
+                 WHEN excluded.activity_source = 'event'
                       AND session.activity_source = 'event'
                      THEN MAX(COALESCE(excluded.updated_at_epoch, 0),
                               COALESCE(session.updated_at_epoch, 0))

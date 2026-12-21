@@ -273,9 +273,9 @@ pub struct SessionRecord {
     /// filesystem mtime is retained only when the source has no usable event
     /// timestamp; see [`Self::activity_source`].
     pub updated_at_epoch: Option<i64>,
-    /// Fingerprint of the complete activity source set: parent size plus the
-    /// identities and sizes of any child transcripts. Used as the cheap gate
-    /// before re-reading transcript suffixes for semantic activity.
+    /// For native files, this tracks parent size and worker generations.
+    /// Leave it empty if activity recovery is uncertain. A changed cursor
+    /// or parent fingerprint lets a verified event replace a later timestamp.
     pub activity_cursor: String,
     /// Provenance of `updated_at_epoch`: `event` for a meaningful transcript
     /// event, `mtime` for the filesystem fallback, or `unknown` for sources

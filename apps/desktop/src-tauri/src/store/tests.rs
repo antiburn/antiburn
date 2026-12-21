@@ -10,6 +10,7 @@ use super::model::{
 };
 use super::*;
 
+mod activity_persistence_integration_tests;
 mod activity_tests;
 #[cfg(feature = "analytics")]
 mod analytics_identity_integration_tests;
