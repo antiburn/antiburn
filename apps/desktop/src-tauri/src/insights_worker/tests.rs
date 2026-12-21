@@ -12,19 +12,11 @@ use crate::analytics::ingested_incidents::IngestedIncidentKind;
 use crate::store::EvidenceStatus;
 use crate::store::{Remediation, RemediationEvidenceGuard, RemediationState};
 
+mod insights_worker_integration_tests;
 mod resume_tests;
 mod supervision_tests;
 
-#[tokio::test]
-async fn cursor_claim_rejects_a_composer_label_for_another_id() {
-    let mut row = record("selected");
-    row.key = SessionKey::new("native", "cursor", "selected");
-    row.source_kind = "inline".into();
-    row.source_label = "cursor-desktop:synthetic:other".into();
-    let pass = run_record_pass(&row, PassSignal::new(), 1, store()).await;
-    assert_eq!(pass.outcome, PassOutcome::SourceMissing);
-    assert!(pass.evidence.is_none());
-}
+use insights_worker_integration_tests::{record, store};
 
 #[tokio::test]
 async fn reserved_live_turns_alternate_source_families_without_projection_work() {
@@ -47,31 +39,6 @@ async fn reserved_live_turns_alternate_source_families_without_projection_work()
     let idle = || async { Ok(false) };
     assert!(process_next_live(&mut next, &idle, &file).await.unwrap());
     assert_eq!(file_turns.load(Ordering::SeqCst), 11);
-}
-
-fn store() -> Store {
-    Store::open_in_memory(std::path::Path::new("/tmp/antiburn-worker-test")).unwrap()
-}
-
-fn record(id: &str) -> SessionRecord {
-    SessionRecord {
-        key: SessionKey::new("native", "claude-code", id),
-        source_kind: "file".into(),
-        source_label: format!("/tmp/{id}.jsonl"),
-        wsl_distro: None,
-        title: None,
-        title_source: None,
-        cwd: None,
-        recorded_cwd: Some(String::new()),
-        project_root: None,
-        surface: "cli".into(),
-        updated_at_epoch: Some(100),
-        activity_cursor: String::new(),
-        activity_source: "event".into(),
-        subagent_count: 0,
-        fork_parent_session_id: None,
-        source_fingerprint: Some(format!("sv1:{id}")),
-    }
 }
 
 fn claim(store: &Store, id: &str, now: i64) -> EvidenceClaim {

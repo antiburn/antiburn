@@ -255,6 +255,16 @@ type RecordAnalyzer<'a> = dyn Fn(
     + Sync
     + 'a;
 
+fn cursor_claim_outcome(
+    error: antiburn_local::discovery::agents::cursor::ClaimError,
+) -> PassOutcome {
+    use antiburn_local::discovery::agents::cursor::ClaimError;
+    match error {
+        ClaimError::Changed => PassOutcome::SourceChanged,
+        ClaimError::Missing => PassOutcome::SourceMissing,
+    }
+}
+
 /// `store` is a cheap handle (see [`Store`]'s doc comment): this clones it
 /// once per pass into a [`FencedTurnRowStore`] stamped with `claim_fence`,
 /// so turn rows this pass writes are attributable and cleaned up correctly
@@ -296,9 +306,13 @@ fn run_record_pass(
             let cursor_claim = cursor_claim.clone();
             Box::pin(async move {
                 let source = if let Some((store, label)) = cursor_claim {
-                    analysis::locate_cursor_claim(store, label, session_id.clone()).await
+                    analysis::locate_cursor_claim(store, label, session_id.clone())
+                        .await
+                        .map_err(cursor_claim_outcome)
                 } else if let Some((format, cursor)) = opencode_database {
-                    analysis::locate_opencode_database(&session_id, format, &cursor).await
+                    analysis::locate_opencode_database(&session_id, format, &cursor)
+                        .await
+                        .ok_or(PassOutcome::SourceMissing)
                 } else {
                     return analysis::analyze_for_evidence(
                         agent,
@@ -311,12 +325,11 @@ fn run_record_pass(
                     )
                     .await;
                 };
-                let Some(source) = source else {
-                    return analysis::unavailable_evidence_pass(
-                        PassOutcome::SourceMissing,
-                        None,
-                        None,
-                    );
+                let source = match source {
+                    Ok(source) => source,
+                    Err(outcome) => {
+                        return analysis::unavailable_evidence_pass(outcome, None, None);
+                    }
                 };
                 analysis::analyze_located_for_evidence(
                     agent,

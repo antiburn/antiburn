@@ -82,6 +82,8 @@ impl AgentExplorer for PiExplorer {
         children::verified(parent, false).await.remove(id)
     }
 
+    /// Read the current header on a blocking thread. The ID alone cannot
+    /// prove that the file still belongs to a previously listed parent.
     fn subagent_id(&self, path: &Path) -> Option<String> {
         children::header_id(path)
     }

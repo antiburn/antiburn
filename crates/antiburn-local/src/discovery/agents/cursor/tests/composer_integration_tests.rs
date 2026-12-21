@@ -153,7 +153,7 @@ async fn ide_inline_and_desktop_chunked_composers_use_the_shared_local_store() {
             &access
         )
         .await
-        .is_none()
+        .is_err_and(|error| error == ClaimError::Missing)
     );
     for surface in ["desktop", "ide"] {
         let expected = format!("cursor-desktop:{surface}:{surface}-composer");
@@ -165,7 +165,7 @@ async fn ide_inline_and_desktop_chunked_composers_use_the_shared_local_store() {
             panic!("expected an inline composer")
         };
         let id = format!("{surface}-composer");
-        let Some(SessionSource::Inline {
+        let Ok(SessionSource::Inline {
             content: reopened, ..
         }) = claimed::claimed_source_in(home.path(), &expected, &id, &access).await
         else {
@@ -175,7 +175,7 @@ async fn ide_inline_and_desktop_chunked_composers_use_the_shared_local_store() {
         assert!(
             claimed::claimed_source_in(home.path(), &expected, "wrong", &access)
                 .await
-                .is_none()
+                .is_err_and(|error| error == ClaimError::Missing)
         );
         let records = content
             .lines()
@@ -207,7 +207,7 @@ async fn ide_inline_and_desktop_chunked_composers_use_the_shared_local_store() {
             &access
         )
         .await
-        .is_none()
+        .is_err_and(|error| error == ClaimError::Missing)
     );
 
     kv(
@@ -231,7 +231,7 @@ async fn ide_inline_and_desktop_chunked_composers_use_the_shared_local_store() {
             &access
         )
         .await
-        .is_none()
+        .is_err_and(|error| error == ClaimError::Missing)
     );
 }
 
@@ -251,7 +251,16 @@ fn claim_rejects_commits_to_either_store_during_a_read() {
                 .unwrap();
             Some(SessionSource::File(path.clone()))
         });
-        assert!(source.is_none());
+        assert!(matches!(source, Err(ClaimError::Changed)));
+        let missing_during_commit = claimed::consistent_source(&global, &workspace, || {
+            db.execute_batch("INSERT INTO changed VALUES (1)").unwrap();
+            None
+        });
+        assert!(matches!(missing_during_commit, Err(ClaimError::Changed)));
+        assert!(matches!(
+            claimed::consistent_source(&global, &workspace, || None),
+            Err(ClaimError::Missing)
+        ));
     }
 }
 
@@ -268,7 +277,7 @@ async fn transcript_claim_keeps_a_child_without_its_parent_and_rejects_stale_pat
     tokio::fs::write(&path, partial).await.unwrap();
     let access = ProjectAccessSnapshot::new(HashSet::new(), || true);
     let label = path.to_str().unwrap();
-    let Some(SessionSource::Inline { content, .. }) =
+    let Ok(SessionSource::Inline { content, .. }) =
         claimed::claimed_source_in(home.path(), label, "child", &access).await
     else {
         panic!("missing transcript")
@@ -279,13 +288,13 @@ async fn transcript_claim_keeps_a_child_without_its_parent_and_rejects_stale_pat
     assert!(
         claimed::claimed_source_in(home.path(), label, "other", &access)
             .await
-            .is_none()
+            .is_err_and(|error| error == ClaimError::Missing)
     );
     tokio::fs::remove_file(&path).await.unwrap();
     assert!(
         claimed::claimed_source_in(home.path(), label, "child", &access)
             .await
-            .is_none()
+            .is_err_and(|error| error == ClaimError::Missing)
     );
 }
 

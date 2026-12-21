@@ -1362,7 +1362,11 @@ impl PiStreamState {
     /// Follow only accounting rows and sibling results on this entry's ancestry.
     fn call_batch(&self, value: &Value) -> Option<String> {
         if value["type"] == "message" && value["message"]["role"] == "assistant" {
-            return thread_identity_field(value, "id");
+            // Each result in the chain retains a copy of this ID.
+            return pi_subagent_id(value, "id")
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
         }
         if native::reviewed_usage(value)
             || (value["type"] == "message" && value["message"]["role"] == "toolResult")
@@ -1570,7 +1574,12 @@ impl PiStreamState {
                 self.subagent_incomplete = true;
                 continue;
             };
-            let key = subagent_call_key(value["id"].as_str(), id);
+            let batch = value["id"].as_str();
+            if batch.is_some_and(|id| id.len() > crate::analysis::EVIDENCE_STRING_CAP) {
+                self.subagent_incomplete = true;
+                continue;
+            }
+            let key = subagent_call_key(batch, id);
             if self.subagent_calls.contains_key(&key) {
                 self.subagent_incomplete = true;
                 continue;
@@ -2507,6 +2516,30 @@ mod tests {
                      "usage":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0}}]
             })).collect::<Vec<_>>()}
         }})
+    }
+
+    #[test]
+    fn oversized_assistant_ids_do_not_propagate_to_pi_call_batches() {
+        let mut state = PiStreamState {
+            scope_enabled: true,
+            ..PiStreamState::default()
+        };
+        let mut sink = SubagentSink::default();
+        let oversized = "a".repeat(crate::analysis::EVIDENCE_STRING_CAP + 1);
+        let mut call = subagent_call();
+        call["id"] = json!(oversized);
+        state.observe(call, false, &mut sink);
+        for (id, parent) in [("first", oversized.as_str()), ("second", "first")] {
+            state.observe(
+                json!({"type":"message","id":id,"parentId":parent,"timestamp":2,
+                    "message":{"role":"toolResult","toolName":"read","toolCallId":id,"content":[]}}),
+                false,
+                &mut sink,
+            );
+            assert!(state.policy_by_id[id].call_batch.is_none());
+        }
+        assert!(state.subagent_calls.is_empty());
+        assert!(state.subagent_incomplete);
     }
 
     #[test]

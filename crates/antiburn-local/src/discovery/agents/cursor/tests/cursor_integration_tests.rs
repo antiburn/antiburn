@@ -1439,7 +1439,7 @@ async fn test_cursor_discovers_store_db_sessions() {
     assert!(content.contains("Here is the outage analysis."));
     let access = ProjectAccessSnapshot::new(HashSet::new(), || true);
     let label = logs[0].log.source_label();
-    let Some(SessionSource::Inline {
+    let Ok(SessionSource::Inline {
         content: reopened, ..
     }) = claimed::claimed_source_in(home.path(), &label, "store-session-1", &access).await
     else {
@@ -1449,7 +1449,7 @@ async fn test_cursor_discovers_store_db_sessions() {
     assert!(
         claimed::claimed_source_in(home.path(), &label, "wrong", &access)
             .await
-            .is_none()
+            .is_err_and(|error| error == ClaimError::Missing)
     );
 }
 
@@ -1676,7 +1676,7 @@ async fn test_cursor_cli_session_uses_store_db_name_and_backfills_cwd() {
     let metadata = scanner::parse_session_metadata_str(content);
     assert_eq!(metadata.session_id.as_deref(), Some(session_id));
     let access = ProjectAccessSnapshot::new(HashSet::new(), || true);
-    let Some(SessionSource::Inline {
+    let Ok(SessionSource::Inline {
         content: reopened, ..
     }) =
         claimed::claimed_source_in(home.path(), &logs[0].source_label(), session_id, &access).await
@@ -1694,6 +1694,25 @@ async fn test_cursor_cli_session_uses_store_db_name_and_backfills_cwd() {
         Some(repo_root.to_string_lossy().as_ref()),
         "cwd must be backfilled from the agent-transcripts side"
     );
+
+    tokio::fs::remove_file(&transcript).await.unwrap();
+    let logs = discover_recent_in(home.path(), current_unix_epoch_for_tests(), 3600, None).await;
+    assert_eq!(logs.len(), 1);
+    let SessionSource::Inline { label, content, .. } = &logs[0].source else {
+        panic!("expected a store source")
+    };
+    assert!(label.starts_with("cursor-store:"));
+    assert_eq!(
+        scanner::parse_session_metadata_str(content).cwd,
+        metadata.cwd
+    );
+    let Ok(SessionSource::Inline {
+        content: reopened, ..
+    }) = claimed::claimed_source_in(home.path(), label, session_id, &access).await
+    else {
+        panic!("missing store source")
+    };
+    assert_eq!(&reopened, content);
 }
 
 #[tokio::test]
@@ -1769,6 +1788,19 @@ async fn agent_fixture_keeps_distinct_sessions_and_detects_marked_fork() {
         embedded_fork_observation(content_by_id[unrelated_id]).is_none(),
         "a fork title without an exact copied prefix must fail closed"
     );
+    let access = ProjectAccessSnapshot::new(HashSet::new(), || true);
+    for id in [child_id, unrelated_id] {
+        let path = project_dir
+            .join("agent-transcripts")
+            .join(id)
+            .join(format!("{id}.jsonl"));
+        let Ok(SessionSource::Inline { content, .. }) =
+            claimed::claimed_source_in(home.path(), path.to_str().unwrap(), id, &access).await
+        else {
+            panic!("missing transcript {id}")
+        };
+        assert_eq!(&content, content_by_id[id]);
+    }
 }
 
 #[test]
@@ -1836,6 +1868,11 @@ async fn test_cursor_dedupes_duplicate_transcript_and_desktop_session_ids() {
         .await
         .unwrap();
 
+    let chat = home.path().join(".cursor/chats/fixture/shared-session");
+    tokio::fs::create_dir_all(&chat).await.unwrap();
+    tokio::fs::write(chat.join("meta.json"), r#"{"title":"Transcript title"}"#)
+        .await
+        .unwrap();
     let logs = discover_recent_in(home.path(), 1_775_083_400, 3600, None).await;
     assert_eq!(logs.len(), 1);
     let content = match &logs[0].source {
@@ -1845,6 +1882,21 @@ async fn test_cursor_dedupes_duplicate_transcript_and_desktop_session_ids() {
     };
     assert!(content.contains("Explain the architecture"));
     assert!(!content.contains("short transcript"));
+    assert!(content.contains("Transcript title"));
+    let access = ProjectAccessSnapshot::new(HashSet::new(), || true);
+    let Ok(SessionSource::Inline {
+        content: reopened, ..
+    }) = claimed::claimed_source_in(
+        home.path(),
+        &logs[0].source_label(),
+        "shared-session",
+        &access,
+    )
+    .await
+    else {
+        panic!("missing composer")
+    };
+    assert_eq!(&reopened, content);
 }
 
 fn current_unix_epoch_for_tests() -> i64 {

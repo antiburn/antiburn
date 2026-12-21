@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 mod claimed;
 mod composer_index;
-pub use claimed::claimed_source;
+pub use claimed::{ClaimError, claimed_source, try_claimed_source};
 #[cfg(test)]
 #[path = "cursor/tests/composer_integration_tests.rs"]
 mod composer_tests;
@@ -481,7 +481,7 @@ async fn discover_agent_transcripts(
         }
     }
 
-    annotate_cursor_agent_forks(&mut out);
+    annotate_cursor_agent_forks(out.iter_mut().map(|candidate| &mut candidate.log.source));
     out
 }
 
@@ -677,11 +677,20 @@ async fn discover_store_db_sessions_with_project_access(
     .await
     .unwrap_or_default();
 
-    // store.db's `meta` blob doesn't carry the workspace path. When the same
-    // session also has an agent-transcript on disk (same UUID), backfill cwd
-    // from the agent-transcript project dir so dedup against AgentTranscript
-    // collapses to one row. Also rewrites the inline synthetic metadata line
-    // so the scanner sees `cwd` / `workspacePath` populated.
+    backfill_store_workspaces(home, &mut candidates, access).await;
+    candidates
+}
+
+/// Discovery and claim reads must put the same workspace in the inline header,
+/// even when only the transcript directory remains.
+async fn backfill_store_workspaces(
+    home: &Path,
+    candidates: &mut [CursorDiscoveredSession],
+    access: &ProjectAccessSnapshot,
+) {
+    if candidates.iter().all(|item| item.workspace_hint.is_some()) {
+        return;
+    }
     let projects_dir = home.join(".cursor").join("projects");
     let workspace_map = collect_workspace_paths(home).await;
     let mut workspace_decode_cache: HashMap<String, Option<String>> = HashMap::new();
@@ -714,7 +723,6 @@ async fn discover_store_db_sessions_with_project_access(
             *content = patch_session_cwd_inline(content, &cwd);
         }
     }
-    candidates
 }
 
 /// Rewrite the first line of an inline synthetic session payload so its
@@ -1442,15 +1450,13 @@ fn prepend_cursor_metadata_line(
     }
 }
 
-fn annotate_cursor_agent_forks(candidates: &mut [CursorDiscoveredSession]) {
-    let snapshots = candidates
+fn annotate_cursor_agent_forks<'a>(sources: impl Iterator<Item = &'a mut SessionSource>) {
+    let mut sources = sources.collect::<Vec<_>>();
+    let snapshots = sources
         .iter()
         .enumerate()
-        .filter_map(|(index, candidate)| {
-            if candidate.priority != CursorSourcePriority::AgentTranscript {
-                return None;
-            }
-            let SessionSource::Inline { content, .. } = &candidate.log.source else {
+        .filter_map(|(index, source)| {
+            let SessionSource::Inline { content, .. } = source else {
                 return None;
             };
             let metadata = content
@@ -1516,7 +1522,7 @@ fn annotate_cursor_agent_forks(candidates: &mut [CursorDiscoveredSession]) {
             inherited_item_count: parent.5.len().try_into().ok(),
             extractor_version: "cursor-agent-transcript-v1".to_string(),
         };
-        if let SessionSource::Inline { content, .. } = &mut candidates[*child_index].log.source {
+        if let SessionSource::Inline { content, .. } = &mut sources[*child_index] {
             set_embedded_fork_observation(content, &observation);
         }
     }
