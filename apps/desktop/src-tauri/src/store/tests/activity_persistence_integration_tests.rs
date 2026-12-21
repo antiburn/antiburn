@@ -87,6 +87,23 @@ fn failed_file_recovery_clears_the_old_event_until_a_retry_succeeds() {
 }
 
 #[test]
+fn a_verified_empty_rewrite_clears_the_event_and_keeps_the_new_cursor() {
+    let store = store();
+    let mut record = session("empty-rewrite", 2_000);
+    record.activity_source = "event".into();
+    record.source_fingerprint = Some("before".into());
+    save_and_read(&store, &record);
+    record.activity_source = "unknown".into();
+    record.updated_at_epoch = None;
+    record.source_fingerprint = Some("after".into());
+    record.activity_cursor = "after".into();
+    let saved = save_and_read(&store, &record);
+    assert_eq!(saved.updated_at_epoch, None);
+    assert_eq!(saved.activity_source, "unknown");
+    assert_eq!(saved.activity_cursor, "after");
+}
+
+#[test]
 fn an_older_opencode_page_cannot_rewind_activity_on_a_revision_change() {
     let store = store();
     let mut record = session("page", 2_000);

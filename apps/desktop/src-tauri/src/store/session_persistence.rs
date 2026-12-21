@@ -538,11 +538,11 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
         .as_ref()
         .is_some_and(|(_, cursor, _)| cursor != &record.activity_cursor);
     // A retry must not reuse the old event with the refreshed file fingerprint.
-    let activity_recovery_pending = record.key.environment_key == "native"
+    let clear_file_activity = record.key.environment_key == "native"
         && record.source_kind == "file"
         && record.activity_source == "unknown"
         && record.updated_at_epoch.is_none()
-        && record.activity_cursor.is_empty();
+        && (record.activity_cursor.is_empty() || record.source_fingerprint.is_some());
     // Conflict updates preserve the incarnation. Only new rows advance the counter.
     let incarnation = match previous_state {
         Some((_, _, incarnation)) => incarnation,
@@ -705,7 +705,7 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
             source_format,
             record.recorded_cwd,
             record.project_root,
-            activity_recovery_pending,
+            clear_file_activity,
         ],
     )?;
 

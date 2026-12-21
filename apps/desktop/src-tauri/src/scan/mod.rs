@@ -3606,14 +3606,14 @@ async fn semantic_activity_for_log(
     let mut latest = previous
         .filter(|state| state.activity_source == "event")
         .filter(|state| {
-            if state.subagent_count > 0 {
+            if state.subagent_count > 0 || !children.is_empty() {
                 return read.map_or(!log.environment.is_native(), |read| {
                     (!log.environment.is_native() && !preview_is_complete && read.grew_since(state))
                         || source_read::keep_child_activity(state, read, &cursor)
                 });
             }
             if verify_claude {
-                return children.is_empty() && read.is_some_and(|read| read.parent_matches(state));
+                return read.is_some_and(|read| read.parent_matches(state));
             }
             read.is_none_or(|read| !preview_is_complete && read.grew_since(state))
         })
@@ -3654,6 +3654,18 @@ async fn semantic_activity_for_log(
             return (None, "unknown".into(), String::new());
         };
         latest = latest.max(recovered);
+        if latest.is_none()
+            && read.is_some()
+            && !cursor.is_empty()
+            && matches!(
+                log.agent_type,
+                AgentKind::Claude | AgentKind::Pi | AgentKind::Codex
+            )
+        {
+            // Keep a verified empty generation distinct from an mtime-only
+            // observation, which cannot invalidate a previously saved event.
+            return (None, "unknown".into(), cursor);
+        }
     }
 
     match latest {

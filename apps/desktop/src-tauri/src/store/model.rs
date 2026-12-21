@@ -276,6 +276,8 @@ pub struct SessionRecord {
     /// For native files, this tracks parent size and worker generations.
     /// If recovery fails, send an empty cursor, `unknown` activity source,
     /// and no timestamp to clear the old event until the next scan.
+    /// If a verified rewrite removes all events, keep its cursor and file
+    /// fingerprint with `unknown` activity and no timestamp.
     /// A changed cursor or parent fingerprint lets a verified event replace
     /// a later timestamp.
     pub activity_cursor: String,
