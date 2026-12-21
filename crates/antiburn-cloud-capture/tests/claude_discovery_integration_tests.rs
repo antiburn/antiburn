@@ -302,6 +302,8 @@ fn competing_companions_withhold_both_child_links_in_either_arrival_order() {
             proof: "claude-subagents-tool-use-v1".into(),
         };
         assert_eq!(measure().relationship(), &expected);
+        let unique = measure().relationship_proof().unwrap();
+        assert_eq!(unique, admitted.activity_with_proof(&limits).unwrap().1);
 
         add_child(second);
         for (agent, sibling) in [(second, first), (first, second)] {
@@ -317,15 +319,27 @@ fn competing_companions_withhold_both_child_links_in_either_arrival_order() {
                 Relationship::Unknown
             );
         }
-        assert_eq!(measure().relationship(), &Relationship::Unknown);
+        let conflict = measure();
+        let proof = conflict.relationship_proof().unwrap();
+        assert_eq!(proof.relationship(), &Relationship::Unknown);
+        assert_eq!(proof, admitted.activity_with_proof(&limits).unwrap().1);
         fs::write(
             companion(second),
             r#"{"toolUseId":"call","toolUseId":"different"}"#,
         )
         .unwrap();
-        assert_eq!(measure().relationship(), &Relationship::Unknown);
+        let malformed = measure();
+        assert_eq!(malformed.relationship(), &Relationship::Unknown);
+        assert_ne!(
+            malformed.relationship_proof().unwrap().digest(),
+            proof.digest()
+        );
+        assert_ne!(
+            malformed.fingerprint(Default::default()).unwrap(),
+            conflict.fingerprint(Default::default()).unwrap()
+        );
         fs::write(companion(second), r#"{"toolUseId":"different"}"#).unwrap();
-        assert_eq!(measure().relationship(), &expected);
+        assert_eq!(measure().relationship_proof().unwrap(), unique);
         fs::write(
             companion(second),
             r#"{"isFork":true,"parentAgentId":"worker","toolUseId":"call"}"#,

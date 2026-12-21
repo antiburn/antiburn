@@ -1,9 +1,12 @@
 //! Claude child relationships from the admitted project and subagents directories.
 
-use crate::contract::safe_id;
+use crate::contract::{CLAUDE_LAUNCH_SECTION, digest, safe_id};
 use crate::discovery::ClaudeSource;
 use crate::header_file::parse_object;
-use crate::{Candidate, Error, Relationship, Result};
+use crate::{
+    Candidate, Error, MetadataEvidence, MetadataObservation, MetadataProducer, MetadataSection,
+    MetadataSections, Relationship, Result,
+};
 use serde::Deserialize;
 
 #[cfg(any(unix, windows))]
@@ -73,12 +76,37 @@ struct Companion {
     tool_use_id: Option<String>,
 }
 
+/// Bind only the selected child's companion to the local family observation.
+fn launch_section(bytes: &[u8], call: &str, state: &str) -> MetadataSection {
+    MetadataSection {
+        schema: "claude-launch-conflict-v1".into(),
+        producer: MetadataProducer {
+            name: "antiburn-cloud-capture".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            unknown_fields: Default::default(),
+        },
+        observation: MetadataObservation::SourcePosition {
+            stream_id: "native-companion".into(),
+            expanded_offset: 0,
+            unknown_fields: Default::default(),
+        },
+        evidence: vec![MetadataEvidence::NativeStream {
+            stream_id: "native-companion".into(),
+            expanded_sha256: digest(bytes),
+            unknown_fields: Default::default(),
+        }],
+        data: serde_json::json!({"state": state, "tool_use_id_sha256": digest(call.as_bytes())}),
+        unknown_fields: Default::default(),
+    }
+}
+
 /// A fork companion identifies copied history independently of a tool launch.
 /// Only the original layout can supply a direct child without a tool ID.
 pub(super) fn child_relationship(
     candidate: &Candidate,
     source: &ClaudeSource,
     bytes: &[u8],
+    sections: &mut MetadataSections,
 ) -> Result<Relationship> {
     if bytes.is_empty() {
         return Ok(source.relationship.clone());
@@ -118,10 +146,18 @@ pub(super) fn child_relationship(
     }
     #[cfg(any(unix, windows))]
     {
-        let Some(parent) = launches::unique_owner(source, &call)? else {
-            return Ok(Relationship::Unknown);
+        let parent = match launches::resolve(source, &call)? {
+            launches::Launch::Conflict => {
+                sections.insert(
+                    CLAUDE_LAUNCH_SECTION.into(),
+                    launch_section(bytes, &call, "conflict"),
+                );
+                return Ok(Relationship::Unknown);
+            }
+            launches::Launch::Unknown => return Ok(Relationship::Unknown),
+            launches::Launch::Unique(owner) => owner,
         };
-        Ok(match parent {
+        let relationship = match parent {
             launches::Owner::Root if meta.parent_agent_id.is_none() => source.relationship.clone(),
             launches::Owner::Agent(id)
                 if meta
@@ -134,8 +170,13 @@ pub(super) fn child_relationship(
                     proof: "claude-subagents-tool-use-v1".into(),
                 }
             }
-            _ => Relationship::Unknown,
-        })
+            _ => return Ok(Relationship::Unknown),
+        };
+        sections.insert(
+            CLAUDE_LAUNCH_SECTION.into(),
+            launch_section(bytes, &call, "unique"),
+        );
+        Ok(relationship)
     }
     #[cfg(not(any(unix, windows)))]
     Err(Error::UnsupportedPlatform)
@@ -159,6 +200,18 @@ mod launches {
     pub(super) enum Owner {
         Root,
         Agent(String),
+    }
+
+    pub(super) enum Launch {
+        Conflict,
+        Unknown,
+        Unique(Owner),
+    }
+
+    enum Claim {
+        Competing,
+        Unreadable,
+        Other,
     }
 
     #[derive(PartialEq, Eq)]
@@ -312,14 +365,13 @@ mod launches {
         })
     }
 
-    /// Only a complete noncompeting companion can rule out a second claimant.
-    /// Keep its generation for the same final check as the launch transcripts.
+    /// A malformed companion blocks uniqueness but cannot establish a conflict.
     fn check_sibling(
         source: &ClaudeSource,
         name: &str,
         call: &str,
         remaining: u64,
-    ) -> Result<Option<FileGeneration>> {
+    ) -> Result<(FileGeneration, Claim)> {
         let file = source.directory.source_file(name)?;
         #[cfg(windows)]
         let _read_pin = crate::windows::pin_source_read(&file)?;
@@ -336,32 +388,38 @@ mod launches {
             .ok()
             .and_then(parse_object::<Companion>)
         else {
-            return Ok(None);
+            return Ok((pin, Claim::Unreadable));
         };
         if !meta.is_fork && meta.tool_use_id.as_deref() == Some(call) {
-            return Ok(None);
+            return Ok((pin, Claim::Competing));
         }
-        Ok(Some(pin))
+        Ok((pin, Claim::Other))
     }
 
     /// Require one owned launch and one claimant across the entire family.
     /// The order of the files and the order of capture cannot break a tie.
-    pub(super) fn unique_owner(source: &ClaudeSource, call: &str) -> Result<Option<Owner>> {
+    pub(super) fn resolve(source: &ClaudeSource, call: &str) -> Result<Launch> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let names = family(source)?;
         let mut remaining = MAX_FAMILY_BYTES;
         let mut pins = Vec::new();
         let mut owner = None;
         let mut child_owned = false;
+        let mut conflict = false;
+        let mut incomplete = false;
         for name in &names.sibling_companions {
             crate::opencode::check_deadline(deadline)?;
-            let Some(pin) = check_sibling(source, name, call, remaining)? else {
-                return Ok(None);
-            };
+            let (pin, claim) = check_sibling(source, name, call, remaining)?;
+            conflict |= matches!(claim, Claim::Competing);
+            incomplete |= matches!(claim, Claim::Unreadable);
             remaining -= pin.len();
             pins.push((&source.directory, name.clone(), pin));
+            if conflict {
+                break;
+            }
         }
-        for member in &names.owners {
+        // A competing claimant proves conflict even if the launch is missing.
+        for member in names.owners.iter().filter(|_| !conflict && !incomplete) {
             let (directory, name, agent) = match member {
                 Owner::Root => (
                     &source.project,
@@ -405,7 +463,7 @@ mod launches {
             pins.push((directory, name, pin));
             if calls > 0 {
                 if calls > 1 || owner.is_some() || agent == source.native_agent_id.as_deref() {
-                    return Ok(None);
+                    return Ok(Launch::Unknown);
                 }
                 owner = Some(member.clone());
             }
@@ -419,6 +477,12 @@ mod launches {
             }
         }
         crate::opencode::check_deadline(deadline)?;
-        Ok(if child_owned { owner } else { None })
+        Ok(if conflict {
+            Launch::Conflict
+        } else if let Some(owner) = owner.filter(|_| child_owned) {
+            Launch::Unique(owner)
+        } else {
+            Launch::Unknown
+        })
     }
 }

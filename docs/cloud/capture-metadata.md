@@ -79,15 +79,35 @@ For nested Claude sessions, `claude-subagents-tool-use-v1` requires a unique
 launch in the parent agent's transcript. The scoped parent key ends in
 `<root>/subagents/agent-<parent>`. Capture keeps the native companion with
 `toolUseId`. When two sibling companions claim the same launch, both
-relationships are unknown. Desktop includes a hash of the valid call ID in
-local receipt selection. Correcting only the companion can therefore trigger
-a new capture, even if the parent stays the same. Cursor IDE
+relationships are unknown. Cursor IDE
 composer records lack verified parent evidence, so capture does not emit
 `cursor-ide-subagent-v1`.
 
 The core object has declared fields. Extend metadata through namespaced
 `sections`, rather than adding unrelated fields to each core type. The schema
 rejects extra core fields; Rust does not promise to retain them.
+
+## Claude launch claims
+
+Desktop writes `sections["claude.launch_conflict"]` with schema
+`claude-launch-conflict-v1` and producer `antiburn-cloud-capture` at its package
+version. The `source_position` observation has `stream_id: "native-companion"`
+and `expanded_offset: 0`. The only evidence item has kind `native_stream`,
+the same stream ID and the full `expanded_sha256` of this child's companion.
+The section contains no sibling names, paths, digests or content.
+
+`data` has two fields. `tool_use_id_sha256` is the lowercase SHA-256 hex
+digest of the valid `toolUseId` string in UTF-8. `state` has two values:
+
+- `conflict`: Another non-fork child companion claims the same call ID.
+  The relationship is `unknown`, even if the launch transcript is missing.
+- `unique`: A fresh scan proves one claimant and one matching `Agent` or
+  `Task` launch in the root or a parent agent. The relationship is `child`.
+
+An absent section proves neither state. Layout alone, an unresolved launch,
+and a fork cannot establish `unique`. Desktop includes the observed state
+and call ID hash in receipt selection. A sibling change can require a new
+capture even when the selected child's own files have not changed.
 
 ## Section envelope
 

@@ -312,9 +312,11 @@ pub struct CaptureMetadata {
     pub sections: MetadataSections,
 }
 
+pub(crate) const CLAUDE_LAUNCH_SECTION: &str = "claude.launch_conflict";
+
 /// The scoped edge and its stable lookup digest. Pi also binds the launch,
 /// result, run, inherited prefix and saved file to the selected edge. Claude
-/// binds a valid launch ID even when its owner is unknown.
+/// binds the observed claim state and a valid launch ID even when its owner is unknown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelationshipProof {
     edge: Relationship,
@@ -324,7 +326,11 @@ pub struct RelationshipProof {
 impl RelationshipProof {
     /// Use the same companion fields as `child_relationship`. A valid call ID
     /// distinguishes two unresolved launches without asserting a parent.
-    pub(crate) fn from_claude(edge: &Relationship, companion: &[u8]) -> Result<Self> {
+    pub(crate) fn from_claude(metadata: &CaptureMetadata, companion: &[u8]) -> Result<Self> {
+        if metadata.sections.contains_key(CLAUDE_LAUNCH_SECTION) {
+            return metadata.relationship_proof();
+        }
+        let edge = &metadata.relationship;
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Launch {
@@ -400,9 +406,21 @@ impl RelationshipProof {
 }
 
 impl CaptureMetadata {
-    /// Return the facts available in metadata alone. Claude launch IDs live
-    /// in the companion. Use `Candidate::activity_with_proof` for selection.
+    /// Unresolved Claude launches can have a call ID only in the companion.
+    /// Use `Candidate::activity_with_proof` for selection.
     pub fn relationship_proof(&self) -> Result<RelationshipProof> {
+        if self.source_format == "ClaudeJsonl"
+            && let Some(section) = self.sections.get(CLAUDE_LAUNCH_SECTION)
+        {
+            let mut data = section.data.clone();
+            data.sort_all_objects();
+            let bytes =
+                encode_bounded(&(&section.schema, &self.relationship, data), METADATA_BYTES)?;
+            return Ok(RelationshipProof {
+                edge: self.relationship.clone(),
+                digest: Some(digest(&bytes)),
+            });
+        }
         RelationshipProof::from_parts(&self.relationship, &self.sections)
     }
 

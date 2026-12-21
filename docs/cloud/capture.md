@@ -640,7 +640,11 @@ History completeness remains `unknown`.
 ### Relationships
 
 `unknown` means that capture has no accepted direct relationship proof. For
-Claude, `child` names the parent source key from the exact subagents layout. A root `fork` needs
+Claude, `child` names the root from the subagents layout or the agent that
+owns a verified nested launch. Desktop rechecks the family inventory and
+file generations before it records a [Claude launch claim](capture-metadata.md#claude-launch-claims).
+Competing companions leave the relationship `unknown`. Only a verified
+launch with one claimant can establish `unique`. A root `fork` needs
 an owned native `forkedFrom.sessionId`. A child `fork` needs its exact companion's
 `isFork: true` and unprefixed `parentAgentId`. Self-references and conflicting
 owned fork evidence do not prove a fork edge. Similar text, timestamps, or

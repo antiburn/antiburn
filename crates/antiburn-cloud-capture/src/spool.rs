@@ -343,6 +343,9 @@ impl Spool {
         existing: Option<(Directory, QueueEntry)>,
         checkpoint: CaptureCheckpoint<'_, impl FnOnce() -> Result<()>>,
     ) -> Result<QueueEntry> {
+        if sections.contains_key(crate::contract::CLAUDE_LAUNCH_SECTION) {
+            return Err(Error::InvalidMetadata);
+        }
         validate_sections(&sections)?;
         if let Some(section) = sections.get(crate::title::SECTION_KEY)
             && (!crate::title::supports(candidate.source_kind())
@@ -1555,6 +1558,9 @@ impl LookupMeasurement {
 
     /// Bind the same measured streams to this destination's authorized sections.
     pub fn fingerprint(&self, sections: MetadataSections) -> Result<String> {
+        if sections.contains_key(crate::contract::CLAUDE_LAUNCH_SECTION) {
+            return Err(Error::InvalidMetadata);
+        }
         let mut metadata = self.metadata.clone();
         for (name, section) in sections {
             if metadata.sections.insert(name, section).is_some() {
@@ -2007,13 +2013,13 @@ pub(crate) fn claude_metadata(
     source: &ClaudeSource,
     scanner: NativeMetadata,
     companion: &[u8],
-    sections: MetadataSections,
+    mut sections: MetadataSections,
 ) -> Result<(CaptureMetadata, RelationshipProof)> {
     let mut relationship = source.relationship.clone();
     if scanner.fork_conflict {
         relationship = Relationship::Unknown;
     } else if source.native_agent_id.is_some() {
-        relationship = claude::child_relationship(candidate, source, companion)?;
+        relationship = claude::child_relationship(candidate, source, companion, &mut sections)?;
     } else if let Some(parent) = scanner.fork_parent {
         relationship = if parent == source.native_session_id {
             Relationship::Unknown
@@ -2031,7 +2037,6 @@ pub(crate) fn claude_metadata(
     } else {
         None
     };
-    let proof = RelationshipProof::from_claude(&relationship, companion)?;
     let metadata = CaptureMetadata {
         version: CAPTURE_VERSION,
         agent: "claude-code".into(),
@@ -2046,6 +2051,7 @@ pub(crate) fn claude_metadata(
         history_completeness: "unknown".into(),
         sections,
     };
+    let proof = RelationshipProof::from_claude(&metadata, companion)?;
     Ok((metadata, proof))
 }
 
