@@ -207,21 +207,33 @@ impl Candidate {
                 let entry = history.append(raw)?;
                 if history.ids.len() > skip && entry.kind == "message" {
                     let message = entry.message.ok_or(Error::InvalidSource)?;
-                    launch.inspect(message, &entry.id, history.ids.len() - 1, &layout)?;
+                    let position = history.ids.len() - 1;
+                    launch.inspect(
+                        message,
+                        &entry.id,
+                        position,
+                        &mut history.entries[position].branch,
+                        &layout,
+                    )?;
                 }
                 Ok(())
             },
         )?;
-        let (launch_id, before_launch) = launch.call.ok_or(Error::InvalidSource)?;
+        let (launch_id, position) = launch.call.ok_or(Error::InvalidSource)?;
         let result_id = launch.result.ok_or(Error::InvalidSource)?;
-        let inherited = if layout.index.is_some() {
-            0
-        } else {
-            if before_launch == 0 {
+        let mut prefix = Vec::new();
+        if layout.index.is_none() {
+            let mut parent = history.entries[position].parent;
+            while let Some(index) = parent {
+                prefix.push(index);
+                parent = history.entries[index].parent;
+            }
+            if prefix.is_empty() {
                 return Err(Error::InvalidSource);
             }
-            before_launch
-        };
+            prefix.reverse();
+        }
+        let inherited = prefix.len();
         let mut chain = Chain::default();
         let mut hash = Sha256::new();
         let mut offset = 0;
@@ -237,10 +249,13 @@ impl Candidate {
                 }
                 let position = chain.ids.len();
                 let entry = chain.append(raw)?;
+                if chain.entries[position].parent != position.checked_sub(1) {
+                    return Err(Error::InvalidSource);
+                }
                 if position < inherited {
                     // Pruning can rewrite content. The original entry IDs, types
                     // and full ancestry must still reach the launch predecessor.
-                    if history.ids.get(&entry.id) != Some(&(position, entry.kind)) {
+                    if history.ids.get(&entry.id) != Some(&(prefix[position], entry.kind)) {
                         return Err(Error::InvalidSource);
                     }
                     offset += raw.len() as u64;
@@ -343,11 +358,23 @@ struct Entry<'a> {
 #[derive(Default)]
 struct Chain {
     ids: HashMap<String, (usize, String)>,
-    previous: Option<String>,
+    entries: Vec<Ancestor>,
+}
+
+struct Ancestor {
+    parent: Option<usize>,
+    branch: Branch,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Branch {
+    batch: Option<usize>,
+    launched: bool,
+    launched_before_batch: bool,
 }
 
 impl Chain {
-    /// Fail closed on branches. A result on another branch cannot prove a launch.
+    /// Inherit proof state only through an earlier parent in the same file.
     fn append<'a>(&mut self, raw: &'a [u8]) -> Result<Entry<'a>> {
         if self.ids.len() >= 65_536 {
             return Err(Error::Limit);
@@ -370,15 +397,25 @@ impl Chain {
                     | "session_info"
                     | "context_edit"
             )
-            || parent != self.previous
-            || self
-                .ids
-                .insert(entry.id.clone(), (self.ids.len(), entry.kind.clone()))
-                .is_some()
         {
             return Err(Error::InvalidSource);
         }
-        self.previous = Some(entry.id.clone());
+        let parent = match parent {
+            Some(id) => Some(self.ids.get(&id).ok_or(Error::InvalidSource)?.0),
+            None if self.entries.is_empty() => None,
+            None => return Err(Error::InvalidSource),
+        };
+        if self
+            .ids
+            .insert(entry.id.clone(), (self.entries.len(), entry.kind.clone()))
+            .is_some()
+        {
+            return Err(Error::InvalidSource);
+        }
+        let branch = parent
+            .map(|index| self.entries[index].branch)
+            .unwrap_or_default();
+        self.entries.push(Ancestor { parent, branch });
         Ok(entry)
     }
 }
@@ -436,8 +473,8 @@ struct Saved {
 
 #[derive(Default)]
 struct Launch {
-    pending: HashMap<String, (String, String, usize)>,
-    seen: HashSet<String>,
+    pending: HashMap<(usize, String), (String, String)>,
+    calls: usize,
     call: Option<(String, usize)>,
     result: Option<String>,
 }
@@ -448,13 +485,17 @@ impl Launch {
         raw: &RawValue,
         entry: &str,
         position: usize,
+        branch: &mut Branch,
         layout: &Layout<'_>,
     ) -> Result<()> {
         let message: Message = object(raw.get().as_bytes())?;
         if message.role != "toolResult" {
-            self.pending.clear();
+            branch.batch = None;
         }
         if message.role == "assistant" {
+            branch.batch = Some(position);
+            branch.launched_before_batch = branch.launched;
+            let mut seen = HashSet::new();
             let content = message.content.ok_or(Error::InvalidSource)?;
             let blocks: Vec<Block> =
                 serde_json::from_str(content.get()).map_err(|_| Error::InvalidSource)?;
@@ -464,20 +505,24 @@ impl Launch {
                 }
                 let name = block.name.ok_or(Error::InvalidSource)?;
                 let id = block.id.ok_or(Error::InvalidSource)?;
-                if self.seen.len() >= 4096
-                    || id.is_empty()
-                    || id.len() > 512
-                    || !self.seen.insert(id.clone())
+                self.calls += 1;
+                if self.calls > 4096 || id.is_empty() || id.len() > 512 || !seen.insert(id.clone())
                 {
                     return Err(Error::InvalidSource);
                 }
                 if matches!(name.as_str(), "subagent" | "subagent_wait") {
-                    self.pending.insert(id, (name, entry.into(), position));
+                    self.pending.insert((position, id), (name, entry.into()));
                 }
             }
         } else if message.role == "toolResult" {
             let id = message.tool_call_id.ok_or(Error::InvalidSource)?;
-            let Some((name, call, before)) = self.pending.remove(&id) else {
+            // Two results for one call leave its outcome ambiguous, even on sibling branches.
+            let pending = branch.batch.and_then(|batch| {
+                self.pending
+                    .remove(&(batch, id.clone()))
+                    .map(|(name, call)| (name, call, batch))
+            });
+            let Some((name, call, before)) = pending else {
                 if matches!(
                     message.tool_name.as_deref(),
                     Some("subagent" | "subagent_wait")
@@ -516,8 +561,9 @@ impl Launch {
                 if self.call.replace((call, before)).is_some() {
                     return Err(Error::InvalidSource);
                 }
+                branch.launched = true;
                 self.match_results(&details.results, layout, entry)?;
-            } else if name == "subagent_wait" && self.call.is_some() {
+            } else if name == "subagent_wait" && branch.launched_before_batch {
                 for completion in details.completions {
                     if completion.run_id == layout.run {
                         self.match_results(&completion.results, layout, entry)?;

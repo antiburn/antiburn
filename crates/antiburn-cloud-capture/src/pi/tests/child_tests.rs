@@ -161,12 +161,106 @@ fn fresh_and_delegated_forks_have_only_owned_activity() {
 }
 
 #[test]
+fn sibling_branches_can_reuse_tool_ids_without_changing_the_fork_prefix() {
+    for fork in [false, true] {
+        let mut pair = Pair::new(fork);
+        let mut sibling = call("sibling", "prompt", "subagent");
+        sibling["message"]["content"][0]["id"] = json!("launch");
+        pair.launch.insert(2, sibling);
+        pair.launch.insert(
+            5,
+            result(
+                "other",
+                "sibling",
+                "subagent",
+                "launch",
+                json!({"runId":"elsewhere"}),
+            ),
+        );
+        pair.launch.push(message(
+            "later",
+            Some("prompt"),
+            json!({"role":"user","content":"other"}),
+        ));
+        let child = pair.open().unwrap();
+        let meta = capture_metadata(&child).unwrap();
+        let data = &meta.sections["pi.subagent"].data;
+        assert_eq!(data["launch_entry_id"], "launch");
+        assert_eq!(data["result_entry_id"], "answer");
+        assert_eq!(data["inherited_entries"], usize::from(fork));
+        assert!(matches!(
+            child.activity_evidence(&Limits::default()).unwrap(),
+            ActivityEvidence::Verified {
+                latest_unix_millis: 1735689600000,
+                ..
+            }
+        ));
+        pair.launch[5]["message"]["details"]["runId"] = json!("run");
+        assert!(pair.open().is_err());
+        pair.launch[5]["message"]["details"]["runId"] = json!("elsewhere");
+        if fork {
+            pair.rows[2]["id"] = json!("sibling");
+            assert!(pair.open().is_err());
+            pair.rows.insert(2, pair.launch[2].clone());
+            pair.rows[3]["id"] = json!("owned");
+            pair.rows[3]["parentId"] = json!("sibling");
+            assert!(pair.open().is_err());
+        }
+    }
+}
+
+#[test]
+fn a_result_needs_one_matching_call_in_its_own_batch() {
+    let mut pair = Pair::new(false);
+    let block = pair.launch[2]["message"]["content"][0].clone();
+    pair.launch[2]["message"]["content"] = json!([block, block]);
+    assert!(pair.open().is_err());
+    pair.launch[2]["message"]["content"] = json!([block]);
+    pair.launch.insert(4, call("other", "cost", "subagent"));
+    pair.launch[5]["parentId"] = json!("other");
+    assert!(pair.open().is_err());
+    pair.launch[4]["message"]["content"][0]["id"] = json!("launch");
+    let meta = capture_metadata(&pair.open().unwrap()).unwrap();
+    assert_eq!(
+        meta.sections["pi.subagent"].data["launch_entry_id"],
+        "other"
+    );
+}
+
+#[test]
 fn failed_launch_cannot_prove_a_saved_child() {
     let mut pair = Pair::new(false);
     pair.launch[4]["message"]["isError"] = json!(true);
     assert!(matches!(pair.open(), Err(Error::InvalidSource)));
     pair.launch[4]["message"]["isError"] = json!(false);
     pair.open().unwrap();
+}
+
+#[test]
+fn sibling_results_for_the_same_call_are_ambiguous() {
+    let mut pair = Pair::new(false);
+    let mut failed = result("failed", "launch", "subagent", "launch", json!({}));
+    failed["message"]["isError"] = json!(true);
+    pair.launch.insert(4, failed);
+    assert!(pair.open().is_err());
+}
+
+#[test]
+fn a_wait_in_the_launch_batch_cannot_prove_completion() {
+    let mut pair = Pair::new(false);
+    pair.launch[4]["message"]["details"] = json!({"asyncId":"run"});
+    pair.launch[2]["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"toolCall","name":"subagent_wait","id":"wait","arguments":{}}));
+    pair.launch.push(result(
+        "done",
+        "answer",
+        "subagent_wait",
+        "wait",
+        json!({"completions":[{"runId":"run","results":[{"sessionFile":pair.child}]}]}),
+    ));
+    assert!(pair.open().is_err());
 }
 
 #[test]
@@ -189,6 +283,9 @@ fn background_wait_needs_an_owned_launch_and_the_exact_saved_file() {
     }
     let meta = capture_metadata(&pair.open().unwrap()).unwrap();
     assert_eq!(meta.sections["pi.subagent"].data["result_entry_id"], "done");
+    pair.launch[5]["parentId"] = json!("cost");
+    assert!(pair.open().is_err());
+    pair.launch[5]["parentId"] = json!("answer");
     pair.launch[6]["message"]["isError"] = json!(true);
     pair.launch.push(call("retry", "done", "subagent_wait"));
     pair.launch.push(result(

@@ -53,7 +53,11 @@ The paths relative to `directory` are `<run>/run-<index>/session.jsonl`
 and `<run>/forks/<run>/<timestamp>_<id>.jsonl`. Never use a recorded
 `parentSession`, `sessionFile` or tool argument to locate or open a file.
 
-Both files need a V3 header and a linear chain of unique entry IDs.
+Both files need a V3 header and unique entry IDs. The parent can have
+branches. Each result must match a call in the last assistant batch on
+its branch, with no intervening user message. Two results for the same
+subagent call are ambiguous even on separate branches. A wait call must
+descend from the launch result. The child must have a linear chain of entries.
 The child's `parentSession` must match the admitted parent file. An owned
 assistant `subagent` call must have a matching tool result for the run.
 The reader checks `details.results[].sessionFile` or a later matched
@@ -64,7 +68,7 @@ use index zero. Match the worker's `results[].runId` and `sessionFile`
 when the batch has a different run ID.
 
 A fresh child shares no entry IDs with its parent. A delegated fork must
-preserve the parent chain through the entry before the launch. The reader
+preserve the launch's ancestors in order, without sibling branches. The reader
 checks each copied entry's ID, type and ancestry even if Pi rewrote the
 content. Later entries must have new IDs. Activity excludes the copied
 prefix. The native stream keeps it. An ordinary fork with `parentSession`

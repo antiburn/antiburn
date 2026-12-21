@@ -175,7 +175,7 @@ fn seed_codex_child(sessions: &Path, project: &Path) {
     .unwrap();
 }
 
-// Keep the branched Pi fixture. A verified launch needs a linear parent journal.
+// Keep the branched Pi fixture separate from the parent that launches this child.
 fn seed_pi_child(sessions: &Path, project: &Path) {
     use serde_json::json;
 
