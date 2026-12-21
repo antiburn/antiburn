@@ -2241,7 +2241,14 @@ async fn reconnect_retires_exact_deleted_and_changed_bindings_without_a_historic
 async fn native_moves_deletes_and_recovery_scope_loss_retire_exact_old_bindings() {
     for reason in ["session-moved", "session-deleted", "source-scope-changed"] {
         let fixture = Fixture::new().await;
-        let driver = fixture.start(timing());
+        fixture.service.heartbeat.store(true, Ordering::SeqCst);
+        let mut capture_timing = timing();
+        // Let event 7 retire the binding before the next source recheck.
+        // Only recovery after an unsupported event needs the periodic recheck.
+        if reason != "source-scope-changed" {
+            capture_timing.recheck = event_only_timing().recheck;
+        }
+        let driver = fixture.start(capture_timing);
         wait_for(|| fixture.lease().is_some()).await;
         fixture.runtime.sync();
         fixture.send(result_events(1));
