@@ -222,7 +222,14 @@ fn write_pi(sessions: &Path, project: &Path) -> Vec<Marker> {
             (3, "Three trains arrive.")
         };
         let reply = answer(run, "task", timestamp, units, text);
-        fs::write(&child, format!("{header}\n{task}\n{reply}\n")).unwrap();
+        let mut journal = format!("{header}\n{task}\n{reply}\n");
+        if run == "east" {
+            // The later append continues the answer, not this sibling branch.
+            let sibling = json!({"type":"message","id":"alternate","parentId":"task",
+                "timestamp":timestamp,"message":{"role":"user","content":"Check platform changes."}});
+            journal.push_str(&format!("{sibling}\n"));
+        }
+        fs::write(&child, journal).unwrap();
         results.push(json!({"runId":run,"index":0,"sessionFile":child,"usage":usage(units)}));
         markers.push(Marker::new("pi", id, Some(PARENT), prompt));
     }
