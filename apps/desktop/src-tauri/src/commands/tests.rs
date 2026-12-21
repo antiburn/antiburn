@@ -5,6 +5,8 @@ use antiburn_local::pricing::ModelTokens;
 
 use super::*;
 
+mod recorded_assessment_integration_tests;
+
 #[test]
 fn main_window_content_ready_is_async_for_popover_creation() {
     fn require_async<F: std::future::Future<Output = ()> + Send>(
