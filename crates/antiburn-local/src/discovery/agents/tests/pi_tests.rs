@@ -8,6 +8,39 @@ fn pi_sessions_dir(home: &Path) -> PathBuf {
     home.join(".pi").join("agent").join("sessions")
 }
 
+#[tokio::test]
+#[ignore = "requires ANTIBURN_PI_REPLAY_SESSIONS with isolated Pi sessions"]
+async fn replay_saved_pi_rosters_offline() {
+    let root = PathBuf::from(std::env::var_os("ANTIBURN_PI_REPLAY_SESSIONS").unwrap());
+    assert!(root.ends_with(".pi/agent/sessions"));
+    assert!(root.is_absolute() && root.canonicalize().is_ok_and(|path| path == root));
+    let logs = store_pages(vec![root])
+        .collect(AgentKind::Pi, is_jsonl)
+        .await;
+    let mut workers = std::collections::BTreeSet::new();
+    let mut verified = std::collections::BTreeSet::new();
+    let mut parents = 0;
+    for log in logs {
+        let SessionSource::File(path) = log.source else {
+            panic!("expected a recorded file");
+        };
+        if is_worker_path(&path) {
+            workers.insert(path);
+        } else {
+            parents += 1;
+            for worker in PiExplorer.list_subagents(&path).await {
+                assert!(verified.insert(worker));
+            }
+        }
+    }
+    eprintln!(
+        "Pi parents={parents} workers={} verified={}",
+        workers.len(),
+        verified.len()
+    );
+    assert!(!workers.is_empty() && workers == verified);
+}
+
 async fn find_session_file_by_id(roots: &[PathBuf], id: &str) -> Option<PathBuf> {
     match find_session_source(store_pages(roots.to_vec()), id).await {
         DirectSessionSource::Found(SessionSource::File(path)) => Some(path),

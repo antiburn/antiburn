@@ -103,3 +103,31 @@ Report failed and incomplete runs, retries, CPU time, elapsed time and peak
 resident memory. Compare the same number of completed sessions and turns.
 Measure interactive behavior separately with the
 [main-window runbook](main-window.md#opening-measurements).
+
+## Replay saved sessions offline
+
+Use an isolated directory that contains only session data. Keep it outside
+the checkout. Stop all writers. Block network access and leave agent CLIs
+closed. Do not copy credentials or use a signed-in profile. Keep the original
+Pi paths because the reader compares the recorded `sessionFile` exactly.
+
+Set these variables only for the tests that need them:
+
+- `AB_CLAUDE_FILES` and `AB_CODEX_FILES`: absolute JSONL paths separated by
+  the platform path separator. `AB_CURSOR_FILE` must name one CLI transcript.
+- `ANTIBURN_RECORDED_OPENCODE_DB`: an isolated OpenCode V2 session database.
+- `ANTIBURN_PI_REPLAY_SESSIONS`: an isolated `.pi/agent/sessions` directory.
+  The capture test creates a temporary spool under the isolated home.
+
+```bash
+cargo nextest run --offline -p antiburn-local --test recorded_files \
+  --test recorded_opencode_integration_tests --run-ignored only --no-capture
+cargo nextest run --offline -p antiburn-local --lib --run-ignored only \
+  --no-capture replay_saved_pi_rosters_offline
+cargo nextest run --offline -p antiburn-cloud-capture --features cloud \
+  --test pi_capture --run-ignored only --no-capture replay_saved_pi_children_offline
+```
+
+Compare the worker counts from discovery and capture. A passing file replay
+can still report partial evidence. Record missing usage and unknown records
+separately. Local capture does not verify upload, publication or server links.
