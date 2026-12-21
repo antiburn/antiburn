@@ -690,9 +690,9 @@ fn conflicting_duplicate_source_outcomes_are_rejected_without_publishing() {
 #[test]
 fn current_resume_revisions_reject_each_prior_batch_revision() {
     let current = crate::analysis::resume_revisions();
-    assert_eq!(current.snapshot_revision, 28);
+    assert_eq!(current.snapshot_revision, 29);
     assert_eq!(current.parser_revision, 70);
-    assert_eq!(current.analyzer_revision, 25);
+    assert_eq!(current.analyzer_revision, 26);
     assert_eq!(current.metrics_schema_revision, 11);
     assert_eq!(current.evidence_schema_revision, 22);
     assert_eq!(current.coverage_schema_revision, 7);
@@ -707,12 +707,12 @@ fn current_resume_revisions_reject_each_prior_batch_revision() {
     for field in 0..9 {
         let mut stale = stored.clone();
         match field {
-            0 => stale.snapshot_revision = 27,
+            0 => stale.snapshot_revision = 28,
             1 => stale.parser_revision = 66,
-            2 => stale.analyzer_revision = 24,
+            2 => stale.analyzer_revision = 25,
             3 => stale.metrics_schema_revision = 10,
             4 => stale.evidence_schema_revision = 21,
-            5 => stale.coverage_schema_revision = 5,
+            5 => stale.coverage_schema_revision = 6,
             6 => stale.parser_revision = 67,
             7 => stale.parser_revision = 68,
             8 => stale.parser_revision = 69,
