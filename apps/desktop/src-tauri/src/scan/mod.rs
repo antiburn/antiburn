@@ -426,7 +426,7 @@ pub struct ScanController {
     full_retry_due: Mutex<Option<tokio::time::Instant>>,
     /// The one watcher burst waiting for the scheduler loop. New bursts merge
     /// into its fixed path budgets while a pass is running.
-    pending_burst: Mutex<PendingBursts>,
+    pending_burst: Mutex<watch::PendingBursts>,
     /// One refresh bit per agent whose evidence reader rejected a stale claim.
     /// This stays separate from the coalesced one-shot trigger.
     source_refreshes: Mutex<SourceRefreshQueue>,
@@ -436,25 +436,6 @@ pub struct ScanController {
     first_current_pass_done: AtomicBool,
     /// A previous owner stopped before it could release all fingerprint claims.
     fingerprint_claims_interrupted: AtomicBool,
-}
-
-/// The scheduler needs both the hints a scan took and those still pending.
-#[derive(Clone, Default)]
-struct PendingBursts {
-    consumed: Option<watch::WatchBurst>,
-    live: Option<watch::WatchBurst>,
-}
-
-impl PendingBursts {
-    fn for_scheduler(self) -> Option<watch::WatchBurst> {
-        match (self.consumed, self.live) {
-            (Some(mut consumed), Some(live)) => {
-                consumed.merge(live);
-                Some(consumed)
-            }
-            (consumed, live) => consumed.or(live),
-        }
-    }
 }
 
 struct ProjectDeferralRetry {
@@ -659,7 +640,7 @@ impl ScanController {
             .pending_burst
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pending.live.get_or_insert_default().merge(burst);
+        pending.push(burst);
         drop(pending);
         self.kick.notify_one();
     }
@@ -680,13 +661,7 @@ impl ScanController {
             .pending_burst
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let live = pending.live.take()?;
-        if let Some(consumed) = &mut pending.consumed {
-            consumed.merge(live.clone());
-        } else {
-            pending.consumed = Some(live.clone());
-        }
-        Some(live)
+        pending.take_live()
     }
 
     fn peek_burst(&self) -> Option<watch::WatchBurst> {

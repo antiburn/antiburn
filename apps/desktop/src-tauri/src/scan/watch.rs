@@ -548,6 +548,39 @@ pub struct WatchBurst {
     pub overflowed: bool,
 }
 
+/// A scan takes live hints once. The scheduler still needs all hints for reconciliation.
+#[derive(Clone, Default)]
+pub(super) struct PendingBursts {
+    consumed: Option<WatchBurst>,
+    live: Option<WatchBurst>,
+}
+
+impl PendingBursts {
+    pub(super) fn push(&mut self, burst: WatchBurst) {
+        self.live.get_or_insert_default().merge(burst);
+    }
+
+    pub(super) fn take_live(&mut self) -> Option<WatchBurst> {
+        let live = self.live.take()?;
+        if let Some(consumed) = &mut self.consumed {
+            consumed.merge(live.clone());
+        } else {
+            self.consumed = Some(live.clone());
+        }
+        Some(live)
+    }
+
+    pub(super) fn for_scheduler(self) -> Option<WatchBurst> {
+        match (self.consumed, self.live) {
+            (Some(mut consumed), Some(live)) => {
+                consumed.merge(live);
+                Some(consumed)
+            }
+            (consumed, live) => consumed.or(live),
+        }
+    }
+}
+
 impl WatchBurst {
     /// Fold one relevant event's paths into the burst.
     fn record(&mut self, event: &Event) {

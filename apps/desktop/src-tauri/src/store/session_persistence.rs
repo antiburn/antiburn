@@ -19,10 +19,12 @@ fn page_shape(len: usize) -> (usize, &'static str) {
     static FEW: LazyLock<String> = LazyLock::new(|| page_slots(SMALL));
     static PAGE: LazyLock<String> = LazyLock::new(|| page_slots(MEDIUM));
     static BATCH: LazyLock<String> = LazyLock::new(|| page_slots(SCAN_HISTORY_KEY_BATCH_SIZE));
-    match len {
-        ..=SMALL => (SMALL, &FEW),
-        ..=MEDIUM => (MEDIUM, &PAGE),
-        _ => (SCAN_HISTORY_KEY_BATCH_SIZE, &BATCH),
+    if len <= SMALL {
+        (SMALL, &FEW)
+    } else if len <= MEDIUM {
+        (MEDIUM, &PAGE)
+    } else {
+        (SCAN_HISTORY_KEY_BATCH_SIZE, &BATCH)
     }
 }
 
