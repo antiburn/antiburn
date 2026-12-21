@@ -22,6 +22,7 @@ pub(super) fn materialize(root: &Path, project: &Path) -> Vec<(SourceKind, PathB
 fn write_claude(root: &Path, project: &Path) -> Vec<Marker> {
     const SESSION: &str = "synthetic-claude-replay";
     const DIRECT: &str = "direct-reviewer";
+    const SECOND: &str = "second-reviewer";
     const NESTED: &str = "nested-reviewer";
     let agents = root.join(SESSION).join("subagents");
     fs::create_dir_all(&agents).unwrap();
@@ -42,6 +43,7 @@ fn write_claude(root: &Path, project: &Path) -> Vec<Marker> {
             Some("start-nested"),
         ),
         (NESTED, Some(DIRECT), "Verify the line item tax.", 5, None),
+        (SECOND, Some(SESSION), "Check the invoice date.", 6, None),
     ] {
         let user_id = format!("{id}-user");
         let mut user = json!({
@@ -68,6 +70,11 @@ fn write_claude(root: &Path, project: &Path) -> Vec<Marker> {
             });
             if parent.is_some() {
                 assistant["agentId"] = json!(id);
+            } else {
+                assistant["message"]["content"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"tool_use","id":"start-second","name":"Agent","input":{}}));
             }
             rows.push_str(&format!("{assistant}\n"));
         }
@@ -76,6 +83,7 @@ fn write_claude(root: &Path, project: &Path) -> Vec<Marker> {
     }
     for (id, meta) in [
         (DIRECT, json!({"toolUseId":"start-direct"})),
+        (SECOND, json!({"toolUseId":"start-second"})),
         (
             NESTED,
             json!({"toolUseId":"start-nested","parentAgentId":DIRECT}),
@@ -150,6 +158,34 @@ fn write_codex(sessions: &Path, project: &Path) -> Vec<Marker> {
     markers
 }
 
+fn usage(units: u32) -> serde_json::Value {
+    json!({"input":100*units,"cacheRead":10*units,"cacheWrite":4*units,
+        "output":20*units,"totalTokens":134*units})
+}
+
+fn answer(id: &str, parent: &str, timestamp: &str, units: u32, text: &str) -> serde_json::Value {
+    json!({"type":"message","id":id,"parentId":parent,"timestamp":timestamp,
+        "message":{"role":"assistant","provider":"anthropic","model":"claude-sonnet-4-6",
+            "responseId":id,"usage":usage(units),"content":[{"type":"text","text":text}]}})
+}
+
+pub(super) fn append_east(root: &Path) {
+    use std::io::Write;
+    let path =
+        root.join("pi/2026-01-01T00-00-05-000Z_synthetic-pi-replay/east/run-0/session.jsonl");
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    let followup = json!({"type":"message","id":"followup","parentId":"east",
+        "timestamp":"2026-01-01T00:01:00Z","message":{"role":"user","content":"Check the last departure."}});
+    let reply = answer(
+        "late-east",
+        "followup",
+        "2026-01-01T00:01:01Z",
+        4,
+        "The last train leaves at nine.",
+    );
+    writeln!(file, "{followup}\n{reply}").unwrap();
+}
+
 fn write_pi(sessions: &Path, project: &Path) -> Vec<Marker> {
     const PARENT: &str = "synthetic-pi-replay";
     const PROMPT: &str = "Review the sample timetable.";
@@ -176,23 +212,43 @@ fn write_pi(sessions: &Path, project: &Path) -> Vec<Marker> {
             .join("run-0")
             .join("session.jsonl");
         fs::create_dir_all(child.parent().unwrap()).unwrap();
-        let header =
-            json!({"type":"session","version":3,"id":id,"cwd":project,"parentSession":parent});
+        let header = json!({"type":"session","version":3,"id":id,"timestamp":timestamp,"cwd":project,"parentSession":parent});
         let task = json!({"type":"message","id":"task","parentId":null,"timestamp":timestamp,
             "message":{"role":"user","content":prompt}});
-        fs::write(&child, format!("{header}\n{task}\n")).unwrap();
-        results.push(json!({"runId":run,"index":0,"sessionFile":child}));
+        let (units, text) = if run == "east" {
+            (2, "Two trains depart.")
+        } else {
+            (3, "Three trains arrive.")
+        };
+        let reply = answer(run, "task", timestamp, units, text);
+        fs::write(&child, format!("{header}\n{task}\n{reply}\n")).unwrap();
+        results.push(json!({"runId":run,"index":0,"sessionFile":child,"usage":usage(units)}));
         markers.push(Marker::new("pi", id, Some(PARENT), prompt));
     }
-    let header = json!({"type":"session","version":3,"id":PARENT,"cwd":project});
+    let header = json!({"type":"session","version":3,"id":PARENT,"cwd":project,"timestamp":"2026-01-01T00:00:05Z"});
     let user = json!({"type":"message","id":"prompt","parentId":null,
         "timestamp":"2026-01-01T00:00:05Z","message":{"role":"user","content":PROMPT}});
     let call = json!({"type":"message","id":"launch","parentId":"prompt",
-        "timestamp":"2026-01-01T00:00:05Z","message":{"role":"assistant","content":[
+        "timestamp":"2026-01-01T00:00:05Z","message":{"role":"assistant",
+            "provider":"anthropic","model":"claude-sonnet-4-6","responseId":"parent-launch","usage":usage(1),"content":[
             {"type":"toolCall","name":"subagent","id":"workers","arguments":{}}]}});
     let result = json!({"type":"message","id":"result","parentId":"launch",
         "timestamp":"2026-01-01T00:00:08Z","message":{"role":"toolResult","toolName":"subagent",
             "toolCallId":"workers","details":{"runId":"timetable","results":results}}});
-    fs::write(parent, format!("{header}\n{user}\n{call}\n{result}\n")).unwrap();
+    // A second collection can report the same child totals after a restart.
+    let report = |id: &str, previous: &str| {
+        json!({
+            "type":"usage","kind":"subagent","id":id,"parentId":previous,
+            "timestamp":"2026-01-01T00:00:09Z","provider":"anthropic",
+            "model":"claude-sonnet-4-6","usage":usage(5)
+        })
+    };
+    let first = report("collection", "result");
+    let repeat = report("repeat", "collection");
+    fs::write(
+        parent,
+        format!("{header}\n{user}\n{call}\n{result}\n{first}\n{repeat}\n"),
+    )
+    .unwrap();
     markers
 }

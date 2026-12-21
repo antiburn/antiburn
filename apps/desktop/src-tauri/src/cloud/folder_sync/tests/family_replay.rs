@@ -12,12 +12,13 @@ mod files;
 #[derive(Deserialize)]
 struct Input {
     api_url: String,
+    checkpoint_url: Option<String>,
     access_token: String,
     user_id: String,
     workspace_id: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Marker {
     provider: String,
     native_id: String,
@@ -92,7 +93,7 @@ async fn family_launcher_protocol() {
     assert!(output.status.success());
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let sessions = report["sessions"].as_array().unwrap();
-    assert_eq!(sessions.len(), 13);
+    assert_eq!(sessions.len(), 14);
     let mut ide = sessions
         .iter()
         .filter(|row| row["provider"] == "cursor-ide");
@@ -117,12 +118,47 @@ async fn synthetic_family_receipts() {
     let server = loopback::Loopback::start().await;
     let sessions = replay(Input {
         api_url: server.service.resource.clone(),
+        checkpoint_url: None,
         access_token: "synthetic-access".into(),
         user_id: "synthetic-account".into(),
         workspace_id: "synthetic-personal".into(),
     })
     .await;
-    assert_eq!(sessions.len(), server.state.lock().unwrap().reserves.len());
+    assert_eq!(sessions.len(), 14);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.reserves.len(), 18);
+    let east = sessions
+        .iter()
+        .find(|session| session.marker.native_id == EAST)
+        .unwrap();
+    let captures: Vec<_> = state
+        .reserves
+        .iter()
+        .filter(|(request, _)| request.identity.source_id == east.source_id)
+        .map(|(request, _)| &request.identity.capture_id)
+        .collect();
+    assert_eq!(captures.len(), 3);
+    assert_eq!(captures[1], &east.capture_id);
+}
+
+const EAST: &str = "synthetic-pi-east";
+
+async fn checkpoint(url: Option<&str>, stage: &str, sessions: &[Session]) {
+    let Some(url) = url else { return };
+    let url = reqwest::Url::parse(url).unwrap();
+    assert_eq!(url.scheme(), "http");
+    assert!(matches!(url.host_str(), Some("127.0.0.1" | "[::1]")));
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .post(url)
+        .json(&serde_json::json!({"stage": stage, "sessions": sessions}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK, "{stage}");
 }
 
 async fn replay(input: Input) -> Vec<Session> {
@@ -140,14 +176,6 @@ async fn replay(input: Input) -> Vec<Session> {
     let root = crate::cloud::tests::desktop_profile_with(&temp, |_| {});
     let project = root.join("family-project");
     fs::create_dir(&project).unwrap();
-    let store = crate::store::Store::open(&root).unwrap();
-    store.initialize_cloud_setup().unwrap();
-    let authority = authority::DesktopAuthority::loopback(
-        store,
-        owner.clone(),
-        workspace.id.clone(),
-        input.access_token,
-    );
     let mut sources = Vec::new();
     let mut markers = BTreeMap::new();
     for (source_kind, path, family) in files::materialize(&root, &project)
@@ -164,30 +192,137 @@ async fn replay(input: Input) -> Vec<Session> {
             assert!(markers.insert(marker.native_id.clone(), marker).is_none());
         }
     }
-    let database = crate::store::database_path(&root);
-    let queue = open_queue(database.clone()).await.unwrap();
-    approve_project(&queue, &workspace, &project, &sources, None).await;
-    let mut found = scan_sources(&queue, &owner, sources).await;
-    let detected: BTreeSet<_> = found
+    assert_eq!(markers.len(), 14);
+    let url = input.checkpoint_url.as_deref();
+    let mut seen = HashSet::new();
+    let codex = sources
+        .iter()
+        .find(|scope| scope.source_kind == SourceKind::CodexJsonl)
+        .unwrap();
+    let child = markers
         .values()
-        .map(|(id, agent)| agent.as_ref().unwrap_or(id))
-        .collect();
+        .find(|marker| marker.provider == "codex" && marker.parent_native_id.is_some())
+        .unwrap();
+    let parent_id = child.parent_native_id.as_ref().unwrap();
+    let parent = Path::new(&codex.path)
+        .join("2026/01/01")
+        .join(format!("rollout-2026-01-01T00-00-01-{parent_id}.jsonl"));
+    let hidden = root.join("parent.hidden");
+    tokio::fs::rename(&parent, &hidden).await.unwrap();
+    let (queue, runtime, found) = prepare_profile(
+        &root,
+        &workspace,
+        &project,
+        &sources,
+        codex,
+        input.access_token.clone(),
+    )
+    .await;
+    let (stop, stopping) = watch::channel(false);
+    let worker = tokio::spawn(runtime.run(stopping));
+    let mut sessions = accept_new(&queue, found, &markers, &mut seen).await;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].marker.native_id, child.native_id);
+    checkpoint(url, "child", &sessions).await;
+
+    tokio::fs::rename(hidden, parent).await.unwrap();
+    let found = scan_sources(&queue, &owner, sources.clone()).await;
+    let family = accept_new(&queue, found, &markers, &mut seen).await;
+    assert_eq!(family.len(), 13);
+    sessions.extend(family);
+    let detected: BTreeSet<_> = sessions.iter().map(|row| &row.marker.native_id).collect();
     assert_eq!(detected, markers.keys().collect());
+    checkpoint(url, "family", &sessions[1..]).await;
+
+    files::append_east(&root);
+    let found = scan_sources(&queue, &owner, sources.clone()).await;
+    let mut append = accept_new(&queue, found, &markers, &mut seen).await;
+    assert_eq!(append.len(), 1);
+    assert_eq!(append[0].marker.native_id, EAST);
+    let east = sessions
+        .iter_mut()
+        .find(|row| row.marker.native_id == EAST)
+        .unwrap();
+    assert_eq!(append[0].source_id, east.source_id);
+    checkpoint(url, "append", &append).await;
+    *east = append.pop().unwrap();
+
+    let unchanged = scan_sources(&queue, &owner, sources.clone()).await;
+    assert_eq!(unchanged.len(), sessions.len());
+    assert!(
+        sessions
+            .iter()
+            .all(|row| unchanged.contains_key(&row.source_id))
+    );
+    assert_eq!(
+        captures(&queue).await.into_keys().collect::<HashSet<_>>(),
+        seen
+    );
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+
+    // A separate profile has no local receipts for the same Pi activity.
+    let second = tempfile::tempdir().unwrap();
+    let profile = crate::cloud::tests::desktop_profile(&second);
+    let pi = sources
+        .iter()
+        .find(|scope| scope.source_kind == SourceKind::PiJsonl)
+        .unwrap();
+    let (queue, runtime, found) = prepare_profile(
+        &profile,
+        &workspace,
+        &project,
+        std::slice::from_ref(pi),
+        pi,
+        input.access_token,
+    )
+    .await;
+    let (stop, stopping) = watch::channel(false);
+    let worker = tokio::spawn(runtime.run(stopping));
+    let duplicate = accept_new(&queue, found, &markers, &mut seen).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(duplicate.len(), 3);
+    assert_eq!(seen.len(), 18);
+    for row in &duplicate {
+        assert_eq!(row.marker.provider, "pi");
+        let original = sessions
+            .iter()
+            .find(|prior| prior.marker.native_id == row.marker.native_id)
+            .unwrap();
+        assert_eq!(row.source_id, original.source_id);
+        assert_ne!(row.capture_id, original.capture_id);
+    }
+    checkpoint(url, "duplicate", &duplicate).await;
+    sessions
+}
+
+type ScannedSources = BTreeMap<String, (String, Option<String>)>;
+
+/// Reopen the queue before starting the worker to test saved selections.
+async fn prepare_profile(
+    root: &Path,
+    workspace: &Workspace,
+    project: &Path,
+    approved: &[RootScope],
+    first: &RootScope,
+    access_token: String,
+) -> (Queue, Runtime<HttpTransportFactory>, ScannedSources) {
+    let store = crate::store::Store::open(root).unwrap();
+    store.initialize_cloud_setup().unwrap();
+    let owner = &workspace.owner;
+    let database = crate::store::database_path(root);
+    let queue = open_queue(database.clone()).await.unwrap();
+    approve_project(&queue, workspace, project, approved, None).await;
+    let found = scan_sources(&queue, owner, vec![first.clone()]).await;
     drop(queue);
     let queue = open_queue(database).await.unwrap();
-    let captures = queue
-        .read(|tx| -> anyhow::Result<_> {
-            let mut query =
-                tx.prepare("SELECT capture_id,source_id FROM sync_deliveries ORDER BY capture_id")?;
-            Ok(query
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?)
-        })
-        .await
-        .unwrap();
-    assert_eq!(captures.len(), found.len());
+    let authority = authority::DesktopAuthority::loopback(
+        store,
+        owner.clone(),
+        workspace.id.clone(),
+        access_token,
+    );
     let transport = HttpTransportFactory::new(
         Service {
             issuer: owner.issuer.clone(),
@@ -205,14 +340,39 @@ async fn replay(input: Input) -> Vec<Session> {
     )
     .await
     .unwrap();
+    (queue, runtime, found)
+}
+
+async fn captures(queue: &Queue) -> BTreeMap<String, String> {
+    queue
+        .read(|tx| -> anyhow::Result<_> {
+            let mut query = tx.prepare("SELECT capture_id,source_id FROM sync_deliveries")?;
+            Ok(query
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?)
+        })
+        .await
+        .unwrap()
+}
+
+/// Wait for receipts only for captures selected by this scan.
+async fn accept_new(
+    queue: &Queue,
+    mut found: ScannedSources,
+    markers: &BTreeMap<String, Marker>,
+    seen: &mut HashSet<String>,
+) -> Vec<Session> {
     let mut changes = queue.subscribe_changes();
-    let (stop, stopping) = watch::channel(false);
-    let worker = tokio::spawn(runtime.run(stopping));
     let result = tokio::time::timeout(Duration::from_secs(180), async {
         let mut sessions = Vec::new();
-        for (capture_id, source_id) in captures {
+        for (capture_id, source_id) in captures(queue).await {
+            if !seen.insert(capture_id.clone()) {
+                continue;
+            }
             let (id, agent) = found.remove(&source_id).unwrap();
-            let marker = markers.remove(&agent.unwrap_or(id)).unwrap();
+            let marker = markers[&agent.unwrap_or(id)].clone();
             loop {
                 let status = queue.status(&capture_id).await.unwrap().unwrap();
                 if let Some(receipt) = status.receipt {
@@ -243,7 +403,5 @@ async fn replay(input: Input) -> Vec<Session> {
         sessions
     })
     .await;
-    stop.send(true).unwrap();
-    worker.await.unwrap().unwrap();
     result.expect("Family receipt deadline expired")
 }
