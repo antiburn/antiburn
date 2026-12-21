@@ -104,6 +104,11 @@ digest of the valid `toolUseId` string in UTF-8. `state` has two values:
 - `unique`: A fresh scan proves one claimant and one matching `Agent` or
   `Task` launch in the root or a parent agent. The relationship is `child`.
 
+When a companion includes `agentId` or `sessionId`, each must match the
+agent filename or session directory exactly. Explicit null IDs are invalid.
+A mismatched child has an unknown relationship. A mismatched sibling blocks
+uniqueness and cannot prove a conflict.
+
 An absent section proves neither state. Layout alone, an unresolved launch,
 and a fork cannot establish `unique`. Desktop includes the observed state
 and call ID hash in receipt selection. A sibling change can require a new

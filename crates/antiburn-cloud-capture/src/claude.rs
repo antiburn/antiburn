@@ -1,6 +1,6 @@
 //! Claude child relationships from the admitted project and subagents directories.
 
-use crate::contract::{CLAUDE_LAUNCH_SECTION, digest, safe_id};
+use crate::contract::{CLAUDE_LAUNCH_SECTION, ClaudeCompanion, digest, safe_id};
 use crate::discovery::ClaudeSource;
 use crate::header_file::parse_object;
 use crate::{
@@ -67,15 +67,6 @@ impl Candidate {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Companion {
-    #[serde(default)]
-    is_fork: bool,
-    parent_agent_id: Option<String>,
-    tool_use_id: Option<String>,
-}
-
 /// Bind only the selected child's companion to the local family observation.
 fn launch_section(bytes: &[u8], call: &str, state: &str) -> MetadataSection {
     MetadataSection {
@@ -111,10 +102,11 @@ pub(super) fn child_relationship(
     if bytes.is_empty() {
         return Ok(source.relationship.clone());
     }
-    let Some(meta) = std::str::from_utf8(bytes)
-        .ok()
-        .and_then(parse_object::<Companion>)
-    else {
+    let agent = source
+        .native_agent_id
+        .as_deref()
+        .ok_or(Error::InvalidSource)?;
+    let Some(meta) = ClaudeCompanion::parse(bytes, &source.native_session_id, agent) else {
         return Ok(Relationship::Unknown);
     };
     let agent_key = |agent: &str| {
@@ -384,10 +376,11 @@ mod launches {
         if bytes.len() as u64 != pin.len() || !pin.matches(&file)? {
             return Err(Error::SourceChanged);
         }
-        let Some(meta) = std::str::from_utf8(&bytes)
-            .ok()
-            .and_then(parse_object::<Companion>)
-        else {
+        let agent = name
+            .strip_prefix("agent-")
+            .and_then(|stem| stem.strip_suffix(".meta.json"))
+            .ok_or(Error::InvalidSource)?;
+        let Some(meta) = ClaudeCompanion::parse(&bytes, &source.native_session_id, agent) else {
             return Ok((pin, Claim::Unreadable));
         };
         if !meta.is_fork && meta.tool_use_id.as_deref() == Some(call) {
@@ -463,7 +456,8 @@ mod launches {
             pins.push((directory, name, pin));
             if calls > 0 {
                 if calls > 1 || owner.is_some() || agent == source.native_agent_id.as_deref() {
-                    return Ok(Launch::Unknown);
+                    owner = None;
+                    break;
                 }
                 owner = Some(member.clone());
             }

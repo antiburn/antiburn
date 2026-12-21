@@ -314,6 +314,38 @@ pub struct CaptureMetadata {
 
 pub(crate) const CLAUDE_LAUNCH_SECTION: &str = "claude.launch_conflict";
 
+/// Missing IDs are valid in older companions. Explicit nulls cannot identify a source.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ClaudeCompanion {
+    #[serde(default, deserialize_with = "present_id")]
+    session_id: Option<String>,
+    #[serde(default, deserialize_with = "present_id")]
+    agent_id: Option<String>,
+    #[serde(default)]
+    pub(crate) is_fork: bool,
+    #[serde(default, deserialize_with = "present_id")]
+    pub(crate) parent_agent_id: Option<String>,
+    #[serde(default, deserialize_with = "present_id")]
+    pub(crate) tool_use_id: Option<String>,
+}
+
+fn present_id<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
+}
+
+impl ClaudeCompanion {
+    /// Check identity against the admitted path before using any launch fields.
+    pub(crate) fn parse(bytes: &[u8], session: &str, agent: &str) -> Option<Self> {
+        let meta = crate::header_file::parse_object::<Self>(std::str::from_utf8(bytes).ok()?)?;
+        (meta.session_id.as_deref().is_none_or(|id| id == session)
+            && meta.agent_id.as_deref().is_none_or(|id| id == agent))
+        .then_some(meta)
+    }
+}
+
 /// The scoped edge and its stable lookup digest. Pi also binds the launch,
 /// result, run, inherited prefix and saved file to the selected edge. Claude
 /// binds the observed claim state and a valid launch ID even when its owner is unknown.
@@ -331,19 +363,10 @@ impl RelationshipProof {
             return metadata.relationship_proof();
         }
         let edge = &metadata.relationship;
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Launch {
-            #[serde(default)]
-            is_fork: bool,
-            parent_agent_id: Option<String>,
-            tool_use_id: Option<String>,
-        }
-
         if !matches!(edge, Relationship::Fork { .. })
-            && let Some(launch) = std::str::from_utf8(companion)
-                .ok()
-                .and_then(crate::header_file::parse_object::<Launch>)
+            && let Some(agent) = metadata.native_agent_id.as_deref()
+            && let Some(launch) =
+                ClaudeCompanion::parse(companion, &metadata.native_session_id, agent)
             && !launch.is_fork
             && launch.parent_agent_id.as_deref().is_none_or(safe_id)
             && let Some(id) = launch.tool_use_id

@@ -230,6 +230,12 @@ fn launch_proof_requires_one_owned_call_and_keeps_forks_separate() {
         r#"{"toolUseId":false}"#,
         r#"{"toolUseId":"call","isFork":"false"}"#,
         r#"{"toolUseId":"call","parentAgentId":42}"#,
+        r#"{"toolUseId":"call","agentId":"other"}"#,
+        r#"{"toolUseId":"call","sessionId":"other"}"#,
+        r#"{"toolUseId":"call","agentId":null}"#,
+        r#"{"toolUseId":"call","sessionId":null}"#,
+        r#"{"toolUseId":"call","parentAgentId":null}"#,
+        r#"{"toolUseId":null}"#,
         r#"{"toolUseId":"call""#,
         r#"[false,null,"call"]"#,
     ] {
@@ -289,7 +295,8 @@ fn competing_companions_withhold_both_child_links_in_either_arrival_order() {
                 format!("{row}\n"),
             )
             .unwrap();
-            fs::write(companion(agent), r#"{"toolUseId":"call"}"#).unwrap();
+            let meta = json!({"sessionId":"root","agentId":agent,"toolUseId":"call"});
+            fs::write(companion(agent), meta.to_string()).unwrap();
         };
         add_child(first);
         let mut original = reopen(first);
@@ -338,6 +345,30 @@ fn competing_companions_withhold_both_child_links_in_either_arrival_order() {
             malformed.fingerprint(Default::default()).unwrap(),
             conflict.fingerprint(Default::default()).unwrap()
         );
+        for mut invalid in [
+            json!({"agentId":first}),
+            json!({"sessionId":"other"}),
+            json!({"agentId":null}),
+            json!({"sessionId":null}),
+            json!({"parentAgentId":null}),
+        ] {
+            for call in ["call", "different"] {
+                invalid["toolUseId"] = json!(call);
+                fs::write(companion(second), invalid.to_string()).unwrap();
+                let selected = reopen(second).activity_with_proof(&limits).unwrap().1;
+                assert_eq!(selected.relationship(), &Relationship::Unknown);
+                assert_eq!(selected.digest(), None);
+                let sibling = measure();
+                assert_eq!(
+                    sibling.relationship_proof().unwrap(),
+                    malformed.relationship_proof().unwrap()
+                );
+                assert_eq!(
+                    sibling.fingerprint(Default::default()).unwrap(),
+                    malformed.fingerprint(Default::default()).unwrap()
+                );
+            }
+        }
         fs::write(companion(second), r#"{"toolUseId":"different"}"#).unwrap();
         assert_eq!(measure().relationship_proof().unwrap(), unique);
         fs::write(
