@@ -94,30 +94,24 @@ pub(super) fn finding_causes(
     causes
 }
 
-/// A child link proves a model name. Reject it if a matching request could
-/// have used a proxy or a route outside the reviewed catalog.
+/// V2 binds both routes at launch. Recheck support in the report catalog.
+/// A delegated request can launch another worker.
 fn session_premium_verdict(
     evidence: &SessionEvidence,
     model: &str,
     catalogs: &ReportCatalogs,
-    child_only: bool,
+    worker: bool,
 ) -> Option<bool> {
     if evidence.capabilities.source_format == crate::analysis::SourceFormat::OpenCodeSqliteV2 {
         let models = observed(&evidence.models)?;
-        let mut found = false;
-        for control in &models.control_observations {
-            // A delegated worker can itself be the parent of another worker.
-            let observed =
-                control.turns.delegated > 0 || (!child_only && control.turns.main_loop > 0);
-            if !observed || control.model != model {
-                continue;
-            }
-            if !super::old_model_usage::reviewed_v2_route(control, catalogs) {
-                return None;
-            }
-            found = true;
+        if evidence.provenance.analyzer_revision < 26 {
+            return None;
         }
-        if !found {
+        if !models.control_observations.iter().any(|control| {
+            control.model == model
+                && (control.turns.delegated > 0 || (!worker && control.turns.main_loop > 0))
+                && super::old_model_usage::reviewed_v2_route(control, catalogs)
+        }) {
             return None;
         }
     }

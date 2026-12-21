@@ -11,7 +11,7 @@
 //!
 //! Turns fold in one canonical order. A turn with a known model prices right
 //! away and adds to the running totals in fold order. A turn with no model
-//! of its own waits: its usage joins one fallback aggregate, and that
+//! of its own waits: its usage joins the fallback aggregate for its tier, and that
 //! aggregate prices once, under the session fallback model, after every
 //! priced turn has already summed. `metrics_sink::reference` keeps an
 //! independent implementation of this same order, to check this module's
@@ -96,13 +96,21 @@ fn hash_bytes(bytes: &[u8], seed: u64) -> u64 {
     })
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-enum ModelStatus {
-    Missing,
-    Known {
-        standard: Option<ModelPricing>,
-        fast: Option<ModelPricing>,
-    },
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+enum Tier {
+    Standard,
+    Fast,
+    Ultrafast,
+}
+
+impl Tier {
+    fn from_speed(speed: Option<&str>) -> Self {
+        match speed {
+            Some(s) if s.trim().eq_ignore_ascii_case("ultrafast") => Self::Ultrafast,
+            Some(s) if crate::model_catalog::is_fast_service_tier(s) => Self::Fast,
+            _ => Self::Standard,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -112,8 +120,8 @@ struct Turn {
     ts: i64,
     id: Option<MessageKey>,
     source: EventSource,
-    model: ModelStatus,
-    fast: bool,
+    prices: Option<[Option<ModelPricing>; 3]>,
+    tier: Tier,
     usage: Usage,
 }
 
@@ -165,7 +173,7 @@ pub(crate) struct EfficiencyReducer {
     evicted: VecDeque<MessageKey>,
     reorder: Vec<Turn>,
     totals: EfficiencyTotals,
-    fallback_overflow: [FallbackOverflow; 2],
+    fallback_overflow: [FallbackOverflow; 3],
     rewrite_marks: Vec<RewriteMark>,
     previous_context: Option<u64>,
     previous_parent_context: Option<u64>,
@@ -183,7 +191,7 @@ impl Default for EfficiencyReducer {
             evicted: VecDeque::new(),
             reorder: Vec::new(),
             totals: EfficiencyTotals::default(),
-            fallback_overflow: [FallbackOverflow::default(); 2],
+            fallback_overflow: [FallbackOverflow::default(); 3],
             rewrite_marks: Vec::new(),
             previous_context: None,
             previous_parent_context: None,
@@ -212,12 +220,10 @@ impl EfficiencyReducer {
         }) {
             let turn = &mut self.open[index];
             turn.usage = turn.usage.saturating_add(input.usage);
-            if input.model.is_some()
-                && (matches!(turn.model, ModelStatus::Missing) || is_ultrafast(input.speed))
-            {
-                turn.model = model_status(input.model, input.speed);
+            if turn.prices.is_none() {
+                turn.prices = input.model.map(|model| tier_prices(model, None));
             }
-            turn.fast |= is_fast(input.speed);
+            turn.tier = turn.tier.max(Tier::from_speed(input.speed));
             return;
         }
         // A message that returns after its turn was evicted splits its usage
@@ -241,14 +247,17 @@ impl EfficiencyReducer {
                 self.evicted.push_back(id);
             }
         }
+        let tier = Tier::from_speed(input.speed);
         self.open.push_back(Turn {
             creation: self.creation,
             ordinal: input.ordinal,
             ts: self.last_ts,
             id: message_key,
             source: input.source,
-            model: model_status(input.model, input.speed),
-            fast: is_fast(input.speed),
+            prices: input
+                .model
+                .map(|model| tier_prices(model, message_key.is_none().then_some(tier))),
+            tier,
             usage: input.usage,
         });
         self.creation = self.creation.saturating_add(1);
@@ -304,17 +313,17 @@ impl EfficiencyReducer {
                 });
             }
         }
-        match turn.model {
+        match turn.prices {
             // The session fallback model prices a missing-model turn later,
             // at finish. Until then, only its raw usage can be kept.
-            ModelStatus::Missing => add_fallback_overflow(
-                &mut self.fallback_overflow[usize::from(turn.fast)],
+            None => add_fallback_overflow(
+                &mut self.fallback_overflow[turn.tier as usize],
                 turn.usage,
                 growth,
             ),
-            ModelStatus::Known { standard, fast } => {
-                if let Some(price) = if turn.fast { fast } else { standard } {
-                    let amounts = priced_contribution(turn.usage, growth, &price);
+            Some(prices) => {
+                if let Some(price) = &prices[turn.tier as usize] {
+                    let amounts = priced_contribution(turn.usage, growth, price);
                     add_priced(&mut self.totals, amounts, 1);
                 } else {
                     self.totals.unpriced_turns = self.totals.unpriced_turns.saturating_add(1);
@@ -336,9 +345,11 @@ impl EfficiencyReducer {
 
     pub(crate) fn finish(mut self, fallback_model: Option<&str>) -> EfficiencyTotals {
         self.flush();
-        for (fast, contribution) in self.fallback_overflow.into_iter().enumerate() {
-            let fallback = model_status(fallback_model, None);
-            apply_fallback_overflow(&mut self.totals, contribution, &fallback, fast == 1);
+        let prices = fallback_model
+            .map(|model| tier_prices(model, None))
+            .unwrap_or_default();
+        for (price, contribution) in prices.iter().zip(self.fallback_overflow) {
+            apply_fallback_overflow(&mut self.totals, contribution, price.as_ref());
         }
         self.totals
     }
@@ -366,36 +377,20 @@ impl EfficiencyReducer {
     }
 }
 
-fn is_fast(speed: Option<&str>) -> bool {
-    speed.is_some_and(crate::model_catalog::is_fast_service_tier)
-}
-
-fn is_ultrafast(speed: Option<&str>) -> bool {
-    speed.is_some_and(|speed| speed.trim().eq_ignore_ascii_case("ultrafast"))
-}
-
-fn model_status(model: Option<&str>, speed: Option<&str>) -> ModelStatus {
-    let Some(model) = model else {
-        return ModelStatus::Missing;
-    };
+/// Only standalone requests have a final tier. A later fragment can supply
+/// the tier without repeating the model.
+fn tier_prices(model: &str, final_tier: Option<Tier>) -> [Option<ModelPricing>; 3] {
     let model = strip_window_tag(model).trim();
     if model.is_empty() {
-        return ModelStatus::Known {
-            standard: None,
-            fast: None,
-        };
+        return Default::default();
     }
-    ModelStatus::Known {
-        standard: lookup_turn_pricing(model, None),
-        fast: lookup_turn_pricing(
-            model,
-            Some(if is_ultrafast(speed) {
-                "ultrafast"
-            } else {
-                "fast"
-            }),
-        ),
-    }
+    let speeds = [None, Some("fast"), Some("ultrafast")];
+    std::array::from_fn(|index| {
+        if final_tier.is_some_and(|tier| tier as usize != index) {
+            return None;
+        }
+        lookup_turn_pricing(model, speeds[index])
+    })
 }
 
 fn priced_contribution(usage: Usage, growth: u64, price: &ModelPricing) -> PricedAmounts {
@@ -500,18 +495,9 @@ fn add_fallback_overflow(target: &mut FallbackOverflow, usage: Usage, growth: u6
 fn apply_fallback_overflow(
     totals: &mut EfficiencyTotals,
     contribution: FallbackOverflow,
-    fallback: &ModelStatus,
-    fast: bool,
+    price: Option<&ModelPricing>,
 ) {
-    let ModelStatus::Known {
-        standard,
-        fast: fast_price,
-    } = fallback
-    else {
-        totals.unpriced_turns = totals.unpriced_turns.saturating_add(contribution.turns);
-        return;
-    };
-    let Some(price) = (if fast { fast_price } else { standard }) else {
+    let Some(price) = price else {
         totals.unpriced_turns = totals.unpriced_turns.saturating_add(contribution.turns);
         return;
     };
@@ -841,6 +827,28 @@ mod tests {
             let totals = thread_efficiency(&[event], None);
             assert!((totals.total_usd - expected).abs() < 1e-9, "{tier}");
         }
+    }
+
+    #[test]
+    fn ultrafast_survives_model_backfill_and_session_fallback() {
+        let mut speed = turn(1, 0, 500_000, 0, 0);
+        speed.message_id = Some("message".into());
+        speed.model = None;
+        speed.speed = Some("ultrafast".into());
+        let mut model = speed.clone();
+        model.speed = None;
+        model.model = Some("gpt-6-astra".into());
+        for fragments in [[speed.clone(), model.clone()], [model, speed.clone()]] {
+            let totals = thread_efficiency(&fragments, None);
+            assert_eq!(totals.priced_turns, 1);
+            assert!((totals.total_usd - 300.0).abs() < 1e-9);
+        }
+        let mut fast = speed.clone();
+        fast.message_id = None;
+        fast.speed = Some("priority".into());
+        let totals = thread_efficiency(&[speed, fast], Some("gpt-6-astra"));
+        assert_eq!(totals.priced_turns, 2);
+        assert!((totals.total_usd - 200.0).abs() < 1e-9);
     }
 
     #[test]

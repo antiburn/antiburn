@@ -310,6 +310,7 @@ struct ReaderState {
     included_sources: usize,
     delegated: bool,
     launched_children: std::collections::HashSet<String>,
+    unresolved_launch: bool,
 }
 
 impl Default for ReaderState {
@@ -324,6 +325,7 @@ impl Default for ReaderState {
             included_sources: 0,
             delegated: false,
             launched_children: std::collections::HashSet::new(),
+            unresolved_launch: false,
         }
     }
 }
@@ -340,6 +342,7 @@ impl ReaderState {
             .assistant_messages
             .saturating_add(source.assistant_messages);
         self.cache_write_complete &= source.cache_write_complete;
+        self.unresolved_launch |= source.unresolved_launch;
         if !source.delegated {
             self.model.clone_from(&source.model);
         }
@@ -589,7 +592,8 @@ impl ReaderState {
         if captured.omitted_non_text {
             self.partial(PartialReason::UnrecognizedRecordType, sink);
         }
-        tools::observe_tool_relations(&message, &mut event, &mut self.launched_children, sink);
+        self.unresolved_launch |=
+            !tools::observe_tool_relations(&message, &mut event, &mut self.launched_children, sink);
         self.emit(event, captured, sink);
     }
 
@@ -815,11 +819,18 @@ impl ReaderState {
     }
 
     fn finish(&self) -> SessionSummary {
+        // Record loss also emits Unusable. A summary-only attribution gap
+        // means a launch lacks proof, while the request itself is readable.
+        let mut coverage_gaps = self.coverage_gaps.clone();
+        if self.unresolved_launch && !coverage_gaps.contains(&PartialReason::AttributionIncomplete)
+        {
+            coverage_gaps.push(PartialReason::AttributionIncomplete);
+        }
         SessionSummary {
             accounting: Some(self.accounting),
             cache_write_tokens_available: self.assistant_messages > 0 && self.cache_write_complete,
             model: self.model.clone(),
-            coverage_gaps: self.coverage_gaps.clone(),
+            coverage_gaps,
             provider_hints: self.provider_hints.clone(),
             ..SessionSummary::default()
         }

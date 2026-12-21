@@ -206,6 +206,7 @@ pub(crate) struct ResourceAssessmentBuilder {
     scanned: BTreeSet<(AgentKind, ResourceKind)>,
     cohort_agents: BTreeSet<AgentKind>,
     dropped_uses: BTreeSet<(AgentKind, ResourceKind)>,
+    incomplete_calls: BTreeMap<(AgentKind, ResourceSourceKey), BTreeSet<Option<PathBuf>>>,
     estimate_cap_exceeded: bool,
     candidate_cap_exceeded: BTreeSet<ResourceKind>,
     turns: BTreeMap<ResourceTurnKey, u64>,
@@ -561,6 +562,15 @@ impl ResourceAssessmentBuilder {
             for (key, state) in candidates {
                 // A dropped invocation could match any candidate for this agent and kind.
                 if self.dropped_uses.contains(&(key.agent, kind))
+                    || self
+                        .incomplete_calls
+                        .get(&(key.agent, key.source_key))
+                        .is_some_and(|roots| match &key.scope {
+                            ResourceAssessmentScope::Global => true,
+                            ResourceAssessmentScope::Project(root) => {
+                                roots.contains(&None) || roots.contains(&Some(root.clone()))
+                            }
+                        })
                     || used.contains(key)
                     || ambiguous.contains(key)
                 {
@@ -771,20 +781,25 @@ impl ResourceAssessmentBuilder {
     }
 
     fn observe_tool_uses(&mut self, context: &SessionContext<'_>, evidence: &SessionEvidence) {
+        // Missing calls can hide global use or use in this project. An
+        // unknown project leaves every project in this source possible.
+        if !matches!(evidence.tools, EvidenceValue::Complete(_)) {
+            let roots = self
+                .incomplete_calls
+                .entry((context.agent, source_key(context.source_format)))
+                .or_default();
+            if roots.len() >= MAX_OBSERVED_USES {
+                roots.insert(None);
+            } else {
+                roots.insert(context.project_root.map(Path::to_owned));
+            }
+            for kind in resource_kinds() {
+                self.limited.insert((context.agent, kind));
+            }
+        }
         let tools = match &evidence.tools {
-            EvidenceValue::Unsupported => {
-                for kind in resource_kinds() {
-                    self.limited.insert((context.agent, kind));
-                }
-                return;
-            }
-            EvidenceValue::Partial { observed, .. } => {
-                for kind in resource_kinds() {
-                    self.limited.insert((context.agent, kind));
-                }
-                observed
-            }
-            EvidenceValue::Complete(observed) => observed,
+            EvidenceValue::Unsupported => return,
+            EvidenceValue::Partial { observed, .. } | EvidenceValue::Complete(observed) => observed,
         };
         for (name, tool) in &tools.by_name {
             if tool.calls == 0 {

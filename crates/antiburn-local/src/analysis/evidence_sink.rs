@@ -1041,7 +1041,15 @@ impl SessionEvidenceAccumulator {
             .accounting
             .is_some_and(|accounting| accounting.has_unallocated_request_usage());
         for reason in &summary.coverage_gaps {
-            self.set_record_loss_reason(CoverageReason::from(*reason));
+            // V2 reports unreadable records through Unusable during the read.
+            // A missing launch link alone affects only checks that need it.
+            if self.capabilities.source_format == crate::analysis::SourceFormat::OpenCodeSqliteV2
+                && *reason == crate::analysis::PartialReason::AttributionIncomplete
+            {
+                self.subagent_linkage_incomplete = true;
+            } else {
+                self.set_record_loss_reason(CoverageReason::from(*reason));
+            }
         }
         self.summary_observed = true;
     }
@@ -1509,12 +1517,24 @@ impl SessionEvidenceAccumulator {
                 false,
             ),
             eligibility: self.supported_value(eligibility, true, child_dependent_partial, false),
-            tools: self.supported_value(
-                ToolEvidence { by_name: tools },
-                self.capabilities.tool_invocations,
-                None,
-                self.tools_cap_exceeded,
-            ),
+            // The Brain JSONL summary reports missing model, time or user
+            // attribution separately from the tool_calls array on each step.
+            tools: if self.capabilities.source_format
+                == crate::analysis::SourceFormat::AntigravityBrainJsonl
+                && self.capabilities.tool_invocations
+                && self.record_loss_reason == Some(CoverageReason::AttributionIncomplete)
+                && self.diagnostics.records_unusable == 0
+                && !self.tools_cap_exceeded
+            {
+                EvidenceValue::Complete(ToolEvidence { by_name: tools })
+            } else {
+                self.supported_value(
+                    ToolEvidence { by_name: tools },
+                    self.capabilities.tool_invocations,
+                    None,
+                    self.tools_cap_exceeded,
+                )
+            },
             context_sources: if !(self.capabilities.skill_inventory
                 || self.capabilities.mcp_inventory
                 || self.capabilities.tool_definitions

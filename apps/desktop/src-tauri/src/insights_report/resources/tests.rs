@@ -709,6 +709,77 @@ fn provider_mcp_prefixes_suppress_only_the_matching_server() {
 }
 
 #[test]
+fn missing_calls_block_only_possible_unused_targets() {
+    let agent = AgentKind::Codex;
+    let a = Path::new("/synthetic/a");
+    let b = Path::new("/synthetic/b");
+    for tools in [
+        EvidenceValue::Unsupported,
+        EvidenceValue::Partial {
+            observed: ToolEvidence {
+                by_name: BTreeMap::new(),
+            },
+            reason: antiburn_local::analysis::CoverageReason::CapExceeded,
+        },
+    ] {
+        let mut builder = ResourceAssessmentBuilder::default();
+        let mut session = evidence(agent, "partial");
+        set_complete_empty_sources(&mut session);
+        session.tools = tools;
+        builder.observe_session("native", agent, "partial", Some(a), &session, None);
+        observe_complete_session(&mut builder, agent, "complete", Some(b));
+        builder.observe_inventory(
+            inventory(
+                agent,
+                vec![
+                    candidate(
+                        agent,
+                        ResourceKind::BuiltInTool,
+                        "web_search",
+                        ResourceScope::Global,
+                    ),
+                    candidate(
+                        agent,
+                        ResourceKind::McpServer,
+                        "docs",
+                        ResourceScope::Global,
+                    ),
+                ],
+            ),
+            None,
+        );
+        for root in [a, b] {
+            builder.observe_inventory(
+                inventory(
+                    agent,
+                    vec![candidate(
+                        agent,
+                        ResourceKind::Skill,
+                        "review",
+                        ResourceScope::Project,
+                    )],
+                ),
+                Some(root),
+            );
+        }
+        let assessment = builder.finish(&report_with_tokens(1000));
+        for id in [DetectorId::UnusedBuiltInTools, DetectorId::UnusedMcpServers] {
+            let detector = assessment.detector(id).unwrap();
+            assert_eq!(detector.candidate_count, 1);
+            assert!(detector.unavailable);
+            assert!(detector.targets.is_empty());
+            assert_eq!(detector.estimated_token_burn_basis_points, None);
+        }
+        let skills = assessment.detector(DetectorId::UnusedSkills).unwrap();
+        assert_eq!(skills.targets.len(), 1);
+        assert_eq!(
+            skills.targets[0].scope,
+            ResourceAssessmentScope::Project(b.into())
+        );
+    }
+}
+
+#[test]
 fn partial_positive_evidence_suppresses_but_blocks_clean() {
     let mut builder = ResourceAssessmentBuilder::default();
     builder.observe_inventory(
@@ -1159,12 +1230,8 @@ fn cursor_and_antigravity_unclassified_calls_match_possible_resources() {
             Some(&project),
         );
         let evidence = production_resource_evidence(agent);
-        let tools = match &evidence.tools {
-            EvidenceValue::Complete(tools)
-            | EvidenceValue::Partial {
-                observed: tools, ..
-            } => tools,
-            EvidenceValue::Unsupported => panic!("production tool evidence must be available"),
+        let EvidenceValue::Complete(tools) = &evidence.tools else {
+            panic!("missing model metadata must not hide recorded {agent:?} tool calls")
         };
         assert!(
             tools

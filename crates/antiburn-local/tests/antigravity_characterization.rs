@@ -402,6 +402,22 @@ fn depth_finding_survives_complete_and_incomplete_antigravity_evidence() {
 }
 
 #[test]
+fn missing_model_keeps_tool_calls_but_a_missing_name_blocks_absence_claims() {
+    let source =
+        include_str!("fixtures/antigravity_characterization/unclassified_resource_calls.jsonl");
+    let complete = evidence(&input(RawSource::Jsonl(source.to_owned())));
+    assert!(matches!(complete.tools, EvidenceValue::Complete(_)));
+    for name in ["null", "\"   \""] {
+        let damaged = source.replace("\"docs_search\"", name);
+        let partial = evidence(&input(RawSource::Jsonl(damaged)));
+        let EvidenceValue::Partial { observed, .. } = partial.tools else {
+            panic!("a missing name can hide use");
+        };
+        assert!(observed.by_name.contains_key("deploy"));
+    }
+}
+
+#[test]
 fn resource_tool_calls_remain_unclassified_without_resource_metadata() {
     let input = input(RawSource::Jsonl(
         include_str!("fixtures/antigravity_characterization/unclassified_resource_calls.jsonl")

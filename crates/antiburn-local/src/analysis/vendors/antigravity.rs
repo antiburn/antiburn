@@ -538,7 +538,7 @@ impl AntigravityStreamState {
                 PartialReason::UnrecognizedRecordType,
             ));
         }
-        let Some(mut event) = step_to_event(value) else {
+        let Some(mut event) = step_to_event(value, sink) else {
             return;
         };
         let mut skip_event = false;
@@ -2721,7 +2721,7 @@ fn is_meta_line(value: &Value) -> bool {
 
 /// Map one Antigravity step to a normalized event, or `None` when it carries no
 /// analyzable signal.
-fn step_to_event(step: &Value) -> Option<NormalizedEvent> {
+fn step_to_event(step: &Value, sink: &mut dyn RecordSink) -> Option<NormalizedEvent> {
     let obj = step.as_object()?;
     let raw_type = obj.get("type").and_then(|t| t.as_str()).unwrap_or("");
     let kind = normalize_type(raw_type);
@@ -2765,6 +2765,13 @@ fn step_to_event(step: &Value) -> Option<NormalizedEvent> {
     // result steps (VIEW_FILE, GREP_SEARCH, …). The names live in `tool_calls`,
     // so read them off every step regardless of role.
     push_tool_calls(obj, &mut ev);
+    if let Some(calls) = obj.get("tool_calls").filter(|calls| !calls.is_null())
+        && calls
+            .as_array()
+            .is_none_or(|calls| calls.len() != ev.tools.len())
+    {
+        sink.record(NormalizedRecord::Unusable(PartialReason::MalformedRecord));
+    }
     // Fallback: a Tool-role step that names its tool inline (no tool_calls).
     if ev.tools.is_empty()
         && role == Role::Tool
@@ -2999,7 +3006,7 @@ fn push_tool_calls(obj: &serde_json::Map<String, Value>, ev: &mut NormalizedEven
                 .or_else(|| call.get("function").and_then(|f| f.get("name")))
                 .and_then(|n| n.as_str()),
         };
-        if let Some(name) = name.filter(|n| !n.is_empty()) {
+        if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
             let input = call.get("args").or_else(|| call.get("input"));
             ev.tools.push(tool_call_from_input(name, input));
         }
