@@ -137,6 +137,21 @@ describe("sessionBurnCheckPresentation", () => {
     }
   })
 
+  it("shows unsupported when only ModelOverthinking is enabled for OpenCode V2", () => {
+    const value = sessionBurnCheckPresentation(
+      [
+        {
+          status: "notAssessed",
+          title: "Model reasoning not assessed",
+          notAssessedReason: "unsupportedEffort",
+        },
+      ],
+      "ready",
+    )
+    expect(value.state).toBe("unsupported")
+    expect(value.headline).toBe("Burn Checks not supported")
+  })
+
   it("does not count stale passes with or without a previous finding", () => {
     const stale = sessionBurnCheckPresentation(sessionStatuses("clean", "notAssessed"), "stale")
     expect(stale.compactPhrase.text).toBe("Burn Checks not assessed")
