@@ -68,7 +68,10 @@ impl Action {
                 }
                 if let Some(fields) = message.as_object_mut() {
                     fields.retain(|key, _| {
-                        matches!(key.as_str(), "toolName" | "toolCallId" | "isError" | "details")
+                        matches!(
+                            key.as_str(),
+                            "toolName" | "toolCallId" | "isError" | "details"
+                        )
                     });
                 }
                 if let Some(details) = message.get_mut("details") {

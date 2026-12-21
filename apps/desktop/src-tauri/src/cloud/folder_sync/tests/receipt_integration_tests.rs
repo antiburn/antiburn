@@ -31,7 +31,8 @@ const PACKAGE: &str = concat!(
     "/../../../fixtures/cloud/six-routes/"
 );
 const APPROVED_AT: i64 = 1_767_225_599_000;
-const READ_AT: i64 = APPROVED_AT + 10_000;
+// The family replay appends a Pi reply at 00:01:01 UTC.
+const READ_AT: i64 = APPROVED_AT + 63_000;
 const CODEX_ROOT_ID: &str = "019b76da-a801-7000-8000-000000000002";
 const CODEX_CHILD_ID: &str = "019b76da-a801-7000-8000-000000000003";
 const PI_PARENT_ID: &str = "synthetic-pi-parent";
