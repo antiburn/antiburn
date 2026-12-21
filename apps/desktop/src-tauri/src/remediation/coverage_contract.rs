@@ -63,7 +63,7 @@ fn first_tier_matrix_matches_reachable_desktop_capabilities() {
             });
             assert_eq!(
                 matches!(row[4].as_str(), "Y" | "C"),
-                editor_supported,
+                finding_reachable && editor_supported,
                 "production editor policy for {label}/{detector:?}"
             );
             if matches!(row[4].as_str(), "Y" | "C")

@@ -85,7 +85,15 @@ fn frozen_cursor_cli_rechecks_the_original_chat_and_selected_title() {
     let temp = tempfile::tempdir().unwrap();
     let cwd = crate::cloud::file_sources::provider_test_path(temp.path());
     let cursor = cwd.join(".cursor");
-    let transcripts = cursor.join("projects/project/agent-transcripts");
+    let path = cwd.to_str().unwrap();
+    #[cfg(unix)]
+    let project = path.strip_prefix('/').unwrap().replace(['/', '.'], "-");
+    #[cfg(windows)]
+    let project = path.replace([':', '\\'], "-");
+    let transcripts = cursor
+        .join("projects")
+        .join(project)
+        .join("agent-transcripts");
     let workspace: String = Md5::digest(cwd.to_str().unwrap())
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -104,6 +112,13 @@ fn frozen_cursor_cli_rechecks_the_original_chat_and_selected_title() {
         source_files_allowed(locator, Some(std::slice::from_ref(&cwd)), title, &ignored)
     };
     assert!(allowed(&root, false, &chat.join("store.db")));
+    let unrelated = cursor.join("projects/unrelated/agent-transcripts");
+    std::fs::create_dir_all(&unrelated).unwrap();
+    assert!(!allowed(
+        &saved_locator(root.format, &unrelated),
+        false,
+        &chat.join("store.db")
+    ));
     assert!(allowed(&child, false, &chat.join("unrelated")));
     assert!(!allowed(
         &root,

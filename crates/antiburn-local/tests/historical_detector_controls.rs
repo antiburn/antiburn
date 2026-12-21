@@ -128,6 +128,11 @@ fn standalone_codex_child_records_priority_on_its_own_main_loop() {
 
 #[test]
 fn codex_spawn_request_does_not_prove_which_model_ran() {
+    let main = include_str!("fixtures/codex_characterization/records_all_kinds.jsonl");
+    assert_eq!(
+        verdict(&parse("codex", main), DetectorId::OverpoweredSubagents),
+        Clean
+    );
     let spawn = include_str!("fixtures/codex_characterization/spawn_agent.jsonl")
         .replace("gpt-alpha", "gpt-5.6-sol")
         .replace("gpt-child", "gpt-5.6-sol");
