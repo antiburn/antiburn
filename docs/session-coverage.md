@@ -1720,6 +1720,11 @@ historical YAML assessments.
 
 ## Desktop Refresh
 
+Desktop checks the identity and timestamps of a native Pi file again after
+parsing its preview. If the file changed or disappeared, Desktop discards
+the preview. For Claude sessions with workers, Desktop refreshes older
+size-only cursors once. A replacement worker can have the same size.
+
 The desktop watcher requests a scoped refresh when a native source changes.
 A metadata poll also checks active native file sessions every five seconds.
 It compares file size and modification time because a writer can keep a file

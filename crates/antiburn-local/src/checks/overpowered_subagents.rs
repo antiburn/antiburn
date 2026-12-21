@@ -94,7 +94,8 @@ pub(super) fn finding_causes(
     causes
 }
 
-/// V2 binds both routes at launch. Recheck support in the report catalog.
+/// V2 binds a unique direct route per model family before aggregation.
+/// Other providers for the same model belong to unrelated requests.
 /// A delegated request can launch another worker.
 fn session_premium_verdict(
     evidence: &SessionEvidence,
@@ -107,11 +108,20 @@ fn session_premium_verdict(
         if evidence.provenance.analyzer_revision < 26 {
             return None;
         }
-        if !models.control_observations.iter().any(|control| {
-            control.model == model
-                && (control.turns.delegated > 0 || (!worker && control.turns.main_loop > 0))
-                && super::old_model_usage::reviewed_v2_route(control, catalogs)
-        }) {
+        let mut controls = models
+            .control_observations
+            .iter()
+            .filter(|control| {
+                control.model == model
+                    && (control.turns.delegated > 0 || (!worker && control.turns.main_loop > 0))
+                    && crate::model_catalog::opencode_launch_route(
+                        control.provider.as_deref(),
+                        model,
+                    )
+            })
+            .peekable();
+        controls.peek()?;
+        if !controls.all(|control| super::old_model_usage::reviewed_v2_route(control, catalogs)) {
             return None;
         }
     }

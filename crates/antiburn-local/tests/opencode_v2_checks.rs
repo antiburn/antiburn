@@ -182,24 +182,7 @@ fn extra_aggregate_usage_keeps_the_same_retained_request_assessments() {
     );
     assert_eq!(evidence.diagnostics.records_unusable, 0);
     assert_eq!(before, session_badges(&evidence, &catalogs));
-    let mut accumulator = EfficiencyReportAccumulator::with_catalogs(catalogs.clone());
-    accumulator.observe_session(evidence.clone());
-    let report = accumulator.finish(ReportContext {
-        environment_key: "native".into(),
-        window: ReportWindow {
-            start_epoch: 0,
-            end_epoch: 2_000_000_010,
-        },
-        computed_at_epoch: 2_000_000_010,
-        parser_revision: PARSER_REVISION,
-        analyzer_revision: ANALYZER_REVISION,
-        evidence_schema_revision: EVIDENCE_SCHEMA_REVISION,
-        coverage: CoverageCounts {
-            ready: 1,
-            discovered: 1,
-            ..Default::default()
-        },
-    });
+    let report = report_for(&evidence);
     for badge in before {
         let detector = badge.id.detector();
         if badge.id == BadgeId::ModelOverthinking {
@@ -531,6 +514,101 @@ fn unresolved_launch_blocks_clean_but_preserves_proven_findings_and_depth() {
 }
 
 #[test]
+fn failed_launch_with_child_metadata_blocks_clean_without_counting_a_spawn() {
+    let fixture = Fixture::new();
+    fixture.child("worker", "root");
+    fixture.child("aborted", "root");
+    let mut parent = assistant("gpt-5.6-sol", 2_000_000_000_000, 100, 0);
+    let mut failed = launch("failed", "aborted");
+    failed["state"]["status"] = json!("error");
+    failed["state"]["error"] = json!({"type":"Tool.Error","message":"Aborted"});
+    failed["state"].as_object_mut().unwrap().remove("content");
+    parent["content"] = json!([launch("first", "worker"), failed]);
+    fixture.message("root", "parent", "assistant", 0, parent);
+    fixture.message(
+        "worker",
+        "step",
+        "assistant",
+        0,
+        assistant("gpt-5.6-luna", 2_000_000_000_005, 100, 0),
+    );
+    fixture.message(
+        "aborted",
+        "partial-step",
+        "assistant",
+        0,
+        assistant("gpt-5.6-sol", 2_000_000_000_006, 100, 0),
+    );
+    let evidence = fixture.evidence();
+    assert!(
+        matches!(&evidence.subagents, EvidenceValue::Partial { observed, reason: CoverageReason::AttributionIncomplete } if observed.spawn_count == 1)
+    );
+    assert!(matches!(
+        assess_detector(
+            DetectorId::OverpoweredSubagents,
+            &evidence,
+            &ReportCatalogs::default()
+        ),
+        FindingAssessment::Unavailable(_)
+    ));
+}
+
+#[test]
+fn one_worker_using_two_providers_cannot_prove_a_premium_pair() {
+    for providers in [["openai", "proxy"], ["proxy", "openai"]] {
+        let fixture = Fixture::new();
+        fixture.child("child", "root");
+        let mut parent = assistant("gpt-6.3-astra", 2_000_000_000_000, 100, 0);
+        parent["content"] = json!([launch("first", "child")]);
+        fixture.message("root", "parent", "assistant", 0, parent);
+        for (seq, provider) in [0, 1].into_iter().zip(providers) {
+            let mut step = assistant("gpt-5.6-sol", 2_000_000_000_005 + seq, 100, 0);
+            step["model"]["providerID"] = json!(provider);
+            fixture.message("child", provider, "assistant", seq, step);
+        }
+        assert!(matches!(
+            assess_detector(
+                DetectorId::OverpoweredSubagents,
+                &fixture.evidence(),
+                &ReportCatalogs::default()
+            ),
+            FindingAssessment::Unavailable(_)
+        ));
+    }
+}
+
+#[test]
+fn report_catalog_alone_decides_whether_a_direct_model_is_reviewed() {
+    let model = "gpt-5.6-test";
+    let evidence = child_evidence(true, assistant(model, 2_000_000_000_005, 100, 0));
+    let detector = DetectorId::OverpoweredSubagents;
+    assert!(!has_finding(detector, &evidence));
+    let EvidenceValue::Complete(subagents) = &evidence.subagents else {
+        panic!("a missing catalog entry must preserve the observed pair");
+    };
+    assert_eq!(
+        subagents.children[0].parent_model.as_deref(),
+        Some("gpt-5.6-sol")
+    );
+    let mut catalogs = ReportCatalogs::default();
+    let entry = catalogs
+        .model_replacements
+        .entries
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    catalogs
+        .model_replacements
+        .entries
+        .insert(model.into(), entry);
+    assert!(matches!(
+        assess_detector(detector, &evidence, &catalogs),
+        FindingAssessment::Findings(_)
+    ));
+}
+
+#[test]
 fn launch_routes_are_bound_to_the_request_even_with_a_matching_proxy_model() {
     for (launcher, unrelated, peer_model) in [
         ("openai", "proxy", "gpt-6.3-astra"),
@@ -544,6 +622,9 @@ fn launch_routes_are_bound_to_the_request_even_with_a_matching_proxy_model() {
         root["model"]["providerID"] = json!(launcher);
         root["content"] = json!([launch("first", "child"), launch("second", "peer")]);
         fixture.message("root", "parent", "assistant", 0, root);
+        let mut other = assistant("gpt-6.3-astra", 2_000_000_000_011, 100, 0);
+        other["model"]["providerID"] = json!(unrelated);
+        fixture.message("root", "unrelated", "assistant", 1, other);
         fixture.message(
             "child",
             "worker",

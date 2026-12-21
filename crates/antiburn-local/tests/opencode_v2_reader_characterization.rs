@@ -1148,7 +1148,9 @@ fn proven_subagent_launches_exclude_continuations_provider_calls_and_unbound_chi
         .unwrap()
         .execute_batch(
             "INSERT INTO session_v2 (id,parent_id) VALUES
-                 ('ses_child','ses_v2'),('ses_background','ses_v2'),('ses_foreign',NULL);",
+                 ('ses_child','ses_v2'),('ses_background','ses_v2'),('ses_foreign',NULL),
+                 ('ses_invalid','ses_v2'),('ses_numeric','ses_v2'),
+                 ('ses_null_model','ses_v2'),('ses_numeric_model','ses_v2');",
         )
         .unwrap();
     let create = native_tool(
@@ -1181,6 +1183,19 @@ fn proven_subagent_launches_exclude_continuations_provider_calls_and_unbound_chi
     let mut invalid = create.clone();
     invalid["id"] = serde_json::json!("invalid");
     invalid["state"]["input"]["sessionID"] = serde_json::Value::Null;
+    invalid["state"]["metadata"]["sessionID"] = serde_json::json!("ses_invalid");
+    let mut numeric = create.clone();
+    numeric["id"] = serde_json::json!("numeric");
+    numeric["state"]["input"]["sessionID"] = serde_json::json!(42);
+    numeric["state"]["metadata"]["sessionID"] = serde_json::json!("ses_numeric");
+    let mut null_model = create.clone();
+    null_model["id"] = serde_json::json!("null-model");
+    null_model["state"]["input"]["model"] = serde_json::Value::Null;
+    null_model["state"]["metadata"]["sessionID"] = serde_json::json!("ses_null_model");
+    let mut numeric_model = create.clone();
+    numeric_model["id"] = serde_json::json!("numeric-model");
+    numeric_model["state"]["input"]["model"] = serde_json::json!(42);
+    numeric_model["state"]["metadata"]["sessionID"] = serde_json::json!("ses_numeric_model");
     let mut repeated_child = create.clone();
     repeated_child["id"] = serde_json::json!("repeated-child");
     insert_value(
@@ -1189,7 +1204,16 @@ fn proven_subagent_launches_exclude_continuations_provider_calls_and_unbound_chi
         "assistant",
         0,
         native_assistant(serde_json::json!([
-            create, continued, background, running, provider, foreign, invalid
+            create,
+            continued,
+            background,
+            running,
+            provider,
+            foreign,
+            invalid,
+            numeric,
+            null_model,
+            numeric_model
         ])),
     );
     insert_value(

@@ -17,7 +17,7 @@ use crate::analysis::{
     NativeToolOutcome, NormalizedEvent, NormalizedRecord, RecordSink, RelationProvenance, ToolCall,
     ToolCategory,
 };
-use crate::model_catalog::{ModelCatalog, ReviewedModelCatalog, Support, model_control_target};
+use crate::model_catalog::opencode_launch_route;
 
 const PRODUCER: &str = "opencode@843a6c514e606b436a7fe713422ace0a93ad3d61";
 const READ_CONTRACT: &str = "opencode/tool/plugin/read.ts@843a6c514e606b436a7fe713422ace0a93ad3d61";
@@ -137,6 +137,7 @@ fn native_input_valid(name: &str, input: &Value) -> bool {
             "subagent" => {
                 input.get("background").is_none_or(Value::is_boolean)
                     && input.get("sessionID").is_none_or(Value::is_string)
+                    && input.get("model").is_none_or(Value::is_string)
             }
             "skill" => {
                 input.as_object().is_some_and(|input| input.len() == 1)
@@ -665,14 +666,6 @@ fn capture_nested_activity(
     (nested, valid)
 }
 
-fn reviewed_model(provider: Option<&str>, model: &str) -> bool {
-    let target = model_control_target("opencode", provider, None, model);
-    matches!(
-        ReviewedModelCatalog::default().resolve(&target),
-        Support::Supported(_)
-    )
-}
-
 /// Return false when a possible new launch lacks proof. Such calls cannot
 /// increment the launch count or establish a clean subagent assessment.
 pub(super) fn observe_tool_relations(
@@ -750,8 +743,12 @@ pub(super) fn observe_tool_relations(
             .pointer("/state/input/sessionID")
             .and_then(Value::as_str)
             .is_some_and(|id| !id.is_empty())
-            || tool.pointer("/state/status").and_then(Value::as_str) == Some("error")
         {
+            continue;
+        }
+        if tool["state"]["status"] == "error" {
+            // A failed call can still identify a child that started work.
+            complete &= tool.pointer("/state/metadata/sessionID").is_none();
             continue;
         }
         let Some(call_id) = text(tool.get("id")) else {
@@ -826,14 +823,13 @@ pub(super) fn observe_tool_relations(
                     model_id: model_id.to_owned(),
                 })
             });
-        // The stored pair lacks provider fields. Link the launcher to the
-        // observed child model only when both request routes are reviewed.
-        // The individual requests retain their raw provider and model.
+        // Bind the exact requests before aggregation. A proxy must not
+        // borrow a direct route from another request for the same model.
         let parent_model = event.model.as_ref().filter(|model| {
-            reviewed_model(event.provider.as_deref(), model)
+            opencode_launch_route(event.provider.as_deref(), model)
                 && child_model
                     .as_deref()
-                    .is_none_or(|child| reviewed_model(observed.provider.as_deref(), child))
+                    .is_none_or(|child| opencode_launch_route(observed.provider.as_deref(), child))
         });
         sink.record(NormalizedRecord::Observation(Box::new(
             EvidenceObservation::SubagentSpawn {

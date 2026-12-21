@@ -1053,12 +1053,15 @@ Auto Fix. The limit stays beside the row it qualifies.
 
 Cursor and Antigravity M/K are current-inventory targets, not historical
 exposure claims. Antigravity Brain JSONL can supply complete tool calls even
-when a step lacks model, time, or user attribution. A malformed `tool_calls`
+when a step lacks model, time, or user attribution, if that is the only loss.
+A pinned prefix or a record cap leaves usage partial. A malformed `tool_calls`
 array or a missing or blank call name leaves usage partial. Other recorded
 calls still count as use.
 
 OpenCode V2 S counts a new `subagent` launch only once per child. Follow-ups
-with an input `sessionID` and failed calls do not count. An unresolved new
+with a nonempty input `sessionID` and failed calls do not count. A failed call
+with a child ID can indicate work that started, so it blocks a clean result.
+An unresolved new
 launch blocks a clean S result but preserves proven findings and unrelated
 request evidence. A worker can launch another worker. A model comparison
 requires a completed foreground call, the child's first step within the call
