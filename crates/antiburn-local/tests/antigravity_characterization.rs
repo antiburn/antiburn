@@ -503,9 +503,9 @@ fn invalid_fallback_alias_keeps_a_usable_name_on_the_same_step() {
 
 #[test]
 fn only_tool_accepts_a_string_in_place_of_a_named_object() {
-    for result in brain_and_cascade(&[r#"{"type":"TOOL","tool":"read_file"}"#]) {
+    for result in brain_and_cascade(&[r#"{"type":"TOOL","created_at":1000,"tool":"read_file"}"#]) {
         let EvidenceValue::Complete(tools) = result.tools else {
-            panic!("a string tool names the call");
+            panic!("a string tool names the call: {:?}", result.tools);
         };
         assert_eq!(tools.by_name["read_file"].calls, 1);
     }
