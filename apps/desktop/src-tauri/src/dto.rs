@@ -2964,9 +2964,12 @@ impl ChecksReportPayload {
             .iter()
             .cloned()
             .collect();
-            category.estimated_token_burn_basis_points = assessment
-                .estimated_token_burn_basis_points
-                .or(category.estimated_token_burn_basis_points);
+            // The current inventory can invalidate a historical estimate.
+            category.estimated_token_burn_basis_points = if assessment.clean {
+                Some(0)
+            } else {
+                assessment.estimated_token_burn_basis_points
+            };
         }
         payload
             .categories
