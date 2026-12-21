@@ -61,7 +61,7 @@ test("rejects short runs, truncated captures and different fixtures", () => {
 });
 
 test("withholds timings for dropped records and stale equal-size edits", () => {
-  const missed = capture(1, {
+  const missed = capture(100, {
     cold: { indexed: 99 },
     "equal-size": { replacementCurrent: false },
   });
