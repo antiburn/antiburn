@@ -366,12 +366,20 @@ fn session_paths_and_directory_validation_preserve_non_utf8_bytes() {
     fs::create_dir(&child).unwrap();
     let path = journal(&child, "2026-11-01T00-00-00Z", SESSION);
     let limits = Limits::default();
+    // The default policy defers non-UTF-8 paths. Admit only this fixture
+    // to check that the inventory preserves the original bytes.
+    let allowed = |entry: &Path| entry.starts_with(&root);
     let mut scan = TreeScan::new(SourceKind::PiJsonl, &root).unwrap();
     while !scan
-        .turn_until(2, &limits, None, &|| true)
+        .turn_with_access(2, &limits, None, &|| true, &allowed)
         .unwrap()
         .complete
     {}
-    let page = scan.unique_page(None, 1, &limits).unwrap();
+    let page = scan.page_with_access(None, 1, &limits, &allowed).unwrap();
+    assert!(!page.partial);
+    assert_eq!(page.candidates.len(), 1);
     assert_eq!(page.candidates[0].source_path(), path);
+    let denied = scan.unique_page(None, 1, &limits).unwrap();
+    assert_eq!(denied.visited, 1);
+    assert!(denied.candidates.is_empty());
 }
