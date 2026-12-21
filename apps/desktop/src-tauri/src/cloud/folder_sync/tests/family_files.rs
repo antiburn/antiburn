@@ -174,12 +174,13 @@ pub(super) fn append_east(root: &Path) {
     let path =
         root.join("pi/2026-01-01T00-00-05-000Z_synthetic-pi-replay/east/run-0/session.jsonl");
     let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    // The scan uses a fixed READ_AT of 00:00:09 UTC. Later activity is unverified.
     let followup = json!({"type":"message","id":"followup","parentId":"east",
-        "timestamp":"2026-01-01T00:01:00Z","message":{"role":"user","content":"Check the last departure."}});
+        "timestamp":"2026-01-01T00:00:08Z","message":{"role":"user","content":"Check the last departure."}});
     let reply = answer(
         "late-east",
         "followup",
-        "2026-01-01T00:01:01Z",
+        "2026-01-01T00:00:09Z",
         4,
         "The last train leaves at nine.",
     );
