@@ -162,7 +162,10 @@ async fn delegated_forks_require_a_matching_launch_and_an_exact_copied_branch() 
         json!({"type":"message","id":"done","parentId":"wait","message":{"role":"toolResult","toolName":"subagent_wait","toolCallId":"collect","details":{"completions":[{"runId":"run","results":[{"sessionFile":path}]}]}}}),
     ]);
     write_rows(&parent, &rows);
-    assert_eq!(PiExplorer.list_subagents(&parent).await, [path.clone()]);
+    assert_eq!(
+        PiExplorer.list_subagents(&parent).await,
+        std::slice::from_ref(&path)
+    );
     let mut rewritten = prompt;
     rewritten["message"]["content"] = json!("rewritten");
     write_rows(&path, &[copied, rewritten, owned]);

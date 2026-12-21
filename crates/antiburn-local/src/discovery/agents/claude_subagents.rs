@@ -82,7 +82,7 @@ pub(super) enum ChildEntries {
     Cached(std::vec::IntoIter<PathBuf>),
     Listing {
         dir: PathBuf,
-        entries: std::fs::ReadDir,
+        entries: Box<std::fs::ReadDir>,
         pending: Option<Roster>,
     },
 }
@@ -120,7 +120,7 @@ impl ChildEntries {
             return Some(Self::Cached(paths.clone().into_iter()));
         }
         Some(Self::Listing {
-            entries: crate::discovery::source_fs::read_dir(&dir).ok()?,
+            entries: Box::new(crate::discovery::source_fs::read_dir(&dir).ok()?),
             dir,
             pending: generation.map(|stat| (stat, Vec::new())),
         })
