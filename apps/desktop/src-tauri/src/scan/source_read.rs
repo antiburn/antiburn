@@ -4,7 +4,7 @@ use super::{
     AgentKind, SessionLog, SessionRecord, SessionSource, scanner, session_log_read,
     source_activity_cursor, subagent_children_for,
 };
-use antiburn_local::discovery::{FingerprintInputs, SourceRead};
+use antiburn_local::discovery::{FingerprintInputs, SourceRead, SourceStat};
 use std::path::PathBuf;
 
 /// Keep the stored order and string encoding stable. A format change would
@@ -53,17 +53,11 @@ impl ScanRead {
         let Some(stat) = self.source.stat.as_ref() else {
             return false;
         };
-        let Some(identity) = stat.identity.as_deref() else {
-            return false;
-        };
-        let prefix = format!("sv1:{identity}:");
         previous
             .source_fingerprint
             .as_deref()
-            .and_then(|stamp| stamp.strip_prefix(&prefix))
-            .and_then(|stamp| stamp.split_once(':'))
-            .and_then(|(bytes, _)| bytes.parse::<u64>().ok())
-            .is_some_and(|bytes| bytes < stat.size)
+            .and_then(FingerprintInputs::parse)
+            .is_some_and(|old| same_file_grew(&old.stat, stat))
     }
 }
 
@@ -112,13 +106,14 @@ pub(super) fn keep_child_activity(
 }
 
 fn generation_grew(before: &str, after: &str) -> bool {
-    fn parts(stamp: &str) -> Option<(&str, u64)> {
-        // The identity itself can contain colons.
-        let mut fields = stamp.rsplitn(5, ':');
-        let size = fields.nth(3)?.parse().ok()?;
-        Some((fields.next()?, size))
-    }
-    matches!((parts(before), parts(after)), (Some((a, old)), Some((b, new))) if a == b && old < new)
+    matches!(
+        (FingerprintInputs::parse(before), FingerprintInputs::parse(after)),
+        (Some(old), Some(new)) if same_file_grew(&old.stat, &new.stat)
+    )
+}
+
+fn same_file_grew(old: &SourceStat, new: &SourceStat) -> bool {
+    old.identity.is_some() && old.identity == new.identity && old.size < new.size
 }
 
 fn has_transcript_activity(agent: AgentKind) -> bool {
@@ -162,25 +157,19 @@ pub(super) async fn stat_activity_cursor(
         return None;
     };
     let size = if has_transcript_activity(log.agent_type) {
-        let fingerprint = previous.source_fingerprint.as_deref()?;
+        let previous = FingerprintInputs::parse(previous.source_fingerprint.as_deref()?)?;
+        previous.head_hash?;
         #[cfg(unix)]
-        let stat = antiburn_local::discovery::SourceStat::from_path(path).await?;
+        let stat = SourceStat::from_path(path).await?;
         #[cfg(not(unix))]
         let stat = antiburn_local::discovery::session_history::file_history_stat(path).await?;
         stat.identity.as_ref()?;
         stat.modified_nanos?;
         stat.changed_nanos?;
-        let size = stat.size;
-        // Compare the stored stat fields without reading the file head again.
-        let head_hash = u64::from_str_radix(fingerprint.rsplit_once(':')?.1, 16).ok()?;
-        let current = FingerprintInputs {
-            stat,
-            head_hash: Some(head_hash),
-        };
-        if current.fingerprint() != fingerprint {
+        if previous.stat != stat {
             return None;
         }
-        size
+        stat.size
     } else {
         tokio::fs::metadata(path).await.ok()?.len()
     };
