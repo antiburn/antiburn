@@ -306,9 +306,14 @@ fn run_record_pass(
             let cursor_claim = cursor_claim.clone();
             Box::pin(async move {
                 let source = if let Some((store, label)) = cursor_claim {
-                    analysis::locate_cursor_claim(store, label, session_id.clone())
-                        .await
-                        .map_err(cursor_claim_outcome)
+                    analysis::locate_cursor_claim(
+                        store,
+                        label,
+                        session_id.clone(),
+                        fork_parent_session_id.clone(),
+                    )
+                    .await
+                    .map_err(cursor_claim_outcome)
                 } else if let Some((format, cursor)) = opencode_database {
                     analysis::locate_opencode_database(&session_id, format, &cursor)
                         .await

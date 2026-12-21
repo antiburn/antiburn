@@ -135,10 +135,15 @@ If retention removes a row before this scan, Desktop keeps the old file
 identity and first scan time with the V2 selection. For sessions removed
 before this update, Desktop requires an exact device and inode match.
 
-Cursor's local composer
-reader recognizes inline headers and the characterized v18 chunked headers
-used by Cursor IDE and Desktop. Cursor CLI uses separate transcript and store
-readers.
+Cursor's local composer reader recognizes inline headers and the characterized
+v18 chunked headers used by Cursor IDE and Desktop. If either composer database
+changes during a read, Desktop retries before it publishes evidence. Cursor CLI
+uses separate transcript and store readers. When Desktop reopens a store with
+no recorded workspace, it checks the matching transcript directory again.
+It verifies a transcript fork by its title and copied parent records.
+
+Desktop rechecks Pi worker files and their parent before it publishes analysis
+or displays token samples. A replacement during the read invalidates the result.
 
 The local index stores folder evidence from native Claude, Codex, and Pi
 transcripts and native OpenCode databases. An owned event or OpenCode's own

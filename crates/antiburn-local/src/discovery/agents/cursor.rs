@@ -57,6 +57,15 @@ struct CursorChatMetadata {
     title: Option<String>,
     created_at: Option<i64>,
     updated_at: Option<i64>,
+    stores: Vec<PathBuf>,
+    older_transcript: bool,
+}
+
+/// Keep paths and sidecars from the discovery walk. Only open an older
+/// transcript when a recent composer or fork needs its metadata.
+struct TranscriptIndex {
+    workspaces: HashMap<String, String>,
+    chats: HashMap<String, CursorChatMetadata>,
 }
 
 struct CursorSyntheticMetadata<'a> {
@@ -243,9 +252,15 @@ async fn discover_recent_in_with_project_access(
     if !access.is_current() {
         return Vec::new();
     }
-    let mut discovered = discover_cursor_cli_and_legacy(home, now, since_secs, access).await;
-    for candidate in discover_desktop_sessions(home, now, since_secs, duplicate_fork_detector).await
+    let (mut discovered, index) =
+        discover_cursor_cli_and_legacy(home, now, since_secs, access).await;
+    for mut candidate in
+        discover_desktop_sessions(home, now, since_secs, duplicate_fork_detector).await
     {
+        let existing = discovered.get(&cursor_discovered_key(&candidate));
+        index
+            .supplement_composer(home, &mut candidate, access, existing)
+            .await;
         merge_cursor_session(&mut discovered, candidate);
     }
     let mut logs = discovered
@@ -265,7 +280,7 @@ async fn discover_cursor_cli_and_legacy(
     now: i64,
     since_secs: i64,
     access: &ProjectAccessSnapshot,
-) -> HashMap<String, CursorDiscoveredSession> {
+) -> (HashMap<String, CursorDiscoveredSession>, TranscriptIndex) {
     let mut discovered = HashMap::new();
     let ws_root = app_config_dir_in("Cursor", home)
         .join("User")
@@ -288,17 +303,30 @@ async fn discover_cursor_cli_and_legacy(
         merge_cursor_session(&mut discovered, candidate);
     }
 
-    for candidate in discover_agent_transcripts(home, now, since_secs, access).await {
+    let (transcripts, index) = discover_agent_transcripts(home, now, since_secs, access).await;
+    let stores =
+        discover_store_db_sessions_with_project_access(home, now, since_secs, access).await;
+    let recent_stores = stores
+        .iter()
+        .map(cursor_discovered_key)
+        .collect::<HashSet<_>>();
+    for mut candidate in transcripts {
+        if let Some(id) = candidate.canonical_id.as_deref()
+            && is_safe_session_id(id)
+            && !recent_stores.contains(&cursor_discovered_key(&candidate))
+            && let Some(store) = index
+                .store(home, id, candidate.workspace_hint.as_deref())
+                .await
+        {
+            merge_source_metadata(&mut candidate.log.source, &store.log.source, false);
+        }
+        merge_cursor_session(&mut discovered, candidate);
+    }
+    for candidate in stores {
         merge_cursor_session(&mut discovered, candidate);
     }
 
-    for candidate in
-        discover_store_db_sessions_with_project_access(home, now, since_secs, access).await
-    {
-        merge_cursor_session(&mut discovered, candidate);
-    }
-
-    discovered
+    (discovered, index)
 }
 
 #[cfg(test)]
@@ -379,12 +407,14 @@ async fn discover_agent_transcripts(
     now: i64,
     since_secs: i64,
     access: &ProjectAccessSnapshot,
-) -> Vec<CursorDiscoveredSession> {
+) -> (Vec<CursorDiscoveredSession>, TranscriptIndex) {
     let cutoff = now - since_secs;
     let projects_dir = home.join(".cursor").join("projects");
     let transcript_dirs = collect_agent_transcript_dirs(&projects_dir).await;
-    let workspace_map = collect_workspace_paths(home).await;
-    let chat_metadata = collect_cursor_chat_metadata(home, None).await;
+    let mut index = TranscriptIndex {
+        workspaces: collect_workspace_paths(home).await,
+        chats: collect_cursor_chat_metadata(home, None).await,
+    };
     let mut workspace_decode_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut out = Vec::new();
 
@@ -427,20 +457,22 @@ async fn discover_agent_transcripts(
                     },
                     Err(_) => continue,
                 };
-                if mtime_epoch < cutoff {
-                    continue;
-                }
-
                 let Some(session_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
                     continue;
                 };
+                if mtime_epoch < cutoff {
+                    if let Some(chat) = index.chats.get_mut(session_id) {
+                        chat.older_transcript = true;
+                    }
+                    continue;
+                }
                 let workspace_key = path
                     .strip_prefix(&projects_dir)
                     .ok()
                     .and_then(|relative| relative.components().next())
                     .map(|component| component.as_os_str().to_string_lossy().to_string());
                 let cwd = if let Some(workspace_key) = workspace_key.as_deref() {
-                    if let Some(path) = workspace_map.get(workspace_key).cloned() {
+                    if let Some(path) = index.workspaces.get(workspace_key).cloned() {
                         Some(path)
                     } else if let Some(cached) = workspace_decode_cache.get(workspace_key) {
                         cached.clone()
@@ -462,9 +494,12 @@ async fn discover_agent_transcripts(
                         Ok(content) => content,
                         Err(_) => continue,
                     };
-                let metadata = chat_metadata.get(session_id).cloned().unwrap_or_default();
-                let source =
+                let metadata = index.chats.get(session_id).cloned().unwrap_or_default();
+                let mut source =
                     agent_transcript_source(&path, session_id, &content, cwd.as_deref(), &metadata);
+                index
+                    .annotate_fork(home, &dir, session_id, cwd.as_deref(), &mut source)
+                    .await;
                 out.push(CursorDiscoveredSession {
                     canonical_id: Some(session_id.to_string()),
                     workspace_hint: cwd,
@@ -481,8 +516,7 @@ async fn discover_agent_transcripts(
         }
     }
 
-    annotate_cursor_agent_forks(out.iter_mut().map(|candidate| &mut candidate.log.source));
-    out
+    (out, index)
 }
 
 fn agent_transcript_source(
@@ -528,13 +562,13 @@ fn agent_transcript_source(
 /// a directory past this depth.
 const MAX_CHAT_WALK_DEPTH: usize = 2;
 
-/// Collect `meta.json` sidecars under `~/.cursor/chats`, entering a
+/// Collect `meta.json` sidecars and store paths under `~/.cursor/chats`, entering a
 /// directory no deeper than [`MAX_CHAT_WALK_DEPTH`].
 async fn collect_cursor_chat_metadata(
     home: &Path,
     wanted: Option<&str>,
 ) -> HashMap<String, CursorChatMetadata> {
-    let mut out = HashMap::new();
+    let mut out = HashMap::<String, CursorChatMetadata>::new();
     let mut stack = vec![(home.join(".cursor").join("chats"), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
         if depth == 1
@@ -566,9 +600,7 @@ async fn collect_cursor_chat_metadata(
                 }
                 continue;
             }
-            if !file_type.is_file()
-                || path.file_name().and_then(|name| name.to_str()) != Some("meta.json")
-            {
+            if !file_type.is_file() {
                 continue;
             }
             let Some(session_id) = path
@@ -578,6 +610,16 @@ async fn collect_cursor_chat_metadata(
             else {
                 continue;
             };
+            if depth == MAX_CHAT_WALK_DEPTH && path.ends_with("store.db") {
+                out.entry(session_id.to_owned())
+                    .or_default()
+                    .stores
+                    .push(path);
+                continue;
+            }
+            if !path.ends_with("meta.json") {
+                continue;
+            }
             let Ok(content) =
                 crate::discovery::source_fs::asynchronous::read_to_string(&path).await
             else {
@@ -586,19 +628,15 @@ async fn collect_cursor_chat_metadata(
             let Ok(value) = serde_json::from_str::<Value>(&content) else {
                 continue;
             };
-            out.insert(
-                session_id.to_string(),
-                CursorChatMetadata {
-                    title: value
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|title| !title.is_empty())
-                        .map(str::to_string),
-                    created_at: value.get("createdAtMs").and_then(Value::as_i64),
-                    updated_at: value.get("updatedAtMs").and_then(Value::as_i64),
-                },
-            );
+            let metadata = out.entry(session_id.to_owned()).or_default();
+            metadata.title = value
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_string);
+            metadata.created_at = value.get("createdAtMs").and_then(Value::as_i64);
+            metadata.updated_at = value.get("updatedAtMs").and_then(Value::as_i64);
         }
     }
     out

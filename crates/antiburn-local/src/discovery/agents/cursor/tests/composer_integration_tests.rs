@@ -344,6 +344,157 @@ async fn composer_index_checkpoint_resumes_and_a_new_sweep_skips_bad_keys() {
     );
 }
 
+fn named_composer_with_older_companions() -> (tempfile::TempDir, PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let (_, db) = global_store(home.path());
+    let cwd = synthetic_cwd("demo");
+    set_workspace(home.path(), "ide", &cwd, &[]);
+    composer_index_row(&db, "child", "ide");
+    kv(
+        &db,
+        "composerData:child",
+        json!({
+            "composerId": "child",
+            "workspaceId": "ide",
+            "name": "Composer title",
+            "fullConversationHeadersOnly": [{"bubbleId":"z-user"},{"bubbleId":"a-assistant"}]
+        }),
+    );
+    bubbles(&db, "child");
+    let root = home
+        .path()
+        .join(".cursor/projects")
+        .join(encode_cursor_project_workspace_key(&cwd))
+        .join("agent-transcripts");
+    let prefix = "{\"role\":\"user\",\"message\":{\"content\":[{\"text\":\"prompt\"}]}}\n{\"role\":\"assistant\",\"message\":{\"content\":[{\"text\":\"reply\"}]}}\n";
+    for (id, title, body) in [
+        ("parent", "Task", prefix.to_owned()),
+        ("child", "Task (forked)", format!("{prefix}{prefix}")),
+    ] {
+        let chat = home.path().join(".cursor/chats/workspace").join(id);
+        std::fs::create_dir_all(&chat).unwrap();
+        std::fs::write(
+            chat.join("meta.json"),
+            json!({"title":title,"createdAtMs":1234,"updatedAtMs":5678}).to_string(),
+        )
+        .unwrap();
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{id}.jsonl"));
+        std::fs::write(&file, body).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs((NOW - 3600) as u64))
+            .unwrap();
+    }
+    let path = home.path().join(".cursor/chats/workspace/child/store.db");
+    let store = Connection::open(&path).unwrap();
+    store.execute_batch(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+         CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB);
+         INSERT INTO meta VALUES ('session', '{\"agentId\":\"child\",\"lastUsedModel\":\"store-model\"}');
+         INSERT INTO blobs VALUES ('prompt','{\"role\":\"user\",\"content\":\"Store prompt\"}');"
+    ).unwrap();
+    drop(store);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs((NOW - 3600) as u64))
+        .unwrap();
+
+    (home, root)
+}
+
+#[tokio::test]
+async fn named_composer_keeps_older_transcript_and_store_metadata_on_claim() {
+    let (home, root) = tokio::task::spawn_blocking(named_composer_with_older_companions)
+        .await
+        .unwrap();
+    let access = ProjectAccessSnapshot::new(HashSet::new(), || true);
+    let logs = discover_recent_in(home.path(), NOW, 60, None).await;
+    assert_eq!(logs.len(), 1);
+    let SessionSource::Inline { label, content, .. } = &logs[0].source else {
+        panic!("missing composer")
+    };
+    assert_eq!(label, "cursor-desktop:ide:child");
+    let header: Value = serde_json::from_str(content.lines().next().unwrap()).unwrap();
+    assert_eq!(header["title"], "Composer title");
+    assert_eq!(header["model"], "store-model");
+    assert_eq!(header["createdAt"], 1234);
+    assert_eq!(header["lastUpdatedAt"], 5678);
+    let fork: ForkObservation =
+        serde_json::from_value(header[FORK_OBSERVATION_KEY].clone()).unwrap();
+    assert_eq!(fork.parent_agent_session_id, "parent");
+    assert!(content.contains("Synthetic user prompt"));
+    let Ok(SessionSource::Inline {
+        content: reopened, ..
+    }) = claimed::claimed_source_in(home.path(), label, "child", &access).await
+    else {
+        panic!("missing claim")
+    };
+    assert_eq!(&reopened, content);
+
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let discovery = discover_cursor_batches(
+        home.path(),
+        NOW,
+        60,
+        access,
+        None,
+        (AgentKind::Cursor, 64, sender),
+    );
+    let read = async {
+        let batch = receiver.recv().await.unwrap();
+        let SessionSource::Inline {
+            content: batched, ..
+        } = &batch.candidates[0].source
+        else {
+            panic!("missing batch composer")
+        };
+        assert_eq!(batched, content);
+        assert!(receiver.recv().await.unwrap().complete);
+    };
+    tokio::join!(discovery, read);
+
+    tokio::fs::remove_dir_all(home.path().join(".cursor/chats"))
+        .await
+        .unwrap();
+    let nested = root.join("parent/subagents");
+    tokio::fs::create_dir_all(&nested).await.unwrap();
+    tokio::fs::remove_file(root.join("child/child.jsonl"))
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || {
+        let path = nested.join("child.jsonl");
+        std::fs::write(&path, "{\"role\":\"user\"}\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(NOW as u64))
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    let logs = discover_recent_in(home.path(), NOW, 60, None).await;
+    let SessionSource::Inline { label, content, .. } = &logs[0].source else {
+        panic!("missing nested composer")
+    };
+    assert_eq!(label, "cursor-desktop:ide:child");
+    assert!(content.contains("subagent_path"));
+    let access = ProjectAccessSnapshot::new(HashSet::new(), || true);
+    let Ok(SessionSource::Inline {
+        content: reopened, ..
+    }) = claimed::reopen(home.path(), label, "child", &access, Some("parent")).await
+    else {
+        panic!("missing nested claim")
+    };
+    assert_eq!(&reopened, content);
+}
+
 #[tokio::test]
 async fn composer_batches_bound_payload_and_write_the_default_model_once() {
     let home = tempfile::tempdir().unwrap();

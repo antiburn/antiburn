@@ -20,24 +20,47 @@ pub async fn claimed_source(
     session_id: &str,
     access: &ProjectAccessSnapshot,
 ) -> Option<SessionSource> {
-    try_claimed_source(label, session_id, access).await.ok()
+    try_claimed_source(label, session_id, access, None)
+        .await
+        .ok()
 }
 
 /// Like [`claimed_source`], but report concurrent composer changes so the
 /// evidence worker can retry without waiting for another discovery pass.
+/// A saved parent ID locates a possible subagent transcript. The reader
+/// still requires the same workspace and the caller must check the fingerprint.
 pub async fn try_claimed_source(
     label: &str,
     session_id: &str,
     access: &ProjectAccessSnapshot,
+    parent: Option<&str>,
 ) -> Result<SessionSource, ClaimError> {
-    claimed_source_in(&home_dir().ok_or(Missing)?, label, session_id, access).await
+    reopen(
+        &home_dir().ok_or(Missing)?,
+        label,
+        session_id,
+        access,
+        parent,
+    )
+    .await
 }
 
+#[cfg(test)]
 pub(super) async fn claimed_source_in(
     home: &Path,
     label: &str,
     session_id: &str,
     access: &ProjectAccessSnapshot,
+) -> Result<SessionSource, ClaimError> {
+    reopen(home, label, session_id, access, None).await
+}
+
+pub(super) async fn reopen(
+    home: &Path,
+    label: &str,
+    session_id: &str,
+    access: &ProjectAccessSnapshot,
+    parent: Option<&str>,
 ) -> Result<SessionSource, ClaimError> {
     if !is_safe_session_id(session_id) || !access.is_current() {
         return Err(Missing);
@@ -54,25 +77,18 @@ pub(super) async fn claimed_source_in(
             tokio::task::spawn_blocking(move || composer_source(&user, &workspace, &id))
                 .await
                 .map_err(|_| Missing)??;
-        if let Some(cwd) = cwd
-            && let SessionSource::Inline { content, .. } = &source
-            && serde_json::from_str::<Value>(content.lines().next().ok_or(Missing)?)
-                .map_err(|_| Missing)?["title"]
-                .is_null()
-        {
-            let workspace = encode_cursor_project_workspace_key(Path::new(&cwd));
-            let root = home
-                .join(".cursor/projects")
-                .join(workspace)
-                .join("agent-transcripts");
-            for path in transcript_paths(&root, session_id) {
-                if let Some(transcript) =
-                    transcript_source(home, &path, session_id, access, Some(&cwd)).await
-                {
-                    merge_source_metadata(&mut source, &transcript, true);
-                    break;
-                }
-            }
+        let parent = parent.filter(|id| *id != session_id && is_safe_session_id(id));
+        if let Some(index) = TranscriptIndex::for_claim(home, session_id, parent.is_none()).await {
+            index
+                .merge_companion(
+                    home,
+                    session_id,
+                    cwd.as_deref(),
+                    &mut source,
+                    access,
+                    parent,
+                )
+                .await;
         }
         source
     } else if let Some(store) = label.strip_prefix("cursor-store:") {
@@ -97,7 +113,10 @@ pub(super) async fn claimed_source_in(
         backfill_store_workspaces(home, std::slice::from_mut(&mut candidate), access).await;
         candidate.log.source
     } else {
-        transcript_source(home, Path::new(label), session_id, access, None)
+        TranscriptIndex::for_claim(home, session_id, false)
+            .await
+            .ok_or(Missing)?
+            .transcript_source(home, Path::new(label), session_id, access, None)
             .await
             .ok_or(Missing)?
     };
@@ -151,72 +170,198 @@ async fn read_transcript(home: &Path, path: &Path) -> Option<(String, String)> {
     .ok()?
 }
 
-async fn transcript_source(
-    home: &Path,
-    path: &Path,
-    id: &str,
-    access: &ProjectAccessSnapshot,
-    required_cwd: Option<&str>,
-) -> Option<SessionSource> {
-    if path.file_stem()?.to_str()? != id {
-        return None;
+impl TranscriptIndex {
+    async fn for_claim(home: &Path, id: &str, composer: bool) -> Option<Self> {
+        let mut chats = collect_cursor_chat_metadata(home, Some(id)).await;
+        if composer && !chats.contains_key(id) {
+            return None;
+        }
+        if chats
+            .get(id)
+            .and_then(|meta| meta.title.as_deref())
+            .and_then(cursor_fork_parent_title)
+            .is_some()
+        {
+            chats = collect_cursor_chat_metadata(home, None).await;
+        }
+        Some(Self {
+            workspaces: collect_workspace_paths(home).await,
+            chats,
+        })
     }
-    let (workspace, content) = read_transcript(home, path).await?;
-    let cwd = match collect_workspace_paths(home).await.remove(&workspace) {
-        Some(path) => Some(path),
-        None => decode_cursor_workspace_path_with_project_access(&workspace, home, access).await,
-    };
-    if required_cwd.is_some() && required_cwd != cwd.as_deref() {
-        return None;
+
+    pub(super) async fn supplement_composer(
+        &self,
+        home: &Path,
+        candidate: &mut CursorDiscoveredSession,
+        access: &ProjectAccessSnapshot,
+        existing: Option<&CursorDiscoveredSession>,
+    ) {
+        let Some(id) = candidate.canonical_id.as_deref() else {
+            return;
+        };
+        let Some(chat) = self.chats.get(id) else {
+            return;
+        };
+        if !is_safe_session_id(id)
+            || existing.is_some_and(|item| item.priority == CursorSourcePriority::AgentTranscript)
+            || (!chat.older_transcript
+                && (chat.stores.is_empty()
+                    || existing.is_some_and(|item| item.priority == CursorSourcePriority::StoreDb)))
+        {
+            return;
+        }
+        self.merge_companion(
+            home,
+            id,
+            candidate.workspace_hint.as_deref(),
+            &mut candidate.log.source,
+            access,
+            None,
+        )
+        .await;
     }
-    let metadata = collect_cursor_chat_metadata(home, Some(id))
-        .await
-        .remove(id)
-        .unwrap_or_default();
-    let mut source = agent_transcript_source(path, id, &content, cwd.as_deref(), &metadata);
-    if let Some(title) = metadata.title.as_deref().and_then(cursor_fork_parent_title) {
+
+    async fn merge_companion(
+        &self,
+        home: &Path,
+        id: &str,
+        cwd: Option<&str>,
+        source: &mut SessionSource,
+        access: &ProjectAccessSnapshot,
+        parent: Option<&str>,
+    ) {
+        if let Some(cwd) = cwd {
+            let workspace = encode_cursor_project_workspace_key(Path::new(cwd));
+            let root = home
+                .join(".cursor/projects")
+                .join(workspace)
+                .join("agent-transcripts");
+            let child = parent.map(|parent| {
+                root.join(parent)
+                    .join("subagents")
+                    .join(format!("{id}.jsonl"))
+            });
+            for path in child.into_iter().chain(transcript_paths(&root, id)) {
+                if let Some(transcript) = self
+                    .transcript_source(home, &path, id, access, Some(cwd))
+                    .await
+                {
+                    merge_source_metadata(source, &transcript, true);
+                    return;
+                }
+            }
+        }
+        if let Some(mut store) = self.store(home, id, cwd).await {
+            backfill_store_workspaces(home, std::slice::from_mut(&mut store), access).await;
+            if store.workspace_hint.as_deref() == cwd {
+                merge_source_metadata(source, &store.log.source, true);
+            }
+        }
+    }
+
+    async fn transcript_source(
+        &self,
+        home: &Path,
+        path: &Path,
+        id: &str,
+        access: &ProjectAccessSnapshot,
+        required_cwd: Option<&str>,
+    ) -> Option<SessionSource> {
+        if path.file_stem()?.to_str()? != id {
+            return None;
+        }
+        let (workspace, content) = read_transcript(home, path).await?;
+        let cwd = match self.workspaces.get(&workspace).cloned() {
+            Some(path) => Some(path),
+            None => {
+                decode_cursor_workspace_path_with_project_access(&workspace, home, access).await
+            }
+        };
+        if required_cwd.is_some() && required_cwd != cwd.as_deref() {
+            return None;
+        }
+        let metadata = self.chats.get(id).cloned().unwrap_or_default();
+        let mut source = agent_transcript_source(path, id, &content, cwd.as_deref(), &metadata);
         let root = home
             .join(".cursor/projects")
             .join(workspace)
             .join("agent-transcripts");
+        self.annotate_fork(home, &root, id, cwd.as_deref(), &mut source)
+            .await;
+        if let Some(store) = self.store(home, id, cwd.as_deref()).await {
+            merge_source_metadata(&mut source, &store.log.source, false);
+        }
+        Some(source)
+    }
+
+    pub(super) async fn annotate_fork(
+        &self,
+        home: &Path,
+        root: &Path,
+        id: &str,
+        cwd: Option<&str>,
+        source: &mut SessionSource,
+    ) {
+        let Some(title) = self
+            .chats
+            .get(id)
+            .and_then(|meta| meta.title.as_deref())
+            .and_then(cursor_fork_parent_title)
+        else {
+            return;
+        };
+        // A common title can match many IDs. Do not select a parent from
+        // an incomplete set when the search exceeds the Cursor fork limit.
         let mut parents = Vec::new();
-        for (parent, meta) in collect_cursor_chat_metadata(home, None).await {
-            if !is_safe_session_id(&parent) || parent == id || meta.title.as_deref() != Some(title)
-            {
+        let mut remaining = MAX_CURSOR_FORK_STORES;
+        for (parent, meta) in &self.chats {
+            if meta.title.as_deref() != Some(title) || parent == id || !is_safe_session_id(parent) {
                 continue;
             }
-            for path in transcript_paths(&root, &parent) {
+            if remaining == 0 {
+                return;
+            }
+            remaining -= 1;
+            for path in transcript_paths(root, parent) {
                 if let Some((_, body)) = read_transcript(home, &path).await {
-                    parents.push(agent_transcript_source(
-                        &path,
-                        &parent,
-                        &body,
-                        cwd.as_deref(),
-                        &meta,
-                    ));
+                    parents.push(agent_transcript_source(&path, parent, &body, cwd, meta));
                 }
             }
         }
-        annotate_cursor_agent_forks(parents.iter_mut().chain(std::iter::once(&mut source)));
+        annotate_cursor_agent_forks(parents.iter_mut().chain(std::iter::once(source)));
     }
-    let chats = home.join(".cursor/chats");
-    let id = id.to_owned();
-    let companion =
-        tokio::task::spawn_blocking(move || transcript_store(&chats, &id, cwd.as_deref()))
+
+    pub(super) async fn store(
+        &self,
+        home: &Path,
+        id: &str,
+        cwd: Option<&str>,
+    ) -> Option<CursorDiscoveredSession> {
+        let paths = &self.chats.get(id)?.stores;
+        if paths.is_empty() {
+            return None;
+        }
+        let paths = paths.clone();
+        let chats = home.join(".cursor/chats");
+        let id = id.to_owned();
+        let cwd = cwd.map(str::to_owned);
+        tokio::task::spawn_blocking(move || transcript_store(&chats, paths, &id, cwd.as_deref()))
             .await
-            .ok()?;
-    if let Some(store) = companion {
-        merge_source_metadata(&mut source, &store, false);
+            .ok()?
     }
-    Some(source)
 }
 
 /// Cursor stores CLI titles in chats/<workspace>/<id>/store.db. An ID that
 /// matches multiple stores cannot prove which one supplied the title.
-fn transcript_store(chats: &Path, id: &str, cwd: Option<&str>) -> Option<SessionSource> {
+fn transcript_store(
+    chats: &Path,
+    paths: Vec<PathBuf>,
+    id: &str,
+    cwd: Option<&str>,
+) -> Option<CursorDiscoveredSession> {
     let mut found = None;
-    for entry in source_fs::read_dir(chats).ok()? {
-        let path = entry.ok()?.path().join(id).join("store.db");
+    for path in paths {
         if checked_relative(chats, &path).is_none() {
             continue;
         }
@@ -234,7 +379,7 @@ fn transcript_store(chats: &Path, id: &str, cwd: Option<&str>) -> Option<Session
             return None;
         }
         let fork = cursor_store_db_fork_observation(&snapshot);
-        found = Some(snapshot.into_candidate(fork.as_ref())?.log.source);
+        found = Some(snapshot.into_candidate(fork.as_ref())?);
     }
     found
 }

@@ -1801,6 +1801,44 @@ async fn agent_fixture_keeps_distinct_sessions_and_detects_marked_fork() {
         };
         assert_eq!(&content, content_by_id[id]);
     }
+
+    // The older parent still supplies the copied prefix.
+    let parent = "00000000-0000-4000-8000-000000000101";
+    let parent_path = project_dir
+        .join("agent-transcripts")
+        .join(parent)
+        .join(format!("{parent}.jsonl"));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(parent_path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+        .unwrap();
+    tokio::fs::remove_file(
+        home.path()
+            .join(".cursor/chats/fixture-workspace")
+            .join(parent)
+            .join("store.db"),
+    )
+    .await
+    .unwrap();
+    let recent = discover_recent_in(home.path(), current_unix_epoch_for_tests(), 3600, None).await;
+    assert_eq!(recent.len(), 2);
+    let child = recent
+        .iter()
+        .find(|log| log.source_label().ends_with(&format!("{child_id}.jsonl")))
+        .unwrap();
+    let SessionSource::Inline { content, .. } = &child.source else {
+        panic!("expected a transcript")
+    };
+    assert_eq!(content, content_by_id[child_id]);
+    let Ok(SessionSource::Inline {
+        content: reopened, ..
+    }) = claimed::claimed_source_in(home.path(), &child.source_label(), child_id, &access).await
+    else {
+        panic!("missing recent child")
+    };
+    assert_eq!(&reopened, content);
 }
 
 #[test]

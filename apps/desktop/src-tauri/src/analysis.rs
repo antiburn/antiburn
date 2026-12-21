@@ -1007,6 +1007,7 @@ pub(crate) async fn locate_cursor_claim(
     store: crate::store::Store,
     label: String,
     session_id: String,
+    parent: Option<String>,
 ) -> Result<SessionSource, antiburn_local::discovery::agents::cursor::ClaimError> {
     use antiburn_local::discovery::agents::cursor::{ClaimError, try_claimed_source};
     let runtime = tokio::runtime::Handle::current();
@@ -1015,7 +1016,12 @@ pub(crate) async fn locate_cursor_claim(
             .repository_policy_snapshot()
             .map_err(|_| ClaimError::Missing)?;
         let access = crate::scan::project_access_snapshot(&store, &policy);
-        runtime.block_on(try_claimed_source(&label, &session_id, &access))
+        runtime.block_on(try_claimed_source(
+            &label,
+            &session_id,
+            &access,
+            parent.as_deref(),
+        ))
     })
     .await
     .map_err(|_| ClaimError::Missing)?
