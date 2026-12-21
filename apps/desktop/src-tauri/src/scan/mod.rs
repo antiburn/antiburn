@@ -438,11 +438,23 @@ pub struct ScanController {
     fingerprint_claims_interrupted: AtomicBool,
 }
 
-/// The scheduler owns reconciliation. A running scan only takes new hints.
-#[derive(Default)]
+/// The scheduler needs both the hints a scan took and those still pending.
+#[derive(Clone, Default)]
 struct PendingBursts {
-    scheduler: Option<watch::WatchBurst>,
+    consumed: Option<watch::WatchBurst>,
     live: Option<watch::WatchBurst>,
+}
+
+impl PendingBursts {
+    fn for_scheduler(self) -> Option<watch::WatchBurst> {
+        match (self.consumed, self.live) {
+            (Some(mut consumed), Some(live)) => {
+                consumed.merge(live);
+                Some(consumed)
+            }
+            (consumed, live) => consumed.or(live),
+        }
+    }
 }
 
 struct ProjectDeferralRetry {
@@ -647,8 +659,7 @@ impl ScanController {
             .pending_burst
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pending.live.get_or_insert_default().merge(burst.clone());
-        pending.scheduler.get_or_insert_default().merge(burst);
+        pending.live.get_or_insert_default().merge(burst);
         drop(pending);
         self.kick.notify_one();
     }
@@ -659,24 +670,32 @@ impl ScanController {
             .pending_burst
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pending.live = None;
-        pending.scheduler.take()
+        let bursts = std::mem::take(&mut *pending);
+        drop(pending);
+        bursts.for_scheduler()
     }
 
     fn take_live_hints(&self) -> Option<watch::WatchBurst> {
-        self.pending_burst
+        let mut pending = self
+            .pending_burst
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .live
-            .take()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let live = pending.live.take()?;
+        if let Some(consumed) = &mut pending.consumed {
+            consumed.merge(live.clone());
+        } else {
+            pending.consumed = Some(live.clone());
+        }
+        Some(live)
     }
 
     fn peek_burst(&self) -> Option<watch::WatchBurst> {
-        self.pending_burst
+        let bursts = self
+            .pending_burst
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .scheduler
-            .clone()
+            .clone();
+        bursts.for_scheduler()
     }
 
     /// Ask the pass in flight to stop at its next phase boundary.
@@ -1716,14 +1735,9 @@ async fn report_covered(app: &AppHandle, covers: Vec<AnonymousCover>) {
 
 type PriorSessions = std::collections::HashMap<SessionKey, SessionRecord>;
 
-#[cfg(test)]
-thread_local! {
-    static REPORT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 fn prior_session<'a>(prior: &'a PriorSessions, key: &SessionKey) -> Option<&'a SessionRecord> {
     #[cfg(test)]
-    REPORT_LOOKUPS.with(|count| count.set(count.get() + 1));
+    tests::REPORT_LOOKUPS.set(tests::REPORT_LOOKUPS.get() + 1);
     prior.get(key)
 }
 
@@ -2557,9 +2571,7 @@ impl CandidateActivity {
 }
 
 #[cfg(test)]
-thread_local! {
-    static PI_ROSTER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
+use tests::PI_ROSTER_READS;
 
 /// The sub-agent transcripts one orchestrator-capable log lists, or an empty
 /// list for an agent that records no orchestration. Shared by the current-
@@ -3501,6 +3513,7 @@ fn opencode_header_matches(previous: &SessionRecord, header: &scanner::SessionMe
 
 /// Stat the children and read Claude sidecars in one blocking task per parent.
 /// Include the file generation for Claude children that can change without growing.
+/// Refresh legacy size cursors once. They cannot rule out a same-size replacement.
 async fn source_activity_cursor(
     agent: AgentKind,
     parent: &std::path::Path,
@@ -3519,7 +3532,13 @@ async fn source_activity_cursor(
             };
             let mut generations = Vec::with_capacity(children.len());
             for path in &children {
-                let generation = claude_child_generation(path)?;
+                let generation = match claude_child_generation(path) {
+                    Some(generation) => generation,
+                    // A child can disappear after listing. Other errors leave
+                    // its identity unknown, so do not cache those failures.
+                    None if !path.try_exists().ok()? => "missing".to_owned(),
+                    None => return None,
+                };
                 let sidecar = claude_sidecar_fingerprint(path).ok()?;
                 generations.push((path, generation, sidecar));
             }

@@ -4,6 +4,11 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::sync::Mutex;
 
+thread_local! {
+    pub(super) static REPORT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static PI_ROSTER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[path = "tests/opencode_schedule_integration_tests.rs"]
 mod opencode_schedule_tests;
 
@@ -1656,6 +1661,74 @@ async fn an_orchestrator_cursor_gates_unchanged_children_and_advances_on_child_g
 }
 
 #[tokio::test]
+async fn legacy_claude_cursor_refreshes_equal_size_worker_once() {
+    let home = tempfile::tempdir().unwrap();
+    let (home, parent) = tokio::task::spawn_blocking(move || {
+        let parent = write_claude_session(home.path(), "legacy");
+        (home, parent)
+    })
+    .await
+    .unwrap();
+    let dir = parent.parent().unwrap().join("legacy/subagents");
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+    let child = dir.join("agent-one.jsonl");
+    let event = "{\"type\":\"assistant\",\"timestamp\":\"2026-08-01T10:09:00Z\"}\n";
+    tokio::fs::write(&child, event).await.unwrap();
+    let source = log(AgentKind::Claude, parent.clone(), 100);
+    let DescribeOutcome::Session(mut previous) =
+        describe_one(source.clone(), home.path(), None).await
+    else {
+        panic!("missing parent");
+    };
+    let sizes = activity_cursor(
+        &parent,
+        tokio::fs::metadata(&parent).await.unwrap().len(),
+        &[(child.clone(), Some(event.len() as u64))],
+    );
+    previous.activity_cursor = serde_json::to_string(&(sizes, [(&child, "missing")])).unwrap();
+    let old_epoch = previous.updated_at_epoch.unwrap();
+    tokio::fs::write(&child, event.replace("10:09", "10:05"))
+        .await
+        .unwrap();
+    assert!(
+        reuse_unchanged_record(&source, Some(&previous), None, None)
+            .await
+            .is_none()
+    );
+    let DescribeOutcome::Session(refreshed) = describe_one_with_activity(
+        source.clone(),
+        home.path(),
+        None,
+        Some(*previous),
+        None,
+        None,
+        None,
+    )
+    .await
+    else {
+        panic!("missing refreshed parent");
+    };
+    assert_eq!(refreshed.updated_at_epoch, Some(old_epoch - 240));
+    assert!(
+        reuse_unchanged_record(&source, Some(&refreshed), None, None)
+            .await
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn claude_cursor_tracks_a_child_that_disappears_after_listing() {
+    let home = tempfile::tempdir().unwrap();
+    let parent = home.path().join("parent.jsonl");
+    let children = [home.path().join("agent-one.jsonl")];
+    let cursor = || source_activity_cursor(AgentKind::Claude, &parent, 100, &children);
+    let missing = cursor().await.unwrap();
+    assert_eq!(cursor().await, Some(missing.clone()));
+    tokio::fs::write(&children[0], "").await.unwrap();
+    assert_ne!(cursor().await.unwrap(), missing);
+}
+
+#[tokio::test]
 async fn claude_cursor_detects_equal_size_child_replacement_rename_and_removal() {
     let home = tempfile::tempdir().unwrap();
     let parent = write_claude_session(home.path(), "tracked");
@@ -2667,6 +2740,10 @@ fn live_hints_only_repeat_dirty_paths_and_leave_overflow_for_reconciliation() {
     assert!(controller.take_live_hints().is_none());
     controller.push_burst(hint("b", false));
     controller.push_burst(hint("b", true));
+    let snapshot = controller.peek_burst().unwrap();
+    assert_eq!(snapshot.events, 4);
+    assert_eq!(snapshot.paths.len(), 2);
+    assert!(snapshot.overflowed);
     let next = controller.take_live_hints().unwrap();
     assert_eq!(next.paths, vec![PathBuf::from("b")]);
     assert_eq!(next.events, 2);
@@ -2691,14 +2768,10 @@ fn a_slow_scheduler_retains_one_bounded_merged_watcher_burst() {
         });
     }
 
-    let pending = controller
-        .pending_burst
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let burst = pending
-        .scheduler
-        .as_ref()
+    let burst = controller
+        .take_burst()
         .expect("one merged burst stays pending");
+    assert!(controller.take_live_hints().is_none());
     assert_eq!(burst.events, 10_000);
     assert!(burst.overflowed);
     assert!(burst.paths.len() <= watch::MAX_BURST_PATHS);
