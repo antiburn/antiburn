@@ -186,6 +186,12 @@ impl Delivery {
         let key = self
             .checkout_review()
             .map_or(self.activity_key.as_str(), |(activity, _)| activity);
+        if self.locator.format == antiburn_cloud_capture::CaptureSourceKind::ClaudeJsonl
+            && let Some((activity, sequence)) = key.rsplit_once(":claude-claim-v1:")
+            && sequence.parse::<i64>().is_ok_and(|sequence| sequence > 0)
+        {
+            return (activity, None);
+        }
         if antiburn_cloud_capture::title::supports(self.locator.format)
             && let Some((activity, title)) = key.rsplit_once(":title-v1:")
             && let Some((sequence, fingerprint)) = title.split_once(':')

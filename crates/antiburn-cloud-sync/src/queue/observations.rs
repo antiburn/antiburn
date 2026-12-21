@@ -83,6 +83,8 @@ pub(super) struct SavedObservation {
     source_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     relationship_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_claim_sequence: Option<i64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     verified_no_work: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,6 +128,9 @@ impl SavedObservation {
             .as_ref()
             .ok_or(PolicyError::InvalidActivity)?;
         let key = selection_activity(&activity.id, self.relationship_digest.as_deref());
+        if let Some(sequence) = self.claude_claim_sequence {
+            return Ok(format!("{key}:claude-claim-v1:{sequence}"));
+        }
         Ok(match &self.title {
             Some(title) if title.available => {
                 format!("{}:title-v1:{}:{}", key, title.sequence, title.fingerprint)
@@ -923,6 +928,27 @@ fn stage_page(tx: &Transaction<'_>, page: SourcePage) -> Result<Result<()>> {
             sequence,
             observation,
         )?;
+        // A sibling can dispute a launch and later release it without changing
+        // this child's activity. An earlier accepted delivery cannot restore it.
+        if read.locator.format == CaptureSourceKind::ClaudeJsonl
+            && read.locator.native_agent_id.is_some()
+            && read.relationship_digest.is_some()
+        {
+            let previous: Option<(Option<String>, Option<i64>)> = tx
+                .query_row(
+                    "SELECT json_extract(CAST(observation AS TEXT), '$.relationship_digest'),
+                            json_extract(CAST(observation AS TEXT), '$.claude_claim_sequence')
+                     FROM sync_source_observations WHERE owner = ?1 AND source_id = ?2",
+                    params![owner, read.source_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            read.claude_claim_sequence = match previous {
+                Some((digest, prior)) if digest == read.relationship_digest => prior,
+                Some(_) => Some(sequence),
+                None => None,
+            };
+        }
         if antiburn_cloud_capture::title::supports(read.locator.format) {
             let previous: Option<String> = tx
                 .query_row(
@@ -1231,6 +1257,7 @@ pub(super) fn validate_observation(
             locator,
             source_version,
             relationship_digest,
+            claude_claim_sequence: None,
             verified_no_work,
             title,
             evidence,

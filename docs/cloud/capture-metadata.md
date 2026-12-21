@@ -113,6 +113,11 @@ An absent section proves neither state. Layout alone, an unresolved launch,
 and a fork cannot establish `unique`. Desktop includes the observed state
 and call ID hash in receipt selection. A sibling change can require a new
 capture even when the selected child's own files have not changed.
+When a claim returns to a previous state, Desktop selects a new delivery.
+An earlier receipt cannot confirm that the latest dispute has cleared.
+Readers that understand this section keep a dispute until they receive
+fresh `unique` evidence. Older readers can retain the section as opaque
+metadata and cannot enforce this rule.
 
 ## Section envelope
 

@@ -210,12 +210,12 @@ async fn opencode_read(fixture: &Fixture, policy: &PolicySnapshot, time: i64) ->
     read
 }
 
-async fn accept_opencode(fixture: &Fixture) {
+async fn accept_selected(fixture: &Fixture) {
     fixture
         .queue
         .write(|tx| {
             let selection: Vec<u8> =
-                tx.query_row("SELECT selection FROM sync_deliveries", [], |row| {
+                tx.query_row("SELECT selection FROM sync_deliveries WHERE state='selected'", [], |row| {
                     row.get(0)
                 })?;
             let delivery: Delivery = serde_json::from_slice(&selection)?;
@@ -238,7 +238,7 @@ async fn accept_opencode(fixture: &Fixture) {
                 reused_bytes: 500,
             };
             tx.execute(
-                "UPDATE sync_deliveries SET state = 'accepted', receipt = ?1",
+                "UPDATE sync_deliveries SET state = 'accepted', receipt = ?1 WHERE state='selected'",
                 [serde_json::to_vec(&receipt)?],
             )?;
             Ok::<_, PolicyError>(())
@@ -254,6 +254,98 @@ fn lookup_receipt(read: &SourceObservation, workspace: Workspace) -> LookupAccep
         source_id: read.source_id.clone(),
         activity_sha256: read.lookup_digest().unwrap(),
         source_fingerprint: "a".repeat(64),
+    }
+}
+
+#[tokio::test]
+async fn claude_launch_recovery_cannot_reuse_the_first_accepted_delivery() {
+    use antiburn_cloud_capture::{Limits, reopen_claude};
+    use std::fs;
+
+    let fixture = Fixture::new().await;
+    let policy = fixture
+        .save(0, [("one".into(), "personal".into(), None)])
+        .await;
+    let store = fixture.temp.path().canonicalize().unwrap();
+    let children = store.join("session/subagents");
+    fs::create_dir_all(&children).unwrap();
+    fs::write(store.join("session.jsonl"), concat!(
+        r#"{"sessionId":"session","type":"assistant","message":{"content":[{"type":"tool_use","name":"Agent","id":"launch"}]}}"#, "\n"
+    )).unwrap();
+    fs::write(children.join("agent-child.jsonl"), concat!(
+        r#"{"sessionId":"session","agentId":"child","type":"user","uuid":"own","timestamp":"2026-01-01T00:00:10Z","message":{"content":"work"}}"#, "\n"
+    )).unwrap();
+    let claim = r#"{"toolUseId":"launch"}"#;
+    fs::write(children.join("agent-child.meta.json"), claim).unwrap();
+    fs::write(children.join("agent-sibling.jsonl"), "{}\n").unwrap();
+    let sibling = children.join("agent-sibling.meta.json");
+    let limits = Limits::default();
+    let mut child = reopen_claude(&store, "session", Some("child"), &limits)
+        .unwrap()
+        .in_source_scope(ROOT)
+        .unwrap();
+    let mut activity = None;
+    for (disputed, expected) in [
+        (false, 1),
+        (true, 1),
+        (true, 0),
+        (false, 1),
+        (false, 0),
+        (true, 1),
+    ] {
+        if disputed {
+            fs::write(&sibling, claim).unwrap();
+        } else if sibling.exists() {
+            fs::remove_file(&sibling).unwrap();
+        }
+        let mut read = fixture
+            .observation(
+                child.source_id(),
+                vec![RouteEvidence::OwnedCwd(folder("one"))],
+                true,
+            )
+            .await;
+        read.locator.format = CaptureSourceKind::ClaudeJsonl;
+        read.locator.location = store.clone();
+        read.locator.native_session_id = "session".into();
+        read.locator.native_agent_id = Some("child".into());
+        read.source_version = child.capture_version(&limits).unwrap();
+        read.evidence.activity = activity
+            .get_or_insert_with(|| read.evidence.activity.clone())
+            .clone();
+        let (_, proof) = child.activity_with_proof(&limits).unwrap();
+        read.bind_relationship(&proof).unwrap();
+        fixture
+            .queue
+            .apply_lookup(&policy, &mut read)
+            .await
+            .unwrap();
+        let digest = read.lookup_digest();
+        assert_eq!(
+            fixture
+                .submit(policy.revision, vec![read])
+                .await
+                .new_deliveries,
+            expected
+        );
+        if expected == 1 {
+            fixture
+                .queue
+                .write(move |tx| {
+                    let selection: Vec<u8> = tx.query_row(
+                        "SELECT selection FROM sync_deliveries WHERE state='selected'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    let delivery: Delivery = serde_json::from_slice(&selection)?;
+                    assert!(delivery.matches_relationship(&proof));
+                    assert_eq!(delivery.lookup_digest(), digest);
+                    Ok::<_, PolicyError>(())
+                })
+                .await
+                .unwrap();
+            accept_selected(&fixture).await;
+        }
     }
 }
 
@@ -816,7 +908,7 @@ async fn lookup_only_skips_the_restored_destination_and_keeps_pending_work() {
         })
         .await
         .unwrap();
-    accept_opencode(&fixture).await;
+    accept_selected(&fixture).await;
     queue
         .verify_accepted_activity(&policy, &mut repeat)
         .await
@@ -1025,7 +1117,7 @@ async fn lookup_checks_membership_pause_and_the_exact_title() {
         })
         .await
         .unwrap();
-    accept_opencode(&fixture).await;
+    accept_selected(&fixture).await;
     other.locator.native_agent_id = None;
     other.title_fingerprint = Some("b".repeat(64));
     assert!(!queue.verify_lookup(&policy, &mut other).await.unwrap());
@@ -1068,7 +1160,7 @@ async fn cursor_combines_restored_and_local_receipts_only_for_the_same_activity(
             .new_deliveries,
         1
     );
-    accept_opencode(&fixture).await;
+    accept_selected(&fixture).await;
     let mut repeat = opencode_read(&fixture, &policy, time).await;
     repeat.locator.format = CaptureSourceKind::CursorIdeComposer;
     queue
@@ -1105,7 +1197,7 @@ async fn accepted_opencode_activity_covers_the_sweep_but_cannot_supply_a_new_des
     assert!(!pending.verified_no_work);
     pending.source_version = "first-measurement".into();
     fixture.submit(policy.revision, vec![pending]).await;
-    accept_opencode(&fixture).await;
+    accept_selected(&fixture).await;
 
     for _ in 0..2 {
         let repeat = opencode_read(&fixture, &policy, time).await;
@@ -1188,7 +1280,7 @@ async fn opencode_routing_rechecks_checkout_review_after_preflight() {
     let mut initial = opencode_read(&fixture, &policy, time).await;
     initial.source_version = "measured".into();
     fixture.submit(policy.revision, vec![initial]).await;
-    accept_opencode(&fixture).await;
+    accept_selected(&fixture).await;
     let read = opencode_read(&fixture, &policy, time).await;
     assert!(read.verified_no_work);
     let mut changed = read.clone();
