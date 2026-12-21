@@ -84,6 +84,8 @@ SELECT bucket, COUNT(*), SUM(awaiting_provider_support), SUM(evidence_pending),
  GROUP BY bucket
  ORDER BY bucket";
 
+// Group the source checks so SQLite keeps the activity index order
+// without a temporary sort.
 pub(super) const COHORT_SQL: &str = "
 SELECT e.evidence_json, s.agent, s.session_id, e.published_fence, a.initial_context_json, s.cwd
   FROM current_session s
@@ -103,8 +105,8 @@ SELECT e.evidence_json, s.agent, s.session_id, e.published_fence, a.initial_cont
    AND COALESCE(s.updated_at_epoch, s.started_at_epoch) >= :window_start
    AND COALESCE(s.updated_at_epoch, s.started_at_epoch) < :window_end
    AND e.status = 'ready'
-   AND s.strict_fingerprint_pending = 0
-   AND NOT (e.analyzed_generation IS NOT s.source_generation)
+   AND NOT (s.strict_fingerprint_pending IS NOT 0
+            OR e.analyzed_generation IS NOT s.source_generation)
     AND NOT (e.parser_revision IS NOT :parser_revision)
     AND NOT (e.analyzer_revision IS NOT :analyzer_revision)
     AND NOT (e.evidence_schema_revision IS NOT :evidence_schema_revision)
