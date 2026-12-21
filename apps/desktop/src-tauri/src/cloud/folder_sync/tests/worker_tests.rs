@@ -26,6 +26,14 @@ async fn continuous_edits_during_long_passes_start_discovery_at_the_first_turn()
         // A write to a store already scanned needs the next inventory.
         assert_eq!(last.finished_at.elapsed(), TURN_DELAY);
         assert!(proposed > last.finished_at.elapsed());
+
+        // Once writes stop, the follow-up pass covers the whole burst.
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        let quiet = idle();
+        while quiet.can_wait(1, 2, Instant::now()) {
+            assert!(!wait_for_discovery(&host, Some(&quiet)).await);
+        }
+        assert_eq!(quiet.finished_at.elapsed(), RECONCILE_DELAY);
     }
 }
 

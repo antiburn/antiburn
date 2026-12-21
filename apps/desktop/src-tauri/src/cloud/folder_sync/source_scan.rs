@@ -550,12 +550,23 @@ impl<'a> RootScan<'a> {
                 skipped = self.skipped,
                 elapsed_ms = self.started.elapsed().as_millis() as u64
             );
+            finish_store(&result.cursor.coverage)?;
             return Ok(None);
         }
         self.scan = scan;
         self.checkpoint = result.cursor;
         Ok(Some(self))
     }
+}
+
+/// A storage failure can skip an observation on an earlier page. Retry the
+/// store from the start. Partial listings can include permanent gaps such as
+/// duplicate session IDs, so leave those for reconciliation.
+fn finish_store(coverage: &Coverage) -> Result<(), CoverageGap> {
+    if coverage.gaps.contains(&CoverageGap::StorageUnavailable) {
+        return Err(CoverageGap::StorageUnavailable);
+    }
+    Ok(())
 }
 
 fn current_account(app: &AppHandle, generation: u64) -> bool {

@@ -31,7 +31,7 @@ async fn interrupted_store_resumes_the_committed_page_after_restart() {
             next_cursor: Some("second-page".into()),
             coverage: Coverage {
                 discovering: true,
-                gaps: BTreeSet::from([CoverageGap::SourceAccess]),
+                gaps: BTreeSet::from([CoverageGap::SourceAccess, CoverageGap::StorageUnavailable]),
             },
             observations: Vec::new(),
         })
@@ -43,6 +43,38 @@ async fn interrupted_store_resumes_the_committed_page_after_restart() {
     assert_eq!(resumed.checkpoint, committed.cursor);
     assert_eq!(resumed.checkpoint.cursor.as_deref(), Some("second-page"));
     assert!(resumed.checkpoint.coverage.discovering);
+
+    let mut coverage = resumed.checkpoint.coverage;
+    coverage.discovering = false;
+    let last = queue
+        .submit_source_page(SourcePage {
+            owner: owner.clone(),
+            revision: 0,
+            root: root.source_scope_id.clone(),
+            expected_sequence: resumed.checkpoint.sequence,
+            next_cursor: None,
+            coverage,
+            observations: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        finish_store(&last.cursor.coverage),
+        Err(CoverageGap::StorageUnavailable)
+    );
+    let retry = RootScan::load(&queue, &owner, &root).await.unwrap();
+    assert_eq!(retry.checkpoint.cursor, None);
+    assert!(!retry.checkpoint.coverage.discovering);
+}
+
+#[test]
+fn partial_listings_remain_visible_without_repeating_completed_stores() {
+    let coverage = Coverage {
+        discovering: false,
+        gaps: BTreeSet::from([CoverageGap::IncompleteEvidence, CoverageGap::SourceAccess]),
+    };
+    assert_eq!(finish_store(&coverage), Ok(()));
+    assert!(!coverage.is_complete());
 }
 
 #[test]
