@@ -1938,8 +1938,8 @@ impl Store {
     /// The window and the agent exclusion match
     /// [`Self::recent_sessions_excluding`], so the summary describes the
     /// same sessions the list shows. A row carries its evidence JSON only
-    /// when the evidence is `ready` for the current source generation and
-    /// revisions — the same currency rule `insights_report.rs` applies.
+    /// when the fingerprint check is complete and the evidence is `ready`
+    /// for the current source generation and revisions.
     pub fn hygiene_summary_rows(
         &self,
         environment_key: &str,
@@ -1957,7 +1957,7 @@ impl Store {
             format!(" AND s.agent NOT IN ({placeholders})")
         };
         let current_ready = format!(
-            "e.status = 'ready' AND {}",
+            "s.strict_fingerprint_pending = 0 AND e.status = 'ready' AND {}",
             revision_sql::current_evidence("e", "s")
         );
         let connection = self.lock();

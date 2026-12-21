@@ -1875,6 +1875,16 @@ pub(crate) mod tests {
             savings.api_equivalent_cost_avoided_usd,
             expected_cache_write_saving
         );
+
+        store
+            .lock()
+            .execute("UPDATE session SET strict_fingerprint_pending = 1", [])
+            .unwrap();
+        let pending =
+            old_model_remediation_evidence(data_dir.path(), &record, &definition, 100_000, None)
+                .unwrap();
+        assert!(pending.observations.is_empty());
+        assert!(pending.replacement_tokens.is_none());
     }
 
     #[cfg(not(windows))]
@@ -3797,6 +3807,8 @@ pub(crate) mod tests {
     }
 
     mod cancellation;
+
+    mod fingerprint_integration_tests;
 
     mod population;
 

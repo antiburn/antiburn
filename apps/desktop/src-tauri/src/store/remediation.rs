@@ -505,6 +505,7 @@ impl Store {
             SELECT 1 FROM current_session s JOIN session_evidence e USING (environment_key, agent, session_id)
               WHERE s.environment_key = :environment_key AND s.agent = :agent AND s.session_id = :session_id
                  AND s.source_generation = :source_generation AND e.published_fence = :published_fence
+                 AND s.strict_fingerprint_pending = 0
                  AND s.source_fingerprint IS :source_fingerprint AND e.processed_fingerprint IS :processed_fingerprint
                 AND {captured_revisions} AND e.status = 'ready'
                 AND e.analyzed_generation = s.source_generation)"),
