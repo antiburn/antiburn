@@ -88,6 +88,7 @@ impl Fixture {
             fence,
             source_id: source_id.into(),
             locator: SourceLocator {
+                pi_parent_ids: Vec::new(),
                 format: CaptureSourceKind::PiJsonl,
                 location: self.temp.path().join("session.jsonl"),
                 native_session_id: source_id.into(),

@@ -337,6 +337,9 @@ pub struct DeliveryStatus {
     pub state: DeliveryState,
     pub receipt: Option<VerifiedReceipt>,
     pub spool_released: bool,
+    /// A nonretryable reply stopped this delivery. The saved bytes remain
+    /// available for [`Queue::retry_held_request`] or authorized recovery.
+    pub request_held: bool,
 }
 
 /// Lower bounds from the durable queue. Approval coverage determines when
@@ -434,6 +437,7 @@ pub(crate) enum Lane {
 
 pub(crate) struct Work {
     pub delivery: Delivery,
+    pub status_rejected: bool,
     pub state: DeliveryState,
     pub export_started: bool,
     pub failures: u32,
@@ -463,6 +467,12 @@ impl Lane {
         const ORDER: &str =
             "activity_at_ms DESC, source_id, destination_id, issuer, resource, capture_id";
         const ELIGIBLE: &str = "capture_id NOT IN (?2, ?3, ?4)
+            AND NOT EXISTS (
+                SELECT 1 FROM sync_request_holds AS held
+                WHERE held.capture_id = jobs.capture_id AND
+                    (jobs.state = 'frozen' OR
+                     (jobs.state IN ('revoked', 'recovery_required') AND held.recovery))
+            )
             AND (state NOT IN ('selected', 'frozen') OR NOT EXISTS (
                 SELECT 1 FROM sync_paused_accounts AS paused
                 WHERE (paused.issuer, paused.resource, paused.account_id) =
@@ -565,27 +575,24 @@ impl Lane {
 impl Work {
     /// Read the payload only after the scheduler picks its capture ID.
     fn load(tx: &Transaction<'_>, id: &str) -> Result<Self> {
-        let (selection, state, export_started, failures, evidence): (
-            Vec<u8>,
-            String,
-            bool,
-            u32,
-            Option<Vec<u8>>,
-        ) = tx.query_row(
-            "SELECT selection, state, export_started, failures, evidence
+        let (selection, state, export_started, failures, evidence, status_rejected) = tx
+            .query_row(
+                "SELECT selection, state, export_started, failures, evidence,
+                    EXISTS (SELECT 1 FROM sync_request_holds WHERE capture_id = ?1)
                  FROM sync_deliveries LEFT JOIN sync_delivery_policy USING (capture_id)
                  WHERE capture_id = ?1",
-            [id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )?;
+                [id],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get::<_, Option<Vec<u8>>>(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )?;
         let deserialize_evidence =
             |bytes: Vec<u8>| serde_json::from_slice(&bytes).map_err(|_| QueueError::InvalidState);
         let delivery: Delivery =
@@ -595,6 +602,7 @@ impl Work {
         }
         Ok(Self {
             delivery,
+            status_rejected,
             state: DeliveryState::parse(&state)?,
             export_started,
             failures,
@@ -654,6 +662,10 @@ impl Queue {
                      ) STRICT;
                      CREATE INDEX IF NOT EXISTS sync_delivery_retry_deadline
                      ON sync_delivery_retries (ready_at_ms);
+                     CREATE TABLE IF NOT EXISTS sync_request_holds (
+                         capture_id TEXT PRIMARY KEY NOT NULL,
+                         recovery INTEGER NOT NULL
+                     ) STRICT;
                      CREATE TABLE IF NOT EXISTS sync_deliveries (
                          capture_id TEXT PRIMARY KEY NOT NULL,
                          issuer TEXT NOT NULL,
@@ -1011,6 +1023,11 @@ impl Queue {
                      WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
                        AND state IN ('selected', 'frozen') AND failures > 0 AND ready_at_ms > ?4
                      UNION
+                     SELECT job.capture_id FROM sync_request_holds
+                     CROSS JOIN sync_deliveries AS job USING (capture_id)
+                     WHERE job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
+                       AND job.state = 'frozen'
+                     UNION
                      SELECT job.capture_id FROM sync_delivery_retries AS retry
                      CROSS JOIN sync_deliveries AS job USING (capture_id)
                      WHERE retry.ready_at_ms > ?4
@@ -1022,7 +1039,8 @@ impl Queue {
                   WHERE job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
                     AND job.state IN ('selected', 'frozen')
                     AND (
-                        EXISTS (SELECT 1 FROM sync_delivery_retries
+                        EXISTS (SELECT 1 FROM sync_request_holds WHERE capture_id = job.capture_id)
+                        OR EXISTS (SELECT 1 FROM sync_delivery_retries
                                    WHERE capture_id = job.capture_id AND ready_at_ms >= ?5)
                         OR EXISTS (SELECT 1 FROM sync_destination_retries AS retry
                                    WHERE (retry.issuer, retry.resource, retry.account_id, retry.destination_id) =
@@ -1035,6 +1053,7 @@ impl Queue {
                    CROSS JOIN sync_deliveries AS job USING (capture_id)
                    WHERE job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
                      AND job.state IN ('selected', 'frozen')
+                     AND NOT EXISTS (SELECT 1 FROM sync_request_holds WHERE capture_id = job.capture_id)
                      AND NOT EXISTS (SELECT 1 FROM sync_delivery_retries
                                      WHERE capture_id = job.capture_id AND ready_at_ms > ?4)
                      AND NOT EXISTS (SELECT 1 FROM sync_destination_retries AS retry
@@ -1064,15 +1083,19 @@ impl Queue {
     pub async fn status(&self, capture_id: &str) -> Result<Option<DeliveryStatus>> {
         let capture_id = capture_id.to_owned();
         self.run(move |connection| {
-            let row: Option<(String, Option<Vec<u8>>, bool)> = connection
+            let row = connection
                 .query_row(
-                    "SELECT state, receipt, spool_released FROM sync_deliveries WHERE capture_id = ?1",
+                    "SELECT state, receipt, spool_released,
+                         EXISTS (SELECT 1 FROM sync_request_holds WHERE capture_id = ?1
+                                 AND (state = 'frozen' OR (state IN ('revoked', 'recovery_required') AND recovery)))
+                     FROM sync_deliveries WHERE capture_id = ?1",
                     [&capture_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()?;
-            row.map(|(state, receipt, spool_released)| {
+            row.map(|(state, receipt, spool_released, request_held)| {
                 Ok(DeliveryStatus {
+                    request_held,
                     state: DeliveryState::parse(&state)?,
                     receipt: receipt
                         .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| QueueError::InvalidState))
@@ -1081,6 +1104,94 @@ impl Queue {
                 })
             })
             .transpose()
+        })
+        .await
+    }
+
+    /// Retry a held request under its original binding and current authority.
+    /// Keep service deadlines, pause state, and all saved transfer evidence.
+    pub async fn retry_held_request(&self, identity: CaptureIdentity) -> Result<bool> {
+        self.write(move |tx| {
+            let id = &identity.capture_id;
+            let delivery = Work::load(tx, id)?.delivery;
+            if delivery.identity != identity {
+                return Err(QueueError::InvalidState);
+            }
+            if Self::paused_in(tx, &policy::owner(&delivery))
+                .map_err(|_| QueueError::Unavailable)?
+            {
+                return Ok(false);
+            }
+            Ok(tx.execute("DELETE FROM sync_request_holds WHERE capture_id = ?1", [id])? != 0)
+        })
+        .await
+    }
+
+    /// Release request holds during an explicit Desktop check. Only the original
+    /// grants can permit content. Revoked deliveries can only reconcile or cancel.
+    /// Keep every local and service deadline. Dispatch rechecks live authority.
+    pub fn retry_held_requests_in(
+        tx: &Transaction<'_>,
+        owner: &crate::policy::PolicyOwner,
+    ) -> std::result::Result<usize, crate::policy::PolicyError> {
+        use crate::policy::PolicyStore;
+        if Self::paused_in(tx, owner)? || !PolicyStore::has_approvals(tx, owner)? {
+            return Ok(0);
+        }
+        let mut statement = tx.prepare(
+            "SELECT job.capture_id, job.destination_id, job.source_id
+             FROM sync_request_holds AS held
+             CROSS JOIN sync_deliveries AS job USING (capture_id)
+             WHERE job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
+               AND job.spool_released = 0 AND job.export_started = 1
+               AND (job.state = 'frozen' OR
+                    (held.recovery AND job.state IN ('revoked', 'recovery_required')))",
+        )?;
+        let mut rows = statement.query(params![owner.issuer, owner.resource, owner.account_id])?;
+        let mut retry = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let work = Work::load(tx, &id)?;
+            let delivery = &work.delivery;
+            if policy::owner(delivery) != *owner
+                || delivery.identity.destination_id != row.get::<_, String>(1)?
+                || delivery.identity.source_id != row.get::<_, String>(2)?
+            {
+                continue;
+            }
+            if work.state == DeliveryState::Frozen
+                && (work.evidence.is_none()
+                    || policy::prior_activity_delivery(tx, delivery)?
+                    || Self::verified_routes_in(tx, delivery, true, &delivery.live_origins)?
+                        .is_none())
+            {
+                continue;
+            }
+            retry.push(id);
+        }
+        for id in &retry {
+            tx.execute("DELETE FROM sync_request_holds WHERE capture_id = ?1", [id])?;
+        }
+        Ok(retry.len())
+    }
+
+    /// A status refusal still permits exact cancellation after revocation.
+    /// Hold recovery too if the service refuses that request.
+    pub(crate) async fn hold_request(
+        &self,
+        id: &str,
+        recovery: bool,
+        owner: WorkerOwner,
+    ) -> Result<()> {
+        let id = id.to_owned();
+        self.write(move |tx| {
+            owner.check()?;
+            tx.execute(
+                "INSERT INTO sync_request_holds (capture_id, recovery) VALUES (?1, ?2)
+                 ON CONFLICT (capture_id) DO UPDATE SET recovery = excluded.recovery",
+                params![id, recovery],
+            )?;
+            Ok(())
         })
         .await
     }
@@ -1522,6 +1633,10 @@ impl Queue {
             )?)?;
             transaction.execute(
                 "DELETE FROM sync_transfer_replays WHERE capture_id = ?1",
+                [&capture_id],
+            )?;
+            transaction.execute(
+                "DELETE FROM sync_request_holds WHERE capture_id = ?1",
                 [&capture_id],
             )?;
             Ok(())

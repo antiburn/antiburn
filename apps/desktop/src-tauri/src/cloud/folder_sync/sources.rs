@@ -482,24 +482,43 @@ fn valid_scope_id(scope: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-/// Build the provider-specific locator location while preserving the exact scope
-/// and native identity. Database IDs and Claude child IDs never come from paths.
+/// Keep the existing Cursor CLI root locator for ordinary sessions. A child
+/// needs its exact file because its ID does not identify the parent directory.
 fn listed_source(root: &RootScope, candidate: Candidate) -> Result<ListedSource, Error> {
     let format = candidate.source_kind();
     if SourceKind::from(format) != root.source_kind {
         return Err(Error::IdentityMismatch);
     }
     let root_path = Path::new(&root.path);
-    let location = if root.source_kind.is_codex_or_pi() {
-        let actual = candidate.source_path();
-        if !actual.starts_with(root_path) || actual == root_path {
-            return Err(Error::IdentityMismatch);
+    let actual = candidate.source_path();
+    let location = match format {
+        CaptureSourceKind::CursorCliAgentJsonl => {
+            let relative = actual
+                .strip_prefix(root_path)
+                .map_err(|_| Error::IdentityMismatch)?;
+            let id = candidate.native_session_id();
+            if relative.file_stem().is_none_or(|stem| stem != id)
+                || relative.extension().is_none_or(|ext| ext != "jsonl")
+            {
+                return Err(Error::IdentityMismatch);
+            }
+            let directory = relative.parent().ok_or(Error::IdentityMismatch)?;
+            match directory.components().count() {
+                1 if directory == Path::new(id) => root_path.to_owned(),
+                2 if directory.ends_with("subagents") => actual.to_owned(),
+                _ => return Err(Error::IdentityMismatch),
+            }
         }
-        actual.to_owned()
-    } else {
-        root_path.to_owned()
+        CaptureSourceKind::CodexJsonl | CaptureSourceKind::PiJsonl => {
+            if !actual.starts_with(root_path) || actual == root_path {
+                return Err(Error::IdentityMismatch);
+            }
+            actual.to_owned()
+        }
+        _ => root_path.to_owned(),
     };
     let locator = SourceLocator {
+        pi_parent_ids: candidate.pi_parent_ids(),
         format,
         location,
         native_session_id: candidate.native_session_id().into(),
@@ -526,6 +545,7 @@ pub(super) struct SourceRead {
     pub(super) candidate: Candidate,
     pub(super) project: ProjectEvidence,
     pub(super) activity: ActivityEvidence,
+    pub(super) relationship: antiburn_cloud_capture::Relationship,
     pub(super) pi_routing: Option<RoutingEvidence>,
     /// Capture's file generation format. SQLite sources use their scoped
     /// evidence and need a fresh capture snapshot.
@@ -552,7 +572,9 @@ pub(super) fn read_source(
         .project_evidence_with_limits(limits)
         .map_err(unread)?;
     require_current(current).map_err(unread)?;
-    let activity = candidate.activity_evidence(limits).map_err(unread)?;
+    let (activity, relationship) = candidate
+        .activity_with_relationship(limits)
+        .map_err(unread)?;
     let routed = || -> Result<Option<RoutingEvidence>, Error> {
         require_current(current)?;
         let pi_routing = if locator.format == CaptureSourceKind::PiJsonl {
@@ -583,6 +605,7 @@ pub(super) fn read_source(
         candidate,
         project,
         activity,
+        relationship,
         pi_routing,
         file_generation,
         title_fingerprint: None,

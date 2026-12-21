@@ -1400,6 +1400,120 @@ fn factory(server: &Loopback) -> HttpTransportFactory {
 }
 
 #[tokio::test]
+async fn manual_check_retries_only_the_original_approved_team_upload() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let owner = policy_owner(&server);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let source = tree.pi(&server.service, SCOPE, 2);
+    let revision = save(
+        &queue,
+        &owner,
+        0,
+        [folder(&owner, "a", "synthetic-team")].into(),
+    )
+    .await;
+    let observation = observe(&queue, &owner, &source, READ_AT, vec![cwd("a")]).await;
+    queue
+        .submit_source_page(page(&owner, revision, 0, observation))
+        .await
+        .unwrap();
+    let (id, original) = selected(&queue).await;
+    server
+        .state
+        .lock()
+        .unwrap()
+        .reject_status
+        .insert(id.clone());
+    let runtime = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        providers(),
+        factory(&server),
+    )
+    .await
+    .unwrap();
+    let (stop, worker) = start(runtime);
+    until_checked(&server, async || {
+        live_delivery_status(&queue, &id)
+            .await
+            .is_some_and(|status| status.request_held)
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+
+    queue.write::<_, PolicyError>({
+        let id = id.clone();
+        move |tx| {
+            let mut other = owner.clone();
+            other.account_id = "other-account".into();
+            assert_eq!(Queue::retry_held_requests_in(tx, &other)?, 0);
+            Queue::set_paused_in(tx, &owner, true)?;
+            assert_eq!(Queue::retry_held_requests_in(tx, &owner)?, 0);
+            assert!(Queue::paused_in(tx, &owner)?);
+            Queue::set_paused_in(tx, &owner, false)?;
+
+            let selection: Vec<u8> = tx.query_row("SELECT selection FROM sync_deliveries WHERE capture_id = ?1", [&id], |row| row.get(0))?;
+            let mut changed: Delivery = serde_json::from_slice(&selection).unwrap();
+            changed.membership_generation = Some("later-membership".into());
+            tx.execute("UPDATE sync_deliveries SET selection = ?2 WHERE capture_id = ?1",
+                rusqlite::params![id, serde_json::to_vec(&changed).unwrap()])?;
+            assert_eq!(Queue::retry_held_requests_in(tx, &owner)?, 0);
+            changed.membership_generation = Some("synthetic-membership".into());
+            changed.approval_ids = [i64::MAX].into();
+            tx.execute("UPDATE sync_deliveries SET selection = ?2 WHERE capture_id = ?1",
+                rusqlite::params![id, serde_json::to_vec(&changed).unwrap()])?;
+            assert_eq!(Queue::retry_held_requests_in(tx, &owner)?, 0);
+            tx.execute("UPDATE sync_deliveries SET selection = ?2, ready_at_ms = ?3 WHERE capture_id = ?1",
+                rusqlite::params![id, selection, i64::MAX])?;
+            tx.execute("INSERT INTO sync_delivery_retries VALUES (?1, ?2)", rusqlite::params![id, i64::MAX])?;
+            assert_eq!(Queue::retry_held_requests_in(tx, &owner)?, 1);
+            assert_eq!(Queue::retry_held_requests_in(tx, &owner)?, 0);
+            assert!(tx.query_row(
+                "SELECT job.selection = ?2 AND job.ready_at_ms = ?3 AND retry.ready_at_ms = ?3
+                 FROM sync_deliveries AS job JOIN sync_delivery_retries AS retry USING (capture_id)
+                 WHERE capture_id = ?1", rusqlite::params![id, selection, i64::MAX], |row| row.get::<_, bool>(0))?);
+            tx.execute("DELETE FROM sync_delivery_retries WHERE capture_id = ?1", [&id])?;
+            tx.execute("UPDATE sync_deliveries SET ready_at_ms = 0 WHERE capture_id = ?1", [&id])?;
+            Ok(())
+        }
+    }).await.unwrap();
+    server.state.lock().unwrap().reject_status.clear();
+    let runtime = Runtime::open(
+        queue.clone(),
+        tree.spool(),
+        Limits::default(),
+        Providers::new(),
+        factory(&server),
+    )
+    .await
+    .unwrap();
+    let (stop, worker) = start(runtime);
+    until_checked(&server, async || released(&queue, &id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(
+        live_delivery_status(&queue, &id)
+            .await
+            .unwrap()
+            .receipt
+            .unwrap()
+            .status
+            .identity,
+        original.identity
+    );
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.reserves.len(), 1);
+    assert_eq!(
+        state.reserves[0].0.membership_generation,
+        original.membership_generation
+    );
+    assert_eq!(state.manifests, 1);
+}
+
+#[tokio::test]
 async fn paused_account_yields_both_lanes_and_resumes_the_same_deliveries() {
     let tree = Tree::new();
     let server = Loopback::start().await;

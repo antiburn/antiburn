@@ -2,6 +2,9 @@
 
 #[path = "../activity/cursor_cli.rs"]
 mod activity;
+#[cfg(test)]
+#[path = "tests/cli_integration_tests.rs"]
+mod tests;
 
 use super::safe_id;
 use crate::directory::{Directory, EntryKind};
@@ -11,6 +14,7 @@ use crate::{Error, Limits, METADATA_BYTES, ProjectEvidence, ProjectSelection, Re
 use md5::{Digest, Md5};
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -45,6 +49,14 @@ struct ChatMetadata {
     cwd: String,
     #[serde(default)]
     updated_at_ms: serde_json::Value,
+    agent_id: Option<String>,
+    subagent_info: Option<SubagentInfo>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubagentInfo {
+    parent_agent_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +64,61 @@ struct ChatProof {
     workspace: String,
     project: ProjectEvidence,
     updated_at: Option<i64>,
+    parent: Option<String>,
+}
+
+/// Keep the legacy root locator separate from exact child file locators.
+pub(super) fn locator<'a>(path: &'a Path, id: &str) -> Result<(&'a Path, Option<&'a str>)> {
+    if path.ends_with("agent-transcripts") {
+        return Ok((path, None));
+    }
+    let children = path.parent().ok_or(Error::InvalidSource)?;
+    let parent = children.parent().ok_or(Error::InvalidSource)?;
+    let name = parent
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or(Error::InvalidSource)?;
+    if !safe_id(name)
+        || name == id
+        || !children.ends_with("subagents")
+        || children.join(format!("{id}.jsonl")) != path
+    {
+        return Err(Error::IdentityMismatch);
+    }
+    Ok((parent.parent().ok_or(Error::InvalidSource)?, Some(name)))
+}
+
+/// Count mirrors across projects, but return IDs only for the authorized root.
+#[derive(Default)]
+pub(super) struct TranscriptIndex {
+    local: BTreeMap<String, Option<String>>,
+    seen: HashSet<String>,
+    duplicates: HashSet<String>,
+}
+
+impl TranscriptIndex {
+    fn record(&mut self, local: bool, id: &str, parent: Option<&str>) {
+        if !self.seen.insert(id.into()) {
+            self.duplicates.insert(id.into());
+        }
+        if local {
+            self.local.insert(id.into(), parent.map(str::to_owned));
+        }
+    }
+
+    pub(super) fn ids(&self) -> Vec<String> {
+        self.local.keys().cloned().collect()
+    }
+
+    pub(super) fn parent(&self, id: &str) -> Result<Option<&str>> {
+        if self.duplicates.contains(id) {
+            return Err(Error::UnsupportedSource);
+        }
+        self.local
+            .get(id)
+            .map(Option::as_deref)
+            .ok_or(Error::Io(ErrorKind::NotFound))
+    }
 }
 
 #[derive(Deserialize)]
@@ -117,22 +184,67 @@ impl CliRoot {
         }))
     }
 
-    /// Enumerate bounded exact session directories without opening transcripts.
-    pub(super) fn ids(&self, limits: &Limits) -> Result<Vec<String>> {
-        let mut ids = Vec::new();
-        for name in self.transcripts.source_names(limits.discovery_entries)? {
-            let Ok(id) = name.into_string() else { continue };
-            if !safe_id(&id) {
+    /// Share one entry budget across all project, session and child names.
+    pub(super) fn index(
+        &self,
+        limits: &Limits,
+        deadline: Instant,
+        target: Option<&str>,
+    ) -> Result<TranscriptIndex> {
+        self.transcripts.verify_path(&self.path)?;
+        self.projects
+            .verify_path(self.path.ancestors().nth(2).ok_or(Error::InvalidSource)?)?;
+        let mut index = TranscriptIndex::default();
+        let mut remaining = limits.discovery_entries;
+        let mut names = |directory: &Directory| -> Result<Vec<String>> {
+            check_deadline(deadline)?;
+            let entries = directory.source_names(remaining)?;
+            remaining -= entries.len();
+            Ok(entries
+                .into_iter()
+                .filter_map(|name| name.into_string().ok())
+                .collect())
+        };
+        for project in names(&self.projects)? {
+            check_deadline(deadline)?;
+            if self.projects.kind(&project)? != EntryKind::Directory {
                 continue;
             }
-            match self.transcripts.kind(&id) {
-                Ok(EntryKind::Directory) => ids.push(id),
-                Ok(_) | Err(Error::Io(ErrorKind::NotFound)) => {}
+            let local = project == self.project_key;
+            let directory = self.projects.source_dir(&project)?;
+            let root = match directory.source_dir("agent-transcripts") {
+                Ok(root) => root,
+                Err(Error::Io(ErrorKind::NotFound)) => continue,
                 Err(error) => return Err(error),
+            };
+            for id in names(&root)? {
+                check_deadline(deadline)?;
+                if !safe_id(&id) || root.kind(&id)? != EntryKind::Directory {
+                    continue;
+                }
+                let session = root.source_dir(&id)?;
+                if target.is_none_or(|target| target == id) && transcript_exists(&session, &id)? {
+                    index.record(local, &id, None);
+                }
+                let children = match session.source_dir("subagents") {
+                    Ok(children) => children,
+                    Err(Error::Io(ErrorKind::NotFound)) => continue,
+                    Err(error) => return Err(error),
+                };
+                if let Some(child) = target {
+                    if transcript_exists(&children, child)? {
+                        index.record(local, child, Some(&id));
+                    }
+                } else {
+                    for file in names(&children)? {
+                        if let Some(child) = file.strip_suffix(".jsonl").filter(|id| safe_id(id)) {
+                            index.record(local, child, Some(&id));
+                        }
+                    }
+                }
             }
         }
-        ids.sort_unstable();
-        Ok(ids)
+        Ok(index)
     }
 
     /// Bind one transcript and look up the unique same-ID chat sidecar.
@@ -140,18 +252,24 @@ impl CliRoot {
     pub(super) fn reopen(
         self: &Arc<Self>,
         id: &str,
+        parent: Option<&str>,
         limits: &Limits,
         deadline: Instant,
     ) -> Result<Option<CliSource>> {
-        let directory = self.transcripts.source_dir(id)?;
+        let mut directory = self.transcripts.source_dir(parent.unwrap_or(id))?;
+        let mut path = self.path.join(parent.unwrap_or(id));
+        if parent.is_some() {
+            directory = directory.source_dir("subagents")?;
+            path.push("subagents");
+        }
         if directory.kind(&format!("{id}.jsonl"))? != EntryKind::File {
             return Err(Error::InvalidSource);
         }
-        let Some(proof) = self.metadata(id, limits, deadline)? else {
+        let Some(proof) = self.metadata(id, parent, limits, deadline)? else {
             return Ok(None);
         };
         Ok(Some(CliSource {
-            path: self.path.join(id).join(format!("{id}.jsonl")),
+            path: path.join(format!("{id}.jsonl")),
             id: id.into(),
             root: self.clone(),
             directory: Arc::new(directory),
@@ -161,7 +279,20 @@ impl CliRoot {
 
     /// Only an exact metadata filename in one matching session path can prove CWD.
     /// A supported sidecar without a conversation is not an inspection failure.
-    fn metadata(&self, id: &str, limits: &Limits, deadline: Instant) -> Result<Option<ChatProof>> {
+    fn metadata(
+        &self,
+        id: &str,
+        parent: Option<&str>,
+        limits: &Limits,
+        deadline: Instant,
+    ) -> Result<Option<ChatProof>> {
+        let chats = self
+            .path
+            .ancestors()
+            .nth(3)
+            .ok_or(Error::InvalidSource)?
+            .join("chats");
+        self.chats.verify_path(&chats)?;
         let mut matched = None;
         for name in self.chats.source_names(limits.discovery_entries)? {
             check_deadline(deadline)?;
@@ -212,7 +343,8 @@ impl CliRoot {
         }
         let metadata: ChatMetadata =
             serde_json::from_slice(&bytes).map_err(|_| Error::UnsupportedSource)?;
-        if metadata.schema_version != 1 {
+        if metadata.schema_version != 1 || metadata.agent_id.as_deref().is_some_and(|own| own != id)
+        {
             return Err(Error::UnsupportedSource);
         }
         if !metadata.has_conversation {
@@ -229,50 +361,105 @@ impl CliRoot {
         {
             return Err(Error::SourceChanged);
         }
-        self.verify_unique_transcript(id, limits, deadline)?;
-        Ok(Some(ChatProof {
-            workspace: name,
-            project: evidence,
-            updated_at: metadata
-                .updated_at_ms
-                .as_i64()
-                .and_then(crate::activity::unix_millis),
-        }))
-    }
-
-    /// A copied transcript with the same ID in another project cannot inherit its CWD.
-    fn verify_unique_transcript(&self, id: &str, limits: &Limits, deadline: Instant) -> Result<()> {
-        let file = format!("{id}.jsonl");
-        for project in self.projects.source_names(limits.discovery_entries)? {
-            check_deadline(deadline)?;
-            let Ok(project) = project.into_string() else {
-                continue;
-            };
-            if project == self.project_key {
-                continue;
+        let updated_at = metadata
+            .updated_at_ms
+            .as_i64()
+            .and_then(crate::activity::unix_millis);
+        let recorded = metadata.subagent_info.map(|info| info.parent_agent_id);
+        if recorded
+            .as_deref()
+            .is_some_and(|value| Some(value) != parent)
+        {
+            return Err(Error::IdentityMismatch);
+        }
+        if let Some(parent) = parent {
+            if parent == id || updated_at.is_none() {
+                return Err(Error::UnsupportedSource);
             }
-            match self.projects.kind(&project) {
-                Ok(EntryKind::Directory) => {}
-                Ok(_) | Err(Error::Io(ErrorKind::NotFound)) => continue,
-                Err(error) => return Err(error),
-            }
-            let kind = self
-                .projects
-                .source_dir(&project)
-                .and_then(|directory| directory.source_dir("agent-transcripts"))
-                .and_then(|directory| directory.source_dir(id))
-                .and_then(|directory| directory.kind(&file));
-            match kind {
-                Err(Error::Io(ErrorKind::NotFound)) => {}
-                Ok(_) => return Err(Error::UnsupportedSource),
+            let chat = chats.join(&name).join(id);
+            match directory.kind("store.db") {
+                Ok(EntryKind::File) => {
+                    verify_store_parent(&directory, &chat, id, parent, deadline)?
+                }
+                Err(Error::Io(ErrorKind::NotFound)) if recorded.is_some() => {}
+                Err(Error::Io(ErrorKind::NotFound)) | Ok(_) => {
+                    return Err(Error::UnsupportedSource);
+                }
                 Err(error) => return Err(error),
             }
         }
-        Ok(())
+        Ok(Some(ChatProof {
+            workspace: name,
+            project: evidence,
+            updated_at,
+            parent: parent.map(str::to_owned),
+        }))
     }
 }
 
+/// Count even an unusable entry at the exact path as a possible mirror.
+fn transcript_exists(directory: &Directory, id: &str) -> Result<bool> {
+    match directory.kind(&format!("{id}.jsonl")) {
+        Ok(_) => Ok(true),
+        Err(Error::Io(ErrorKind::NotFound)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Check the child's own sessionMeta row. The store can encode JSON as ASCII hex.
+fn verify_store_parent(
+    directory: &Directory,
+    chat: &Path,
+    id: &str,
+    parent: &str,
+    deadline: Instant,
+) -> Result<()> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SessionMetadata {
+        agent_id: String,
+        subagent_info: SubagentInfo,
+    }
+
+    let database = crate::opencode::AdmittedDatabase::open(&chat.join("store.db"))?;
+    directory.verify_identity(database.ancestor_handle(chat)?)?;
+    let connection = database.connect(deadline)?;
+    let rowid = super::sqlite::rowid(&connection, "meta", "key", "value")?;
+    let row = super::sqlite::exact_row(&connection, "meta", rowid, "sessionMeta")?;
+    let mut bytes = super::sqlite::proof_bytes(&connection, "meta", rowid, row, METADATA_BYTES)
+        .map_err(|error| match error {
+            Error::Limit => Error::UnsupportedSource,
+            other => other,
+        })?;
+    if bytes.iter().all(u8::is_ascii_hexdigit) && bytes.len().is_multiple_of(2) {
+        bytes = bytes
+            .chunks_exact(2)
+            .map(|pair| {
+                let text = std::str::from_utf8(pair).map_err(|_| Error::InvalidSource)?;
+                u8::from_str_radix(text, 16).map_err(|_| Error::InvalidSource)
+            })
+            .collect::<Result<Vec<_>>>()?;
+    }
+    let record: SessionMetadata =
+        serde_json::from_slice(&bytes).map_err(|_| Error::UnsupportedSource)?;
+    if record.agent_id != id || record.subagent_info.parent_agent_id != parent {
+        return Err(Error::IdentityMismatch);
+    }
+    database.verify(Some(&connection))
+}
+
 impl CliSource {
+    /// The spool applies the candidate's source scope to this native key.
+    pub(super) fn relationship(&self) -> crate::Relationship {
+        match &self.metadata.parent {
+            Some(parent) => crate::Relationship::Child {
+                parent_source_id: format!("cursor/cli/{parent}"),
+                proof: "cursor-subagents-v1".into(),
+            },
+            None => crate::Relationship::Unknown,
+        }
+    }
+
     /// Return the transcript directory and paired chat store identities.
     pub(super) fn store_identities(&self, root: &Path) -> Result<Vec<(u64, u64)>> {
         if self.root.path != root {
@@ -331,9 +518,20 @@ impl CliSource {
 
     /// Recheck the activity date and project from admission before using them.
     fn chat_proof(&self, limits: &Limits, deadline: Instant) -> Result<ChatProof> {
+        self.directory
+            .verify_path(self.path.parent().ok_or(Error::InvalidSource)?)?;
+        let parent = self.metadata.parent.as_deref();
+        if self
+            .root
+            .index(limits, deadline, Some(&self.id))?
+            .parent(&self.id)?
+            != parent
+        {
+            return Err(Error::SourceChanged);
+        }
         let proof = self
             .root
-            .metadata(&self.id, limits, deadline)?
+            .metadata(&self.id, parent, limits, deadline)?
             .ok_or(Error::UnsupportedSource)?;
         if proof != self.metadata {
             return Err(Error::SourceChanged);
@@ -459,7 +657,12 @@ fn recorded_drive_spelling_selects_the_chat_directory() {
 
     let source = CliRoot::open(&transcripts)
         .unwrap()
-        .reopen(id, &Limits::default(), Instant::now() + super::SOURCE_TIME)
+        .reopen(
+            id,
+            None,
+            &Limits::default(),
+            Instant::now() + super::SOURCE_TIME,
+        )
         .unwrap()
         .unwrap();
     assert_eq!(source.metadata.workspace, workspace);

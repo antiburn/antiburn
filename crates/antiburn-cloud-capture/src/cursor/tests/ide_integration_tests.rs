@@ -62,6 +62,43 @@ fn workspace_folder_uri(project: &Path) -> String {
 }
 
 #[test]
+fn chat_agent_id_does_not_prove_an_ide_parent() {
+    use crate::cursor::{CursorProvider, CursorSource};
+
+    let (_temporary, source, selection, writer) = chunked_source();
+    writer
+        .execute(
+            "UPDATE cursorDiskKV SET value=json_set(value, '$.isSubagent', json('true'),
+                '$.subagentInfo', json_object('parentAgentId','synthetic-foreign'))
+             WHERE key='composerData:synthetic-chunked'",
+            [],
+        )
+        .unwrap();
+    let source = CursorSource(CursorProvider::Ide(source));
+    let mut bytes = Vec::new();
+    source
+        .export(&Limits::default(), &selection, None, None, |record| {
+            bytes.extend_from_slice(record);
+            Ok(())
+        })
+        .unwrap();
+    let rows = captured_rows(&bytes);
+    let composer: Value = serde_json::from_str(&rows[0].1).unwrap();
+    assert_eq!(
+        composer["subagentInfo"]["parentAgentId"],
+        "synthetic-foreign"
+    );
+    assert!(
+        rows.iter()
+            .all(|(key, _)| !key.contains("synthetic-foreign"))
+    );
+    assert_eq!(
+        source.metadata(crate::MetadataSections::new()).relationship,
+        crate::Relationship::Unknown
+    );
+}
+
+#[test]
 fn chunked_export_rejects_workspace_index_changed_during_its_snapshot() {
     let (_temporary, source, selection, writer) = chunked_source();
     let mut changed = false;

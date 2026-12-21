@@ -161,6 +161,71 @@ async fn saved_workers_recover_after_arrival_and_recheck_replaced_headers() {
 }
 
 #[tokio::test]
+async fn parallel_workers_use_their_own_run_and_exact_saved_path() {
+    use serde_json::json;
+    let home = TempDir::new().unwrap();
+    let parent = pi_sessions_dir(home.path()).join("--work--/time_parent.jsonl");
+    let root = parent.with_extension("");
+    let first = root.join("alpha/run-0/session.jsonl");
+    let second = root.join("beta/run-0/session.jsonl");
+    let header =
+        |id: &str| json!({"type":"session","version":3,"id":id,"timestamp":"2026-01-01T00:00:00Z"});
+    for (id, path) in [("one", &first), ("two", &second)] {
+        let mut child = header(id);
+        child["parentSession"] = json!(parent);
+        write_rows(
+            path,
+            &[
+                child,
+                json!({"type":"message","id":"owned","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"task"}}),
+            ],
+        );
+    }
+    let mut rows = [
+        header("parent"),
+        json!({"type":"message","id":"launch","parentId":null,"message":{"role":"assistant","content":[{"type":"toolCall","name":"subagent","id":"call","arguments":{}}]}}),
+        json!({"type":"message","id":"result","parentId":"launch","message":{"role":"toolResult","toolName":"subagent","toolCallId":"call","details":{"mode":"single","runId":"batch","results":[
+            {"runId":"alpha","index":0,"sessionFile":first},
+            {"runId":"beta","index":0,"sessionFile":second}
+        ]}}}),
+    ];
+    write_rows(&parent, &rows);
+    assert_eq!(
+        PiExplorer.list_subagents(&parent).await,
+        [first.clone(), second.clone()]
+    );
+
+    let mut waited = rows.to_vec();
+    let results = waited[2]["message"]["details"]["results"].take();
+    waited[2]["message"]["details"] =
+        json!({"asyncId":"batch","results":[{"runId":"alpha"},{"runId":"beta"}]});
+    waited.extend([
+        json!({"type":"message","id":"wait","parentId":"result","message":{"role":"assistant","content":[{"type":"toolCall","id":"collect","name":"subagent_wait"}]}}),
+        json!({"type":"message","id":"done","parentId":"wait","message":{"role":"toolResult","toolName":"subagent_wait","toolCallId":"collect","details":{"completions":[{"runId":"batch","results":results}]}}}),
+    ]);
+    write_rows(&parent, &waited);
+    assert_eq!(
+        PiExplorer.list_subagents(&parent).await,
+        [first.clone(), second]
+    );
+    waited[4]["message"]["details"]["completions"][0]["runId"] = json!("wrong-batch");
+    write_rows(&parent, &waited);
+    assert!(PiExplorer.list_subagents(&parent).await.is_empty());
+
+    rows[2]["message"]["details"]["results"][0]["sessionFile"] =
+        json!(home.path().join("elsewhere/alpha/run-0/session.jsonl"));
+    rows[2]["message"]["details"]["results"][1]["runId"] = json!("alpha");
+    write_rows(&parent, &rows);
+    assert!(PiExplorer.list_subagents(&parent).await.is_empty());
+
+    rows[2]["message"]["details"] = json!({"mode":"parallel","runId":"batch","results":[
+        {"runId":"alpha","index":0,"sessionFile":first}
+    ]});
+    write_rows(&parent, &rows);
+    assert!(PiExplorer.list_subagents(&parent).await.is_empty());
+}
+
+#[tokio::test]
 async fn delegated_forks_require_a_matching_launch_and_an_exact_copied_branch() {
     use serde_json::json;
     let home = TempDir::new().unwrap();

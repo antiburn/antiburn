@@ -33,6 +33,8 @@ pub struct State {
     pub request_delay: Duration,
     pub confirmation_delay: Duration,
     pub request_count: usize,
+    pub round_trip: Duration,
+    pub part_grants: usize,
     pub reserves: Vec<(ReservationRequest, Vec<u8>)>,
     pub reservation_digests: Vec<String>,
     pub lookup_version: Option<u64>,
@@ -58,6 +60,8 @@ pub struct State {
     pub renewals: usize,
     pub attempt: Option<(&'static str, &'static str)>,
     pub refuse_cancel: bool,
+    pub lose_first_cancel: bool,
+    pub pending_first_cancel: bool,
     pub cancellations: Vec<String>,
     pub confirmed_cancellations: Vec<String>,
     pub stalled_finalizations: BTreeMap<String, Arc<Semaphore>>,
@@ -67,6 +71,9 @@ pub struct State {
     pub lose_first_finalization: bool,
     pub hold_integrity: bool,
     pub status_reads: Vec<String>,
+    pub reject_status: BTreeSet<String>,
+    pub reject_after_finalize: bool,
+    pub malformed_first_status: bool,
     pub attempt_expires_at: Option<String>,
     pub pending_first_finalization: bool,
     pub lose_next_finalization: bool,
@@ -354,9 +361,9 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             && request.target.starts_with("/v1/captures/")
             && request.target.contains('?');
         if confirmation {
-            state.request_delay + state.confirmation_delay
+            state.request_delay + state.confirmation_delay + state.round_trip
         } else {
-            state.request_delay
+            state.request_delay + state.round_trip
         }
     };
     if request.method == "PUT" {
@@ -523,7 +530,13 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
         if state.refuse_cancel || capture.finalized {
             return Some(("409 Conflict", Value::Null));
         }
+        if std::mem::take(&mut state.pending_first_cancel) {
+            return Some(("202 Accepted", Value::Null));
+        }
         state.confirmed_cancellations.push(id.into());
+        if std::mem::take(&mut state.lose_first_cancel) {
+            return None;
+        }
         return Some(("204 No Content", Value::Null));
     }
     let plan = match operation {
@@ -558,6 +571,20 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
     if operation.is_empty() {
         assert_eq!(query, expected_query);
         state.status_reads.push(id.into());
+        if std::mem::take(&mut state.malformed_first_status) {
+            return Some(("200 OK", Value::Null));
+        }
+        if state.reject_status.contains(id)
+            || (state.reject_after_finalize && state.finalizations.iter().any(|saved| saved == id))
+        {
+            return Some((
+                "400 Bad Request",
+                json!({
+                    "code": "invalid_capture", "message": "Invalid capture",
+                    "request_id": "synthetic", "retryable": false
+                }),
+            ));
+        }
         let mut result = ServerStatus {
             identity: plan.identity.clone(),
             manifest_sha256: plan.manifest_sha256.clone(),
@@ -594,6 +621,7 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
     assert_eq!(body["manifest_sha256"], plan.manifest_sha256);
     match operation {
         "part-urls" => {
+            state.part_grants += 1;
             if std::mem::take(&mut state.refuse_first_part_grant)
                 || (state.part_grant_requires_renewal && state.renewals == 0)
             {

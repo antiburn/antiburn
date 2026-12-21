@@ -1310,6 +1310,16 @@ async fn read_api(
         });
     }
     if !response.status().is_success() {
+        if status == 400
+            && serde_json::from_slice::<ApiError>(&body)
+                .is_ok_and(|error| error.code == "invalid_capture" && !error.retryable)
+        {
+            *retry_wait = match route {
+                Route::Status(_) => Some(RetryWait::StatusRejected),
+                Route::Cancel => Some(RetryWait::CancellationRejected),
+                _ => None,
+            };
+        }
         return Err(TransportError::Rejected);
     }
     let attempt = if matches!(route, Route::Capabilities | Route::Cancel) {
@@ -1384,16 +1394,17 @@ async fn read_bounded(response: &mut Response) -> Result<Vec<u8>, TransportError
     Ok(bytes)
 }
 
+#[derive(Deserialize)]
+struct ApiError {
+    code: String,
+    retryable: bool,
+    #[serde(rename = "message")]
+    _message: String,
+    #[serde(rename = "request_id")]
+    _request_id: String,
+}
+
 fn capacity_refused(body: &[u8]) -> bool {
-    #[derive(Deserialize)]
-    struct ApiError {
-        code: String,
-        retryable: bool,
-        #[serde(rename = "message")]
-        _message: String,
-        #[serde(rename = "request_id")]
-        _request_id: String,
-    }
     serde_json::from_slice::<ApiError>(body)
         .is_ok_and(|error| error.code == "capture_limit" && error.retryable)
 }

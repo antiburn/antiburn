@@ -10,6 +10,63 @@ fn idle() -> IdleDiscovery {
 }
 
 #[tokio::test(start_paused = true)]
+async fn continuous_edits_during_long_passes_start_discovery_at_the_first_turn() {
+    let host = Host::new(std::path::Path::new("."));
+    for seconds in [40, 55, 70] {
+        let start = Instant::now();
+        for _ in 0..seconds / 5 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            host.sources_changed.notify_one();
+        }
+        let last = idle();
+        let proposed = (start.elapsed() * 4)
+            .clamp(TURN_DELAY, RECONCILE_DELAY)
+            .min(last.delay);
+        assert!(wait_for_discovery(&host, Some(&last)).await);
+        // A write to a store already scanned needs the next inventory.
+        assert_eq!(last.finished_at.elapsed(), TURN_DELAY);
+        assert!(proposed > last.finished_at.elapsed());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn changes_join_a_due_retry_and_never_postpone_reconciliation() {
+    let host = Host::new(std::path::Path::new("."));
+    let mut last = idle();
+    last.delay = TURN_DELAY;
+    host.sources_changed.notify_one();
+    assert!(wait_for_discovery(&host, Some(&last)).await);
+    assert_eq!(last.finished_at.elapsed(), TURN_DELAY);
+
+    let mut last = idle();
+    last.delay = Duration::from_secs(7);
+    host.sources_changed.notify_one();
+    assert!(!wait_for_discovery(&host, Some(&last)).await);
+    assert_eq!(last.finished_at.elapsed(), last.delay);
+}
+
+#[test]
+fn a_root_limit_does_not_hide_interrupted_pages_or_transient_errors() {
+    let mut coverage = Coverage {
+        discovering: false,
+        gaps: BTreeSet::from([CoverageGap::IncompleteEvidence]),
+    };
+    let mut complete = BTreeSet::from(["healthy".to_owned()]);
+    let finished = |coverage: &Coverage, complete: &BTreeSet<String>| {
+        enumeration_finished(coverage, ["healthy", "interrupted"].into_iter(), complete)
+    };
+    assert!(!finished(&coverage, &complete));
+    complete.insert("interrupted".to_owned());
+    assert!(finished(&coverage, &complete));
+    assert!(!coverage.is_complete());
+    for gap in [CoverageGap::SourceAccess, CoverageGap::StorageUnavailable] {
+        coverage.gaps.insert(gap);
+        assert!(!finished(&coverage, &complete));
+        coverage.gaps.remove(&gap);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn retries_skip_healthy_stores_until_the_original_reconciliation_deadline() {
     let mut schedule = DiscoverySchedule::default();
     schedule.complete.insert("healthy".to_owned());

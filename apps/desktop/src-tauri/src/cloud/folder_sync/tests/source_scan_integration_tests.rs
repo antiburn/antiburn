@@ -3,6 +3,104 @@ use antiburn_cloud_capture::CaptureSourceKind;
 use rusqlite::Connection;
 use std::fs;
 
+#[tokio::test]
+async fn interrupted_store_resumes_the_committed_page_after_restart() {
+    use super::super::open_queue;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = crate::store::database_path(&crate::cloud::tests::desktop_profile(&temp));
+    let owner = PolicyOwner {
+        account_id: "account".into(),
+        issuer: "https://example.test".into(),
+        resource: "https://example.test".into(),
+    };
+    let root = RootScope {
+        path: crate::cloud::file_sources::provider_test_path(temp.path())
+            .to_string_lossy()
+            .into_owned(),
+        source_scope_id: "store".into(),
+        source_kind: SourceKind::CodexJsonl,
+    };
+    let queue = open_queue(db.clone()).await.unwrap();
+    let committed = queue
+        .submit_source_page(SourcePage {
+            owner: owner.clone(),
+            revision: 0,
+            root: root.source_scope_id.clone(),
+            expected_sequence: 0,
+            next_cursor: Some("second-page".into()),
+            coverage: Coverage {
+                discovering: true,
+                gaps: BTreeSet::from([CoverageGap::SourceAccess]),
+            },
+            observations: Vec::new(),
+        })
+        .await
+        .unwrap();
+    drop(queue);
+    let queue = open_queue(db).await.unwrap();
+    let resumed = RootScan::load(&queue, &owner, &root).await.unwrap();
+    assert_eq!(resumed.checkpoint, committed.cursor);
+    assert_eq!(resumed.checkpoint.cursor.as_deref(), Some("second-page"));
+    assert!(resumed.checkpoint.coverage.discovering);
+}
+
+#[test]
+fn capped_inventory_retries_only_missing_and_interrupted_stores() {
+    let owner = PolicyOwner {
+        account_id: "account".into(),
+        issuer: "https://example.test".into(),
+        resource: "https://example.test".into(),
+    };
+    let mut inventory = Inventory {
+        roots: BTreeMap::new(),
+        codex_title_homes: BTreeMap::new(),
+        coverage: Coverage {
+            discovering: false,
+            gaps: BTreeSet::new(),
+        },
+        ignored: Arc::default(),
+    };
+    let root = |id: usize| RootScope {
+        path: format!("/synthetic/{id}"),
+        source_scope_id: format!("store-{id}"),
+        source_kind: SourceKind::OpenCodeSqliteV2,
+    };
+    for id in 0..512 {
+        assert!(inventory.admit_root(&owner, root(id)));
+    }
+    assert!(inventory.admit_root(&owner, root(0)));
+    assert!(inventory.coverage.is_complete());
+    assert!(!inventory.admit_root(&owner, root(512)));
+    assert_eq!(inventory.roots.len(), 512);
+    assert!(!inventory.roots.contains_key("store-512"));
+    assert_eq!(
+        inventory.coverage.gaps,
+        BTreeSet::from([CoverageGap::IncompleteEvidence])
+    );
+
+    let approved = ["store-0", "store-1", "store-2", "store-2"];
+    let mut complete = BTreeSet::from(["store-0".to_owned(), "store-1".to_owned()]);
+    inventory.roots.remove("store-1");
+    assert_eq!(
+        inventory.pending_scopes(approved.into_iter(), &mut complete),
+        BTreeSet::from(["store-1", "store-2"])
+    );
+    complete.insert("store-2".to_owned());
+    assert!(inventory.admit_root(&owner, root(1)));
+    assert_eq!(
+        inventory.pending_scopes(approved.into_iter(), &mut complete),
+        BTreeSet::from(["store-1"])
+    );
+    complete.insert("store-1".to_owned());
+    assert!(
+        inventory
+            .pending_scopes(approved.into_iter(), &mut complete)
+            .is_empty()
+    );
+    assert!(!inventory.coverage.is_complete());
+}
+
 #[test]
 fn spool_binding_recovers_the_original_scope_and_keeps_live_handle_ids() {
     let owner = PolicyOwner {
@@ -158,6 +256,7 @@ fn database_scope_survives_wal_updates_but_blocks_a_replacement_store() {
     };
     let scope = scope_at(&owner, SourceKind::OpenCodeSqliteV2, &path).unwrap();
     let locator = SourceLocator {
+        pi_parent_ids: Vec::new(),
         format: CaptureSourceKind::OpenCodeSqliteV2,
         location: path.clone(),
         native_session_id: "synthetic-opencode-session".into(),

@@ -1,5 +1,7 @@
+use super::super::source_scan;
 use super::*;
 use antiburn_cloud_capture::{BuiltinProvider, CaptureProvider};
+use antiburn_cloud_sync::policy::PolicyOwner;
 use md5::{Digest, Md5};
 use std::fs;
 
@@ -76,10 +78,7 @@ impl TestStore {
                 let cursor = self.root.join(".cursor");
                 let cwd = self.project.to_str().unwrap();
                 let project_key = cwd.strip_prefix('/').unwrap().replace('/', "-");
-                let workspace_key: String = Md5::digest(cwd)
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect();
+                let workspace_key = self.cursor_workspace();
                 let path = cursor.join(format!("projects/{project_key}/agent-transcripts"));
                 self.copy_fixture(
                     "cursor-cli/synthetic-cli-session.jsonl",
@@ -94,6 +93,13 @@ impl TestStore {
                 path
             }
         }
+    }
+
+    fn cursor_workspace(&self) -> String {
+        Md5::digest(self.project.to_str().unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     fn copy_fixture(&self, fixture: &str, destination: &Path) {
@@ -325,6 +331,162 @@ fn provider_locators_round_trip_all_six_roots_and_keep_child_ids() {
         }
         assert_eq!(saw_child, kind == ClaudeJsonl);
     }
+}
+
+fn scoped_scan(kind: CaptureSourceKind, root: &Path) -> (PolicyOwner, ProviderScan) {
+    let owner = PolicyOwner {
+        account_id: "synthetic-account".into(),
+        issuer: "https://example.test".into(),
+        resource: "https://example.test".into(),
+    };
+    let source_kind = SourceKind::from(kind);
+    let scan = ProviderScan::new(RootScope {
+        path: root.to_str().unwrap().into(),
+        source_kind,
+        source_scope_id: source_scan::scope_at(&owner, source_kind, root).unwrap(),
+    })
+    .unwrap();
+    (owner, scan)
+}
+
+#[test]
+fn nested_pi_locators_reopen_the_exact_child_after_restart() {
+    let store = TestStore::new();
+    let root = store.root.join("pi");
+    let parent = root.join("workspace/time_parent.jsonl");
+    let child = parent.with_extension("").join("run/run-0/session.jsonl");
+    let nested = child.with_extension("").join("next/run-0/session.jsonl");
+    fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    for (file, id, previous, run, launched) in [
+        (&parent, "parent", None, "run", Some(&child)),
+        (&child, "child", Some(&parent), "next", Some(&nested)),
+        (&nested, "nested", Some(&child), "", None),
+    ] {
+        let header = serde_json::json!({"type":"session","id":id,"version":3,
+            "cwd":store.project,"parentSession":previous});
+        let prompt = serde_json::json!({"type":"message","id":format!("{id}-prompt"),
+            "parentId":null,"timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"work"}});
+        let mut body = format!("{header}\n{prompt}\n");
+        if let Some(launched) = launched {
+            let call = serde_json::json!({"type":"message","id":format!("{id}-call"),
+                "parentId":prompt["id"],"message":{"role":"assistant","content":[
+                    {"type":"toolCall","name":"subagent","id":"worker","arguments":{}}]}});
+            let result = serde_json::json!({"type":"message","id":format!("{id}-result"),
+                "parentId":call["id"],"message":{"role":"toolResult","toolCallId":"worker",
+                    "toolName":"subagent","details":{"runId":run,"results":[{"index":0,"sessionFile":launched}]}}});
+            body.push_str(&format!("{call}\n{result}\n"));
+        }
+        fs::write(file, body).unwrap();
+    }
+    let kind = CaptureSourceKind::PiJsonl;
+    let limits = Limits::default();
+    let (owner, mut scan) = scoped_scan(kind, &root);
+    let page = settled_page(&mut scan, None, &limits, &|_, _| false);
+    drop(scan);
+    assert!(page.complete && !page.partial);
+    assert_eq!(page.sources.len(), 3);
+    let source = page
+        .sources
+        .into_iter()
+        .find(|s| s.locator.location == nested)
+        .unwrap();
+    let id = format!("{}/pi/nested", source.locator.source_scope_id);
+    assert_eq!(source.source_id(), id);
+    assert!(source.locator.native_agent_id.is_none());
+    let saved = serde_json::to_vec(&source.locator).unwrap();
+    drop(source);
+    let locator: SourceLocator = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(
+        source_scan::matching_store(&owner, &locator).as_deref(),
+        Some(root.as_path())
+    );
+    assert_eq!(locator.pi_parent_ids, ["child", "parent"]);
+    assert_eq!(locator.pi_parent_paths().unwrap(), [child.clone(), parent]);
+    let provider = BuiltinProvider::new(kind, None);
+    let reopened = provider.reopen(&locator, &limits).unwrap();
+    assert_eq!(reopened.source_path(), nested);
+    assert_eq!(reopened.source_id(), id);
+    assert!(source_scan::matches_open_store(&owner, &locator, &reopened));
+    for index in 0..locator.pi_parent_ids.len() {
+        let mut wrong = locator.clone();
+        wrong.pi_parent_ids[index] = "other".into();
+        assert!(provider.reopen(&wrong, &limits).is_err());
+    }
+    let mut wrong = locator.clone();
+    wrong.native_session_id = "child".into();
+    assert!(provider.reopen(&wrong, &limits).is_err());
+    fs::remove_file(child).unwrap();
+    assert!(provider.reopen(&locator, &limits).is_err());
+}
+
+#[test]
+fn cursor_child_keeps_its_exact_file_across_restart_and_exclusions() {
+    let store = TestStore::new();
+    let kind = CaptureSourceKind::CursorCliAgentJsonl;
+    let root = store.source(kind);
+    let child = root.join("synthetic-cli-session/subagents/child.jsonl");
+    store.copy_fixture("cursor-cli/synthetic-cli-session.jsonl", &child);
+    let workspace = store.cursor_workspace();
+    let chat = store
+        .root
+        .join(".cursor/chats")
+        .join(workspace)
+        .join("child");
+    fs::create_dir_all(&chat).unwrap();
+    let metadata = serde_json::json!({
+        "agentId":"child", "schemaVersion":1, "cwd":store.project,
+        "hasConversation":true, "updatedAtMs":1767225601000_i64,
+        "subagentInfo":{"parentAgentId":"synthetic-cli-session"}
+    });
+    fs::write(chat.join("meta.json"), metadata.to_string()).unwrap();
+
+    let limits = Limits::default();
+    let (owner, mut scan) = scoped_scan(kind, &root);
+    let page = settled_page(&mut scan, None, &limits, &|_, _| false);
+    drop(scan);
+    assert!(page.complete && !page.partial);
+    assert_eq!(page.sources.len(), 2);
+    let source = page
+        .sources
+        .into_iter()
+        .find(|s| s.locator.native_session_id == "child")
+        .unwrap();
+    assert_eq!(source.locator.location, child);
+    assert!(source.locator.native_agent_id.is_none());
+    let saved = serde_json::to_vec(&source.locator).unwrap();
+    let id = format!("{}/cursor/cli/child", source.locator.source_scope_id);
+    assert_eq!(source.source_id(), id);
+    drop(source);
+    let locator: SourceLocator = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(
+        source_scan::matching_store(&owner, &locator).as_deref(),
+        Some(root.as_path())
+    );
+    let provider = BuiltinProvider::new(kind, None);
+    let reopened = provider.reopen(&locator, &limits).unwrap();
+    assert_eq!(reopened.source_id(), id);
+    assert_eq!(reopened.source_path(), child);
+    assert!(source_scan::matches_open_store(&owner, &locator, &reopened));
+    let mut wrong = locator.clone();
+    wrong.native_session_id = "synthetic-cli-session".into();
+    assert!(provider.reopen(&wrong, &limits).is_err());
+
+    let page = settled_page(&mut scanner(kind, &root), None, &limits, &|locator, _| {
+        locator.location == child
+    });
+    assert_eq!(page.sources.len(), 1);
+    assert_eq!(page.sources[0].locator.location, root);
+    fs::remove_file(root.join("synthetic-cli-session/synthetic-cli-session.jsonl")).unwrap();
+    assert_eq!(provider.reopen(&locator, &limits).unwrap().source_id(), id);
+    let mut metadata = metadata;
+    metadata["subagentInfo"]["parentAgentId"] = "other".into();
+    fs::write(chat.join("meta.json"), metadata.to_string()).unwrap();
+    assert!(provider.reopen(&locator, &limits).is_err());
+    metadata.as_object_mut().unwrap().remove("subagentInfo");
+    fs::write(chat.join("meta.json"), metadata.to_string()).unwrap();
+    assert!(provider.reopen(&locator, &limits).is_err());
+    fs::remove_file(chat.join("meta.json")).unwrap();
+    assert!(provider.reopen(&locator, &limits).is_err());
 }
 
 fn pi_journal(root: &Path, name: &str, id: &str, cwd: &Path) -> PathBuf {

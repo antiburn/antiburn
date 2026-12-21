@@ -188,6 +188,7 @@ fn locator(
     scope: &str,
 ) -> SourceLocator {
     SourceLocator {
+        pi_parent_ids: Vec::new(),
         format,
         location,
         native_session_id: native_id.into(),
@@ -2955,10 +2956,11 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
         #[cfg(windows)]
         check_store_identities(&locator, &candidate);
         let source_id = candidate.source_id().to_owned();
+        let (activity, relationship) = candidate.activity_with_relationship(&limits).unwrap();
         let ActivityEvidence::Verified {
             latest_unix_millis,
             fingerprint,
-        } = candidate.activity_evidence(&limits).unwrap()
+        } = activity
         else {
             panic!(
                 "expected owned activity for {} in {}",
@@ -2967,45 +2969,47 @@ async fn all_source_setups_reach_exact_workspace_receipts() {
         };
         assert!((APPROVED_AT..=READ_AT).contains(&latest_unix_millis));
         let source_scope = locator.source_scope_id.clone();
-        scopes
-            .entry(source_scope.clone())
-            .or_default()
-            .push(SourceObservation {
-                verified_no_work: false,
-                fence: queue
-                    .begin_observation(&owner, &source_id)
-                    .await
+        let mut observation = SourceObservation {
+            verified_no_work: false,
+            fence: queue
+                .begin_observation(&owner, &source_id)
+                .await
+                .unwrap()
+                .unwrap(),
+            source_id,
+            locator,
+            source_version: candidate.capture_version(&limits).unwrap(),
+            title_fingerprint: None,
+            evidence: SourceEvidence {
+                source_scope,
+                read_at_ms: READ_AT,
+                activity: Some(Activity {
+                    id: fingerprint,
+                    unix_millis: latest_unix_millis,
+                    first_read_at_ms: READ_AT,
+                }),
+                routes: vec![RouteEvidence::OwnedCwd(FolderEvidence {
+                    folders: vec![folder.into()],
+                    checkout_origin: None,
+                })],
+                routes_complete: true,
+            },
+            recorded_cwds: Some(
+                candidate
+                    .project_evidence()
                     .unwrap()
-                    .unwrap(),
-                source_id,
-                locator,
-                source_version: candidate.capture_version(&limits).unwrap(),
-                title_fingerprint: None,
-                evidence: SourceEvidence {
-                    source_scope,
-                    read_at_ms: READ_AT,
-                    activity: Some(Activity {
-                        id: fingerprint,
-                        unix_millis: latest_unix_millis,
-                        first_read_at_ms: READ_AT,
-                    }),
-                    routes: vec![RouteEvidence::OwnedCwd(FolderEvidence {
-                        folders: vec![folder.into()],
-                        checkout_origin: None,
-                    })],
-                    routes_complete: true,
-                },
-                recorded_cwds: Some(
-                    candidate
-                        .project_evidence()
-                        .unwrap()
-                        .project_paths()
-                        .to_vec(),
-                ),
-                capture_folders: candidate.admitted_project_paths().to_vec(),
-                folder_proofs: Default::default(),
-                pi_origin_cwd: None,
-            });
+                    .project_paths()
+                    .to_vec(),
+            ),
+            capture_folders: candidate.admitted_project_paths().to_vec(),
+            folder_proofs: Default::default(),
+            pi_origin_cwd: None,
+        };
+        observation.bind_relationship(&relationship).unwrap();
+        scopes
+            .entry(observation.evidence.source_scope.clone())
+            .or_default()
+            .push(observation);
     }
     let mut expected: std::collections::BTreeMap<_, _> = scopes
         .values()

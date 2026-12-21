@@ -68,6 +68,20 @@ false. See the [Cursor source contract](cursor.md) for ownership rules.
 `parent_source_id` and `proof`. An edge grants no access and does not mean that
 the parent was captured. `history_completeness` remains `unknown`.
 
+The parent key uses the child's source scope. A verified [Pi child](pi.md)
+uses `pi-subagents-v1` with a `pi.subagent` section bound to the child
+transcript. Its `session_file_sha256` matches the exact UTF-8 `sessionFile`
+in the parent's result. A [Cursor CLI child](cursor.md) uses
+`cursor-subagents-v1` with a `cursor/cli/<parent-id>` key in that scope.
+Both use their own `native_session_id` and leave `native_agent_id` null.
+
+For nested Claude sessions, `claude-subagents-tool-use-v1` requires a unique
+launch in the parent agent's transcript. The scoped parent key ends in
+`<root>/subagents/agent-<parent>`. Capture keeps the native companion with
+`toolUseId`. Ambiguous launches leave the relationship unknown. Cursor IDE
+composer records lack verified parent evidence, so capture does not emit
+`cursor-ide-subagent-v1`.
+
 The core object has declared fields. Extend metadata through namespaced
 `sections`, rather than adding unrelated fields to each core type. The schema
 rejects extra core fields; Rust does not promise to retain them.

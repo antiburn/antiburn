@@ -324,6 +324,9 @@ impl Page<'_> {
                                 .ok()?
                         }
                     };
+                    if !delivery.matches_relationship(measurement.relationship()) {
+                        return None;
+                    }
                     let fingerprint = measurement.fingerprint(metadata.sections).ok()?;
                     Some((measurement, fingerprint))
                 })())
@@ -454,15 +457,9 @@ pub(super) async fn finish_page(
         for mut source in pending {
             let bound = !source.observation.verified_no_work
                 && queue
-                    .has_lookup(policy, &source.observation)
+                    .apply_lookup(policy, &mut source.observation)
                     .await
                     .map_err(|_| CoverageGap::StorageUnavailable)?;
-            if bound {
-                queue
-                    .verify_lookup(policy, &mut source.observation)
-                    .await
-                    .map_err(|_| CoverageGap::StorageUnavailable)?;
-            }
             observations.push(observe::finish(app, account, source, limits.clone(), bound).await?);
         }
         Ok(observations)

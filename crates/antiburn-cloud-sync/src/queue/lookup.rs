@@ -5,7 +5,7 @@ use super::{
     valid_fingerprint,
 };
 use crate::policy::{PolicyError, PolicySnapshot, PolicyStore, Routing, Workspace, resolve};
-use antiburn_cloud_capture::SourceLocator;
+use antiburn_cloud_capture::{Relationship, SourceLocator};
 use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fmt::Write};
@@ -52,14 +52,54 @@ pub(super) fn digest(
         CHECKOUT_SCAN_VERSION,
     ))
     .ok()?;
+    Some(sha256_hex(&bytes))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
-        write!(hex, "{byte:02x}").ok()?;
+        write!(hex, "{byte:02x}").expect("writing a byte to a String cannot fail");
     }
-    Some(hex)
+    hex
+}
+
+fn relationship_digest(relationship: &Relationship) -> Result<Option<String>> {
+    if *relationship == Relationship::Unknown {
+        return Ok(None);
+    }
+    Ok(Some(sha256_hex(&serde_json::to_vec(relationship)?)))
 }
 
 impl SourceObservation {
+    /// Bind the provider's verified, scoped edge before checking receipts.
+    /// A missing edge leaves legacy selections and lookup keys unchanged.
+    pub fn bind_relationship(&mut self, relationship: &Relationship) -> Result<()> {
+        match relationship {
+            Relationship::Unknown => {}
+            Relationship::Child {
+                parent_source_id,
+                proof,
+            }
+            | Relationship::Fork {
+                parent_source_id,
+                proof,
+            } => {
+                if parent_source_id == &self.source_id
+                    || proof.is_empty()
+                    || parent_source_id
+                        .strip_prefix(&self.locator.source_scope_id)
+                        .and_then(|key| key.strip_prefix('/'))
+                        .is_none_or(str::is_empty)
+                {
+                    return Err(PolicyError::InvalidRecord);
+                }
+            }
+        }
+        self.fence.relationship_digest = relationship_digest(relationship)?;
+        self.verified_no_work = false;
+        Ok(())
+    }
+
     /// Check the pinned Pi file and the exact route selected for a lookup
     /// before comparing an older capture without folder admission.
     pub fn matches_lookup_route(
@@ -96,7 +136,10 @@ impl SourceObservation {
         let activity = self.evidence.activity.as_ref()?;
         digest(
             &self.locator,
-            &activity.id,
+            &observations::selection_activity(
+                &activity.id,
+                self.fence.relationship_digest.as_deref(),
+            ),
             activity.unix_millis,
             self.title_fingerprint.as_deref(),
         )
@@ -104,6 +147,17 @@ impl SourceObservation {
 }
 
 impl Delivery {
+    /// Compare a new read with the edge selected before lookup or export.
+    pub fn matches_relationship(&self, relationship: &Relationship) -> bool {
+        let selected = self
+            .activity_and_title()
+            .0
+            .rsplit_once(":relationship-v1:")
+            .map(|(_, digest)| digest)
+            .filter(|digest| valid_fingerprint(digest));
+        relationship_digest(relationship).is_ok_and(|current| current.as_deref() == selected)
+    }
+
     /// Bind a reservation to the same provider activity as discovery.
     pub fn lookup_digest(&self) -> Option<String> {
         let (activity, title) = self.activity_and_title();
@@ -180,16 +234,24 @@ impl Queue {
         policy: &PolicySnapshot,
         observation: &mut SourceObservation,
     ) -> Result<bool> {
+        self.apply_lookup(policy, observation).await?;
+        Ok(observation.verified_no_work)
+    }
+
+    /// Return whether any route has a receipt. Skip measurement only if all
+    /// routes have one in the same read transaction.
+    pub async fn apply_lookup(
+        &self,
+        policy: &PolicySnapshot,
+        observation: &mut SourceObservation,
+    ) -> Result<bool> {
         observation.verified_no_work = false;
-        let verified = self
-            .lookup_status(policy, observation, None)
-            .await?
-            .all_restored;
-        if verified {
+        let status = self.lookup_status(policy, observation, None).await?;
+        if status.all_restored {
             observation.source_version.clear();
             observation.verified_no_work = true;
         }
-        Ok(verified)
+        Ok(status.any_restored)
     }
 
     async fn lookup_status(
@@ -201,13 +263,14 @@ impl Queue {
         let Some(digest) = observation.lookup_digest() else {
             return Ok(LookupStatus::default());
         };
-        let Routing::Matched(routes) = resolve(policy, &observation.evidence) else {
+        let Some(first) = policy
+            .approvals
+            .iter()
+            .find(|grant| grant.source_scope == observation.evidence.source_scope)
+        else {
             return Ok(LookupStatus::default());
         };
-        let Some(first) = routes.keys().next() else {
-            return Ok(LookupStatus::default());
-        };
-        let owner = first.owner.clone();
+        let owner = first.workspace.owner.clone();
         let source = observation.source_id.clone();
         let time = observation
             .evidence
@@ -222,9 +285,16 @@ impl Queue {
             1,
             observation.clone(),
         )?;
-        let policy = policy.clone();
+        let revision = policy.revision;
         self.read(move |tx| {
-            if Queue::paused_in(tx, &owner)? || PolicyStore::load(tx, &owner)? != policy {
+            if Queue::paused_in(tx, &owner)? || PolicyStore::revision(tx, &owner)? != revision {
+                return Ok(LookupStatus::default());
+            }
+            let policy = PolicyStore::load_for_scope(tx, &owner, &read.evidence.source_scope)?;
+            let Routing::Matched(routes) = resolve(&policy, &read.evidence) else {
+                return Ok(LookupStatus::default());
+            };
+            if routes.is_empty() {
                 return Ok(LookupStatus::default());
             }
             let plans = observations::DeliveryRoutes::new(
@@ -290,13 +360,8 @@ impl Queue {
             now_ms().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
         self.write(move |tx| {
             let owner = &workspace.owner;
-            let policy = observations::require_revision(tx, owner, revision)?;
-            if Queue::paused_in(tx, owner)?
-                || !policy
-                    .approvals
-                    .iter()
-                    .any(|grant| grant.workspace == workspace)
-            {
+            observations::require_revision(tx, owner, revision)?;
+            if Queue::paused_in(tx, owner)? || !PolicyStore::approves_workspace(tx, &workspace)? {
                 return Err(PolicyError::UnavailableChoice);
             }
             let key = serde_json::to_string(&workspace)?;
@@ -331,7 +396,7 @@ impl Queue {
         };
         let owner = first.workspace.owner.clone();
         self.write(move |tx| {
-            let policy = observations::require_revision(tx, &owner, revision)?;
+            observations::require_revision(tx, &owner, revision)?;
             if Queue::paused_in(tx, &owner)? {
                 return Err(PolicyError::UnavailableChoice);
             }
@@ -349,12 +414,7 @@ impl Queue {
             )?;
             for receipt in &receipts {
                 let workspace = &receipt.workspace;
-                if workspace.owner != owner
-                    || !policy
-                        .approvals
-                        .iter()
-                        .any(|grant| grant.workspace == *workspace)
-                {
+                if workspace.owner != owner || !PolicyStore::approves_workspace(tx, workspace)? {
                     return Err(PolicyError::UnavailableChoice);
                 }
                 observations::observation_key(&owner, &receipt.source_id)?;

@@ -4,7 +4,7 @@ use super::{
     Access, Availability, Binding, CAPTURE_SUPPORTED, Host, account_access, lock_reviewed_account,
 };
 use antiburn_cloud_sync::{
-    policy::{BytesLeft, CoverageGap, PolicyOwner, PolicySnapshot, PolicyStore, SyncProgress},
+    policy::{BytesLeft, CoverageGap, PolicyOwner, PolicyStore, SyncProgress, Workspace},
     queue::{AcceptedSource, Delivery, Queue, Service},
     runtime::{DeliveryActivity, SyncObserver},
 };
@@ -358,8 +358,8 @@ pub(super) async fn finish(
             .read(move |tx| {
                 anyhow::ensure!(saved_revision(tx, &owner)? == revision);
                 anyhow::ensure!(!Queue::paused_in(tx, &owner)?);
-                let policy = PolicyStore::load(tx, &owner)?;
-                progress_with_access(tx, &owner, &policy, cached.as_ref())
+                let approved = PolicyStore::approved_workspaces(tx, &owner)?;
+                progress_with_access(tx, &owner, &approved, cached.as_ref())
             })
             .await
             .ok()
@@ -530,16 +530,15 @@ pub(super) fn saved_revision(tx: &Transaction<'_>, owner: &PolicyOwner) -> anyho
 
 /// Add a known workspace access gap without treating an unchecked list as a
 /// denial. Use the same queue snapshot for approvals, counts, and coverage.
+/// `approved` holds the workspaces that have at least one approval.
 fn progress_with_access(
     tx: &Transaction<'_>,
     owner: &PolicyOwner,
-    policy: &PolicySnapshot,
+    approved: &BTreeSet<Workspace>,
     cached_access: Option<&Access>,
 ) -> anyhow::Result<SyncProgress> {
     let mut progress = Queue::policy_progress_in(tx, owner)?;
-    if cached_access.is_some_and(|access| {
-        access.has_destination_gap(policy.approvals.iter().map(|approval| &approval.workspace))
-    }) {
+    if cached_access.is_some_and(|access| access.has_destination_gap(approved)) {
         progress.coverage.gaps.insert(CoverageGap::WorkspaceAccess);
     }
     Ok(progress)
@@ -661,8 +660,8 @@ pub(crate) async fn cloud_folder_sync_status(
                     })
                     .map(|upload| upload.capture_id.clone())
                     .collect();
-                let policy = PolicyStore::load(tx, owner)?;
-                let progress = progress_with_access(tx, owner, &policy, editor_access.as_ref())?;
+                let approved = PolicyStore::approved_workspaces(tx, owner)?;
+                let progress = progress_with_access(tx, owner, &approved, editor_access.as_ref())?;
                 let transfers = Queue::upload_progress_in(tx, &service, &owner.account_id)?;
                 let uploading = uploading_session_count(tx, owner, active)?;
                 let worker_ready = host.ready.load(Ordering::Acquire);
@@ -688,7 +687,7 @@ pub(crate) async fn cloud_folder_sync_status(
                 Ok::<_, anyhow::Error>(UploadStatus {
                     sequence,
                     saved_revision: revision,
-                    has_approvals: !policy.approvals.is_empty(),
+                    has_approvals: !approved.is_empty(),
                     paused,
                     worker_ready,
                     device_access: account.availability != Availability::DeviceAccess,
@@ -771,10 +770,12 @@ pub(crate) async fn cloud_folder_sync_now(
         return Err("Cloud sync is unavailable.".into());
     }
     let handle = app.clone();
-    let id = host
+    let pending = std::sync::Arc::new(std::sync::OnceLock::new());
+    let requested = pending.clone();
+    let accepted = host
         .queue()
         .await?
-        .read(move |tx| {
+        .write(move |tx| {
             let controller = handle.state::<super::Controller>();
             anyhow::ensure!(
                 controller.account_generation.load(Ordering::Acquire) == account.generation
@@ -782,7 +783,7 @@ pub(crate) async fn cloud_folder_sync_now(
             anyhow::ensure!(
                 saved_revision(tx, &account.owner)? == revision
                     && !Queue::paused_in(tx, &account.owner)?
-                    && !PolicyStore::load(tx, &account.owner)?.approvals.is_empty()
+                    && PolicyStore::has_approvals(tx, &account.owner)?
             );
             let service = Service {
                 issuer: account.owner.issuer.clone(),
@@ -799,14 +800,24 @@ pub(crate) async fn cloud_folder_sync_now(
             }
             // A dispatch can hold account admission during a busy check.
             // Acquire it only to admit a new request, then check the account again.
-            let _admission = controller.account_admission.try_lock()?;
+            let admission = controller.account_admission.clone().try_lock_owned()?;
             anyhow::ensure!(
                 controller.account_generation.load(Ordering::Acquire) == account.generation
             );
-            Ok::<_, anyhow::Error>(worker.request(scope, false))
+            Queue::retry_held_requests_in(tx, &account.owner)?;
+            let id = worker.request(scope.clone(), false);
+            if let Some(id) = id {
+                requested.get_or_init(|| (scope, id));
+            }
+            Ok::<_, anyhow::Error>(id.map(|id| (id, admission)))
         })
         .await
-        .map_err(|_| "Could not start a sync check. Try again.")?;
+        .map_err(|_| {
+            // A failed SQLite commit must not leave a manual check pending.
+            fail_pending(host, &app, pending.get().cloned());
+            "Could not start a sync check. Try again."
+        })?;
+    let id = accepted.map(|(id, _admission)| id);
     if id.is_some() {
         host.wake.notify_one();
         notify(&app);

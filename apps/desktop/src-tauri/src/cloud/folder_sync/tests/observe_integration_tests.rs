@@ -73,6 +73,141 @@ fn resolve_routes(policy: &PolicySnapshot, routes: Vec<RouteEvidence>) -> Vec<Wo
 }
 
 #[tokio::test]
+async fn discovery_rechecks_an_opencode_receipt_when_only_the_parent_changes() {
+    use crate::cloud::folder_sync::sources::ProviderScan;
+    use crate::store::cloud_capture::{RootScope, SourceKind};
+    use antiburn_cloud_sync::policy::{Coverage, SaveAuthority};
+    use antiburn_cloud_sync::queue::{LookupAcceptance, SourcePage};
+    const SESSION: &str = "synthetic-opencode-session";
+    const READ_AT: i64 = 1_767_225_609_000;
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::cloud::file_sources::provider_test_path(temp.path());
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+    let database = root.join("opencode.db");
+    let sql = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../fixtures/cloud/six-routes/opencode/opencode.sql"
+    ));
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute_batch(&sql.replace(
+        "__SYNTHETIC_PROJECT__",
+        &project.to_str().unwrap().replace('\'', "''"),
+    ))
+    .unwrap();
+    let scan = ProviderScan::new(RootScope {
+        path: database.to_str().unwrap().into(),
+        source_kind: SourceKind::OpenCodeSqliteV2,
+        source_scope_id: SOURCE_SCOPE.into(),
+    })
+    .unwrap();
+    let queue = Queue::open(root.join("sync.sqlite")).await.unwrap();
+    let destination = workspace("personal");
+    let owner = &destination.owner;
+    let mut saved = SavedEditor::default();
+    let mut draft = PolicySnapshot::default();
+    save_choice(
+        &mut saved,
+        &mut draft,
+        &project,
+        "project",
+        approved(destination.clone()),
+    )
+    .await;
+    let policy = queue
+        .save_policy(
+            owner,
+            0,
+            draft.choices,
+            SaveAuthority {
+                workspaces: [destination.clone()].into(),
+                folder_scopes: [("project".into(), SOURCE_SCOPE.into())].into(),
+                ..Default::default()
+            },
+            READ_AT,
+        )
+        .await
+        .unwrap();
+    let mut original = None;
+    let mut linked = None;
+    for sequence in 0..3 {
+        let parent = (sequence > 0).then_some("synthetic-opencode-parent");
+        db.execute(
+            "UPDATE session_v2 SET parent_id = ?1, fork_session_id = NULL WHERE id = ?2",
+            (parent, SESSION),
+        )
+        .unwrap();
+        let limits = Limits::default();
+        let mut page = scan
+            .read_opencode_page(&[SESSION.into()], None, &limits, &|| true, &|_, _| false)
+            .unwrap();
+        let source = page.sources.pop().unwrap();
+        let fence = queue
+            .begin_observation(owner, source.source_id())
+            .await
+            .unwrap()
+            .unwrap();
+        let read = read_source(source, &limits, &|| true).unwrap();
+        let mut pending = prepare(
+            (read, READ_AT + sequence, None),
+            &saved,
+            &policy,
+            fence,
+            &queue,
+        )
+        .await
+        .unwrap();
+        let observation = &mut pending.observation;
+        let digest = observation.lookup_digest().unwrap();
+        let facts = (
+            observation.source_id.clone(),
+            observation.evidence.activity.clone(),
+        );
+        if sequence == 0 {
+            original = Some((facts, digest.clone()));
+            queue
+                .restore_acceptances(
+                    policy.revision,
+                    vec![LookupAcceptance {
+                        workspace: destination.clone(),
+                        source_id: observation.source_id.clone(),
+                        activity_sha256: digest,
+                        capture_id: "prior".into(),
+                        source_fingerprint: "a".repeat(64),
+                    }],
+                )
+                .await
+                .unwrap();
+            assert!(queue.apply_lookup(&policy, observation).await.unwrap());
+        } else {
+            let (prior, old_digest) = original.as_ref().unwrap();
+            assert_eq!(&facts, prior);
+            assert_ne!(&digest, old_digest);
+            assert_eq!(&digest, linked.get_or_insert(digest.clone()));
+            assert!(!observation.verified_no_work);
+            assert!(!queue.apply_lookup(&policy, observation).await.unwrap());
+        }
+        let observation = measure(pending, limits, &BlockingWork::default()).await;
+        let result = queue
+            .submit_source_page(SourcePage {
+                owner: owner.clone(),
+                revision: policy.revision,
+                root: SOURCE_SCOPE.into(),
+                expected_sequence: sequence,
+                next_cursor: None,
+                coverage: Coverage {
+                    discovering: false,
+                    gaps: Default::default(),
+                },
+                observations: vec![observation],
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.new_deliveries, usize::from(sequence == 1));
+    }
+}
+
+#[tokio::test]
 async fn nested_cwd_routes_to_the_nearest_reviewed_folder_without_crossing_a_checkout() {
     let temp = tempfile::tempdir().unwrap();
     let root = crate::cloud::file_sources::provider_test_path(temp.path());

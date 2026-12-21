@@ -54,6 +54,43 @@ pub(super) struct Inventory {
     ignored: Arc<HashSet<String>>,
 }
 
+impl Inventory {
+    /// A duplicate scope does not consume another slot. Stop at the first
+    /// omitted store and keep the gap visible until the next inventory.
+    fn admit_root(&mut self, owner: &PolicyOwner, root: RootScope) -> bool {
+        if self.roots.len() == MAX_ROOTS && !self.roots.contains_key(&root.source_scope_id) {
+            self.coverage.gaps.insert(CoverageGap::IncompleteEvidence);
+            return false;
+        }
+        if root.source_kind == SourceKind::CodexJsonl
+            && let Ok((scope, identities)) =
+                scope_with_identities(owner, root.source_kind, Path::new(&root.path))
+            && scope == root.source_scope_id
+            && let Some(&sessions) = identities.first()
+            && let Ok(home) = CodexTitleHome::admit(Path::new(&root.path), sessions)
+        {
+            #[cfg(target_os = "macos")]
+            let home = saved_title_home(home, sessions.0, super::legacy_spool_device());
+            self.codex_title_homes.insert(scope, home);
+        }
+        self.roots.insert(root.source_scope_id.clone(), root);
+        true
+    }
+
+    /// A store that disappeared after a successful pass needs a new scan
+    /// when it returns. Keep the other completed stores out of the retry.
+    fn pending_scopes<'a>(
+        &self,
+        approved: impl Iterator<Item = &'a str>,
+        complete: &mut BTreeSet<String>,
+    ) -> BTreeSet<&'a str> {
+        complete.retain(|scope| self.roots.contains_key(scope));
+        approved
+            .filter(|scope| !complete.contains(*scope))
+            .collect()
+    }
+}
+
 /// Commit interrupted routing before opening new provider pages. A missing
 /// provider can still have a saved page that needs no more source reads.
 pub(super) async fn resume_staged_pages(
@@ -109,15 +146,19 @@ pub(super) async fn inventory(
             let mut discovery = RootDiscovery::new(&home);
             let current =
                 || current_account(&app, generation) && tokio::time::Instant::now() < deadline;
-            let mut roots = BTreeMap::new();
-            let mut codex_title_homes = BTreeMap::new();
-            let mut coverage = Coverage {
-                discovering: false,
-                gaps: BTreeSet::new(),
+            let mut inventory = Inventory {
+                roots: BTreeMap::new(),
+                codex_title_homes: BTreeMap::new(),
+                coverage: Coverage {
+                    discovering: false,
+                    gaps: BTreeSet::new(),
+                },
+                ignored: Arc::new(policy.ignored_paths),
             };
+            let ignored = Arc::clone(&inventory.ignored);
             let mut scope_for = |root: &SourceSelection| {
                 let path = Path::new(&root.path);
-                if is_ignored(path, &policy.ignored_paths) {
+                if is_ignored(path, &ignored) {
                     return Ok(None);
                 }
                 if !antiburn_local::discovery::source_path_access(path).is_allowed() {
@@ -132,38 +173,15 @@ pub(super) async fn inventory(
                     .next_page(&BTreeSet::new(), &current, &mut scope_for)
                     .map_err(|_| "Could not list the session stores.")?;
                 if page.partial {
-                    coverage.gaps.insert(CoverageGap::SourceAccess);
+                    inventory.coverage.gaps.insert(CoverageGap::SourceAccess);
                 }
                 for root in page.roots {
-                    if roots.len() == MAX_ROOTS && !roots.contains_key(&root.source_scope_id) {
-                        coverage.gaps.insert(CoverageGap::IncompleteEvidence);
-                        return Ok(Inventory {
-                            roots,
-                            codex_title_homes,
-                            coverage,
-                            ignored: Arc::new(policy.ignored_paths),
-                        });
+                    if !inventory.admit_root(&owner, root) {
+                        return Ok(inventory);
                     }
-                    if root.source_kind == SourceKind::CodexJsonl
-                        && let Ok((scope, identities)) =
-                            scope_with_identities(&owner, root.source_kind, Path::new(&root.path))
-                        && scope == root.source_scope_id
-                        && let Some(&sessions) = identities.first()
-                        && let Ok(home) = CodexTitleHome::admit(Path::new(&root.path), sessions)
-                    {
-                        #[cfg(target_os = "macos")]
-                        let home = saved_title_home(home, sessions.0, super::legacy_spool_device());
-                        codex_title_homes.insert(scope, home);
-                    }
-                    roots.insert(root.source_scope_id.clone(), root);
                 }
                 if page.complete {
-                    return Ok(Inventory {
-                        roots,
-                        codex_title_homes,
-                        coverage,
-                        ignored: Arc::new(policy.ignored_paths),
-                    });
+                    return Ok(inventory);
                 }
             }
         }),
@@ -183,12 +201,13 @@ pub(super) async fn scan_roots(
     inventory: &Inventory,
     complete: &mut BTreeSet<String>,
 ) -> Result<Coverage, String> {
-    let scopes: BTreeSet<_> = policy
-        .approvals
-        .iter()
-        .map(|approval| approval.source_scope.as_str())
-        .filter(|scope| !complete.contains(*scope))
-        .collect();
+    let scopes = inventory.pending_scopes(
+        policy
+            .approvals
+            .iter()
+            .map(|approval| approval.source_scope.as_str()),
+        complete,
+    );
     let mut coverage = inventory.coverage.clone();
     let mut pending_trees = VecDeque::new();
     let mut ready = VecDeque::new();
@@ -559,6 +578,19 @@ pub(super) fn matching_store(owner: &PolicyOwner, locator: &SourceLocator) -> Op
     let matches = |path| {
         store_keys(owner, kind, path).is_ok_and(|keys| keys.matches(&locator.source_scope_id))
     };
+    if kind == SourceKind::CursorCliAgentJsonl
+        && locator
+            .location
+            .extension()
+            .is_some_and(|ext| ext == "jsonl")
+    {
+        let directory = locator.location.parent()?;
+        if !directory.ends_with("subagents") {
+            return None;
+        }
+        let root = directory.parent()?.parent()?;
+        return matches(root).then(|| root.to_owned());
+    }
     if kind.is_codex_or_pi() {
         locator
             .location

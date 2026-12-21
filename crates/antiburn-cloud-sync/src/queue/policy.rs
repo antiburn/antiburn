@@ -184,8 +184,8 @@ impl DispatchGuard {
         let mut evidence: SourceEvidence =
             serde_json::from_slice(&evidence).map_err(|_| TransportError::Rejected)?;
         evidence.routes.retain(|route| route.matches_pi(read));
-        let policy =
-            PolicyStore::load(&tx, &owner(delivery)).map_err(|_| TransportError::Offline)?;
+        let policy = PolicyStore::load_for_scope(&tx, &owner(delivery), &evidence.source_scope)
+            .map_err(|_| TransportError::Offline)?;
         if permission(&tx, &policy, delivery, &evidence).map_err(|_| TransportError::Offline)?
             == RetryPermission::Send
         {
@@ -228,10 +228,10 @@ impl DispatchGuard {
             if Queue::paused_in(tx, &owner)? {
                 return Ok(false);
             }
-            let policy = PolicyStore::load(tx, &owner)?;
             match evidence {
                 Some(evidence) => {
-                    let evidence = serde_json::from_slice(&evidence)?;
+                    let evidence: SourceEvidence = serde_json::from_slice(&evidence)?;
+                    let policy = PolicyStore::load_for_scope(tx, &owner, &evidence.source_scope)?;
                     Ok(permission(tx, &policy, delivery, &evidence)? == RetryPermission::Send)
                 }
                 None => Ok(!has_policy(tx, &owner)?),
@@ -379,13 +379,13 @@ impl Queue {
         cwd_current: bool,
         origins_current: &[LiveOriginProof],
     ) -> Result<Option<i64>> {
-        let policy = PolicyStore::load(tx, &owner(delivery))?;
         let evidence: Vec<u8> = tx.query_row(
             "SELECT evidence FROM sync_delivery_policy WHERE capture_id = ?1",
             [&delivery.identity.capture_id],
             |row| row.get(0),
         )?;
         let mut evidence: SourceEvidence = serde_json::from_slice(&evidence)?;
+        let policy = PolicyStore::load_for_scope(tx, &owner(delivery), &evidence.source_scope)?;
         evidence.routes.retain(|route| match route {
             RouteEvidence::OwnedCwd(_) => cwd_current,
             RouteEvidence::LiveCheckoutOrigin { proof, .. } => origins_current.contains(proof),

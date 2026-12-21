@@ -139,6 +139,10 @@ pub enum RetryWait {
     Delivery(Duration),
     /// Defer requests to the same service, account, and destination.
     Destination(Duration),
+    /// The service refused the status request. The capture can still be accepted.
+    StatusRejected,
+    /// The service refused cancellation or could not resolve a cancellation conflict.
+    CancellationRejected,
 }
 
 /// Worker startup or durable state failure. Per-delivery failures keep the
@@ -481,6 +485,19 @@ impl<T: TransportFactory> Runtime<T> {
                 None
             }
             Some(RetryWait::Delivery(delay)) => Some(delay),
+            Some(reason @ (RetryWait::StatusRejected | RetryWait::CancellationRejected)) => {
+                self.queue
+                    .hold_request(
+                        &id,
+                        matches!(reason, RetryWait::CancellationRejected),
+                        owner.clone(),
+                    )
+                    .await?;
+                if matches!(outcome, Outcome::Retry(_)) {
+                    return Ok(());
+                }
+                None
+            }
             None => None,
         };
         match outcome {
@@ -798,9 +815,15 @@ impl<T: TransportFactory> Worker<T> {
         };
         if check_activity {
             guard.check(delivery)?;
+            let mut relationship_matches = false;
             self.queue.verify_activity(delivery, &self.owner, || {
-                candidate.activity_evidence(&limits)
+                let (activity, relationship) = candidate.activity_with_relationship(&limits)?;
+                relationship_matches = delivery.matches_relationship(&relationship);
+                Ok(activity)
             })?;
+            if !relationship_matches {
+                return Err(CaptureError::SourceChanged);
+            }
         }
         if candidate.capture_version(&limits)? != delivery.source_version {
             return Err(CaptureError::SourceChanged);
@@ -949,7 +972,7 @@ impl<T: TransportFactory> Worker<T> {
                 }
                 entry = claim.replay_reservation(&mut transport)?;
             }
-            if entry.upload_plan.is_some() {
+            if entry.upload_plan.is_some() && !work.status_rejected {
                 match claim.reconcile_only(&mut transport) {
                     Ok(status) if status.state == CaptureState::Accepted => {
                         return Ok(saved_outcome(status, false));
@@ -960,7 +983,8 @@ impl<T: TransportFactory> Worker<T> {
                     Err(CaptureError::Transport(TransportError::Conflict)) => {}
                     Err(error) => return Err(error),
                 }
-            } else if entry.manifest.is_some()
+            } else if entry.upload_plan.is_none()
+                && entry.manifest.is_some()
                 && !self
                     .queue
                     .manifest_never_dispatched(delivery, &self.owner)
@@ -970,10 +994,28 @@ impl<T: TransportFactory> Worker<T> {
                 // can create a plan, so a revoked job cannot use it as readback.
                 return Err(CaptureError::InterruptedCapture);
             }
-            transport.cancel_saved_with_spool_check(&entry, &|| claim.check_owner())?;
+            let cancellation =
+                transport.cancel_saved_with_spool_check(&entry, &|| claim.check_owner());
+            if work.status_rejected
+                && matches!(
+                    cancellation,
+                    Err(CaptureError::Transport(TransportError::Conflict))
+                )
+            {
+                // Acceptance may have won the race. This conflict is new evidence
+                // for one receipt check under the original plan.
+                let status = claim.reconcile_only(&mut transport)?;
+                if status.state == CaptureState::Accepted {
+                    return Ok(saved_outcome(status, false));
+                }
+            }
+            cancellation?;
             Ok(Outcome::ConfirmCancelled)
         })();
         *wait = self.transport.retry_wait(&transport);
+        if work.status_rejected && matches!(wait, Some(RetryWait::StatusRejected)) {
+            *wait = Some(RetryWait::CancellationRejected);
+        }
         result
     }
 

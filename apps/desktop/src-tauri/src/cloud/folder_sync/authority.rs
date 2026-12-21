@@ -405,9 +405,6 @@ fn approved_checkout<'a>(
         .filter(|proof| proof.checkout_root && route_path_is_under(cwd, &proof.path))
         .max_by_key(|proof| proof.path.components().count())
         .ok_or(Absent)?;
-    if !upload_allowed(app, delivery).map_err(|_| Retry)? {
-        return Err(Retry);
-    }
     let source = current_source(app, delivery)
         .map_err(|_| Retry)?
         .ok_or(Retry)?;
@@ -421,23 +418,35 @@ fn approved_checkout<'a>(
     if read_repository_policy_generation(&tx).map_err(|_| Retry)? != source.local_generation {
         return Err(Retry);
     }
-    let saved = super::read_saved(&tx, &owner).map_err(|_| Retry)?;
-    let policy = PolicyStore::load(&tx, &owner).map_err(|_| Retry)?;
-    let approved = policy.approvals.iter().any(|approval| {
-        let ApprovalRule::OwnedCwd(folder_id) = &approval.rule else {
-            return false;
-        };
-        delivery.approval_ids.contains(&approval.id)
-            && approval.workspace.owner == owner
-            && approval.workspace.id == delivery.identity.destination_id
-            && approval.workspace.membership_generation == delivery.membership_generation
-            && approval.source_scope == delivery.locator.source_scope_id
-            && super::selection::choice_at(&saved, &policy, &root.path)
-                .is_ok_and(|choice| choice.is_some_and(|choice| &choice.id == folder_id))
-    });
-    approved
+    let (rules, root_id) =
+        selected_rules_in(&tx, &owner, delivery, Some(&root.path)).map_err(|_| Retry)?;
+    if rules.is_empty() {
+        return Err(Retry);
+    }
+    checkout_approved(&rules, root_id.as_deref())
         .then_some((root.path.as_path(), source))
         .ok_or(Absent)
+}
+
+fn checkout_approved(rules: &[ApprovalRule], root_id: Option<&str>) -> bool {
+    rules.iter().any(
+        |rule| matches!(rule, ApprovalRule::OwnedCwd(folder) if Some(folder.as_str()) == root_id),
+    )
+}
+
+#[test]
+fn only_a_direct_root_grant_permits_checkout_metadata() {
+    use antiburn_cloud_sync::policy::RepositoryId;
+    let origin = ApprovalRule::Origin(RepositoryId("github.com/example/project".into()));
+    let child = ApprovalRule::OwnedCwd("root/src".into());
+    let root = ApprovalRule::OwnedCwd("root".into());
+    assert!(!checkout_approved(
+        std::slice::from_ref(&origin),
+        Some("root")
+    ));
+    assert!(!checkout_approved(&[origin, child], Some("root")));
+    assert!(!checkout_approved(std::slice::from_ref(&root), None));
+    assert!(checkout_approved(&[root], Some("root")));
 }
 
 fn upload_allowed(app: &AppHandle, delivery: &Delivery) -> Result<bool, TransportError> {
@@ -455,32 +464,61 @@ fn selected_rules(
     let transaction = connection
         .transaction()
         .map_err(|_| TransportError::Offline)?;
-    if antiburn_cloud_sync::queue::Queue::paused_in(&transaction, &owner)
-        .map_err(|_| TransportError::Offline)?
-    {
-        return Ok(Vec::new());
+    Ok(selected_rules_in(&transaction, &owner, delivery, None)?.0)
+}
+
+/// Read pause, grants and the optional checkout choice in one snapshot.
+fn selected_rules_in(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &PolicyOwner,
+    delivery: &Delivery,
+    checkout: Option<&Path>,
+) -> Result<(Vec<ApprovalRule>, Option<String>), TransportError> {
+    if Queue::paused_in(tx, owner).map_err(|_| TransportError::Offline)? {
+        return Ok((Vec::new(), None));
     }
-    let policy = PolicyStore::load(&transaction, &owner).map_err(|_| TransportError::Offline)?;
-    let saved = super::read_saved(&transaction, &owner).map_err(|_| TransportError::Offline)?;
+    let saved = super::read_saved(tx, owner).map_err(|_| TransportError::Offline)?;
+    // The oldest approval across all scopes breaks ties for duplicate paths.
+    let duplicate = checkout.is_some_and(|root| {
+        saved
+            .folders
+            .values()
+            .filter(|folder| antiburn_cloud_sync::policy::route_paths_equal(root, &folder.path))
+            .nth(1)
+            .is_some()
+    });
+    let policy = if duplicate {
+        PolicyStore::load(tx, owner)
+    } else {
+        PolicyStore::load_for_scope(tx, owner, &delivery.locator.source_scope_id)
+    }
+    .map_err(|_| TransportError::Offline)?;
     if delivery
         .folder_proofs
         .iter()
         .any(|proof| super::selection::choice_at(&saved, &policy, &proof.path).is_err())
     {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
-    Ok(policy
+    let root_id = checkout.and_then(|path| {
+        super::selection::choice_at(&saved, &policy, path)
+            .ok()
+            .flatten()
+            .map(|choice| choice.id.clone())
+    });
+    let rules = policy
         .approvals
         .into_iter()
         .filter(|approval| {
             delivery.approval_ids.contains(&approval.id)
-                && approval.workspace.owner == owner
+                && &approval.workspace.owner == owner
                 && approval.workspace.id == delivery.identity.destination_id
                 && approval.workspace.membership_generation == delivery.membership_generation
                 && approval.source_scope == delivery.locator.source_scope_id
         })
         .map(|approval| approval.rule)
-        .collect())
+        .collect();
+    Ok((rules, root_id))
 }
 
 struct SourceProofs {
@@ -621,6 +659,15 @@ fn current_source(
     let Some(root) = matching_store(&owner(delivery), &delivery.locator) else {
         return Ok(None);
     };
+    let parents = delivery
+        .locator
+        .pi_parent_paths()
+        .map_err(|_| TransportError::Unauthorized)?;
+    if parents.iter().any(|path| {
+        !path.starts_with(&root) || excluded(path) || !source_path_access(path).is_allowed()
+    }) {
+        return Ok(None);
+    }
     let proofs = SourceProofs {
         local_generation: local.generation,
         ignored_paths: local.ignored_paths,

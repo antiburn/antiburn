@@ -205,11 +205,14 @@ fn launches(rows: &[Value]) -> HashMap<(&str, &str), usize> {
             else {
                 continue;
             };
-            let launch = if direct {
-                runs.insert(run, (id, batch));
-                batch
+            let (launch, parallel) = if direct {
+                let parallel = group["results"]
+                    .as_array()
+                    .is_some_and(|results| results.len() > 1);
+                runs.insert(run, (id, batch, parallel));
+                (batch, parallel)
             } else {
-                let Some(&(start, launch)) = runs.get(run) else {
+                let Some(&(start, launch, parallel)) = runs.get(run) else {
                     continue;
                 };
                 let mut cursor = parent;
@@ -219,13 +222,19 @@ fn launches(rows: &[Value]) -> HashMap<(&str, &str), usize> {
                 if cursor.is_none() {
                     continue;
                 }
-                launch
+                (launch, parallel)
             };
             for result in group["results"].as_array().into_iter().flatten() {
+                // Parallel workers can each use run-0 under a distinct run directory.
+                // The batch ID still binds a wait to its original launch.
+                let worker_run = match result.get("runId") {
+                    None => run,
+                    Some(Value::String(worker)) if worker == run || parallel => worker.as_str(),
+                    _ => continue,
+                };
                 if let Some(file) = result["sessionFile"].as_str()
-                    && result.get("runId").is_none_or(|value| value == run)
                     && let Some((dir, fork)) = layout(Path::new(file))
-                    && dir == run
+                    && dir == worker_run
                     && result
                         .get("context")
                         .is_none_or(|context| context == if fork { "fork" } else { "fresh" })
@@ -240,7 +249,7 @@ fn launches(rows: &[Value]) -> HashMap<(&str, &str), usize> {
                                 .is_some_and(|n| Some(n) == index.as_u64())
                         }))
                 {
-                    launches.insert((run, file), launch);
+                    launches.insert((worker_run, file), launch);
                 }
             }
         }

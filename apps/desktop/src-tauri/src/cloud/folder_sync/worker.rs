@@ -46,14 +46,17 @@ async fn wait_for_discovery(host: &Host, idle: Option<&IdleDiscovery>) -> bool {
     let next = Instant::now() + TURN_DELAY;
     let deadline = idle.map_or(next, |last| next.min(last.finished_at + last.delay));
     tokio::select! {
+        // A change and the first retry can become ready on the same tick.
+        // Include active edits in that pass before starting a retry alone.
+        biased;
         _ = host.wake.notified() => true,
-        _ = host.access_changed.notified() => false,
         _ = async {
             if let Some(last) = idle {
                 tokio::time::sleep_until(last.finished_at + TURN_DELAY).await;
             }
             host.sources_changed.notified().await;
         }, if idle.is_some() => true,
+        _ = host.access_changed.notified() => false,
         _ = tokio::time::sleep_until(deadline) => false,
     }
 }
@@ -385,12 +388,34 @@ async fn scan_approved(
     if !staged_complete {
         coverage.gaps.insert(CoverageGap::StorageUnavailable);
     }
-    let enumerated = !coverage.discovering && coverage.gaps.is_empty();
+    let enumerated = enumeration_finished(
+        &coverage,
+        policy
+            .approvals
+            .iter()
+            .map(|approval| approval.source_scope.as_str()),
+        complete,
+    );
     queue
         .set_inventory_coverage(&account.owner, policy.revision, coverage)
         .await
         .map_err(|_| "Could not save Cloud discovery status.")?;
     Ok(enumerated)
+}
+
+/// Retrying the same bounded inventory cannot raise the root limit. Keep the
+/// gap in queue status. An interrupted page still needs a retry even if it
+/// reports the same gap as the limit.
+fn enumeration_finished<'a>(
+    coverage: &Coverage,
+    mut approved: impl Iterator<Item = &'a str>,
+    complete: &BTreeSet<String>,
+) -> bool {
+    !coverage.discovering
+        && (coverage.gaps.is_empty()
+            || (coverage.gaps.len() == 1
+                && coverage.gaps.contains(&CoverageGap::IncompleteEvidence)
+                && approved.all(|scope| complete.contains(scope))))
 }
 
 #[cfg(test)]

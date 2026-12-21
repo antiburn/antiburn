@@ -124,6 +124,38 @@ fn claude_and_opencode_share_the_common_metadata_structure() {
 }
 
 #[test]
+fn child_proof_and_store_scope_change_the_receipt_fingerprint() {
+    let validator = validator();
+    for (agent, format, parent, proof) in [
+        ("pi", "PiJsonl", "pi/parent", "pi-subagents-v1"),
+        (
+            "cursor",
+            "CursorCliAgentJsonl",
+            "cursor/cli/parent",
+            "cursor-subagents-v1",
+        ),
+    ] {
+        let mut value = metadata(agent, format);
+        let fingerprint = |value: &Value| {
+            validator.validate(value).unwrap();
+            let parsed: CaptureMetadata = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), *value);
+            parsed.stable_fingerprint().unwrap()
+        };
+        let unknown = fingerprint(&value);
+        value["relationship"] = json!({
+            "kind": "child",
+            "parent_source_id": format!("first/{parent}"),
+            "proof": proof
+        });
+        let proved = fingerprint(&value);
+        assert_ne!(unknown, proved);
+        value["relationship"]["parent_source_id"] = json!(format!("second/{parent}"));
+        assert_ne!(proved, fingerprint(&value));
+    }
+}
+
+#[test]
 fn any_json_data_and_unknown_section_envelope_fields_roundtrip() {
     let validator = validator();
     for data in [

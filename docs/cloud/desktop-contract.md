@@ -629,6 +629,14 @@ that originally qualified that delivery. Temporary access loss holds the
 delivery. New approval cannot revive a revoked capture. A revoked capture can
 reconcile the old request with the service; it cannot send new content.
 
+If the service explicitly refuses a status or cancellation request with
+`invalid_capture` and `retryable: false`, Desktop keeps the saved upload and
+stops repeating that request across restarts. The refusal does not prove
+whether Cloud accepted the upload. Use **Sync now** to retry after correcting
+the problem. Desktop still checks the original account, destination and
+current permission. A pending cancellation keeps the saved bytes until a
+confirmed cancellation or a verified acceptance.
+
 If a reinstall removes the saved upload data, sign in and approve the folders
 again. When Cloud supports [capture lookup](capture.md#check-acceptance-after-reinstall),
 Desktop checks approved sessions in batches before export. It checks a page

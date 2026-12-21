@@ -7,6 +7,259 @@ use tokio::sync::oneshot;
 #[path = "upload_benchmark_integration_tests.rs"]
 mod upload_benchmark;
 
+async fn wait_for_status_hold(queue: &Queue, server: &Loopback, id: &'static str) {
+    until_checked(server, async || {
+        live_delivery_status(queue, id)
+            .await
+            .is_some_and(|status| status.request_held)
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "Measures loopback HTTP latency with large synthetic captures"]
+async fn capture_route_counts_at_fixed_round_trip_times() {
+    use antiburn_cloud_capture::CHUNK_BYTES;
+    for delay in [20, 100, 200] {
+        for uploads in [1, 2, 16, 32] {
+            let server = Loopback::start().await;
+            let id = "timing";
+            let (tree, mut delivery) = test_pi(&server.service, id, 1).await;
+            if uploads > 2 {
+                let file = tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&delivery.locator.location)
+                    .await
+                    .unwrap();
+                file.set_len((uploads as u64 - 2) * CHUNK_BYTES + 1024)
+                    .await
+                    .unwrap();
+                drop(file);
+                delivery = tree.delivery(&server.service, id, 1, delivery.locator);
+            }
+            {
+                let mut state = server.state.lock().unwrap();
+                state.round_trip = Duration::from_millis(delay);
+                state.limit = Some(512 * 1024 * 1024);
+                if uploads == 1 {
+                    state.reuse.keys.insert(chunk("capture-metadata", 0));
+                }
+            }
+            let queue = Queue::open(tree.db_path()).await.unwrap();
+            queue.enqueue(vec![delivery.clone()]).await.unwrap();
+            let runtime = tree
+                .open(queue.clone(), &server.service, providers(), true)
+                .await;
+            let started = tokio::time::Instant::now();
+            let (stop, worker) = start(runtime);
+            tokio::time::timeout(Duration::from_secs(180), await_receipt(&queue, &delivery))
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+            stop.send(true).unwrap();
+            worker.await.unwrap().unwrap();
+            server.check();
+            let state = server.state.lock().unwrap();
+            let counts = [
+                state.capabilities,
+                state.reserves.len(),
+                state.manifests,
+                state.part_grants,
+                state.put_order.len(),
+                state.finalizations.len(),
+                state.status_reads.len(),
+            ];
+            eprintln!(
+                "delay_ms={delay} uploads={uploads} elapsed_ms={} [capabilities,reserve,manifest,grant,put,finalize,status]={counts:?}",
+                elapsed.as_millis()
+            );
+            assert_eq!(counts, [1, 1, 1, uploads, uploads, 1, 2 * uploads + 1]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn refused_status_keeps_the_same_capture_while_another_destination_finishes() {
+    let server = Loopback::start().await;
+    let id = "held-team";
+    let (tree, delivery) = test_pi(&server.service, id, 2).await;
+    server.state.lock().unwrap().reject_status.insert(id.into());
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    wait_for_status_hold(&queue, &server, id).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let healthy = tree.delivery(&server.service, "healthy", 1, delivery.locator.clone());
+    queue.enqueue(vec![healthy]).await.unwrap();
+    queue
+        .write::<_, QueueError>(|tx| {
+            tx.execute("UPDATE sync_deliveries SET ready_at_ms = 0", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || released(&queue, "healthy").await).await;
+    assert!(
+        tokio::fs::try_exists(
+            tree.spool()
+                .join(id)
+                .join("chunk-capture-metadata-00000.gz")
+        )
+        .await
+        .unwrap()
+    );
+    {
+        let mut state = server.state.lock().unwrap();
+        assert_eq!(state.status_reads.iter().filter(|s| *s == id).count(), 1);
+        assert_eq!(
+            state
+                .status_reads
+                .iter()
+                .filter(|s| *s == "healthy")
+                .count(),
+            5
+        );
+        assert!(state.cancellations.is_empty());
+        state.reject_status.clear();
+    }
+    let mut wrong = delivery.identity.clone();
+    wrong.destination_id = "synthetic-personal".into();
+    assert_eq!(
+        queue.retry_held_request(wrong).await,
+        Err(QueueError::InvalidState)
+    );
+    assert!(
+        queue
+            .retry_held_request(delivery.identity.clone())
+            .await
+            .unwrap()
+    );
+    until_checked(&server, async || released(&queue, id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(
+        live_delivery_status(&queue, id)
+            .await
+            .unwrap()
+            .receipt
+            .unwrap()
+            .status
+            .identity,
+        delivery.identity
+    );
+    assert_eq!(server.state.lock().unwrap().reserves.len(), 2);
+}
+
+#[tokio::test]
+async fn revoked_status_refusal_keeps_bytes_across_pending_and_lost_cancellation_replies() {
+    let server = Loopback::start().await;
+    let id = "finalize";
+    let (tree, delivery) = test_pi(&server.service, id, 1).await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.hold_integrity = true;
+        state.pending_first_cancel = true;
+        state.lose_first_cancel = true;
+    }
+    queue.enqueue(vec![delivery]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || {
+        !server.state.lock().unwrap().finalizations.is_empty()
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    let probes = server.state.lock().unwrap().status_reads.len();
+    server.state.lock().unwrap().reject_after_finalize = true;
+    revoke_test_delivery(&queue, id).await;
+    for count in 1..=3 {
+        advance_retry(&queue, false).await;
+        let (stop, worker) = start(
+            tree.open(queue.clone(), &server.service, Providers::new(), true)
+                .await,
+        );
+        if count < 3 {
+            until_checked(&server, async || {
+                server.state.lock().unwrap().cancellations.len() == count
+            })
+            .await;
+        } else {
+            until_checked(&server, async || released(&queue, id).await).await;
+        }
+        stop.send(true).unwrap();
+        worker.await.unwrap().unwrap();
+        assert_eq!(
+            tokio::fs::try_exists(tree.spool().join(id).join("record.json"))
+                .await
+                .unwrap(),
+            count < 3
+        );
+        assert_eq!(server.state.lock().unwrap().status_reads.len(), probes + 1);
+    }
+    assert_eq!(
+        live_delivery_status(&queue, id).await.unwrap().state,
+        DeliveryState::Cancelled
+    );
+    assert_eq!(
+        server.state.lock().unwrap().confirmed_cancellations,
+        [id, id]
+    );
+}
+
+#[tokio::test]
+async fn acceptance_after_refused_status_wins_a_cancellation_conflict() {
+    let server = Loopback::start().await;
+    let id = "accepted";
+    let (tree, delivery) = test_pi(&server.service, id, 1).await;
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    {
+        let mut state = server.state.lock().unwrap();
+        state.malformed_first_status = true;
+        state.reject_after_finalize = true;
+        state.hold_integrity = true;
+    }
+    queue.enqueue(vec![delivery.clone()]).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    wait_for_status_hold(&queue, &server, id).await;
+    server.accept_integrity(id);
+    server.state.lock().unwrap().reject_after_finalize = false;
+    revoke_test_delivery(&queue, id).await;
+    until_checked(&server, async || released(&queue, id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert_eq!(
+        live_delivery_status(&queue, id)
+            .await
+            .unwrap()
+            .receipt
+            .unwrap()
+            .status
+            .identity,
+        delivery.identity
+    );
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.cancellations, [id]);
+    assert!(state.confirmed_cancellations.is_empty());
+    assert_eq!(state.reserves.len(), 1);
+}
+
 fn large_pi(tree: &Tree, server: &Loopback, id: &str, order: i64) -> Delivery {
     padded_pi(tree, server, id, order, 1)
 }

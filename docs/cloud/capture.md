@@ -238,8 +238,8 @@ historical directory identity.
 Discovery accepts one explicitly authorized source: a Claude `projects/<project>`
 directory, a Codex rollout file, a Pi session file, an OpenCode database, or a
 [supported Cursor source](cursor.md).
-It never finds a home directory. Tests read only public synthetic fixtures and
-files they create in temporary directories. The host owns current source access
+It never finds a home directory. Automated tests read only public synthetic
+fixtures and files they create in temporary directories. The host owns current source access
 policy, selected sources, consent, and scheduling.
 
 The host assigns one stable `source_scope_id` per account and device-local source
@@ -415,8 +415,12 @@ Desktop host finds candidate rollouts and checks current source access.
 [`reopen_pi`](pi.md) admits one explicitly authorized Pi JSONL file. The exact
 filename suffix and bounded first `session` header must match the expected
 native session ID. The library exports the whole file, including recorded
-branches and tool results, without assigning worker IDs or following parent
-references.
+branches and tool results. `Candidate::reopen_pi_child` verifies a separate
+worker transcript against an independently discovered parent. The locator
+stores the child file and the verified parent IDs in order, starting with the
+immediate parent. The host must authorize each file before reopening the chain.
+The reader derives filenames from the layout and never opens a path from a
+header or tool result.
 
 ### Cursor sources
 
@@ -424,6 +428,8 @@ The [Cursor source contract](cursor.md) defines the IDE composer and CLI transcr
 ownership rules. Both require current project admission. Capture rechecks the
 recorded folder after reservation. The library exports exact CLI transcript
 bytes or selected IDE rows, not database copies or normalized local sessions.
+Cursor CLI child locators keep the exact file under `subagents/`. Ordinary
+CLI locators keep the provider root. Both require independent chat metadata.
 
 ### OpenCode SQLite
 
@@ -642,10 +648,10 @@ repository association do not establish lineage. A parent edge does not imply
 that the parent was captured.
 
 OpenCode takes `parent_session_id` and `fork_session_id` from the same snapshot as
-its native rows. A valid fork takes precedence when both edges exist; both raw
-columns remain in source. Parent keys stay in the selected database namespace and
-host scope. Missing columns, absent edges, and self-references do not prove a
-relationship. A relationship never reads parent content or grants access to it.
+its native rows. Capture rejects self-references and rows that name both a
+parent and a fork. Parent keys stay in the selected database namespace and
+host scope. Missing columns and absent edges do not prove a relationship.
+A relationship grants no access to the parent.
 
 ## Typed optional metadata sections
 
