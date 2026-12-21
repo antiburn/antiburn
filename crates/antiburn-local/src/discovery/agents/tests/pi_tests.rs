@@ -228,6 +228,10 @@ async fn parallel_workers_use_their_own_run_and_exact_saved_path() {
         [first.clone(), second.clone()]
     );
 
+    rows[2]["message"]["isError"] = json!(true);
+    write_rows(&parent, &rows);
+    assert!(PiExplorer.list_subagents(&parent).await.is_empty());
+    rows[2]["message"]["isError"] = json!(false);
     let mut waited = rows.to_vec();
     let results = waited[2]["message"]["details"]["results"].take();
     waited[2]["message"]["details"] =
@@ -241,6 +245,12 @@ async fn parallel_workers_use_their_own_run_and_exact_saved_path() {
         PiExplorer.list_subagents(&parent).await,
         [first.clone(), second]
     );
+    for index in [2, 4] {
+        waited[index]["message"]["isError"] = json!(true);
+        write_rows(&parent, &waited);
+        assert!(PiExplorer.list_subagents(&parent).await.is_empty());
+        waited[index]["message"]["isError"] = json!(false);
+    }
     waited[4]["message"]["details"]["completions"][0]["runId"] = json!("wrong-batch");
     write_rows(&parent, &waited);
     assert!(PiExplorer.list_subagents(&parent).await.is_empty());

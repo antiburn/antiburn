@@ -161,6 +161,15 @@ fn fresh_and_delegated_forks_have_only_owned_activity() {
 }
 
 #[test]
+fn failed_launch_cannot_prove_a_saved_child() {
+    let mut pair = Pair::new(false);
+    pair.launch[4]["message"]["isError"] = json!(true);
+    assert!(matches!(pair.open(), Err(Error::InvalidSource)));
+    pair.launch[4]["message"]["isError"] = json!(false);
+    pair.open().unwrap();
+}
+
+#[test]
 fn background_wait_needs_an_owned_launch_and_the_exact_saved_file() {
     let mut pair = Pair::new(false);
     pair.launch[4]["message"]["details"] = json!({"asyncId":"run","results":[]});
@@ -173,8 +182,27 @@ fn background_wait_needs_an_owned_launch_and_the_exact_saved_file() {
         "wait",
         json!({"completions":[{"runId":"run","results":[{"sessionFile":pair.child}]}]}),
     ));
+    for index in [4, 6] {
+        pair.launch[index]["message"]["isError"] = json!(true);
+        assert!(matches!(pair.open(), Err(Error::InvalidSource)));
+        pair.launch[index]["message"]["isError"] = json!(false);
+    }
     let meta = capture_metadata(&pair.open().unwrap()).unwrap();
     assert_eq!(meta.sections["pi.subagent"].data["result_entry_id"], "done");
+    pair.launch[6]["message"]["isError"] = json!(true);
+    pair.launch.push(call("retry", "done", "subagent_wait"));
+    pair.launch.push(result(
+        "retried",
+        "retry",
+        "subagent_wait",
+        "retry",
+        pair.launch[6]["message"]["details"].clone(),
+    ));
+    let meta = capture_metadata(&pair.open().unwrap()).unwrap();
+    assert_eq!(
+        meta.sections["pi.subagent"].data["result_entry_id"],
+        "retried"
+    );
     pair.launch[4]["message"]["details"]["asyncId"] = json!("other");
     assert!(pair.open().is_err());
 }

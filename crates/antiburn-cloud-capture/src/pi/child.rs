@@ -392,6 +392,8 @@ struct Message<'a> {
     tool_name: Option<String>,
     tool_call_id: Option<String>,
     #[serde(borrow)]
+    is_error: Option<&'a RawValue>,
+    #[serde(borrow)]
     details: Option<&'a RawValue>,
 }
 
@@ -486,6 +488,9 @@ impl Launch {
             };
             if Some(&name) != message.tool_name.as_ref() {
                 return Err(Error::InvalidSource);
+            }
+            if message.is_error.is_some_and(|flag| flag.get() == "true") {
+                return Ok(());
             }
             let Some(raw) = message.details else {
                 return Ok(());

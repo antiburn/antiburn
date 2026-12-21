@@ -57,7 +57,8 @@ Both files need a V3 header and a linear chain of unique entry IDs.
 The child's `parentSession` must match the admitted parent file. An owned
 assistant `subagent` call must have a matching tool result for the run.
 The reader checks `details.results[].sessionFile` or a later matched
-`subagent_wait` result in `details.completions[].results[]`. The saved file
+`subagent_wait` result in `details.completions[].results[]`. The reader
+ignores launch and wait results marked `isError: true`. The saved file
 must match exactly. A wait can omit the index. Parallel results can each
 use index zero. Match the worker's `results[].runId` and `sessionFile`
 when the batch has a different run ID.

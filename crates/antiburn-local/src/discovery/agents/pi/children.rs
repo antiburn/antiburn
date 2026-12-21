@@ -186,6 +186,7 @@ fn launches(rows: &[Value]) -> HashMap<(&str, &str), usize> {
         if !calls.next().is_some_and(|block| block["name"] == name)
             || calls.next().is_some()
             || !consumed.insert((batch, call))
+            || message["isError"] == true
         {
             continue;
         }
