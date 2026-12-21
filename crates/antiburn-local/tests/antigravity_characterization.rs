@@ -502,6 +502,43 @@ fn invalid_fallback_alias_keeps_a_usable_name_on_the_same_step() {
 }
 
 #[test]
+fn scalar_containers_do_not_supply_tool_names() {
+    for step in [
+        r#"{"type":"TOOL","tool":"deploy"}"#,
+        r#"{"type":"TOOL","toolCall":"deploy"}"#,
+        r#"{"type":"TOOL","action":"deploy"}"#,
+    ] {
+        for result in brain_and_cascade(&[step, r#"{"type":"TOOL","name":"read_file"}"#]) {
+            assert_eq!(result.diagnostics.records_unusable, 1);
+            let EvidenceValue::Partial { observed, .. } = result.tools else {
+                panic!("a scalar container cannot name a call: {step}");
+            };
+            assert_eq!(observed.by_name.len(), 1);
+            assert_eq!(observed.by_name["read_file"].calls, 1);
+        }
+    }
+}
+
+#[test]
+fn unnamed_action_leaves_either_call_id_available_for_a_later_result() {
+    let planner = r#"{"type":"PLANNER_RESPONSE","created_at":1000,"model":"test","tool_calls":[{"id":"a","name":"view_file"},{"id":"b","name":"view_file"}]}"#;
+    let unnamed = r#"{"type":"VIEW_FILE","created_at":2000}"#;
+    for id in ["a", "b"] {
+        let explicit = format!(r#"{{"type":"VIEW_FILE","created_at":3000,"tool_call_id":"{id}"}}"#);
+        for result in brain_and_cascade(&[planner, unnamed, &explicit]) {
+            let EvidenceValue::Complete(tools) = result.tools else {
+                panic!("the unnamed result can belong to the call other than {id}");
+            };
+            assert_eq!(tools.by_name["view_file"].calls, 2);
+        }
+        for result in brain_and_cascade(&[planner, unnamed, &explicit, unnamed]) {
+            assert_eq!(result.diagnostics.records_unusable, 1);
+            assert!(matches!(result.tools, EvidenceValue::Partial { .. }));
+        }
+    }
+}
+
+#[test]
 fn unnamed_results_require_an_unconsumed_earlier_call() {
     let planner = r#"{"type":"PLANNER_RESPONSE","created_at":1000,"model":"test","tool_calls":[{"id":"one","name":"view_file"}]}"#;
     let result = r#"{"type":"VIEW_FILE","created_at":2000}"#;

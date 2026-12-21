@@ -519,7 +519,13 @@ struct AntigravityStreamState {
     cascade_partial: bool,
     attribution_incomplete: bool,
     pending_content: Option<Vec<ContentPart>>,
-    pending_calls: Vec<(String, Option<String>)>,
+    pending_calls: Vec<PendingCall>,
+}
+
+struct PendingCall {
+    name: String,
+    id: Option<String>,
+    unnamed_result: Option<String>,
 }
 
 impl AntigravityStreamState {
@@ -545,35 +551,54 @@ impl AntigravityStreamState {
                         self.pending_calls.clear();
                         break;
                     }
-                    self.pending_calls
-                        .push((call.name.clone(), id.map(str::to_owned)));
+                    self.pending_calls.push(PendingCall {
+                        name: call.name.clone(),
+                        id: id.map(str::to_owned),
+                        unnamed_result: None,
+                    });
                 }
             }
             return true;
         }
-        let mut matches = self
+        if let Some(id) = result_id {
+            let mut matches = self
+                .pending_calls
+                .iter()
+                .enumerate()
+                .filter(|(_, call)| call.id.as_deref() == Some(id));
+            let Some((index, _)) = matches.next() else {
+                return false;
+            };
+            if id.trim().is_empty() || matches.next().is_some() {
+                return false;
+            }
+            // A later ID can disambiguate two calls with the same action.
+            let call = self.pending_calls.swap_remove(index);
+            return call
+                .unnamed_result
+                .is_none_or(|action| self.match_action(&action));
+        }
+        self.match_action(kind)
+    }
+
+    fn match_action(&mut self, kind: &str) -> bool {
+        let mut available = self
             .pending_calls
-            .iter()
-            .enumerate()
-            .filter(|(_, (name, id))| {
-                if let Some(result_id) = result_id {
-                    return !result_id.trim().is_empty() && id.as_deref() == Some(result_id);
-                }
-                match kind {
-                    "TOOL" => self.pending_calls.len() == 1,
-                    "VIEW_FILE" if name.eq_ignore_ascii_case("read_file") => true,
-                    "RUN_COMMAND" if name.eq_ignore_ascii_case("shell") => true,
-                    "CODE_ACTION" if name.eq_ignore_ascii_case("write_to_file") => true,
-                    _ => name.eq_ignore_ascii_case(kind),
-                }
-            });
-        let Some((index, _)) = matches.next() else {
+            .iter_mut()
+            .filter(|call| call.unnamed_result.is_none());
+        let Some(call) = available.find(|call| match kind {
+            "TOOL" => true,
+            "VIEW_FILE" if call.name.eq_ignore_ascii_case("read_file") => true,
+            "RUN_COMMAND" if call.name.eq_ignore_ascii_case("shell") => true,
+            "CODE_ACTION" if call.name.eq_ignore_ascii_case("write_to_file") => true,
+            _ => call.name.eq_ignore_ascii_case(kind),
+        }) else {
             return false;
         };
-        if result_id.is_some() && matches.next().is_some() {
+        if kind == "TOOL" && available.next().is_some() {
             return false;
         }
-        self.pending_calls.swap_remove(index);
+        call.unnamed_result = Some(kind.to_owned());
         true
     }
 
@@ -2639,12 +2664,8 @@ impl<'de> Visitor<'de> for NamedContainerVisitor {
         Ok(name)
     }
 
-    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-        Ok(Some(value.to_owned()))
-    }
-
-    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-        Ok(Some(value))
+    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        Ok(None)
     }
 
     fn visit_none<E>(self) -> Result<Self::Value, E> {
