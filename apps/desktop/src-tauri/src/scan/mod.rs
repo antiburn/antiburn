@@ -3597,7 +3597,9 @@ async fn semantic_activity_for_log(
         && log.environment.is_native()
         && let Some(previous) = previous.filter(|state| {
             state.activity_source == "event"
-                || (state.activity_source == "unknown" && state.activity_cursor.is_empty())
+                || (state.activity_source == "unknown"
+                    && (state.activity_cursor.is_empty()
+                        || state.activity_cursor.starts_with(source_read::RETRY_PREFIX)))
         })
     {
         let Ok(recovered) = source_read::recover_family_activity(
@@ -3611,7 +3613,10 @@ async fn semantic_activity_for_log(
         )
         .await
         else {
-            return (None, "unknown".into(), String::new());
+            let retry = source_read::recovery_epoch(previous)
+                .map(|at| format!("{}{at}", source_read::RETRY_PREFIX))
+                .unwrap_or_default();
+            return (None, "unknown".into(), retry);
         };
         latest = latest.max(recovered);
         if latest.is_none()

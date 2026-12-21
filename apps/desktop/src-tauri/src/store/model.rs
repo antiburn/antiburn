@@ -274,8 +274,8 @@ pub struct SessionRecord {
     /// timestamp; see [`Self::activity_source`].
     pub updated_at_epoch: Option<i64>,
     /// For native files, this tracks parent size and worker generations.
-    /// If recovery fails, send an empty cursor, `unknown` activity source,
-    /// and no timestamp to clear the old event until the next scan.
+    /// Failed recovery keeps only a retry marker with the old comparison time.
+    /// Use `unknown` and no timestamp until the next verified event.
     /// If a verified rewrite removes all events, keep its cursor and file
     /// fingerprint with `unknown` activity and no timestamp.
     /// A changed cursor or parent fingerprint lets a verified event replace

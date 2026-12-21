@@ -68,13 +68,13 @@ fn failed_file_recovery_clears_the_old_event_until_a_retry_succeeds() {
     record.source_fingerprint = Some("replacement".into());
     record.activity_source = "unknown".into();
     record.updated_at_epoch = None;
-    record.activity_cursor.clear();
+    record.activity_cursor = "retry-activity:2000".into();
     for _ in 0..2 {
         record = save_and_read(&store, &record);
         assert_eq!(record.source_fingerprint.as_deref(), Some("replacement"));
         assert_eq!(record.activity_source, "unknown");
         assert_eq!(record.updated_at_epoch, None);
-        assert!(record.activity_cursor.is_empty());
+        assert_eq!(record.activity_cursor, "retry-activity:2000");
     }
 
     record.activity_source = "event".into();

@@ -1806,20 +1806,31 @@ async fn oversized_worker_recovery_leaves_activity_unknown_and_retries() {
     let mut previous = record("claude-code", "family", Some(200));
     previous.activity_source = "event".into();
     previous.subagent_count = 1;
+    let append = |time| {
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&workers[0])
+                .unwrap(),
+            "\n{{\"type\":\"assistant\",\"timestamp\":{time}}}"
+        )
+        .unwrap();
+    };
+    append(200);
     let (at, kind, cursor) =
         semantic_activity_for_log(&source, Some(&previous), &workers, None).await;
     assert_eq!(at, None);
     assert_eq!(kind, "unknown");
-    assert!(cursor.is_empty());
+    assert_eq!(cursor, "retry-activity:200");
     previous.activity_source = kind;
     previous.updated_at_epoch = at;
     previous.activity_cursor = cursor;
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(&workers[0])
-        .unwrap()
-        .write_all(b"\n{\"type\":\"assistant\",\"timestamp\":300}\n")
-        .unwrap();
+    let retry = semantic_activity_for_log(&source, Some(&previous), &workers, None).await;
+    assert_eq!(
+        retry,
+        (None, "unknown".into(), previous.activity_cursor.clone())
+    );
+    append(300);
     let (at, kind, cursor) =
         semantic_activity_for_log(&source, Some(&previous), &workers, None).await;
     assert!(at.is_some());

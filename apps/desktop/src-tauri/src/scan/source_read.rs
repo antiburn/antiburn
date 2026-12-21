@@ -152,12 +152,26 @@ pub(super) async fn worker_activity(
 /// This allows recovery past the 16 MiB preview without scanning arbitrary logs.
 const FAMILY_RECOVERY_BYTES: u64 = 32 * 1024 * 1024;
 
+// Keep the comparison time separate from the displayed date. This cursor
+// cannot match a file generation, so an unchanged old tail still needs proof.
+pub(super) const RETRY_PREFIX: &str = "retry-activity:";
+
+pub(super) fn recovery_epoch(previous: &SessionRecord) -> Option<i64> {
+    previous.updated_at_epoch.or_else(|| {
+        previous
+            .activity_cursor
+            .strip_prefix(RETRY_PREFIX)?
+            .parse()
+            .ok()
+    })
+}
+
 /// Check each changed transcript whose own bounded reads did not
 /// reveal a newer event. An unchanged transcript cannot
 /// improve on the previous maximum. Check those files only if the changed
 /// files lost that event and the cursor does not identify its owner.
 /// Include the parent only when the preview did not cover it. On error the
-/// caller must leave the activity unknown and retry without a saved cursor.
+/// caller must leave activity unknown and retry without caching the generation.
 pub(super) async fn recover_family_activity(
     parent: Option<(&PathBuf, Option<i64>)>,
     workers: &[(&PathBuf, Option<i64>)],
@@ -167,7 +181,7 @@ pub(super) async fn recover_family_activity(
     visible: Option<i64>,
     cursor: &str,
 ) -> Result<Option<i64>, ()> {
-    let epoch = previous.updated_at_epoch;
+    let epoch = recovery_epoch(previous);
     let previous_cursor = &previous.activity_cursor;
     if agent != AgentKind::Claude
         && (!matches!(agent, AgentKind::Pi | AgentKind::Codex)

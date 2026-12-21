@@ -541,8 +541,7 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
     let clear_file_activity = record.key.environment_key == "native"
         && record.source_kind == "file"
         && record.activity_source == "unknown"
-        && record.updated_at_epoch.is_none()
-        && (record.activity_cursor.is_empty() || record.source_fingerprint.is_some());
+        && record.updated_at_epoch.is_none();
     // Conflict updates preserve the incarnation. Only new rows advance the counter.
     let incarnation = match previous_state {
         Some((_, _, incarnation)) => incarnation,
