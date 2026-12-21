@@ -65,15 +65,8 @@ type FamilyCursor = (PathBuf, u64, Vec<(PathBuf, String, serde::de::IgnoredAny)>
 
 /// The previous event can belong to a worker whose last useful line moved
 /// outside the tail. Keep it only for the same parent and child roster.
-pub(super) fn keep_child_activity(
-    previous: &SessionRecord,
-    read: &ScanRead,
-    cursor: &str,
-    allow_growth: bool,
-) -> bool {
-    if cursor.is_empty()
-        || !(read.parent_matches(previous) || (allow_growth && read.grew_since(previous)))
-    {
+pub(super) fn keep_child_activity(previous: &SessionRecord, read: &ScanRead, cursor: &str) -> bool {
+    if cursor.is_empty() || !read.parent_matches(previous) {
         return false;
     }
     if cursor == previous.activity_cursor {
@@ -91,17 +84,7 @@ pub(super) fn keep_child_activity(
         && old
             .iter()
             .zip(&new)
-            .all(|((path, before, _), (current, after, _))| {
-                path == current
-                    && (before == after || (allow_growth && generation_grew(before, after)))
-            })
-}
-
-fn generation_grew(before: &str, after: &str) -> bool {
-    matches!(
-        (FingerprintInputs::parse(before), FingerprintInputs::parse(after)),
-        (Some(old), Some(new)) if same_file_grew(&old.stat, &new.stat)
-    )
+            .all(|((path, before, _), (current, after, _))| path == current && before == after)
 }
 
 fn same_file_grew(old: &SourceStat, new: &SourceStat) -> bool {
@@ -142,9 +125,9 @@ pub(super) async fn recover_family_activity(
     let needs_recovery = |at: Option<i64>| match agent {
         AgentKind::Claude => Some(epoch) >= at,
         AgentKind::Pi | AgentKind::Codex => {
-            Some(epoch) > visible
-                && previous.subagent_count > 0
-                && previous_cursor.starts_with("[[")
+            // Growth can include a rewrite. Verify a missing event even
+            // when the current worker still has its original file ID.
+            Some(epoch) > visible && previous.subagent_count > 0
         }
         _ => false,
     };

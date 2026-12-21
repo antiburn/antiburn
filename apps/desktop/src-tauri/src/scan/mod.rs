@@ -3607,8 +3607,8 @@ async fn semantic_activity_for_log(
         .filter(|state| state.activity_source == "event")
         .filter(|state| {
             if state.subagent_count > 0 {
-                return read.map_or(!verify_claude, |read| {
-                    source_read::keep_child_activity(state, read, &cursor, !verify_claude)
+                return read.map_or(!log.environment.is_native(), |read| {
+                    source_read::keep_child_activity(state, read, &cursor)
                 });
             }
             if verify_claude {

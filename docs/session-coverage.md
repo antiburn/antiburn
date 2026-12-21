@@ -1456,7 +1456,7 @@ and Pi can bind matched call and result strings to different known records.
 Codex retains both encoded argument and output string ranges; absent native IDs
 remain absent. Headers, context, comments, skipped lifecycle, and acceptance order
 survive explicit selected storage and contribute to its digest. Parser revision
-69 and resume snapshot revision 29 fence incompatible parser and scope snapshots.
+69 and resume snapshot revision 30 fence incompatible parser and scope snapshots.
 Claude Code, Codex and Pi-family file readers verify the entire consumed prefix
 before resuming. A partial final line requires a fresh read.
 

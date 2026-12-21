@@ -429,7 +429,8 @@ pub const COVERAGE_SCHEMA_REVISION: i64 = 7;
 // Each snapshot now binds the full consumed prefix to a record boundary.
 // Reject snapshots that could omit the unallocated usage flag in binary data.
 // The efficiency reducer keeps separate fast and ultrafast prices and usage.
-pub const RESUME_SNAPSHOT_REVISION: i64 = 29;
+// Keyed turns now store deferred pricing in place of the rate array.
+pub const RESUME_SNAPSHOT_REVISION: i64 = 30;
 
 /// Normalize and analyze a batch of live sessions into one averaged summary.
 ///

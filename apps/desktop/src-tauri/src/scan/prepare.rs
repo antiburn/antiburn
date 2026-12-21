@@ -1140,11 +1140,22 @@ mod tests {
         assert!(changed);
         assert_eq!(record.updated_at_epoch, Some(cutoff));
 
-        // A replacement can move the only recent event outside the window.
         let original = std::fs::read_to_string(&child).unwrap();
         let replacement = child.with_extension("tmp");
         let rewritten = original.replace(EVENT_TIME, old);
         assert_eq!(original.len(), rewritten.len());
+        // The same worker can rewrite its only recent event and grow.
+        let extra =
+            json!({"type":"custom","id":"more","parentId":"padding","timestamp":old,"data":"done"});
+        std::fs::write(&child, format!("{original}{extra}\n")).unwrap();
+        let (grown, _) = accepted(scan(Some(*record.clone())).await);
+        assert_eq!(grown.updated_at_epoch, Some(cutoff));
+        std::fs::write(&child, format!("{rewritten}{extra}\n")).unwrap();
+        assert!(matches!(
+            scan(Some(*record.clone())).await.outcome,
+            PreparationOutcome::OutsideWindow
+        ));
+        // An equal-size replacement must also invalidate the old event.
         std::fs::write(&replacement, rewritten).unwrap();
         std::fs::remove_file(&child).unwrap();
         std::fs::rename(replacement, child).unwrap();
