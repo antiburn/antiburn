@@ -645,6 +645,7 @@ fn scoped_reads_keep_all_choices_and_only_matching_grants() {
             .cloned()
             .collect();
         assert!(!expected.is_empty());
+        assert!(full.approvals_for_scope(scope).eq(&expected));
         assert_eq!(scoped.approvals, expected);
         let source = SourceEvidence {
             source_scope: scope.into(),
@@ -659,6 +660,69 @@ fn scoped_reads_keep_all_choices_and_only_matching_grants() {
     let unknown = PolicyStore::load_for_scope(&tx, &owner, "unapproved-scope").unwrap();
     assert!(unknown.approvals.is_empty());
     assert_eq!(unknown.choices, full.choices);
+}
+
+#[test]
+fn approval_edits_keep_each_scope_together_across_workspaces() {
+    let mut db = database();
+    let team = folder("a", "team", None);
+    let initial = save(&mut db, 0, choices([team.clone()]), START);
+    let mut proposed = choices([team, folder("b", "personal", None)]);
+    for choice in proposed.values_mut() {
+        if let FolderDecision::Approved { source_scopes, .. } = &mut choice.decision {
+            source_scopes.extend(["a".into(), "z".into()]);
+        }
+    }
+    let edited = save(&mut db, initial.revision, proposed, START + DAY);
+    let mut source = read(
+        START,
+        START + DAY,
+        vec![
+            RouteEvidence::OwnedCwd(path(&["a"], None)),
+            RouteEvidence::OwnedCwd(path(&["b"], None)),
+        ],
+    );
+    for scope in ["a", SCOPE, "z"] {
+        source.source_scope = scope.into();
+        let routes = matches(&edited, &source);
+        assert_eq!(routes.len(), 2);
+        let expected = edited.approvals.iter().filter(|a| a.source_scope == scope);
+        assert!(edited.approvals_for_scope(scope).eq(expected));
+    }
+    for scope in ["0", "b", "zz"] {
+        source.source_scope = scope.into();
+        assert!(matches(&edited, &source).is_empty());
+    }
+
+    source.source_scope = SCOPE.into();
+    let team = workspace("team");
+    let saved = &matches(&edited, &source)[&team];
+    let mut remaining = edited.choices.clone();
+    for choice in remaining.values_mut() {
+        if let FolderDecision::Approved { source_scopes, .. } = &mut choice.decision {
+            source_scopes.remove(SCOPE);
+        }
+    }
+    let revoked = save(&mut db, edited.revision, remaining, START + 2 * DAY);
+    assert!(matches(&revoked, &source).is_empty());
+    let restored = save(
+        &mut db,
+        revoked.revision,
+        edited.choices.clone(),
+        START + 3 * DAY,
+    );
+    assert_eq!(
+        retry_permission(&restored, &team, &source, saved, true),
+        RetryPermission::Revoked
+    );
+    assert_eq!(matches(&restored, &source).len(), 2);
+    for scope in ["a", "z"] {
+        assert!(
+            edited
+                .approvals_for_scope(scope)
+                .eq(restored.approvals_for_scope(scope))
+        );
+    }
 }
 
 #[test]

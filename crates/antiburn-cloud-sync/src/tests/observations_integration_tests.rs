@@ -433,7 +433,9 @@ async fn restore_5230_sessions_without_measuring_or_selecting_uploads() {
             page.coverage.discovering = true;
             page.next_cursor = Some(format!("ses_{:06}", start + 7));
         }
-        queue.submit_source_page(page).await.unwrap();
+        let result = queue.submit_source_page(page).await.unwrap();
+        assert_eq!(result.new_deliveries, 0);
+        assert_eq!(result.cursor.sequence, batches);
     }
     assert_eq!((batches, restored), (654, 5230));
     assert_eq!(fixture.delivery_totals().await, (0, 0));

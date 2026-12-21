@@ -16,10 +16,22 @@ pub use scans::{CoverageScan, ObservationFence};
 pub struct PolicySnapshot {
     pub revision: i64,
     pub choices: BTreeMap<String, FolderChoice>,
+    /// Keep grants in source scope order, then ID order within each scope.
+    /// Routing uses this order to find the grants for each source.
     pub approvals: Vec<Approval>,
 }
 
 impl PolicySnapshot {
+    /// Borrow only the matching grants. Keep all choices for folder precedence.
+    pub(crate) fn approvals_for_scope(&self, scope: &str) -> impl Iterator<Item = &Approval> {
+        let start = self
+            .approvals
+            .partition_point(|approval| approval.source_scope.as_str() < scope);
+        self.approvals[start..]
+            .iter()
+            .take_while(move |approval| approval.source_scope == scope)
+    }
+
     /// Return saved choices in host catalog order, then append saved choices
     /// that are absent from the catalog in stable ID order.
     pub fn ordered_choices(&self, catalog_order: &[String]) -> Vec<FolderChoice> {
@@ -270,7 +282,7 @@ impl PolicyStore {
             None => {
                 select = tx.prepare_cached(
                     "SELECT id, workspace, scope, rule, approved_at_ms, folders
-                     FROM cloud_policy_approval WHERE owner = ?1 ORDER BY id",
+                     FROM cloud_policy_approval WHERE owner = ?1 ORDER BY scope, id",
                 )?;
                 select.query([&owner])?
             }

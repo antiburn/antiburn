@@ -258,9 +258,8 @@ impl Queue {
             return Ok(LookupStatus::default());
         };
         let Some(first) = policy
-            .approvals
-            .iter()
-            .find(|grant| grant.source_scope == observation.evidence.source_scope)
+            .approvals_for_scope(&observation.evidence.source_scope)
+            .next()
         else {
             return Ok(LookupStatus::default());
         };

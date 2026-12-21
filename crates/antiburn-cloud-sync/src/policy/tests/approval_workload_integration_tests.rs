@@ -4,7 +4,8 @@ use antiburn_cloud_capture::{Candidate, CaptureSourceKind, Limits, SourceLocator
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-const ROOT: &str = "scope-0";
+// Exercise the last scope so a linear search cannot stop at the first grant.
+const ROOT: &str = "scope-z";
 
 async fn setup(
     folders: usize,
@@ -20,7 +21,8 @@ async fn setup(
             origin.then_some("github.com/example/project"),
         );
         if let FolderDecision::Approved { source_scopes, .. } = &mut choice.decision {
-            *source_scopes = (0..scopes).map(|n| format!("scope-{n}")).collect();
+            *source_scopes = (1..scopes).map(|n| format!("scope-{n}")).collect();
+            source_scopes.insert(ROOT.into());
         }
         choice
     }));
@@ -278,12 +280,24 @@ fn query_plans(tx: &Transaction<'_>) -> Result<()> {
             "SELECT DISTINCT workspace FROM cloud_policy_approval WHERE owner = ?1",
         ),
         (
+            "full",
+            "SELECT id, workspace, scope, rule, approved_at_ms, folders
+             FROM cloud_policy_approval WHERE owner = ?1 ORDER BY scope, id",
+        ),
+        (
             "page, lookup, dispatch",
             "SELECT id, workspace, scope, rule, approved_at_ms, folders FROM cloud_policy_approval WHERE owner = ?1 AND scope = ?2 ORDER BY id",
         ),
         (
             "lookup",
             "SELECT EXISTS(SELECT 1 FROM cloud_policy_approval WHERE owner = ?1 AND workspace = ?2)",
+        ),
+        (
+            "receipt",
+            "SELECT EXISTS (SELECT 1 FROM sync_lookup_receipts
+             WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3 AND destination_id = ?4
+               AND source_id = ?5 AND membership_generation IS ?6 AND activity_sha256 = ?7
+               AND revision = ?8 AND routing_stale = 0)",
         ),
         (
             "dispatch",
@@ -334,6 +348,11 @@ async fn benchmark_approval_reads_and_5230_restored_sessions() {
                     status.record(start);
                 }
                 assert_eq!((revisions.grants, status.grants), (0, 0));
+                assert_eq!(
+                    scoped.grants,
+                    scoped.elapsed.len() * (2 * folders + usize::from(origin))
+                );
+                assert_eq!(full.grants, scoped.grants * scopes);
                 revisions.report("revision");
                 full.report("full");
                 scoped.report("scoped");
@@ -342,15 +361,14 @@ async fn benchmark_approval_reads_and_5230_restored_sessions() {
             })
             .await
             .unwrap();
-        if scopes == 512 {
-            continue;
-        }
         receipt_pages(&queue, &policy).await;
     }
 }
 
 async fn receipt_pages(queue: &Queue, policy: &PolicySnapshot) {
+    let mut routing = Samples::default();
     let mut lookup = Samples::default();
+    let mut verification = Samples::default();
     let mut pages = Samples::default();
     let mut sequence = 0;
     let time = now_ms() - 10;
@@ -361,6 +379,10 @@ async fn receipt_pages(queue: &Queue, policy: &PolicySnapshot) {
             let mut read =
                 observation(queue, index, time, CaptureSourceKind::OpenCodeSqliteV2).await;
             read.source_version.clear();
+            let started = Samples::start();
+            let destinations = resolve(policy, &read.evidence);
+            routing.record(started);
+            assert!(matches!(destinations, Routing::Matched(routes) if routes.len() == 1));
             let started = Samples::start();
             let routes = queue.lookup_needed(policy, &read).await.unwrap();
             let delivery = queue
@@ -384,7 +406,9 @@ async fn receipt_pages(queue: &Queue, policy: &PolicySnapshot) {
             .await
             .unwrap();
         for read in &mut reads {
+            let started = Samples::start();
             assert!(queue.verify_lookup(policy, read).await.unwrap());
+            verification.record(started);
         }
         let input = page(policy.revision, sequence, reads, start + 8 < 5230);
         let started = Samples::start();
@@ -394,7 +418,14 @@ async fn receipt_pages(queue: &Queue, policy: &PolicySnapshot) {
         sequence = result.cursor.sequence;
     }
     assert_eq!((sequence, lookup.elapsed.len()), (654, 5230));
+    assert_eq!(routing.grants, 0);
+    let grants_per_scope = policy.approvals_for_scope(ROOT).count();
+    assert!(lookup.grants <= 2 * grants_per_scope * lookup.elapsed.len());
+    assert!(verification.grants <= grants_per_scope * verification.elapsed.len());
+    assert!(pages.grants <= grants_per_scope * pages.elapsed.len());
+    routing.report("resolve");
     lookup.report("lookup and selection");
+    verification.report("verify restored receipt");
     pages.report("submit page");
     let revision = policy.revision;
     let read = observation(queue, 5230, time, CaptureSourceKind::OpenCodeSqliteV2).await;
