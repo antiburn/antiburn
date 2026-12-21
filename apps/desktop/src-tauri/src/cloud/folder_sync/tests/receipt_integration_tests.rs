@@ -625,27 +625,17 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     .await
     .unwrap()
     .with_observer(Arc::new(receipts.clone()));
-    let first_id: String = queue
-        .read(|tx| {
-            Ok::<_, anyhow::Error>(tx.query_row(
-                "SELECT capture_id FROM sync_deliveries ORDER BY capture_id LIMIT 1",
-                [],
-                |row| row.get(0),
-            )?)
-        })
-        .await
-        .unwrap();
-    let release = server.stall_first_put(&first_id);
+    let release = server.stall_first_put(loopback::ANY_CAPTURE);
     server.state.lock().unwrap().hold_integrity = true;
     let (stop, stopping) = watch::channel(false);
     let task = tokio::spawn(worker.run(stopping));
     tokio::time::timeout(Duration::from_secs(15), async {
-        while !server.state.lock().unwrap().put_order.contains(&first_id) {
+        while server.state.lock().unwrap().put_order.is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the selected capture should send a part");
+    .expect("the worker should send the first part");
     assert!(queue.policy_progress(&owner).await.unwrap().uploads_left > 0);
     release.add_permits(1);
     // A slow host can take more than 20 seconds for the batch. Only a

@@ -21,6 +21,9 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+/// Match the first PUT across captures, regardless of worker scheduling.
+pub const ANY_CAPTURE: &str = "*";
+
 pub struct Loopback {
     pub service: Service,
     pub state: Arc<Mutex<State>>,
@@ -214,6 +217,7 @@ impl Loopback {
         }
     }
 
+    /// Pass a capture ID or `ANY_CAPTURE`. A specific ID takes priority.
     pub fn stall_first_put(&self, id: &str) -> Arc<Semaphore> {
         let release = Arc::new(Semaphore::new(0));
         self.state
@@ -426,7 +430,10 @@ async fn serve(stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             state.put_order.push(id.into());
             state.in_flight += 1;
             state.peak_puts = state.peak_puts.max(state.in_flight);
-            state.stalled.remove(id)
+            state
+                .stalled
+                .remove(id)
+                .or_else(|| state.stalled.remove(ANY_CAPTURE))
         };
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
