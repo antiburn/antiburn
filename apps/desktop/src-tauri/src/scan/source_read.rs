@@ -2,10 +2,52 @@
 
 use super::{
     AgentKind, SessionLog, SessionRecord, SessionSource, scanner, session_log_read,
-    source_activity_cursor, subagent_children_for,
+    subagent_children_for,
 };
 use antiburn_local::discovery::{FingerprintInputs, SourceRead, SourceStat};
 use std::path::PathBuf;
+
+/// Stat the children and read Claude sidecars in one blocking task per parent.
+/// Refresh legacy size cursors once. They cannot rule out a same-size replacement.
+pub(super) async fn source_activity_cursor(
+    agent: AgentKind,
+    parent: &std::path::Path,
+    size: u64,
+    children: &[PathBuf],
+) -> Option<String> {
+    if children.is_empty() {
+        return Some(activity_cursor(parent, size, &[]));
+    }
+    let parent = parent.to_path_buf();
+    let children = children.to_vec();
+    tokio::task::spawn_blocking(move || {
+        use antiburn_local::discovery::source_version::{
+            child_file_generation, claude_sidecar_fingerprint,
+        };
+        let mut generations = Vec::with_capacity(children.len());
+        for path in &children {
+            let generation = match child_file_generation(path) {
+                Some(generation) => generation,
+                // A child can disappear after listing. Other errors leave
+                // its identity unknown, so do not cache those failures.
+                None if agent == AgentKind::Claude && !path.try_exists().ok()? => {
+                    "missing".to_owned()
+                }
+                None => return None,
+            };
+            let sidecar = if agent == AgentKind::Claude {
+                Some(claude_sidecar_fingerprint(path).ok()?)
+            } else {
+                None
+            };
+            generations.push((path, generation, sidecar));
+        }
+        serde_json::to_string(&(parent, size, generations)).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
 
 /// Keep the stored order and string encoding stable. A format change would
 /// queue fresh analysis for every session that uses a size cursor.
@@ -135,7 +177,7 @@ pub(super) async fn recover_family_activity(
     }
     // A changed worker can contain a later event before an old tail, even
     // when another worker still shows the previous maximum.
-    let needs_recovery = |at: Option<i64>| epoch.is_none() || epoch >= at;
+    let needs_recovery = |at: Option<i64>| epoch >= at;
     let parent = parent.filter(|(_, at)| needs_recovery(*at));
     if parent.is_none() && !workers.iter().any(|(_, at)| needs_recovery(*at)) {
         return Ok(None);

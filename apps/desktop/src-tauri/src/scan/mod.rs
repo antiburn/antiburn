@@ -136,7 +136,9 @@ use progress::{finish_scan_status, scan_report};
 pub mod scoped;
 mod source_read;
 mod store_retry;
-use source_read::{ScanRead, activity_cursor, scan_read, stat_activity_cursor};
+#[cfg(test)]
+use source_read::activity_cursor;
+use source_read::{ScanRead, scan_read, source_activity_cursor, stat_activity_cursor};
 pub mod watch;
 
 /// How often the scheduler wakes up for its unconditional full pass.
@@ -3493,48 +3495,6 @@ fn opencode_header_matches(previous: &SessionRecord, header: &scanner::SessionMe
         && previous.cwd == header.cwd
         // The index keeps the last known title when the source supplies none.
         && (title.is_none() || (previous.title == title && previous.title_source == title_source))
-}
-
-/// Stat the children and read Claude sidecars in one blocking task per parent.
-/// Refresh legacy size cursors once. They cannot rule out a same-size replacement.
-async fn source_activity_cursor(
-    agent: AgentKind,
-    parent: &std::path::Path,
-    size: u64,
-    children: &[PathBuf],
-) -> Option<String> {
-    if children.is_empty() {
-        return Some(activity_cursor(parent, size, &[]));
-    }
-    let parent = parent.to_path_buf();
-    let children = children.to_vec();
-    tokio::task::spawn_blocking(move || {
-        use antiburn_local::discovery::source_version::{
-            child_file_generation, claude_sidecar_fingerprint,
-        };
-        let mut generations = Vec::with_capacity(children.len());
-        for path in &children {
-            let generation = match child_file_generation(path) {
-                Some(generation) => generation,
-                // A child can disappear after listing. Other errors leave
-                // its identity unknown, so do not cache those failures.
-                None if agent == AgentKind::Claude && !path.try_exists().ok()? => {
-                    "missing".to_owned()
-                }
-                None => return None,
-            };
-            let sidecar = if agent == AgentKind::Claude {
-                Some(claude_sidecar_fingerprint(path).ok()?)
-            } else {
-                None
-            };
-            generations.push((path, generation, sidecar));
-        }
-        serde_json::to_string(&(parent, size, generations)).ok()
-    })
-    .await
-    .ok()
-    .flatten()
 }
 
 /// Reuse a previous record when its source has not changed.

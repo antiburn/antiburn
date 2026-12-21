@@ -1814,7 +1814,12 @@ async fn oversized_worker_recovery_leaves_activity_unknown_and_retries() {
     previous.activity_source = kind;
     previous.updated_at_epoch = at;
     previous.activity_cursor = cursor;
-    std::fs::write(&workers[0], "{\"type\":\"assistant\",\"timestamp\":300}\n").unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&workers[0])
+        .unwrap()
+        .write_all(b"\n{\"type\":\"assistant\",\"timestamp\":300}\n")
+        .unwrap();
     let (at, kind, cursor) =
         semantic_activity_for_log(&source, Some(&previous), &workers, None).await;
     assert!(at.is_some());
