@@ -422,7 +422,7 @@ removes evidence. Strict historical replay still does not support whole-message
 deletion.
 
 The source parser is revision 68, analyzer is 25, evidence schema is 22, file
-cursor is 5, resume snapshot is 26, and V1 live journal is 5. Compatible
+cursor is 5, resume snapshot is 27, and V1 live journal is 5. Compatible
 cursor/state-5 receipts from parsers 63 through 67 retain committed
 progress. Named parser-62/file-V4 and V1 journal-V4 conversions retain
 old result progress, result identities, joins, and result seed semantics. They
@@ -843,6 +843,11 @@ fences still invalidate stale work through the normal revision contract.
 | C    | Cache churn           |
 
 ## Source Inventory
+
+OpenCode V2 can store assistant content in separate `session_part` rows.
+Only parts owned by the same session and message can supply tool evidence.
+Usage in session totals that has no matching request cannot establish a model,
+speed or reasoning effort. A model variant alone cannot prove applied effort.
 
 The tables list all 36 `SourceFormat` keys. Known source shape and release
 version are separate facts. A version range is not always available; an accepted

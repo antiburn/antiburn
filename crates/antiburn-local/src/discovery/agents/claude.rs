@@ -462,24 +462,6 @@ fn metadata_file_mtime(metadata: std::fs::Metadata) -> Option<i64> {
         .map(|duration| duration.as_secs() as i64)
 }
 
-/// Cheap recency probe for a session's `subagents/` directory: one stat, no
-/// per-file listing or read. The directory's own mtime moves whenever a
-/// sub-agent transcript is added or removed, so this stands in for "has
-/// recent sub-agent activity" without opening every file inside.
-fn subagents_dir_mtime_epoch_blocking(parent_transcript: &Path) -> Option<i64> {
-    let dir = super::claude_subagents::subagents_dir(parent_transcript)?;
-    let metadata = crate::discovery::source_fs::metadata(&dir).ok()?;
-    if !metadata.is_dir() {
-        return None;
-    }
-    metadata
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_secs() as i64)
-}
-
 fn max_subagent_mtime_blocking(parent_transcript: &Path) -> Option<i64> {
     #[cfg(any(test, feature = "test-instrumentation"))]
     record_tracked_subagent_sweep(parent_transcript);
@@ -495,8 +477,7 @@ fn max_subagent_mtime_blocking(parent_transcript: &Path) -> Option<i64> {
 }
 
 /// How many times [`max_subagent_mtime_blocking`] swept a tracked parent's
-/// sub-agent files since the matching [`track_subagent_sweeps`] call. Backs
-/// the discovery-pruning test that an old, quiet session is never swept.
+/// sub-agent files since the matching [`track_subagent_sweeps`] call.
 #[cfg(any(test, feature = "test-instrumentation"))]
 static TRACKED_SUBAGENT_SWEEPS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
@@ -574,10 +555,7 @@ async fn update_discovered_with_subagent_mtimes(discovered: &mut HashMap<String,
 ///
 /// A parent already in `already_discovered` is skipped: its sub-agent
 /// recency is already folded in by `update_discovered_with_subagent_mtimes`.
-/// For every other session directory, a single stat of its `subagents/`
-/// directory gates the expensive per-file sweep, so a project with many old,
-/// quiet sessions costs one stat each rather than a full listing and read of
-/// every sub-agent transcript.
+/// Check existing children even when the directory has no new entries.
 async fn recent_subagent_parent_logs(
     project_dirs: &[PathBuf],
     already_discovered: &HashSet<String>,
@@ -609,12 +587,6 @@ async fn recent_subagent_parent_logs(
                     continue;
                 }
                 if already_discovered.contains(&parent.to_string_lossy().to_string()) {
-                    continue;
-                }
-                let Some(dir_mtime) = subagents_dir_mtime_epoch_blocking(&parent) else {
-                    continue;
-                };
-                if dir_mtime < cutoff {
                     continue;
                 }
                 let Some(subagent_mtime) = max_subagent_mtime_blocking(&parent) else {
@@ -1362,11 +1334,8 @@ mod tests {
         );
     }
 
-    /// D7: an old, idle parent whose `subagents/` directory has also been
-    /// quiet since before the window is pruned before the per-file sweep
-    /// ever runs.
     #[tokio::test]
-    async fn a_stale_parent_with_a_quiet_subagents_dir_is_pruned_and_never_swept() {
+    async fn existing_child_appends_refresh_a_stale_parent_without_directory_changes() {
         let home = TempDir::new().unwrap();
         let now: i64 = 1_700_000_000;
         let since_secs: i64 = 86_400;
@@ -1386,12 +1355,10 @@ mod tests {
         let subagent = subagents.join("agent-aaa.jsonl");
         tokio::fs::write(&subagent, "{}\n").await.unwrap();
         set_file_mtime(&subagent, now - (since_secs + 10));
-        // Back-date the directory itself: nothing has been added or
-        // removed since before the window, so the cheap probe must prune
-        // it without listing or stating the file inside.
+        tokio::fs::write(subagent.with_extension("meta.json"), r#"{"isFork":true}"#)
+            .await
+            .unwrap();
         set_file_mtime(&subagents, now - (since_secs + 10));
-
-        track_subagent_sweeps(&parent);
 
         let logs = discover_recent_including_subagent_parents(home.path(), now, since_secs).await;
 
@@ -1399,10 +1366,33 @@ mod tests {
             logs.is_empty(),
             "a stale parent with a quiet subagents dir must not be discovered"
         );
+        use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&subagent)
+            .await
+            .unwrap();
+        for time in [now, now + since_secs + 1] {
+            file.write_all(b"{}\n").await.unwrap();
+            file.flush().await.unwrap();
+            set_file_mtime(&subagent, time);
+            let logs =
+                discover_recent_including_subagent_parents(home.path(), time, since_secs).await;
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0].updated_at, Some(time));
+        }
+        drop(file);
+        let renamed = subagents.join("agent-bbb.jsonl");
+        tokio::fs::rename(subagent, &renamed).await.unwrap();
         assert_eq!(
-            take_tracked_subagent_sweeps(&parent),
-            0,
-            "a quiet subagents dir must be pruned before any per-file sweep"
+            super::super::claude_subagents::list_subagents(&parent).await,
+            std::slice::from_ref(&renamed)
+        );
+        tokio::fs::remove_file(renamed).await.unwrap();
+        assert!(
+            discover_recent_including_subagent_parents(home.path(), now, since_secs)
+                .await
+                .is_empty()
         );
     }
 

@@ -36,7 +36,7 @@ use crate::analysis::source_validity::ResumePoint;
 pub struct AdapterSnapshot(pub Vec<u8>);
 
 /// One adapter's own resume state after a streaming pass: the verified
-/// byte offset and tail hash an offset reader checks on reopen, plus the
+/// byte offset and prefix digest an offset reader checks on reopen, plus the
 /// adapter's own opaque whole-stream state.
 ///
 /// This is the half of a [`StreamSnapshot`] an adapter can build on its
@@ -169,11 +169,7 @@ mod tests {
         });
         StreamSnapshot {
             revision,
-            resume: ResumePoint {
-                offset: 0,
-                tail_hash: 0,
-                tail_len: 0,
-            },
+            resume: ResumePoint::default(),
             adapter: AdapterSnapshot(Vec::new()),
             metrics: SessionMetricsAccumulator::new("claude", "s1"),
             evidence: EvidenceSnapshot {

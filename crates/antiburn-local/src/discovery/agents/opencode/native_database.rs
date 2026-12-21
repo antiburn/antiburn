@@ -1532,11 +1532,15 @@ fn db_session_v2_fingerprint_cancellable_with_identity(
 ) -> Option<DbFingerprintAttempt> {
     let ids = v2_cluster_ids(conn, root_session_id)?;
     let mut hash = DbFingerprintHash::new();
+    // Accounting changes also affect inline-only histories. Keep discovery
+    // cursors stable and invalidate only strict OpenCode V2 claims.
+    hash.write_bytes(b"opencode-v2:analysis-inputs:2");
     hash_database_identity(&mut hash, database_identity);
     hash.write_bytes(root_session_id.as_bytes());
     let mut rows_seen = 0_u64;
     let mut bytes_seen = 0_u64;
-    let has_parts = v2_inputs::has_parts(conn).ok()?;
+    let layout = v2_inputs::part_layout(conn).ok()?;
+    let mut split = BTreeMap::<String, Vec<String>>::new();
     for (table, columns, join, order) in [
         (
             "session_v2",
@@ -1624,35 +1628,50 @@ fn db_session_v2_fingerprint_cancellable_with_identity(
                 if rows_seen > MAX_FINGERPRINT_ROWS || bytes_seen > MAX_FINGERPRINT_BYTES {
                     return Some(DbFingerprintAttempt::TooLarge);
                 }
-            } else if has_parts
+            } else if !matches!(layout, v2_inputs::PartLayout::Absent)
                 && row.get_ref(2).ok()?.as_str().ok() == Some("assistant")
+                && let Ok(id) = row.get_ref(0).ok()?.as_str()
+                && !id.is_empty()
+                && id.len() <= crate::analysis::EVIDENCE_STRING_CAP
                 && let Ok(data) = row.get_ref(6).ok()?.as_str()
                 && let Ok(message) = serde_json::from_str::<Value>(data)
                 && v2_inputs::needs_parts(&message)
             {
-                let parts = v2_inputs::read_parts(
+                split
+                    .entry(row.get(1).ok()?)
+                    .or_default()
+                    .push(id.to_owned());
+            }
+        }
+    }
+    for (session, messages) in split {
+        hash.write_bytes(b"session_part");
+        hash.write_bytes(session.as_bytes());
+        hash.write_bytes(&[match layout {
+            v2_inputs::PartLayout::Absent => 0,
+            v2_inputs::PartLayout::Unsupported => 1,
+            v2_inputs::PartLayout::Indexed { call_id } => 2 + u8::from(call_id),
+        }]);
+        for batch in messages.chunks(v2_inputs::PART_BATCH) {
+            let ids = batch.iter().map(String::as_str).collect::<Vec<_>>();
+            let parts = layout
+                .read_rows(
                     conn,
-                    row.get_ref(1).ok()?.as_str().ok()?,
-                    row.get_ref(0).ok()?.as_str().ok()?,
+                    &session,
+                    &ids,
                     cancelled,
-                    MAX_FINGERPRINT_ROWS - rows_seen,
-                    MAX_FINGERPRINT_BYTES - bytes_seen,
+                    (
+                        MAX_FINGERPRINT_ROWS - rows_seen,
+                        MAX_FINGERPRINT_BYTES - bytes_seen,
+                    ),
+                    Some(&mut hash),
                 )
                 .ok()?;
-                if parts.exhausted {
-                    return Some(DbFingerprintAttempt::TooLarge);
-                }
-                rows_seen += parts.rows;
-                bytes_seen += parts.bytes;
-                hash.write_bytes(b"split-text");
-                hash.write_bytes(&parts.rows.to_le_bytes());
-                hash.write_bytes(&parts.bytes.to_le_bytes());
-                hash.write_bytes(&parts.oversized.to_le_bytes());
-                hash.write_bytes(&parts.malformed.to_le_bytes());
-                for part in parts.content {
-                    hash.write_bytes_cancellable(part["text"].as_str()?.as_bytes(), cancelled)?;
-                }
+            if parts.exhausted {
+                return Some(DbFingerprintAttempt::TooLarge);
             }
+            rows_seen += parts.rows;
+            bytes_seen += parts.bytes;
         }
     }
     // The reader spends the shared budget on the parent before its children.

@@ -26,9 +26,12 @@ pub(crate) fn evaluate(evidence: &SessionEvidence, catalogs: &ReportCatalogs) ->
         let parent = child
             .parent_model
             .as_deref()
-            .and_then(|model| premium_verdict(model, catalogs));
+            .and_then(|model| session_premium_verdict(evidence, model, catalogs, false));
         for model in &child.observed_child_models {
-            match (parent, premium_verdict(model, catalogs)) {
+            match (
+                parent,
+                session_premium_verdict(evidence, model, catalogs, true),
+            ) {
                 (Some(true), Some(true)) => return Observation::Finding,
                 (Some(_), Some(_)) => {}
                 _ => incomplete = true,
@@ -61,11 +64,11 @@ pub(super) fn finding_causes(
         let Some(parent_model) = child.parent_model.as_ref() else {
             continue;
         };
-        if premium_verdict(parent_model, catalogs) != Some(true) {
+        if session_premium_verdict(evidence, parent_model, catalogs, false) != Some(true) {
             continue;
         }
         for worker_model in &child.observed_child_models {
-            if premium_verdict(worker_model, catalogs) == Some(true) {
+            if session_premium_verdict(evidence, worker_model, catalogs, true) == Some(true) {
                 causes.push(FindingCause::OverpoweredSubagents {
                     parent_model: parent_model.clone(),
                     worker_model: worker_model.clone(),
@@ -89,6 +92,38 @@ pub(super) fn finding_causes(
         }
     }
     causes
+}
+
+/// A child link proves a model name. Reject it if a matching request could
+/// have used a proxy or a route outside the reviewed catalog.
+fn session_premium_verdict(
+    evidence: &SessionEvidence,
+    model: &str,
+    catalogs: &ReportCatalogs,
+    delegated: bool,
+) -> Option<bool> {
+    if evidence.capabilities.source_format == crate::analysis::SourceFormat::OpenCodeSqliteV2 {
+        let models = observed(&evidence.models)?;
+        let mut found = false;
+        for control in &models.control_observations {
+            let count = if delegated {
+                control.turns.delegated
+            } else {
+                control.turns.main_loop
+            };
+            if count == 0 || control.model != model {
+                continue;
+            }
+            if !super::old_model_usage::reviewed_v2_route(control, catalogs) {
+                return None;
+            }
+            found = true;
+        }
+        if !found {
+            return None;
+        }
+    }
+    premium_verdict(model, catalogs)
 }
 
 /// One model's premium verdict under its family's reviewed policy.

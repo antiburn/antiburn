@@ -44,8 +44,10 @@ use antiburn_local::analysis::{
     UserMessagePart, UserMessagePosition, UserMessageScope, VisitOutcome, query_turn_facts,
     query_turn_rows, reader_for,
 };
+use antiburn_local::checks::{DetectorId, ReportCatalogs};
 use antiburn_local::discovery::source_version::head_hash_of;
 use antiburn_local::discovery::{FingerprintInputs, SourceStat};
+use antiburn_local::remediation::assess_detector;
 use corpus::{SessionSpec, generate_session};
 use tempfile::TempDir;
 
@@ -82,11 +84,7 @@ fn fresh_snapshot(
     });
     StreamSnapshot {
         revision: RESUME_SNAPSHOT_REVISION,
-        resume: ResumePoint {
-            offset: 0,
-            tail_hash: head_hash_of(&[]),
-            tail_len: 0,
-        },
+        resume: ResumePoint::default(),
         adapter: reader_for(agent)
             .empty_resume_state()
             .expect("adapter under test must support resume"),
@@ -288,11 +286,7 @@ fn snapshot_with_user_messages(
     sink.observe_source_outcome(VisitOutcome::AcceptedFull);
     sink.finish(SessionSummary::default());
     sink.snapshot(AdapterResume {
-        point: ResumePoint {
-            offset: 0,
-            tail_hash: 0,
-            tail_len: 0,
-        },
+        point: ResumePoint::default(),
         adapter: AdapterSnapshot(Vec::new()),
     })
     .expect("composite sink snapshot")
@@ -309,9 +303,7 @@ fn run_full_pass(
     Vec<antiburn_local::analysis::TurnRow>,
     Vec<TurnContentRow>,
     antiburn_local::analysis::TurnFacts,
-    antiburn_local::analysis::SessionMetrics,
-    antiburn_local::analysis::SessionSummary,
-    antiburn_local::analysis::SessionEvidence,
+    CompositeSink,
 ) {
     let store = MemoryTurnRowStore::new(agent, session_id);
     let mut composite = CompositeSink::with_turn_rows(
@@ -359,15 +351,10 @@ fn run_full_pass(
         (rows, facts)
     });
     let content = turn_content_rows(&store, &key, 1);
-    let metrics = composite.metrics().expect("full pass must publish metrics");
-    let summary = composite.summary().cloned().expect("full pass must finish");
-    let evidence = composite
-        .evidence()
-        .expect("full pass must publish evidence");
-    (rows, content, facts, metrics, summary, evidence)
+    (rows, content, facts, composite)
 }
 
-/// Streams `steps` (one record-aligned, growing prefix per step) into
+/// Streams `steps` (one growing byte prefix per step) into
 /// `path`, and at every step compares the resumed path (a snapshot carried
 /// forward from `S0`) against the full path (one fresh `visit_claimed` over
 /// that step's whole content).
@@ -382,7 +369,7 @@ fn assert_resume_parity(
     agent: &str,
     session_id: &str,
     capabilities: SourceCapabilities,
-    steps: &[String],
+    steps: &[impl AsRef<[u8]>],
 ) {
     assert!(!steps.is_empty(), "at least one step is required");
     let directory = TempDir::new().expect("tempdir");
@@ -391,8 +378,10 @@ fn assert_resume_parity(
 
     let mut resumed_store = MemoryTurnRowStore::new(agent, session_id);
     let mut snapshot = fresh_snapshot(agent, session_id, capabilities);
+    let catalogs = ReportCatalogs::default();
 
     for (index, step) in steps.iter().enumerate() {
+        let step: &[u8] = step.as_ref();
         std::fs::write(&path, step).expect("write step content");
         let input = session_input(agent, session_id, &path);
         let claim = claim_for(&path);
@@ -409,6 +398,17 @@ fn assert_resume_parity(
             "{agent}/{session_id} step {index}: resumed outcome"
         );
         resumed.observe_source_outcome(visit.outcome);
+        if !step.is_empty() && !step.ends_with(b"\n") {
+            assert!(
+                visit.resume.is_none(),
+                "{agent} saved a partial line at step {index}"
+            );
+        } else if agent == "claude" {
+            assert!(
+                visit.resume.is_some(),
+                "Claude lost a complete boundary at step {index}"
+            );
+        }
         assert!(
             !resumed.turn_row_write_failed(),
             "{agent}/{session_id} step {index}: resumed row write must not fail"
@@ -438,8 +438,28 @@ fn assert_resume_parity(
             .evidence()
             .expect("resumed pass must publish evidence");
 
-        let (full_rows, full_content, full_facts, full_metrics, full_summary, full_evidence) =
+        let (full_rows, full_content, full_facts, full) =
             run_full_pass(agent, session_id, &path, capabilities);
+        let full_metrics = full.metrics().expect("full pass must publish metrics");
+        let full_summary = full.summary().cloned().expect("full pass must finish");
+        let full_evidence = full.evidence().expect("full pass must publish evidence");
+        for detector in DetectorId::ALL {
+            assert_eq!(
+                assess_detector(detector, &resumed_evidence, &catalogs),
+                assess_detector(detector, &full_evidence, &catalogs),
+                "{agent} {detector:?} at step {index}"
+            );
+        }
+        assert_eq!(
+            resumed.coverage_record(),
+            full.coverage_record(),
+            "{agent} coverage at step {index}"
+        );
+        assert_eq!(
+            resumed.tool_result_observations(),
+            full.tool_result_observations(),
+            "{agent} tool results at step {index}"
+        );
 
         assert_eq!(
             resumed_rows, full_rows,
@@ -481,6 +501,73 @@ fn assert_resume_parity(
             }
         }
     }
+}
+
+#[test]
+fn every_byte_split_including_utf8_and_crlf_matches_a_fresh_read() {
+    let pi = include_str!("fixtures/pi_characterization/core_linear_v3.jsonl");
+    let mut title = r#"{"type":"title","v":1,"title":"Synthetic","source":"auto","updatedAt":"2026-01-01T00:00:00.000Z","pad":""}"#.to_owned();
+    title.insert_str(title.len() - 2, &" ".repeat(255 - title.len()));
+    let omp = format!("{title}\n{pi}");
+    for (agent, id, capabilities, prefix, row) in [
+        (
+            "claude",
+            "scope-test",
+            SourceCapabilities::claude(),
+            include_str!("fixtures/claude_characterization/retained_native_results.jsonl"),
+            r#"{"type":"custom-title","customTitle":"café"}"#,
+        ),
+        (
+            "codex",
+            "synthetic-root",
+            SourceCapabilities::codex(),
+            include_str!("fixtures/codex_characterization/paginated_completed.jsonl"),
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"café"}}"#,
+        ),
+        (
+            "pi",
+            "synthetic",
+            SourceCapabilities::pi(),
+            pi,
+            r#"{"type":"session_info","id":"name","name":"café"}"#,
+        ),
+        (
+            "omp",
+            "synthetic",
+            SourceCapabilities::omp(),
+            omp.as_str(),
+            r#"{"type":"session_info","id":"name","name":"café"}"#,
+        ),
+    ] {
+        assert!(prefix.ends_with('\n'));
+        let source = format!("{prefix}{row}\r\n");
+        let bytes = source.as_bytes();
+        let steps: Vec<_> = (prefix.len()..=bytes.len())
+            .map(|end| &bytes[..end])
+            .collect();
+        assert_resume_parity(agent, id, capabilities, &steps);
+    }
+}
+
+#[test]
+fn missing_bytes_and_oversized_lines_settle_only_after_a_newline() {
+    let prefix = claude_fixture::read_fixture("native_tool_shapes");
+    let malformed = format!("{prefix}{{\"type\":");
+    let missing = format!("{malformed}}}\n");
+    let oversized = format!(
+        "{missing}{}",
+        "x".repeat(antiburn_local::analysis::MAX_RECORD_BYTES + 1)
+    );
+    let complete = format!("{oversized}\n");
+    let appended = format!(
+        "{complete}{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"next\"}}}}\n"
+    );
+    assert_resume_parity(
+        "claude",
+        "missing",
+        SourceCapabilities::claude(),
+        &[prefix, malformed, missing, oversized, complete, appended],
+    );
 }
 
 /* --------------------------------------------------------------------
@@ -638,11 +725,7 @@ fn tool_result_observations_survive_snapshot_resume_and_remain_private() {
     sink.finish(SessionSummary::default());
     let snapshot = sink
         .snapshot(antiburn_local::analysis::AdapterResume {
-            point: ResumePoint {
-                offset: 0,
-                tail_hash: 0,
-                tail_len: 0,
-            },
+            point: ResumePoint::default(),
             adapter: reader_for("claude")
                 .empty_resume_state()
                 .expect("Claude supports resume"),
@@ -661,8 +744,8 @@ fn tool_result_observations_survive_snapshot_resume_and_remain_private() {
     let directory = TempDir::new().expect("tempdir");
     let path = directory.path().join("native-tool-results.jsonl");
     std::fs::write(&path, fixture).expect("write native result fixture");
-    let (_, _, _, _, _, evidence) =
-        run_full_pass("claude", session_id, &path, SourceCapabilities::claude());
+    let (_, _, _, full) = run_full_pass("claude", session_id, &path, SourceCapabilities::claude());
+    let evidence = full.evidence().unwrap();
     assert!(
         !serde_json::to_string(&evidence)
             .expect("serialize public evidence")
@@ -1694,11 +1777,26 @@ fn every_pi_characterization_fixture_resumes_identically_in_three_steps() {
 
 #[test]
 fn a_rewritten_tail_is_rejected_instead_of_resuming() {
+    assert_rewrite_rejected(false);
+}
+
+#[test]
+fn a_middle_rewrite_followed_by_an_append_invalidates_the_snapshot() {
+    assert_rewrite_rejected(true);
+}
+
+fn assert_rewrite_rejected(middle: bool) {
     let spec = SessionSpec::tier_s(9002, 0, 10);
     let session = generate_session(&spec);
     let directory = TempDir::new().expect("tempdir");
     let path = directory.path().join("session.jsonl");
-    std::fs::write(&path, &session.jsonl).expect("write source");
+    let padding = if middle {
+        " ".repeat(128 * 1024) + "\n"
+    } else {
+        String::new()
+    };
+    let original = format!("{padding}{}{padding}", session.jsonl);
+    std::fs::write(&path, &original).expect("write source");
     let input = session_input("claude", &session.session_id, &path);
 
     let first_claim = claim_for(&path);
@@ -1731,19 +1829,13 @@ fn a_rewritten_tail_is_rejected_instead_of_resuming() {
         .snapshot(resume)
         .expect("first pass must publish a snapshot");
 
-    // Same identity, a same-size rewrite that changes bytes inside the tail
-    // window `open_resumed` hashes. A fresh claim (matching the rewritten
-    // content) isolates this from the unrelated head-region check.
-    let rewritten: Vec<u8> = session
-        .jsonl
-        .bytes()
-        .map(|byte| if byte == b'0' { b'1' } else { byte })
-        .collect();
-    assert_eq!(
-        rewritten.len(),
-        session.jsonl.len(),
-        "rewrite must not resize"
-    );
+    let snapshot = StreamSnapshot::decode(&snapshot.encode()).unwrap();
+    let mut rewritten = original.replace('0', "1");
+    assert_ne!(rewritten, original);
+    if middle {
+        rewritten
+            .push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"new\"}}\n");
+    }
     std::fs::write(&path, &rewritten).expect("rewrite source");
     let rewritten_claim = claim_for(&path);
     let second_store = MemoryTurnRowStore::new("claude", &session.session_id);
@@ -1777,6 +1869,12 @@ fn a_rewritten_tail_is_rejected_instead_of_resuming() {
         VisitOutcome::SourceChanged(SourceChangedReason::ResumeTailMismatch)
     );
     assert!(result.resume.is_none());
+    assert_resume_parity(
+        "claude",
+        &session.session_id,
+        SourceCapabilities::claude(),
+        &[rewritten],
+    );
 }
 
 #[test]

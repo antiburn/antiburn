@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     LocalSource, MessageView, Path, Projection, RawSource, SessionDocument, SessionInput,
-    SourceFormat, local_document, open_file, visit_source,
+    SourceFormat, local_document, open_file, visit_file,
 };
 
 const BATCH_BYTES: usize = 1024 * 1024;
@@ -259,7 +259,7 @@ pub(super) fn read_claude(
         sink.partial |= batch.incomplete || batch.oversized;
         sink.record_oversized |= batch.oversized;
         input.source = RawSource::Jsonl(batch.content);
-        visit_source(&input, None, &mut sink)?;
+        visit_file(&input, &mut sink)?;
         if sink.capacity_exceeded {
             return Err(if full {
                 "local session document exceeds the size limit; rerun get without --full to read pages"
@@ -288,8 +288,7 @@ pub(super) fn read_claude(
     let next_cursor = (position.source.offset < before.len()).then(|| position.encode(&version));
     let page = LocalPage::new(sink.first_message, continuation.is_some(), next_cursor);
     Ok(local_document(
-        input,
-        source.identity.environment_key,
+        source.identity,
         source.title,
         sink,
         view,

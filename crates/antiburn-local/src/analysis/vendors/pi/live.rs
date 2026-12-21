@@ -1,4 +1,4 @@
-//! Native V3 file results retain local linear order and exact direct-parent joins.
+//! Native V3 file results retain local linear order and the current call batch.
 
 use super::*;
 use crate::analysis::resume::identity_filter::IdentityFilter;
@@ -147,7 +147,8 @@ impl State {
             });
         }
         self.root = self.continues_root(&value);
-        self.last = Some(id);
+        let call_batch = self.parser.call_batch(&value);
+        self.last = Some(id.clone());
         if self.root
             && matches!(
                 value["type"].as_str(),
@@ -156,7 +157,9 @@ impl State {
         {
             sink.tool_result_gap();
         }
-        let role = value["message"]["role"].as_str();
+        let role = value["message"]["role"]
+            .as_str()
+            .filter(|_| value["type"] == "message");
         if role == Some("assistant") {
             if let Some(blocks) = value
                 .pointer_mut("/message/content")
@@ -239,6 +242,16 @@ impl State {
         } else if role == Some("user") && self.root {
             let parts = extract_content_parts(&value, Role::User);
             self.parser.emit_user_message(&value, index, &parts, sink);
+        }
+        self.parser.policy_by_id.clear();
+        if call_batch.is_some() {
+            self.parser.policy_by_id.insert(
+                id,
+                PiPolicy {
+                    call_batch,
+                    ..Default::default()
+                },
+            );
         }
         if self.root && value["type"] == "model_change" {
             let mut selection = crate::analysis::NativeRequestAttribution::observed(
@@ -434,6 +447,33 @@ mod tests {
             assert!(postcard::to_allocvec(&state.record_ids).unwrap().len() <= bound);
         }
     }
+    #[test]
+    fn usage_keeps_the_call_batch_across_a_live_checkpoint() {
+        let input = SessionInput {
+            agent: "pi".into(),
+            session_id: "pi".into(),
+            source: RawSource::Jsonl(String::new()),
+            fork_parent_session_id: None,
+            source_format: SourceFormat::PiV3Jsonl,
+        };
+        let header =
+            json!({"type":"session","version":3,"id":"pi","timestamp":"2026-01-01T00:00:00Z"});
+        let mut state = State::new(&input, &header, false);
+        let mut sink = NativeSink::default();
+        state.observe(json!({"type":"message","id":"call","parentId":null,"message":{"role":"assistant","content":[{"type":"toolCall","id":"id","name":"bash","arguments":{"command":"true"}}]}}),1,&mut sink);
+        for (kind, parent) in [("subagent", "call"), ("cache_warm", "subagent")] {
+            state.observe(json!({"type":"usage","id":kind,"kind":kind,"parentId":parent,"timestamp":"2026-01-01T00:00:01Z","model":"m","provider":"p","usage":{"input":1,"output":2,"cacheWrite":0,"cacheRead":0}}),if kind=="subagent" {2} else {3},&mut sink);
+        }
+        let mut resumed: State =
+            postcard::from_bytes(&postcard::to_allocvec(&state).unwrap()).unwrap();
+        resumed.observe(json!({"type":"message","id":"result","parentId":"cache_warm","message":{"role":"toolResult","toolCallId":"id","toolName":"bash","isError":false,"content":[{"type":"text","text":"ok"}]}}),4,&mut sink);
+        assert!(resumed.main_session());
+        assert_eq!(
+            sink.results[0].completeness,
+            ToolResultCompleteness::Complete
+        );
+    }
+
     #[test]
     fn inert_antiburn_custom_message_preserves_native_continuation_root() {
         let input = SessionInput {

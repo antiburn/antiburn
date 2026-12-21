@@ -2537,7 +2537,10 @@ impl CandidateActivity {
 async fn subagent_children_for(log: &SessionLog) -> Vec<std::path::PathBuf> {
     match &log.source {
         SessionSource::File(path)
-            if matches!(log.agent_type, AgentKind::Claude | AgentKind::Codex) =>
+            if matches!(
+                log.agent_type,
+                AgentKind::Claude | AgentKind::Codex | AgentKind::Pi
+            ) =>
         {
             Explorers::DISK
                 .list_subagents_for_transcript(&log.agent_type, path)
@@ -3962,7 +3965,13 @@ fn apply_indexed_title(
 ///   generosity, not risk.
 /// - **Codex**: use the first `session_meta` payload to classify the rollout.
 ///   A fork can include replayed metadata after its own header.
+/// - **Pi**: reserve worker paths for the verified parent roster. An ordinary
+///   fork also has `parentSession`, so that header alone cannot classify it.
 fn is_subagent_transcript(log: &SessionLog, session_id: &str, preview: Option<&str>) -> bool {
+    if log.agent_type == AgentKind::Pi {
+        return matches!(&log.source, SessionSource::File(path)
+            if antiburn_local::discovery::agents::pi::is_worker_path(path));
+    }
     let claude = matches!(log.agent_type, AgentKind::Claude);
     let codex = matches!(log.agent_type, AgentKind::Codex);
     if !claude && !codex {

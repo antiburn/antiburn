@@ -144,6 +144,17 @@ async fn ide_inline_and_desktop_chunked_composers_use_the_shared_local_store() {
 
     let logs = discover_recent_in(home.path(), NOW, 60, None).await;
     assert_eq!(logs.len(), 2);
+    let access = ProjectAccessSnapshot::new(HashSet::new(), || true);
+    assert!(
+        claimed::claimed_source_in(
+            home.path(),
+            "cursor-desktop:focused:desktop-composer",
+            "desktop-composer",
+            &access
+        )
+        .await
+        .is_none()
+    );
     for surface in ["desktop", "ide"] {
         let expected = format!("cursor-desktop:{surface}:{surface}-composer");
         let log = logs
@@ -153,6 +164,19 @@ async fn ide_inline_and_desktop_chunked_composers_use_the_shared_local_store() {
         let SessionSource::Inline { content, .. } = &log.source else {
             panic!("expected an inline composer")
         };
+        let id = format!("{surface}-composer");
+        let Some(SessionSource::Inline {
+            content: reopened, ..
+        }) = claimed::claimed_source_in(home.path(), &expected, &id, &access).await
+        else {
+            panic!("failed to reopen {expected}")
+        };
+        assert_eq!(&reopened, content);
+        assert!(
+            claimed::claimed_source_in(home.path(), &expected, "wrong", &access)
+                .await
+                .is_none()
+        );
         let records = content
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -175,6 +199,16 @@ async fn ide_inline_and_desktop_chunked_composers_use_the_shared_local_store() {
     let logs = discover_recent_in(home.path(), NOW, 60, None).await;
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].source_label(), "cursor-desktop:ide:ide-composer");
+    assert!(
+        claimed::claimed_source_in(
+            home.path(),
+            "cursor-desktop:desktop:desktop-composer",
+            "desktop-composer",
+            &access
+        )
+        .await
+        .is_none()
+    );
 
     kv(
         &db,
@@ -189,6 +223,70 @@ async fn ide_inline_and_desktop_chunked_composers_use_the_shared_local_store() {
     let logs = discover_recent_in(home.path(), NOW, 60, None).await;
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].source_label(), "cursor-desktop:ide:ide-composer");
+    assert!(
+        claimed::claimed_source_in(
+            home.path(),
+            "cursor-desktop:desktop:desktop-composer",
+            "desktop-composer",
+            &access
+        )
+        .await
+        .is_none()
+    );
+}
+
+#[test]
+fn claim_rejects_commits_to_either_store_during_a_read() {
+    let home = tempfile::tempdir().unwrap();
+    let (path, writer) = global_store(home.path());
+    set_workspace(home.path(), "owner", &synthetic_cwd("owner"), &[]);
+    let workspace_path =
+        app_config_dir_in("Cursor", home.path()).join("User/workspaceStorage/owner/state.vscdb");
+    let workspace_writer = Connection::open(&workspace_path).unwrap();
+    let global = open_sqlite_readonly(&path).unwrap();
+    let workspace = open_sqlite_readonly(&workspace_path).unwrap();
+    for db in [&writer, &workspace_writer] {
+        let source = claimed::consistent_source(&global, &workspace, || {
+            db.execute_batch("CREATE TABLE changed (id INTEGER)")
+                .unwrap();
+            Some(SessionSource::File(path.clone()))
+        });
+        assert!(source.is_none());
+    }
+}
+
+#[tokio::test]
+async fn transcript_claim_keeps_a_child_without_its_parent_and_rejects_stale_paths() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home
+        .path()
+        .join(".cursor/projects/demo/agent-transcripts/missing/subagents/child.jsonl");
+    tokio::fs::create_dir_all(path.parent().unwrap())
+        .await
+        .unwrap();
+    let partial = "{\"role\":\"assistant\",\"usage\":{\"input_tokens\":5";
+    tokio::fs::write(&path, partial).await.unwrap();
+    let access = ProjectAccessSnapshot::new(HashSet::new(), || true);
+    let label = path.to_str().unwrap();
+    let Some(SessionSource::Inline { content, .. }) =
+        claimed::claimed_source_in(home.path(), label, "child", &access).await
+    else {
+        panic!("missing transcript")
+    };
+    let (metadata, body) = content.split_once('\n').unwrap();
+    assert_eq!(body, partial);
+    assert!(metadata.contains("missing"));
+    assert!(
+        claimed::claimed_source_in(home.path(), label, "other", &access)
+            .await
+            .is_none()
+    );
+    tokio::fs::remove_file(&path).await.unwrap();
+    assert!(
+        claimed::claimed_source_in(home.path(), label, "child", &access)
+            .await
+            .is_none()
+    );
 }
 
 #[tokio::test]

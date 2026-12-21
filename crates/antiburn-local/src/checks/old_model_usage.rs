@@ -17,11 +17,31 @@
 //! - An empty replacement catalog reports the contract gap. No entry
 //!   in the catalog can prove that no deprecated model ran.
 
-use crate::analysis::SessionEvidence;
-use crate::model_catalog::{ModelState, Support, reviewed_model_state};
+use crate::analysis::{ModelControlObservation, SessionEvidence, SourceFormat};
+use crate::model_catalog::{
+    ModelCatalog, ModelState, ReviewedModelCatalog, Support, model_control_target,
+    reviewed_model_state,
+};
 use crate::remediation::FindingCause;
 
 use super::{Observation, ReportCatalogs, observed};
+
+/// V2 stores the provider on each request. A model name alone cannot verify its route.
+pub(super) fn reviewed_v2_route(
+    control: &ModelControlObservation,
+    catalogs: &ReportCatalogs,
+) -> bool {
+    let target = model_control_target(
+        "opencode",
+        control.provider.as_deref(),
+        control.api.as_deref(),
+        &control.model,
+    );
+    matches!(
+        ReviewedModelCatalog::new(catalogs).resolve(&target),
+        Support::Supported(_)
+    )
+}
 
 pub(crate) fn evaluate(evidence: &SessionEvidence, catalogs: &ReportCatalogs) -> Observation {
     if catalogs.model_replacements.is_empty() {
@@ -38,6 +58,26 @@ pub(crate) fn evaluate(evidence: &SessionEvidence, catalogs: &ReportCatalogs) ->
             if tokens.turns == 0 {
                 continue;
             }
+            let last_ts_ms =
+                if evidence.capabilities.source_format == SourceFormat::OpenCodeSqliteV2 {
+                    let mut count = 0_u64;
+                    let mut last = 0;
+                    for control in &models.control_observations {
+                        if control.model == *model && reviewed_v2_route(control, catalogs) {
+                            count = count
+                                .saturating_add(control.turns.main_loop)
+                                .saturating_add(control.turns.delegated);
+                            last = last.max(control.last_ts_ms);
+                        }
+                    }
+                    unknown_model |= count != tokens.turns;
+                    if count == 0 {
+                        continue;
+                    }
+                    last
+                } else {
+                    tokens.last_ts_ms
+                };
             let state = reviewed_model_state(&catalogs.model_replacements, model);
             let Support::Supported(state) = state else {
                 unknown_model = true;
@@ -46,11 +86,11 @@ pub(crate) fn evaluate(evidence: &SessionEvidence, catalogs: &ReportCatalogs) ->
             let ModelState::Obsolete(replacement) = state else {
                 continue;
             };
-            if tokens.last_ts_ms == 0 {
+            if last_ts_ms == 0 {
                 missing_timestamp = true;
                 continue;
             }
-            if tokens.last_ts_ms >= replacement.available_since_ts_ms {
+            if last_ts_ms >= replacement.available_since_ts_ms {
                 return Observation::Finding;
             }
         }
@@ -81,8 +121,12 @@ pub(super) fn finding_causes(
                 return Vec::new();
             };
             let mut routes = std::collections::BTreeMap::new();
+            let v2 = evidence.capabilities.source_format == SourceFormat::OpenCodeSqliteV2;
             for observation in &models.control_observations {
                 if observation.model != *model {
+                    continue;
+                }
+                if v2 && !reviewed_v2_route(observation, catalogs) {
                     continue;
                 }
                 let turns = observation
@@ -96,7 +140,7 @@ pub(super) fn finding_causes(
                     grouped.1 = grouped.1.max(observation.last_ts_ms);
                 }
             }
-            if routes.is_empty() {
+            if routes.is_empty() && !v2 {
                 routes.insert((None, None), (tokens.turns, tokens.last_ts_ms));
             }
             routes

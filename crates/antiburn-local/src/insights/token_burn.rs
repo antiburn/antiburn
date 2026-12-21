@@ -179,7 +179,7 @@ impl<'a> TokenBurnTurnAccumulator<'a> {
             && turn
                 .speed
                 .as_deref()
-                .is_some_and(|speed| speed.trim().eq_ignore_ascii_case("fast"))
+                .is_some_and(crate::model_catalog::is_fast_service_tier)
         {
             self.fast_mode = checked_accumulate(self.fast_mode, fast_mode_saving(&turn));
         }
@@ -454,7 +454,7 @@ fn premium_replacement(
 }
 
 fn fast_mode_saving(turn: &TokenBurnTurnEvidence) -> Option<u128> {
-    let fast = turn_pricing_key(&turn.model, Some("fast"));
+    let fast = turn_pricing_key(&turn.model, turn.speed.as_deref());
     let standard = turn_pricing_key(&turn.model, Some("standard"));
     let (fast, standard) = comparison_rates(&fast, &standard)?;
     cost_saving_tokens(turn, &fast, &standard)

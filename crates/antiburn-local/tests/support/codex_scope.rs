@@ -1287,11 +1287,7 @@ fn assert_resume_parity(records: Vec<Value>) {
     });
     let mut snapshot = StreamSnapshot {
         revision: RESUME_SNAPSHOT_REVISION,
-        resume: ResumePoint {
-            offset: 0,
-            tail_hash: head_hash_of(&[]),
-            tail_len: 0,
-        },
+        resume: ResumePoint::default(),
         adapter: reader_for("codex").empty_resume_state().unwrap(),
         metrics: SessionMetricsAccumulator::new("codex", &input.session_id),
         evidence: EvidenceSnapshot {

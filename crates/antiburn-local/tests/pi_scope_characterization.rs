@@ -518,11 +518,7 @@ fn assert_scope_resume_parity(records: &str) {
     });
     let mut snapshot = StreamSnapshot {
         revision: RESUME_SNAPSHOT_REVISION,
-        resume: ResumePoint {
-            offset: 0,
-            tail_hash: head_hash_of(&[]),
-            tail_len: 0,
-        },
+        resume: ResumePoint::default(),
         adapter: PiSessionReader::empty_adapter_snapshot(),
         metrics: SessionMetricsAccumulator::new("pi", "synthetic"),
         evidence: EvidenceSnapshot {

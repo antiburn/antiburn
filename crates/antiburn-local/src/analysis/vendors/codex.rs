@@ -255,7 +255,7 @@ impl CodexSessionReader {
     }
 
     /// Streams a file from a verified [`StreamSnapshot`], restoring
-    /// [`CodexStreamState`] from `resume.adapter` and reading only the bytes
+    /// [`CodexStreamState`] from `resume.adapter` and parsing only the bytes
     /// past `resume.resume.offset`. Mirrors
     /// [`crate::analysis::vendors::claude::ClaudeSessionReader::visit_claimed_resumed`]
     /// exactly; see its doc comment for the full read/recheck/snapshot shape.
@@ -268,7 +268,7 @@ impl CodexSessionReader {
     /// `agent_message` addressed to the child might still arrive). A
     /// snapshot taken at that point would not reproduce a full pass, so
     /// this method reports `resume: None` whenever ownership is still
-    /// `Pending` or a legacy usage sample still awaits its response
+    /// `Pending`, the final line lacks a newline, or a legacy usage sample still awaits its response
     /// right before `finish` — even though `outcome` is
     /// [`VisitOutcome::AcceptedFull`] and the sink still finishes normally.
     /// The next change to this source costs one full pass instead of a
@@ -290,8 +290,12 @@ impl CodexSessionReader {
             let RawSource::File(path) = &input.source else {
                 anyhow::bail!("a claimed Codex source must be a file");
             };
-            let mut pinned = match PinnedSource::open_resumed(path, claim.clone(), &resume.resume)?
-            {
+            let mut pinned = match PinnedSource::open_resumed_with_cancel(
+                path,
+                claim.clone(),
+                &resume.resume,
+                cancel,
+            )? {
                 Ok(pinned) => pinned,
                 Err(reason) => {
                     return Ok(ResumedVisit {
@@ -334,7 +338,7 @@ impl CodexSessionReader {
             let pending = state.ownership == ForkOwnership::Pending
                 || !state.pending_rows.is_empty()
                 || state.pending_usage.is_some();
-            let settled_resume = if pending {
+            let settled_resume = if pending || !pinned.at_record_boundary() {
                 None
             } else {
                 let adapter = postcard::to_allocvec(&(&state, state.cumulative_usage))
@@ -5172,11 +5176,7 @@ mod tests {
         /// start: [`PinnedSource::open_resumed`]'s offset-zero case.
         fn fresh_snapshot() -> StreamSnapshot {
             snapshot_from(AdapterResume {
-                point: ResumePoint {
-                    offset: 0,
-                    tail_hash: head_hash_of(&[]),
-                    tail_len: 0,
-                },
+                point: ResumePoint::default(),
                 adapter: CodexSessionReader::empty_adapter_snapshot(),
             })
         }
@@ -5646,11 +5646,7 @@ mod tests {
             let adapter_bytes =
                 postcard::to_allocvec(&state).expect("a populated CodexStreamState always encodes");
             let snapshot = snapshot_from(AdapterResume {
-                point: ResumePoint {
-                    offset: 0,
-                    tail_hash: head_hash_of(&[]),
-                    tail_len: 0,
-                },
+                point: ResumePoint::default(),
                 adapter: crate::analysis::resume::AdapterSnapshot(adapter_bytes),
             });
 

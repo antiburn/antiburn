@@ -1878,6 +1878,82 @@ fn finding_evidence(
     evidence: &SessionEvidence,
     catalogs: &ReportCatalogs,
 ) -> Option<SessionHygieneFindingEvidencePayload> {
+    // A V2 session can mix reviewed requests with proxy routes. Only the
+    // requests that proved the finding belong in its explanation.
+    if evidence.capabilities.source_format == SourceFormat::OpenCodeSqliteV2
+        && matches!(
+            id,
+            BadgeId::OverpoweredSubagents | BadgeId::ObsoleteModel | BadgeId::FastModeOveruse
+        )
+    {
+        return opencode_model_finding(id, evidence, catalogs);
+    }
+    finding_evidence_from_groups(id, evidence, catalogs)
+}
+
+fn opencode_model_finding(
+    id: BadgeId,
+    evidence: &SessionEvidence,
+    catalogs: &ReportCatalogs,
+) -> Option<SessionHygieneFindingEvidencePayload> {
+    use antiburn_local::remediation::{FindingAssessment, FindingCause, assess_detector};
+    let FindingAssessment::Findings(findings) = assess_detector(id.detector(), evidence, catalogs)
+    else {
+        return None;
+    };
+    let mut main = BTreeSet::new();
+    let mut delegated = BTreeSet::new();
+    let mut obsolete = BTreeMap::new();
+    let mut delegated_turns = 0_u64;
+    for finding in findings {
+        match finding.cause() {
+            FindingCause::OverpoweredSubagents {
+                parent_model,
+                worker_model,
+                ..
+            } => {
+                main.insert(parent_model.clone());
+                delegated.insert(worker_model.clone());
+            }
+            FindingCause::OldModelUsage {
+                model, replacement, ..
+            } => {
+                obsolete.insert(model.clone(), replacement.clone());
+            }
+            FindingCause::OveruseOfFastMode {
+                delegated_turns: turns,
+                ..
+            } => {
+                delegated_turns = delegated_turns.saturating_add(*turns);
+            }
+            _ => return None,
+        }
+    }
+    match id {
+        BadgeId::OverpoweredSubagents => {
+            Some(SessionHygieneFindingEvidencePayload::OverpoweredSubagents {
+                main_models: main.into_iter().collect(),
+                delegated_models: delegated.into_iter().collect(),
+            })
+        }
+        BadgeId::ObsoleteModel => Some(SessionHygieneFindingEvidencePayload::ObsoleteModel {
+            models: obsolete
+                .into_iter()
+                .map(|(model, replacement)| HygieneObsoleteModelPayload { model, replacement })
+                .collect(),
+        }),
+        BadgeId::FastModeOveruse => {
+            Some(SessionHygieneFindingEvidencePayload::FastModeOveruse { delegated_turns })
+        }
+        _ => None,
+    }
+}
+
+fn finding_evidence_from_groups(
+    id: BadgeId,
+    evidence: &SessionEvidence,
+    catalogs: &ReportCatalogs,
+) -> Option<SessionHygieneFindingEvidencePayload> {
     match id {
         BadgeId::SessionOverdepth => {
             let context = observed(&evidence.context)?;
@@ -2162,6 +2238,53 @@ fn repeated_context_accounting_str(evidence: &SessionEvidence) -> Option<&'stati
     })
 }
 
+/// Send only the reason the stored evidence supports. A partial check does
+/// not imply that the reader failed to open the session.
+fn session_badge_reason(
+    id: BadgeId,
+    reason: NotAssessedReason,
+    evidence: &SessionEvidence,
+) -> &'static str {
+    use antiburn_local::analysis::{CoverageReason, EvidenceCoverage};
+    if evidence.capabilities.source_format != SourceFormat::OpenCodeSqliteV2 {
+        return not_assessed_reason_str(reason);
+    }
+    if id == BadgeId::ModelOverthinking && reason == NotAssessedReason::CapabilityMissing {
+        return "unsupportedEffort";
+    }
+    match evidence.coverage {
+        EvidenceCoverage::Partial(CoverageReason::IncompleteTail) => return "incompleteTail",
+        EvidenceCoverage::Partial(CoverageReason::ReadFailed) => return "readFailed",
+        EvidenceCoverage::Partial(CoverageReason::CapExceeded) => return "evidenceLimit",
+        _ => {}
+    }
+    match (id, reason) {
+        (BadgeId::ObsoleteModel, NotAssessedReason::EvidenceContractIncomplete) => {
+            "unknownModelRoute"
+        }
+        (BadgeId::FastModeOveruse, NotAssessedReason::EvidenceContractIncomplete) => {
+            "unknownSpeedRoute"
+        }
+        (BadgeId::FastModeOveruse, NotAssessedReason::SignalMissing) => "missingSpeed",
+        (
+            BadgeId::OverpoweredSubagents | BadgeId::FastModeOveruse,
+            NotAssessedReason::IncompleteEvidence,
+        ) if matches!(evidence.subagents, EvidenceValue::Partial { .. }) => "missingToolEvidence",
+        (
+            BadgeId::SessionOverdepth | BadgeId::ExcessCacheRehydration,
+            NotAssessedReason::IncompleteEvidence,
+        ) if observed(&evidence.eligibility)
+            .is_some_and(|counts| counts.depth_eligible_turns < counts.assistant_turns) =>
+        {
+            "missingRequestUsage"
+        }
+        (_, NotAssessedReason::IncompleteEvidence) if evidence.diagnostics.unallocated_usage => {
+            "unallocatedUsage"
+        }
+        _ => not_assessed_reason_str(reason),
+    }
+}
+
 impl SessionHygienePayload {
     pub fn from_badges(
         badges: impl IntoIterator<Item = SessionBadge>,
@@ -2211,7 +2334,13 @@ impl SessionHygienePayload {
                     } else {
                         None
                     };
-                    SessionHygieneBadgePayload::from_badge(badge, accounting, details)
+                    let mut payload =
+                        SessionHygieneBadgePayload::from_badge(badge, accounting, details);
+                    if let BadgeStatus::NotAssessed(reason) = badge.status {
+                        payload.not_assessed_reason =
+                            Some(session_badge_reason(badge.id, reason, evidence));
+                    }
+                    payload
                 })
                 .collect(),
             evidence_state,

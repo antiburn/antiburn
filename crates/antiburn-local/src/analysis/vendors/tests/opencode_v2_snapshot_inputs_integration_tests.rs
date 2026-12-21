@@ -169,3 +169,50 @@ fn split_text_requires_an_index_and_shares_the_message_budget() {
     assert!(snapshot(&db, 2, 1024).capacity_limit_reached);
     assert!(snapshot(&db, 3, full.bytes_visited - 1).capacity_limit_reached);
 }
+
+#[test]
+fn split_batches_keep_message_sequence_and_charge_unusable_parts() {
+    let db = database();
+    db.execute_batch(r#"CREATE TABLE session_part(session_id TEXT,message_id TEXT,ordinal INTEGER,type TEXT,call_id TEXT,data TEXT);
+        CREATE INDEX session_part_session_message_idx ON session_part(session_id,message_id,ordinal);
+        INSERT INTO session_message VALUES ('z','root','assistant',0,'{"content":[]}',0,0);
+        INSERT INTO session_part VALUES
+            ('root','a',0,'unknown',NULL,'{"type":"unknown"}'),
+            ('root','a',1,'text',NULL,'{"type":"text","messageID":"z","text":"wrong"}'),
+            ('root','a',2,'text',NULL,'{"type":"text","text":"second"}'),
+            ('root','z',4,'text',NULL,'{"type":"text","text":"first"}'),
+            ('root','z',5,'tool','call',zeroblob(8388609));"#).unwrap();
+    let mut messages = Vec::new();
+    let summary = visit_snapshot_connection(
+        &db,
+        "root",
+        &|| false,
+        &mut |message| {
+            messages.push(message);
+            Ok(())
+        },
+        8,
+        2048,
+    )
+    .unwrap();
+    assert_eq!(summary.rows_seen, 8);
+    assert_eq!(summary.oversized_rows, 1);
+    assert_eq!(summary.malformed_rows, 2);
+    assert_eq!(messages[0].value["content"][0]["text"], "first");
+    assert_eq!(messages[0].split_ordinals, [4]);
+    assert_eq!(messages[1].value["content"][0]["text"], "second");
+    assert_eq!(messages[1].split_ordinals, [2]);
+    let schema = super::v2_inputs::part_layout(&db).unwrap();
+    let checks = std::cell::Cell::new(0);
+    let result = schema.read(
+        &db,
+        "root",
+        &["a", "z"],
+        &|| {
+            checks.set(checks.get() + 1);
+            checks.get() == 3
+        },
+        (8, 2048),
+    );
+    assert!(matches!(result,Err(error) if error.to_string().contains("cancelled")));
+}

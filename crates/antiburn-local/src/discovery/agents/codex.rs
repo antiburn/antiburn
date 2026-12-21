@@ -231,6 +231,7 @@ pub(super) struct RolloutOrigin {
     pub parent_thread_id: Option<String>,
     /// Whether Codex marks this rollout as spawned rather than user top-level.
     pub subagent: bool,
+    pub fork_or_side_chat: bool,
     /// Whether the source is an internal review/guardian/compaction rollout.
     pub internal: bool,
     /// Optional spawned-agent role used as a WSL-safe display label.
@@ -311,9 +312,11 @@ fn parse_rollout_origin(line: &str, expected_id: Option<&str>) -> RolloutOrigin 
         _ => None,
     };
     let thread_id = (kind != CodexRolloutKind::Unverified).then(|| payload.id.clone());
+    let fork_or_side_chat = payload.is_fork_or_side_chat();
     let (role, nickname) = payload.spawn_labels();
     RolloutOrigin {
         thread_id,
+        fork_or_side_chat,
         parent_thread_id,
         subagent: matches!(
             kind,
@@ -735,16 +738,34 @@ pub(super) fn state_db_paths_resolved() -> Vec<PathBuf> {
     state_db_paths(&home, codex_home.as_deref())
 }
 
-/// A Codex session's display title text without provenance.
-pub(super) async fn session_title_text(session_id: &str) -> Option<String> {
-    let home = home_dir()?;
-    let codex_home = std::env::var("CODEX_HOME").ok().map(PathBuf::from);
-    if let Some(title) = indexed_session_title_in(&home, codex_home.as_deref(), session_id).await {
+/// Resolve titles only from the rollout's own store. Mounted stores use JSONL only.
+pub async fn indexed_title_for_rollout(path: &Path, session_id: &str) -> Option<ResolvedTitle> {
+    indexed_titles_for_rollout_store(path, &[session_id.to_owned()])
+        .await
+        .remove(session_id)
+        .flatten()
+}
+
+/// Batch IDs from the same store as `path`. Keep separate results for each store.
+/// A `None` entry means the index cleared the title. Omit unknown IDs.
+pub async fn indexed_titles_for_rollout_store(
+    path: &Path,
+    ids: &[String],
+) -> HashMap<String, Option<ResolvedTitle>> {
+    let Some(home) = codex_home_from_rollout(path) else {
+        return HashMap::new();
+    };
+    let state = crate::platform::environment::DiscoveryEnvironment::from_mounted_path(path)
+        .is_native()
+        .then(|| home.join("state_5.sqlite"));
+    indexed_titles_from_stores(state, [home.join("session_index.jsonl")], ids).await
+}
+
+pub(super) async fn session_title_text(path: &Path, session_id: &str) -> Option<String> {
+    if let Some(title) = indexed_title_for_rollout(path, session_id).await {
         return Some(title.text);
     }
-    let dirs = all_log_dirs().await;
-    let path = find_session_file_by_id(&dirs, session_id).await?;
-    scanner::parse_session_metadata(&path).await.title
+    scanner::parse_session_metadata(path).await.title
 }
 
 #[derive(Default)]
@@ -906,26 +927,11 @@ struct SessionIndexRow {
 }
 
 async fn read_session_title_from_index(path: &Path, session_id: &str) -> Option<String> {
-    let content = crate::discovery::source_fs::asynchronous::read_to_string(path)
+    let path = path.to_owned();
+    let id = session_id.to_owned();
+    tokio::task::spawn_blocking(move || index_titles(&path)?.get(&id)?.clone())
         .await
-        .ok()?;
-    let mut latest_title = None;
-
-    for line in content.lines() {
-        let Ok(row) = serde_json::from_str::<SessionIndexRow>(line) else {
-            continue;
-        };
-        if row.id != session_id {
-            continue;
-        }
-
-        latest_title = row
-            .thread_name
-            .map(|title| title.trim().to_string())
-            .filter(|title| !title.is_empty());
-    }
-
-    latest_title
+        .ok()?
 }
 
 async fn indexed_session_titles_in(
@@ -933,9 +939,25 @@ async fn indexed_session_titles_in(
     codex_home: Option<&Path>,
     session_ids: &[String],
 ) -> HashMap<String, ResolvedTitle> {
+    indexed_titles_from_stores(
+        state_db_paths(home, codex_home),
+        session_index_paths(home, codex_home),
+        session_ids,
+    )
+    .await
+    .into_iter()
+    .filter_map(|(id, title)| title.map(|title| (id, title)))
+    .collect()
+}
+
+async fn indexed_titles_from_stores(
+    databases: impl IntoIterator<Item = PathBuf>,
+    indexes: impl IntoIterator<Item = PathBuf>,
+    session_ids: &[String],
+) -> HashMap<String, Option<ResolvedTitle>> {
     let mut resolved = HashMap::new();
     let mut state_fallbacks = HashMap::new();
-    for path in state_db_paths(home, codex_home) {
+    for path in databases {
         if !crate::discovery::source_fs::asynchronous::try_exists(&path)
             .await
             .unwrap_or(false)
@@ -947,7 +969,7 @@ async fn indexed_session_titles_in(
             .await
             .unwrap_or_default();
         for (session_id, title) in titles.preferred {
-            resolved.entry(session_id).or_insert(title);
+            resolved.entry(session_id).or_insert(Some(title));
         }
         for (session_id, title) in titles.fallback {
             state_fallbacks.entry(session_id).or_insert(title);
@@ -959,54 +981,81 @@ async fn indexed_session_titles_in(
         .filter(|session_id| !resolved.contains_key(*session_id))
         .cloned()
         .collect();
-    for path in session_index_paths(home, codex_home) {
+    for path in indexes {
         if wanted.is_empty() {
             break;
         }
-        let query_wanted = wanted.clone();
-        let latest = tokio::task::spawn_blocking(move || query_index_titles(&path, &query_wanted))
-            .await
-            .unwrap_or_default();
-        for (session_id, text) in latest {
-            wanted.remove(&session_id);
+        let Ok(Some(latest)) = tokio::task::spawn_blocking(move || index_titles(&path)).await
+        else {
+            continue;
+        };
+        wanted.retain(|session_id| {
+            let Some(text) = latest.get(session_id) else {
+                return true;
+            };
             resolved.insert(
-                session_id,
-                ResolvedTitle::new(text, TitleSource::AiGenerated),
+                session_id.clone(),
+                text.clone().map(|text| ResolvedTitle::new(text, TitleSource::AiGenerated)),
             );
-        }
+            false
+        });
     }
     for (session_id, title) in state_fallbacks {
-        resolved.entry(session_id).or_insert(title);
+        resolved.entry(session_id).or_default().get_or_insert(title);
     }
     resolved
 }
 
-fn query_index_titles(path: &Path, wanted: &HashSet<String>) -> HashMap<String, String> {
-    let Ok(file) = crate::discovery::source_fs::open(path) else {
-        return HashMap::new();
+type IndexTitles = std::sync::Arc<HashMap<String, Option<String>>>;
+type CachedIndex = (crate::discovery::SourceStat, IndexTitles);
+
+/// Serialize reads for a store. Check the open handle and the path again after a read.
+fn index_titles(path: &Path) -> Option<IndexTitles> {
+    use crate::discovery::{SourceStat, source_fs};
+    use std::sync::{Arc, LazyLock, Mutex};
+    type Store = Arc<Mutex<Option<CachedIndex>>>;
+    static STORES: LazyLock<Mutex<HashMap<PathBuf, Store>>> = LazyLock::new(Default::default);
+    let store = {
+        let mut stores = STORES.lock().ok()?;
+        if stores.len() >= 8 && !stores.contains_key(path) {
+            stores.clear();
+        }
+        stores.entry(path.to_owned()).or_default().clone()
     };
+    let mut cache = store.lock().ok()?;
+    let file = source_fs::open(path).ok()?;
+    let stat = SourceStat::from_open_std_file(&file)?;
+    if let Some((previous, titles)) = cache.as_ref()
+        && previous == &stat
+    {
+        return Some(titles.clone());
+    }
+    *cache = None;
     let mut latest = HashMap::new();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        let Ok(row) = serde_json::from_str::<SessionIndexRow>(&line) else {
+    for line in BufReader::new(&file).lines() {
+        let Ok(row) = serde_json::from_str::<SessionIndexRow>(&line.ok()?) else {
             continue;
         };
-        if !wanted.contains(&row.id) {
-            continue;
-        }
         let title = row
             .thread_name
             .map(|title| title.trim().to_string())
             .filter(|title| !title.is_empty());
-        match title {
-            Some(title) => {
-                latest.insert(row.id, title);
-            }
-            None => {
-                latest.remove(&row.id);
-            }
-        }
+        latest.insert(row.id, title);
     }
-    latest
+    if SourceStat::from_open_std_file(&file)? != stat
+        || SourceStat::from_open_std_file(&source_fs::open(path).ok()?)? != stat
+    {
+        return None;
+    }
+    let titles = Arc::new(latest);
+    if stat.identity.is_some()
+        && stat.changed_nanos.is_some()
+        && stat.modified_nanos.is_some()
+        && stat.size <= 16 * 1024 * 1024
+    {
+        *cache = Some((stat, titles.clone()));
+    }
+    Some(titles)
 }
 
 /// Find the rollout file for a given Codex session UUID by filename suffix.
@@ -1189,6 +1238,49 @@ mod tests {
             index_title_for_rollout(&rollout, "thread").await.as_deref(),
             Some("Latest")
         );
+    }
+
+    #[test]
+    fn index_generation_tracks_renames_clears_replacement_and_store_identity() {
+        use std::io::Write;
+        let a = TempDir::new().unwrap();
+        let b = TempDir::new().unwrap();
+        let first = a.path().join("session_index.jsonl");
+        let second = b.path().join("session_index.jsonl");
+        let row = |title: &str| format!("{{\"id\":\"same\",\"thread_name\":\"{title}\"}}\n");
+        std::fs::write(&first, row("old")).unwrap();
+        std::fs::write(&second, row("two")).unwrap();
+        let initial = index_titles(&first).unwrap();
+        assert_eq!(initial["same"].as_deref(), Some("old"));
+        assert!(std::sync::Arc::ptr_eq(
+            &initial,
+            &index_titles(&first).unwrap()
+        ));
+        assert_eq!(index_titles(&second).unwrap()["same"].as_deref(), Some("two"));
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&first)
+            .unwrap();
+        file.write_all(row("new").as_bytes()).unwrap();
+        assert_eq!(index_titles(&first).unwrap()["same"].as_deref(), Some("new"));
+        file.write_all(row("").as_bytes()).unwrap();
+        assert_eq!(index_titles(&first).unwrap()["same"], None);
+        drop(file);
+        let prior_time = std::fs::metadata(&first).unwrap().modified().unwrap();
+        let replacement = a.path().join("replacement");
+        std::fs::write(&replacement, [row("old"), row(""), row("end")].concat()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(prior_time)
+            .unwrap();
+        std::fs::remove_file(&first).unwrap();
+        std::fs::rename(replacement, &first).unwrap();
+        assert_eq!(index_titles(&first).unwrap()["same"].as_deref(), Some("end"));
+        std::fs::remove_file(&first).unwrap();
+        assert!(index_titles(&first).is_none());
+        assert_eq!(index_titles(&second).unwrap()["same"].as_deref(), Some("two"));
     }
 
     #[test]
@@ -1607,6 +1699,34 @@ mod tests {
             CodexExplorer.recover_session_id_from_path(&path).as_deref(),
             Some(session_id)
         );
+    }
+
+    #[tokio::test]
+    async fn scoped_titles_keep_duplicate_thread_ids_in_their_own_stores() {
+        let home = TempDir::new().unwrap();
+        for name in ["default", "override"] {
+            let store = home.path().join(name);
+            tokio::fs::create_dir_all(store.join("sessions"))
+                .await
+                .unwrap();
+            seed_current_state_db(
+                &store.join("state_5.sqlite"),
+                &[("thread", Some(name), "prompt", "prompt")],
+            );
+            tokio::fs::write(
+                store.join("session_index.jsonl"),
+                "{\"id\":\"thread\",\"thread_name\":\"stale\"}\n",
+            )
+            .await
+            .unwrap();
+        }
+        for name in ["override", "default"] {
+            let path = home.path().join(name).join("sessions/rollout.jsonl");
+            assert_eq!(
+                indexed_title_for_rollout(&path, "thread").await,
+                Some(ResolvedTitle::new(name, TitleSource::UserRename))
+            );
+        }
     }
 
     #[tokio::test]

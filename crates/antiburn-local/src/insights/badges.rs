@@ -1,4 +1,4 @@
-use crate::analysis::{EvidenceCoverage, SessionEvidence};
+use crate::analysis::SessionEvidence;
 
 use super::{DetectorId, DetectorSelection};
 use crate::checks::requirements::{clean_fact_unsupported, clean_facts_complete, eligible};
@@ -92,9 +92,7 @@ fn badge_status(
         }
         Observation::SignalMissing => BadgeStatus::NotAssessed(NotAssessedReason::SignalMissing),
         Observation::NoFinding => {
-            if clean_facts_complete(detector, evidence)
-                && evidence.coverage == EvidenceCoverage::Complete
-            {
+            if clean_facts_complete(detector, evidence) {
                 BadgeStatus::Clean
             } else if clean_fact_unsupported(detector, evidence) {
                 // A complete read cannot supply a capability the source lacks.
@@ -112,10 +110,10 @@ mod tests {
 
     use crate::analysis::{
         ANALYZER_REVISION, ContextEvidence, CoverageReason, EVIDENCE_SCHEMA_REVISION,
-        EvidenceSource, EvidenceValue, ModelTokens, PARSER_REVISION, RelationConfidence,
-        RelationProvenance, RepeatedContext, RepeatedContextAccounting, SessionEvidence,
-        SessionEvidenceAccumulator, SourceCapabilities, SourceKind, SubagentChild, TurnCounts,
-        TurnFacts,
+        EvidenceCoverage, EvidenceSource, EvidenceValue, ModelTokens, PARSER_REVISION,
+        RelationConfidence, RelationProvenance, RepeatedContext, RepeatedContextAccounting,
+        SessionEvidence, SessionEvidenceAccumulator, SourceCapabilities, SourceKind, SubagentChild,
+        TurnCounts, TurnFacts,
     };
     use crate::checks::test_support::claude_evidence;
     use crate::insights::{

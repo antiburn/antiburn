@@ -620,11 +620,7 @@ fn resumed_parts(values: &[Value], boundaries: &[usize]) -> Vec<ContentPart> {
     });
     let mut snapshot = StreamSnapshot {
         revision: RESUME_SNAPSHOT_REVISION,
-        resume: ResumePoint {
-            offset: 0,
-            tail_hash: head_hash_of(&[]),
-            tail_len: 0,
-        },
+        resume: ResumePoint::default(),
         adapter: reader_for("claude").empty_resume_state().unwrap(),
         metrics: SessionMetricsAccumulator::new("claude", "scope-test"),
         evidence: EvidenceSnapshot {

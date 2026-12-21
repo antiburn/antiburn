@@ -18,6 +18,16 @@ export type InsightsNotAssessedReason =
   | "incompleteEvidence"
   | "evidenceContractIncomplete"
   | "signalMissing"
+  | "unsupportedEffort"
+  | "unknownModelRoute"
+  | "unknownSpeedRoute"
+  | "missingSpeed"
+  | "missingToolEvidence"
+  | "missingRequestUsage"
+  | "unallocatedUsage"
+  | "incompleteTail"
+  | "readFailed"
+  | "evidenceLimit"
 
 export interface ChecksCategoryPayload {
   /** Agents with findings, or complete clean results when no finding exists. */

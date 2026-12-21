@@ -119,11 +119,18 @@ pub(super) async fn locate_subagent(
 /// The native roster also has an exact SQLite edge. A child can lack the
 /// modern header edge, but cannot declare an internal origin or another parent.
 async fn native_child_matches(path: &Path, sessions: &Path, parent_id: &str) -> bool {
-    if !path.starts_with(sessions) {
+    if !path.strip_prefix(sessions).is_ok_and(|relative| {
+        relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    }) || path.extension().is_none_or(|ext| ext != "jsonl")
+        || thread_id_from_rollout_path(path).is_none()
+    {
         return false;
     }
     let child = rollout_origin(path).await;
     !child.internal
+        && (child.subagent || !child.fork_or_side_chat)
         && child.thread_id.as_deref().is_some_and(|id| id != parent_id)
         && child
             .parent_thread_id
@@ -156,7 +163,7 @@ pub(super) async fn subagent_label(path: &Path) -> String {
         return label_from_title(title);
     }
     let title = match thread_id_from_rollout_path(path) {
-        Some(id) => session_title_text(&id).await,
+        Some(id) => session_title_text(path, &id).await,
         None => None,
     };
     label_from_title(title)
@@ -242,6 +249,7 @@ async fn list_subagents_in<F: Future<Output = Vec<PathBuf>>>(
     let mut log_dirs = Vec::new();
     for (child_id, db_path) in rows {
         if let Some(path) = db_path
+            && thread_id_from_rollout_path(&path).as_deref() == Some(child_id.as_str())
             && crate::discovery::source_fs::asynchronous::try_exists(&path)
                 .await
                 .unwrap_or(false)
@@ -252,7 +260,9 @@ async fn list_subagents_in<F: Future<Output = Vec<PathBuf>>>(
         if let Some(discover) = discover_log_dirs.take() {
             log_dirs = discover().await;
         }
-        if let Some(path) = find_session_file_by_id(&log_dirs, &child_id).await {
+        if let Some(path) = find_session_file_by_id(&log_dirs, &child_id).await
+            && thread_id_from_rollout_path(&path).as_deref() == Some(child_id.as_str())
+        {
             out.push(path);
         }
     }
@@ -835,6 +845,56 @@ mod tests {
         let label = label_from_title(Some(long));
         assert_eq!(label.chars().count(), SUBAGENT_LABEL_MAX_CHARS + 1); // + ellipsis
         assert!(label.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn native_roster_checks_edge_filename_and_first_header_before_copied_records() {
+        let home = TempDir::new().unwrap();
+        let sessions = home.path().join("sessions");
+        tokio::fs::create_dir_all(&sessions).await.unwrap();
+        let parent = sessions.join(rollout_name(PARENT));
+        let child = sessions.join(rollout_name(CHILD_A));
+        let other = sessions.join(rollout_name(CHILD_B));
+        let header = |id: &str| {
+            format!(r#"{{"type":"session_meta","payload":{{"id":"{id}","source":"cli"}}}}"#)
+        };
+        tokio::fs::write(&parent, header(PARENT)).await.unwrap();
+        tokio::fs::write(&other, header(CHILD_B)).await.unwrap();
+        let db = home.path().join("state_5.sqlite");
+        seed_spawn_db(
+            &db,
+            &[(PARENT, CHILD_A, "open")],
+            &[(CHILD_A, other.to_str().unwrap())],
+        );
+        assert!(list_subagents(&parent).await.is_empty());
+        assert_eq!(locate_subagent(&parent, CHILD_A).await, None);
+        Connection::open(db)
+            .unwrap()
+            .execute(
+                "UPDATE threads SET rollout_path = ?1",
+                [child.to_str().unwrap()],
+            )
+            .unwrap();
+        for first in [
+            header(CHILD_B),
+            format!(
+                r#"{{"type":"session_meta","payload":{{"id":"{CHILD_A}","source":"cli","forked_from_id":"{PARENT}"}}}}"#
+            ),
+            format!(
+                r#"{{"type":"session_meta","payload":{{"id":"{CHILD_A}","source":"cli","thread_source":"tui_side_chat","attached_thread":true,"forked_from_id":"{PARENT}"}}}}"#
+            ),
+        ] {
+            tokio::fs::write(&child, format!("{first}\n{}\n", header(CHILD_A)))
+                .await
+                .unwrap();
+            assert!(list_subagents(&parent).await.is_empty());
+            assert_eq!(locate_subagent(&parent, CHILD_A).await, None);
+        }
+        tokio::fs::write(&child, format!("{}\n{}\n", header(CHILD_A), header(PARENT)))
+            .await
+            .unwrap();
+        assert_eq!(list_subagents(&parent).await, std::slice::from_ref(&child));
+        assert_eq!(locate_subagent(&parent, CHILD_A).await, Some(child));
     }
 
     #[tokio::test]

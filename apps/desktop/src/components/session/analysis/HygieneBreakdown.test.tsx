@@ -198,7 +198,7 @@ describe("HygieneBreakdown", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "4/5 passed" }))
     expect(screen.queryByRole("button", { name: "Overpowered subagents details" })).toBeNull()
-    expect(screen.queryByText("couldn't read the whole session log")).toBeNull()
+    expect(screen.queryByText("the session lacks some evidence this check needs")).toBeNull()
   })
 
   it("keeps failing checks visible when the rollup closes", () => {

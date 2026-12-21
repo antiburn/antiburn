@@ -439,11 +439,8 @@ fn parse_reset_clock(text: &str) -> Option<QuotaResetClock> {
 /// (the shell's own resume-as-fork link, phase 2). Either source can be
 /// empty; a session with neither kind of fork returns an empty set.
 ///
-/// Both parent files are re-read on every pass — a resume snapshot does not
-/// cover them, since they are not `path` itself. This is deliberate, not an
-/// oversight: a fork parent's leading records never change once written, so
-/// the re-read is cheap and keeps the skip set correct without its own
-/// resume tracking.
+/// A parent can appear or change between passes. Read linked forks in
+/// full so the same skip set applies to every record.
 fn replay_skip_uuids(path: &Path, fork_parent_session_id: Option<&str>) -> HashSet<String> {
     let mut uuids = sidecar_fork_skip_uuids(path);
     uuids.extend(fork_parent_session_skip_uuids(path, fork_parent_session_id));
@@ -762,26 +759,10 @@ impl ClaudeSessionReader {
         .with_context(|| format!("reading claimed Claude session {}", input.session_id))
     }
 
-    /// Streams a file from a verified [`StreamSnapshot`], restoring
-    /// [`ClaudeStreamState`] from `resume.adapter` and reading only the
-    /// bytes past `resume.resume.offset`.
-    ///
-    /// Unlike [`Self::visit_claimed`], this always reads to the current end
-    /// of file and rechecks with [`PinnedSource::recheck_full`]: the
-    /// snapshot's `ResumePoint` already proves the claimed prefix is
-    /// unchanged (`PinnedSource::open_resumed`'s tail-hash check), so there
-    /// is no separate evidenced/absent append-only distinction to make for
-    /// the new bytes — only whether a writer changed the file during this
-    /// read.
-    ///
-    /// "Unsettled" rule: Claude has no case today where its end-of-stream
-    /// state is unsafe to resume from. Every event's usage is fully
-    /// deduplicated as it arrives ([`ClaudeStreamState::dedup_usage`]), and
-    /// `pending_commands` — resolved only in [`ClaudeStreamState::into_summary`]
-    /// — carry forward unresolved in the serialized state itself, so a
-    /// resumed pass keeps resolving them exactly as a single continuous
-    /// pass would. This method's `resume` is `None` only when `outcome`
-    /// is [`VisitOutcome::SourceChanged`].
+    /// Verify the full prefix, restore [`ClaudeStreamState`], and parse
+    /// the suffix. Recheck the file before publishing the summary.
+    /// A linked fork, changed file or unfinished line prevents resume. Keep pending
+    /// commands in the snapshot until the summary resolves them.
     pub fn visit_claimed_resumed(
         &self,
         input: &SessionInput,
@@ -799,11 +780,29 @@ impl ClaudeSessionReader {
             let RawSource::File(path) = &input.source else {
                 anyhow::bail!("a claimed Claude source must be a file");
             };
-            // Reruns on every pass: it reads the fork parent's own file, a
-            // source this snapshot does not cover. See the module doc.
-            let replayed_uuids = replay_skip_uuids(path, input.fork_parent_session_id.as_deref());
-            let mut pinned = match PinnedSource::open_resumed(path, claim.clone(), &resume.resume)?
+            if input.fork_parent_session_id.is_some()
+                || read_fork_meta(path).is_some_and(|meta| meta.is_fork)
             {
+                // A newly linked parent can change ownership of earlier rows.
+                // Let the caller discard its restored sink before a full pass.
+                let outcome = if resume.resume.offset == 0 {
+                    self.visit_claimed(input, claim, AppendOnlyGuarantee::Absent, cancel, sink)?
+                } else {
+                    VisitOutcome::SourceChanged(
+                        crate::analysis::SourceChangedReason::ResumeTailMismatch,
+                    )
+                };
+                return Ok(ResumedVisit {
+                    outcome,
+                    resume: None,
+                });
+            }
+            let mut pinned = match PinnedSource::open_resumed_with_cancel(
+                path,
+                claim.clone(),
+                &resume.resume,
+                cancel,
+            )? {
                 Ok(pinned) => pinned,
                 Err(reason) => {
                     return Ok(ResumedVisit {
@@ -825,7 +824,7 @@ impl ClaudeSessionReader {
                 BufReader::new(pinned.reader_from(resume.resume.offset, u64::MAX)),
                 cancel,
                 sink,
-                &replayed_uuids,
+                &HashSet::new(),
                 initial_state,
             )?;
             let outcome = match pinned.recheck_full()? {
@@ -833,6 +832,13 @@ impl ClaudeSessionReader {
                 None => VisitOutcome::AcceptedFull,
             };
             if matches!(outcome, VisitOutcome::SourceChanged(_)) {
+                return Ok(ResumedVisit {
+                    outcome,
+                    resume: None,
+                });
+            }
+            if !pinned.at_record_boundary() {
+                sink.finish(state.into_summary());
                 return Ok(ResumedVisit {
                     outcome,
                     resume: None,
@@ -2199,11 +2205,7 @@ mod tests {
     /// start: [`PinnedSource::open_resumed`]'s offset-zero case.
     fn fresh_snapshot() -> StreamSnapshot {
         snapshot_from(AdapterResume {
-            point: ResumePoint {
-                offset: 0,
-                tail_hash: head_hash_of(&[]),
-                tail_len: 0,
-            },
+            point: ResumePoint::default(),
             adapter: ClaudeSessionReader::empty_adapter_snapshot(),
         })
     }
@@ -2918,6 +2920,74 @@ mod tests {
             r#"{"agentType":"general-purpose","toolUseId":"toolu_x","spawnDepth":1,"model":"sonnet"}"#,
         );
         assert!(sidecar_fork_skip_uuids(&path).is_empty());
+    }
+
+    #[test]
+    fn a_missing_fork_parent_that_appears_before_append_changes_prefix_ownership() {
+        let dir = TempDir::new().unwrap();
+        let inherited = FIRST_RECORD.replacen('{', r#"{"uuid":"inherited","#, 1);
+        let path = write_source(&dir, inherited.as_bytes());
+        let mut input = file_input(&path);
+        input.fork_parent_session_id = Some("parent".into());
+        let read = || {
+            let mut sink = SessionCollector::new("claude", "claimed-session");
+            let visit = ClaudeSessionReader
+                .visit_claimed_resumed(
+                    &input,
+                    &claim_for_path(&path),
+                    &fresh_snapshot(),
+                    &|| false,
+                    &mut sink,
+                )
+                .unwrap();
+            assert_eq!(visit.outcome, VisitOutcome::AcceptedFull);
+            assert!(visit.resume.is_none());
+            sink.into_session().unwrap().events
+        };
+        let first = read();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].uuid.as_deref(), Some("inherited"));
+        std::fs::write(dir.path().join("parent.jsonl"), &inherited).unwrap();
+        std::fs::write(&path, format!("{inherited}{SECOND_RECORD}")).unwrap();
+        let after = read();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].uuid, None);
+    }
+
+    #[test]
+    fn a_new_fork_sidecar_rejects_an_existing_snapshot_before_delivery() {
+        let dir = TempDir::new().unwrap();
+        let path = write_subagent_file(dir.path(), "sess", "child", FIRST_RECORD);
+        let input = file_input(&path);
+        let mut first = SessionCollector::new("claude", "claimed-session");
+        let visit = ClaudeSessionReader
+            .visit_claimed_resumed(
+                &input,
+                &claim_for_path(&path),
+                &fresh_snapshot(),
+                &|| false,
+                &mut first,
+            )
+            .unwrap();
+        let snapshot = snapshot_from(visit.resume.unwrap());
+        write_subagent_meta(
+            &path,
+            r#"{"agentType":"fork","isFork":true,"parentAgentId":"parent"}"#,
+        );
+        std::fs::write(&path, format!("{FIRST_RECORD}{SECOND_RECORD}")).unwrap();
+        let mut sink = OrderedRecordSink::default();
+        let visit = ClaudeSessionReader
+            .visit_claimed_resumed(
+                &input,
+                &claim_for_path(&path),
+                &snapshot,
+                &|| false,
+                &mut sink,
+            )
+            .unwrap();
+        assert!(matches!(visit.outcome, VisitOutcome::SourceChanged(_)));
+        assert!(visit.resume.is_none());
+        assert!(sink.records.is_empty());
     }
 
     #[test]

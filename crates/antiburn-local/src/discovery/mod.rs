@@ -1299,6 +1299,13 @@ async fn session_source_read(
                 agent_type,
             )
             .await;
+            if agent_type == Some(AgentKind::Pi) {
+                let current = source_fs::asynchronous::open(path).await.ok()?;
+                let generation = SourceStat::from_open_file(&current).await?;
+                if generation.identity.is_none() || stat.as_ref() != Some(&generation) {
+                    return None;
+                }
+            }
             Some(SourceRead {
                 metadata,
                 stat,

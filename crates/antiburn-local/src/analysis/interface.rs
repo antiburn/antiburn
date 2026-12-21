@@ -1001,9 +1001,7 @@ pub enum SourceChangedReason {
         boundary: u64,
     },
     FingerprintMismatch,
-    /// A resumed open's file is shorter than the claimed resume offset, or
-    /// the trailing window before that offset no longer hashes to the
-    /// claimed tail hash. See [`crate::analysis::source_validity::ResumePoint`].
+    /// The saved prefix is missing, changed, or ends inside a record.
     ResumeTailMismatch,
 }
 

@@ -351,10 +351,12 @@ struct Core {
 /// this equals `Usage::context_tokens()`.
 const CORE_SQL: &str = "SELECT
     COUNT(*),
-    COALESCE(SUM(role = 'assistant'), 0),
+    COALESCE(SUM(role = 'assistant' AND (?2 != 'opencode' OR scope = 'main')), 0),
     COALESCE(SUM(role = 'tool'), 0),
-    COALESCE(SUM((input_tokens + cache_read_tokens + cache_write_tokens) > 0), 0),
-    COALESCE(MAX(input_tokens + cache_read_tokens + cache_write_tokens), 0),
+    COALESCE(SUM((input_tokens + cache_read_tokens + cache_write_tokens) > 0)
+        FILTER (WHERE ?2 != 'opencode' OR (scope = 'main' AND role = 'assistant')), 0),
+    COALESCE(MAX(input_tokens + cache_read_tokens + cache_write_tokens)
+        FILTER (WHERE ?2 != 'opencode' OR (scope = 'main' AND role = 'assistant')), 0),
     COALESCE(MIN(ts_ms), 0),
     COALESCE(MAX(ts_ms), 0),
     COALESCE(SUM(ts_ms IS NOT NULL), 0),
@@ -546,6 +548,7 @@ const TOP_DEPTH_EXAMPLES_SQL: &str = "SELECT ts_ms,
         (input_tokens + cache_read_tokens + cache_write_tokens) AS depth, model
    FROM turn
   WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3 AND claim_fence IN (?4, ?5) AND (claim_fence = ?4 OR (claim_fence = ?5 AND source_key IN (SELECT value FROM json_each(?6))))
+    AND (?2 != 'opencode' OR (scope = 'main' AND role = 'assistant'))
     AND ts_ms IS NOT NULL
     AND (input_tokens + cache_read_tokens + cache_write_tokens) > 0
   ORDER BY depth DESC, ts_ms ASC, thread_id, turn_index, rowid

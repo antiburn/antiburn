@@ -321,7 +321,11 @@ impl SessionEvidenceAccumulator {
         } else {
             None
         };
-        if event.thinking_mode.is_none() && event.speed.is_none() && reviewed_route.is_none() {
+        if event.thinking_mode.is_none()
+            && event.speed.is_none()
+            && reviewed_route.is_none()
+            && self.capabilities.source_format != crate::analysis::SourceFormat::OpenCodeSqliteV2
+        {
             return;
         }
         let truncated_before = self.diagnostics.truncated_strings.len();
@@ -646,7 +650,9 @@ impl SessionEvidenceAccumulator {
                 capped
             });
             if self.subagent_examples.len() == MAX_EVIDENCE_EXAMPLES {
-                self.subagents_cap_exceeded = true;
+                // V2 keeps the complete links separately from the display sample.
+                self.subagents_cap_exceeded |= self.capabilities.source_format
+                    != crate::analysis::SourceFormat::OpenCodeSqliteV2;
                 self.note_collection_cap("subagents.examples");
             } else {
                 self.subagent_examples.push(SubagentExample {
@@ -904,6 +910,7 @@ impl SessionEvidenceAccumulator {
     /// capping the merged collections the same way the parent caps its
     /// own records.
     fn fold_child_diagnostics(&mut self, child: &ParseDiagnostics) {
+        self.diagnostics.unallocated_usage |= child.unallocated_usage;
         self.diagnostics.records_observed = self
             .diagnostics
             .records_observed
@@ -949,6 +956,9 @@ impl SessionEvidenceAccumulator {
     /// Folds the end-of-stream facts without taking them.
     pub fn observe_summary(&mut self, summary: &SessionSummary) {
         self.observe_initial_context(summary);
+        self.diagnostics.unallocated_usage |= summary
+            .accounting
+            .is_some_and(|accounting| accounting.has_unallocated_request_usage());
         for reason in &summary.coverage_gaps {
             self.set_record_loss_reason(CoverageReason::from(*reason));
         }
@@ -1159,8 +1169,23 @@ impl SessionEvidenceAccumulator {
         // parent-only, so a child's coverage cannot touch them. Neither
         // changes the session-level `coverage` — the child's own evidence
         // (when it streamed) already reports its own loss.
-        let child_dependent_partial: Option<CoverageReason> = self.child_loss_reason.or({
-            (self.diagnostics.children_unreadable > 0).then_some(CoverageReason::ReadFailed)
+        let child_dependent_partial = self.child_loss_reason.or_else(|| {
+            if self.diagnostics.children_unreadable > 0 {
+                Some(CoverageReason::ReadFailed)
+            } else if self.capabilities.source_format == crate::analysis::SourceFormat::PiV3Jsonl
+                && (self.subagents_cap_exceeded
+                    || self.subagent_linkage_incomplete
+                    || self
+                        .subagent_children
+                        .iter()
+                        .any(|child| child.observed_child_models.is_empty()))
+            {
+                // Discovery may omit a missing, oversized or unverified worker.
+                // A different readable child cannot establish this call's model.
+                Some(CoverageReason::AttributionIncomplete)
+            } else {
+                None
+            }
         });
 
         let mut diagnostics = self.diagnostics.clone();
@@ -1342,7 +1367,10 @@ impl SessionEvidenceAccumulator {
         let coverage_reason = self
             .record_loss_reason
             .or((self.session_cap_exceeded || diagnostic_cap_exceeded)
-                .then_some(CoverageReason::CapExceeded));
+                .then_some(CoverageReason::CapExceeded))
+            .or(diagnostics
+                .unallocated_usage
+                .then_some(CoverageReason::UnallocatedUsage));
         let coverage =
             coverage_reason.map_or(EvidenceCoverage::Complete, EvidenceCoverage::Partial);
 
@@ -1460,6 +1488,12 @@ impl SessionEvidenceAccumulator {
                 }
             } else if !self.capabilities.subagent_relationships
                 || self.subagent_linkage_incomplete
+                || (self.capabilities.source_format
+                    == crate::analysis::SourceFormat::OpenCodeSqliteV2
+                    && subagents
+                        .children
+                        .iter()
+                        .any(|child| child.observed_child_models.is_empty()))
                 || facts.delegated_model_missing
                 || facts.duplicate_turn_identities > 0
             {

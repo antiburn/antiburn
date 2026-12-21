@@ -14,7 +14,9 @@ use async_trait::async_trait;
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 
+mod claimed;
 mod composer_index;
+pub use claimed::claimed_source;
 #[cfg(test)]
 #[path = "cursor/tests/composer_integration_tests.rs"]
 mod composer_tests;
@@ -382,7 +384,7 @@ async fn discover_agent_transcripts(
     let projects_dir = home.join(".cursor").join("projects");
     let transcript_dirs = collect_agent_transcript_dirs(&projects_dir).await;
     let workspace_map = collect_workspace_paths(home).await;
-    let chat_metadata = collect_cursor_chat_metadata(home).await;
+    let chat_metadata = collect_cursor_chat_metadata(home, None).await;
     let mut workspace_decode_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut out = Vec::new();
 
@@ -461,35 +463,8 @@ async fn discover_agent_transcripts(
                         Err(_) => continue,
                     };
                 let metadata = chat_metadata.get(session_id).cloned().unwrap_or_default();
-                let label = path.to_string_lossy().to_string();
-                let fork_observation =
-                    cursor_agent_subagent_parent(&path).map(|parent_id| ForkObservation {
-                        parent_agent: "cursor".to_owned(),
-                        parent_agent_session_id: parent_id,
-                        fork_kind: "subagent".to_owned(),
-                        provider_fork_point_id: None,
-                        detection_source: "subagent_path".to_owned(),
-                        confidence: 100,
-                        inherited_item_count: None,
-                        extractor_version: "cursor-agent-subagent-v1".to_owned(),
-                    });
-                let source = SessionSource::Inline {
-                    label,
-                    source_format: None,
-                    content: prepend_cursor_metadata_line(
-                        &content,
-                        session_id,
-                        CursorSyntheticMetadata {
-                            cwd: cwd.as_deref(),
-                            model: None,
-                            title: metadata.title.as_deref(),
-                            created_at: metadata.created_at,
-                            updated_at: metadata.updated_at,
-                            fork_observation: fork_observation.as_ref(),
-                            source_kind: "agent_transcript",
-                        },
-                    ),
-                };
+                let source =
+                    agent_transcript_source(&path, session_id, &content, cwd.as_deref(), &metadata);
                 out.push(CursorDiscoveredSession {
                     canonical_id: Some(session_id.to_string()),
                     workspace_hint: cwd,
@@ -510,6 +485,42 @@ async fn discover_agent_transcripts(
     out
 }
 
+fn agent_transcript_source(
+    path: &Path,
+    session_id: &str,
+    content: &str,
+    cwd: Option<&str>,
+    metadata: &CursorChatMetadata,
+) -> SessionSource {
+    let fork = cursor_agent_subagent_parent(path).map(|parent_id| ForkObservation {
+        parent_agent: "cursor".to_owned(),
+        parent_agent_session_id: parent_id,
+        fork_kind: "subagent".to_owned(),
+        provider_fork_point_id: None,
+        detection_source: "subagent_path".to_owned(),
+        confidence: 100,
+        inherited_item_count: None,
+        extractor_version: "cursor-agent-subagent-v1".to_owned(),
+    });
+    SessionSource::Inline {
+        label: path.to_string_lossy().into_owned(),
+        source_format: None,
+        content: prepend_cursor_metadata_line(
+            content,
+            session_id,
+            CursorSyntheticMetadata {
+                cwd,
+                model: None,
+                title: metadata.title.as_deref(),
+                created_at: metadata.created_at,
+                updated_at: metadata.updated_at,
+                fork_observation: fork.as_ref(),
+                source_kind: "agent_transcript",
+            },
+        ),
+    }
+}
+
 /// How many directory levels [`collect_cursor_chat_metadata`] enters below
 /// `~/.cursor/chats`. The layout is `chats/<workspace>/<chat>/meta.json`: a
 /// workspace directory is depth 1, a chat directory is depth 2, and
@@ -519,10 +530,26 @@ const MAX_CHAT_WALK_DEPTH: usize = 2;
 
 /// Collect `meta.json` sidecars under `~/.cursor/chats`, entering a
 /// directory no deeper than [`MAX_CHAT_WALK_DEPTH`].
-async fn collect_cursor_chat_metadata(home: &Path) -> HashMap<String, CursorChatMetadata> {
+async fn collect_cursor_chat_metadata(
+    home: &Path,
+    wanted: Option<&str>,
+) -> HashMap<String, CursorChatMetadata> {
     let mut out = HashMap::new();
     let mut stack = vec![(home.join(".cursor").join("chats"), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
+        if depth == 1
+            && let Some(id) = wanted
+        {
+            let candidate = dir.join(id);
+            if crate::discovery::source_fs::admit(&candidate).is_ok()
+                && tokio::fs::symlink_metadata(&candidate)
+                    .await
+                    .is_ok_and(|meta| meta.is_dir())
+            {
+                stack.push((candidate, 2));
+            }
+            continue;
+        }
         let mut entries = match crate::discovery::source_fs::asynchronous::read_dir(&dir).await {
             Ok(entries) => entries,
             Err(_) => continue,
@@ -539,7 +566,9 @@ async fn collect_cursor_chat_metadata(home: &Path) -> HashMap<String, CursorChat
                 }
                 continue;
             }
-            if path.file_name().and_then(|name| name.to_str()) != Some("meta.json") {
+            if !file_type.is_file()
+                || path.file_name().and_then(|name| name.to_str()) != Some("meta.json")
+            {
                 continue;
             }
             let Some(session_id) = path
@@ -1585,6 +1614,10 @@ fn merge_cursor_candidate_metadata(
     other: &CursorDiscoveredSession,
 ) {
     let bounded = selected.priority == CursorSourcePriority::DesktopComposer;
+    merge_source_metadata(&mut selected.log.source, &other.log.source, bounded);
+}
+
+fn merge_source_metadata(selected: &mut SessionSource, other: &SessionSource, bounded: bool) {
     let (
         SessionSource::Inline {
             content: selected_content,
@@ -1594,7 +1627,7 @@ fn merge_cursor_candidate_metadata(
             content: other_content,
             ..
         },
-    ) = (&mut selected.log.source, &other.log.source)
+    ) = (selected, other)
     else {
         return;
     };
@@ -3697,6 +3730,20 @@ mod tests {
         assert_eq!(metadata.cwd.as_deref(), Some("/Users/avery/dev/demo-cli"));
         assert!(content.contains("Investigate the outage"));
         assert!(content.contains("Here is the outage analysis."));
+        let access = ProjectAccessSnapshot::new(HashSet::new(), || true);
+        let label = logs[0].log.source_label();
+        let Some(SessionSource::Inline {
+            content: reopened, ..
+        }) = claimed::claimed_source_in(home.path(), &label, "store-session-1", &access).await
+        else {
+            panic!("missing store session")
+        };
+        assert_eq!(&reopened, content);
+        assert!(
+            claimed::claimed_source_in(home.path(), &label, "wrong", &access)
+                .await
+                .is_none()
+        );
     }
 
     /// Seed a `store.db` with a `meta` blob carrying a `name` field but no
@@ -3923,6 +3970,15 @@ mod tests {
         };
         let metadata = scanner::parse_session_metadata_str(content);
         assert_eq!(metadata.session_id.as_deref(), Some(session_id));
+        let access = ProjectAccessSnapshot::new(HashSet::new(), || true);
+        let Some(SessionSource::Inline {
+            content: reopened, ..
+        }) = claimed::claimed_source_in(home.path(), &logs[0].source_label(), session_id, &access)
+            .await
+        else {
+            panic!("missing CLI transcript")
+        };
+        assert_eq!(&reopened, content);
         assert_eq!(
             metadata.title.as_deref(),
             Some("(RENAME) hello world from Cursor CLI"),

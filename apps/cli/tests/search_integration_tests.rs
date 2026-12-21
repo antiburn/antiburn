@@ -427,6 +427,41 @@ fn local_get_uses_each_supported_jsonl_reader() {
                 "Synthetic question."
             );
         }
+        if matches!(agent, "pi" | "codex") {
+            let key = format!("file-store:{}:plain-id", "a".repeat(64));
+            db.execute(
+                "UPDATE session SET session_id=?1, source_format=?2 WHERE session_id='plain-id'",
+                params![key, json!(format).to_string()],
+            )
+            .unwrap();
+            let output = fixture.get(&key, &["--json"]);
+            assert!(output.status.success(), "{agent}: {:?}", output.stderr);
+            let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(document["session_id"], key);
+            assert_eq!(
+                document["document"]["messages"][0]["parts"][0]["text"],
+                "Synthetic question."
+            );
+            let swapped = source.replace("plain-id", "other-id");
+            for replacement in [
+                format!("{}\n{source}", swapped.lines().next().unwrap()),
+                swapped,
+                source.replacen("session", "other", 1),
+                format!("invalid\n{source}"),
+                format!("{}{source}", " ".repeat(256 * 1024)),
+            ] {
+                fs::write(&path, replacement).unwrap();
+                let rejected = fixture.get(&key, &["--json"]);
+                assert_eq!(rejected.status.code(), Some(1), "{agent}");
+                assert!(rejected.stdout.is_empty());
+                assert!(
+                    String::from_utf8_lossy(&rejected.stderr)
+                        .contains("does not match the indexed session"),
+                    "{agent}: {:?}",
+                    rejected.stderr
+                );
+            }
+        }
     }
 }
 
@@ -693,6 +728,86 @@ fn opencode_v2_fixture(path: &std::path::Path) -> Connection {
                 '{"time":{"created":3},"model":{"id":"synthetic-model","providerID":"synthetic"},"content":[{"type":"text","text":"Synthetic child content."}]}');"#,
     ).unwrap();
     database
+}
+
+#[test]
+fn scoped_opencode_get_keeps_databases_separate_and_rejects_replacement() {
+    use antiburn_local::discovery::{
+        SourceStat, agents::opencode::db_session_fingerprint_snapshot,
+    };
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new();
+    fixture.create_database();
+    let index = Connection::open(&fixture.database).unwrap();
+    index
+        .execute_batch(
+            "ALTER TABLE session ADD COLUMN fingerprint_source_path TEXT;
+         ALTER TABLE session ADD COLUMN source_fingerprint TEXT;",
+        )
+        .unwrap();
+    let stores = ["first", "second"].map(|name| {
+        let path = fixture.root.path().join(format!("{name}.db"));
+        let database = opencode_v2_fixture(&path);
+        database.execute(
+            "UPDATE session_message SET data=replace(data,'Synthetic reply.',?1) WHERE id='reply'",
+            [name],
+        ).unwrap();
+        drop(database);
+        let identity =
+            SourceStat::opencode_database_identity(&fs::File::open(&path).unwrap()).unwrap();
+        let store = serde_json::to_vec(&(&path, identity)).unwrap();
+        let scope: String = Sha256::digest(store)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let key = format!("opencode-db:{scope}:plain-id");
+        let (_, (hash, rows)) =
+            db_session_fingerprint_snapshot(&path, "plain-id", &|| false).unwrap();
+        index.execute(
+            r#"INSERT INTO session (environment_key, agent, session_id, source_kind, source_label,
+                   source_format, fingerprint_source_path, source_fingerprint)
+               VALUES ('native','opencode',?1,'providerDb','opencode:plain-id:open_code_v2_sqlite',
+                   '"open_code_v2_sqlite"',?2,?3)"#,
+            params![key, path.to_str().unwrap(), format!("sv1:db:{hash}:{rows}")],
+        ).unwrap();
+        (name, path, key)
+    });
+    for (name, _, key) in &stores {
+        let output = fixture.get(key, &["--json"]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["session_id"], key.as_str());
+        let messages = envelope["document"]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[2]["parts"][0]["text"], *name);
+    }
+    let [(_, first, key), (_, second, other)] = stores;
+    let original = first.with_extension("old");
+    fs::rename(&first, &original).unwrap();
+    fs::copy(original, &first).unwrap();
+    let replaced = fixture.get(&key, &["--json"]);
+    assert_eq!(replaced.status.code(), Some(1));
+    assert!(replaced.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&replaced.stderr).contains("indexed OpenCode V2 source changed")
+    );
+
+    Connection::open(second)
+        .unwrap()
+        .execute(
+            "UPDATE session_message SET data=replace(data,'second','edited') WHERE id='reply'",
+            [],
+        )
+        .unwrap();
+    let stale = fixture.get(&other, &["--json"]);
+    assert_eq!(stale.status.code(), Some(1));
+    assert!(stale.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("indexed OpenCode V2 source changed"));
 }
 
 #[test]

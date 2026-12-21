@@ -1,6 +1,6 @@
 use super::observed;
 use crate::analysis::{
-    CacheEvidence, EvidenceCoverage, EvidenceValue, SessionEvidence, SourceFormat,
+    CacheEvidence, CoverageReason, EvidenceCoverage, EvidenceValue, SessionEvidence, SourceFormat,
 };
 use crate::checks::DetectorId;
 
@@ -316,7 +316,10 @@ pub fn clean_facts_complete(detector: DetectorId, evidence: &SessionEvidence) ->
     !matches!(
         detector,
         DetectorId::UnusedSkills | DetectorId::UnusedMcpServers | DetectorId::UnusedBuiltInTools
-    ) && evidence.coverage == EvidenceCoverage::Complete
+    ) && (evidence.coverage == EvidenceCoverage::Complete
+        || (evidence.capabilities.source_format == SourceFormat::OpenCodeSqliteV2
+            && evidence.coverage == EvidenceCoverage::Partial(CoverageReason::UnallocatedUsage)
+            && evidence.diagnostics.unallocated_usage))
         && source_supports_clean(detector, evidence.capabilities.source_format)
         && (evidence.capabilities.source_format != SourceFormat::OpenCodeSqliteV2
             || v2_requests_complete(detector, evidence))

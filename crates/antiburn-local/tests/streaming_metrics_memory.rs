@@ -654,11 +654,7 @@ fn a_serialized_snapshot_for_the_largest_corpus_tier_stays_bounded() {
     });
     let empty_snapshot = StreamSnapshot {
         revision: RESUME_SNAPSHOT_REVISION,
-        resume: ResumePoint {
-            offset: 0,
-            tail_hash: head_hash_of(&[]),
-            tail_len: 0,
-        },
+        resume: ResumePoint::default(),
         adapter: ClaudeSessionReader::empty_adapter_snapshot(),
         metrics: SessionMetricsAccumulator::new("claude", &session.session_id),
         evidence: EvidenceSnapshot {

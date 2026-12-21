@@ -1,4 +1,4 @@
-//! Tool semantics for the pinned OpenCode v2.0.32 message projection.
+//! Tool semantics for OpenCode V2 inline and split message projections.
 
 use serde_json::Value;
 
@@ -133,6 +133,10 @@ fn native_input_valid(name: &str, input: &Value) -> bool {
                     && input.get("background").is_none_or(Value::is_boolean)
             }
             "question" => input.get("questions").is_some_and(Value::is_array),
+            "subagent" => {
+                input.get("background").is_none_or(Value::is_boolean)
+                    && input.get("sessionID").is_none_or(Value::is_string)
+            }
             "skill" => {
                 input.as_object().is_some_and(|input| input.len() == 1)
                     && text(input.get("id")).is_some_and(|id| !id.chars().any(char::is_control))
@@ -187,7 +191,12 @@ pub(super) fn capture_tool(
     {
         return false;
     }
-    let pointer = format!("/content/{index}/state");
+    let ordinal = message.split_ordinals.get(index);
+    let pointer = if ordinal.is_some() {
+        "/state".to_owned()
+    } else {
+        format!("/content/{index}/state")
+    };
     let metadata = state.get("metadata");
     let provider_executed = value.get("executed").and_then(Value::as_bool);
     let local_execution = provider_executed != Some(true);
@@ -482,7 +491,6 @@ pub(super) fn capture_tool(
             {
                 part.truncated = true;
                 part.metadata.bindings.clear();
-                output.incomplete = true;
             }
         }
     }
@@ -500,12 +508,32 @@ pub(super) fn capture_tool(
             _ => valid = false,
         }
     }
-    if incomplete_output
-        || output.parts[result_start..]
-            .iter()
-            .any(|part| part.truncated)
-    {
+    // Output coverage follows the truncated part. A running child does not
+    // invalidate the parent request or the SQLite message boundary.
+    if incomplete_output && output.parts.len() == result_start {
         output.incomplete = true;
+    }
+    if let Some(ordinal) = ordinal
+        && let Some(id) = &event.uuid
+    {
+        // OpenCode keys session_part by (message_id, ordinal). The tool call
+        // ID stays on the content part and can differ from the message ID.
+        let key = format!("{id}:{ordinal}");
+        for part in &mut output.parts[first..] {
+            let metadata = &mut part.metadata;
+            for binding in metadata.bindings.iter_mut().chain(
+                metadata
+                    .recorded_skill_result
+                    .iter_mut()
+                    .flat_map(|skill| &mut skill.ranges),
+            ) {
+                binding.native_record_id = Some(key.clone());
+                binding.container = JevNativeFieldContainer::Part;
+            }
+            for answer in &mut metadata.user_answers {
+                answer.source.native_record_id = Some(key.clone());
+            }
+        }
     }
     valid
 }
@@ -719,7 +747,7 @@ pub(super) fn observe_tool_relations(
             Some(Value::String(id)) => id.is_empty(),
             _ => false,
         };
-        if new_session
+        let launch = new_session
             && tool.pointer("/state/status").and_then(Value::as_str) == Some("completed")
             && matches!(
                 tool.pointer("/state/metadata/status")
@@ -731,11 +759,15 @@ pub(super) fn observe_tool_relations(
                 .and_then(Value::as_i64)
                 .zip(tool.pointer("/time/completed").and_then(Value::as_i64))
                 .is_some_and(|(ran, completed)| completed >= ran)
-            && launched_children.insert(child.to_owned())
-        {
-            event.proven_subagent_launches = Some(event.subagent_launch_count().saturating_add(1));
+            && launched_children.insert(child.to_owned());
+        if !launch {
+            continue;
         }
-        let new_foreground = tool.pointer("/state/input/sessionID").is_none()
+        event.proven_subagent_launches = Some(event.subagent_launch_count().saturating_add(1));
+        let new_foreground = tool
+            .pointer("/state/input/background")
+            .and_then(Value::as_bool)
+            != Some(true)
             && tool
                 .pointer("/state/metadata/status")
                 .and_then(Value::as_str)
@@ -747,7 +779,11 @@ pub(super) fn observe_tool_relations(
                 .zip(tool.pointer("/time/completed").and_then(Value::as_i64))
                 .is_some_and(|((created, ran), completed)| created >= ran && created <= completed)
         {
-            observed.model.clone()
+            observed
+                .provider
+                .as_ref()
+                .and(observed.model.as_ref())
+                .cloned()
         } else {
             None
         };

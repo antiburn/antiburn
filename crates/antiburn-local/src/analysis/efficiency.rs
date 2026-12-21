@@ -212,8 +212,10 @@ impl EfficiencyReducer {
         }) {
             let turn = &mut self.open[index];
             turn.usage = turn.usage.saturating_add(input.usage);
-            if matches!(turn.model, ModelStatus::Missing) && input.model.is_some() {
-                turn.model = model_status(input.model);
+            if input.model.is_some()
+                && (matches!(turn.model, ModelStatus::Missing) || is_ultrafast(input.speed))
+            {
+                turn.model = model_status(input.model, input.speed);
             }
             turn.fast |= is_fast(input.speed);
             return;
@@ -245,7 +247,7 @@ impl EfficiencyReducer {
             ts: self.last_ts,
             id: message_key,
             source: input.source,
-            model: model_status(input.model),
+            model: model_status(input.model, input.speed),
             fast: is_fast(input.speed),
             usage: input.usage,
         });
@@ -335,7 +337,7 @@ impl EfficiencyReducer {
     pub(crate) fn finish(mut self, fallback_model: Option<&str>) -> EfficiencyTotals {
         self.flush();
         for (fast, contribution) in self.fallback_overflow.into_iter().enumerate() {
-            let fallback = model_status(fallback_model);
+            let fallback = model_status(fallback_model, None);
             apply_fallback_overflow(&mut self.totals, contribution, &fallback, fast == 1);
         }
         self.totals
@@ -365,10 +367,14 @@ impl EfficiencyReducer {
 }
 
 fn is_fast(speed: Option<&str>) -> bool {
-    speed.is_some_and(|speed| speed.trim().eq_ignore_ascii_case("fast"))
+    speed.is_some_and(crate::model_catalog::is_fast_service_tier)
 }
 
-fn model_status(model: Option<&str>) -> ModelStatus {
+fn is_ultrafast(speed: Option<&str>) -> bool {
+    speed.is_some_and(|speed| speed.trim().eq_ignore_ascii_case("ultrafast"))
+}
+
+fn model_status(model: Option<&str>, speed: Option<&str>) -> ModelStatus {
     let Some(model) = model else {
         return ModelStatus::Missing;
     };
@@ -381,7 +387,14 @@ fn model_status(model: Option<&str>) -> ModelStatus {
     }
     ModelStatus::Known {
         standard: lookup_turn_pricing(model, None),
-        fast: lookup_turn_pricing(model, Some("fast")),
+        fast: lookup_turn_pricing(
+            model,
+            Some(if is_ultrafast(speed) {
+                "ultrafast"
+            } else {
+                "fast"
+            }),
+        ),
     }
 }
 
@@ -811,6 +824,23 @@ mod tests {
         let totals = thread_efficiency(&[first, tail], None);
         assert_eq!(totals.priced_turns, 1);
         assert_eq!(totals.output_tokens, 15);
+    }
+
+    #[test]
+    fn efficiency_uses_the_recorded_accelerated_tier() {
+        for (tier, expected) in [
+            ("priority", 100.0),
+            ("fast", 100.0),
+            ("ultrafast", 300.0),
+            ("standard", 50.0),
+            ("default", 50.0),
+        ] {
+            let mut event = turn(1, 0, 1_000_000, 0, 0);
+            event.model = Some("gpt-6-astra".into());
+            event.speed = Some(tier.into());
+            let totals = thread_efficiency(&[event], None);
+            assert!((totals.total_usd - expected).abs() < 1e-9, "{tier}");
+        }
     }
 
     #[test]

@@ -49,6 +49,8 @@ pub enum CoverageReason {
     PinnedPrefix,
     CapExceeded,
     AttributionIncomplete,
+    /// The source reports extra usage outside the retained request rows.
+    UnallocatedUsage,
 }
 
 impl From<PartialReason> for CoverageReason {
@@ -1181,6 +1183,9 @@ pub struct ParseDiagnostics {
     /// does not degrade any evidence group or change eligibility.
     #[serde(default)]
     pub records_replayed: u64,
+    /// The aggregate includes input or output with no retained request.
+    #[serde(default)]
+    pub unallocated_usage: bool,
 }
 
 impl ParseDiagnostics {

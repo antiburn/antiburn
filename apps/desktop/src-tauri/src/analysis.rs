@@ -922,6 +922,27 @@ pub(crate) async fn locate_indexed_session_source(
     locate(agent, &record.key.session_id, record.wsl_distro.as_deref()).await
 }
 
+/// Reopen the selected local Cursor source. The access checks use SQLite,
+/// so run them on a blocking worker, including checks during path decoding.
+pub(crate) async fn locate_cursor_claim(
+    store: crate::store::Store,
+    label: String,
+    session_id: String,
+) -> Option<SessionSource> {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let policy = store.repository_policy_snapshot().ok()?;
+        let access = crate::scan::project_access_snapshot(&store, &policy);
+        runtime.block_on(antiburn_local::discovery::agents::cursor::claimed_source(
+            &label,
+            &session_id,
+            &access,
+        ))
+    })
+    .await
+    .ok()?
+}
+
 /// Resolve a native OpenCode session in the admitted database. A missing or
 /// replaced database must not redirect a read to another profile with the same ID.
 /// An older row without a database binding can still show its cached history.
@@ -1361,11 +1382,7 @@ fn bootstrap_snapshot(
     });
     Some(StreamSnapshot {
         revision: RESUME_SNAPSHOT_REVISION,
-        resume: ResumePoint {
-            offset: 0,
-            tail_hash: antiburn_local::discovery::source_version::head_hash_of(&[]),
-            tail_len: 0,
-        },
+        resume: ResumePoint::default(),
         adapter: adapter_state,
         metrics: SessionMetricsAccumulator::new(agent, session_id),
         evidence: EvidenceSnapshot {
