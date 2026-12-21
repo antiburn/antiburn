@@ -347,8 +347,8 @@ impl ResourceInventory {
         Self::discover_with_skill_roots(context, indexed, authority, admission, None)
     }
 
-    /// A report shares one global directory listing across workspace contexts.
-    /// Each context applies its own config and precedence to that listing.
+    /// Workspaces can reuse token counts for unchanged global skills. Each
+    /// context checks current files and applies its own config and precedence.
     pub(crate) fn discover_with_skill_roots<'a>(
         context: &ConfigContext,
         indexed: impl IntoIterator<Item = IndexedResourceEvidence<'a>>,
@@ -538,14 +538,94 @@ fn object<'a>(
     }
 }
 
-type GlobalSkillRoot = (AgentKind, PathBuf, PathBuf);
-type SkillListing = Vec<(String, Option<u64>)>;
-
-/// Keep only complete global listings for one report and one admission policy.
-/// The next report reads the directories again, including new and removed files.
+/// Share only the cost of unchanged global definitions within one report.
+/// Each workspace lists current entries and checks access before reuse.
 #[derive(Default)]
 pub(crate) struct ReportSkillRoots {
-    listings: std::cell::RefCell<BTreeMap<GlobalSkillRoot, SkillListing>>,
+    definitions: std::cell::RefCell<BTreeMap<PathBuf, (SkillVersion, Option<u64>)>>,
+    #[cfg(test)]
+    reads: Cell<usize>,
+}
+
+#[derive(PartialEq, Eq)]
+struct SkillVersion {
+    identity: super::filesystem::FileIdentity,
+    bytes: u64,
+    modified: std::time::SystemTime,
+    changed: (i64, i64),
+}
+
+#[cfg(unix)]
+fn skill_version(metadata: &std::fs::Metadata) -> Option<SkillVersion> {
+    use std::os::unix::fs::MetadataExt;
+    Some(SkillVersion {
+        identity: super::filesystem::file_identity(metadata),
+        bytes: metadata.len(),
+        modified: metadata.modified().ok()?,
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
+    })
+}
+
+#[cfg(not(unix))]
+fn skill_version(_: &std::fs::Metadata) -> Option<SkillVersion> {
+    // FileIdentity only records the modification time on these platforms.
+    None
+}
+
+fn skill_definition_tokens(
+    builder: &InventoryBuilder,
+    path: &Path,
+    root: &Path,
+    scope: ResourceScope,
+) -> Result<Option<u64>, ConfigUnavailableReason> {
+    let check = || builder.check_admission(path);
+    let cache = builder
+        .skill_roots
+        .filter(|_| scope == ResourceScope::Global);
+    let pending = if let Some(cache) = cache.filter(|_| cfg!(unix)) {
+        let metadata = super::filesystem::checked_metadata_with_admission(path, root, &check)?;
+        skill_version(&metadata).map(|version| (cache, version))
+    } else {
+        None
+    };
+    if let Some((cache, version)) = &pending
+        && let Some((previous, tokens)) = cache.definitions.borrow().get(path)
+        && previous == version
+    {
+        // Opening the file verifies read access under the current permissions.
+        check()?;
+        let opened = std::fs::File::open(path).and_then(|file| file.metadata());
+        check()?;
+        if let Ok(opened) = opened
+            && skill_version(&opened).as_ref() == Some(version)
+            && let Ok(after) = std::fs::symlink_metadata(path)
+            && skill_version(&after).as_ref() == Some(version)
+        {
+            return Ok(*tokens);
+        }
+    }
+    let file = skill_definitions::read_definition(path, root, check)?;
+    #[cfg(test)]
+    if let Some(cache) = cache {
+        cache.reads.set(cache.reads.get() + 1);
+    }
+    let tokens = skill_listing_tokens(&file.bytes);
+    #[cfg(unix)]
+    if let Some((cache, version)) = pending
+        && file.identity == version.identity
+        && cache.definitions.borrow().len() < MAX_SKILL_DIRECTORIES
+    {
+        check()?;
+        if let Ok(after) = std::fs::symlink_metadata(path)
+            && skill_version(&after).as_ref() == Some(&version)
+        {
+            cache
+                .definitions
+                .borrow_mut()
+                .insert(path.to_owned(), (version, tokens));
+        }
+    }
+    Ok(tokens)
 }
 
 fn enumerate_skill_root(
@@ -554,34 +634,6 @@ fn enumerate_skill_root(
     safety_root: &Path,
     scope: ResourceScope,
 ) {
-    let cache = builder
-        .skill_roots
-        .filter(|_| scope == ResourceScope::Global);
-    let key = cache.map(|_| (builder.agent, directory.to_owned(), safety_root.to_owned()));
-    if let (Some(cache), Some(key)) = (cache, key.as_ref())
-        && let Some(listing) = cache.listings.borrow().get(key)
-    {
-        if builder.check_admission(directory).is_err() {
-            builder.issue(
-                Some(ResourceKind::Skill),
-                scope,
-                InventoryIssueReason::Config(ConfigUnavailableReason::UnsafePath),
-            );
-            return;
-        }
-        for (name, tokens) in listing {
-            builder.add_with_tokens(
-                ResourceKind::Skill,
-                name,
-                EnabledState::Enabled,
-                scope,
-                ResourceProvenance::StandardDirectory,
-                *tokens,
-            );
-        }
-        return;
-    }
-    let mut listing = cache.map(|_| Vec::new());
     let mut directories_remaining = MAX_SKILL_DIRECTORIES;
     enumerate_skill_directory(
         builder,
@@ -589,19 +641,7 @@ fn enumerate_skill_root(
         safety_root,
         scope,
         &mut directories_remaining,
-        &mut listing,
     );
-    if let (Some(cache), Some(key), Some(listing)) = (cache, key, listing)
-        && builder.check_current().is_ok()
-        && !listing.is_empty()
-        && !builder
-            .issues
-            .iter()
-            .any(|issue| issue.kind == Some(ResourceKind::Skill) && issue.scope == scope)
-        && cache.listings.borrow().len() < 32
-    {
-        cache.listings.borrow_mut().insert(key, listing);
-    }
 }
 
 fn enumerate_skill_directory(
@@ -610,7 +650,6 @@ fn enumerate_skill_directory(
     safety_root: &Path,
     scope: ResourceScope,
     directories_remaining: &mut usize,
-    listing: &mut Option<SkillListing>,
 ) {
     if *directories_remaining == 0 {
         builder.issue(
@@ -697,7 +736,7 @@ fn enumerate_skill_directory(
     if builder.check_admission(&canonical).is_err() {
         return;
     }
-    let mut entries = match std::fs::read_dir(directory) {
+    let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) => {
             builder.issue(
@@ -714,37 +753,12 @@ fn enumerate_skill_directory(
             return;
         }
     };
-    let mut retained = BTreeMap::new();
-    let mut capped = false;
-    while builder.check_current().is_ok() {
-        let Some(entry) = entries.next() else { break };
-        let Ok(entry) = entry else {
-            builder.issue(
-                Some(ResourceKind::Skill),
-                scope,
-                InventoryIssueReason::Config(ConfigUnavailableReason::UnsafePath),
-            );
-            continue;
-        };
-        let name = entry.file_name();
-        retained.insert(name, entry.path());
-        if retained.len() > MAX_DIRECTORY_ENTRIES {
-            retained.pop_last();
-            capped = true;
-        }
-    }
-    if capped {
-        builder.issue(
-            Some(ResourceKind::Skill),
-            scope,
-            InventoryIssueReason::ResourceCapExceeded,
-        );
-    }
-    for (name, path) in retained {
+    for name in skill_directory_names(builder, scope, entries) {
         if builder.check_current().is_err() {
             return;
         }
-        let Some(name) = name.to_str().map(str::to_owned) else {
+        let path = directory.join(&name);
+        let Some(name) = name.to_str() else {
             builder.issue(
                 Some(ResourceKind::Skill),
                 scope,
@@ -754,21 +768,11 @@ fn enumerate_skill_directory(
         };
         let skill = path.join("SKILL.md");
         match builder.path_entry_exists(&skill) {
-            Ok(true) => match skill_definitions::read_definition(&skill, safety_root, || {
-                builder.check_admission(&skill)
-            }) {
-                Ok(file) => {
-                    let tokens = skill_listing_tokens(&file.bytes);
-                    if let Some(items) = listing {
-                        if items.len() < MAX_RESOURCES && name.len() <= MAX_RESOURCE_NAME_BYTES {
-                            items.push((name.clone(), tokens));
-                        } else {
-                            *listing = None;
-                        }
-                    }
+            Ok(true) => match skill_definition_tokens(builder, &skill, safety_root, scope) {
+                Ok(tokens) => {
                     builder.add_with_tokens(
                         ResourceKind::Skill,
-                        &name,
+                        name,
                         EnabledState::Enabled,
                         scope,
                         ResourceProvenance::StandardDirectory,
@@ -795,7 +799,6 @@ fn enumerate_skill_directory(
                         safety_root,
                         scope,
                         directories_remaining,
-                        listing,
                     );
                 }
             }
@@ -806,6 +809,39 @@ fn enumerate_skill_directory(
             ),
         }
     }
+}
+
+fn skill_directory_names(
+    builder: &mut InventoryBuilder,
+    scope: ResourceScope,
+    mut entries: std::fs::ReadDir,
+) -> BTreeSet<std::ffi::OsString> {
+    let mut names = BTreeSet::new();
+    let mut capped = false;
+    while builder.check_current().is_ok() {
+        let Some(entry) = entries.next() else { break };
+        let Ok(entry) = entry else {
+            builder.issue(
+                Some(ResourceKind::Skill),
+                scope,
+                InventoryIssueReason::Config(ConfigUnavailableReason::UnsafePath),
+            );
+            continue;
+        };
+        names.insert(entry.file_name());
+        if names.len() > MAX_DIRECTORY_ENTRIES {
+            names.pop_last();
+            capped = true;
+        }
+    }
+    if capped {
+        builder.issue(
+            Some(ResourceKind::Skill),
+            scope,
+            InventoryIssueReason::ResourceCapExceeded,
+        );
+    }
+    names
 }
 
 /// Cache only the listing cost. Each discovery still checks admission, directory

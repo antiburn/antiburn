@@ -258,7 +258,7 @@ fn claude_inventory_reads_standard_resources_and_controls() {
 }
 
 #[test]
-fn report_reads_global_skills_once_and_applies_workspace_controls() {
+fn report_rechecks_global_skills_and_applies_workspace_controls() {
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -292,6 +292,7 @@ fn report_reads_global_skills_once_and_applies_workspace_controls() {
         .unwrap()
     };
     let global = discover(&ConfigContext::native(AgentKind::Claude, &home, None));
+    assert_eq!(cache.reads.get(), 1);
     let first = visits.load(Ordering::Relaxed);
     assert!(first > 0);
     let local = discover(&ConfigContext::native_workspace(
@@ -300,7 +301,19 @@ fn report_reads_global_skills_once_and_applies_workspace_controls() {
         &project,
         &project,
     ));
-    assert_eq!(visits.load(Ordering::Relaxed), first);
+    assert!(visits.load(Ordering::Relaxed) > first);
+    assert_eq!(cache.reads.get(), if cfg!(unix) { 1 } else { 2 });
+    let tokens = |inventory: &ResourceInventory| {
+        resource(
+            inventory,
+            ResourceKind::Skill,
+            "review",
+            ResourceScope::Global,
+        )
+        .definition_tokens
+    };
+    assert!(tokens(&global).is_some());
+    assert_eq!(tokens(&local), tokens(&global));
     assert_eq!(
         resource(
             &global,
@@ -325,6 +338,118 @@ fn report_reads_global_skills_once_and_applies_workspace_controls() {
         .enabled,
         EnabledState::Disabled
     );
+}
+
+#[test]
+fn cached_skill_tokens_cannot_bypass_admission_or_restore_removed_definitions() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let (_temporary, home, _) = roots();
+    let home = home.canonicalize().unwrap();
+    let path = home.join(".claude/skills/category/review/SKILL.md");
+    write(&path, "---\nname: review\ndescription: Short.\n---\n");
+    let context = ConfigContext::native(AgentKind::Claude, &home, None);
+    let cache = ReportSkillRoots::default();
+    let allowed = Arc::new(AtomicBool::new(true));
+    let admission = ConfigReadAdmission::new({
+        let allowed = allowed.clone();
+        let path = path.clone();
+        move |candidate| candidate != path || allowed.load(Ordering::Relaxed)
+    });
+    let discover = || {
+        ResourceInventory::discover_with_skill_roots(
+            &context,
+            [],
+            None,
+            Some((&admission, &|| true)),
+            Some(&cache),
+        )
+        .unwrap()
+    };
+    let has_review = |inventory: &ResourceInventory| {
+        inventory
+            .resources
+            .iter()
+            .any(|r| r.canonical_name == "review")
+    };
+    assert!(has_review(&discover()));
+    assert_eq!(cache.reads.get(), 1);
+    allowed.store(false, Ordering::Relaxed);
+    let denied = discover();
+    assert!(!has_review(&denied));
+    assert_eq!(cache.reads.get(), 1);
+    assert!(denied.issues.contains(&InventoryIssue {
+        kind: Some(ResourceKind::Skill),
+        scope: ResourceScope::Global,
+        reason: InventoryIssueReason::Config(ConfigUnavailableReason::UnsafePath),
+    }));
+    allowed.store(true, Ordering::Relaxed);
+    write(&path, "---\nname: review\n---\n");
+    assert_eq!(
+        resource(
+            &discover(),
+            ResourceKind::Skill,
+            "review",
+            ResourceScope::Global
+        )
+        .definition_tokens,
+        None
+    );
+    assert_eq!(cache.reads.get(), 2);
+    fs::remove_file(path).unwrap();
+    write(&home.join(".claude/skills/category/added/SKILL.md"), "new");
+    let updated = discover();
+    assert!(!has_review(&updated));
+    assert!(
+        updated
+            .resources
+            .iter()
+            .any(|r| r.canonical_name == "added")
+    );
+    assert_eq!(cache.reads.get(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn cached_skill_tokens_reject_replacements_with_matching_size_and_mtime() {
+    let (_temporary, home, _) = roots();
+    let path = home.join(".claude/skills/review/SKILL.md");
+    write(&path, "---\nname: review\ndescription: Short.\n---\n");
+    let context = ConfigContext::native(AgentKind::Claude, &home, None);
+    let cache = ReportSkillRoots::default();
+    let tokens = || {
+        let inventory =
+            ResourceInventory::discover_with_skill_roots(&context, [], None, None, Some(&cache))
+                .unwrap();
+        resource(
+            &inventory,
+            ResourceKind::Skill,
+            "review",
+            ResourceScope::Global,
+        )
+        .definition_tokens
+    };
+    assert!(tokens().is_some());
+    let before = fs::metadata(&path).unwrap();
+    let replacement = home.join("replacement");
+    write(
+        &replacement,
+        "---\nname: review\nother_field: Short.\n---\n",
+    );
+    fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    assert_eq!(before.len(), fs::metadata(&replacement).unwrap().len());
+    fs::rename(replacement, path).unwrap();
+    assert_eq!(tokens(), None);
+    assert_eq!(tokens(), None);
+    assert_eq!(cache.reads.get(), 2);
 }
 
 #[test]
@@ -615,7 +740,6 @@ fn skill_traversal_budget_stops_recursive_descent() {
         Path::new("."),
         ResourceScope::Global,
         &mut directories_remaining,
-        &mut None,
     );
     assert!(builder.issues.contains(&InventoryIssue {
         kind: Some(ResourceKind::Skill),

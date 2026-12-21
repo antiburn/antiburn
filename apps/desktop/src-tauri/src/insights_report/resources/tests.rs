@@ -245,6 +245,79 @@ fn unresolved_short_skill_name_suppresses_possible_namespaces_without_crediting_
 }
 
 #[test]
+fn partial_origins_keep_scoped_findings_but_block_clean_when_all_invoked() {
+    use antiburn_local::analysis::{CoverageReason, LoadedSource};
+
+    let agent = AgentKind::Codex;
+    let root = Path::new("repo");
+    for (origin, expected) in [
+        (
+            SourceOrigin::Project,
+            ResourceAssessmentScope::Project(root.into()),
+        ),
+        (SourceOrigin::User, ResourceAssessmentScope::Global),
+        (SourceOrigin::Bundled, ResourceAssessmentScope::Global),
+    ] {
+        let mut session = evidence(agent, "partial");
+        set_complete_empty_sources(&mut session);
+        let source = LoadedSource {
+            description: None,
+            configured: true,
+            available: true,
+            injected: true,
+            invoked: false,
+            token_count: None,
+            origin: EvidenceValue::Partial {
+                observed: origin,
+                reason: CoverageReason::IncompleteTail,
+            },
+        };
+        session
+            .context_sources
+            .as_complete_mut()
+            .unwrap()
+            .skills
+            .insert("verify".into(), source);
+        let assess = |session: &SessionEvidence| {
+            let mut builder = ResourceAssessmentBuilder::default();
+            builder.observe_inventory(inventory(agent, Vec::new()), None);
+            builder.observe_session("native", agent, "partial", Some(root), session, None);
+            builder.finish(&report())
+        };
+        let assessment = assess(&session);
+        let skills = assessment.detector(DetectorId::UnusedSkills).unwrap();
+        assert_eq!(skills.targets.len(), 1);
+        assert_eq!(skills.targets[0].scope, expected);
+        assert!(!skills.unavailable);
+
+        let mut invoked = session.clone();
+        let sources = invoked.context_sources.as_complete_mut().unwrap();
+        sources.skills.get_mut("verify").unwrap().invoked = true;
+        let assessment = assess(&invoked);
+        let skills = assessment.detector(DetectorId::UnusedSkills).unwrap();
+        assert!(skills.targets.is_empty());
+        assert!(!skills.clean);
+        assert!(skills.unavailable);
+
+        let sources = invoked.context_sources.as_complete_mut().unwrap();
+        sources.skills.get_mut("verify").unwrap().origin = EvidenceValue::Complete(origin);
+        let assessment = assess(&invoked);
+        assert!(assessment.detector(DetectorId::UnusedSkills).unwrap().clean);
+
+        session.tools = EvidenceValue::Partial {
+            observed: ToolEvidence {
+                by_name: BTreeMap::new(),
+            },
+            reason: CoverageReason::IncompleteTail,
+        };
+        let assessment = assess(&session);
+        let skills = assessment.detector(DetectorId::UnusedSkills).unwrap();
+        assert!(skills.targets.is_empty());
+        assert!(skills.unavailable);
+    }
+}
+
+#[test]
 fn unresolved_use_blocks_global_and_local_duplicates_only_in_possible_scopes() {
     let agent = AgentKind::Codex;
     let a = Path::new("repo-a");

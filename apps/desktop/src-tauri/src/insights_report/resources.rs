@@ -288,13 +288,7 @@ impl ResourceAssessmentBuilder {
         initial_context: Option<&InitialContextBreakdown>,
     ) {
         self.cohort_agents.insert(agent);
-        let observed_at_ms = match &evidence.time_range {
-            EvidenceValue::Complete(range)
-            | EvidenceValue::Partial {
-                observed: range, ..
-            } => range.last_ts_ms,
-            EvidenceValue::Unsupported => 0,
-        };
+        let observed_at_ms = observed(&evidence.time_range).map_or(0, |range| range.last_ts_ms);
         let context = SessionContext {
             environment_key,
             agent,
@@ -361,13 +355,7 @@ impl ResourceAssessmentBuilder {
         evidence: &SessionEvidence,
         initial_context: Option<&InitialContextBreakdown>,
     ) {
-        let observed_at_ms = match &evidence.time_range {
-            EvidenceValue::Complete(range)
-            | EvidenceValue::Partial {
-                observed: range, ..
-            } => range.last_ts_ms,
-            EvidenceValue::Unsupported => 0,
-        };
+        let observed_at_ms = observed(&evidence.time_range).map_or(0, |range| range.last_ts_ms);
         let context = SessionContext {
             environment_key,
             agent,
@@ -878,6 +866,7 @@ impl ResourceAssessmentBuilder {
             (ResourceKind::McpServer, &sources.mcp_servers),
         ] {
             for (name, source) in values {
+                self.observe_nested_coverage(context.agent, kind, &source.origin);
                 let scope = source_scope(&source.origin, context.project_root);
                 if source.invoked {
                     self.add_use(
@@ -967,9 +956,8 @@ impl ResourceAssessmentBuilder {
         context: &SessionContext<'_>,
         evidence: &SessionEvidence,
     ) {
-        let sources = match &evidence.context_sources {
-            EvidenceValue::Partial { observed, .. } | EvidenceValue::Complete(observed) => observed,
-            EvidenceValue::Unsupported => return,
+        let Some(sources) = observed(&evidence.context_sources) else {
+            return;
         };
         for (kind, values) in [
             (ResourceKind::Skill, &sources.skills),
@@ -979,6 +967,7 @@ impl ResourceAssessmentBuilder {
                 if !source.invoked {
                     continue;
                 }
+                self.observe_nested_coverage(context.agent, kind, &source.origin);
                 self.add_use(
                     context,
                     kind,
@@ -988,9 +977,8 @@ impl ResourceAssessmentBuilder {
                 );
             }
         }
-        let definitions = match &sources.tool_definitions {
-            EvidenceValue::Partial { observed, .. } | EvidenceValue::Complete(observed) => observed,
-            EvidenceValue::Unsupported => return,
+        let Some(definitions) = observed(&sources.tool_definitions) else {
+            return;
         };
         for (name, definition) in definitions {
             if definition.invoked {
@@ -1052,13 +1040,13 @@ impl ResourceAssessmentBuilder {
         }
     }
 
-    fn observe_nested_coverage(
+    fn observe_nested_coverage<T>(
         &mut self,
         agent: AgentKind,
         kind: ResourceKind,
-        coverage: &EvidenceValue<()>,
+        coverage: &EvidenceValue<T>,
     ) {
-        if !matches!(coverage, EvidenceValue::Complete(())) {
+        if !matches!(coverage, EvidenceValue::Complete(_)) {
             self.limited.insert((agent, kind));
         }
     }
@@ -1401,16 +1389,24 @@ fn measured_source_scope(scope: &str, project_root: Option<&Path>) -> Option<Obs
     }
 }
 
-fn source_scope(origin: &EvidenceValue<SourceOrigin>, project: Option<&Path>) -> ObservedScope {
-    match origin {
-        EvidenceValue::Complete(SourceOrigin::Bundled | SourceOrigin::User) => {
-            ObservedScope::Global
+fn observed<T>(evidence: &EvidenceValue<T>) -> Option<&T> {
+    match evidence {
+        EvidenceValue::Complete(observed) | EvidenceValue::Partial { observed, .. } => {
+            Some(observed)
         }
-        EvidenceValue::Complete(SourceOrigin::Project) => project
-            .map_or(ObservedScope::ProjectWithoutRoot, |root| {
-                ObservedScope::Project(root.to_owned())
-            }),
-        _ => ObservedScope::Unresolved(project.map(Path::to_owned)),
+        EvidenceValue::Unsupported => None,
+    }
+}
+
+fn source_scope(origin: &EvidenceValue<SourceOrigin>, project: Option<&Path>) -> ObservedScope {
+    match observed(origin).copied().unwrap_or(SourceOrigin::Unknown) {
+        SourceOrigin::Bundled | SourceOrigin::User => ObservedScope::Global,
+        SourceOrigin::Project => project.map_or(ObservedScope::ProjectWithoutRoot, |root| {
+            ObservedScope::Project(root.to_owned())
+        }),
+        SourceOrigin::Plugin | SourceOrigin::Unknown => {
+            ObservedScope::Unresolved(project.map(Path::to_owned))
+        }
     }
 }
 
