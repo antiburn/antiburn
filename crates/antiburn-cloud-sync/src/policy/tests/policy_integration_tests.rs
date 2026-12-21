@@ -685,8 +685,11 @@ fn revision_and_status_skip_grant_payloads() {
     let owner = workspace("team").owner;
     let full = save(&mut db, 0, choices([folder("a", "team", None)]), START);
     let tx = db.transaction().unwrap();
-    tx.execute("UPDATE cloud_policy_approval SET rule = 'invalid'", [])
-        .unwrap();
+    tx.execute(
+        "UPDATE cloud_policy_approval SET rule = 'invalid' || rule",
+        [],
+    )
+    .unwrap();
     assert_eq!(PolicyStore::revision(&tx, &owner).unwrap(), full.revision);
     assert!(PolicyStore::approves_workspace(&tx, &workspace("team")).unwrap());
     assert_eq!(

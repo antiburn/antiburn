@@ -923,11 +923,11 @@ async fn receipt_expiry_notifies_while_a_claim_delays_spool_retirement() {
     // deadline in both SQLite and the spool.
     let first_bytes: u64 = queue
         .write::<_, QueueError>(move |tx| {
-            let (deadline, confirmed): (i64, u64) = tx.query_row(
-                "SELECT attempt_expires_at_ms, confirmed_bytes FROM sync_deliveries
+            let (deadline, confirmed, required): (i64, u64, u64) = tx.query_row(
+                "SELECT attempt_expires_at_ms, confirmed_bytes, required_bytes FROM sync_deliveries
                  WHERE capture_id = 'held'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             assert!(deadline > 0 && confirmed > 0);
             Queue::enqueue_in(tx, vec![later, waiting])?;
@@ -941,7 +941,9 @@ async fn receipt_expiry_notifies_while_a_claim_delays_spool_retirement() {
                 "UPDATE sync_deliveries SET ready_at_ms = ?1 WHERE capture_id = 'waiting'",
                 [deadline + 500],
             )?;
-            Ok(confirmed)
+            // The last part can start finalization before SQLite records its
+            // credit. At expiry the whole delivery counts as outstanding.
+            Ok(required)
         })
         .await
         .unwrap();

@@ -607,6 +607,52 @@ fn pi_jsonl_folder_selected_through_spool() {
     assert!(!native_contains(&outcome.native_streams, PROJECT_TOKEN));
 }
 
+#[test]
+fn pi_parallel_worker_reaches_a_receipt_before_its_parent() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let tree = SyntheticTree::new();
+    let parent = tree.root.join("time_parent.jsonl");
+    let child = parent.with_extension("").join("run/run-0/session.jsonl");
+    fs::create_dir_all(child.parent().unwrap()).unwrap();
+    let header = json!({"type":"session","version":3,"id":"parent","cwd":tree.project});
+    let launch = json!({"type":"message","id":"launch","parentId":null,
+        "message":{"role":"assistant","content":[{"type":"toolCall","id":"call","name":"subagent"}]}});
+    let result = json!({"type":"message","id":"result","parentId":"launch",
+    "message":{"role":"toolResult","toolName":"subagent","toolCallId":"call",
+    "details":{"runId":"batch","results":[
+        {"runId":"other","index":0,"sessionFile":"sibling"},
+        {"runId":"run","index":0,"sessionFile":child}
+    ]}}});
+    fs::write(&parent, format!("{header}\n{launch}\n{result}\n")).unwrap();
+    let worker = json!({"type":"session","version":3,"id":"child","cwd":tree.project,"parentSession":parent});
+    let owned = json!({"type":"message","id":"owned","parentId":null,"timestamp":"2026-01-01T00:00:00Z",
+        "message":{"role":"user","content":"child"}});
+    fs::write(&child, format!("{worker}\n{owned}\n")).unwrap();
+    let limits = Limits::default();
+    let root = reopen_pi(&parent, "parent", &limits).unwrap();
+    let source = Candidate::reopen_pi_child(&child, "child", &root, &limits).unwrap();
+    let outcome = run_route(&tree, source, CaptureSourceKind::PiJsonl, "capture-worker");
+    assert_eq!(outcome.native_streams, fs::read(&child).unwrap());
+    assert_eq!(
+        outcome.metadata["relationship"],
+        json!({
+            "kind":"child","parent_source_id":format!("{SCOPE}/pi/parent"),"proof":"pi-subagents-v1"
+        })
+    );
+    let digest: String = Sha256::digest(child.to_str().unwrap().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        outcome.metadata["sections"]["pi.subagent"]["data"],
+        json!({
+            "launch_entry_id":"launch","result_entry_id":"result","run_id":"run",
+            "inherited_entries":0,"session_file_sha256":digest
+        })
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Route 4: OpenCode SQLite V2
 // ---------------------------------------------------------------------------
