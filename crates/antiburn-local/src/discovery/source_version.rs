@@ -571,9 +571,6 @@ fn file_fingerprint(path: &Path) -> String {
     format!("{mtime}:{}", metadata.len())
 }
 
-/// Keep the original public name for Claude callers.
-pub use child_file_generation as claude_child_generation;
-
 /// Identify a child transcript by file metadata alone. Call on a blocking worker.
 /// Check provider sidecars separately. Return `None` if the file identity or timestamps are unavailable.
 pub fn child_file_generation(path: &Path) -> Option<String> {

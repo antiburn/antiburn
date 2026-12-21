@@ -3510,11 +3510,11 @@ async fn source_activity_cursor(
     let children = children.to_vec();
     tokio::task::spawn_blocking(move || {
         use antiburn_local::discovery::source_version::{
-            claude_child_generation as file_generation, claude_sidecar_fingerprint,
+            child_file_generation, claude_sidecar_fingerprint,
         };
         let mut generations = Vec::with_capacity(children.len());
         for path in &children {
-            let generation = match file_generation(path) {
+            let generation = match child_file_generation(path) {
                 Some(generation) => generation,
                 // A child can disappear after listing. Other errors leave
                 // its identity unknown, so do not cache those failures.
@@ -3608,7 +3608,8 @@ async fn semantic_activity_for_log(
         .filter(|state| {
             if state.subagent_count > 0 {
                 return read.map_or(!log.environment.is_native(), |read| {
-                    source_read::keep_child_activity(state, read, &cursor)
+                    (!log.environment.is_native() && !preview_is_complete && read.grew_since(state))
+                        || source_read::keep_child_activity(state, read, &cursor)
                 });
             }
             if verify_claude {
@@ -3634,9 +3635,12 @@ async fn semantic_activity_for_log(
 
     if !reused_activity
         && log.environment.is_native()
-        && let Some(previous) = previous.filter(|state| state.activity_source == "event")
+        && let Some(previous) = previous.filter(|state| {
+            state.activity_source == "event"
+                || (state.activity_source == "unknown" && state.activity_cursor.is_empty())
+        })
     {
-        let recovered = source_read::recover_family_activity(
+        let Ok(recovered) = source_read::recover_family_activity(
             (!preview_is_complete).then_some((path, parent_activity)),
             &workers,
             log.agent_type,
@@ -3645,7 +3649,10 @@ async fn semantic_activity_for_log(
             latest,
             &cursor,
         )
-        .await;
+        .await
+        else {
+            return (None, "unknown".into(), String::new());
+        };
         latest = latest.max(recovered);
     }
 

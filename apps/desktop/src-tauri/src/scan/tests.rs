@@ -1756,6 +1756,73 @@ async fn pi_and_codex_cursors_detect_replaced_workers_with_matching_size_and_mti
 }
 
 #[tokio::test]
+async fn wsl_parent_growth_keeps_activity_outside_the_preview_and_tail() {
+    use antiburn_local::discovery::FingerprintInputs;
+    let home = tempfile::tempdir().unwrap();
+    let parent = write_claude_session(home.path(), "wsl-growth");
+    let source = SessionLog {
+        environment: DiscoveryEnvironment::Wsl {
+            distribution: "SyntheticLinux".into(),
+            user: "avery".into(),
+        },
+        ..log(AgentKind::Claude, parent.clone(), 1)
+    };
+    let mut read = scan_read(&source).await.unwrap();
+    let mut previous = record("claude-code", "wsl-growth", Some(200));
+    previous.activity_source = "event".into();
+    previous.subagent_count = 1;
+    previous.source_fingerprint = Some(
+        FingerprintInputs {
+            stat: read.source.stat.take().unwrap(),
+            head_hash: read.source.head_hash,
+        }
+        .fingerprint(),
+    );
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&parent)
+        .unwrap()
+        .write_all(&vec![b' '; 300_000])
+        .unwrap();
+    let grown = scan_read(&source).await.unwrap();
+    read.source.stat = grown.source.stat;
+    read.source.content = Some("{}".into());
+    read.activity = None;
+    let (at, kind, _) = semantic_activity_for_log(&source, Some(&previous), &[], Some(&read)).await;
+    assert_eq!((at, kind.as_str()), (Some(200), "event"));
+}
+
+#[tokio::test]
+async fn oversized_worker_recovery_leaves_activity_unknown_and_retries() {
+    let home = tempfile::tempdir().unwrap();
+    let parent = home.path().join("parent.jsonl");
+    std::fs::write(&parent, "{}\n").unwrap();
+    let source = log(AgentKind::Claude, parent, 1);
+    let workers = [home.path().join("worker.jsonl")];
+    std::fs::File::create(&workers[0])
+        .unwrap()
+        .set_len(33 * 1024 * 1024)
+        .unwrap();
+    let mut previous = record("claude-code", "family", Some(200));
+    previous.activity_source = "event".into();
+    previous.subagent_count = 1;
+    let (at, kind, cursor) =
+        semantic_activity_for_log(&source, Some(&previous), &workers, None).await;
+    assert_eq!(at, None);
+    assert_eq!(kind, "unknown");
+    assert!(cursor.is_empty());
+    previous.activity_source = kind;
+    previous.updated_at_epoch = at;
+    previous.activity_cursor = cursor;
+    std::fs::write(&workers[0], "{\"type\":\"assistant\",\"timestamp\":300}\n").unwrap();
+    let (at, kind, cursor) =
+        semantic_activity_for_log(&source, Some(&previous), &workers, None).await;
+    assert!(at.is_some());
+    assert_eq!(kind, "event");
+    assert!(!cursor.is_empty());
+}
+
+#[tokio::test]
 async fn legacy_codex_family_recovers_current_activity_between_preview_and_tail() {
     use std::io::Write;
     let home = tempfile::tempdir().unwrap();

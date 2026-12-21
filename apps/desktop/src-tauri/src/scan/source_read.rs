@@ -106,11 +106,16 @@ pub(super) async fn worker_activity(
     workers
 }
 
+/// Limit extra transcript reads across one family, including unchanged files.
+/// This allows recovery past the 16 MiB preview without scanning arbitrary logs.
+const FAMILY_RECOVERY_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Check each changed transcript whose own bounded reads did not
 /// reveal a newer event. An unchanged transcript cannot
 /// improve on the previous maximum. Check those files only if the changed
 /// files lost that event and the cursor does not identify its owner.
-/// Include the parent only when the preview did not cover it.
+/// Include the parent only when the preview did not cover it. On error the
+/// caller must leave the activity unknown and retry without a saved cursor.
 pub(super) async fn recover_family_activity(
     parent: Option<(&PathBuf, Option<i64>)>,
     workers: &[(&PathBuf, Option<i64>)],
@@ -119,21 +124,22 @@ pub(super) async fn recover_family_activity(
     read: Option<&ScanRead>,
     visible: Option<i64>,
     cursor: &str,
-) -> Option<i64> {
-    let epoch = previous.updated_at_epoch?;
+) -> Result<Option<i64>, ()> {
+    let epoch = previous.updated_at_epoch;
     let previous_cursor = &previous.activity_cursor;
     let needs_recovery = |at: Option<i64>| match agent {
-        AgentKind::Claude => Some(epoch) >= at,
+        // A rewritten worker can contain a later event before an old tail.
+        AgentKind::Claude => epoch.is_none() || epoch >= at,
         AgentKind::Pi | AgentKind::Codex => {
             // Growth can include a rewrite. Verify a missing event even
             // when the current worker still has its original file ID.
-            Some(epoch) > visible && previous.subagent_count > 0
+            (epoch.is_none() || epoch > visible) && previous.subagent_count > 0
         }
         _ => false,
     };
     let parent = parent.filter(|(_, at)| needs_recovery(*at));
     if parent.is_none() && !workers.iter().any(|(_, at)| needs_recovery(*at)) {
-        return None;
+        return Ok(None);
     }
     let mut changed = Vec::new();
     let mut unchanged = Vec::new();
@@ -172,24 +178,28 @@ pub(super) async fn recover_family_activity(
     }
     tokio::task::spawn_blocking(move || {
         let mut latest = visible;
+        let mut remaining = FAMILY_RECOVERY_BYTES;
         for path in &changed {
-            latest = latest.max(file_activity(path, agent));
+            latest = latest.max(file_activity(path, agent, &mut remaining)?);
         }
         for path in &unchanged {
-            if latest >= Some(epoch) {
+            if epoch.is_some() && latest >= epoch {
                 break;
             }
-            latest = latest.max(file_activity(path, agent));
+            latest = latest.max(file_activity(path, agent, &mut remaining)?);
         }
-        latest
+        Ok(latest)
     })
     .await
-    .ok()
-    .flatten()
+    .map_err(|_| ())?
 }
 
 /// Only accept an event that still exists in the same file generation.
-fn file_activity(path: &std::path::Path, agent: AgentKind) -> Option<i64> {
+fn file_activity(
+    path: &std::path::Path,
+    agent: AgentKind,
+    remaining: &mut u64,
+) -> Result<Option<i64>, ()> {
     use antiburn_local::discovery::{ACTIVITY_TAIL_BYTES, SourceStat, source_path_access};
     use std::io::{BufRead, BufReader, Read};
     let open = || {
@@ -203,11 +213,12 @@ fn file_activity(path: &std::path::Path, agent: AgentKind) -> Option<i64> {
         stat.changed_nanos?;
         Some((file, stat))
     };
-    let (file, stat) = open()?;
+    let (file, stat) = open().ok_or(())?;
     // The tail already covers every record in a small transcript.
     if stat.size <= ACTIVITY_TAIL_BYTES {
-        return None;
+        return Ok(None);
     }
+    *remaining = remaining.checked_sub(stat.size).ok_or(())?;
     let mut latest = None;
     let mut reader = BufReader::new(file.take(stat.size));
     let mut line = Vec::new();
@@ -217,13 +228,13 @@ fn file_activity(path: &std::path::Path, agent: AgentKind) -> Option<i64> {
             .by_ref()
             .take(ACTIVITY_TAIL_BYTES + 1)
             .read_until(b'\n', &mut line)
-            .ok()?;
+            .map_err(|_| ())?;
         if bytes == 0 {
             break;
         }
         if bytes as u64 > ACTIVITY_TAIL_BYTES {
             if !line.ends_with(b"\n") {
-                reader.skip_until(b'\n').ok()?;
+                reader.skip_until(b'\n').map_err(|_| ())?;
             }
             continue;
         }
@@ -233,8 +244,11 @@ fn file_activity(path: &std::path::Path, agent: AgentKind) -> Option<i64> {
             latest = latest.max(Some(at));
         }
     }
-    let latest = latest?;
-    (open()?.1 == stat).then_some(latest)
+    // Growth alone cannot prove an append. A writer can also edit earlier lines.
+    if open().ok_or(())?.1 != stat {
+        return Err(());
+    }
+    Ok(latest)
 }
 
 fn has_transcript_activity(agent: AgentKind) -> bool {
