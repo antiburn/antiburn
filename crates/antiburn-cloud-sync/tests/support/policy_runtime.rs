@@ -1676,6 +1676,94 @@ async fn revoked_lost_reservation_replays_without_an_activity_header() {
 }
 
 #[tokio::test]
+async fn manual_check_retries_held_cancellation_without_any_approved_folder() {
+    let tree = Tree::new();
+    let server = Loopback::start().await;
+    let owner = policy_owner(&server);
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let source = tree.pi(&server.service, SCOPE, 1);
+    let revision = save(
+        &queue,
+        &owner,
+        0,
+        [folder(&owner, "a", "synthetic-personal")].into(),
+    )
+    .await;
+    let observation = observe(&queue, &owner, &source, READ_AT, vec![cwd("a")]).await;
+    queue
+        .submit_source_page(page(&owner, revision, 0, observation))
+        .await
+        .unwrap();
+    let (id, _) = selected(&queue).await;
+    {
+        let mut state = server.state.lock().unwrap();
+        state.reject_status.insert(id.clone());
+        state.reject_cancel = true;
+    }
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, providers(), true)
+            .await,
+    );
+    until_checked(&server, async || {
+        live_delivery_status(&queue, &id)
+            .await
+            .is_some_and(|status| status.request_held)
+    })
+    .await;
+    save(&queue, &owner, revision, BTreeMap::new()).await;
+    until_checked(&server, async || {
+        live_delivery_status(&queue, &id)
+            .await
+            .is_some_and(|status| status.state == DeliveryState::Revoked && status.request_held)
+    })
+    .await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let chunk = tree.spool().join(&id).join("chunk-transcript-00000.gz");
+    let saved = tokio::fs::read(&chunk).await.unwrap();
+    let (stop, worker) = start(
+        tree.open(queue.clone(), &server.service, Providers::new(), true)
+            .await,
+    );
+    {
+        let mut state = server.state.lock().unwrap();
+        assert_eq!(state.cancellations, std::slice::from_ref(&id));
+        state.reject_cancel = false;
+        state.reject_status.clear();
+    }
+    assert_eq!(tokio::fs::read(&chunk).await.unwrap(), saved);
+    queue.write::<_, PolicyError>({
+        let id = id.clone();
+        move |tx| {
+            let mut other = owner.clone();
+            other.account_id = "other-account".into();
+            assert!(!Queue::has_held_recovery_in(tx, &other)?);
+            assert_eq!(Queue::retry_held_requests_in(tx, &other)?, 0);
+            Queue::set_paused_in(tx, &owner, true)?;
+            assert_eq!(Queue::retry_held_requests_in(tx, &owner)?, 0);
+            assert!(Queue::has_held_recovery_in(tx, &owner)?);
+            Queue::set_paused_in(tx, &owner, false)?;
+            tx.execute("INSERT INTO sync_delivery_retries VALUES (?1, ?2)", rusqlite::params![id, i64::MAX])?;
+            assert_eq!(Queue::retry_held_requests_in(tx, &owner)?, 1);
+            assert!(!Queue::has_held_recovery_in(tx, &owner)?);
+            assert_eq!(tx.execute("DELETE FROM sync_delivery_retries WHERE capture_id = ?1 AND ready_at_ms = ?2", rusqlite::params![id, i64::MAX])?, 1);
+            Ok(())
+        }
+    }).await.unwrap();
+    until_checked(&server, async || released(&queue, &id).await).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    assert!(!tokio::fs::try_exists(chunk).await.unwrap());
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.reserves.len(), 1);
+    assert!(state.put_order.is_empty());
+    assert!(state.finalizations.is_empty());
+    assert_eq!(state.confirmed_cancellations, [id]);
+}
+
+#[tokio::test]
 async fn revocation_reconciles_the_original_id_and_releases_only_after_cancellation() {
     let tree = Tree::new();
     let server = Loopback::start().await;

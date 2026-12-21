@@ -60,6 +60,7 @@ pub struct State {
     pub renewals: usize,
     pub attempt: Option<(&'static str, &'static str)>,
     pub refuse_cancel: bool,
+    pub reject_cancel: bool,
     pub lose_first_cancel: bool,
     pub pending_first_cancel: bool,
     pub cancellations: Vec<String>,
@@ -527,6 +528,15 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
             }
         }
         state.cancellations.push(id.into());
+        if state.reject_cancel {
+            return Some((
+                "400 Bad Request",
+                json!({
+                    "code": "invalid_capture", "message": "Invalid capture",
+                    "request_id": "synthetic", "retryable": false
+                }),
+            ));
+        }
         if state.refuse_cancel || capture.finalized {
             return Some(("409 Conflict", Value::Null));
         }

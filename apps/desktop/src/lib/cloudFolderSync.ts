@@ -46,6 +46,8 @@ export type CloudFolderSyncStatus = CloudSyncCheckResult & {
   sequence: number
   savedRevision: number
   hasApprovals: boolean
+  /** A refused recovery request can be retried without approving a folder. */
+  hasHeldRecovery: boolean
   paused: boolean
   workerReady: boolean
   deviceAccess: boolean

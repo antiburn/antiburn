@@ -1127,6 +1127,25 @@ impl Queue {
         .await
     }
 
+    /// Show the owner a retry action even after removal of the last folder.
+    /// The retry transaction checks the saved binding again.
+    pub fn has_held_recovery_in(
+        tx: &Transaction<'_>,
+        owner: &crate::policy::PolicyOwner,
+    ) -> Result<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM sync_request_holds AS held
+                CROSS JOIN sync_deliveries AS job USING (capture_id)
+                WHERE job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
+                  AND job.spool_released = 0 AND job.export_started = 1
+                  AND held.recovery AND job.state IN ('revoked', 'recovery_required')
+             )",
+            params![owner.issuer, owner.resource, owner.account_id],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Release request holds during an explicit Desktop check. Only the original
     /// grants can permit content. Revoked deliveries can only reconcile or cancel.
     /// Keep every local and service deadline. Dispatch rechecks live authority.
@@ -1135,19 +1154,25 @@ impl Queue {
         owner: &crate::policy::PolicyOwner,
     ) -> std::result::Result<usize, crate::policy::PolicyError> {
         use crate::policy::PolicyStore;
-        if Self::paused_in(tx, owner)? || !PolicyStore::has_approvals(tx, owner)? {
+        if Self::paused_in(tx, owner)? {
             return Ok(0);
         }
+        let approved = PolicyStore::has_approvals(tx, owner)?;
         let mut statement = tx.prepare(
             "SELECT job.capture_id, job.destination_id, job.source_id
              FROM sync_request_holds AS held
              CROSS JOIN sync_deliveries AS job USING (capture_id)
              WHERE job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
                AND job.spool_released = 0 AND job.export_started = 1
-               AND (job.state = 'frozen' OR
+               AND ((?4 AND job.state = 'frozen') OR
                     (held.recovery AND job.state IN ('revoked', 'recovery_required')))",
         )?;
-        let mut rows = statement.query(params![owner.issuer, owner.resource, owner.account_id])?;
+        let mut rows = statement.query(params![
+            owner.issuer,
+            owner.resource,
+            owner.account_id,
+            approved
+        ])?;
         let mut retry = Vec::new();
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;

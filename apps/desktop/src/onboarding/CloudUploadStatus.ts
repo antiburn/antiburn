@@ -323,7 +323,8 @@ export function cloudUploadMessage(
     }
   }
 
-  if (!status.hasApprovals) return message("choose a folder to sync", "choose a folder to sync")
+  if (!status.hasApprovals && !status.hasHeldRecovery)
+    return message("choose a folder to sync", "choose a folder to sync")
   if (status.paused) {
     const phase = status.syncing ? "pausing sync…" : "sync paused"
     return message(phase, phase, uploaded, left)
@@ -337,6 +338,10 @@ export function cloudUploadMessage(
     )
   if (!status.workerReady)
     return message("Session sync is unavailable", "Session sync is unavailable", uploaded, left)
+  if (status.hasHeldRecovery && !status.syncing && !requested) {
+    const retry = "Select Sync now to retry cancellation"
+    return message(retry, retry, uploaded, left)
+  }
 
   let activity
   if (uploading > 0) activity = `${numbers.format(uploading)} uploading`

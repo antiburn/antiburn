@@ -551,6 +551,7 @@ pub(crate) struct UploadStatus {
     sequence: u64,
     saved_revision: i64,
     has_approvals: bool,
+    has_held_recovery: bool,
     paused: bool,
     worker_ready: bool,
     device_access: bool,
@@ -688,6 +689,7 @@ pub(crate) async fn cloud_folder_sync_status(
                     sequence,
                     saved_revision: revision,
                     has_approvals: !approved.is_empty(),
+                    has_held_recovery: Queue::has_held_recovery_in(tx, owner)?,
                     paused,
                     worker_ready,
                     device_access: account.availability != Availability::DeviceAccess,
@@ -756,8 +758,8 @@ pub(crate) async fn cloud_folder_sync_set_paused(
     Ok(())
 }
 
-/// Accept one manual check for the current approvals. A busy worker returns
-/// no ID, so another window cannot queue a duplicate check.
+/// Only approved folders need a discovery pass. Recovery alone wakes the
+/// transfer worker on commit and returns no check ID, as does a busy worker.
 #[tauri::command]
 pub(crate) async fn cloud_folder_sync_now(
     app: AppHandle,
@@ -783,7 +785,6 @@ pub(crate) async fn cloud_folder_sync_now(
             anyhow::ensure!(
                 saved_revision(tx, &account.owner)? == revision
                     && !Queue::paused_in(tx, &account.owner)?
-                    && PolicyStore::has_approvals(tx, &account.owner)?
             );
             let service = Service {
                 issuer: account.owner.issuer.clone(),
@@ -804,12 +805,16 @@ pub(crate) async fn cloud_folder_sync_now(
             anyhow::ensure!(
                 controller.account_generation.load(Ordering::Acquire) == account.generation
             );
-            Queue::retry_held_requests_in(tx, &account.owner)?;
+            let retried = Queue::retry_held_requests_in(tx, &account.owner)?;
+            if !PolicyStore::has_approvals(tx, &account.owner)? {
+                anyhow::ensure!(retried > 0);
+                return Ok(Some((None, admission)));
+            }
             let id = worker.request(scope.clone(), false);
             if let Some(id) = id {
                 requested.get_or_init(|| (scope, id));
             }
-            Ok::<_, anyhow::Error>(id.map(|id| (id, admission)))
+            Ok::<_, anyhow::Error>(Some((id, admission)))
         })
         .await
         .map_err(|_| {
@@ -817,7 +822,7 @@ pub(crate) async fn cloud_folder_sync_now(
             fail_pending(host, &app, pending.get().cloned());
             "Could not start a sync check. Try again."
         })?;
-    let id = accepted.map(|(id, _admission)| id);
+    let id = accepted.and_then(|(id, _admission)| id);
     if id.is_some() {
         host.wake.notify_one();
         notify(&app);

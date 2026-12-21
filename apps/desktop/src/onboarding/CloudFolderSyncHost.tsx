@@ -279,8 +279,8 @@ export function CloudFolderSyncHost({
   // Trust the first fresh read even if the worker no longer has the requested check.
   const startingCheck = startingSync || (request !== null && upload.checkingAction === true)
   const syncPending = startingCheck || (!upload.failed && uploadStatus?.syncing === true)
-  const uploadActionEnabled =
-    uploadStatus?.hasApprovals && uploadStatus.workerReady && uploadStatus.deviceAccess
+  const canCheck = uploadStatus && (uploadStatus.hasApprovals || uploadStatus.hasHeldRecovery)
+  const uploadActionEnabled = canCheck && uploadStatus.workerReady && uploadStatus.deviceAccess
   const syncDisabled =
     !uploadActionEnabled ||
     uploadStatus.paused ||
@@ -341,9 +341,7 @@ export function CloudFolderSyncHost({
   }
 
   const setupUnavailable =
-    !uploadStatus?.hasApprovals && snapshot?.availability !== "ready"
-      ? snapshot?.availability
-      : undefined
+    !canCheck && snapshot?.availability !== "ready" ? snapshot?.availability : undefined
   const needsDeviceAccess =
     uploadStatus?.deviceAccess === false || setupUnavailable === "device-access"
   const account = renderAccount?.({
@@ -405,7 +403,7 @@ export function CloudFolderSyncHost({
         <span className="sr-only" role="status">
           {message?.announcement ?? statusNotice}
         </span>
-        {(syncPending || !uploadStatus || uploadStatus.hasApprovals) && (
+        {(syncPending || !uploadStatus || canCheck) && (
           <button
             type="button"
             className="ui-push-button shrink-0 whitespace-nowrap aria-disabled:opacity-50"
@@ -452,7 +450,11 @@ export function CloudFolderSyncHost({
   )
   const uploadControls = SettingsControls && (
     <SettingsControls
-      status={uploadActionEnabled ? uploadStatus : undefined}
+      status={
+        uploadActionEnabled && (uploadStatus.hasApprovals || uploadStatus.paused)
+          ? uploadStatus
+          : undefined
+      }
       targetPending={
         !uploadStatus || (!uploadStatus.hasApprovals && !needsDeviceAccess && !snapshot)
       }

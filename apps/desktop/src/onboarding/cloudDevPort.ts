@@ -96,6 +96,7 @@ export function createCloudDevPort(
     savedRevision: 0,
     paused: false,
     hasApprovals: false,
+    hasHeldRecovery: false,
     workerReady: scenario !== "unavailable",
     deviceAccess: true,
     coverageComplete: false,

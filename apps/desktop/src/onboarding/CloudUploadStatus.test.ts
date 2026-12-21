@@ -10,6 +10,7 @@ const initial: CloudFolderSyncStatus = {
   sequence: 1,
   savedRevision: 1,
   hasApprovals: true,
+  hasHeldRecovery: false,
   paused: false,
   workerReady: true,
   deviceAccess: true,

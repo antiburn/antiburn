@@ -60,6 +60,7 @@ function fixture() {
     savedRevision: 0,
     paused: false,
     hasApprovals: false,
+    hasHeldRecovery: false,
     workerReady: true,
     deviceAccess: true,
     coverageComplete: false,
@@ -832,6 +833,26 @@ it("allows another check after a quiet skip and a fresh idle read without a requ
   expect(folderSync.syncNow).toHaveBeenCalledTimes(2)
   expect(screen.getByRole("button", { name: "Sync now" })).toBe(sync)
   expect(sync).not.toHaveAttribute("aria-disabled")
+})
+
+it("retries a held cancellation without enabling uploads or choosing a folder", async () => {
+  const { port, folderSync, publishStatus } = fixture()
+  publishStatus({ hasHeldRecovery: true, paused: true })
+  folderSync.syncNow.mockImplementationOnce(async () => {
+    publishStatus({ hasHeldRecovery: false })
+    return null
+  })
+  render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
+  const sync = await screen.findByRole("button", { name: "Sync now" })
+  fireEvent.click(sync)
+  expect(folderSync.syncNow).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole("switch", { name: "Upload sessions" }))
+  await screen.findByTitle("Select Sync now to retry cancellation")
+  expect(screen.queryByRole("switch", { name: "Upload sessions" })).toBeNull()
+  fireEvent.click(screen.getByRole("button", { name: "Sync now" }))
+  await waitFor(() => expect(folderSync.syncNow).toHaveBeenCalledTimes(1))
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Sync now" })).toBeNull())
+  expect(folderSync.save).not.toHaveBeenCalled()
 })
 
 it("shows file-read details only in the manual result when no uploads remain", async () => {

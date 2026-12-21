@@ -498,6 +498,7 @@ describe("SessionsStepSettings Cloud preference", () => {
         availability: "ready",
         deviceUploadEnabled: true,
         hasApprovals: false,
+        hasHeldRecovery: false,
         status: { state: "idle" },
       },
       list_session_folders: () => [
