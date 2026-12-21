@@ -83,20 +83,18 @@ export function report(captures) {
   ) {
     throw new Error("Mismatched scan fixtures");
   }
-  const changes = [
-    sessions,
-    0,
-    sessions / 100,
-    sessions,
-    1,
-    1,
-    1,
-    sessions / 2,
-    sessions / 2,
-  ];
   const results = phases.map((phase, i) => {
     const rows = runs.map((run) => run[i]);
     const eligible = phase === "partial" ? sessions / 2 : sessions;
+    const { expectedChanges } = rows[0];
+    if (
+      !Number.isSafeInteger(expectedChanges) ||
+      expectedChanges < 0 ||
+      expectedChanges > eligible ||
+      rows.some((row) => row.expectedChanges !== expectedChanges)
+    ) {
+      throw new Error(`Invalid or mismatched expectedChanges for ${phase}`);
+    }
     const incomplete = rows.flatMap((r, j) =>
       r.complete === true &&
       !r.incompleteReason &&
@@ -107,8 +105,7 @@ export function report(captures) {
       r.indexed === eligible &&
       r.pending === eligible &&
       r.analyzed === 0 &&
-      r.expectedChanges === changes[i] &&
-      r.changed === changes[i] &&
+      r.changed === expectedChanges &&
       (phase !== "equal-size" || r.replacementCurrent === true)
         ? []
         : [j + 1],

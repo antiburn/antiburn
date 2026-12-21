@@ -58,12 +58,26 @@ cargo nextest run --release --locked -p antiburn --lib --run-ignored only \
 
 Require one passing test per command. Reject any sample with `complete: false`.
 The scan starts after discovery hands off synthetic Claude files. It excludes
-evidence analysis. Compare CPU per 1,000 submitted sessions using `eligible`
-and CPU per changed session using `changed`. The first pass imports the full
-set. Later passes change no files, one percent, all files, or one family.
+evidence analysis. The first pass imports the full set. Later passes change
+no files, one percent, all files, or one family.
 The partial pass submits half the set. Restart submits all files again and
 expects only the remaining half to change. Peak resident memory includes
 setup and all earlier phases in that process.
+
+Save each successful run's output in a separate file. Compare one fixture
+size and history at a time.
+
+```bash
+node scripts/desktop-scan-report.mjs base1 new1 base2 new2 base3 new3
+```
+
+The report shows raw medians and candidate-to-baseline ratios for each phase.
+Only macOS records CPU time and peak resident memory. On other platforms
+these fields are `null`. A successful report can compare elapsed time alone.
+For CPU per 1,000 submitted sessions, multiply the phase's median `cpuUs`
+by 1,000 and divide by `eligible` in the capture. For CPU per changed session,
+divide the median `cpuUs` by `changed`. Skip this calculation when `changed`
+is zero.
 
 Alternate the builds for at least three pairs. Time each test after compilation.
 Report failed and incomplete runs, retries, CPU time, elapsed time and peak

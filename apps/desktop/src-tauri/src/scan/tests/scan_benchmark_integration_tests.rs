@@ -1,8 +1,4 @@
-//! Run one size per process with `cargo nextest run -p antiburn --lib --release
-//! --run-ignored only --no-capture scan_benchmark::synthetic_desktop_scan`.
-//! Set ANTIBURN_BENCH_SESSIONS to 100, 1000, 5000 or 10000. Set
-//! ANTIBURN_BENCH_HISTORY to 100000 for a populated index. Alternate builds
-//! on the same host. Keep the JSON lines from each successful run.
+//! See `docs/runbooks/desktop-performance.md` for the command and comparison rules.
 //! Timing starts at candidate handoff. Discovery and evidence workers stay idle.
 
 use super::*;

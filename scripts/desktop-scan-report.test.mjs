@@ -51,6 +51,29 @@ test("compares alternating medians and leaves unavailable CPU time empty", () =>
     ratio: 0.5,
   });
   assert.equal(summary.results[0].cpuUs, null);
+  assert.equal(summary.results[0].processPeakRssBytes, null);
+});
+
+test("checks the benchmark's expected counts across runs and against completed work", () => {
+  const sample = capture(100, { child: { expectedChanges: 2, changed: 2 } });
+  const matched = Array(6).fill(sample);
+  assert.ok(report(matched).results[4].elapsedUs);
+  assert.throws(
+    () => report([sample, ...runs.slice(1)]),
+    /expectedChanges for child/,
+  );
+  for (const expectedChanges of [-1, 0.5, 101, null]) {
+    const invalid = capture(100, { child: { expectedChanges } });
+    assert.throws(
+      () => report(Array(6).fill(invalid)),
+      /expectedChanges for child/,
+    );
+  }
+  matched[5] = capture(100, { child: { expectedChanges: 2, changed: 1 } });
+  assert.deepEqual(report(matched).results[4], {
+    phase: "child",
+    incomplete: [6],
+  });
 });
 
 test("rejects short runs, truncated captures and different fixtures", () => {
