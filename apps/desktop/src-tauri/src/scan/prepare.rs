@@ -1150,6 +1150,10 @@ mod tests {
         std::fs::write(&child, format!("{original}{extra}\n")).unwrap();
         let (grown, _) = accepted(scan(Some(*record.clone())).await);
         assert_eq!(grown.updated_at_epoch, Some(cutoff));
+        let mut later = *record.clone();
+        later.updated_at_epoch = Some(cutoff + 60);
+        let (corrected, _) = accepted(scan(Some(later)).await);
+        assert_eq!(corrected.updated_at_epoch, Some(cutoff));
         std::fs::write(&child, format!("{rewritten}{extra}\n")).unwrap();
         assert!(matches!(
             scan(Some(*record.clone())).await.outcome,

@@ -1756,7 +1756,7 @@ async fn pi_and_codex_cursors_detect_replaced_workers_with_matching_size_and_mti
 }
 
 #[tokio::test]
-async fn legacy_codex_family_event_must_still_exist_between_preview_and_tail() {
+async fn legacy_codex_family_recovers_current_activity_between_preview_and_tail() {
     use std::io::Write;
     let home = tempfile::tempdir().unwrap();
     let child = home.path().join("worker.jsonl");
@@ -1786,7 +1786,8 @@ async fn legacy_codex_family_event_must_still_exist_between_preview_and_tail() {
                 Some(std::fs::metadata(worker).unwrap().len()),
             )],
         );
-        for expected in [Some(epoch), Some(1)] {
+        for cached in [epoch, epoch + 1] {
+            previous.updated_at_epoch = Some(cached);
             let (at, _, _) = semantic_activity_for_log(
                 &source,
                 Some(&previous),
@@ -1794,8 +1795,7 @@ async fn legacy_codex_family_event_must_still_exist_between_preview_and_tail() {
                 Some(&read),
             )
             .await;
-            assert_eq!(at, expected);
-            previous.updated_at_epoch = Some(epoch + 1);
+            assert_eq!(at, Some(epoch));
         }
     }
 }

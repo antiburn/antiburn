@@ -106,7 +106,7 @@ pub(super) async fn worker_activity(
     workers
 }
 
-/// Check each changed Claude transcript whose own bounded reads did not
+/// Check each changed transcript whose own bounded reads did not
 /// reveal a newer event. An unchanged transcript cannot
 /// improve on the previous maximum. Check those files only if the changed
 /// files lost that event and the cursor does not identify its owner.
@@ -137,12 +137,10 @@ pub(super) async fn recover_family_activity(
     }
     let mut changed = Vec::new();
     let mut unchanged = Vec::new();
-    if agent == AgentKind::Claude
-        && let (Ok((_, _, old)), Ok((_, _, new))) = (
-            serde_json::from_str::<FamilyCursor>(previous_cursor),
-            serde_json::from_str::<FamilyCursor>(cursor),
-        )
-    {
+    if let (Ok((_, _, old)), Ok((_, _, new))) = (
+        serde_json::from_str::<FamilyCursor>(previous_cursor),
+        serde_json::from_str::<FamilyCursor>(cursor),
+    ) {
         let generations: std::collections::HashMap<_, _> = old
             .into_iter()
             .map(|(path, stamp, _)| (path, stamp))
@@ -166,25 +164,22 @@ pub(super) async fn recover_family_activity(
         );
     }
     if let Some((path, _)) = parent {
-        if agent == AgentKind::Claude && read.is_some_and(|read| read.parent_matches(previous)) {
+        if read.is_some_and(|read| read.parent_matches(previous)) {
             unchanged.push(path.clone());
         } else {
             changed.push(path.clone());
         }
     }
     tokio::task::spawn_blocking(move || {
-        let mut latest = visible.filter(|_| agent == AgentKind::Claude);
+        let mut latest = visible;
         for path in &changed {
-            latest = latest.max(file_activity(path, agent, epoch));
-            if agent != AgentKind::Claude && latest.is_some() {
-                return latest;
-            }
+            latest = latest.max(file_activity(path, agent));
         }
         for path in &unchanged {
             if latest >= Some(epoch) {
                 break;
             }
-            latest = latest.max(file_activity(path, agent, epoch));
+            latest = latest.max(file_activity(path, agent));
         }
         latest
     })
@@ -194,7 +189,7 @@ pub(super) async fn recover_family_activity(
 }
 
 /// Only accept an event that still exists in the same file generation.
-fn file_activity(path: &std::path::Path, agent: AgentKind, epoch: i64) -> Option<i64> {
+fn file_activity(path: &std::path::Path, agent: AgentKind) -> Option<i64> {
     use antiburn_local::discovery::{ACTIVITY_TAIL_BYTES, SourceStat, source_path_access};
     use std::io::{BufRead, BufReader, Read};
     let open = || {
@@ -210,7 +205,7 @@ fn file_activity(path: &std::path::Path, agent: AgentKind, epoch: i64) -> Option
     };
     let (file, stat) = open()?;
     // The tail already covers every record in a small transcript.
-    if agent == AgentKind::Claude && stat.size <= ACTIVITY_TAIL_BYTES {
+    if stat.size <= ACTIVITY_TAIL_BYTES {
         return None;
     }
     let mut latest = None;
@@ -235,12 +230,7 @@ fn file_activity(path: &std::path::Path, agent: AgentKind, epoch: i64) -> Option
         if let Ok(text) = std::str::from_utf8(&line)
             && let Some(at) = scanner::max_activity_event_epoch(text, agent)
         {
-            if agent == AgentKind::Claude {
-                latest = latest.max(Some(at));
-            } else if at == epoch {
-                latest = Some(at);
-                break;
-            }
+            latest = latest.max(Some(at));
         }
     }
     let latest = latest?;
