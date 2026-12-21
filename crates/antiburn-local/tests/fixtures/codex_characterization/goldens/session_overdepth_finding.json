@@ -180,7 +180,7 @@
       }
     },
     "provenance": {
-      "analyzerRevision": 25,
+      "analyzerRevision": 26,
       "evidenceSchemaRevision": 22,
       "harnessVersion": {
         "state": "complete",

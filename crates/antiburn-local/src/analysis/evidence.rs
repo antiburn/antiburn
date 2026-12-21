@@ -1504,7 +1504,7 @@ mod tests {
             "coverage": coverage,
             "provenance": {
                 "parserRevision": PARSER_REVISION,
-                "analyzerRevision": 25,
+                "analyzerRevision": 26,
                 "evidenceSchemaRevision": EVIDENCE_SCHEMA_REVISION,
                 "sourceKind": "file",
                 "sourceAcceptance": "not_observed",
