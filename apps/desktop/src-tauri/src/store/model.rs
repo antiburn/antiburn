@@ -274,8 +274,10 @@ pub struct SessionRecord {
     /// timestamp; see [`Self::activity_source`].
     pub updated_at_epoch: Option<i64>,
     /// For native files, this tracks parent size and worker generations.
-    /// Leave it empty if activity recovery is uncertain. A changed cursor
-    /// or parent fingerprint lets a verified event replace a later timestamp.
+    /// If recovery fails, send an empty cursor, `unknown` activity source,
+    /// and no timestamp to clear the old event until the next scan.
+    /// A changed cursor or parent fingerprint lets a verified event replace
+    /// a later timestamp.
     pub activity_cursor: String,
     /// Provenance of `updated_at_epoch`: `event` for a meaningful transcript
     /// event, `mtime` for the filesystem fallback, or `unknown` for sources

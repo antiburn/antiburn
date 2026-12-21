@@ -57,6 +57,36 @@ fn only_a_verified_parent_change_can_correct_an_event_with_the_same_size_cursor(
 }
 
 #[test]
+fn failed_file_recovery_clears_the_old_event_until_a_retry_succeeds() {
+    let store = store();
+    let mut record = session("retry", 2_000);
+    record.activity_source = "event".into();
+    record.activity_cursor = "parent:100".into();
+    record.source_fingerprint = Some("original".into());
+    save_and_read(&store, &record);
+
+    record.source_fingerprint = Some("replacement".into());
+    record.activity_source = "unknown".into();
+    record.updated_at_epoch = None;
+    record.activity_cursor.clear();
+    for _ in 0..2 {
+        record = save_and_read(&store, &record);
+        assert_eq!(record.source_fingerprint.as_deref(), Some("replacement"));
+        assert_eq!(record.activity_source, "unknown");
+        assert_eq!(record.updated_at_epoch, None);
+        assert!(record.activity_cursor.is_empty());
+    }
+
+    record.activity_source = "event".into();
+    record.updated_at_epoch = Some(1_000);
+    record.activity_cursor = "parent:100".into();
+    let saved = save_and_read(&store, &record);
+    assert_eq!(saved.updated_at_epoch, Some(1_000));
+    assert_eq!(saved.activity_source, "event");
+    assert_eq!(saved.activity_cursor, record.activity_cursor);
+}
+
+#[test]
 fn an_older_opencode_page_cannot_rewind_activity_on_a_revision_change() {
     let store = store();
     let mut record = session("page", 2_000);
