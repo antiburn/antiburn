@@ -1614,8 +1614,8 @@ fn large_resumed_publication_reports_contention() {
                     1700000000000 + i * 5000, 'claude-opus-4-6',
                     1000, 2000, 100, 100, 0, 'synthetic-' || i
                FROM rows;
-             INSERT INTO turn_content
-                 SELECT rowid, 0, 'text', zeroblob(1275), 0 FROM turn;
+             INSERT INTO turn_content (turn_rowid, part_index, kind, content, truncated, authority)
+                 SELECT rowid, 0, 'text', zeroblob(1275), 0, role FROM turn;
              UPDATE session_evidence
                 SET status = 'processing', claim_fence = 2,
                     published_fence = 1, evidence_json = '{}';",
