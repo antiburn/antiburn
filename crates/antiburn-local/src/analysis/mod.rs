@@ -423,7 +423,8 @@ pub const COVERAGE_SCHEMA_REVISION: i64 = 6;
 // Public evidence and Codex task intervals add JSON-backed retained state.
 // Request rates, character weights and Codex counter baselines change the snapshot.
 // Each snapshot now binds the full consumed prefix to a record boundary.
-pub const RESUME_SNAPSHOT_REVISION: i64 = 27;
+// Reject snapshots that could omit the unallocated usage flag in binary data.
+pub const RESUME_SNAPSHOT_REVISION: i64 = 28;
 
 /// Normalize and analyze a batch of live sessions into one averaged summary.
 ///

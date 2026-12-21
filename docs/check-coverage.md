@@ -422,7 +422,7 @@ removes evidence. Strict historical replay still does not support whole-message
 deletion.
 
 The source parser is revision 68, analyzer is 25, evidence schema is 22, file
-cursor is 5, resume snapshot is 27, and V1 live journal is 5. Compatible
+cursor is 5, resume snapshot is 28, and V1 live journal is 5. Compatible
 cursor/state-5 receipts from parsers 63 through 67 retain committed
 progress. Named parser-62/file-V4 and V1 journal-V4 conversions retain
 old result progress, result identities, joins, and result seed semantics. They

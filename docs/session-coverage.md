@@ -561,7 +561,7 @@ their source-specific meaning; none proves a served tier or measured savings.
 ### Saved-state revisions and conversion
 
 Parser revision is 68, analyzer revision is 25, evidence schema revision is 22,
-and resume snapshot revision is 27. Native file cursor and OpenCode V1 live
+and resume snapshot revision is 28. Native file cursor and OpenCode V1 live
 journal revisions are both 5. Compatible parser 63 through 67
 cursor/state-5 receipts retain committed progress. The named parser-62 predecessor
 uses claim-fenced conversion. Batch resume snapshots require the current parser.
@@ -909,7 +909,7 @@ Request-history records include message metadata and user text parts.
 | Limit                        |   Value | Scope                                                           |
 | ---------------------------- | ------: | --------------------------------------------------------------- |
 | Parser revision              |      68 | Accepted source parser revision                                 |
-| Resume snapshot revision     |      27 | File-reader resume state                                        |
+| Resume snapshot revision     |      28 | File-reader resume state                                        |
 | Result observations          |    4096 | Retained results per strict journal page or legacy sink window  |
 | Result payload bytes         | 4194304 | Serialized result payload per strict page or legacy sink window |
 | Request history records      |    4096 | Combined message metadata and retained user text parts          |
@@ -1440,7 +1440,7 @@ and Pi can bind matched call and result strings to different known records.
 Codex retains both encoded argument and output string ranges; absent native IDs
 remain absent. Headers, context, comments, skipped lifecycle, and acceptance order
 survive explicit selected storage and contribute to its digest. Parser revision
-68 and resume snapshot revision 27 fence incompatible parser and scope snapshots.
+68 and resume snapshot revision 28 fence incompatible parser and scope snapshots.
 Claude Code, Codex and Pi-family file readers verify the entire consumed prefix
 before resuming. A partial final line requires a fresh read.
 
@@ -2059,7 +2059,7 @@ ordered history, not `parentID` as a fabricated predecessor link.
 
 The route columns use engine turn migration 7 and desktop migration 39. Current
 revisions are parser 68, analyzer 25, evidence schema 22, coverage schema 6, and
-resume snapshot 27. Existing revision gates invalidate old projections and
+resume snapshot 28. Existing revision gates invalidate old projections and
 snapshots; JSON and binary
 evidence round trips and full/resumed replay are covered by tests.
 
