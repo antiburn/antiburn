@@ -583,7 +583,7 @@ fn offline_sign_out_uses_the_saved_successor_for_revocation() {
 
 #[cfg(debug_assertions)]
 #[test]
-fn refresh_warning_contains_only_bounded_diagnostics() {
+fn auth_warnings_contain_only_bounded_diagnostics() {
     #[derive(Clone, Default)]
     struct Capture(Arc<Mutex<Vec<String>>>);
     impl tracing::Subscriber for Capture {
@@ -614,30 +614,111 @@ fn refresh_warning_contains_only_bounded_diagnostics() {
         fn enter(&self, _: &tracing::span::Id) {}
         fn exit(&self, _: &tracing::span::Id) {}
     }
-    let mut fixture = Fixture::new();
-    fixture.sign_in();
-    let (config, worker) = super::super::http_tests::server(503, "private-response-sentinel");
-    fixture.engine.config.as_mut().unwrap().token = config.token;
-    fixture.engine.transport = Arc::new(auth::HttpTransport);
     let captured = Capture::default();
+    let single = |message: &str| {
+        let events = captured.0.lock().unwrap();
+        let found: Vec<_> = events
+            .iter()
+            .filter(|event| event.contains(message))
+            .cloned()
+            .collect();
+        assert_eq!(found.len(), 1, "{message}: {events:?}");
+        found[0].clone()
+    };
+    for (reply, message, detail) in [
+        (
+            None,
+            "Cloud refresh result is unknown",
+            "cause=\"transport\"",
+        ),
+        (
+            Some((503, "private-response-sentinel")),
+            "Cloud refresh result is unknown",
+            "http_status=503",
+        ),
+        (
+            Some((404, "private-response-sentinel")),
+            "Cloud refresh result is unknown",
+            "http_status=404",
+        ),
+        (
+            Some((429, "private-response-sentinel")),
+            "Cloud refresh result is unknown",
+            "http_status=429",
+        ),
+        (
+            Some((400, "private-response-sentinel")),
+            "Cloud refresh requires sign-in",
+            "http_status=400",
+        ),
+        (
+            Some((401, "private-response-sentinel")),
+            "Cloud refresh requires sign-in",
+            "http_status=401",
+        ),
+        (
+            Some((200, "private-response-sentinel")),
+            "Cloud refresh requires sign-in",
+            "failure=InvalidResponse",
+        ),
+    ] {
+        captured.0.lock().unwrap().clear();
+        let mut fixture = Fixture::new();
+        fixture.sign_in();
+        let saved = fixture.engine.config.clone();
+        let (config, worker) = super::super::http_tests::server_with_reply(reply);
+        fixture.engine.config.as_mut().unwrap().token = config.token;
+        fixture.engine.transport = Arc::new(auth::HttpTransport);
+        let rejected = message == "Cloud refresh requires sign-in";
+        let expected = if rejected {
+            Failure::ReauthRequired
+        } else {
+            Failure::Offline
+        };
+        tracing::subscriber::with_default(captured.clone(), || {
+            assert_eq!(fixture.engine.refresh(200, || true), Err(expected));
+        });
+        let request = worker.join().unwrap();
+        assert!(String::from_utf8_lossy(&request.body).contains("synthetic-refresh-0"));
+        let warning = single(message);
+        for field in [detail, "elapsed_ms=", "stage=\"token_exchange\""] {
+            assert!(warning.contains(field), "{warning}");
+        }
+
+        // A lost reply or an outage recovers with the same proof.
+        fixture.engine.config = saved;
+        fixture.engine.transport = Arc::new(fixture.transport.clone());
+        fixture.engine.refresh(201, || true).unwrap();
+        if rejected {
+            assert!(fixture.engine.status == AuthStatus::ReauthRequired);
+            assert_eq!(*fixture.transport.seen.lock().unwrap(), ["code"]);
+        } else {
+            assert!(fixture.engine.status == AuthStatus::SignedIn);
+            assert_eq!(
+                *fixture.transport.seen.lock().unwrap(),
+                ["code", "synthetic-refresh-0"]
+            );
+        }
+        assert_no_private_data(&captured.0.lock().unwrap());
+    }
+
+    captured.0.lock().unwrap().clear();
+    let mut fixture = Fixture::new();
+    fixture.vault.fail_read.store(true, Ordering::Release);
     tracing::subscriber::with_default(captured.clone(), || {
-        assert_eq!(
-            fixture.engine.refresh(200, || true),
-            Err(Failure::ReauthRequired)
-        );
+        assert!(matches!(
+            fixture.engine.begin(100, 0),
+            Err(Failure::CredentialFailed)
+        ));
     });
-    worker.join().unwrap();
-    let events = captured.0.lock().unwrap();
-    let warnings: Vec<_> = events
-        .iter()
-        .filter(|event| event.contains("Cloud refresh requires sign-in"))
-        .collect();
-    assert_eq!(warnings.len(), 1);
-    let warning = warnings[0];
-    assert!(warning.contains("cause=\"http_status\""), "{warning}");
-    assert!(warning.contains("http_status=503"), "{warning}");
-    assert!(warning.contains("elapsed_ms="), "{warning}");
-    assert!(warning.contains("stage=\"token_exchange\""), "{warning}");
+    let warning = single("Cloud sign-in could not start");
+    assert!(warning.contains("stage=\"read_credential\""), "{warning}");
+    assert!(warning.contains("failure=CredentialFailed"), "{warning}");
+    assert_no_private_data(&captured.0.lock().unwrap());
+}
+
+#[cfg(debug_assertions)]
+fn assert_no_private_data(events: &[String]) {
     for forbidden in [
         "private-response-sentinel",
         "synthetic-refresh",
@@ -649,10 +730,4 @@ fn refresh_warning_contains_only_bounded_diagnostics() {
     ] {
         assert!(!events.iter().any(|event| event.contains(forbidden)));
     }
-    drop(events);
-    assert!(
-        fixture.engine.state.lock().unwrap().read().unwrap().phase == state::Phase::ReauthRequired
-    );
-    fixture.engine.refresh(201, || true).unwrap();
-    assert!(fixture.engine.status == AuthStatus::ReauthRequired);
 }

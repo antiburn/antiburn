@@ -365,24 +365,28 @@ Select **Cancel sign-in** to stop waiting. After approval, the sidebar briefly
 shows **Signed in**. If sign-in fails, Desktop opens
 **Settings > Sessions** for recovery. Temporary reconnects do not show this button.
 Desktop logs can identify the failed refresh step, the type of failure,
-the HTTP status when available, and elapsed milliseconds.
+the HTTP status when available, and elapsed milliseconds. They also identify
+the step that stops sign-in before the browser opens.
 
-Before sending a refresh, Desktop saves a reauthentication state. A lost reply
-cannot cause a second exchange with the same proof. A connection failure known
-to occur before dispatch permits retry. An HTTP error such as `429` or `503`
-does not establish that the proof is unused. If Desktop cannot read the
-credential before dispatch, the credential remains unused. Without a matching
-successor, an uncertain exchange requires sign-in. The public API does not
-provide a way to recover the result of that exchange.
+Desktop keeps the active generation and the saved proof while it sends a
+refresh. A lost reply, a timeout, or an HTTP error such as `429` or `503` does
+not show whether the service used the proof. Desktop stops service reads and
+uploads, then sends the same proof again after a delay. It also does this after
+a restart. The service decides the result. If the proof is unused, the service
+returns a successor. If the proof is spent, the service rejects it and Desktop
+requires sign-in. A malformed success reply also requires sign-in. The public
+API does not provide a way to recover the successor from a lost reply. If
+Desktop cannot read the credential before dispatch, the credential remains
+unused. Desktop never sends a browser approval code a second time.
 
 When Desktop gets a matching rotation reply, it saves the new refresh proof
-in the OS credential store and commits the active generation. Recovery after
-restart requires both writes to complete. A temporary failure during account
-or workspace verification keeps the saved proof. It does not permit service
-reads or uploads with the new access token. Desktop
-retries verification in the background with increasing delays of up to five
-minutes. A valid `Retry-After` can extend the delay. Desktop saves the retry
-schedule for the current grant. **Check again** can shorten a local delay
+in the OS credential store. If Desktop stops before that write completes, only
+the previous proof remains. That proof is spent, so the service rejects it and
+Desktop requires sign-in. A temporary failure during account or workspace
+verification keeps the saved proof. It does not permit service reads or uploads
+with the new access token. Desktop retries verification in the background with
+increasing delays of up to five minutes. A valid `Retry-After` can extend the
+delay. Desktop saves the retry schedule for the current grant. **Check again** can shorten a local delay
 once, but cannot override a server deadline. If Desktop restarts
 or the unverified access token expires, it uses only the saved successor on
 the next exchange. A rejected account proof or a verified identity mismatch

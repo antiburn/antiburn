@@ -30,7 +30,7 @@ pub(super) fn server(status: u16, body: &str) -> (Config, JoinHandle<Request>) {
     server_with_reply(Some((status, body)))
 }
 
-fn server_with_reply(reply: Option<(u16, &str)>) -> (Config, JoinHandle<Request>) {
+pub(super) fn server_with_reply(reply: Option<(u16, &str)>) -> (Config, JoinHandle<Request>) {
     let (config, listener) = server_listener();
     let reply = reply.map(|(status, body)| (status, body.to_owned()));
     let worker = std::thread::spawn(move || serve_one(&listener, reply));
