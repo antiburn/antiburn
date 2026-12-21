@@ -15,22 +15,23 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
 
 ### Added
 
-- Desktop recognizes saved Pi workers and Cursor CLI child transcripts.
-  For approved folders, sync includes the verified parent link when available.
+- You can now find saved Pi and Cursor CLI subagent sessions in Desktop.
+  When you sync an approved folder, Antiburn links each subagent to the
+  session that started it when it can verify the connection.
 
 ### Changed
 
-- Desktop reuses unchanged transcript previews and batches reads for session
-  lists and analysis. A change to a worker can update the parent’s activity.
+- Desktop uses less CPU when checking your session history for changes.
+- Recent activity now reflects work that Claude Code subagents do after
+  the main session goes quiet.
 
 ### Fixed
 
-- OpenCode checks read tool calls saved separately from messages. Usage that
-  cannot be assigned to a request stays separate from request totals.
-- Desktop checks the full saved prefix before resuming an interrupted read.
-  It starts over if the transcript changed.
-- **Sync now** can retry a refused status or cancellation request with the
-  original capture ID. Folder approval and pause settings still apply.
+- Burn Checks now pick up OpenCode tool calls they previously missed.
+- Fixed a bug that could cause Desktop to miss edits after an interrupted
+  session scan.
+- If an upload gets stuck, **Sync now** can retry checking its status or
+  canceling it. Your sync settings stay the same.
 
 ## [0.14.0] - 2026-12-15
 
