@@ -7,6 +7,29 @@ use super::{
 use antiburn_local::discovery::{FingerprintInputs, SourceRead};
 use std::path::PathBuf;
 
+/// Keep the stored order and string encoding stable. A format change would
+/// queue fresh analysis for every session that uses a size cursor.
+pub(super) fn activity_cursor(
+    parent: &std::path::Path,
+    parent_size: u64,
+    children: &[(PathBuf, Option<u64>)],
+) -> String {
+    let mut cursor_parts = vec![[
+        "parent".to_string(),
+        parent.to_string_lossy().into_owned(),
+        parent_size.to_string(),
+    ]];
+    for (child, child_size) in children {
+        cursor_parts.push([
+            "child".to_string(),
+            child.to_string_lossy().into_owned(),
+            child_size.map_or_else(|| "missing".to_string(), |size| size.to_string()),
+        ]);
+    }
+    cursor_parts.sort_unstable();
+    serde_json::to_string(&cursor_parts).expect("activity cursor is serializable")
+}
+
 /// Activity refers to this exact preview. Child files and tails have separate reads.
 pub(super) struct ScanRead {
     pub(super) source: SourceRead,

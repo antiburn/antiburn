@@ -136,7 +136,7 @@ use progress::{finish_scan_status, scan_report};
 pub mod scoped;
 mod source_read;
 mod store_retry;
-use source_read::{ScanRead, scan_read, stat_activity_cursor};
+use source_read::{ScanRead, activity_cursor, scan_read, stat_activity_cursor};
 pub mod watch;
 
 /// How often the scheduler wakes up for its unconditional full pass.
@@ -3497,34 +3497,6 @@ fn opencode_header_matches(previous: &SessionRecord, header: &scanner::SessionMe
         && previous.cwd == header.cwd
         // The index keeps the last known title when the source supplies none.
         && (title.is_none() || (previous.title == title && previous.title_source == title_source))
-}
-
-/// Build the sizes-only activity cursor for one source: the parent path and
-/// size, plus each child's path and size. The format must stay byte-identical
-/// across releases — a stored row holds this string, and a format change
-/// would read as a change and re-queue evidence for every session.
-fn activity_cursor(
-    parent: &std::path::Path,
-    parent_size: u64,
-    children: &[(std::path::PathBuf, Option<u64>)],
-) -> String {
-    // Include the complete source set in the cursor. Parent + child sizes and
-    // identities make an unchanged orchestrator as cheap as a leaf while a
-    // child append naturally invalidates the gate.
-    let mut cursor_parts = vec![[
-        "parent".to_string(),
-        parent.to_string_lossy().into_owned(),
-        parent_size.to_string(),
-    ]];
-    for (child, child_size) in children {
-        cursor_parts.push([
-            "child".to_string(),
-            child.to_string_lossy().into_owned(),
-            child_size.map_or_else(|| "missing".to_string(), |size| size.to_string()),
-        ]);
-    }
-    cursor_parts.sort_unstable();
-    serde_json::to_string(&cursor_parts).expect("activity cursor is serializable")
 }
 
 /// Stat the children and read Claude sidecars in one blocking task per parent.
