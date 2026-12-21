@@ -1683,7 +1683,9 @@ impl<'de> Visitor<'de> for StepVisitor<'_> {
                 _ => {
                     if let Some(index) = INLINE_NAMES.iter().position(|alias| *alias == key) {
                         let name = if INLINE_CONTAINERS.contains(&key.as_str()) {
-                            map.next_value_seed(NamedContainerSeed)?
+                            map.next_value_seed(NamedContainerSeed {
+                                allow_string: key == "tool",
+                            })?
                         } else {
                             Some(map.next_value_seed(OptionalStringSeed)?.unwrap_or_default())
                         };
@@ -2611,7 +2613,9 @@ impl<'de> Visitor<'de> for ToolVisitor<'_> {
                 "name" => name = map.next_value_seed(RetainedStringSeed(self.0))?,
                 "function" if name.is_none() => {
                     name = map
-                        .next_value_seed(NamedContainerSeed)?
+                        .next_value_seed(NamedContainerSeed {
+                            allow_string: false,
+                        })?
                         .and_then(|name| self.0.retain(name))
                 }
                 "args" | "input" if input.is_none() => {
@@ -2626,7 +2630,9 @@ impl<'de> Visitor<'de> for ToolVisitor<'_> {
     }
 }
 
-struct NamedContainerSeed;
+struct NamedContainerSeed {
+    allow_string: bool,
+}
 
 impl<'de> DeserializeSeed<'de> for NamedContainerSeed {
     type Value = Option<String>;
@@ -2635,13 +2641,11 @@ impl<'de> DeserializeSeed<'de> for NamedContainerSeed {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(NamedContainerVisitor)
+        deserializer.deserialize_any(self)
     }
 }
 
-struct NamedContainerVisitor;
-
-impl<'de> Visitor<'de> for NamedContainerVisitor {
+impl<'de> Visitor<'de> for NamedContainerSeed {
     type Value = Option<String>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2664,8 +2668,8 @@ impl<'de> Visitor<'de> for NamedContainerVisitor {
         Ok(name)
     }
 
-    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
-        Ok(None)
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(self.allow_string.then(|| value.to_owned()))
     }
 
     fn visit_none<E>(self) -> Result<Self::Value, E> {
@@ -3154,7 +3158,7 @@ const INLINE_CONTAINERS: [&str; 3] = ["toolCall", "tool", "action"];
 fn inline_tool_name(obj: &serde_json::Map<String, Value>) -> (Option<&str>, bool) {
     select_inline_name(INLINE_NAMES.into_iter().filter_map(|key| {
         let value = obj.get(key)?;
-        let value = if INLINE_CONTAINERS.contains(&key) {
+        let value = if INLINE_CONTAINERS.contains(&key) && !(key == "tool" && value.is_string()) {
             value.get("name")?
         } else {
             value

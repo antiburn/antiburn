@@ -1442,7 +1442,8 @@ with `source: USER_EXPLICIT` establishes human origin. Nested and cascade
 compatibility text remains unknown authority and creates an attribution gap.
 Brain and cascade tool steps use `tool_calls` first. If it supplies no usable
 name, they check `toolName`, `tool_name`, `name`, then `name` inside `toolCall`,
-`tool`, or `action`, in that order. Each explicit fallback name must be a
+`tool`, or `action`, in that order. A string `tool` also names the call.
+Each explicit fallback name must be a
 nonblank string. An unnamed result must match an unused call from the preceding
 assistant or tool step. A result ID must match the call ID. Without an ID, the
 action must match the tool, or a generic `TOOL` must have one pending call.

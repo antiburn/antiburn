@@ -502,9 +502,14 @@ fn invalid_fallback_alias_keeps_a_usable_name_on_the_same_step() {
 }
 
 #[test]
-fn scalar_containers_do_not_supply_tool_names() {
+fn only_tool_accepts_a_string_in_place_of_a_named_object() {
+    for result in brain_and_cascade(&[r#"{"type":"TOOL","tool":"read_file"}"#]) {
+        let EvidenceValue::Complete(tools) = result.tools else {
+            panic!("a string tool names the call");
+        };
+        assert_eq!(tools.by_name["read_file"].calls, 1);
+    }
     for step in [
-        r#"{"type":"TOOL","tool":"deploy"}"#,
         r#"{"type":"TOOL","toolCall":"deploy"}"#,
         r#"{"type":"TOOL","action":"deploy"}"#,
     ] {
