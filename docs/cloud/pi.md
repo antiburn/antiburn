@@ -106,6 +106,12 @@ parallel children without adding a path to the section.
 The source position points to the first owned entry in `transcript`.
 The evidence binds the full transcript digest.
 
+Appending an owned entry changes the evidence digest and metadata fingerprint.
+The delegation data can stay the same. Verify each digest against its own
+transcript. A reader that requires identical unknown sections across captures
+cannot merge these appends. Deploy a compatible reader before enabling Pi
+child uploads. An integrity receipt alone does not prove publication.
+
 The [synthetic capture fixture](../../crates/antiburn-cloud-capture/tests/fixtures/pi)
 uses the header and branch shape from the
 [pinned Pi V3 fixture contract](../../crates/antiburn-local/tests/fixtures/pi_characterization/README.md#core-retained-v3-contract).

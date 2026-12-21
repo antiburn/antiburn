@@ -1,4 +1,4 @@
-//! Build OpenCode V2 and Cursor CLI families in test-owned stores.
+//! Build OpenCode V2 and Cursor CLI families and a standalone IDE composer.
 
 use super::*;
 use serde_json::json;
@@ -20,9 +20,25 @@ pub(super) fn materialize(root: &Path, project: &Path) -> Vec<(SourceKind, PathB
     );
     let opencode = opencode_markers(&database, project);
     let cli = cursor_markers(&cursor, &transcripts, project);
+    let ide = fixtures::materialize(
+        Path::new(PACKAGE),
+        &root.join("cursor-ide"),
+        project,
+        CaptureSourceKind::CursorIdeComposer,
+    );
     vec![
         (SourceKind::OpenCodeSqliteV2, database, opencode),
         (SourceKind::CursorCliAgentJsonl, transcripts, cli),
+        (
+            SourceKind::CursorIdeComposer,
+            ide,
+            vec![Marker::new(
+                "cursor-ide",
+                "synthetic-ide-composer",
+                None,
+                "Synthetic prompt",
+            )],
+        ),
     ]
 }
 

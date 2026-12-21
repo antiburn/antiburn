@@ -92,7 +92,17 @@ async fn family_launcher_protocol() {
     assert!(output.status.success());
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let sessions = report["sessions"].as_array().unwrap();
-    assert_eq!(sessions.len(), 12);
+    assert_eq!(sessions.len(), 13);
+    let mut ide = sessions
+        .iter()
+        .filter(|row| row["provider"] == "cursor-ide");
+    let primary = ide.next().unwrap();
+    assert_eq!(primary["native_id"], "synthetic-ide-composer");
+    assert_eq!(
+        primary.get("parent_native_id"),
+        Some(&serde_json::Value::Null)
+    );
+    assert!(ide.next().is_none());
     let state = server.state.lock().unwrap();
     for session in sessions {
         assert!(state.reserves.iter().any(|(request, _)| {

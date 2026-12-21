@@ -200,6 +200,10 @@ fn seed_pi_child(sessions: &Path, project: &Path) {
 }
 
 fn assert_family_proof(scope: &str, read: &sources::SourceRead) {
+    if read.locator.format == CaptureSourceKind::CursorIdeComposer {
+        assert_eq!(read.relationship.relationship(), &Relationship::Unknown);
+        return;
+    }
     let (child, parent, proof) = match (
         read.locator.native_session_id.as_str(),
         read.locator.native_agent_id.as_deref(),

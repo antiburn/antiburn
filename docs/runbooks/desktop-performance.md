@@ -99,6 +99,9 @@ divide the median `cpuUs` by `changed`. Skip this calculation when `changed`
 is zero.
 
 Alternate the builds for at least three pairs. Time each test after compilation.
+Run short pairs first. Limit each Desktop soak to 30 minutes including drain.
+Stop new work early enough to drain. At the deadline, stop the run and report
+any unfinished work. Exclude incomplete runs from CPU comparisons.
 Report failed and incomplete runs, retries, CPU time, elapsed time and peak
 resident memory. Compare the same number of completed sessions and turns.
 Measure interactive behavior separately with the
@@ -152,5 +155,5 @@ and the upload queue. It replaces the sign-in step with the supplied token.
 On success, stdout contains a `sessions` array with `provider`, `native_id`,
 `parent_native_id`, `source_id`, `capture_id`, and `marker` for each accepted
 capture. Claude children use agent IDs. Cursor CLI has a verified synthetic
-child. Cursor IDE has no verified parent mapping and is omitted. Check
+child. Cursor IDE has one standalone composer with no claimed parent. Check
 publication and parent links separately on the service.

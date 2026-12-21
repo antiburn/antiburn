@@ -61,7 +61,7 @@ impl SyntheticTree {
     /// An unrelated approved folder that no fixture CWD matches.
     fn unrelated_selection(&self) -> ProjectSelection {
         let other = self.root.join("unrelated-project");
-        fs::create_dir(&other).unwrap();
+        fs::create_dir_all(&other).unwrap();
         ProjectSelection::new(vec![other]).unwrap()
     }
 }
@@ -640,10 +640,13 @@ fn pi_parallel_worker_reaches_a_receipt_before_its_parent() {
             "kind":"child","parent_source_id":format!("{SCOPE}/pi/parent"),"proof":"pi-subagents-v1"
         })
     );
-    let digest: String = Sha256::digest(child.to_str().unwrap().as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let sha256 = |bytes: &[u8]| {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let digest = sha256(child.to_str().unwrap().as_bytes());
     assert_eq!(
         outcome.metadata["sections"]["pi.subagent"]["data"],
         json!({
@@ -651,6 +654,50 @@ fn pi_parallel_worker_reaches_a_receipt_before_its_parent() {
             "inherited_entries":0,"session_file_sha256":digest
         })
     );
+    // An append keeps the delegation but binds new evidence to the full file.
+    let mut previous = outcome;
+    for (id, predecessor) in [("second", "owned"), ("third", "second")] {
+        let entry = json!({"type":"message","id":id,"parentId":predecessor,
+            "timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":id}});
+        let mut expected = previous.native_streams.clone();
+        let appended = format!("{entry}\r\n");
+        expected.extend_from_slice(appended.as_bytes());
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&child)
+            .unwrap()
+            .write_all(appended.as_bytes())
+            .unwrap();
+        let source = Candidate::reopen_pi_child(&child, "child", &root, &limits).unwrap();
+        let next = run_route(
+            &tree,
+            source,
+            CaptureSourceKind::PiJsonl,
+            &format!("capture-{id}"),
+        );
+        assert_eq!(next.native_streams, expected);
+        assert_eq!(fs::read(&child).unwrap(), expected);
+        assert_eq!(
+            next.manifest.identity.source_id,
+            previous.manifest.identity.source_id
+        );
+        assert_eq!(
+            next.metadata["relationship"],
+            previous.metadata["relationship"]
+        );
+        let before = &previous.metadata["sections"]["pi.subagent"];
+        let after = &next.metadata["sections"]["pi.subagent"];
+        assert_eq!(before["data"], after["data"]);
+        assert_eq!(before["observation"], after["observation"]);
+        assert_ne!(before["evidence"], after["evidence"]);
+        assert_eq!(after["evidence"][0]["expanded_sha256"], sha256(&expected));
+        assert_ne!(
+            next.manifest.metadata_fingerprint,
+            previous.manifest.metadata_fingerprint
+        );
+        previous = next;
+    }
 }
 
 // ---------------------------------------------------------------------------
