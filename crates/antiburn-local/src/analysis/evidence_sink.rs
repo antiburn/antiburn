@@ -650,9 +650,12 @@ impl SessionEvidenceAccumulator {
                 capped
             });
             if self.subagent_examples.len() == MAX_EVIDENCE_EXAMPLES {
-                // V2 keeps the complete links separately from the display sample.
-                self.subagents_cap_exceeded |= self.capabilities.source_format
-                    != crate::analysis::SourceFormat::OpenCodeSqliteV2;
+                // Pi and OpenCode V2 retain child evidence beyond the display sample.
+                self.subagents_cap_exceeded |= !matches!(
+                    self.capabilities.source_format,
+                    crate::analysis::SourceFormat::OpenCodeSqliteV2
+                        | crate::analysis::SourceFormat::PiV3Jsonl
+                );
                 self.note_collection_cap("subagents.examples");
             } else {
                 self.subagent_examples.push(SubagentExample {

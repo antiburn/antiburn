@@ -100,18 +100,16 @@ fn session_premium_verdict(
     evidence: &SessionEvidence,
     model: &str,
     catalogs: &ReportCatalogs,
-    delegated: bool,
+    child_only: bool,
 ) -> Option<bool> {
     if evidence.capabilities.source_format == crate::analysis::SourceFormat::OpenCodeSqliteV2 {
         let models = observed(&evidence.models)?;
         let mut found = false;
         for control in &models.control_observations {
-            let count = if delegated {
-                control.turns.delegated
-            } else {
-                control.turns.main_loop
-            };
-            if count == 0 || control.model != model {
+            // A delegated worker can itself be the parent of another worker.
+            let observed =
+                control.turns.delegated > 0 || (!child_only && control.turns.main_loop > 0);
+            if !observed || control.model != model {
                 continue;
             }
             if !super::old_model_usage::reviewed_v2_route(control, catalogs) {

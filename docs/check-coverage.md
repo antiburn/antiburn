@@ -846,8 +846,14 @@ fences still invalidate stale work through the normal revision contract.
 
 OpenCode V2 can store assistant content in separate `session_part` rows.
 Only parts owned by the same session and message can supply tool evidence.
+Read and skill evidence must match the message ID, unique part ordinal and
+field path. A delegated worker can launch another worker. The premium model
+check requires a reviewed route for both the launcher and its child.
 Usage in session totals that has no matching request cannot establish a model,
 speed or reasoning effort. A model variant alone cannot prove applied effort.
+
+Pi retains up to eight worker examples for display. Additional workers do
+not make the evidence incomplete unless the reader loses worker data.
 
 The tables list all 36 `SourceFormat` keys. Known source shape and release
 version are separate facts. A version range is not always available; an accepted

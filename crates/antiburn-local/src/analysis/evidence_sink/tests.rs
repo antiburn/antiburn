@@ -786,6 +786,44 @@ fn subagent_examples_stop_at_the_display_limit() {
 }
 
 #[test]
+fn pi_display_limit_preserves_worker_evidence_until_a_child_link_is_lost() {
+    let mut sink = SessionEvidenceAccumulator::new(EvidenceSource {
+        agent: "pi".into(),
+        session_id: "root".into(),
+        kind: SourceKind::Jsonl,
+        capabilities: SourceCapabilities::pi(),
+    });
+    for index in 0..=MAX_EVIDENCE_EXAMPLES {
+        sink.observe_subagent_spawn(
+            Some(1000),
+            Some("parent"),
+            Some(&format!("call-{index}")),
+            Some("worker"),
+            crate::analysis::RelationProvenance::TaskToolUse,
+            None,
+        );
+    }
+    let evidence = sink.evidence(&TurnFacts::default());
+    assert_capped_collection(&evidence, "subagents.examples");
+    assert!(matches!(evidence.context, EvidenceValue::Complete(_)));
+    assert!(matches!(evidence.models, EvidenceValue::Complete(_)));
+    assert!(matches!(evidence.eligibility, EvidenceValue::Complete(_)));
+    assert!(matches!(evidence.cache, EvidenceValue::Complete(_)));
+
+    sink.observe_subagent_spawn(
+        Some(1001),
+        Some("parent"),
+        Some(&long_string()),
+        Some("worker"),
+        crate::analysis::RelationProvenance::TaskToolUse,
+        None,
+    );
+    let evidence = sink.evidence(&TurnFacts::default());
+    assert_truncated_string(&evidence, "subagents.children.parent_call_id");
+    assert!(matches!(evidence.context, EvidenceValue::Partial { .. }));
+}
+
+#[test]
 fn complete_child_links_outlive_the_example_limit() {
     let mut sink = SessionEvidenceAccumulator::new(EvidenceSource {
         agent: "opencode".into(),

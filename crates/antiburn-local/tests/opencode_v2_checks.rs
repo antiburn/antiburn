@@ -34,6 +34,14 @@ impl Fixture {
             },
         }
     }
+    fn child(&self, id: &str, parent: &str) {
+        self.connection
+            .execute(
+                "INSERT INTO session_v2 VALUES (?1, ?2, '/synthetic', '', 0, 0)",
+                params![id, parent],
+            )
+            .unwrap();
+    }
     fn message(&self, session: &str, id: &str, kind: &str, seq: i64, data: Value) {
         self.connection
             .execute(
@@ -449,20 +457,58 @@ fn native_depth_and_old_model_findings_require_observed_request_facts() {
     }
 }
 
+fn launch(call: &str, child: &str) -> Value {
+    json!({"type":"tool","id":call,"name":"subagent",
+        "time":{"created":2_000_000_000_000_i64,"ran":2_000_000_000_001_i64,"completed":2_000_000_000_010_i64},
+        "state":{"status":"completed","input":{"agent":"review","description":"Review changes","prompt":"Review the test change."},
+        "metadata":{"sessionID":child,"status":"completed"},"content":[{"type":"text","text":"Reviewed."}]}})
+}
+
 fn child_evidence(bound: bool, child: Value) -> SessionEvidence {
     let fixture = Fixture::new();
-    fixture
-        .connection
-        .execute(
-            "INSERT INTO session_v2 VALUES ('child', 'root', '/synthetic', '', 0, 0)",
-            [],
-        )
-        .unwrap();
+    fixture.child("child", "root");
     let mut parent = assistant("gpt-5.6-sol", 2_000_000_000_000, 100, 0);
-    parent["content"] = json!([{"type":"tool","id":"delegate","name":"subagent","time":{"created":2_000_000_000_000_i64,"ran":2_000_000_000_001_i64,"completed":2_000_000_000_010_i64},"state":{"status":"completed","input":{"agent":"review","description":"Review changes","prompt":"Review the test change."},"metadata":{"sessionID":if bound { "child" } else { "other" },"status":"completed"},"content":[{"type":"text","text":"Reviewed."}]}}]);
+    parent["content"] = json!([launch("delegate", if bound { "child" } else { "other" })]);
     fixture.message("root", "parent", "assistant", 0, parent);
     fixture.message("child", "worker", "assistant", 0, child);
     fixture.evidence()
+}
+
+#[test]
+fn nested_premium_pair_requires_a_reviewed_delegated_parent_route() {
+    for (provider, expected) in [("openai", true), ("proxy", false)] {
+        let fixture = Fixture::new();
+        fixture.child("child", "root");
+        fixture.child("leaf", "child");
+        let start = 2_000_000_000_000;
+        let mut root = assistant("gpt-5.6-luna", start, 100, 0);
+        root["content"] = json!([launch("outer", "child")]);
+        let mut child = assistant("gpt-5.6-sol", start + 2, 100, 0);
+        let mut nested = launch("inner", "leaf");
+        nested["time"]["created"] = json!(start + 3);
+        nested["time"]["ran"] = json!(start + 4);
+        child["content"] = json!([nested]);
+        child["model"]["providerID"] = json!(provider);
+        fixture.message("root", "a", "assistant", 0, root);
+        fixture.message("child", "b", "assistant", 0, child);
+        fixture.message(
+            "leaf",
+            "c",
+            "assistant",
+            0,
+            assistant("gpt-6.3-astra", start + 5, 100, 0),
+        );
+
+        let evidence = fixture.evidence();
+        let detector = DetectorId::OverpoweredSubagents;
+        let badges = session_badges(&evidence, &ReportCatalogs::default());
+        let badge = badges
+            .iter()
+            .find(|badge| badge.id.detector() == detector)
+            .unwrap();
+        assert_eq!(badge.status == BadgeStatus::Finding, expected, "{provider}");
+        assert_eq!(has_finding(detector, &evidence), expected, "{provider}");
+    }
 }
 
 #[test]
