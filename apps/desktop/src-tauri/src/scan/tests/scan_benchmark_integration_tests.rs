@@ -211,9 +211,6 @@ impl Fixture {
         assert!(result.superseded_project_deferrals.is_none());
         assert_keys(phase, &expected, result.records.iter().map(|r| &r.key));
         let replacement = phase == "equal-size";
-        if !replacement {
-            assert_keys(phase, changed, result.changed.iter());
-        }
         let reports = reports.lock().unwrap();
         let indexed = reports
             .iter()
@@ -222,13 +219,10 @@ impl Fixture {
                 _ => None,
             })
             .flatten();
-        assert_keys(
+        let change_gap = check_scan_changes(
             phase,
-            if replacement {
-                changed
-            } else {
-                &result.changed
-            },
+            changed,
+            &result.changed,
             indexed.map(|session| {
                 assert_eq!(session.is_new, new, "{phase}: {:?}", session.key);
                 &session.key
@@ -258,9 +252,7 @@ impl Fixture {
             "cold" if read_sample.as_ref().is_some_and(|(end, _)| *end > elapsed) => {
                 Some("reader finished after import")
             }
-            "equal-size" if result.changed != changed => {
-                Some("replacement change missing or unexpected")
-            }
+            "equal-size" if change_gap.is_some() => change_gap,
             "equal-size" if replacement_current != Some(true) => Some("replacement title stale"),
             _ => None,
         };
@@ -281,6 +273,54 @@ impl Fixture {
             })
         );
     }
+}
+
+/// A missed replacement can still produce an Indexed event for an upsert.
+/// Neither that event nor its absence proves that the reader refreshed the edit.
+fn check_scan_changes<'a>(
+    phase: &str,
+    planned: &[SessionKey],
+    refreshed: &[SessionKey],
+    indexed: impl Iterator<Item = &'a SessionKey>,
+) -> Option<&'static str> {
+    if phase == "equal-size" && refreshed != planned {
+        let mut indexed = indexed.peekable();
+        if indexed.peek().is_some() {
+            assert_keys(phase, planned, indexed);
+        }
+        return Some("replacement change missing or unexpected");
+    }
+    assert_keys(phase, planned, refreshed.iter());
+    assert_keys(phase, planned, indexed);
+    None
+}
+
+#[test]
+fn missed_replacement_is_incomplete_with_or_without_an_index_event() {
+    let edit = [key(0)];
+    for indexed in [&edit[..], &[]] {
+        assert_eq!(
+            check_scan_changes("equal-size", &edit, &[], indexed.iter()),
+            Some("replacement change missing or unexpected")
+        );
+    }
+    assert_eq!(
+        check_scan_changes("equal-size", &edit, &edit, edit.iter()),
+        None
+    );
+}
+
+#[test]
+#[should_panic(expected = "equal-size: 1 missing")]
+fn refreshed_replacement_requires_its_index_event() {
+    let edit = [key(0)];
+    check_scan_changes("equal-size", &edit, &edit, std::iter::empty());
+}
+
+#[test]
+#[should_panic(expected = "equal-size: unexpected or duplicate")]
+fn missed_replacement_rejects_duplicate_index_events() {
+    check_scan_changes("equal-size", &[key(0)], &[], [key(0), key(0)].iter());
 }
 
 fn assert_keys<'a>(
