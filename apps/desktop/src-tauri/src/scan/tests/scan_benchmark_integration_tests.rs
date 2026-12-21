@@ -224,7 +224,11 @@ impl Fixture {
             .flatten();
         assert_keys(
             phase,
-            &result.changed,
+            if replacement {
+                changed
+            } else {
+                &result.changed
+            },
             indexed.map(|session| {
                 assert_eq!(session.is_new, new, "{phase}: {:?}", session.key);
                 &session.key
