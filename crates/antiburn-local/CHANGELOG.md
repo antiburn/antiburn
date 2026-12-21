@@ -22,7 +22,8 @@ version and refuses the release if there is none.
 ### Changed
 
 - `ResumePoint` replaces `tail_hash` and `tail_len` with `prefix_digest`.
-  If a snapshot's revision is not 29, discard it and read the source again.
+  If a snapshot's revision differs from `RESUME_SNAPSHOT_REVISION`, discard it
+  and read the source again.
   The reader checks all consumed bytes and requires a complete record.
 - `PremiumPolicy` adds `exact` for reviewed model IDs. Callers that construct
   the policy directly must supply this set.
