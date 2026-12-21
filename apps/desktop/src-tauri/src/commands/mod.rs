@@ -1430,11 +1430,9 @@ async fn build_checks_report(
     let data_dir = app.state::<Store>().state_dir().to_path_buf();
     for _ in 0..3 {
         ensure_not_cancelled(&cancel)?;
-        let policy_app = app.clone();
-        let (enabled_checks, revision) = tokio::task::spawn_blocking(move || {
-            policy_app.state::<Store>().check_preferences_snapshot()
-        })
-        .await??;
+        let reader = app.state::<crate::UiReadStore>().0.clone();
+        let (enabled_checks, revision) =
+            tokio::task::spawn_blocking(move || reader.check_preferences_snapshot()).await??;
         ensure_not_cancelled(&cancel)?;
         let reduced = reduce_report_with_selection(
             data_dir.clone(),
@@ -1445,11 +1443,9 @@ async fn build_checks_report(
         )
         .await?;
         ensure_not_cancelled(&cancel)?;
-        let policy_app = app.clone();
-        let current = tokio::task::spawn_blocking(move || {
-            policy_app.state::<Store>().check_preferences_revision()
-        })
-        .await??;
+        let reader = app.state::<crate::UiReadStore>().0.clone();
+        let current =
+            tokio::task::spawn_blocking(move || reader.check_preferences_revision()).await??;
         if current != revision {
             continue;
         }
@@ -1459,7 +1455,7 @@ async fn build_checks_report(
             let app = &app;
             let store = app.state::<Store>();
             let reader = store.open_reader(std::time::Duration::from_secs(5))?;
-            let yaml_enabled = crate::jev::settings::yaml_discovery_enabled(&store);
+            let yaml_enabled = crate::jev::settings::yaml_discovery_enabled(&reader);
             // The report carries three measurements that no other command reduces:
             // unknown record vocabulary, quota incidents, and provider incidents.
             // Each recorder compares the outcome against the last one it sent, so
@@ -1519,7 +1515,7 @@ async fn build_checks_report(
                 payload
             };
             ensure_not_cancelled(&cancel)?;
-            ensure_checks_report_policy(&store, revision, yaml_enabled)
+            ensure_checks_report_policy(&reader, revision, yaml_enabled)
                 .map_err(anyhow::Error::msg)?;
             Ok(payload)
         })
@@ -2068,12 +2064,8 @@ pub async fn get_session_hygiene(
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_owned())?;
-        let store = app.state::<Store>();
-        let rows = app
-            .state::<crate::UiReadStore>()
-            .0
-            .hygiene_page(&keys)
-            .map_err(fail)?;
+        let store = &app.state::<crate::UiReadStore>().0;
+        let rows = store.hygiene_page(&keys).map_err(fail)?;
         let (enabled_checks, check_preferences_revision) =
             store.check_preferences_snapshot().map_err(fail)?;
         let enabled_selection = DetectorSelection::from_enabled(enabled_checks.iter().copied());

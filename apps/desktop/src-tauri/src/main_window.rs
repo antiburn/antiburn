@@ -955,8 +955,7 @@ pub async fn existing_main_window_session_targets(
     }
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let store = app.state::<Store>();
-        existing_session_targets(&store, targets)
+        existing_session_targets(&app.state::<crate::UiReadStore>().0, targets)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -966,25 +965,29 @@ fn existing_session_targets(
     store: &Store,
     targets: Vec<SessionTarget>,
 ) -> Result<Vec<SessionTarget>, String> {
-    targets
-        .into_iter()
-        .filter_map(|target| {
-            let key = match SessionKey::for_origin(
+    let keys = targets
+        .iter()
+        .map(|target| {
+            SessionKey::for_origin(
                 &target.agent,
                 &target.session_id,
                 target.wsl_distro.as_deref(),
                 target.remote_host_id.as_deref(),
-            ) {
-                Ok(key) => key,
-                Err(error) => return Some(Err(error.to_owned())),
-            };
-            match store.session(&key) {
-                Ok(Some(_)) => Some(Ok(target)),
-                Ok(None) => None,
-                Err(error) => Some(Err(error.to_string())),
-            }
+            )
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    let (presence, _) = store
+        .session_presence_for_keys(&keys)
+        .map_err(|error| error.to_string())?;
+    let present = presence
+        .into_iter()
+        .map(|row| row.key)
+        .collect::<BTreeSet<_>>();
+    Ok(targets
+        .into_iter()
+        .zip(keys)
+        .filter_map(|(target, key)| present.contains(&key).then_some(target))
+        .collect())
 }
 
 fn route_session_target(
@@ -1056,29 +1059,36 @@ pub(crate) fn sample_payloads_with_keys_from_store(
         .iter()
         .map(|sample| sample_key(sample))
         .collect::<Vec<_>>();
-    let evidence = store
-        .evidence_batch(&keys)
-        .map_err(|error| error.to_string())?;
-    let generations = store
-        .source_generation_batch(&keys)
+    let hygiene = store
+        .hygiene_page(&keys)
         .map_err(|error| error.to_string())?;
     let (enabled_checks, check_preferences_revision) = store
         .check_preferences_snapshot()
         .map_err(|error| error.to_string())?;
     let enabled_selection =
         antiburn_local::insights::DetectorSelection::from_enabled(enabled_checks.iter().copied());
+    let rows = keys
+        .iter()
+        .map(|key| {
+            records
+                .remove(key)
+                .map(|record| (record, None))
+                .ok_or("session metadata is unavailable")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let entries = crate::commands::session_stream::keyed_activity_entries(
+        store,
+        repositories,
+        rows,
+        now_epoch,
+    )
+    .map_err(|error| error.to_string())?;
     let now = Instant::now();
     let payloads = selected
         .into_iter()
-        .zip(evidence)
-        .zip(generations)
-        .map(|((sample, evidence), generation)| {
-            let record = records
-                .remove(&sample_key(sample))
-                .ok_or("session metadata is unavailable")?;
-            let activity =
-                crate::commands::activity_entry(store, repositories, record, None, now_epoch)
-                    .map_err(|error| error.to_string())?;
+        .zip(entries)
+        .zip(hygiene)
+        .map(|((sample, (key, activity)), (evidence, generation))| {
             let navigation_handle = match sample.incarnation {
                 Some(incarnation) => state.issue_sample_handle_for_incarnation(
                     sample.agent.clone(),
@@ -1102,7 +1112,7 @@ pub(crate) fn sample_payloads_with_keys_from_store(
                 &enabled_selection,
             );
             Ok((
-                sample_key(sample),
+                key,
                 BurnCheckSamplePayload {
                     navigation_handle,
                     title: sample_title(activity.title.as_deref()),
@@ -2261,6 +2271,9 @@ mod tests {
     use super::*;
     use crate::window_readiness::{OpenAction, ReadyAction};
 
+    #[path = "activity_integration_tests.rs"]
+    mod activity;
+
     fn state() -> MainWindowState {
         MainWindowState {
             readiness: Mutex::new(WindowReadiness::default()),
@@ -2801,8 +2814,8 @@ mod tests {
 
     #[test]
     fn existing_targets_use_exact_environment_identity() {
-        let store = Store::open_in_memory(std::path::Path::new("/tmp/navigation-existence"))
-            .expect("open store");
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).expect("open store");
         store
             .upsert_sessions(
                 &[
@@ -2821,9 +2834,14 @@ mod tests {
         };
         let missing = target("missing");
 
+        let reader = store
+            .open_reader(crate::UI_READ_STORE_BUSY_TIMEOUT)
+            .unwrap();
+        let _writer = store.lock();
+        let targets = vec![wsl.clone(), missing, native.clone(), wsl.clone()];
         assert_eq!(
-            existing_session_targets(&store, vec![native.clone(), missing, wsl.clone()]).unwrap(),
-            vec![native, wsl]
+            existing_session_targets(&reader, targets).unwrap(),
+            vec![wsl.clone(), native, wsl]
         );
     }
 

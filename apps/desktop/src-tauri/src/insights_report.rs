@@ -271,6 +271,15 @@ fn reduce_with_selection_on_snapshot(
         ReportCatalogs::default(),
         enabled_detectors.clone(),
     );
+    let resource_detectors = [
+        DetectorId::UnusedMcpServers,
+        DetectorId::UnusedBuiltInTools,
+        DetectorId::UnusedSkills,
+    ];
+    let assess_resources = resource_detectors
+        .iter()
+        .any(|&id| enabled_detectors.contains(id));
+    let resource_home = resource_home.filter(|_| assess_resources);
     let mut resource_builder = resources::ResourceAssessmentBuilder::default();
     if coverage.discovered != coverage.ready {
         resource_builder.mark_window_incomplete();
@@ -278,12 +287,16 @@ fn reduce_with_selection_on_snapshot(
     let policy_generation = read_repository_policy_generation(&transaction)?;
     let granted_dirs = read_granted_dirs_in(&transaction)?;
     let ignored_paths = ignored_repository_paths_in(&transaction)?;
-    let repository_roots = trusted_repository_roots(
-        &transaction,
-        resource_home,
-        &granted_dirs,
-        &mut resource_builder,
-    )?;
+    let repository_roots = if assess_resources {
+        trusted_repository_roots(
+            &transaction,
+            resource_home,
+            &granted_dirs,
+            &mut resource_builder,
+        )?
+    } else {
+        Vec::new()
+    };
     let mut admission_connection = None;
     let mut canonical_cwds = BTreeMap::new();
     let mut project_root_for_cwd = |cwd: &str| {
@@ -349,8 +362,12 @@ fn reduce_with_selection_on_snapshot(
             let published_fence: i64 = row.get(3)?;
             let initial_context_json: Option<String> = row.get(4)?;
             let cwd: Option<String> = row.get(5)?;
-            let agent_kind = crate::agents::kind_from_slug(&agent);
-            let project_root = cwd.as_deref().and_then(&mut project_root_for_cwd);
+            let agent_kind = crate::agents::kind_from_slug(&agent).filter(|agent| {
+                assess_resources && resources::resource_assessment_agents().contains(agent)
+            });
+            let project_root = agent_kind
+                .and(cwd.as_deref())
+                .and_then(&mut project_root_for_cwd);
             let initial_context = initial_context_json
                 .as_deref()
                 .map(serde_json::from_str::<InitialContextBreakdown>)
@@ -361,9 +378,7 @@ fn reduce_with_selection_on_snapshot(
                 depth_cap,
             };
             let mut resource_turn_probe = |context_tokens| {
-                if let Some(agent_kind) = agent_kind
-                    .filter(|agent| resources::resource_assessment_agents().contains(agent))
-                {
+                if let Some(agent_kind) = agent_kind {
                     resource_builder.observe_turn_for_source(
                         agent_kind,
                         evidence.capabilities.source_format,
@@ -400,9 +415,7 @@ fn reduce_with_selection_on_snapshot(
             } else {
                 scan(key, &mut probes)?
             };
-            if let Some(agent_kind) =
-                agent_kind.filter(|agent| resources::resource_assessment_agents().contains(agent))
-            {
+            if let Some(agent_kind) = agent_kind {
                 if project_root.is_none() {
                     resource_builder.mark_scan_failed(agent_kind);
                 }
@@ -445,7 +458,7 @@ fn reduce_with_selection_on_snapshot(
 
     // Keep detector-ineligible sessions outside the historical report cohort.
     // Their direct positive uses can prevent a false current-inventory target.
-    {
+    if assess_resources {
         let mut statement = transaction.prepare(RESOURCE_USE_SQL)?;
         let mut rows = statement.query(named_params![
             ":environment_key": request.environment_key,
@@ -522,18 +535,22 @@ fn reduce_with_selection_on_snapshot(
         if let Ok(mut slot) = cache.0.lock() {
             *slot = Some(reader);
         }
-        open_read_only(data_dir, REPORT_BUSY_TIMEOUT)?
+        None
     } else {
-        connection
-    };
-    let connection = Arc::new(Mutex::new(connection));
-    let policy_current = move || {
-        connection.lock().is_ok_and(|connection| {
-            read_repository_policy_generation(&connection)
-                .is_ok_and(|generation| generation == policy_generation)
-        })
+        Some(connection)
     };
     if let Some(home) = resource_home {
+        let connection = match connection {
+            Some(connection) => connection,
+            None => open_read_only(data_dir, REPORT_BUSY_TIMEOUT)?,
+        };
+        let connection = Arc::new(Mutex::new(connection));
+        let policy_current = move || {
+            connection.lock().is_ok_and(|connection| {
+                read_repository_policy_generation(&connection)
+                    .is_ok_and(|generation| generation == policy_generation)
+            })
+        };
         let current = policy_current.clone();
         let scan_home = home.to_owned();
         let scan_granted = granted_dirs.clone();
@@ -574,17 +591,9 @@ fn reduce_with_selection_on_snapshot(
     }
     ensure_not_cancelled(cancel)?;
     let resources = resource_builder.finish_with_selection(&report, &enabled_detectors);
-    debug_assert!(
-        [
-            DetectorId::UnusedMcpServers,
-            DetectorId::UnusedBuiltInTools,
-            DetectorId::UnusedSkills,
-        ]
-        .into_iter()
-        .all(|detector| {
-            !enabled_detectors.contains(detector) || resources.detector(detector).is_some()
-        })
-    );
+    debug_assert!(resource_detectors.into_iter().all(|detector| {
+        !enabled_detectors.contains(detector) || resources.detector(detector).is_some()
+    }));
     Ok(ReducedReport {
         report,
         evidence_settled: pending_evidence == 0,

@@ -555,13 +555,28 @@ pub(crate) trait RowLoader: Send + Sync {
 }
 
 impl RowLoader for Store {
-    /// Load repositories once and records in bounded chunks. Failed row projections
-    /// remain absent and cause a list refresh.
+    /// Read details in one page. Isolate bad rows only if the page fails.
     fn load(&self, keys: &[SessionKey], now: i64) -> LoadResult {
         let repositories = self.repositories()?;
         let records = self.activity_records_for_session_keys(keys)?;
-        let mut entries = HashMap::with_capacity(records.len());
-        for (record, incarnation) in records {
+        let result = crate::commands::session_stream::keyed_activity_entries(
+            self,
+            &repositories,
+            records
+                .into_iter()
+                .map(|(record, incarnation)| (record, Some(incarnation)))
+                .collect(),
+            now,
+        );
+        match result {
+            Ok(entries) => return Ok(entries.into_iter().collect()),
+            Err(error) if keys.len() <= 1 => return Err(error),
+            Err(error) => {
+                ::tracing::warn!(event = "session_projection_page_failed", error = %error)
+            }
+        }
+        let mut entries = HashMap::new();
+        for (record, incarnation) in self.activity_records_for_session_keys(keys)? {
             let key = record.key.clone();
             match crate::commands::activity_entry(
                 self,
@@ -574,7 +589,7 @@ impl RowLoader for Store {
                     entries.insert(key, entry);
                 }
                 Err(error) => {
-                    ::tracing::warn!(event = "session_projection_row_failed", error = %error);
+                    ::tracing::warn!(event = "session_projection_row_failed", error = %error)
                 }
             }
         }
@@ -627,12 +642,13 @@ impl ProjectionEmitter for AppHandle {
 /// load result.
 pub fn spawn(app: &AppHandle) -> tauri::async_runtime::JoinHandle<()> {
     let bus = app.state::<SessionEvents>().subscribe();
-    let loader: Arc<dyn RowLoader> = Arc::new((*app.state::<Store>()).clone());
+    let loader: Arc<dyn RowLoader> = Arc::new(app.state::<crate::UiReadStore>().0.clone());
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let emitter: Arc<dyn ProjectionEmitter> = Arc::new(app.clone());
         let events = app.state::<SessionEvents>();
         let watermark = || events.current_seq();
+        // Model acknowledgements use the writer connection's change counter.
         let models: Arc<dyn ModelLoader> = Arc::new((*app.state::<Store>()).clone());
         run_with_models(
             bus,
