@@ -11,10 +11,26 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
 
 ## [Unreleased]
 
-### Removed
+## [0.15.0] - 2026-12-21
 
-- On macOS, Desktop no longer checks free disk space, shows it in the menu
-  bar, or sends low disk space warnings. Desktop still reports failed saves.
+### Added
+
+- Desktop recognizes saved Pi workers and Cursor CLI child transcripts.
+  For approved folders, sync includes the verified parent link when available.
+
+### Changed
+
+- Desktop reuses unchanged transcript previews and batches reads for session
+  lists and analysis. A change to a worker can update the parent’s activity.
+
+### Fixed
+
+- OpenCode checks read tool calls saved separately from messages. Usage that
+  cannot be assigned to a request stays separate from request totals.
+- Desktop checks the full saved prefix before resuming an interrupted read.
+  It starts over if the transcript changed.
+- **Sync now** can retry a refused status or cancellation request with the
+  original capture ID. Folder approval and pause settings still apply.
 
 ## [0.14.0] - 2026-12-15
 

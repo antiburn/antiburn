@@ -17,6 +17,25 @@ version and refuses the release if there is none.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-21
+
+### Changed
+
+- `ResumePoint` replaces `tail_hash` and `tail_len` with `prefix_digest`.
+  If a snapshot's revision is not 29, discard it and read the source again.
+  The reader checks all consumed bytes and requires a complete record.
+- `PremiumPolicy` adds `exact` for reviewed model IDs. Callers that construct
+  the policy directly must supply this set.
+- Pi discovery checks saved workers under the parent session stem. It
+  requires a matching launch and result before including a worker.
+
+### Fixed
+
+- OpenCode V2 reads separate tool parts and includes them in source
+  fingerprints. It keeps aggregate usage separate from retained requests.
+- Scoped reads check the selected store and session identity. Codex title
+  lookups use the store that owns the rollout.
+
 ## [0.16.0] - 2026-12-15
 
 ### Added
