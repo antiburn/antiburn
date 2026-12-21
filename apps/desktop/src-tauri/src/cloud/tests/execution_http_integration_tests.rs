@@ -263,6 +263,102 @@ fn cloud_capabilities_reject_changed_authority_before_dispatch() {
 }
 
 #[test]
+fn receipt_lookup_checks_new_credentials_after_same_account_sign_in() {
+    use antiburn_cloud_sync::policy::{PolicyOwner, Workspace};
+    use upload::lookup::{Failure, Item, Status, lookup};
+
+    const TEAM: &str = "12345678-1234-1234-1234-123456789abc";
+    const MEMBERSHIP: &str = "synthetic-membership";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let directory = tempfile::tempdir().unwrap();
+    let mut engine = connected(directory.path(), &origin);
+    let workspace = Workspace {
+        owner: PolicyOwner {
+            issuer: origin.clone(),
+            resource: origin,
+            account_id: ACCOUNT.into(),
+        },
+        id: TEAM.into(),
+        membership_generation: Some(MEMBERSHIP.into()),
+    };
+    let items = [Item {
+        source_id: "scope/session".into(),
+        agent: "claude-code".into(),
+        source_format: "ClaudeJsonl".into(),
+        native_session_id: "session".into(),
+        activity_sha256: "a".repeat(64),
+        source_fingerprint: None,
+    }];
+    let server = std::thread::spawn(move || {
+        let destinations = json!({"workspaces": [
+            {"workspace_id": PERSONAL, "name":"Personal", "type":"personal", "membership_generation": null},
+            {"workspace_id": TEAM, "name":"Team", "type":"team", "membership_generation": MEMBERSHIP}
+        ]});
+        let serve_destinations = |token: &str| {
+            let request = http_tests::serve_one(&listener, Some((200, destinations.to_string())));
+            assert_eq!(request.line, "GET /v1/captures/destinations HTTP/1.1");
+            assert_eq!(request.header("authorization"), Some(token));
+        };
+        let response = json!({
+            "version": 1, "account_id": ACCOUNT, "destination_id": TEAM,
+            "membership_generation": MEMBERSHIP,
+            "items": [{"source_id":"scope/session", "status":"accepted",
+                "capture_id":"cap", "activity_sha256":"a".repeat(64),
+                "source_fingerprint":"b".repeat(64)}]
+        });
+        for (token, capabilities) in [
+            ("Bearer synthetic-api-access", true),
+            ("Bearer synthetic-api-access", false),
+            ("Bearer renewed", true),
+            ("Bearer renewed", true),
+        ] {
+            if capabilities {
+                serve_destinations(token);
+                let caps = http_tests::serve_one(
+                    &listener,
+                    Some((200, json!({"lookup_version":1}).to_string())),
+                );
+                assert_eq!(caps.line, "GET /v1/captures/capabilities HTTP/1.1");
+                assert_eq!(caps.header("authorization"), Some(token));
+            }
+            serve_destinations(token);
+            let request = http_tests::serve_one(&listener, Some((200, response.to_string())));
+            assert_eq!(request.line, "POST /v1/captures/lookup HTTP/1.1");
+            assert_eq!(request.header("authorization"), Some(token));
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(
+                body["items"][0]["activity_sha256"],
+                response["items"][0]["activity_sha256"]
+            );
+            println!(
+                "capabilities={capabilities} lookups=1 request_body_bytes={}",
+                request.body.len()
+            );
+        }
+    });
+    let check = |engine: &mut Engine| {
+        let matches = lookup(engine, &workspace, &items, &|| true, &|| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(matches[0].status, Status::Accepted);
+    };
+    check(&mut engine);
+    check(&mut engine);
+    let access = Arc::get_mut(engine.access.as_mut().unwrap()).unwrap();
+    access.session.grant_id = "renewed-grant".into();
+    access.token = "renewed".into();
+    check(&mut engine);
+    engine.generation += 1;
+    assert_eq!(
+        lookup(&mut engine, &workspace, &items, &|| false, &|| true),
+        Err(Failure::Unauthorized)
+    );
+    check(&mut engine);
+    server.join().unwrap();
+}
+
+#[test]
 fn receipt_lookup_detects_required_sign_in_before_dispatch_without_a_later_refresh() {
     let directory = tempfile::tempdir().unwrap();
     let origin = "http://127.0.0.1:1";

@@ -34,6 +34,13 @@ pub struct State {
     pub confirmation_delay: Duration,
     pub request_count: usize,
     pub round_trip: Duration,
+    pub control_requests: usize,
+    pub control_body_bytes: u64,
+    pub response_body_bytes: u64,
+    /// Include blocks read before a PUT stalls or disconnects.
+    pub put_body_bytes: u64,
+    active_requests: usize,
+    pub peak_requests: usize,
     pub part_grants: usize,
     pub reserves: Vec<(ReservationRequest, Vec<u8>)>,
     pub reservation_digests: Vec<String>,
@@ -240,12 +247,23 @@ struct Request {
     body: Vec<u8>,
 }
 
-async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Request> {
-    let mut reader = BufReader::new(stream);
-    let mut first = String::new();
-    if reader.read_line(&mut first).await.unwrap() == 0 {
-        return None;
+/// Count from the request line through the response, including stalled bodies.
+struct ActiveRequest<'a>(&'a Mutex<State>);
+
+impl Drop for ActiveRequest<'_> {
+    fn drop(&mut self) {
+        // A failed protocol assertion can poison the lock during unwinding.
+        if let Ok(mut state) = self.0.lock() {
+            state.active_requests -= 1;
+        }
     }
+}
+
+async fn request(
+    reader: &mut BufReader<TcpStream>,
+    first: &str,
+    shared: &Mutex<State>,
+) -> Option<Request> {
     let mut fields = first.split_ascii_whitespace();
     let method = fields.next().unwrap().to_owned();
     let target = fields.next().unwrap().to_owned();
@@ -304,6 +322,7 @@ async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Reques
                 tokio::time::sleep_until(start + Duration::from_micros(consumed as u64 * 4)).await;
             }
             reader.read_exact(block).await.ok()?;
+            shared.lock().unwrap().put_body_bytes += block.len() as u64;
             if let Some(stalled) = stall.take() {
                 let _ = stalled.send(());
                 return std::future::pending().await;
@@ -311,6 +330,9 @@ async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Reques
         }
     } else {
         reader.read_exact(&mut body).await.unwrap();
+        let mut state = shared.lock().unwrap();
+        state.control_requests += 1;
+        state.control_body_bytes += body.len() as u64;
     }
     Some(Request {
         method,
@@ -321,6 +343,7 @@ async fn request(stream: &mut TcpStream, shared: &Mutex<State>) -> Option<Reques
 
 async fn write_response(
     stream: &mut TcpStream,
+    shared: &Mutex<State>,
     status: &str,
     body: &impl Serialize,
     attempt: Option<(&str, String)>,
@@ -346,15 +369,27 @@ async fn write_response(
         write!(headers, "Retry-After: {delay}\r\n").unwrap();
     }
     headers.push_str("\r\n");
-    if stream.write_all(headers.as_bytes()).await.is_ok() {
-        let _ = stream.write_all(&body).await;
+    if stream.write_all(headers.as_bytes()).await.is_ok() && stream.write_all(&body).await.is_ok() {
+        shared.lock().unwrap().response_body_bytes += body.len() as u64;
     }
 }
 
-async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
-    let Some(request) = request(&mut stream, &shared).await else {
+async fn serve(stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
+    let mut reader = BufReader::new(stream);
+    let mut first = String::new();
+    if reader.read_line(&mut first).await.unwrap() == 0 {
+        return;
+    }
+    {
+        let mut state = shared.lock().unwrap();
+        state.active_requests += 1;
+        state.peak_requests = state.peak_requests.max(state.active_requests);
+    }
+    let _active = ActiveRequest(&shared);
+    let Some(request) = request(&mut reader, &first, &shared).await else {
         return;
     };
+    let mut stream = reader.into_inner();
     let delay = {
         let mut state = shared.lock().unwrap();
         state.request_count += 1;
@@ -411,7 +446,7 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                 ("200 OK", &[][..])
             }
         };
-        write_response(&mut stream, status, &(), None, hints).await;
+        write_response(&mut stream, &shared, status, &(), None, hints).await;
     } else {
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
@@ -428,7 +463,7 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                 refusal
             };
             if let Some((status, retry_after)) = refusal {
-                write_response(&mut stream, status, &(), None, &[retry_after]).await;
+                write_response(&mut stream, &shared, status, &(), None, &[retry_after]).await;
                 return;
             }
         }
@@ -464,7 +499,7 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             release.acquire().await.unwrap().forget();
         }
         if let Some((status, body)) = response {
-            write_response(&mut stream, status, &body, attempt, &[]).await;
+            write_response(&mut stream, &shared, status, &body, attempt, &[]).await;
         }
     }
 }

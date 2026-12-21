@@ -168,6 +168,12 @@ struct LookupStatus {
     all_restored: bool,
 }
 
+enum LookupCheck {
+    Receipts,
+    Destinations,
+    Delivery(Workspace),
+}
+
 impl Queue {
     /// Return the destinations that still need an authorized server lookup.
     pub async fn lookup_needed(
@@ -175,7 +181,10 @@ impl Queue {
         policy: &PolicySnapshot,
         observation: &SourceObservation,
     ) -> Result<Vec<Workspace>> {
-        Ok(self.lookup_status(policy, observation, None).await?.needed)
+        Ok(self
+            .lookup_status(policy, observation, LookupCheck::Destinations)
+            .await?
+            .needed)
     }
 
     /// Return true if at least one current destination has an exact lookup receipt.
@@ -185,7 +194,7 @@ impl Queue {
         observation: &SourceObservation,
     ) -> Result<bool> {
         Ok(self
-            .lookup_status(policy, observation, None)
+            .lookup_status(policy, observation, LookupCheck::Receipts)
             .await?
             .any_restored)
     }
@@ -200,7 +209,11 @@ impl Queue {
         workspace: &Workspace,
     ) -> Result<Option<Delivery>> {
         let status = self
-            .lookup_status(policy, observation, Some(workspace.clone()))
+            .lookup_status(
+                policy,
+                observation,
+                LookupCheck::Delivery(workspace.clone()),
+            )
             .await?;
         if let Some(deadline) = status.expired_retry {
             let key = serde_json::to_string(workspace)?;
@@ -240,7 +253,9 @@ impl Queue {
         observation: &mut SourceObservation,
     ) -> Result<bool> {
         observation.verified_no_work = false;
-        let status = self.lookup_status(policy, observation, None).await?;
+        let status = self
+            .lookup_status(policy, observation, LookupCheck::Receipts)
+            .await?;
         if status.all_restored {
             observation.source_version.clear();
             observation.verified_no_work = true;
@@ -252,7 +267,7 @@ impl Queue {
         &self,
         policy: &PolicySnapshot,
         observation: &SourceObservation,
-        target: Option<Workspace>,
+        check: LookupCheck,
     ) -> Result<LookupStatus> {
         let Some(digest) = observation.lookup_digest() else {
             return Ok(LookupStatus::default());
@@ -301,7 +316,7 @@ impl Queue {
                 ..Default::default()
             };
             for (workspace, approvals) in routes {
-                if target.as_ref().is_some_and(|wanted| wanted != &workspace) {
+                if matches!(&check, LookupCheck::Delivery(wanted) if wanted != &workspace) {
                     continue;
                 }
                 let Some((ids, route)) = plans.select(&workspace, &approvals) else {
@@ -313,6 +328,11 @@ impl Queue {
                     continue;
                 }
                 status.all_restored = false;
+                // Local deliveries and retry deadlines only affect dispatch.
+                // Routing checks them again when it commits the page.
+                if matches!(check, LookupCheck::Receipts) {
+                    continue;
+                }
                 let retry = retry_at(tx, &workspace, &source, policy.revision)?;
                 if pending(tx, &workspace, &source)?
                     || retry.is_some_and(|at| at > now_ms())
@@ -320,7 +340,7 @@ impl Queue {
                 {
                     continue;
                 }
-                if target.is_some() {
+                if matches!(check, LookupCheck::Delivery(_)) {
                     status.expired_retry = retry;
                     status.delivery = Some(observations::routed_delivery(
                         &read,

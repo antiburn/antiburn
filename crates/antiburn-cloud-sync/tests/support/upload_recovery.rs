@@ -7,6 +7,37 @@ use tokio::sync::oneshot;
 #[path = "upload_benchmark_integration_tests.rs"]
 mod upload_benchmark;
 
+/// Report HTTP bodies only. The stalled connection stays open during recovery.
+fn report_transfer(state: &loopback::State, elapsed: Duration, partial_bytes: u64) -> [usize; 7] {
+    let counts = [
+        state.capabilities,
+        state.reserves.len(),
+        state.manifests,
+        state.part_grants,
+        state.put_body_starts.len(),
+        state.finalizations.len(),
+        state.status_reads.len(),
+    ];
+    let requests = state.control_requests + state.put_body_starts.len();
+    assert_eq!(requests, counts.iter().sum::<usize>());
+    assert_eq!(
+        state.put_body_bytes,
+        state.put_bytes.values().sum::<u64>() + partial_bytes
+    );
+    eprintln!(
+        "rtt_ms={} elapsed_ms={} requests={requests} peak_requests={} \
+         [capabilities,reserve,manifest,grant,put,finalize,status]={counts:?} \
+         control_body_bytes={} put_body_bytes={} partial_put_bytes={partial_bytes} response_body_bytes={}",
+        state.round_trip.as_millis(),
+        elapsed.as_millis(),
+        state.peak_requests,
+        state.control_body_bytes,
+        state.put_body_bytes,
+        state.response_body_bytes,
+    );
+    counts
+}
+
 async fn wait_for_status_hold(queue: &Queue, server: &Loopback, id: &'static str) {
     until_checked(server, async || {
         live_delivery_status(queue, id)
@@ -60,19 +91,8 @@ async fn capture_route_counts_at_fixed_round_trip_times() {
             worker.await.unwrap().unwrap();
             server.check();
             let state = server.state.lock().unwrap();
-            let counts = [
-                state.capabilities,
-                state.reserves.len(),
-                state.manifests,
-                state.part_grants,
-                state.put_order.len(),
-                state.finalizations.len(),
-                state.status_reads.len(),
-            ];
-            eprintln!(
-                "delay_ms={delay} uploads={uploads} elapsed_ms={} [capabilities,reserve,manifest,grant,put,finalize,status]={counts:?}",
-                elapsed.as_millis()
-            );
+            let counts = report_transfer(&state, elapsed, 0);
+            assert_eq!(state.put_order.len(), uploads);
             assert_eq!(counts, [1, 1, 1, uploads, uploads, 1, 2 * uploads + 1]);
         }
     }
@@ -325,12 +345,14 @@ async fn progressing_full_size_put_at_two_megabits_reaches_integrity_receipt() {
     tokio::time::timeout(Duration::from_secs(65), await_receipt(&queue, &delivery))
         .await
         .unwrap();
-    assert!(start_time.elapsed() >= Duration::from_secs(33));
+    let elapsed = start_time.elapsed();
+    assert!(elapsed >= Duration::from_secs(33));
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
     let state = server.state.lock().unwrap();
     assert_eq!(state.reserves.len(), 1);
     assert_eq!(state.put_body_starts, ["slow", "slow", "slow"]);
+    report_transfer(&state, elapsed, 0);
 }
 
 #[tokio::test]
@@ -348,6 +370,7 @@ async fn stalled_body_retries_without_blocking_other_lane() {
         .stalled_bodies
         .insert("stalled".to_owned(), signal);
     queue.enqueue(vec![stalled.clone()]).await.unwrap();
+    let started = tokio::time::Instant::now();
     let (stop, mut worker) = start(
         tree.open(queue.clone(), &server.service, providers(), true)
             .await,
@@ -367,7 +390,8 @@ async fn stalled_body_retries_without_blocking_other_lane() {
             .await
             .expect("first PUT did not reach the body stall")
             .unwrap();
-        let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let stall_observed = tokio::time::Instant::now();
+        let retry_deadline = stall_observed + Duration::from_secs(30);
         tokio::time::timeout(Duration::from_secs(10), async {
             queue.enqueue(vec![ready.clone()]).await.unwrap();
             await_receipt(&queue, &ready).await;
@@ -404,6 +428,12 @@ async fn stalled_body_retries_without_blocking_other_lane() {
         })
         .await
         .expect("the stalled PUT did not retry");
+        let retry_observed = tokio::time::Instant::now();
+        eprintln!(
+            "setup_start_to_retry_ms={} stall_signal_to_retry_ms={}",
+            (retry_observed - started).as_millis(),
+            (retry_observed - stall_observed).as_millis(),
+        );
         tokio::time::timeout(Duration::from_secs(30), await_receipt(&queue, &stalled))
             .await
             .expect("the retried upload did not reach an integrity receipt");
@@ -416,6 +446,8 @@ async fn stalled_body_retries_without_blocking_other_lane() {
     worker.await.unwrap().unwrap();
     assert_eq!(stalled_body_starts(), 4);
     let state = server.state.lock().unwrap();
+    report_transfer(&state, started.elapsed(), 64 * 1024);
+    assert!(state.peak_requests >= 2);
     assert_eq!(state.reserves.len(), 2);
     assert_eq!(
         state.put_order.iter().filter(|id| *id == "stalled").count(),

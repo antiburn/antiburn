@@ -7,6 +7,7 @@ use super::{
 };
 use crate::cloud::{
     Controller,
+    engine::SharedEngine,
     upload::lookup::{self, Failure, Item, Match, Status},
 };
 use crate::store::{Store, cloud_capture::SourceKind};
@@ -110,7 +111,23 @@ impl Page<'_> {
                             && crate::store::read_repository_policy_generation(&tx).ok() == local
                     })
                 };
-                let result = lookup::lookup(&handle, generation, &destination, &items, &current);
+                let controller = handle.state::<Controller>();
+                let account_current = || {
+                    controller
+                        .account_generation
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == generation
+                };
+                let mut engine = SharedEngine::new(&controller.engine, generation)
+                    .with_session_sync_app(&handle)
+                    .with_background_auth_notifications();
+                let result = lookup::lookup(
+                    &mut engine,
+                    &destination,
+                    &items,
+                    &account_current,
+                    &current,
+                );
                 Ok((result, rejected, approved))
             })
             .await
@@ -144,13 +161,16 @@ impl Page<'_> {
             if read.verified_no_work {
                 continue;
             }
-            let Some(item) = item(read) else { continue };
-            for workspace in self
+            let destinations = self
                 .queue
                 .lookup_needed(self.policy, read)
                 .await
-                .map_err(|_| CoverageGap::StorageUnavailable)?
-            {
+                .map_err(|_| CoverageGap::StorageUnavailable)?;
+            if destinations.is_empty() {
+                continue;
+            }
+            let Some(item) = item(read) else { continue };
+            for workspace in destinations {
                 batches.entry(workspace).or_default().push(item.clone());
             }
         }
