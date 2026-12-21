@@ -277,6 +277,15 @@ async fn parallel_workers_use_their_own_run_and_exact_saved_path() {
     write_rows(&parent, &rows);
     assert!(PiExplorer.list_subagents(&parent).await.is_empty());
     rows[2]["message"]["isError"] = json!(false);
+    let mut conflict = rows.clone();
+    conflict[2]["message"]["details"]["results"].as_array_mut().unwrap().push(
+        json!({"runId":"alpha","index":1,"sessionFile":home.path().join("other/alpha/run-0/session.jsonl")})
+    );
+    write_rows(&parent, &conflict);
+    assert_eq!(
+        PiExplorer.list_subagents(&parent).await,
+        std::slice::from_ref(&second)
+    );
     let mut waited = rows.to_vec();
     let results = waited[2]["message"]["details"]["results"].take();
     waited[2]["message"]["details"] =
@@ -319,7 +328,71 @@ async fn parallel_workers_use_their_own_run_and_exact_saved_path() {
 }
 
 #[tokio::test]
-async fn delegated_forks_require_a_matching_launch_and_an_exact_copied_branch() {
+async fn nested_launch_must_belong_to_an_owned_branch() {
+    use serde_json::json;
+    let home = TempDir::new().unwrap();
+    let parent = pi_sessions_dir(home.path())
+        .join("--work--")
+        .join("time_parent.jsonl");
+    let fork = parent
+        .with_extension("")
+        .join("forks")
+        .join("run")
+        .join("time_child.jsonl");
+    let nested = fork
+        .with_extension("")
+        .join("nested")
+        .join("run-0")
+        .join("session.jsonl");
+    let call = |id: &str, previous: Option<&str>, ts: i64| {
+        json!({"type":"message","id":id,"parentId":previous,"timestamp":ts,
+        "message":{"role":"assistant","content":[{"type":"toolCall","id":"same","name":"subagent"}]}})
+    };
+    let result = |id: &str, previous: &str, run: &str, file: &Path, ts: i64| {
+        json!({"type":"message","id":id,"parentId":previous,"timestamp":ts,
+        "message":{"role":"toolResult","toolName":"subagent","toolCallId":"same","details":{"runId":run,"results":[{"sessionFile":file}]}}})
+    };
+    let copied = call("copied", None, 1);
+    let copied_result = result("old", "copied", "nested", &nested, 2);
+    write_rows(
+        &parent,
+        &[
+            json!({"type":"session","version":3,"id":"parent","timestamp":0}),
+            copied.clone(),
+            copied_result.clone(),
+            call("launch", Some("old"), 3),
+            result("answer", "launch", "run", &fork, 8),
+        ],
+    );
+    let mut rows = vec![
+        json!({"type":"session","version":3,"id":"child","parentSession":parent,"timestamp":4}),
+        copied,
+        copied_result,
+        json!({"type":"message","id":"owned","parentId":"old","timestamp":5,"message":{"role":"user"}}),
+    ];
+    write_rows(&fork, &rows);
+    write_rows(
+        &nested,
+        &[
+            json!({"type":"session","version":3,"id":"grandchild","parentSession":fork,"timestamp":7}),
+            json!({"type":"message","id":"work","parentId":null,"timestamp":8,"message":{"role":"user"}}),
+        ],
+    );
+    assert_eq!(
+        PiExplorer.list_subagents(&parent).await,
+        std::slice::from_ref(&fork)
+    );
+    rows.extend([
+        call("inner", Some("owned"), 6),
+        call("sibling", Some("owned"), 6),
+        result("done", "inner", "nested", &nested, 9),
+    ]);
+    write_rows(&fork, &rows);
+    assert_eq!(PiExplorer.list_subagents(&parent).await, [fork, nested]);
+}
+
+#[tokio::test]
+async fn delegated_forks_require_a_matching_launch_and_complete_ancestry() {
     use serde_json::json;
     let home = TempDir::new().unwrap();
     let parent = pi_sessions_dir(home.path())
@@ -367,7 +440,46 @@ async fn delegated_forks_require_a_matching_launch_and_an_exact_copied_branch() 
     );
     let mut rewritten = prompt;
     rewritten["message"]["content"] = json!("rewritten");
-    write_rows(&path, &[copied, rewritten, owned]).await;
+    let mut child = vec![copied, rewritten, owned];
+    for id in ["left", "right"] {
+        child.push(json!({"type":"message","id":id,"parentId":"owned","timestamp":"2026-01-01T00:00:05Z","message":{"role":"user","content":id}}));
+    }
+    write_rows(&path, &child);
+    assert_eq!(
+        find_session_file_by_id(&roots, "child").await,
+        Some(path.clone())
+    );
+    for (index, field, value) in [
+        (4, "parentId", "user"),
+        (1, "type", "usage"),
+        (1, "timestamp", "2026-01-01T00:00:04Z"),
+    ] {
+        let mut invalid = child.clone();
+        invalid[index][field] = json!(value);
+        write_rows(&path, &invalid);
+        assert!(PiExplorer.list_subagents(&parent).await.is_empty());
+    }
+    write_rows(&path, &child);
+    let mut sibling = rows[2].clone();
+    sibling["id"] = json!("sibling");
+    rows.push(sibling);
+    rows.push(json!({"type":"message","id":"other","parentId":"sibling","message":{"role":"toolResult","toolName":"subagent","toolCallId":"call","details":{"runId":"other"}}}));
+    write_rows(&parent, &rows);
+    assert_eq!(
+        PiExplorer.list_subagents(&parent).await,
+        std::slice::from_ref(&path)
+    );
+    for (index, field, value) in [(4, "parentId", "sibling"), (7, "parentId", "launch")] {
+        let mut invalid = rows.clone();
+        invalid[index][field] = json!(value);
+        write_rows(&parent, &invalid);
+        assert!(PiExplorer.list_subagents(&parent).await.is_empty());
+    }
+    rows[7]["message"]["details"] = json!({"runId":"other","results":[{"sessionFile":path}]});
+    write_rows(&parent, &rows);
+    assert!(PiExplorer.list_subagents(&parent).await.is_empty());
+    rows[7]["message"]["details"] = json!({"runId":"run"});
+    write_rows(&parent, &rows);
     assert!(PiExplorer.list_subagents(&parent).await.is_empty());
     assert_eq!(find_session_file_by_id(&roots, "child").await, None);
 }

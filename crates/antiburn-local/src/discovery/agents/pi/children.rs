@@ -110,12 +110,17 @@ pub(super) fn header_id(path: &Path) -> Option<String> {
 }
 
 /// Retain the launch entry for each result so waits cannot cross branches.
-fn launches(rows: &[Entry]) -> HashMap<(&str, &str), usize> {
+fn launches(rows: &[Entry]) -> Option<HashMap<(&str, &str), usize>> {
     let mut batches = HashMap::new();
     let mut launches = HashMap::new();
     let mut runs = HashMap::new();
     let mut parents = HashMap::new();
     let mut consumed = HashSet::new();
+    let mut files = HashSet::new();
+    let mut slots = HashMap::new();
+    let mut ambiguous_runs = HashSet::new();
+    let mut ambiguous_files = HashSet::new();
+    let mut workers = HashMap::new();
     for (index, row) in rows.iter().enumerate() {
         let id = row.id.as_str();
         let parent = row.parent.as_deref();
@@ -127,18 +132,19 @@ fn launches(rows: &[Entry]) -> HashMap<(&str, &str), usize> {
             }
             continue;
         }
-        if matches!(row.action, Action::Assistant(_)) {
+        if let Action::Assistant(calls) = &row.action {
+            if calls.values().any(Option::is_none) {
+                return None;
+            }
             batches.insert(id, index);
             continue;
         }
         let Action::Result(message) = &row.action else {
             continue;
         };
-        let Some(batch) = batch else { continue };
+        let batch = batch?;
         batches.insert(id, batch);
-        let Some(call) = message["toolCallId"].as_str() else {
-            continue;
-        };
+        let call = message["toolCallId"].as_str()?;
         let Some(name @ ("subagent" | "subagent_wait")) = message["toolName"].as_str() else {
             continue;
         };
@@ -147,11 +153,19 @@ fn launches(rows: &[Entry]) -> HashMap<(&str, &str), usize> {
         };
         if calls.get(call).and_then(Option::as_deref) != Some(name)
             || !consumed.insert((batch, call))
-            || message["isError"] == true
         {
+            return None;
+        }
+        if message["isError"] == true {
             continue;
         }
         let details = &message["details"];
+        if details
+            .get("toolCallId")
+            .is_some_and(|id| !id.is_null() && id != call)
+        {
+            return None;
+        }
         let direct = name == "subagent";
         let groups = if direct {
             std::slice::from_ref(details)
@@ -161,107 +175,155 @@ fn launches(rows: &[Entry]) -> HashMap<(&str, &str), usize> {
                 .map_or(&[][..], Vec::as_slice)
         };
         for group in groups {
-            let Some(run) = group["asyncId"]
-                .as_str()
-                .or_else(|| group["runId"].as_str())
-            else {
+            let results = group["results"].as_array().map_or(&[][..], Vec::as_slice);
+            for file in results
+                .iter()
+                .filter_map(|result| result["sessionFile"].as_str())
+            {
+                if !files.insert(file) {
+                    ambiguous_files.insert(file);
+                }
+            }
+            let Some(run) = (if direct {
+                group["asyncId"].as_str()
+            } else {
+                None
+            })
+            .or_else(|| group["runId"].as_str()) else {
                 continue;
             };
-            let (launch, parallel) = if direct {
-                let parallel = group["results"]
-                    .as_array()
-                    .is_some_and(|results| results.len() > 1);
-                runs.insert(run, (id, batch, parallel));
-                (batch, parallel)
+            let launch = if direct {
+                if runs.insert(run, (id, batch)).is_some() || workers.contains_key(run) {
+                    ambiguous_runs.insert(run);
+                }
+                if results.len() > 1 {
+                    for worker in results
+                        .iter()
+                        .filter_map(|r| r["runId"].as_str())
+                        .filter(|worker| *worker != run)
+                    {
+                        if workers
+                            .insert(worker, run)
+                            .is_some_and(|previous| previous != run)
+                            || runs.contains_key(worker)
+                        {
+                            ambiguous_runs.insert(worker);
+                        }
+                    }
+                }
+                batch
             } else {
-                let Some(&(start, launch, parallel)) = runs.get(run) else {
+                let Some(&(start, launch)) = runs.get(run) else {
                     continue;
                 };
-                let mut cursor = parent;
+                let mut cursor = rows[batch].parent.as_deref();
                 while cursor.is_some() && cursor != Some(start) {
                     cursor = cursor.and_then(|p| parents.get(p).copied().flatten());
                 }
                 if cursor.is_none() {
                     continue;
                 }
-                (launch, parallel)
+                launch
             };
-            for result in group["results"].as_array().into_iter().flatten() {
+            for result in results {
+                let Some(file) = result["sessionFile"].as_str() else {
+                    continue;
+                };
                 // Parallel workers can each use run-0 under a distinct run directory.
                 // The batch ID still binds a wait to its original launch.
                 let worker_run = match result.get("runId") {
                     None => run,
-                    Some(Value::String(worker)) if worker == run || parallel => worker.as_str(),
+                    Some(Value::String(worker))
+                        if worker == run || workers.get(worker.as_str()) == Some(&run) =>
+                    {
+                        worker.as_str()
+                    }
                     _ => continue,
                 };
-                if let Some(file) = result["sessionFile"].as_str()
-                    && let Some((dir, fork)) = layout(Path::new(file))
+                let path = Path::new(file);
+                let index = path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_prefix("run-"))
+                    .and_then(|n| n.parse::<u64>().ok());
+                let declared = result["index"].as_u64();
+                for slot in [declared, index].into_iter().flatten() {
+                    if let Some(previous) = slots.insert((worker_run, slot), file)
+                        && previous != file
+                    {
+                        ambiguous_files.extend([previous, file]);
+                    }
+                }
+                if let Some((dir, fork)) = layout(path)
                     && dir == worker_run
                     && result
                         .get("context")
                         .is_none_or(|context| context == if fork { "fork" } else { "fresh" })
                     && (fork
-                        || result.get("index").is_none_or(|index| {
-                            Path::new(file)
-                                .parent()
-                                .and_then(Path::file_name)
-                                .and_then(|name| name.to_str())
-                                .and_then(|name| name.strip_prefix("run-"))
-                                .and_then(|n| n.parse::<u64>().ok())
-                                .is_some_and(|n| Some(n) == index.as_u64())
-                        }))
+                        || result
+                            .get("index")
+                            .is_none_or(|saved| index == saved.as_u64()))
                 {
-                    launches.insert((worker_run, file), launch);
+                    launches.insert((worker_run, file), (run, launch));
                 }
             }
         }
     }
-    launches
+    Some(
+        launches
+            .into_iter()
+            .filter_map(|((worker, file), (run, launch))| {
+                (!ambiguous_runs.contains(run)
+                    && !ambiguous_runs.contains(worker)
+                    && !ambiguous_files.contains(file))
+                .then_some(((worker, file), launch))
+            })
+            .collect(),
+    )
 }
 
-/// Require the exact copied branch prefix. Pruned and rewritten copies stay unresolved.
+/// Check the complete path to the launch predecessor, even if Pi rewrote content.
 fn owns_suffix(parent: &Journal, child: &Journal, launch: usize, fork: bool) -> bool {
     let Some(start) = child.start else {
         return false;
     };
-    let mut inherited = 0;
-    for row in &child.entries {
-        let Some(&original) = parent.by_id.get(&row.id) else {
-            break;
-        };
-        if !fork
-            || !parent.entries[original].same_record(row)
-            || (inherited > 0 && row.parent.as_ref() != Some(&child.entries[inherited - 1].id))
-            || row.timestamp.is_none_or(|ts| ts >= start)
-        {
-            return false;
-        }
-        inherited += 1;
+    let inherited = child
+        .entries
+        .iter()
+        .take_while(|row| parent.by_id.contains_key(&row.id))
+        .count();
+    if fork != (inherited > 0) || child.entries.len() <= inherited {
+        return false;
     }
     if fork {
-        if inherited == 0 {
+        let mut expected = parent.entries[launch].parent.as_ref();
+        if child.entries[inherited].parent.as_ref() != expected {
             return false;
         }
-        let last = &child.entries[inherited - 1].id;
-        if child
-            .entries
-            .get(inherited)
-            .and_then(|entry| entry.parent.as_ref())
-            != Some(last)
-        {
-            return false;
-        }
-        let mut cursor = &parent.entries[launch];
-        while &cursor.id != last {
-            let Some(&previous) = cursor.parent.as_ref().and_then(|p| parent.by_id.get(p)) else {
+        for row in child.entries[..inherited].iter().rev() {
+            let original = &parent.entries[parent.by_id[&row.id]];
+            if Some(&row.id) != expected
+                || original.kind != row.kind
+                || original.parent != row.parent
+                || row.timestamp.is_none_or(|ts| ts >= start)
+            {
                 return false;
-            };
-            cursor = &parent.entries[previous];
+            }
+            expected = original.parent.as_ref();
         }
     }
-    child.entries.len() > inherited
-        && child.entries[inherited..].iter().all(|row| {
-            !parent.by_id.contains_key(&row.id) && row.timestamp.is_some_and(|ts| ts >= start)
+    child.entries[inherited..]
+        .iter()
+        .enumerate()
+        .all(|(index, row)| {
+            !parent.by_id.contains_key(&row.id)
+                && row.timestamp.is_some_and(|ts| ts >= start)
+                && (index == 0
+                    || row
+                        .parent
+                        .as_ref()
+                        .is_some_and(|id| child.by_id[id] >= inherited))
         })
 }
 
@@ -344,17 +406,14 @@ fn verify(
     files: Vec<PathBuf>,
     budget: &mut u64,
 ) -> Option<BTreeMap<String, PathBuf>> {
-    let has_fork = files
-        .iter()
-        .any(|path| layout(path).is_some_and(|(_, fork)| fork));
-    let rows = journal(parent, budget, true, has_fork)?;
+    let rows = journal(parent, budget, true)?;
     let id = rows.id.as_str();
     if layout(parent).is_none()
         && PiExplorer.recover_session_id_from_path(parent).as_deref() != Some(id)
     {
         return None;
     }
-    let launches = launches(&rows.entries);
+    let launches = launches(&rows.entries)?;
     let mut found = BTreeMap::new();
     let mut seen = HashSet::new();
     for path in files {
@@ -364,7 +423,7 @@ fn verify(
         let Some(&launch) = launches.get(&(run, path.to_str()?)) else {
             continue;
         };
-        let Some(child) = journal(&path, budget, false, fork) else {
+        let Some(child) = journal(&path, budget, false) else {
             continue;
         };
         let child_id = child.id.as_str();

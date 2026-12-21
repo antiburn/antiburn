@@ -57,7 +57,8 @@ Both files need a V3 header and unique entry IDs. The parent can have
 branches. Each result must match a call in the last assistant batch on
 its branch, with no intervening user message. Two results for the same
 subagent call are ambiguous even on separate branches. A wait call must
-descend from the launch result. The child must have a linear chain of entries.
+descend from the launch result. A second launch for the same run or
+conflicting claims for a saved file make the delegation ambiguous.
 The child's `parentSession` must match the admitted parent file. An owned
 assistant `subagent` call must have a matching tool result for the run.
 The reader checks `details.results[].sessionFile` or a later matched
@@ -65,13 +66,19 @@ The reader checks `details.results[].sessionFile` or a later matched
 ignores launch and wait results marked `isError: true`. The saved file
 must match exactly. A wait can omit the index. Parallel results can each
 use index zero. Match the worker's `results[].runId` and `sessionFile`
-when the batch has a different run ID.
+when the batch has a different run ID. A parallel wait must identify the
+launch batch and name the worker run listed at launch.
 
 A fresh child shares no entry IDs with its parent. A delegated fork must
 preserve the launch's ancestors in order, without sibling branches. The reader
 checks each copied entry's ID, type and ancestry even if Pi rewrote the
-content. Later entries must have new IDs. Activity excludes the copied
-prefix. The native stream keeps it. An ordinary fork with `parentSession`
+content. The first owned entry follows the last copied entry. For a fresh
+child, the first owned entry starts the journal. All later entries must
+have new IDs and descend from the first owned entry. Activity includes
+all owned branches and excludes the copied prefix. The native stream
+keeps the prefix. Desktop discovery also checks that copied timestamps
+precede the child header and owned timestamps do not. This keeps copied
+usage out of the child's totals. An ordinary fork with `parentSession`
 has no proved activity or delegation. If a launch, file or boundary cannot
 be verified, defer child capture and retry after the evidence changes.
 The parent remains eligible for independent capture.

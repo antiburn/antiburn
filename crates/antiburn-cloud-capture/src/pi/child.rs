@@ -249,7 +249,11 @@ impl Candidate {
                 }
                 let position = chain.ids.len();
                 let entry = chain.append(raw)?;
-                if chain.entries[position].parent != position.checked_sub(1) {
+                let previous = chain.entries[position].parent;
+                // The first owned entry anchors every branch after the copied chain.
+                if position <= inherited && previous != position.checked_sub(1)
+                    || position > inherited && previous.is_none_or(|index| index < inherited)
+                {
                     return Err(Error::InvalidSource);
                 }
                 if position < inherited {
@@ -476,6 +480,8 @@ struct Launch {
     pending: HashMap<(usize, String), (String, String)>,
     calls: usize,
     call: Option<(String, usize)>,
+    run: Option<String>,
+    batches: HashSet<String>,
     result: Option<String>,
 }
 
@@ -548,25 +554,48 @@ impl Launch {
             {
                 return Err(Error::InvalidSource);
             }
-            // Parallel workers can each use index zero under a separate run.
-            let parallel_match = details.results.len() > 1
-                && details.results.iter().any(|saved| {
-                    saved.run_id.as_deref() == Some(layout.run)
-                        && saved.session_file.as_deref() == Some(layout.file)
-                });
-            if name == "subagent"
-                && (details.async_id.or(details.run_id).as_deref() == Some(layout.run)
-                    || parallel_match)
-            {
+            if name == "subagent" {
+                let run = details.async_id.or(details.run_id);
+                let parallel = details.results.len() > 1;
+                // An async batch can list its workers before it saves their files.
+                let worker = parallel
+                    && details
+                        .results
+                        .iter()
+                        .any(|saved| saved.run_id.as_deref() == Some(layout.run));
+                if let Some(id) = &run
+                    && !self.batches.insert(id.clone())
+                    && (worker || self.run.as_ref() == Some(id))
+                {
+                    return Err(Error::InvalidSource);
+                }
+                if run.as_deref() != Some(layout.run) && !worker {
+                    if details
+                        .results
+                        .iter()
+                        .any(|saved| saved.session_file.as_deref() == Some(layout.file))
+                    {
+                        return Err(Error::InvalidSource);
+                    }
+                    return Ok(());
+                }
                 if self.call.replace((call, before)).is_some() {
                     return Err(Error::InvalidSource);
                 }
+                self.run = Some(run.ok_or(Error::InvalidSource)?);
                 branch.launched = true;
                 self.match_results(&details.results, layout, entry)?;
-            } else if name == "subagent_wait" && branch.launched_before_batch {
+            } else if name == "subagent_wait" {
                 for completion in details.completions {
-                    if completion.run_id == layout.run {
+                    if branch.launched_before_batch && Some(&completion.run_id) == self.run.as_ref()
+                    {
                         self.match_results(&completion.results, layout, entry)?;
+                    } else if completion
+                        .results
+                        .iter()
+                        .any(|saved| saved.session_file.as_deref() == Some(layout.file))
+                    {
+                        return Err(Error::InvalidSource);
                     }
                 }
             }
@@ -575,15 +604,16 @@ impl Launch {
     }
 
     fn match_results(&mut self, results: &[Saved], layout: &Layout<'_>, entry: &str) -> Result<()> {
-        let mut matched = false;
         for saved in results {
+            let run = saved.run_id.as_deref().or(self.run.as_deref());
             if saved.session_file.as_deref() != Some(layout.file) {
-                if saved.run_id.as_deref().is_some_and(|run| run != layout.run) {
+                if run != Some(layout.run) {
                     continue;
                 }
-                if layout.index.is_some()
-                    && saved.index == layout.index
-                    && saved.session_file.is_some()
+                if let Some(file) = &saved.session_file
+                    && let Some(index) = layout.index
+                    && (saved.index == Some(index)
+                        || Path::new(file).ends_with(format!("run-{index}/session.jsonl")))
                 {
                     return Err(Error::InvalidSource);
                 }
@@ -594,8 +624,8 @@ impl Launch {
             } else {
                 "fork"
             };
-            if matched
-                || saved.run_id.as_deref().is_some_and(|run| run != layout.run)
+            if self.result.is_some()
+                || run != Some(layout.run)
                 || saved
                     .context
                     .as_deref()
@@ -604,8 +634,7 @@ impl Launch {
             {
                 return Err(Error::InvalidSource);
             }
-            matched = true;
-            self.result.get_or_insert_with(|| entry.into());
+            self.result = Some(entry.into());
         }
         Ok(())
     }

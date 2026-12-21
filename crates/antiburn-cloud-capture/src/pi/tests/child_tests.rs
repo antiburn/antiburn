@@ -161,6 +161,86 @@ fn fresh_and_delegated_forks_have_only_owned_activity() {
 }
 
 #[test]
+fn owned_siblings_keep_the_activity_boundary() {
+    for fork in [false, true] {
+        let mut pair = Pair::new(fork);
+        let mut left = message(
+            "left",
+            Some("owned"),
+            json!({"role":"user","content":"left"}),
+        );
+        left["timestamp"] = json!("2025-01-01T00:00:01Z");
+        pair.rows.extend([
+            left,
+            message(
+                "right",
+                Some("owned"),
+                json!({"role":"user","content":"right"}),
+            ),
+        ]);
+        let child = pair.open().unwrap();
+        assert!(matches!(
+            child.activity_evidence(&Limits::default()).unwrap(),
+            ActivityEvidence::Verified {
+                latest_unix_millis: 1735689601000,
+                ..
+            }
+        ));
+        assert_eq!(
+            capture_metadata(&child).unwrap().sections["pi.subagent"].data["inherited_entries"],
+            usize::from(fork)
+        );
+        pair.rows.last_mut().unwrap()["parentId"] =
+            if fork { json!("prompt") } else { Value::Null };
+        assert!(pair.open().is_err());
+    }
+}
+
+#[test]
+fn conflicting_launch_and_saved_file_cannot_prove_a_worker() {
+    let mut pair = Pair::new(false);
+    pair.launch.extend([
+        call("other", "prompt", "subagent"),
+        result(
+            "other-result",
+            "other",
+            "subagent",
+            "other",
+            json!({"runId":"different","results":[{"sessionFile":pair.child}]}),
+        ),
+    ]);
+    assert!(pair.open().is_err());
+    pair.launch[6]["message"]["details"] = json!({"runId":"run"});
+    assert!(pair.open().is_err());
+    pair.launch[6]["message"]["details"] = json!({"asyncId":"different"});
+    pair.launch.extend([
+        call("wait", "other-result", "subagent_wait"),
+        result(
+            "done",
+            "wait",
+            "subagent_wait",
+            "wait",
+            json!({"completions":[{"runId":"different","results":[{"sessionFile":pair.child}]}]}),
+        ),
+    ]);
+    assert!(pair.open().is_err());
+}
+
+#[test]
+fn parallel_wait_uses_the_launch_batch_and_worker_run() {
+    let mut pair = Pair::new(false);
+    pair.launch[4]["message"]["details"] =
+        json!({"asyncId":"batch","results":[{"runId":"run"},{"runId":"other"}]});
+    pair.launch.extend([
+        call("wait","answer","subagent_wait"),
+        result("done","wait","subagent_wait","wait", json!({"completions":[{"runId":"batch","results":[{"runId":"run","sessionFile":pair.child}]}]}))
+    ]);
+    pair.open().unwrap();
+    pair.launch[6]["message"]["details"]["completions"][0]["runId"] = json!("run");
+    assert!(pair.open().is_err());
+}
+
+#[test]
 fn sibling_branches_can_reuse_tool_ids_without_changing_the_fork_prefix() {
     for fork in [false, true] {
         let mut pair = Pair::new(fork);
@@ -427,12 +507,13 @@ fn changing_either_file_invalidates_activity_and_metadata() {
 
 #[test]
 fn nested_child_names_the_immediate_parent() {
-    let mut pair = Pair::new(false);
+    let mut pair = Pair::new(true);
     let path = pair
         .child
         .with_extension("")
         .join("nested/run-0/session.jsonl");
     pair.rows.push(call("inner", "owned", "subagent"));
+    pair.rows.push(call("sibling", "owned", "subagent"));
     pair.rows.push(result(
         "answer2",
         "inner",

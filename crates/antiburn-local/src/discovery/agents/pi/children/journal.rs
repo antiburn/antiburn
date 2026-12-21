@@ -16,7 +16,7 @@ pub(super) struct Entry {
     pub parent: Option<String>,
     pub timestamp: Option<i64>,
     pub action: Action,
-    original: Option<Box<str>>,
+    pub kind: String,
 }
 
 pub(super) enum Action {
@@ -28,12 +28,8 @@ pub(super) enum Action {
 
 impl Action {
     fn read(row: &mut Value) -> Self {
-        if row["type"] == "usage" && matches!(row["kind"].as_str(), Some("subagent" | "cache_warm"))
-        {
-            return Self::ContinueBatch;
-        }
         if row["type"] != "message" {
-            return Self::Other;
+            return Self::ContinueBatch;
         }
         let Some(message) = row.get_mut("message") else {
             return Self::Other;
@@ -98,7 +94,7 @@ fn retain_run_fields(group: &mut Value) {
         fields.retain(|key, _| {
             matches!(
                 key.as_str(),
-                "runId" | "asyncId" | "results" | "completions"
+                "runId" | "asyncId" | "results" | "completions" | "toolCallId"
             )
         });
     }
@@ -113,20 +109,8 @@ fn retain_run_fields(group: &mut Value) {
     }
 }
 
-impl Entry {
-    /// A fork can serialize an identical object with different key order or spaces.
-    pub fn same_record(&self, other: &Self) -> bool {
-        let (Some(a), Some(b)) = (&self.original, &other.original) else {
-            return false;
-        };
-        a == b
-            || matches!((serde_json::from_str::<Value>(a), serde_json::from_str::<Value>(b)), (Ok(left), Ok(right)) if left == right)
-    }
-}
-
-/// Retain launch facts for the parent and timestamps for workers. Only forks
-/// need the original records to prove the exact copied branch.
-pub(super) fn journal(path: &Path, budget: &mut u64, parent: bool, fork: bool) -> Option<Journal> {
+/// Keep launch facts only for owned entries. Copied calls cannot launch workers.
+pub(super) fn journal(path: &Path, budget: &mut u64, parent: bool) -> Option<Journal> {
     let file = source_fs::open(path).ok()?;
     let stat = SourceStat::from_open_std_file(&file)?;
     if stat.size > MAX_JOURNAL {
@@ -142,11 +126,7 @@ pub(super) fn journal(path: &Path, budget: &mut u64, parent: bool, fork: bool) -
         stat,
         id: identity(&header)?.to_owned(),
         parent_session: header["parentSession"].as_str().map(str::to_owned),
-        start: if parent {
-            None
-        } else {
-            parse_ts(&header["timestamp"])
-        },
+        start: parse_ts(&header["timestamp"]),
         entries: Vec::new(),
         by_id: HashMap::new(),
     };
@@ -159,8 +139,21 @@ pub(super) fn journal(path: &Path, budget: &mut u64, parent: bool, fork: bool) -
             Value::String(p) if journal.by_id.contains_key(p) => Some(p.clone()),
             _ => return None,
         };
-        if row["type"] == "session"
-            || journal.entries.len() == MAX_ENTRIES
+        let kind = row["type"].as_str()?.to_owned();
+        if !matches!(
+            kind.as_str(),
+            "message"
+                | "usage"
+                | "model_change"
+                | "thinking_level_change"
+                | "compaction"
+                | "branch_summary"
+                | "custom"
+                | "custom_message"
+                | "label"
+                | "session_info"
+                | "context_edit"
+        ) || journal.entries.len() == MAX_ENTRIES
             || journal
                 .by_id
                 .insert(id.clone(), journal.entries.len())
@@ -168,20 +161,18 @@ pub(super) fn journal(path: &Path, budget: &mut u64, parent: bool, fork: bool) -
         {
             return None;
         }
+        let timestamp = parse_ts(&row["timestamp"]);
+        let owned = journal.parent_session.is_none() || timestamp? >= journal.start?;
         journal.entries.push(Entry {
             id,
             parent: previous,
-            timestamp: if parent {
-                None
-            } else {
-                parse_ts(&row["timestamp"])
-            },
-            action: if parent {
+            timestamp,
+            action: if parent && owned {
                 Action::read(&mut row)
             } else {
                 Action::Other
             },
-            original: fork.then(|| line.into_boxed_str()),
+            kind,
         });
     }
     (generation(path)? == journal.stat).then_some(journal)
