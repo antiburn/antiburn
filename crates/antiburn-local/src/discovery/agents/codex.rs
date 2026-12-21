@@ -1761,33 +1761,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn scoped_titles_keep_duplicate_thread_ids_in_their_own_stores() {
-        let home = TempDir::new().unwrap();
-        for name in ["default", "override"] {
-            let store = home.path().join(name);
-            tokio::fs::create_dir_all(store.join("sessions"))
-                .await
-                .unwrap();
-            seed_current_state_db(
-                &store.join("state_5.sqlite"),
-                &[("thread", Some(name), "prompt", "prompt")],
-            );
-            tokio::fs::write(
-                store.join("session_index.jsonl"),
-                "{\"id\":\"thread\",\"thread_name\":\"stale\"}\n",
-            )
-            .await
-            .unwrap();
-        }
-        for name in ["override", "default"] {
-            let path = home.path().join(name).join("sessions/rollout.jsonl");
-            assert_eq!(
-                indexed_title_for_rollout(&path, "thread").await,
-                Some(ResolvedTitle::new(name, TitleSource::UserRename))
-            );
-        }
-    }
+    #[path = "titles_integration_tests.rs"]
+    mod titles_integration_tests;
 
     #[tokio::test]
     async fn indexed_title_batch_reads_stores_once_and_keeps_precedence() {
