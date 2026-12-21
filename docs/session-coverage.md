@@ -1440,9 +1440,14 @@ Antigravity brain records are pinned to `nizos/probity` commit
 `f750c1d82d2bcc842d4bfe7f00401758a3584b56`. Only scalar `USER_INPUT` content
 with `source: USER_EXPLICIT` establishes human origin. Nested and cascade
 compatibility text remains unknown authority and creates an attribution gap.
-Brain tool steps accept `toolName`, `tool_name`, `name`, and a `name` inside
-`toolCall`, `tool`, or `action`. Each explicit name must be a nonblank string.
-An action result can omit the name when the planner lists the call.
+Brain and cascade tool steps use `tool_calls` first. If it supplies no usable
+name, they check `toolName`, `tool_name`, `name`, then `name` inside `toolCall`,
+`tool`, or `action`, in that order. Each explicit fallback name must be a
+nonblank string. An unnamed result must match an unused call from the preceding
+assistant or tool step. A result ID must match the call ID. Without an ID, the
+action must match the tool, or a generic `TOOL` must have one pending call.
+A new call step or a new turn clears pending calls. A later call cannot explain
+an earlier result.
 The agy 1.0.16 SQLite subset requires `user_version = 1`; its decoder pin is
 `ccusage` commit `90e296efd1bdd25a9db07019854255284588d720`. A brain companion
 must match the owning database stem and is rechecked during claimed reads.

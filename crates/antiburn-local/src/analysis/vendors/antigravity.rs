@@ -519,9 +519,64 @@ struct AntigravityStreamState {
     cascade_partial: bool,
     attribution_incomplete: bool,
     pending_content: Option<Vec<ContentPart>>,
+    pending_calls: Vec<(String, Option<String>)>,
 }
 
 impl AntigravityStreamState {
+    /// Only the latest call step can explain consecutive unnamed results.
+    /// Consume each match once. Never use a later call to repair a gap.
+    fn observe_calls<'a>(
+        &mut self,
+        kind: &str,
+        event: &NormalizedEvent,
+        mut ids: impl Iterator<Item = Option<&'a str>>,
+        result_id: Option<&str>,
+    ) -> bool {
+        if event.role != Role::Tool || !event.tools.is_empty() {
+            self.pending_calls.clear();
+            if matches!(event.role, Role::Assistant | Role::Tool)
+                && event.tools.len() <= MAX_CASCADE_TOOL_CALLS_PER_STEP
+            {
+                for call in &event.tools {
+                    let id = ids.next().flatten();
+                    if call.name.len() > MAX_CASCADE_STRING_BYTES
+                        || id.is_some_and(|id| id.len() > MAX_CASCADE_STRING_BYTES)
+                    {
+                        self.pending_calls.clear();
+                        break;
+                    }
+                    self.pending_calls
+                        .push((call.name.clone(), id.map(str::to_owned)));
+                }
+            }
+            return true;
+        }
+        let mut matches = self
+            .pending_calls
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, id))| {
+                if let Some(result_id) = result_id {
+                    return !result_id.trim().is_empty() && id.as_deref() == Some(result_id);
+                }
+                match kind {
+                    "TOOL" => self.pending_calls.len() == 1,
+                    "VIEW_FILE" if name.eq_ignore_ascii_case("read_file") => true,
+                    "RUN_COMMAND" if name.eq_ignore_ascii_case("shell") => true,
+                    "CODE_ACTION" if name.eq_ignore_ascii_case("write_to_file") => true,
+                    _ => name.eq_ignore_ascii_case(kind),
+                }
+            });
+        let Some((index, _)) = matches.next() else {
+            return false;
+        };
+        if result_id.is_some() && matches.next().is_some() {
+            return false;
+        }
+        self.pending_calls.swap_remove(index);
+        true
+    }
+
     fn observe(&mut self, value: &Value, suppress_usage: bool, sink: &mut dyn RecordSink) {
         if is_meta_line(value) {
             self.observe_model(value);
@@ -538,7 +593,7 @@ impl AntigravityStreamState {
                 PartialReason::UnrecognizedRecordType,
             ));
         }
-        let Some(mut event) = step_to_event(value, sink) else {
+        let Some(mut event) = step_to_event(value, self, sink) else {
             return;
         };
         let mut skip_event = false;
@@ -1317,7 +1372,7 @@ impl<'de> Visitor<'de> for ModelProbeVisitor<'_> {
     {
         while let Some(key) = map.next_key::<String>()? {
             if key == "model" {
-                let mut model = map.next_value_seed(ModelStringSeed)?;
+                let mut model = map.next_value_seed(OptionalStringSeed)?;
                 if let Some(value) = model.as_mut()
                     && value.len() > MAX_CASCADE_STRING_BYTES
                 {
@@ -1334,16 +1389,16 @@ impl<'de> Visitor<'de> for ModelProbeVisitor<'_> {
     }
 }
 
-struct ModelStringSeed;
+struct OptionalStringSeed;
 
-impl<'de> DeserializeSeed<'de> for ModelStringSeed {
+impl<'de> DeserializeSeed<'de> for OptionalStringSeed {
     type Value = Option<String>;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(HeaderModelVisitor)
+        deserializer.deserialize_any(OptionalStringVisitor)
     }
 }
 
@@ -1356,7 +1411,7 @@ impl<'de> DeserializeSeed<'de> for HeaderModelSeed<'_> {
     where
         D: Deserializer<'de>,
     {
-        let mut model = deserializer.deserialize_any(HeaderModelVisitor)?;
+        let mut model = deserializer.deserialize_any(OptionalStringVisitor)?;
         if let Some(value) = model.as_mut()
             && value.len() > MAX_CASCADE_STRING_BYTES
         {
@@ -1369,13 +1424,13 @@ impl<'de> DeserializeSeed<'de> for HeaderModelSeed<'_> {
     }
 }
 
-struct HeaderModelVisitor;
+struct OptionalStringVisitor;
 
-impl<'de> Visitor<'de> for HeaderModelVisitor {
+impl<'de> Visitor<'de> for OptionalStringVisitor {
     type Value = Option<String>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("an optional model string")
+        formatter.write_str("an optional string")
     }
 
     fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
@@ -1474,7 +1529,7 @@ impl<'de> Visitor<'de> for StepsVisitor<'_> {
                     PartialReason::UnrecognizedRecordType,
                 ));
             }
-            if let Some(event) = step.into_event(self.0.state) {
+            if let Some(event) = step.into_event(self.0.state, self.0.sink) {
                 self.0.state.attribution_incomplete |= event.ts_ms.is_none()
                     || (event.role == Role::Assistant && event.model.is_none())
                     || event.role == Role::User;
@@ -1581,17 +1636,9 @@ impl<'de> Visitor<'de> for StepVisitor<'_> {
                         .is_some_and(|thinking| !thinking.is_empty());
                 }
                 "tool_calls" => map.next_value_seed(ToolCallsSeed(&mut step))?,
-                "toolName" | "tool_name" | "name" => {
-                    let name = map.next_value_seed(RetainedStringSeed(&mut step))?;
-                    if step.inline_tool_name.is_none() {
-                        step.inline_tool_name = name;
-                    }
-                }
-                "toolCall" | "tool" | "action" => {
-                    let name = map.next_value_seed(NamedContainerSeed(&mut step))?;
-                    if step.inline_tool_name.is_none() {
-                        step.inline_tool_name = name;
-                    }
+                "tool_call_id" | "toolCallId" => {
+                    let id = map.next_value_seed(OptionalStringSeed)?.unwrap_or_default();
+                    step.result_id = step.retain(id);
                 }
                 "args" | "input" => {
                     if step.inline_input.is_none() {
@@ -1609,7 +1656,16 @@ impl<'de> Visitor<'de> for StepVisitor<'_> {
                     }
                 }
                 _ => {
-                    map.next_value::<IgnoredAny>()?;
+                    if let Some(index) = INLINE_NAMES.iter().position(|alias| *alias == key) {
+                        let name = if INLINE_CONTAINERS.contains(&key.as_str()) {
+                            map.next_value_seed(NamedContainerSeed)?
+                        } else {
+                            Some(map.next_value_seed(OptionalStringSeed)?.unwrap_or_default())
+                        };
+                        step.inline_names[index] = name.and_then(|name| step.retain(name));
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
                 }
             }
         }
@@ -1656,7 +1712,9 @@ struct CascadeStep {
     model: Option<String>,
     usage: Usage,
     tools: Vec<PendingTool>,
-    inline_tool_name: Option<String>,
+    inline_names: [Option<String>; INLINE_NAMES.len()],
+    malformed_calls: bool,
+    result_id: Option<String>,
     inline_input: Option<Value>,
     has_content: bool,
     content: Option<String>,
@@ -1691,7 +1749,11 @@ impl CascadeStep {
         self.tools.push(tool);
     }
 
-    fn into_event(self, state: &mut AntigravityStreamState) -> Option<NormalizedEvent> {
+    fn into_event(
+        self,
+        state: &mut AntigravityStreamState,
+        sink: &mut dyn RecordSink,
+    ) -> Option<NormalizedEvent> {
         let kind = normalize_type(self.raw_type.as_deref().unwrap_or(""));
         let role = match role_for(&kind) {
             Some(role) => role,
@@ -1717,18 +1779,30 @@ impl CascadeStep {
         if event.model.is_some() {
             state.observed_model = event.model.clone();
         }
-        for tool in self.tools {
+        for tool in &self.tools {
             event
                 .tools
                 .push(tool_call_from_input(&tool.name, tool.input.as_ref()));
         }
-        if event.tools.is_empty()
-            && role == Role::Tool
-            && let Some(name) = self.inline_tool_name
-        {
-            event
-                .tools
-                .push(tool_call_from_input(&name, self.inline_input.as_ref()));
+        let mut malformed = self.malformed_calls;
+        if event.tools.is_empty() && role == Role::Tool {
+            let (name, invalid_alias) =
+                select_inline_name(self.inline_names.iter().filter_map(Option::as_deref));
+            malformed |= invalid_alias;
+            if let Some(name) = name {
+                event
+                    .tools
+                    .push(tool_call_from_input(name, self.inline_input.as_ref()));
+            }
+        }
+        let matched = state.observe_calls(
+            &kind,
+            &event,
+            self.tools.iter().map(|call| call.id.as_deref()),
+            self.result_id.as_deref(),
+        );
+        if !matched || malformed {
+            sink.record(NormalizedRecord::Unusable(PartialReason::MalformedRecord));
         }
         let content =
             cascade_content_parts(role, self.content, self.user_response, self.user_items);
@@ -2371,6 +2445,7 @@ impl<'de> Visitor<'de> for TokenNumberVisitor {
 }
 
 struct PendingTool {
+    id: Option<String>,
     name: String,
     input: Option<Value>,
 }
@@ -2402,8 +2477,10 @@ impl<'de> Visitor<'de> for ToolCallsVisitor<'_> {
         A: SeqAccess<'de>,
     {
         while let Some(tool) = sequence.next_element_seed(ToolSeed(self.0))? {
-            if let Some(tool) = tool {
+            if let Some(tool) = tool.filter(|tool| !tool.name.trim().is_empty()) {
                 self.0.push_tool(tool);
+            } else {
+                self.0.malformed_calls = true;
             }
         }
         Ok(())
@@ -2418,22 +2495,27 @@ impl<'de> Visitor<'de> for ToolCallsVisitor<'_> {
     }
 
     fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        self.0.malformed_calls = true;
         Ok(())
     }
 
     fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        self.0.malformed_calls = true;
         Ok(())
     }
 
     fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        self.0.malformed_calls = true;
         Ok(())
     }
 
     fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        self.0.malformed_calls = true;
         Ok(())
     }
 
     fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        self.0.malformed_calls = true;
         Ok(())
     }
 
@@ -2442,6 +2524,7 @@ impl<'de> Visitor<'de> for ToolCallsVisitor<'_> {
         A: MapAccess<'de>,
     {
         while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        self.0.malformed_calls = true;
         Ok(())
     }
 }
@@ -2472,20 +2555,22 @@ impl<'de> Visitor<'de> for ToolVisitor<'_> {
     where
         E: serde::de::Error,
     {
-        Ok(self
-            .0
-            .retain(value.to_owned())
-            .map(|name| PendingTool { name, input: None }))
+        Ok(self.0.retain(value.to_owned()).map(|name| PendingTool {
+            id: None,
+            name,
+            input: None,
+        }))
     }
 
     fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
     where
         E: serde::de::Error,
     {
-        Ok(self
-            .0
-            .retain(value)
-            .map(|name| PendingTool { name, input: None }))
+        Ok(self.0.retain(value).map(|name| PendingTool {
+            id: None,
+            name,
+            input: None,
+        }))
     }
 
     fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
@@ -2494,11 +2579,15 @@ impl<'de> Visitor<'de> for ToolVisitor<'_> {
     {
         let mut name = None;
         let mut input = None;
+        let mut id = None;
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
+                "id" => id = map.next_value_seed(RetainedStringSeed(self.0))?,
                 "name" => name = map.next_value_seed(RetainedStringSeed(self.0))?,
                 "function" if name.is_none() => {
-                    name = map.next_value_seed(NamedContainerSeed(self.0))?
+                    name = map
+                        .next_value_seed(NamedContainerSeed)?
+                        .and_then(|name| self.0.retain(name))
                 }
                 "args" | "input" if input.is_none() => {
                     input = map.next_value_seed(ToolInputSeed(self.0))?
@@ -2508,26 +2597,26 @@ impl<'de> Visitor<'de> for ToolVisitor<'_> {
                 }
             }
         }
-        Ok(name.map(|name| PendingTool { name, input }))
+        Ok(name.map(|name| PendingTool { id, name, input }))
     }
 }
 
-struct NamedContainerSeed<'a>(&'a mut CascadeStep);
+struct NamedContainerSeed;
 
-impl<'de> DeserializeSeed<'de> for NamedContainerSeed<'_> {
+impl<'de> DeserializeSeed<'de> for NamedContainerSeed {
     type Value = Option<String>;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(NamedContainerVisitor(self.0))
+        deserializer.deserialize_any(NamedContainerVisitor)
     }
 }
 
-struct NamedContainerVisitor<'a>(&'a mut CascadeStep);
+struct NamedContainerVisitor;
 
-impl<'de> Visitor<'de> for NamedContainerVisitor<'_> {
+impl<'de> Visitor<'de> for NamedContainerVisitor {
     type Value = Option<String>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2541,7 +2630,8 @@ impl<'de> Visitor<'de> for NamedContainerVisitor<'_> {
         let mut name = None;
         while let Some(key) = map.next_key::<String>()? {
             if key == "name" && name.is_none() {
-                name = map.next_value_seed(RetainedStringSeed(self.0))?;
+                // Keep an explicit invalid name distinct from an absent field.
+                name = Some(map.next_value_seed(OptionalStringSeed)?.unwrap_or_default());
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
@@ -2550,11 +2640,11 @@ impl<'de> Visitor<'de> for NamedContainerVisitor<'_> {
     }
 
     fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-        Ok(self.0.retain(value.to_owned()))
+        Ok(Some(value.to_owned()))
     }
 
     fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-        Ok(self.0.retain(value))
+        Ok(Some(value))
     }
 
     fn visit_none<E>(self) -> Result<Self::Value, E> {
@@ -2566,22 +2656,18 @@ impl<'de> Visitor<'de> for NamedContainerVisitor<'_> {
     }
 
     fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
-        self.0.partial = true;
         Ok(None)
     }
 
     fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
-        self.0.partial = true;
         Ok(None)
     }
 
     fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
-        self.0.partial = true;
         Ok(None)
     }
 
     fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
-        self.0.partial = true;
         Ok(None)
     }
 
@@ -2590,7 +2676,6 @@ impl<'de> Visitor<'de> for NamedContainerVisitor<'_> {
         A: SeqAccess<'de>,
     {
         while sequence.next_element::<IgnoredAny>()?.is_some() {}
-        self.0.partial = true;
         Ok(None)
     }
 }
@@ -2721,7 +2806,11 @@ fn is_meta_line(value: &Value) -> bool {
 
 /// Map one Antigravity step to a normalized event, or `None` when it carries no
 /// analyzable signal.
-fn step_to_event(step: &Value, sink: &mut dyn RecordSink) -> Option<NormalizedEvent> {
+fn step_to_event(
+    step: &Value,
+    state: &mut AntigravityStreamState,
+    sink: &mut dyn RecordSink,
+) -> Option<NormalizedEvent> {
     let obj = step.as_object()?;
     let raw_type = obj.get("type").and_then(|t| t.as_str()).unwrap_or("");
     let kind = normalize_type(raw_type);
@@ -2773,17 +2862,26 @@ fn step_to_event(step: &Value, sink: &mut dyn RecordSink) -> Option<NormalizedEv
                 .as_array()
                 .is_none_or(|calls| calls.len() != ev.tools.len())
         });
-    if role == Role::Tool {
+    if role == Role::Tool && ev.tools.is_empty() {
         let (name, invalid_alias) = inline_tool_name(obj);
         malformed |= invalid_alias;
-        if ev.tools.is_empty()
-            && let Some(name) = name
-        {
+        if let Some(name) = name {
             let input = obj.get("args").or_else(|| obj.get("input"));
             ev.tools.push(tool_call_from_input(name, input));
         }
     }
-    if malformed {
+    let ids = obj
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|call| call_name(call).is_some())
+        .map(|call| call.get("id").and_then(Value::as_str));
+    let result_id = obj
+        .get("tool_call_id")
+        .or_else(|| obj.get("toolCallId"))
+        .map(|id| id.as_str().unwrap_or_default());
+    if !state.observe_calls(&kind, &ev, ids, result_id) || malformed {
         sink.record(NormalizedRecord::Unusable(PartialReason::MalformedRecord));
     }
 
@@ -2904,17 +3002,11 @@ fn step_content_parts(step: &Value, role: Role) -> Vec<ContentPart> {
         return parts;
     }
 
-    let tool_name = inline_tool_name(object)
-        .0
-        .or_else(|| {
-            object
-                .get("tool_calls")
-                .and_then(Value::as_array)
-                .and_then(|calls| calls.first())
-                .and_then(|call| call.get("name"))
-                .and_then(Value::as_str)
-                .filter(|name| !name.trim().is_empty())
-        })
+    let tool_name = object
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .and_then(|calls| calls.iter().find_map(call_name))
+        .or_else(|| inline_tool_name(object).0)
         .map(str::to_owned);
     let call_id = object
         .get("tool_call_id")
@@ -3008,36 +3100,56 @@ fn push_tool_calls(obj: &serde_json::Map<String, Value>, ev: &mut NormalizedEven
         return;
     };
     for call in calls {
-        let name = match call {
-            Value::String(s) => Some(s.as_str()),
-            _ => call
-                .get("name")
-                .or_else(|| call.get("function").and_then(|f| f.get("name")))
-                .and_then(|n| n.as_str()),
-        };
-        if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+        if let Some(name) = call_name(call) {
             let input = call.get("args").or_else(|| call.get("input"));
             ev.tools.push(tool_call_from_input(name, input));
         }
     }
 }
 
+fn call_name(call: &Value) -> Option<&str> {
+    match call {
+        Value::String(s) => Some(s.as_str()),
+        _ => call
+            .get("name")
+            .or_else(|| call.get("function").and_then(|f| f.get("name")))
+            .and_then(|n| n.as_str()),
+    }
+    .filter(|n| !n.trim().is_empty())
+}
+
+const INLINE_NAMES: [&str; 6] = [
+    "toolName",
+    "tool_name",
+    "name",
+    "toolCall",
+    "tool",
+    "action",
+];
+const INLINE_CONTAINERS: [&str; 3] = ["toolCall", "tool", "action"];
+
 /// Return the first usable name and flag any invalid explicit name.
 /// Action results can omit all names when the planner already lists the call.
 fn inline_tool_name(obj: &serde_json::Map<String, Value>) -> (Option<&str>, bool) {
-    let direct = ["toolName", "tool_name", "name"]
-        .into_iter()
-        .filter_map(|key| obj.get(key));
-    let nested = ["toolCall", "tool", "action"]
-        .into_iter()
-        .filter_map(|key| obj.get(key)?.get("name"));
+    select_inline_name(INLINE_NAMES.into_iter().filter_map(|key| {
+        let value = obj.get(key)?;
+        let value = if INLINE_CONTAINERS.contains(&key) {
+            value.get("name")?
+        } else {
+            value
+        };
+        Some(value.as_str().unwrap_or_default())
+    }))
+}
+
+fn select_inline_name<'a>(aliases: impl Iterator<Item = &'a str>) -> (Option<&'a str>, bool) {
     let mut name = None;
     let mut malformed = false;
-    for value in direct.chain(nested) {
-        if let Some(valid) = value.as_str().filter(|s| !s.trim().is_empty()) {
-            name.get_or_insert(valid);
-        } else {
+    for value in aliases {
+        if value.trim().is_empty() {
             malformed = true;
+        } else {
+            name.get_or_insert(value);
         }
     }
     (name, malformed)

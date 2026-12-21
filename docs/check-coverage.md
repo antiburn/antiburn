@@ -1055,9 +1055,10 @@ Cursor and Antigravity M/K are current-inventory targets, not historical
 exposure claims. Antigravity Brain JSONL can supply complete tool calls even
 when a step lacks model, time, or user attribution, if that is the only loss.
 A pinned prefix or a record cap leaves usage partial. A malformed `tool_calls`
-array, a missing call name, or a blank or non-string inline name leaves usage
-partial. An unnamed action result can refer to a planner call. Other valid
-calls still count as use.
+array or a missing call name also leaves usage partial. Brain and cascade
+readers check inline names only when `tool_calls` supplies no usable name.
+A blank or non-string fallback name or an unmatched result blocks a complete
+call count. Other valid calls still count as use.
 
 OpenCode V2 S counts a new `subagent` launch only once per child. Follow-ups
 with a nonempty input `sessionID` and failed calls do not count. A failed call

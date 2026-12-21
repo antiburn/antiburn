@@ -452,21 +452,106 @@ fn brain_inline_tool_names_distinguish_invalid_aliases_from_unnamed_results() {
     }
 }
 
+fn brain_and_cascade(steps: &[&str]) -> [SessionEvidence; 2] {
+    let brain = steps.join("\n");
+    let cascade = format!(
+        r#"{{"source":"antigravity_api","steps":{{"steps":[{}]}}}}"#,
+        steps.join(",")
+    );
+    [brain, cascade].map(|source| evidence(&input(RawSource::Jsonl(source))))
+}
+
 #[test]
-fn brain_invalid_alias_preserves_valid_names_on_the_same_step() {
-    let source = r#"{"type":"TOOL","toolName":"","action":{"name":"read_file"}}
-{"type":"TOOL","tool_calls":[{"name":"deploy"}],"tool":{"name":false}}"#;
-    let partial = evidence(&input(RawSource::Jsonl(source.into())));
-    assert_eq!(partial.diagnostics.records_unusable, 2);
-    let EvidenceValue::Partial {
-        observed,
-        reason: CoverageReason::MalformedRecord,
-    } = partial.tools
-    else {
-        panic!("invalid aliases must prevent complete tool evidence");
-    };
-    assert_eq!(observed.by_name["read_file"].calls, 1);
-    assert_eq!(observed.by_name["deploy"].calls, 1);
+fn tool_calls_take_priority_over_invalid_inline_names() {
+    for step in [
+        r#"{"type":"TOOL","created_at":1000,"toolName":"","tool_calls":[{"name":"deploy"}]}"#,
+        r#"{"type":"TOOL","created_at":1000,"tool_calls":[{"name":"deploy"}],"tool":{"name":false}}"#,
+        r#"{"type":"TOOL","created_at":1000,"tool_calls":["deploy"],"tool":false}"#,
+        r#"{"type":"TOOL","created_at":1000,"name":null,"action":{"name":"read_file"},"tool_calls":["deploy"]}"#,
+    ] {
+        for result in brain_and_cascade(&[step]) {
+            assert_eq!(result.diagnostics.records_unusable, 0);
+            let EvidenceValue::Complete(tools) = result.tools else {
+                panic!("unused aliases must not invalidate {step}");
+            };
+            assert_eq!(tools.by_name.len(), 1);
+            assert_eq!(tools.by_name["deploy"].calls, 1);
+        }
+    }
+}
+
+#[test]
+fn invalid_fallback_alias_keeps_a_usable_name_on_the_same_step() {
+    for step in [
+        r#"{"type":"TOOL","created_at":1000,"toolName":"","action":{"name":"read_file"}}"#,
+        r#"{"type":"TOOL","created_at":1000,"tool":{"name":false},"name":"read_file"}"#,
+        r#"{"type":"TOOL","created_at":1000,"tool_calls":false,"name":"read_file"}"#,
+    ] {
+        for result in brain_and_cascade(&[step]) {
+            assert_eq!(result.diagnostics.records_unusable, 1);
+            let EvidenceValue::Partial {
+                observed,
+                reason: CoverageReason::MalformedRecord,
+            } = result.tools
+            else {
+                panic!("invalid fallback must prevent complete tool evidence for {step}");
+            };
+            assert_eq!(observed.by_name["read_file"].calls, 1);
+        }
+    }
+}
+
+#[test]
+fn unnamed_results_require_an_unconsumed_earlier_call() {
+    let planner = r#"{"type":"PLANNER_RESPONSE","created_at":1000,"model":"test","tool_calls":[{"id":"one","name":"view_file"}]}"#;
+    let result = r#"{"type":"VIEW_FILE","created_at":2000}"#;
+    let deploy = r#"{"type":"TOOL","name":"deploy"}"#;
+    for step in [
+        result,
+        r#"{"type":"TOOL","created_at":2000}"#,
+        r#"{"type":"TOOL","created_at":2000,"tool_call_id":"one"}"#,
+    ] {
+        for valid in brain_and_cascade(&[planner, step]) {
+            let EvidenceValue::Complete(tools) = valid.tools else {
+                panic!("an earlier planner call explains {step}");
+            };
+            assert_eq!(tools.by_name["view_file"].calls, 1);
+        }
+    }
+    for steps in [
+        &[r#"{"type":"TOOL"}"#, deploy][..],
+        &[planner, result, result, deploy],
+        &[planner, r#"{"type":"TOOL","toolCallId":"other"}"#, deploy],
+        &[planner, r#"{"type":"TOOL","tool_call_id":7}"#, deploy],
+        &[planner, r#"{"type":"RUN_COMMAND"}"#, deploy],
+        &[
+            planner,
+            r#"{"type":"USER_INPUT","content":"next"}"#,
+            result,
+            deploy,
+        ],
+    ] {
+        for partial in brain_and_cascade(steps) {
+            assert_eq!(partial.diagnostics.records_unusable, 1, "{steps:?}");
+            let EvidenceValue::Partial { observed, .. } = partial.tools else {
+                panic!("unmatched results must block absence claims for {steps:?}");
+            };
+            assert_eq!(observed.by_name["deploy"].calls, 1);
+        }
+    }
+}
+
+#[test]
+fn missing_call_name_does_not_shift_later_call_ids() {
+    let planner =
+        r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"id":"bad"},{"id":"good","name":"deploy"}]}"#;
+    for result in brain_and_cascade(&[planner, r#"{"type":"TOOL","tool_call_id":"good"}"#]) {
+        assert_eq!(result.diagnostics.records_unusable, 1);
+        let EvidenceValue::Partial { observed, .. } = result.tools else {
+            panic!("the nameless call must block complete evidence");
+        };
+        assert_eq!(observed.by_name["deploy"].calls, 1);
+    }
 }
 
 #[test]
