@@ -20,8 +20,9 @@ fn pi_children_use_header_ids_in_both_scans_and_require_unique_parents() {
     let project = root.join("workspace");
     fs::create_dir(&project).unwrap();
     let parent = project.join("time_parent.jsonl");
-    let fresh = project.join("time_parent/run/run-0/session.jsonl");
-    let fork = project.join("time_parent/forks/run/time_fork.jsonl");
+    let stem = parent.with_extension("");
+    let fresh = stem.join("run").join("run-0").join("session.jsonl");
+    let fork = stem.join("forks").join("run").join("time_fork.jsonl");
     let prompt = json!({"type":"message","id":"prompt","parentId":null,
         "message":{"role":"user","content":"launch"}});
     let call = json!({"type":"message","id":"launch","parentId":"prompt",
@@ -44,7 +45,7 @@ fn pi_children_use_header_ids_in_both_scans_and_require_unique_parents() {
         };
         fs::write(file, format!("{header}\n{prefix}{owned}\n")).unwrap();
     }
-    let ignored = project.join("time_parent/run/run-other");
+    let ignored = stem.join("run").join("run-other");
     fs::create_dir_all(&ignored).unwrap();
     fs::copy(&fresh, ignored.join("session.jsonl")).unwrap();
     fs::copy(&fork, fresh.with_file_name("extra_fork.jsonl")).unwrap();

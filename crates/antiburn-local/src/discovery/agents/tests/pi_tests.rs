@@ -240,10 +240,12 @@ async fn saved_workers_recover_after_arrival_and_recheck_replaced_headers() {
 async fn parallel_workers_use_their_own_run_and_exact_saved_path() {
     use serde_json::json;
     let home = TempDir::new().unwrap();
-    let parent = pi_sessions_dir(home.path()).join("--work--/time_parent.jsonl");
+    let parent = pi_sessions_dir(home.path())
+        .join("--work--")
+        .join("time_parent.jsonl");
     let root = parent.with_extension("");
-    let first = root.join("alpha/run-0/session.jsonl");
-    let second = root.join("beta/run-0/session.jsonl");
+    let first = root.join("alpha").join("run-0").join("session.jsonl");
+    let second = root.join("beta").join("run-0").join("session.jsonl");
     let header =
         |id: &str| json!({"type":"session","version":3,"id":id,"timestamp":"2026-01-01T00:00:00Z"});
     for (id, path) in [("one", &first), ("two", &second)] {
@@ -298,8 +300,13 @@ async fn parallel_workers_use_their_own_run_and_exact_saved_path() {
     write_rows(&parent, &waited);
     assert!(PiExplorer.list_subagents(&parent).await.is_empty());
 
-    rows[2]["message"]["details"]["results"][0]["sessionFile"] =
-        json!(home.path().join("elsewhere/alpha/run-0/session.jsonl"));
+    rows[2]["message"]["details"]["results"][0]["sessionFile"] = json!(
+        home.path()
+            .join("elsewhere")
+            .join("alpha")
+            .join("run-0")
+            .join("session.jsonl")
+    );
     rows[2]["message"]["details"]["results"][1]["runId"] = json!("alpha");
     write_rows(&parent, &rows);
     assert!(PiExplorer.list_subagents(&parent).await.is_empty());

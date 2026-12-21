@@ -106,18 +106,22 @@ impl Child {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let base = crate::windows::normalized_drive_path(&base).unwrap();
         let project = base.join("project");
         fs::create_dir(&project).unwrap();
         let cwd = project.to_str().unwrap();
         let root = base
-            .join(".cursor/projects")
+            .join(".cursor")
+            .join("projects")
             .join(project_key(cwd).unwrap())
             .join("agent-transcripts");
-        let file = root.join("parent/subagents/child.jsonl");
+        let file = root.join("parent").join("subagents").join("child.jsonl");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, TRANSCRIPT).unwrap();
         let chat = base
-            .join(".cursor/chats")
+            .join(".cursor")
+            .join("chats")
             .join(crate::contract::hex(&Md5::digest(cwd)))
             .join("child");
         fs::create_dir_all(&chat).unwrap();

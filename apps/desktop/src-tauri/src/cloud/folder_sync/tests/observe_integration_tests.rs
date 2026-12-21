@@ -101,7 +101,10 @@ async fn discovery_rechecks_an_opencode_receipt_when_only_the_parent_changes() {
         source_scope_id: SOURCE_SCOPE.into(),
     })
     .unwrap();
-    let queue = Queue::open(root.join("sync.sqlite")).await.unwrap();
+    let profile = crate::cloud::tests::desktop_profile(&temp);
+    let queue = super::super::open_queue(crate::store::database_path(&profile))
+        .await
+        .unwrap();
     let destination = workspace("personal");
     let owner = &destination.owner;
     let mut saved = SavedEditor::default();

@@ -180,7 +180,11 @@ fn seed_pi_child(sessions: &Path, project: &Path) {
     use serde_json::json;
 
     let parent = sessions.join(format!("2026-01-01T00-00-01-000Z_{PI_PARENT_ID}.jsonl"));
-    let child = parent.with_extension("").join("review/run-0/session.jsonl");
+    let child = parent
+        .with_extension("")
+        .join("review")
+        .join("run-0")
+        .join("session.jsonl");
     fs::create_dir_all(child.parent().unwrap()).unwrap();
     let header = json!({"type":"session","version":3,"id":PI_PARENT_ID,"cwd":project});
     let prompt = json!({"type":"message","id":"prompt","parentId":null,
