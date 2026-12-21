@@ -127,16 +127,15 @@ pub(super) async fn recover_family_activity(
 ) -> Result<Option<i64>, ()> {
     let epoch = previous.updated_at_epoch;
     let previous_cursor = &previous.activity_cursor;
-    let needs_recovery = |at: Option<i64>| match agent {
-        // A rewritten worker can contain a later event before an old tail.
-        AgentKind::Claude => epoch.is_none() || epoch >= at,
-        AgentKind::Pi | AgentKind::Codex => {
-            // Growth can include a rewrite. Verify a missing event even
-            // when the current worker still has its original file ID.
-            (epoch.is_none() || epoch > visible) && previous.subagent_count > 0
-        }
-        _ => false,
-    };
+    if agent != AgentKind::Claude
+        && (!matches!(agent, AgentKind::Pi | AgentKind::Codex)
+            || (previous.subagent_count == 0 && workers.is_empty()))
+    {
+        return Ok(None);
+    }
+    // A changed worker can contain a later event before an old tail, even
+    // when another worker still shows the previous maximum.
+    let needs_recovery = |at: Option<i64>| epoch.is_none() || epoch >= at;
     let parent = parent.filter(|(_, at)| needs_recovery(*at));
     if parent.is_none() && !workers.iter().any(|(_, at)| needs_recovery(*at)) {
         return Ok(None);

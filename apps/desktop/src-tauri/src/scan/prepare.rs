@@ -153,6 +153,7 @@ pub(super) async fn prepare_description_with_read(
     }
     let mut gate = GateCounts::default();
     let activity = if let Some(cutoff) = cutoff {
+        let mut window_uncertain = false;
         // Expired files can exit before the final reuse check. A recent
         // rewrite must still have a chance to enter the window.
         if description.read.is_none()
@@ -192,10 +193,6 @@ pub(super) async fn prepare_description_with_read(
             semantic_activity_for_log(&log, previous.as_ref(), children, description.read.as_ref())
                 .await
         };
-        let mut window_uncertain = activity_source == "unknown"
-            && activity_cursor.is_empty()
-            && matches!(log.source, SessionSource::File(_))
-            && description.read.is_some();
         if activity_source != "unknown" && updated_at_epoch.is_some_and(|at| at < cutoff) {
             match folder_evidence::codex_window_activity(policy.store, &description, unix_now())
                 .await

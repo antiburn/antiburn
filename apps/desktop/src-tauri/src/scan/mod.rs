@@ -3701,6 +3701,7 @@ async fn describe_one_with_activity(
         (None, None, None)
     };
     let metadata_started = Instant::now();
+    let same_file_preview = read.is_some() && matches!(log.source, SessionSource::File(_));
     let read = match read {
         Some(read) => Some(read),
         None => scan_read(&log).await,
@@ -3778,10 +3779,10 @@ async fn describe_one_with_activity(
         children = children.len()
     );
 
-    // Reuse an event date or an incomplete Codex window check. A file mtime
-    // fallback can miss events in the metadata preview.
+    // A window check with this same preview already spent its recovery budget.
+    // A check without the preview can miss events and needs the new read.
     let (updated_at_epoch, activity_source, activity_cursor) = match precomputed_activity
-        .filter(CandidateActivity::use_for_description)
+        .filter(|activity| same_file_preview || activity.use_for_description())
     {
         Some(activity) => (
             activity.updated_at_epoch,

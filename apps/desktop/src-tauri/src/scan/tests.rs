@@ -1839,6 +1839,21 @@ async fn legacy_codex_family_recovers_current_activity_between_preview_and_tail(
     drop(file);
     let other = home.path().join("other.jsonl");
     std::fs::write(&other, "{}\n").unwrap();
+    let mut previous = record("codex", "family", Some(epoch - 1));
+    previous.subagent_count = 2;
+    assert_eq!(
+        source_read::recover_family_activity(
+            None,
+            &[(&other, Some(epoch - 1)), (&child, None)],
+            AgentKind::Codex,
+            &previous,
+            None,
+            Some(epoch - 1),
+            "",
+        )
+        .await,
+        Ok(Some(epoch))
+    );
     for (parent, worker) in [(&other, &child), (&child, &other)] {
         let source = log(AgentKind::Codex, parent.clone(), 1);
         let read = scan_read(&source).await.unwrap();
