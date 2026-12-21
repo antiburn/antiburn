@@ -16,6 +16,17 @@ mod resume_tests;
 mod supervision_tests;
 
 #[tokio::test]
+async fn cursor_claim_rejects_a_composer_label_for_another_id() {
+    let mut row = record("selected");
+    row.key = SessionKey::new("native", "cursor", "selected");
+    row.source_kind = "inline".into();
+    row.source_label = "cursor-desktop:synthetic:other".into();
+    let pass = run_record_pass(&row, PassSignal::new(), 1, store()).await;
+    assert_eq!(pass.outcome, PassOutcome::SourceMissing);
+    assert!(pass.evidence.is_none());
+}
+
+#[tokio::test]
 async fn reserved_live_turns_alternate_source_families_without_projection_work() {
     let journal_turns = AtomicUsize::new(0);
     let file_turns = AtomicUsize::new(0);

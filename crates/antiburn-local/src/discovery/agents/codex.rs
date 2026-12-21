@@ -995,7 +995,8 @@ async fn indexed_titles_from_stores(
             };
             resolved.insert(
                 session_id.clone(),
-                text.clone().map(|text| ResolvedTitle::new(text, TitleSource::AiGenerated)),
+                text.clone()
+                    .map(|text| ResolvedTitle::new(text, TitleSource::AiGenerated)),
             );
             false
         });
@@ -1256,13 +1257,19 @@ mod tests {
             &initial,
             &index_titles(&first).unwrap()
         ));
-        assert_eq!(index_titles(&second).unwrap()["same"].as_deref(), Some("two"));
+        assert_eq!(
+            index_titles(&second).unwrap()["same"].as_deref(),
+            Some("two")
+        );
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(&first)
             .unwrap();
         file.write_all(row("new").as_bytes()).unwrap();
-        assert_eq!(index_titles(&first).unwrap()["same"].as_deref(), Some("new"));
+        assert_eq!(
+            index_titles(&first).unwrap()["same"].as_deref(),
+            Some("new")
+        );
         file.write_all(row("").as_bytes()).unwrap();
         assert_eq!(index_titles(&first).unwrap()["same"], None);
         drop(file);
@@ -1277,10 +1284,16 @@ mod tests {
             .unwrap();
         std::fs::remove_file(&first).unwrap();
         std::fs::rename(replacement, &first).unwrap();
-        assert_eq!(index_titles(&first).unwrap()["same"].as_deref(), Some("end"));
+        assert_eq!(
+            index_titles(&first).unwrap()["same"].as_deref(),
+            Some("end")
+        );
         std::fs::remove_file(&first).unwrap();
         assert!(index_titles(&first).is_none());
-        assert_eq!(index_titles(&second).unwrap()["same"].as_deref(), Some("two"));
+        assert_eq!(
+            index_titles(&second).unwrap()["same"].as_deref(),
+            Some("two")
+        );
     }
 
     #[test]

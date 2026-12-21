@@ -127,6 +127,7 @@ mod folder_evidence;
 pub mod live_poll;
 mod opencode_schedule;
 use opencode_schedule::{OpenCodeCoverage, OpenCodeResult, OpenCodeSchedule};
+pub(crate) use owner::project_access_snapshot;
 mod progress;
 #[cfg(test)]
 use progress::{apply_admitted_agent_counts, per_agent_totals};
