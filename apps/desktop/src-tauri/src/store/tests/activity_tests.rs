@@ -47,12 +47,15 @@ fn projection_reuses_records_and_prepared_details_after_one_bad_row() {
             Authorization::Allow
         }));
 
-    let entries = store
-        .load(&[bad.key.clone(), good.key.clone()], 1000)
-        .unwrap();
+    // A view can authorize the same column more than once per query.
+    let keys = [bad.key.clone(), good.key.clone()];
+    store.activity_records_for_session_keys(&keys).unwrap();
+    let one_query = prepares[0].swap(0, Ordering::Relaxed);
+    assert!(one_query > 0);
+    let entries = store.load(&keys, 1000).unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[&good.key].session_id, good.key.session_id);
-    assert_eq!(prepares[0].load(Ordering::Relaxed), 1);
+    assert_eq!(prepares[0].load(Ordering::Relaxed), one_query);
     assert_eq!(prepares[1].load(Ordering::Relaxed), 1);
     assert!(store.load(&[bad.key], 1000).is_err());
 }
