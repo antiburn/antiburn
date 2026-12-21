@@ -78,7 +78,10 @@ Both use their own `native_session_id` and leave `native_agent_id` null.
 For nested Claude sessions, `claude-subagents-tool-use-v1` requires a unique
 launch in the parent agent's transcript. The scoped parent key ends in
 `<root>/subagents/agent-<parent>`. Capture keeps the native companion with
-`toolUseId`. Ambiguous launches leave the relationship unknown. Cursor IDE
+`toolUseId`. When two sibling companions claim the same launch, both
+relationships are unknown. Desktop includes a hash of the valid call ID in
+local receipt selection. Correcting only the companion can therefore trigger
+a new capture, even if the parent stays the same. Cursor IDE
 composer records lack verified parent evidence, so capture does not emit
 `cursor-ide-subagent-v1`.
 

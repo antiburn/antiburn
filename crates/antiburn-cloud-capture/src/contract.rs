@@ -312,7 +312,100 @@ pub struct CaptureMetadata {
     pub sections: MetadataSections,
 }
 
+/// The scoped edge and its stable lookup digest. Pi also binds the launch,
+/// result, run, inherited prefix and saved file to the selected edge. Claude
+/// binds a valid launch ID even when its owner is unknown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelationshipProof {
+    edge: Relationship,
+    digest: Option<String>,
+}
+
+impl RelationshipProof {
+    /// Use the same companion fields as `child_relationship`. A valid call ID
+    /// distinguishes two unresolved launches without asserting a parent.
+    pub(crate) fn from_claude(edge: &Relationship, companion: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Launch {
+            #[serde(default)]
+            is_fork: bool,
+            parent_agent_id: Option<String>,
+            tool_use_id: Option<String>,
+        }
+
+        if !matches!(edge, Relationship::Fork { .. })
+            && let Some(launch) = std::str::from_utf8(companion)
+                .ok()
+                .and_then(crate::header_file::parse_object::<Launch>)
+            && !launch.is_fork
+            && launch.parent_agent_id.as_deref().is_none_or(safe_id)
+            && let Some(id) = launch.tool_use_id
+            && safe_id(&id)
+        {
+            let bytes = encode_bounded(
+                &("claude-tool-use-v1", edge, digest(id.as_bytes())),
+                METADATA_BYTES,
+            )?;
+            return Ok(Self {
+                edge: edge.clone(),
+                digest: Some(digest(&bytes)),
+            });
+        }
+        Self::from_parts(edge, &MetadataSections::new())
+    }
+
+    pub(crate) fn from_parts(edge: &Relationship, sections: &MetadataSections) -> Result<Self> {
+        let bytes = match edge {
+            Relationship::Unknown => None,
+            Relationship::Child { proof, .. } if proof == "pi-subagents-v1" => {
+                let section = sections
+                    .get("pi.subagent")
+                    .filter(|section| section.schema == *proof)
+                    .ok_or(Error::InvalidMetadata)?;
+                let mut data = section.data.clone();
+                let fields = data.as_object().ok_or(Error::InvalidMetadata)?;
+                if ![
+                    "launch_entry_id",
+                    "result_entry_id",
+                    "run_id",
+                    "inherited_entries",
+                    "session_file_sha256",
+                ]
+                .iter()
+                .all(|name| fields.contains_key(*name))
+                {
+                    return Err(Error::InvalidMetadata);
+                }
+                data.sort_all_objects();
+                Some(encode_bounded(&(edge, data), METADATA_BYTES)?)
+            }
+            _ => Some(encode_bounded(edge, METADATA_BYTES)?),
+        };
+        Ok(Self {
+            edge: edge.clone(),
+            digest: bytes.as_deref().map(digest),
+        })
+    }
+
+    /// Return the provider's direct edge. This grants no source access.
+    pub fn relationship(&self) -> &Relationship {
+        &self.edge
+    }
+
+    /// Keep the original activity key when neither an edge nor a call ID is known.
+    pub fn digest(&self) -> Option<&str> {
+        self.digest.as_deref()
+    }
+}
+
 impl CaptureMetadata {
+    /// Return the facts available in metadata alone. Claude launch IDs live
+    /// in the companion. Use `Candidate::activity_with_proof` for selection.
+    pub fn relationship_proof(&self) -> Result<RelationshipProof> {
+        RelationshipProof::from_parts(&self.relationship, &self.sections)
+    }
+
     /// Hash sorted-key metadata after removing only `ObservedAt` envelope times.
     ///
     /// Evidence, unknown fields, and data fields named `unix_millis` remain in the

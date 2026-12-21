@@ -268,7 +268,7 @@ impl Page<'_> {
         let candidate = pending.candidate.clone();
         let limits = self.limits.clone();
         let owner = self.account.owner.clone();
-        let authority = DesktopAuthority(self.app.clone());
+        let authority = DesktopAuthority::new(self.app.clone());
         self.app
             .state::<Controller>()
             .sync_work
@@ -324,7 +324,7 @@ impl Page<'_> {
                                 .ok()?
                         }
                     };
-                    if !delivery.matches_relationship(measurement.relationship()) {
+                    if !delivery.matches_relationship(&measurement.relationship_proof().ok()?) {
                         return None;
                     }
                     let fingerprint = measurement.fingerprint(metadata.sections).ok()?;

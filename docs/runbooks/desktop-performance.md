@@ -131,3 +131,26 @@ cargo nextest run --offline -p antiburn-cloud-capture --features cloud \
 Compare the worker counts from discovery and capture. A passing file replay
 can still report partial evidence. Record missing usage and unknown records
 separately. Local capture does not verify upload, publication or server links.
+
+## Replay synthetic families against a loopback API
+
+Build the helper from the repository root. The build prints the absolute
+`ANTIBURN_FAMILY_REPLAY_BIN` path. Rebuild after changing Desktop or its fixtures.
+
+```bash
+scripts/build-desktop-family-replay.sh
+cargo nextest run --locked --offline -p antiburn --lib --features cloud \
+  --run-ignored only family_launcher_protocol
+```
+
+The launcher takes no arguments. Write one JSON object to stdin and close it.
+Supply `api_url` (`http://127.0.0.1:PORT`), `access_token`, `user_id`, and
+`workspace_id` for a disposable test account. Never supply a personal token.
+The helper uses an isolated home, synthetic files, Desktop folder approval,
+and the upload queue. It replaces the sign-in step with the supplied token.
+
+On success, stdout contains a `sessions` array with `provider`, `native_id`,
+`parent_native_id`, `source_id`, `capture_id`, and `marker` for each accepted
+capture. Claude children use agent IDs. Cursor CLI has a verified synthetic
+child. Cursor IDE has no verified parent mapping and is omitted. Check
+publication and parent links separately on the service.

@@ -257,6 +257,118 @@ fn lookup_receipt(read: &SourceObservation, workspace: Workspace) -> LookupAccep
     }
 }
 
+#[tokio::test]
+async fn corrected_claude_launch_on_the_same_root_requires_a_new_receipt() {
+    check_claude_receipt_after_correction(false).await;
+}
+
+#[tokio::test]
+async fn two_ambiguous_claude_launches_cannot_share_a_receipt() {
+    check_claude_receipt_after_correction(true).await;
+}
+
+async fn check_claude_receipt_after_correction(ambiguous: bool) {
+    use antiburn_cloud_capture::{Limits, Relationship, reopen_claude};
+    use std::fs;
+
+    let fixture = Fixture::new().await;
+    let policy = fixture
+        .save(0, [("one".into(), "personal".into(), None)])
+        .await;
+    let store = fixture.temp.path().canonicalize().unwrap();
+    let children = store.join("session/subagents");
+    fs::create_dir_all(&children).unwrap();
+    let launches = concat!(
+        r#"{"sessionId":"session","type":"assistant","message":{"content":["#,
+        r#"{"type":"tool_use","name":"Agent","id":"first"},"#,
+        r#"{"type":"tool_use","name":"Agent","id":"second"}]}}"#,
+        "\n"
+    );
+    fs::write(
+        store.join("session.jsonl"),
+        launches.repeat(if ambiguous { 2 } else { 1 }),
+    )
+    .unwrap();
+    fs::write(children.join("agent-child.jsonl"), concat!(
+        r#"{"sessionId":"session","agentId":"child","type":"user","uuid":"own","timestamp":"2026-01-01T00:00:10Z","message":{"content":"work"}}"#, "\n"
+    )).unwrap();
+    let limits = Limits::default();
+    let select = |companion: &str| {
+        fs::write(children.join("agent-child.meta.json"), companion).unwrap();
+        let mut candidate = reopen_claude(&store, "session", Some("child"), &limits)
+            .unwrap()
+            .in_source_scope(ROOT)
+            .unwrap();
+        let (activity, proof) = candidate.activity_with_proof(&limits).unwrap();
+        (activity, proof, candidate.capture_version(&limits).unwrap())
+    };
+    let (activity, original, version) = select(r#"{"toolUseId":"first"}"#);
+    if ambiguous {
+        assert_eq!(original.relationship(), &Relationship::Unknown);
+        assert!(original.digest().is_some());
+    } else {
+        assert!(
+            matches!(original.relationship(), Relationship::Child { parent_source_id, .. }
+            if parent_source_id == &format!("{ROOT}/session"))
+        );
+    }
+    let mut read = fixture
+        .observation(
+            &format!("{ROOT}/session/subagents/agent-child"),
+            vec![RouteEvidence::OwnedCwd(folder("one"))],
+            true,
+        )
+        .await;
+    read.locator.format = CaptureSourceKind::ClaudeJsonl;
+    read.locator.location = store.clone();
+    read.locator.native_session_id = "session".into();
+    read.locator.native_agent_id = Some("child".into());
+    read.source_version = version;
+    let queue = &fixture.queue;
+    read.evidence.activity = queue
+        .record_observed_activity(
+            &read.fence,
+            read.evidence.activity.take(),
+            read.evidence.read_at_ms,
+        )
+        .await
+        .unwrap();
+    read.bind_relationship(&original).unwrap();
+    let routes = queue.lookup_needed(&policy, &read).await.unwrap();
+    let receipt = lookup_receipt(&read, routes[0].clone());
+    let old_digest = receipt.activity_sha256.clone();
+    queue
+        .restore_acceptances(policy.revision, vec![receipt])
+        .await
+        .unwrap();
+    assert!(queue.verify_lookup(&policy, &mut read).await.unwrap());
+
+    let (_, equivalent, _) = select(r#"{"extra":{"toolUseId":"second"},"toolUseId":"fi\u0072st"}"#);
+    assert_eq!(equivalent, original);
+    let (current, corrected, version) = select(r#"{"toolUseId":"second"}"#);
+    assert_eq!(current, activity);
+    assert_eq!(corrected.relationship(), original.relationship());
+    read.source_version = version;
+    read.bind_relationship(&corrected).unwrap();
+    assert_ne!(read.lookup_digest().unwrap(), old_digest);
+    assert!(!queue.verify_lookup(&policy, &mut read).await.unwrap());
+    assert_eq!(queue.lookup_needed(&policy, &read).await.unwrap(), routes);
+    let delivery = queue
+        .lookup_delivery(&policy, &read, &routes[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(delivery.matches_relationship(&corrected));
+    assert!(!delivery.matches_relationship(&original));
+    assert_eq!(
+        fixture
+            .submit(policy.revision, vec![read])
+            .await
+            .new_deliveries,
+        1
+    );
+}
+
 /// Model reapproval with an empty queue and exact Cloud matches. The provider
 /// page size stays at eight so a restart never skips an uncommitted page.
 #[tokio::test]

@@ -113,6 +113,17 @@ impl Candidate {
         &self,
         limits: &Limits,
     ) -> Result<(crate::activity::ActivityEvidence, Relationship)> {
+        let (activity, proof) = self.activity_with_proof(limits)?;
+        Ok((activity, proof.relationship().clone()))
+    }
+
+    /// Read the activity and all stable relationship facts for queue selection.
+    /// Apply the same local access checks as for `activity_with_relationship`.
+    #[cfg(any(unix, windows))]
+    pub fn activity_with_proof(
+        &self,
+        limits: &Limits,
+    ) -> Result<(crate::activity::ActivityEvidence, crate::RelationshipProof)> {
         use crate::activity::files;
         use std::io::Read;
         limits.validate()?;
@@ -143,7 +154,7 @@ impl Candidate {
                     }
                     companion_pin = Some((name, pin));
                 }
-                let metadata = crate::spool::claude_metadata(
+                let (_, proof) = crate::spool::claude_metadata(
                     self,
                     source,
                     forks,
@@ -159,35 +170,57 @@ impl Candidate {
                 {
                     return Err(Error::SourceChanged);
                 }
-                Ok((activity, metadata.relationship))
+                Ok((activity, proof))
             }
             CandidateSource::Codex(source, policy) => {
                 let mut edge = Relationship::Unknown;
                 let activity = files::codex(source, *policy, limits, deadline, |header| {
                     edge = header.metadata(self, Default::default()).relationship;
                 })?;
-                Ok((activity, edge))
+                Ok((
+                    activity,
+                    crate::RelationshipProof::from_parts(&edge, &Default::default())?,
+                ))
             }
             CandidateSource::OpenCode(source) => {
-                source.activity_snapshot(limits, deadline, Some(self))
+                let (activity, edge) = source.activity_snapshot(limits, deadline, Some(self))?;
+                Ok((
+                    activity,
+                    crate::RelationshipProof::from_parts(&edge, &Default::default())?,
+                ))
             }
             CandidateSource::Pi(source) => {
                 let activity = self.activity_evidence(limits)?;
                 if source.pi_child.is_none() {
-                    return Ok((activity, Relationship::Unknown));
+                    return Ok((
+                        activity,
+                        crate::RelationshipProof::from_parts(
+                            &Relationship::Unknown,
+                            &Default::default(),
+                        )?,
+                    ));
                 }
                 let mut metadata =
                     crate::pi::metadata(source, &source.pin(limits)?.1, Default::default())?;
                 crate::spool::scope_file_parent(self, &mut metadata);
-                Ok((activity, metadata.relationship))
+                Ok((activity, metadata.relationship_proof()?))
             }
             CandidateSource::Cursor(source) => {
                 let activity = source.activity_evidence(limits, deadline)?;
                 let mut metadata = source.metadata(Default::default());
                 crate::spool::scope_file_parent(self, &mut metadata);
-                Ok((activity, metadata.relationship))
+                Ok((activity, metadata.relationship_proof()?))
             }
         }
+    }
+
+    /// Only Unix and Windows support verified activity reads.
+    #[cfg(not(any(unix, windows)))]
+    pub fn activity_with_proof(
+        &self,
+        _: &Limits,
+    ) -> Result<(crate::activity::ActivityEvidence, crate::RelationshipProof)> {
+        Err(Error::UnsupportedPlatform)
     }
 
     /// Only Unix and Windows support verified activity reads.

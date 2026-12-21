@@ -385,6 +385,15 @@ fn nested_pi_locators_reopen_the_exact_child_after_restart() {
     drop(scan);
     assert!(page.complete && !page.partial);
     assert_eq!(page.sources.len(), 3);
+    let blocked = settled_page(&mut scanner(kind, &root), None, &limits, &|locator, _| {
+        locator.location == parent
+    });
+    assert!(blocked.sources.is_empty());
+    let blocked = settled_page(&mut scanner(kind, &root), None, &limits, &|locator, _| {
+        locator.location == child
+    });
+    assert_eq!(blocked.sources.len(), 1);
+    assert_eq!(blocked.sources[0].locator.location, parent);
     let source = page
         .sources
         .into_iter()
@@ -417,6 +426,40 @@ fn nested_pi_locators_reopen_the_exact_child_after_restart() {
     assert!(provider.reopen(&wrong, &limits).is_err());
     fs::remove_file(child).unwrap();
     assert!(provider.reopen(&locator, &limits).is_err());
+}
+
+#[test]
+fn claude_checks_the_companion_and_launch_files_before_observation() {
+    let store = TestStore::new();
+    let kind = CaptureSourceKind::ClaudeJsonl;
+    let root = store.source(kind);
+    let children = root.join("synthetic-main-session/subagents");
+    let sibling = children.join("agent-other.jsonl");
+    fs::write(&sibling, "unreadable transcript").unwrap();
+    for denied in [
+        sibling,
+        children.join("agent-synthetic-worker.meta.json"),
+        root.join("synthetic-main-session.jsonl"),
+    ] {
+        let page = settled_page(
+            &mut scanner(kind, &root),
+            None,
+            &Limits::default(),
+            &|locator, _| locator.location == denied,
+        );
+        assert!(page.sources.iter().all(|source| source.locator.native_agent_id.as_deref() != Some("synthetic-worker")));
+        let candidate = antiburn_cloud_capture::reopen_claude(
+            &root,
+            "synthetic-main-session",
+            Some("synthetic-worker"),
+            &Limits::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            candidate.check_claude_access(&|path| path != denied),
+            Err(Error::SourceExcluded)
+        ));
+    }
 }
 
 #[test]
@@ -476,6 +519,34 @@ fn cursor_child_keeps_its_exact_file_across_restart_and_exclusions() {
     });
     assert_eq!(page.sources.len(), 1);
     assert_eq!(page.sources[0].locator.location, root);
+    fs::write(chat.join("store.db"), "invalid database").unwrap();
+    for name in [
+        "meta.json",
+        "store.db",
+        "store.db-wal",
+        "store.db-shm",
+        "store.db-journal",
+    ] {
+        let denied = chat.join(name);
+        let page = settled_page(&mut scanner(kind, &root), None, &limits, &|locator, _| {
+            locator.location == denied
+        });
+        assert!(
+            !page.partial,
+            "must skip the invalid database before opening it"
+        );
+        assert_eq!(page.sources.len(), 1);
+        assert_eq!(page.sources[0].locator.location, root);
+        assert!(matches!(
+            locator.check_cursor_cli_access(&limits, &store.project, false, &|path| path != denied),
+            Err(Error::SourceExcluded)
+        ));
+        assert!(matches!(
+            reopened.check_cursor_cli_access(&|path| path != denied),
+            Err(Error::SourceExcluded)
+        ));
+    }
+    fs::remove_file(chat.join("store.db")).unwrap();
     fs::remove_file(root.join("synthetic-cli-session/synthetic-cli-session.jsonl")).unwrap();
     assert_eq!(provider.reopen(&locator, &limits).unwrap().source_id(), id);
     let mut metadata = metadata;

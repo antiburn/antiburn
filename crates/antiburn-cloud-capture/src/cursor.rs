@@ -266,48 +266,5 @@ pub fn discover_cursor_cli_page(
     after: Option<&str>,
     limits: &Limits,
 ) -> Result<CursorCliDiscoveryPage> {
-    limits.validate()?;
-    if after.is_some_and(|id| !safe_id(id)) {
-        return Err(Error::InvalidIdentity);
-    }
-    let root = cli::CliRoot::open(root)?;
-    let deadline = Instant::now() + SOURCE_TIME;
-    let index = root.index(limits, deadline, None)?;
-    let mut names = index.ids();
-    names.retain(|name| after.is_none_or(|after| name.as_str() > after));
-    let page_size = limits.discovery_sessions.min(MAX_CLI_PAGE);
-    let next_cursor = if names.len() > page_size {
-        names.truncate(page_size);
-        names.last().cloned()
-    } else {
-        None
-    };
-    let mut candidates = Vec::new();
-    let mut partial = false;
-    let visited = names.len();
-    for id in names {
-        crate::opencode::check_deadline(deadline)?;
-        let parent = match index.parent(&id) {
-            Ok(parent) => parent,
-            Err(_) => {
-                partial = true;
-                continue;
-            }
-        };
-        match root.reopen(&id, parent, limits, deadline) {
-            Ok(Some(source)) => {
-                candidates.push(CursorSource(CursorProvider::Cli(source)).candidate());
-            }
-            Ok(None) => {}
-            Err(Error::Io(std::io::ErrorKind::NotFound)) if parent.is_none() => {}
-            Err(Error::Limit) => return Err(Error::Limit),
-            Err(_) => partial = true,
-        }
-    }
-    Ok(CursorCliDiscoveryPage {
-        candidates,
-        next_cursor,
-        visited,
-        partial,
-    })
+    CursorCliDiscoveryPage::discover_with_access(root, after, limits, &|_| true)
 }

@@ -5,7 +5,7 @@ use super::{
     valid_fingerprint,
 };
 use crate::policy::{PolicyError, PolicySnapshot, PolicyStore, Routing, Workspace, resolve};
-use antiburn_cloud_capture::{Relationship, SourceLocator};
+use antiburn_cloud_capture::{Relationship, RelationshipProof, SourceLocator};
 use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fmt::Write};
@@ -63,18 +63,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-fn relationship_digest(relationship: &Relationship) -> Result<Option<String>> {
-    if *relationship == Relationship::Unknown {
-        return Ok(None);
-    }
-    Ok(Some(sha256_hex(&serde_json::to_vec(relationship)?)))
-}
-
 impl SourceObservation {
-    /// Bind the provider's verified, scoped edge before checking receipts.
-    /// A missing edge leaves legacy selections and lookup keys unchanged.
-    pub fn bind_relationship(&mut self, relationship: &Relationship) -> Result<()> {
-        match relationship {
+    /// Bind the full provider proof before checking receipts. Two Claude
+    /// launches can share a parent while identifying different calls.
+    /// An unresolved launch can still have a valid call ID.
+    pub fn bind_relationship(&mut self, selected: &RelationshipProof) -> Result<()> {
+        match selected.relationship() {
             Relationship::Unknown => {}
             Relationship::Child {
                 parent_source_id,
@@ -95,7 +89,7 @@ impl SourceObservation {
                 }
             }
         }
-        self.fence.relationship_digest = relationship_digest(relationship)?;
+        self.fence.relationship_digest = selected.digest().map(str::to_owned);
         self.verified_no_work = false;
         Ok(())
     }
@@ -148,14 +142,14 @@ impl SourceObservation {
 
 impl Delivery {
     /// Compare a new read with the edge selected before lookup or export.
-    pub fn matches_relationship(&self, relationship: &Relationship) -> bool {
+    pub fn matches_relationship(&self, proof: &RelationshipProof) -> bool {
         let selected = self
             .activity_and_title()
             .0
             .rsplit_once(":relationship-v1:")
             .map(|(_, digest)| digest)
             .filter(|digest| valid_fingerprint(digest));
-        relationship_digest(relationship).is_ok_and(|current| current.as_deref() == selected)
+        proof.digest() == selected
     }
 
     /// Bind a reservation to the same provider activity as discovery.

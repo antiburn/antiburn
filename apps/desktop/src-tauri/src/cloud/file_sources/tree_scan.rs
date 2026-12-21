@@ -86,6 +86,28 @@ fn has_journal(stem: &Path) -> bool {
     source_metadata(&journal_path(stem)).is_ok_and(|metadata| metadata.is_file())
 }
 
+/// Check the layout before a child header can supply its ID. No path from
+/// the transcript participates in this decision.
+fn pi_chain_allowed(root: &Path, path: &Path, allowed: &dyn Fn(&Path) -> bool) -> bool {
+    if !allowed(path) {
+        return false;
+    }
+    let mut file = path.to_owned();
+    while let Ok(relative) = file.strip_prefix(root) {
+        if relative.components().count() <= 2 {
+            return true;
+        }
+        let Some(stem) = file.ancestors().nth(3) else {
+            return false;
+        };
+        file = journal_path(stem);
+        if !file.starts_with(root) || !allowed(&file) {
+            return false;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 #[path = "tests/tree_scan_integration_tests.rs"]
 mod tests;
@@ -182,6 +204,20 @@ impl TreeScan {
         deadline: Option<Instant>,
         current: &dyn Fn() -> bool,
     ) -> Result<ScanTurn, Error> {
+        self.turn_with_access(budget, limits, deadline, current, &|path| {
+            antiburn_local::discovery::source_path_access(path).is_allowed()
+        })
+    }
+
+    /// Check access again when a later turn resumes a pending header.
+    pub(in crate::cloud) fn turn_with_access(
+        &mut self,
+        budget: usize,
+        limits: &Limits,
+        deadline: Option<Instant>,
+        current: &dyn Fn() -> bool,
+        allowed: &dyn Fn(&Path) -> bool,
+    ) -> Result<ScanTurn, Error> {
         // A SQLite error can leave a name unrecorded. Discard the inventory on
         // error so a later turn cannot settle IDs from an incomplete listing.
         let mut inventory = self.inventory.take().ok_or(Error::InvalidSource)?;
@@ -195,6 +231,10 @@ impl TreeScan {
             if let Some(header) = self.next_header.take() {
                 match header {
                     PendingHeader::PiChild(path) => {
+                        if !pi_chain_allowed(&self.root, &path, allowed) {
+                            self.partial = true;
+                            continue;
+                        }
                         if let Some(child_id) = PiExplorer.subagent_id(&path) {
                             self.record_id(&inventory, &child_id, &path)?;
                         } else {
@@ -202,6 +242,9 @@ impl TreeScan {
                         }
                     }
                     PendingHeader::Session(id, path) => {
+                        if !allowed(&path) {
+                            continue;
+                        }
                         match open_listed(self.kind, &self.root, Some(&path), &id, limits) {
                             Ok(_) | Err(Error::SourceExcluded) => (),
                             Err(_) => self.partial = true,
@@ -211,6 +254,10 @@ impl TreeScan {
                 continue;
             }
             if let Some((path, layout)) = self.next_directory.take() {
+                if !allowed(&path) {
+                    self.partial = true;
+                    continue;
+                }
                 match SourceDirectoryEntries::open(&path)
                     .and_then(|entries| Ok((entries.generation()?, entries)))
                 {
@@ -317,7 +364,7 @@ impl TreeScan {
                 self.next_header = Some(PendingHeader::PiChild(path));
                 return Ok(());
             }
-            Layout::PiFork if PiExplorer.recover_session_id_from_path(&path).is_some() => {
+            Layout::PiFork if antiburn_local::discovery::agents::pi::is_worker_path(&path) => {
                 self.next_header = Some(PendingHeader::PiChild(path));
                 return Ok(());
             }
@@ -358,7 +405,11 @@ impl TreeScan {
         path: &Path,
         id: &str,
         limits: &Limits,
+        allowed: &dyn Fn(&Path) -> bool,
     ) -> Result<Candidate, Error> {
+        if !allowed(path) {
+            return Err(Error::SourceExcluded);
+        }
         if self.kind != SourceKind::PiJsonl
             || path
                 .strip_prefix(&self.root)
@@ -380,7 +431,7 @@ impl TreeScan {
             })
             .map_err(inventory_error)?
             .ok_or(Error::EligibilityUnverified)?;
-        let candidate = self.open_session(inventory, &parent, &parent_id, limits)?;
+        let candidate = self.open_session(inventory, &parent, &parent_id, limits, allowed)?;
         Candidate::reopen_pi_child(path, id, &candidate, limits)
     }
 
@@ -402,6 +453,19 @@ impl TreeScan {
         after: Option<&str>,
         size: usize,
         limits: &Limits,
+    ) -> Result<Page, Error> {
+        self.page_with_access(after, size, limits, &|path| {
+            antiburn_local::discovery::source_path_access(path).is_allowed()
+        })
+    }
+
+    /// Apply the current path policy to each file in the settled parent chain.
+    pub(in crate::cloud) fn page_with_access(
+        &self,
+        after: Option<&str>,
+        size: usize,
+        limits: &Limits,
+        allowed: &dyn Fn(&Path) -> bool,
     ) -> Result<Page, Error> {
         let inventory = self.check_inventory()?;
         if size == 0 {
@@ -435,7 +499,7 @@ impl TreeScan {
             page.visited += 1;
             if let Some(path) = row.get(1).map_err(inventory_error)? {
                 let path = decode_path(path)?;
-                match self.open_session(inventory, &path, &id, limits) {
+                match self.open_session(inventory, &path, &id, limits, allowed) {
                     Ok(candidate) => page.candidates.push(candidate),
                     Err(Error::SourceExcluded) => (),
                     Err(_) => page.partial = true,

@@ -2,6 +2,161 @@ use super::*;
 use antiburn_cloud_sync::policy::route_paths_equal;
 
 #[test]
+fn content_needs_source_access_but_receipt_and_cancellation_do_not() {
+    use Operation::*;
+    for operation in [
+        Capabilities,
+        Reserve,
+        Manifest,
+        PartGrant,
+        Put,
+        Finalize,
+        Renew,
+    ] {
+        assert!(requires_source_access(operation), "{operation:?}");
+    }
+    for operation in [Status, ReconcileReserve, ReconcileStatus, Cancel] {
+        assert!(!requires_source_access(operation), "{operation:?}");
+    }
+}
+
+fn saved_locator(format: CaptureSourceKind, location: &Path) -> SourceLocator {
+    SourceLocator {
+        format,
+        location: location.into(),
+        native_session_id: "session".into(),
+        native_agent_id: None,
+        pi_parent_ids: Vec::new(),
+        source_scope_id: "synthetic-scope".into(),
+    }
+}
+
+#[test]
+fn frozen_opencode_rechecks_sqlite_sidecars() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::cloud::file_sources::provider_test_path(temp.path());
+    let locator = saved_locator(
+        CaptureSourceKind::OpenCodeSqliteV2,
+        &root.join("session.db"),
+    );
+    assert!(source_files_allowed(
+        &locator,
+        None,
+        false,
+        &Default::default()
+    ));
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let path = root.join(format!("session.db{suffix}"));
+        let ignored = [path.to_str().unwrap().to_owned()].into();
+        assert!(!source_files_allowed(&locator, None, false, &ignored));
+    }
+}
+
+#[test]
+fn frozen_claude_rechecks_exact_files_under_the_saved_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = crate::cloud::file_sources::provider_test_path(temp.path());
+    let children = project.join("session/subagents");
+    std::fs::create_dir_all(&children).unwrap();
+    let root = project.join("session.jsonl");
+    let child = children.join("agent-worker.jsonl");
+    let companion = child.with_extension("meta.json");
+    let sibling = children.join("agent-launcher.jsonl");
+    for file in [&root, &child, &companion, &sibling] {
+        std::fs::write(file, "{}\n").unwrap();
+    }
+    let mut locator = saved_locator(CaptureSourceKind::ClaudeJsonl, &project);
+    let allowed = |locator: &SourceLocator, path: &Path| {
+        let ignored = [path.to_str().unwrap().to_owned()].into();
+        source_files_allowed(locator, None, false, &ignored)
+    };
+    assert!(allowed(&locator, &child));
+    assert!(!allowed(&locator, &root));
+    locator.native_agent_id = Some("worker".into());
+    assert!(allowed(&locator, &project.join("unrelated")));
+    for denied in [&root, &children, &child, &companion, &sibling] {
+        assert!(!allowed(&locator, denied), "{denied:?}");
+    }
+}
+
+#[test]
+fn frozen_cursor_cli_rechecks_the_original_chat_and_selected_title() {
+    use md5::{Digest, Md5};
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = crate::cloud::file_sources::provider_test_path(temp.path());
+    let cursor = cwd.join(".cursor");
+    let transcripts = cursor.join("projects/project/agent-transcripts");
+    let workspace: String = Md5::digest(cwd.to_str().unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let chat = cursor.join("chats").join(workspace).join("session");
+    std::fs::create_dir_all(&chat).unwrap();
+    std::fs::create_dir_all(&transcripts).unwrap();
+    std::fs::write(chat.join("meta.json"), "{}").unwrap();
+    let root = saved_locator(CaptureSourceKind::CursorCliAgentJsonl, &transcripts);
+    let child = saved_locator(
+        root.format,
+        &transcripts.join("parent/subagents/session.jsonl"),
+    );
+    let allowed = |locator: &SourceLocator, title, denied: &Path| {
+        let ignored = [denied.to_str().unwrap().to_owned()].into();
+        source_files_allowed(locator, Some(std::slice::from_ref(&cwd)), title, &ignored)
+    };
+    assert!(allowed(&root, false, &chat.join("store.db")));
+    assert!(allowed(&child, false, &chat.join("unrelated")));
+    assert!(!allowed(
+        &root,
+        false,
+        &transcripts.join("session/session.jsonl")
+    ));
+    assert!(!allowed(&child, false, &child.location));
+    for file in [
+        "meta.json",
+        "store.db",
+        "store.db-wal",
+        "store.db-shm",
+        "store.db-journal",
+    ] {
+        assert!(!allowed(&root, true, &chat.join(file)));
+        assert!(!allowed(&child, false, &chat.join(file)));
+    }
+    assert!(!source_files_allowed(
+        &root,
+        None,
+        false,
+        &Default::default()
+    ));
+    std::fs::rename(chat.parent().unwrap(), cursor.join("chats/other-workspace")).unwrap();
+    assert!(!allowed(&root, false, &cwd.join("unrelated")));
+}
+
+#[test]
+fn frozen_cursor_ide_rechecks_workspace_and_global_database_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let user = crate::cloud::file_sources::provider_test_path(temp.path()).join("User");
+    let workspace = user.join("workspaceStorage/workspace");
+    let locator = saved_locator(CaptureSourceKind::CursorIdeComposer, &workspace);
+    assert!(source_files_allowed(
+        &locator,
+        None,
+        false,
+        &Default::default()
+    ));
+    for denied in [
+        workspace.join("workspace.json"),
+        workspace.join("state.vscdb"),
+        workspace.join("state.vscdb-wal"),
+        user.join("globalStorage/state.vscdb"),
+        user.join("globalStorage/state.vscdb-shm"),
+        user.join("globalStorage/state.vscdb-journal"),
+    ] {
+        let ignored = [denied.to_str().unwrap().to_owned()].into();
+        assert!(!source_files_allowed(&locator, None, false, &ignored));
+    }
+}
+
+#[test]
 fn changed_origin_requires_an_independent_current_cwd_grant() {
     use antiburn_cloud_sync::policy::RepositoryId;
 

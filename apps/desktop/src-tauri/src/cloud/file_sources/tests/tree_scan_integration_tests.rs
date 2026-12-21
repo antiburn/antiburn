@@ -73,6 +73,26 @@ fn pi_children_use_header_ids_in_both_scans_and_require_unique_parents() {
         assert_eq!(page.candidates[1].source_path(), fresh);
         assert_eq!(page.candidates[2].source_path(), fork);
     }
+    // A policy change after inventory must block recursive opens as well.
+    let page = scan
+        .page_with_access(None, 3, &limits, &|path| path != parent)
+        .unwrap();
+    assert!(page.candidates.is_empty());
+    assert_eq!(page.visited, 3);
+    let mut denied = TreeScan::new(kind, &root).unwrap();
+    while !denied
+        .turn_with_access(1, &limits, None, &|| true, &|path| path != fresh)
+        .unwrap()
+        .complete
+    {}
+    let page = denied.unique_page(None, 3, &limits).unwrap();
+    assert!(page.partial);
+    assert_eq!(page.visited, 2);
+    assert!(
+        page.candidates
+            .iter()
+            .all(|item| item.source_path() != fresh)
+    );
     let tiny = Limits {
         discovery_entries: 2,
         ..limits.clone()

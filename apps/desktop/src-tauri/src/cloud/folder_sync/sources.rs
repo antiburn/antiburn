@@ -357,7 +357,8 @@ impl ProviderScan {
 
     /// Read a page under the current exact root grant. The grant must include
     /// Cursor's paired stores when applicable. Pass the last committed cursor
-    /// for this root and sweep. Exclusions use the exact locator and scoped key.
+    /// for this root and sweep. Before admission the exclusion callback receives
+    /// a path and empty IDs. After admission it receives the full scoped key.
     pub(super) fn read_page(
         &mut self,
         after: Option<&str>,
@@ -371,6 +372,30 @@ impl ProviderScan {
             return Err(Error::Limit);
         }
         let kind = self.root.source_kind;
+        let allowed = |path: &Path| {
+            let format = match kind {
+                SourceKind::PiJsonl => CaptureSourceKind::PiJsonl,
+                SourceKind::CodexJsonl => CaptureSourceKind::CodexJsonl,
+                SourceKind::CursorCliAgentJsonl => CaptureSourceKind::CursorCliAgentJsonl,
+                SourceKind::ClaudeJsonl => CaptureSourceKind::ClaudeJsonl,
+                SourceKind::CursorIdeComposer => CaptureSourceKind::CursorIdeComposer,
+                SourceKind::OpenCodeSqliteV2 => CaptureSourceKind::OpenCodeSqliteV2,
+            };
+            let probe = SourceLocator {
+                format,
+                location: path.into(),
+                native_session_id: String::new(),
+                native_agent_id: None,
+                pi_parent_ids: Vec::new(),
+                source_scope_id: self.root.source_scope_id.clone(),
+            };
+            current()
+                && !excluded(&probe, "")
+                && antiburn_local::discovery::source_path_access(path).is_allowed()
+        };
+        if !allowed(Path::new(&self.root.path)) {
+            return Err(Error::SourceExcluded);
+        }
         let page = if kind.is_codex_or_pi() {
             let mut tree_limits = file_sources::root_limits(kind, limits.clone());
             tree_limits.discovery_sessions = size;
@@ -379,11 +404,12 @@ impl ProviderScan {
                 slot @ None => slot.insert(TreeScan::new(kind, Path::new(&self.root.path))?),
             };
             if !self.tree_complete {
-                let turn = tree.turn_until(
+                let turn = tree.turn_with_access(
                     TREE_VISITS,
                     &tree_limits,
                     Some(Instant::now() + TREE_TURN_TIME),
                     current,
+                    &allowed,
                 )?;
                 require_current(current)?;
                 self.tree_complete = turn.complete;
@@ -397,13 +423,13 @@ impl ProviderScan {
                     visited: 0,
                 });
             }
-            tree.unique_page(after, size, &tree_limits)?
+            tree.page_with_access(after, size, &tree_limits, &allowed)?
         } else {
             let limits = Limits {
                 discovery_sessions: size,
                 ..limits.clone()
             };
-            read_root_page(kind, Path::new(&self.root.path), after, &limits)?
+            read_root_page(kind, Path::new(&self.root.path), after, &limits, &allowed)?
         };
         self.list_page(page, current, excluded)
     }
@@ -445,15 +471,35 @@ fn read_root_page(
     path: &Path,
     after: Option<&str>,
     limits: &Limits,
+    allowed: &dyn Fn(&Path) -> bool,
 ) -> Result<file_sources::Page, Error> {
     match kind {
         SourceKind::ClaudeJsonl => {
             let page = discover_claude_page(path, after, limits)?;
-            Ok(file_sources::Page {
+            let mut result = file_sources::Page {
                 visited: page.candidates.len(),
-                candidates: page.candidates,
+                candidates: Vec::new(),
                 next_cursor: page.next_cursor,
                 partial: false,
+            };
+            for candidate in page.candidates {
+                match candidate.check_claude_access(allowed) {
+                    Ok(()) => result.candidates.push(candidate),
+                    Err(Error::SourceExcluded) => {}
+                    Err(_) => result.partial = true,
+                }
+            }
+            Ok(result)
+        }
+        SourceKind::CursorCliAgentJsonl => {
+            let page = antiburn_cloud_capture::CursorCliDiscoveryPage::discover_with_access(
+                path, after, limits, allowed,
+            )?;
+            Ok(file_sources::Page {
+                visited: page.visited,
+                candidates: page.candidates,
+                next_cursor: page.next_cursor,
+                partial: page.partial,
             })
         }
         SourceKind::OpenCodeSqliteV2 => {
@@ -464,6 +510,10 @@ fn read_root_page(
                 next_cursor: page.next_cursor,
                 partial: false,
             })
+        }
+        SourceKind::CursorIdeComposer => {
+            antiburn_cloud_capture::CursorIdeDiscoveryPage::check_workspace_access(path, allowed)?;
+            file_sources::discover_page(kind, path, after, limits)
         }
         _ => file_sources::discover_page(
             kind,
@@ -545,7 +595,7 @@ pub(super) struct SourceRead {
     pub(super) candidate: Candidate,
     pub(super) project: ProjectEvidence,
     pub(super) activity: ActivityEvidence,
-    pub(super) relationship: antiburn_cloud_capture::Relationship,
+    pub(super) relationship: antiburn_cloud_capture::RelationshipProof,
     pub(super) pi_routing: Option<RoutingEvidence>,
     /// Capture's file generation format. SQLite sources use their scoped
     /// evidence and need a fresh capture snapshot.
@@ -572,9 +622,7 @@ pub(super) fn read_source(
         .project_evidence_with_limits(limits)
         .map_err(unread)?;
     require_current(current).map_err(unread)?;
-    let (activity, relationship) = candidate
-        .activity_with_relationship(limits)
-        .map_err(unread)?;
+    let (activity, relationship) = candidate.activity_with_proof(limits).map_err(unread)?;
     let routed = || -> Result<Option<RoutingEvidence>, Error> {
         require_current(current)?;
         let pi_routing = if locator.format == CaptureSourceKind::PiJsonl {

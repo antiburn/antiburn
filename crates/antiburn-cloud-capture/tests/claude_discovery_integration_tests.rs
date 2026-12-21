@@ -98,10 +98,60 @@ fn exact_reopen_tracks_child_activity_and_companion_changes_independently() {
     fs::remove_file(children.join("agent-worker.jsonl")).unwrap();
     let changed = admitted.measure_lookup(&limits, Some(&next)).unwrap();
     assert_eq!(changed.relationship(), &Relationship::Unknown);
+    let unresolved = changed.relationship_proof().unwrap();
+    assert_eq!(unresolved, admitted.activity_with_proof(&limits).unwrap().1);
+    assert!(unresolved.digest().is_some());
+    fs::write(&companion, r#"{"toolUseId":"next"}"#).unwrap();
+    let mut corrected = admitted;
+    let generation = corrected.capture_version(&limits).unwrap();
+    let (_, proof) = corrected.activity_with_proof(&limits).unwrap();
+    assert_eq!(proof.relationship(), &Relationship::Unknown);
+    assert_ne!(proof.digest(), unresolved.digest());
+    assert_eq!(
+        corrected
+            .measure_lookup(&limits, Some(&generation))
+            .unwrap()
+            .relationship_proof()
+            .unwrap(),
+        proof
+    );
     assert_ne!(
         measured.fingerprint(Default::default()).unwrap(),
         changed.fingerprint(Default::default()).unwrap()
     );
+}
+
+#[test]
+fn saved_child_rechecks_launch_owners_after_its_companion_disappears() {
+    let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let children = temp.path().join("root/subagents");
+    fs::create_dir_all(&children).unwrap();
+    let root = temp.path().join("root.jsonl");
+    let sibling = children.join("agent-worker.jsonl");
+    let child = children.join("agent-child.jsonl");
+    let companion = child.with_extension("meta.json");
+    for path in [&root, &sibling, &child] {
+        fs::write(path, "{}\n").unwrap();
+    }
+    fs::write(&companion, r#"{"toolUseId":"call"}"#).unwrap();
+    let locator = SourceLocator {
+        format: CaptureSourceKind::ClaudeJsonl,
+        location: temp.path().into(),
+        native_session_id: "root".into(),
+        native_agent_id: Some("child".into()),
+        pi_parent_ids: Vec::new(),
+        source_scope_id: "store".into(),
+    };
+    let limits = Limits::default();
+    locator.check_claude_access(&limits, &|_| true).unwrap();
+    fs::remove_file(companion).unwrap();
+    locator.check_claude_access(&limits, &|_| true).unwrap();
+    for denied in [root, sibling.with_extension("meta.json"), sibling] {
+        assert!(matches!(
+            locator.check_claude_access(&limits, &|path| path != denied),
+            Err(Error::SourceExcluded)
+        ));
+    }
 }
 
 #[test]
@@ -166,13 +216,27 @@ fn launch_proof_requires_one_owned_call_and_keeps_forks_separate() {
     fs::write(&child, launch(Some("child"), "Agent")).unwrap();
     assert_eq!(edge(), Relationship::Unknown);
     fs::write(&child, format!("{own}\n")).unwrap();
-    for invalid in [
+    fs::write(
+        &companion,
         r#"{"toolUseId":"call","parentAgentId":"other"}"#,
+    )
+    .unwrap();
+    let (_, conflicting) = reopen().activity_with_proof(&limits).unwrap();
+    assert_eq!(conflicting.relationship(), &Relationship::Unknown);
+    assert!(conflicting.digest().is_some());
+    for invalid in [
         r#"{"toolUseId":"other","toolUseId":"call"}"#,
         r#"{"toolUseId":"../../outside"}"#,
+        r#"{"toolUseId":false}"#,
+        r#"{"toolUseId":"call","isFork":"false"}"#,
+        r#"{"toolUseId":"call","parentAgentId":42}"#,
+        r#"{"toolUseId":"call""#,
+        r#"[false,null,"call"]"#,
     ] {
         fs::write(&companion, invalid).unwrap();
-        assert_eq!(edge(), Relationship::Unknown);
+        let (_, proof) = reopen().activity_with_proof(&limits).unwrap();
+        assert_eq!(proof.relationship(), &Relationship::Unknown);
+        assert_eq!(proof.digest(), None);
     }
     fs::write(
         &companion,
@@ -198,6 +262,90 @@ fn launch_proof_requires_one_owned_call_and_keeps_forks_separate() {
     ));
     std::os::unix::fs::symlink(&worker, &sibling).unwrap();
     assert!(reopen().activity_with_relationship(&limits).is_err());
+}
+
+#[test]
+fn competing_companions_withhold_both_child_links_in_either_arrival_order() {
+    for [first, second] in [["a", "z"], ["z", "a"]] {
+        let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let children = temp.path().join("root/subagents");
+        fs::create_dir_all(&children).unwrap();
+        let launch = json!({"sessionId":"root","agentId":"worker","type":"assistant",
+            "message":{"content":[{"type":"tool_use","name":"Agent","id":"call"}]}});
+        fs::write(children.join("agent-worker.jsonl"), format!("{launch}\n")).unwrap();
+        let limits = Limits::default();
+        let reopen = |agent| {
+            reopen_claude(temp.path(), "root", Some(agent), &limits)
+                .unwrap()
+                .in_source_scope("store")
+                .unwrap()
+        };
+        let companion = |agent: &str| children.join(format!("agent-{agent}.meta.json"));
+        let add_child = |agent: &str| {
+            let row = json!({"sessionId":"root","agentId":agent,"type":"user","uuid":"u",
+                "cwd":temp.path(),"message":{"content":"work"}});
+            fs::write(
+                children.join(format!("agent-{agent}.jsonl")),
+                format!("{row}\n"),
+            )
+            .unwrap();
+            fs::write(companion(agent), r#"{"toolUseId":"call"}"#).unwrap();
+        };
+        add_child(first);
+        let mut original = reopen(first);
+        let version = original.capture_version(&limits).unwrap();
+        let selection = ProjectSelection::new(vec![temp.path().into()]).unwrap();
+        let admitted = selection.admit(&original).unwrap().unwrap();
+        let measure = || admitted.measure_lookup(&limits, Some(&version)).unwrap();
+        let expected = Relationship::Child {
+            parent_source_id: "store/root/subagents/agent-worker".into(),
+            proof: "claude-subagents-tool-use-v1".into(),
+        };
+        assert_eq!(measure().relationship(), &expected);
+
+        add_child(second);
+        for (agent, sibling) in [(second, first), (first, second)] {
+            let candidate = reopen(agent);
+            let denied = companion(sibling);
+            assert!(matches!(
+                candidate.check_claude_access(&|path| path != denied),
+                Err(Error::SourceExcluded)
+            ));
+            candidate.check_claude_access(&|_| true).unwrap();
+            assert_eq!(
+                candidate.activity_with_relationship(&limits).unwrap().1,
+                Relationship::Unknown
+            );
+        }
+        assert_eq!(measure().relationship(), &Relationship::Unknown);
+        fs::write(
+            companion(second),
+            r#"{"toolUseId":"call","toolUseId":"different"}"#,
+        )
+        .unwrap();
+        assert_eq!(measure().relationship(), &Relationship::Unknown);
+        fs::write(companion(second), r#"{"toolUseId":"different"}"#).unwrap();
+        assert_eq!(measure().relationship(), &expected);
+        fs::write(
+            companion(second),
+            r#"{"isFork":true,"parentAgentId":"worker","toolUseId":"call"}"#,
+        )
+        .unwrap();
+        assert_eq!(measure().relationship(), &expected);
+        fs::write(
+            companion(second),
+            vec![b' '; antiburn_cloud_capture::METADATA_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert!(matches!(
+            admitted.measure_lookup(&limits, Some(&version)),
+            Err(Error::Limit)
+        ));
+        fs::remove_file(companion(second)).unwrap();
+        std::os::unix::fs::symlink(companion(first), companion(second)).unwrap();
+        assert!(original.check_claude_access(&|_| true).is_err());
+        assert!(original.activity_with_relationship(&limits).is_err());
+    }
 }
 
 #[test]

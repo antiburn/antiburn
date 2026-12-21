@@ -64,6 +64,7 @@ enum PreparedSource<'a> {
 
 struct CaptureCheckpoint<'a, F> {
     file_generation: Option<&'a str>,
+    relationship: Option<RelationshipProof>,
     require_saved_request: bool,
     before_reserve: F,
 }
@@ -203,6 +204,7 @@ impl Spool {
             transport,
             CaptureCheckpoint {
                 file_generation: None,
+                relationship: None,
                 require_saved_request: false,
                 before_reserve: || Ok(()),
             },
@@ -262,6 +264,7 @@ impl Spool {
             transport,
             CaptureCheckpoint {
                 file_generation: None,
+                relationship: None,
                 require_saved_request: false,
                 before_reserve: || Ok(()),
             },
@@ -519,12 +522,18 @@ impl Spool {
         let directory = self.reserve_preparation(&mut entry, maximum_expanded, transport)?;
         transport.check_source_authority()?;
 
+        let mut claude_proof = None;
         let (mut streams, mut metadata) = match prepared {
             PreparedSource::Claude {
                 source,
                 files,
                 pinned,
-            } => capture_claude(Some(&directory), candidate, source, files, pinned, sections)?,
+            } => {
+                let (streams, metadata, proof) =
+                    capture_claude(Some(&directory), candidate, source, files, pinned, sections)?;
+                claude_proof = Some(proof);
+                (streams, metadata)
+            }
             PreparedSource::HeaderFile { file, pinned } => capture_header_file(
                 Some(&directory),
                 candidate,
@@ -559,6 +568,15 @@ impl Spool {
         };
         scope_file_parent(candidate, &mut metadata);
         let validate_export = || {
+            // A sibling can change the launch proof while reserve is in flight.
+            // Compare the exact metadata that will supply the manifest.
+            if let Some(expected) = &checkpoint.relationship
+                && !claude_proof
+                    .map_or_else(|| metadata.relationship_proof(), Ok)
+                    .is_ok_and(|actual| &actual == expected)
+            {
+                return Err(Error::SourceChanged);
+            }
             if candidate.sqlite_export.as_ref().is_some_and(|(digest, _)| {
                 streams.first().map(|stream| &stream.expanded_sha256) != Some(digest)
             }) {
@@ -1514,9 +1532,17 @@ pub struct LookupMeasurement {
     version: String,
     streams: Vec<CapturedStream>,
     metadata: CaptureMetadata,
+    claude_proof: Option<RelationshipProof>,
 }
 
 impl LookupMeasurement {
+    /// Bind a receipt comparison to the same proof as a new export.
+    pub fn relationship_proof(&self) -> Result<RelationshipProof> {
+        self.claude_proof
+            .clone()
+            .map_or_else(|| self.metadata.relationship_proof(), Ok)
+    }
+
     /// Check this snapshot's edge before restoring an older receipt by content.
     pub fn relationship(&self) -> &Relationship {
         &self.metadata.relationship
@@ -1611,6 +1637,7 @@ impl Candidate {
         if !sqlite && version.is_none() {
             return Err(Error::InvalidSource);
         }
+        let mut claude_proof = None;
         let (streams, mut metadata) = match &self.source {
             CandidateSource::Claude(source) => {
                 let (files, pinned, bytes) = pin_claude(source, limits)?;
@@ -1618,7 +1645,10 @@ impl Candidate {
                     return Err(Error::Limit);
                 }
                 verify_file_generation(version, &pinned)?;
-                capture_claude(None, self, source, files, pinned, sections)?
+                let (streams, metadata, proof) =
+                    capture_claude(None, self, source, files, pinned, sections)?;
+                claude_proof = Some(proof);
+                (streams, metadata)
             }
             CandidateSource::Codex(source, _) | CandidateSource::Pi(source) => {
                 let (file, pinned) = source.pin(limits)?;
@@ -1659,6 +1689,7 @@ impl Candidate {
             version: version.unwrap_or(&streams[0].expanded_sha256).to_owned(),
             streams,
             metadata,
+            claude_proof,
         })
     }
 }
@@ -1686,7 +1717,7 @@ fn capture_claude(
     mut files: Vec<File>,
     pinned: Vec<FileGeneration>,
     sections: MetadataSections,
-) -> Result<(Vec<CapturedStream>, CaptureMetadata)> {
+) -> Result<(Vec<CapturedStream>, CaptureMetadata, RelationshipProof)> {
     #[cfg(windows)]
     let _read_pins = files
         .iter()
@@ -1742,7 +1773,8 @@ fn capture_claude(
     if scanner.owned_records == 0 && scanner.has_inherited_records {
         return Err(Error::InvalidSource);
     }
-    let metadata = claude_metadata(candidate, source, scanner, &companion_bytes, sections)?;
+    let (metadata, proof) =
+        claude_metadata(candidate, source, scanner, &companion_bytes, sections)?;
     source.verify_companion()?;
     // Launch lookup can outlast a replacement of the transcript or companion.
     for (index, name) in std::iter::once(&source.filename)
@@ -1755,7 +1787,7 @@ fn capture_claude(
             return Err(Error::SourceChanged);
         }
     }
-    Ok((streams, metadata))
+    Ok((streams, metadata, proof))
 }
 
 /// Recheck the first owned header before measuring or saving the pinned file.
@@ -1976,7 +2008,7 @@ pub(crate) fn claude_metadata(
     scanner: NativeMetadata,
     companion: &[u8],
     sections: MetadataSections,
-) -> Result<CaptureMetadata> {
+) -> Result<(CaptureMetadata, RelationshipProof)> {
     let mut relationship = source.relationship.clone();
     if scanner.fork_conflict {
         relationship = Relationship::Unknown;
@@ -1999,7 +2031,8 @@ pub(crate) fn claude_metadata(
     } else {
         None
     };
-    Ok(CaptureMetadata {
+    let proof = RelationshipProof::from_claude(&relationship, companion)?;
+    let metadata = CaptureMetadata {
         version: CAPTURE_VERSION,
         agent: "claude-code".into(),
         source_format: "ClaudeJsonl".into(),
@@ -2012,7 +2045,8 @@ pub(crate) fn claude_metadata(
         relationship,
         history_completeness: "unknown".into(),
         sections,
-    })
+    };
+    Ok((metadata, proof))
 }
 
 fn step_result(entry: QueueEntry, uploaded_chunk: Option<ChunkKey>) -> Result<ResumeStep> {

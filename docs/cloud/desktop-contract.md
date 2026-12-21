@@ -628,6 +628,9 @@ version, capture ID, request, and bytes. A retry needs a surviving approval
 that originally qualified that delivery. Temporary access loss holds the
 delivery. New approval cannot revive a revoked capture. A revoked capture can
 reconcile the old request with the service; it cannot send new content.
+Desktop checks current exclusions for the selected transcript and its
+required companion files before sending content, including saved parts.
+Losing access does not prevent a status check or cancellation.
 
 If the service explicitly refuses a status or cancellation request with
 `invalid_capture` and `retryable: false`, Desktop keeps the saved upload and

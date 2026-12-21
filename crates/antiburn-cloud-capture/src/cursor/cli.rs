@@ -256,20 +256,35 @@ impl CliRoot {
         limits: &Limits,
         deadline: Instant,
     ) -> Result<Option<CliSource>> {
+        self.reopen_with_access(id, parent, limits, deadline, &|_| true)
+    }
+
+    fn reopen_with_access(
+        self: &Arc<Self>,
+        id: &str,
+        parent: Option<&str>,
+        limits: &Limits,
+        deadline: Instant,
+        allowed: &dyn Fn(&Path) -> bool,
+    ) -> Result<Option<CliSource>> {
         let mut directory = self.transcripts.source_dir(parent.unwrap_or(id))?;
         let mut path = self.path.join(parent.unwrap_or(id));
         if parent.is_some() {
             directory = directory.source_dir("subagents")?;
             path.push("subagents");
         }
+        path.push(format!("{id}.jsonl"));
+        if !allowed(&path) {
+            return Err(Error::SourceExcluded);
+        }
         if directory.kind(&format!("{id}.jsonl"))? != EntryKind::File {
             return Err(Error::InvalidSource);
         }
-        let Some(proof) = self.metadata(id, parent, limits, deadline)? else {
+        let Some(proof) = self.metadata(id, parent, limits, deadline, allowed)? else {
             return Ok(None);
         };
         Ok(Some(CliSource {
-            path: path.join(format!("{id}.jsonl")),
+            path,
             id: id.into(),
             root: self.clone(),
             directory: Arc::new(directory),
@@ -277,15 +292,13 @@ impl CliRoot {
         }))
     }
 
-    /// Only an exact metadata filename in one matching session path can prove CWD.
-    /// A supported sidecar without a conversation is not an inspection failure.
-    fn metadata(
+    /// Find the unique sidecar by name without reading any chat bytes.
+    fn chat_directory(
         &self,
         id: &str,
-        parent: Option<&str>,
         limits: &Limits,
         deadline: Instant,
-    ) -> Result<Option<ChatProof>> {
+    ) -> Result<(String, Directory, PathBuf)> {
         let chats = self
             .path
             .ancestors()
@@ -324,6 +337,23 @@ impl CliRoot {
             matched = Some((name, session));
         }
         let (name, directory) = matched.ok_or(Error::Io(ErrorKind::NotFound))?;
+        let chat = chats.join(&name).join(id);
+        Ok((name, directory, chat))
+    }
+
+    /// Check the exact proof files before reading the first sidecar byte.
+    fn metadata(
+        &self,
+        id: &str,
+        parent: Option<&str>,
+        limits: &Limits,
+        deadline: Instant,
+        allowed: &dyn Fn(&Path) -> bool,
+    ) -> Result<Option<ChatProof>> {
+        let (name, directory, chat) = self.chat_directory(id, limits, deadline)?;
+        if !chat_allowed(&chat, parent, allowed) {
+            return Err(Error::SourceExcluded);
+        }
         let file = directory.source_file("meta.json")?;
         #[cfg(windows)]
         let _read_pin = crate::windows::pin_source_read(&file)?;
@@ -376,7 +406,6 @@ impl CliRoot {
             if parent == id || updated_at.is_none() {
                 return Err(Error::UnsupportedSource);
             }
-            let chat = chats.join(&name).join(id);
             match directory.kind("store.db") {
                 Ok(EntryKind::File) => {
                     verify_store_parent(&directory, &chat, id, parent, deadline)?
@@ -394,6 +423,161 @@ impl CliRoot {
             updated_at,
             parent: parent.map(str::to_owned),
         }))
+    }
+}
+
+fn chat_allowed(chat: &Path, parent: Option<&str>, allowed: &dyn Fn(&Path) -> bool) -> bool {
+    allowed(&chat.join("meta.json"))
+        && (parent.is_none() || crate::title::database_allowed(&chat.join("store.db"), allowed))
+}
+
+impl super::CursorCliDiscoveryPage {
+    /// Page the same native IDs as `discover_cursor_cli_page`. Check each
+    /// transcript and chat separately so a denied entry cannot hide a sibling.
+    pub fn discover_with_access(
+        path: &Path,
+        after: Option<&str>,
+        limits: &Limits,
+        allowed: &dyn Fn(&Path) -> bool,
+    ) -> Result<Self> {
+        limits.validate()?;
+        if after.is_some_and(|id| !safe_id(id)) {
+            return Err(Error::InvalidIdentity);
+        }
+        let chats = path
+            .ancestors()
+            .nth(3)
+            .ok_or(Error::InvalidSource)?
+            .join("chats");
+        if !allowed(path) || !allowed(&chats) {
+            return Err(Error::SourceExcluded);
+        }
+        let root = CliRoot::open(path)?;
+        let deadline = Instant::now() + super::SOURCE_TIME;
+        let index = root.index(limits, deadline, None)?;
+        let mut names = index.ids();
+        names.retain(|id| after.is_none_or(|after| id.as_str() > after));
+        let size = limits.discovery_sessions.min(super::MAX_CLI_PAGE);
+        let mut page = Self {
+            next_cursor: (names.len() > size).then(|| names[size - 1].clone()),
+            visited: size.min(names.len()),
+            candidates: Vec::new(),
+            partial: false,
+        };
+        for id in names.into_iter().take(size) {
+            check_deadline(deadline)?;
+            let Ok(parent) = index.parent(&id) else {
+                page.partial = true;
+                continue;
+            };
+            match root.reopen_with_access(&id, parent, limits, deadline, allowed) {
+                Ok(Some(source)) => page
+                    .candidates
+                    .push(super::CursorSource(super::CursorProvider::Cli(source)).candidate()),
+                Ok(None) | Err(Error::SourceExcluded) => {}
+                Err(Error::Io(ErrorKind::NotFound)) if parent.is_none() => {}
+                Err(Error::Limit) => return Err(Error::Limit),
+                Err(_) => page.partial = true,
+            }
+        }
+        Ok(page)
+    }
+}
+
+impl crate::Candidate {
+    /// Recheck the admitted workspace before using a reopened CLI candidate.
+    pub fn check_cursor_cli_access(&self, allowed: &dyn Fn(&Path) -> bool) -> Result<()> {
+        let crate::discovery::CandidateSource::Cursor(super::CursorSource(
+            super::CursorProvider::Cli(source),
+        )) = &self.source
+        else {
+            return Err(Error::InvalidSource);
+        };
+        if !allowed(&source.path)
+            || !chat_allowed(
+                &source.chat_path()?,
+                source.metadata.parent.as_deref(),
+                allowed,
+            )
+        {
+            return Err(Error::SourceExcluded);
+        }
+        Ok(())
+    }
+}
+
+impl crate::SourceLocator {
+    /// Check the transcript and the chat selected by the recorded CWD. A
+    /// replacement chat for the same ID cannot authorize a frozen upload.
+    pub fn check_cursor_cli_access(
+        &self,
+        limits: &Limits,
+        recorded_cwd: &Path,
+        includes_title: bool,
+        allowed: &dyn Fn(&Path) -> bool,
+    ) -> Result<()> {
+        limits.validate()?;
+        let id = &self.native_session_id;
+        if self.format != crate::CaptureSourceKind::CursorCliAgentJsonl || !safe_id(id) {
+            return Err(Error::InvalidIdentity);
+        }
+        let (root, parent) = locator(&self.location, id)?;
+        let transcript = if parent.is_some() {
+            self.location.clone()
+        } else {
+            root.join(id).join(format!("{id}.jsonl"))
+        };
+        let chats = root
+            .ancestors()
+            .nth(3)
+            .ok_or(Error::InvalidSource)?
+            .join("chats");
+        if !allowed(&transcript) || !allowed(&chats) {
+            return Err(Error::SourceExcluded);
+        }
+        let cwd = recorded_cwd.to_str().ok_or(Error::InvalidSource)?;
+        let (current, _, _) =
+            CliRoot::open(root)?.chat_directory(id, limits, Instant::now() + super::SOURCE_TIME)?;
+        let mut matched = false;
+        for spelling in chat_cwd_spellings(cwd) {
+            let workspace = crate::contract::hex(&Md5::digest(spelling));
+            let chat = chats.join(&workspace).join(id);
+            if !chat_allowed(&chat, parent, allowed)
+                || (includes_title
+                    && parent.is_none()
+                    && !crate::title::database_allowed(&chat.join("store.db"), allowed))
+            {
+                return Err(Error::SourceExcluded);
+            }
+            matched |= current == workspace;
+        }
+        if !matched {
+            return Err(Error::SourceChanged);
+        }
+        Ok(())
+    }
+}
+
+/// Windows routing normalizes the drive letter and path separators. Cursor
+/// hashes the producer spelling. Check every supported spelling so a moved
+/// chat cannot bypass an exclusion on the original directory.
+fn chat_cwd_spellings(cwd: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let mut lower = cwd.to_owned();
+        if let Some(drive) = lower.get_mut(..1) {
+            drive.make_ascii_lowercase();
+        }
+        vec![
+            cwd.to_owned(),
+            cwd.replace('\\', "/"),
+            lower.replace('\\', "/"),
+            lower,
+        ]
+    }
+    #[cfg(unix)]
+    {
+        vec![cwd.to_owned()]
     }
 }
 
@@ -449,6 +633,18 @@ fn verify_store_parent(
 }
 
 impl CliSource {
+    fn chat_path(&self) -> Result<PathBuf> {
+        Ok(self
+            .root
+            .path
+            .ancestors()
+            .nth(3)
+            .ok_or(Error::InvalidSource)?
+            .join("chats")
+            .join(&self.metadata.workspace)
+            .join(&self.id))
+    }
+
     /// The spool applies the candidate's source scope to this native key.
     pub(super) fn relationship(&self) -> crate::Relationship {
         match &self.metadata.parent {
@@ -482,6 +678,9 @@ impl CliSource {
         allowed: &dyn Fn(&Path) -> bool,
         deadline: Instant,
     ) -> Result<Option<serde_json::Value>> {
+        if !chat_allowed(&self.chat_path()?, self.metadata.parent.as_deref(), allowed) {
+            return Ok(None);
+        }
         let proof = self.chat_proof(limits, deadline)?;
         let chats = self
             .root
@@ -529,9 +728,13 @@ impl CliSource {
         {
             return Err(Error::SourceChanged);
         }
+        let chat = self.chat_path()?;
         let proof = self
             .root
-            .metadata(&self.id, parent, limits, deadline)?
+            .metadata(&self.id, parent, limits, deadline, &|path| {
+                // A replacement in a different workspace has no prior grant.
+                path.parent() == Some(chat.as_path())
+            })?
             .ok_or(Error::UnsupportedSource)?;
         if proof != self.metadata {
             return Err(Error::SourceChanged);
@@ -670,6 +873,23 @@ fn recorded_drive_spelling_selects_the_chat_directory() {
         source.metadata.project.project_path(),
         Some(Path::new(r"C:\Users\avery\work"))
     );
+    let locator = crate::SourceLocator {
+        format: crate::CaptureSourceKind::CursorCliAgentJsonl,
+        location: transcripts,
+        native_session_id: id.into(),
+        native_agent_id: None,
+        pi_parent_ids: Vec::new(),
+        source_scope_id: "test".into(),
+    };
+    let recorded = source.metadata.project.project_path().unwrap();
+    locator
+        .check_cursor_cli_access(&Limits::default(), recorded, false, &|_| true)
+        .unwrap();
+    assert!(matches!(
+        locator.check_cursor_cli_access(&Limits::default(), recorded, false, &|path| !path
+            .starts_with(&chat)),
+        Err(Error::SourceExcluded)
+    ));
 }
 
 /// Check the observed first record and every JSONL boundary without changing bytes.

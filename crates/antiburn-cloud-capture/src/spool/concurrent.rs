@@ -92,6 +92,7 @@ impl ConcurrentSpool {
         Ok(SpoolClaim {
             identity,
             export,
+            relationship: None,
             active: self.active.clone(),
             spool: Spool {
                 root: self.spool.root.clone(),
@@ -111,11 +112,19 @@ impl ConcurrentSpool {
 pub struct SpoolClaim {
     identity: CaptureIdentity,
     export: bool,
+    relationship: Option<RelationshipProof>,
     active: Arc<Mutex<ActiveClaims>>,
     spool: Spool,
 }
 
 impl SpoolClaim {
+    /// Reject a new manifest if the final metadata differs from the selected
+    /// proof. This includes a selection with no known parent. Frozen retries
+    /// never read a new proof.
+    pub fn require_relationship(&mut self, proof: RelationshipProof) {
+        self.relationship = Some(proof);
+    }
+
     /// Check that this claim has neither a saved record nor a pending marker.
     /// The host must independently rule out any prior reservation dispatch.
     pub fn is_absent(&self) -> Result<bool> {
@@ -183,6 +192,7 @@ impl SpoolClaim {
         }
         let checkpoint = CaptureCheckpoint {
             file_generation,
+            relationship: self.relationship.clone(),
             require_saved_request: true,
             before_reserve: checkpoint,
         };

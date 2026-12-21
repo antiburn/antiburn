@@ -200,6 +200,41 @@ fn parallel_results_do_not_identify_a_child_by_array_position() {
 }
 
 #[test]
+fn selection_binds_each_pi_field_and_ignores_producer_version() {
+    let pair = Pair::new(false);
+    let child = pair.open().unwrap();
+    let metadata = capture_metadata(&child).unwrap();
+    let selected = metadata.relationship_proof().unwrap();
+    assert_eq!(
+        child.activity_with_proof(&Limits::default()).unwrap().1,
+        selected
+    );
+    for (field, replacement) in [
+        ("launch_entry_id", json!("other-launch")),
+        ("result_entry_id", json!("other-result")),
+        ("run_id", json!("other-run")),
+        ("inherited_entries", json!(1)),
+        ("session_file_sha256", json!("b".repeat(64))),
+    ] {
+        let mut changed = metadata.clone();
+        changed.sections.get_mut("pi.subagent").unwrap().data[field] = replacement;
+        assert_ne!(
+            changed.relationship_proof().unwrap().digest(),
+            selected.digest(),
+            "{field}"
+        );
+    }
+    let mut upgraded = metadata;
+    upgraded
+        .sections
+        .get_mut("pi.subagent")
+        .unwrap()
+        .producer
+        .version = "other".into();
+    assert_eq!(upgraded.relationship_proof().unwrap(), selected);
+}
+
+#[test]
 fn receipt_comparison_keeps_the_launch_evidence() {
     let mut pair = Pair::new(false);
     let fingerprint = |pair: &Pair| {

@@ -69,8 +69,9 @@ pub struct CaptureObservations {
 pub trait TransportFactory: Send + Sync + 'static {
     type Adapter: Transport;
 
-    /// Verify source read access and current full-content consent before the
-    /// worker reopens the provider's stored locator.
+    /// Verify source access and full-content consent before the worker reopens
+    /// a locator or resumes a frozen upload. A saved plan can still return a
+    /// receipt when this check fails.
     fn check_source(&self, delivery: &Delivery) -> Result<(), TransportError>;
 
     /// Recheck the opened candidate when the host binds consent to a store.
@@ -815,15 +816,15 @@ impl<T: TransportFactory> Worker<T> {
         };
         if check_activity {
             guard.check(delivery)?;
-            let mut relationship_matches = false;
+            let mut selected = None;
             self.queue.verify_activity(delivery, &self.owner, || {
-                let (activity, relationship) = candidate.activity_with_relationship(&limits)?;
-                relationship_matches = delivery.matches_relationship(&relationship);
+                let (activity, proof) = candidate.activity_with_proof(&limits)?;
+                if delivery.matches_relationship(&proof) {
+                    selected = Some(proof);
+                }
                 Ok(activity)
             })?;
-            if !relationship_matches {
-                return Err(CaptureError::SourceChanged);
-            }
+            claim.require_relationship(selected.ok_or(CaptureError::SourceChanged)?);
         }
         if candidate.capture_version(&limits)? != delivery.source_version {
             return Err(CaptureError::SourceChanged);
@@ -847,39 +848,38 @@ impl<T: TransportFactory> Worker<T> {
             .queue
             .dispatch_guard(self.owner.database.clone(), false);
         guard.check(delivery)?;
-        if delivery.locator.format == CaptureSourceKind::CodexJsonl {
-            let admission = (|| {
-                self.transport.check_source(delivery)?;
+        let admission = (|| {
+            self.transport.check_source(delivery)?;
+            if delivery.locator.format == CaptureSourceKind::CodexJsonl {
                 self.providers
                     .get(&delivery.locator.format)
                     .ok_or(CaptureError::UnsupportedSource)?
-                    .check_frozen(&delivery.locator, &claim)
-            })();
-            match admission {
-                Ok(()) => {}
-                Err(
-                    error @ (CaptureError::SourceExcluded
-                    | CaptureError::CorruptSpool
-                    | CaptureError::InterruptedCapture),
-                ) => return Err(error),
-                Err(_) if saved.upload_plan.is_some() => {
-                    // A temporary loss of source proof must not cancel the plan
-                    // or strand a finalization that already reached the service.
-                    let mut transport =
-                        self.transport.connect(delivery, guard.for_saved_status())?;
-                    let entry = claim.reconcile_only(&mut transport);
-                    *wait = self.transport.retry_wait(&transport);
-                    let entry = entry?;
-                    let accepted = entry.state == CaptureState::Accepted;
-                    return Ok(Outcome::Saved {
-                        entry: Box::new(entry),
-                        backoff: !accepted,
-                        observed_acceptance: accepted
-                            && saved.state == CaptureState::AwaitingIntegrity,
-                    });
-                }
-                Err(error) => return Err(error),
+                    .check_frozen(&delivery.locator, &claim)?;
             }
+            Ok(())
+        })();
+        match admission {
+            Ok(()) => {}
+            Err(
+                error @ (CaptureError::SourceExcluded
+                | CaptureError::CorruptSpool
+                | CaptureError::InterruptedCapture),
+            ) => return Err(error),
+            Err(_) if saved.upload_plan.is_some() => {
+                // A temporary loss of source proof must not cancel the plan
+                // or strand a finalization that already reached the service.
+                let mut transport = self.transport.connect(delivery, guard.for_saved_status())?;
+                let entry = claim.reconcile_only(&mut transport);
+                *wait = self.transport.retry_wait(&transport);
+                let entry = entry?;
+                let accepted = entry.state == CaptureState::Accepted;
+                return Ok(Outcome::Saved {
+                    entry: Box::new(entry),
+                    backoff: !accepted,
+                    observed_acceptance: accepted && saved.state == CaptureState::AwaitingIntegrity,
+                });
+            }
+            Err(error) => return Err(error),
         }
         let mut transport = self.transport.connect(delivery, guard.clone())?;
         if saved.upload_plan.is_none() && !self.transport.tracks_manifest_dispatch() {

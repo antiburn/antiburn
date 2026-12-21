@@ -103,7 +103,7 @@ async fn run(
         issuer: config.issuer.clone(),
         resource: config.resource.clone(),
     };
-    let authority = Arc::new(DesktopAuthority(app.clone()));
+    let authority = Arc::new(DesktopAuthority::new(app.clone()));
     let transport =
         HttpTransportFactory::new(service, authority).map_err(|_| "transport_config")?;
     let spool = host.directory.join("cloud-folder-sync-v1");

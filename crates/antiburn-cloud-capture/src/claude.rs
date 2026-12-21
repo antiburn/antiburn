@@ -6,6 +6,64 @@ use crate::header_file::parse_object;
 use crate::{Candidate, Error, Relationship, Result};
 use serde::Deserialize;
 
+#[cfg(any(unix, windows))]
+impl crate::SourceLocator {
+    /// Validate saved names before constructing paths. Recheck launch owners
+    /// at reservation because the family can change after the initial reopen.
+    pub fn check_claude_access(
+        &self,
+        limits: &crate::Limits,
+        allowed: &dyn Fn(&std::path::Path) -> bool,
+    ) -> Result<()> {
+        let session = &self.native_session_id;
+        if self.format != crate::CaptureSourceKind::ClaudeJsonl || !safe_id(session) {
+            return Err(Error::InvalidIdentity);
+        }
+        let Some(agent) = &self.native_agent_id else {
+            return if allowed(&self.location.join(format!("{session}.jsonl"))) {
+                Ok(())
+            } else {
+                Err(Error::SourceExcluded)
+            };
+        };
+        if !safe_id(agent) || !safe_id(&format!("agent-{agent}")) {
+            return Err(Error::InvalidIdentity);
+        }
+        let path = self
+            .location
+            .join(session)
+            .join("subagents")
+            .join(format!("agent-{agent}.jsonl"));
+        if !allowed(&path) || !allowed(&path.with_extension("meta.json")) {
+            return Err(Error::SourceExcluded);
+        }
+        crate::reopen_claude(&self.location, session, Some(agent), limits)?
+            .check_claude_access(allowed)
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Candidate {
+    /// Authorize the transcript, possible launch owners and competing child
+    /// companions before reading content. A denied sibling prevents a unique proof.
+    pub fn check_claude_access(&self, allowed: &dyn Fn(&std::path::Path) -> bool) -> Result<()> {
+        let crate::discovery::CandidateSource::Claude(source) = &self.source else {
+            return Err(Error::InvalidSource);
+        };
+        if !allowed(&source.path) {
+            return Err(Error::SourceExcluded);
+        }
+        if source.native_agent_id.is_some() {
+            if !allowed(&source.path.with_extension("meta.json")) {
+                return Err(Error::SourceExcluded);
+            }
+            // A frozen capture can retain launch evidence after the companion disappears.
+            launches::check_access(source, allowed)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Companion {
@@ -88,7 +146,9 @@ mod launches {
     use super::*;
     use crate::activity::files::scan_file;
     use crate::directory::EntryKind;
+    use crate::filesystem::FileGeneration;
     use serde_json::value::RawValue;
+    use std::io::Read;
     use std::time::{Duration, Instant};
 
     const MAX_FAMILY_BYTES: u64 = 32 * 1024 * 1024;
@@ -99,6 +159,36 @@ mod launches {
     pub(super) enum Owner {
         Root,
         Agent(String),
+    }
+
+    #[derive(PartialEq, Eq)]
+    struct Family {
+        owners: Vec<Owner>,
+        sibling_companions: Vec<String>,
+    }
+
+    pub(super) fn check_access(
+        source: &ClaudeSource,
+        allowed: &dyn Fn(&std::path::Path) -> bool,
+    ) -> Result<()> {
+        let project = source.path.ancestors().nth(3).ok_or(Error::InvalidSource)?;
+        for owner in family(source)?.owners {
+            let path = match owner {
+                Owner::Root => project.join(format!("{}.jsonl", source.native_session_id)),
+                Owner::Agent(id) => {
+                    let path = source.path.with_file_name(format!("agent-{id}.jsonl"));
+                    // The companion can appear after the access check.
+                    if !allowed(&path.with_extension("meta.json")) {
+                        return Err(Error::SourceExcluded);
+                    }
+                    path
+                }
+            };
+            if !allowed(&path) {
+                return Err(Error::SourceExcluded);
+            }
+        }
+        Ok(())
     }
 
     #[derive(Deserialize)]
@@ -165,7 +255,7 @@ mod launches {
 
     /// Enumerate only the root and exact agent transcripts. No companion value
     /// or tool argument can select a file. Repeat the inventory after scanning.
-    fn family(source: &ClaudeSource) -> Result<Vec<Owner>> {
+    fn family(source: &ClaudeSource) -> Result<Family> {
         let current = source
             .project
             .source_dir(&source.native_session_id)?
@@ -174,6 +264,7 @@ mod launches {
             return Err(Error::SourceChanged);
         }
         let mut names = Vec::new();
+        let mut sibling_companions = Vec::new();
         let root = format!("{}.jsonl", source.native_session_id);
         if source.native_session_id != "audit" {
             match source.project.kind(&root) {
@@ -202,14 +293,59 @@ mod launches {
                 if names.len() > MAX_TRANSCRIPTS {
                     return Err(Error::Limit);
                 }
+                if Some(agent) != source.native_agent_id.as_deref() {
+                    let companion = format!("{stem}.meta.json");
+                    match source.directory.kind(&companion) {
+                        Ok(EntryKind::File) => sibling_companions.push(companion),
+                        Err(Error::Io(std::io::ErrorKind::NotFound)) => {}
+                        Err(error) => return Err(error),
+                        Ok(_) => return Err(Error::InvalidSource),
+                    }
+                }
             }
         }
         names.sort_unstable();
-        Ok(names)
+        sibling_companions.sort_unstable();
+        Ok(Family {
+            owners: names,
+            sibling_companions,
+        })
     }
 
-    /// Require one owned launch across the entire family. A copied launch
-    /// cannot break a tie or identify a sibling as the parent.
+    /// Only a complete noncompeting companion can rule out a second claimant.
+    /// Keep its generation for the same final check as the launch transcripts.
+    fn check_sibling(
+        source: &ClaudeSource,
+        name: &str,
+        call: &str,
+        remaining: u64,
+    ) -> Result<Option<FileGeneration>> {
+        let file = source.directory.source_file(name)?;
+        #[cfg(windows)]
+        let _read_pin = crate::windows::pin_source_read(&file)?;
+        let pin = FileGeneration::read(&file)?;
+        if pin.len() > crate::METADATA_BYTES.min(remaining) {
+            return Err(Error::Limit);
+        }
+        let mut bytes = Vec::new();
+        (&file).take(pin.len()).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != pin.len() || !pin.matches(&file)? {
+            return Err(Error::SourceChanged);
+        }
+        let Some(meta) = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(parse_object::<Companion>)
+        else {
+            return Ok(None);
+        };
+        if !meta.is_fork && meta.tool_use_id.as_deref() == Some(call) {
+            return Ok(None);
+        }
+        Ok(Some(pin))
+    }
+
+    /// Require one owned launch and one claimant across the entire family.
+    /// The order of the files and the order of capture cannot break a tie.
     pub(super) fn unique_owner(source: &ClaudeSource, call: &str) -> Result<Option<Owner>> {
         let deadline = Instant::now() + Duration::from_secs(5);
         let names = family(source)?;
@@ -217,7 +353,15 @@ mod launches {
         let mut pins = Vec::new();
         let mut owner = None;
         let mut child_owned = false;
-        for member in &names {
+        for name in &names.sibling_companions {
+            crate::opencode::check_deadline(deadline)?;
+            let Some(pin) = check_sibling(source, name, call, remaining)? else {
+                return Ok(None);
+            };
+            remaining -= pin.len();
+            pins.push((&source.directory, name.clone(), pin));
+        }
+        for member in &names.owners {
             let (directory, name, agent) = match member {
                 Owner::Root => (
                     &source.project,
