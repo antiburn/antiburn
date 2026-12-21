@@ -145,8 +145,13 @@ impl Iterator for ChildEntries {
                 && directory_generation(dir).as_ref() == Some(&stat)
                 && let Ok(mut cache) = ROSTERS.lock()
             {
-                if cache.len() >= 512 {
-                    cache.clear();
+                // A scan can revisit more than 512 directories in the same order.
+                // Keep the other entries warm when a new directory needs space.
+                if cache.len() >= 512
+                    && !cache.contains_key(dir)
+                    && let Some(victim) = cache.keys().next().cloned()
+                {
+                    cache.remove(&victim);
                 }
                 cache.insert(dir.clone(), (stat, paths));
             }

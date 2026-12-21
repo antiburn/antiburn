@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use antiburn_local::analysis::{
-    CompositeSink, EvidenceCoverage, EvidenceSource, EvidenceValue, FenceScope, MemoryTurnRowStore,
-    RawSource, SessionEvidence, SessionEvidenceAccumulator, SessionInput,
+    CompositeSink, CoverageReason, EvidenceCoverage, EvidenceSource, EvidenceValue, FenceScope,
+    MemoryTurnRowStore, RawSource, SessionEvidence, SessionEvidenceAccumulator, SessionInput,
     SessionMetricsAccumulator, SourceFormat, SourceKind, ToolCategory, ToolClass, TurnRowSink,
     TurnRowStore, TurnSessionKey, query_turn_content, reader_for,
 };
@@ -415,6 +415,58 @@ fn missing_model_keeps_tool_calls_but_a_missing_name_blocks_absence_claims() {
         };
         assert!(observed.by_name.contains_key("deploy"));
     }
+}
+
+#[test]
+fn brain_inline_tool_names_distinguish_invalid_aliases_from_unnamed_results() {
+    for step in [
+        r#"{"type":"TOOL","toolName":"read_file"}"#,
+        r#"{"type":"TOOL","tool_name":"read_file"}"#,
+        r#"{"type":"TOOL","name":"read_file"}"#,
+        r#"{"type":"TOOL","toolCall":{"name":"read_file"}}"#,
+        r#"{"type":"TOOL","tool":{"name":"read_file"}}"#,
+        r#"{"type":"TOOL","action":{"name":"read_file"}}"#,
+    ] {
+        let valid = evidence(&input(RawSource::Jsonl(format!(
+            "{step}\n{{\"type\":\"VIEW_FILE\"}}"
+        ))));
+        let EvidenceValue::Complete(tools) = valid.tools else {
+            panic!("missing time alone must preserve {step}");
+        };
+        assert_eq!(tools.by_name["read_file"].calls, 1);
+
+        for invalid in ["null", "7", r#""""#, r#""   ""#] {
+            let damaged = step.replace("\"read_file\"", invalid);
+            let source = format!("{damaged}\n{{\"type\":\"TOOL\",\"name\":\"deploy\"}}");
+            let partial = evidence(&input(RawSource::Jsonl(source)));
+            let EvidenceValue::Partial {
+                observed,
+                reason: CoverageReason::MalformedRecord,
+            } = partial.tools
+            else {
+                panic!("{damaged} must prevent complete tool evidence");
+            };
+            assert_eq!(observed.by_name.len(), 1);
+            assert_eq!(observed.by_name["deploy"].calls, 1);
+        }
+    }
+}
+
+#[test]
+fn brain_invalid_alias_preserves_valid_names_on_the_same_step() {
+    let source = r#"{"type":"TOOL","toolName":"","action":{"name":"read_file"}}
+{"type":"TOOL","tool_calls":[{"name":"deploy"}],"tool":{"name":false}}"#;
+    let partial = evidence(&input(RawSource::Jsonl(source.into())));
+    assert_eq!(partial.diagnostics.records_unusable, 2);
+    let EvidenceValue::Partial {
+        observed,
+        reason: CoverageReason::MalformedRecord,
+    } = partial.tools
+    else {
+        panic!("invalid aliases must prevent complete tool evidence");
+    };
+    assert_eq!(observed.by_name["read_file"].calls, 1);
+    assert_eq!(observed.by_name["deploy"].calls, 1);
 }
 
 #[test]

@@ -921,6 +921,37 @@ fn an_evidence_bearing_unrecognized_record_still_fails_closed() {
 }
 
 #[test]
+fn record_loss_priority_depends_on_source_and_keeps_the_first_tie() {
+    use CoverageReason::{AttributionIncomplete, CapExceeded, MalformedRecord, PinnedPrefix};
+
+    for (first, second) in [
+        (AttributionIncomplete, CapExceeded),
+        (CapExceeded, AttributionIncomplete),
+    ] {
+        let mut ordinary = accumulator(true);
+        let mut brain = accumulator(true);
+        brain.capabilities.source_format = crate::analysis::SourceFormat::AntigravityBrainJsonl;
+        for reason in [first, second] {
+            ordinary.set_record_loss_reason(reason);
+            brain.set_record_loss_reason(reason);
+        }
+        assert_eq!(ordinary.record_loss_reason, Some(AttributionIncomplete));
+        assert_eq!(brain.record_loss_reason, Some(CapExceeded));
+        for reason in [
+            MalformedRecord,
+            PinnedPrefix,
+            CapExceeded,
+            AttributionIncomplete,
+        ] {
+            ordinary.set_record_loss_reason(reason);
+            brain.set_record_loss_reason(reason);
+        }
+        assert_eq!(ordinary.record_loss_reason, Some(AttributionIncomplete));
+        assert_eq!(brain.record_loss_reason, Some(MalformedRecord));
+    }
+}
+
+#[test]
 fn brain_tools_are_complete_only_for_attribution_loss_alone() {
     let brain = || {
         SessionEvidenceAccumulator::new(EvidenceSource {

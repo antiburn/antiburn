@@ -31,26 +31,8 @@ fn file_backed_store() -> (tempfile::TempDir, Store) {
     (directory, store)
 }
 
-#[test]
-fn report_policy_reads_avoid_the_writer_and_reject_changed_preferences() {
-    let (_dir, writer) = file_backed_store();
-    let reader = writer
-        .open_reader(crate::UI_READ_STORE_BUSY_TIMEOUT)
-        .unwrap();
-    let guard = writer.lock();
-    let (enabled, revision) = reader.check_preferences_snapshot().unwrap();
-    let yaml = crate::jev::settings::yaml_discovery_enabled(&reader);
-    assert_eq!(reader.check_preferences_revision().unwrap(), revision);
-    super::ensure_checks_report_policy(&reader, revision, yaml).unwrap();
-    drop(guard);
-
-    let detector = antiburn_local::insights::DetectorId::UnusedSkills;
-    writer
-        .set_check_enabled(detector, !enabled.contains(&detector))
-        .unwrap();
-    let _guard = writer.lock();
-    assert!(super::ensure_checks_report_policy(&reader, revision, yaml).is_err());
-}
+#[path = "tests/reader_routing_integration_tests.rs"]
+mod reader_routing_integration_tests;
 
 /// One bound session with a priced turn, a five-hour quota period and
 /// observation, and a learned factor point: enough for every routed

@@ -9,24 +9,53 @@ async fn native_pi_requires_the_original_file_generation() {
 
     let header = "{\"type\":\"session\",\"id\":\"first\"}\n";
     tokio::fs::write(&path, header).await.unwrap();
-    let (read, _) = read_native_transcript(&path, AgentKind::Pi).await.unwrap();
-    let original = read.stat.unwrap();
-    assert!(same_pi_generation(&path, Some(&original)).await);
+    let original = read_native_transcript(&path, AgentKind::Pi).await.unwrap();
     let mut unidentified = original.clone();
-    unidentified.identity = None;
-    assert!(!same_pi_generation(&path, Some(&unidentified)).await);
+    unidentified.0.stat.as_mut().unwrap().identity = None;
+    assert!(validate_pi_preview(&path, unidentified).await.is_none());
+
+    let mut edited = original.clone();
+    edited.0.stat.as_mut().unwrap().modified_nanos = Some(-1);
+    assert!(validate_pi_preview(&path, edited).await.is_none());
 
     tokio::fs::rename(&path, dir.path().join("old.jsonl"))
         .await
         .unwrap();
-    assert!(!same_pi_generation(&path, Some(&original)).await);
+    assert!(validate_pi_preview(&path, original.clone()).await.is_none());
     tokio::fs::write(&path, header).await.unwrap();
-    assert!(!same_pi_generation(&path, Some(&original)).await);
-    let (read, _) = read_native_transcript(&path, AgentKind::Pi).await.unwrap();
+    assert!(validate_pi_preview(&path, original.clone()).await.is_none());
     tokio::fs::write(&path, format!("{header}{{}}\n"))
         .await
         .unwrap();
-    assert!(!same_pi_generation(&path, read.stat.as_ref()).await);
+    assert!(validate_pi_preview(&path, original).await.is_none());
+}
+
+#[tokio::test]
+async fn native_pi_rereads_the_preview_after_an_append() {
+    use tokio::io::AsyncWriteExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let header = "{\"type\":\"session\",\"id\":\"first\",\"cwd\":\"/a\"}\n";
+    tokio::fs::write(&path, header).await.unwrap();
+    let preview = read_preview(&path, AgentKind::Pi).await.unwrap();
+    let line = "{\"type\":\"session_info\",\"name\":\"new\"}\n";
+    let mut file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .await
+        .unwrap();
+    file.write_all(line.as_bytes()).await.unwrap();
+    file.flush().await.unwrap();
+    drop(file);
+
+    let (read, _) = validate_pi_preview(&path, preview).await.unwrap();
+    let full = format!("{header}{line}");
+    assert_eq!(read.content.as_deref(), Some(full.as_str()));
+    assert_eq!(read.stat, pi_path_stat(&path).await);
+    assert_eq!(read.metadata.session_id.as_deref(), Some("first"));
+    assert_eq!(read.metadata.cwd.as_deref(), Some("/a"));
+    assert_eq!(read.metadata.title.as_deref(), Some("new"));
 }
 
 #[test]

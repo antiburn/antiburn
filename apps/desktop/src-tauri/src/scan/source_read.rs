@@ -37,7 +37,7 @@ pub(super) struct ScanRead {
 }
 
 impl ScanRead {
-    fn parent_matches(&self, previous: &SessionRecord) -> bool {
+    pub(super) fn parent_matches(&self, previous: &SessionRecord) -> bool {
         let Some(stat) = self.source.stat.clone() else {
             return false;
         };
@@ -61,48 +61,40 @@ impl ScanRead {
     }
 }
 
+type FamilyCursor = (PathBuf, u64, Vec<(PathBuf, String, serde::de::IgnoredAny)>);
+
 /// The previous event can belong to a worker whose last useful line moved
 /// outside the tail. Keep it only for the same parent and child roster.
 pub(super) fn keep_child_activity(
-    agent: AgentKind,
     previous: &SessionRecord,
     read: &ScanRead,
     cursor: &str,
+    allow_growth: bool,
 ) -> bool {
-    if previous.subagent_count == 0
-        || cursor.is_empty()
-        || !(read.parent_matches(previous) || read.grew_since(previous))
+    if cursor.is_empty()
+        || !(read.parent_matches(previous) || (allow_growth && read.grew_since(previous)))
     {
         return false;
     }
-    if agent == AgentKind::Claude {
-        type ClaudeCursor = (PathBuf, u64, Vec<(PathBuf, String, serde::de::IgnoredAny)>);
-        let (Ok((old_parent, _, old)), Ok((parent, _, new))) = (
-            serde_json::from_str::<ClaudeCursor>(&previous.activity_cursor),
-            serde_json::from_str::<ClaudeCursor>(cursor),
-        ) else {
-            return false;
-        };
-        return parent == old_parent
-            && old.len() == new.len()
-            && !old.is_empty()
-            && old
-                .iter()
-                .zip(&new)
-                .all(|((path, before, _), (current, after, _))| {
-                    path == current && (before == after || generation_grew(before, after))
-                });
+    if cursor == previous.activity_cursor {
+        return true;
     }
-    let (Ok(old), Ok(new)) = (
-        serde_json::from_str::<Vec<[String; 3]>>(&previous.activity_cursor),
-        serde_json::from_str::<Vec<[String; 3]>>(cursor),
+    let (Ok((old_parent, _, old)), Ok((parent, _, new))) = (
+        serde_json::from_str::<FamilyCursor>(&previous.activity_cursor),
+        serde_json::from_str::<FamilyCursor>(cursor),
     ) else {
         return false;
     };
-    old.len() == new.len() && old.len() > 1 && old.iter().zip(&new).all(|(before, after)| {
-        before[..2] == after[..2]
-            && matches!((before[2].parse::<u64>(), after[2].parse::<u64>()), (Ok(a), Ok(b)) if a <= b)
-    })
+    parent == old_parent
+        && old.len() == new.len()
+        && !old.is_empty()
+        && old
+            .iter()
+            .zip(&new)
+            .all(|((path, before, _), (current, after, _))| {
+                path == current
+                    && (before == after || (allow_growth && generation_grew(before, after)))
+            })
 }
 
 fn generation_grew(before: &str, after: &str) -> bool {
@@ -114,6 +106,162 @@ fn generation_grew(before: &str, after: &str) -> bool {
 
 fn same_file_grew(old: &SourceStat, new: &SourceStat) -> bool {
     old.identity.is_some() && old.identity == new.identity && old.size < new.size
+}
+
+/// Keep each tail's timestamp so one worker cannot hide another's activity.
+pub(super) async fn worker_activity(
+    children: &[PathBuf],
+    agent: AgentKind,
+) -> Vec<(&PathBuf, Option<i64>)> {
+    let mut workers = Vec::with_capacity(children.len());
+    for child in children {
+        let at = super::session_source_tail(&SessionSource::File(child.clone()))
+            .await
+            .and_then(|tail| scanner::max_activity_event_epoch(&tail, agent));
+        workers.push((child, at));
+    }
+    workers
+}
+
+/// Check each changed Claude transcript whose own bounded reads did not
+/// reveal a newer event. An unchanged transcript cannot
+/// improve on the previous maximum. Check those files only if the changed
+/// files lost that event and the cursor does not identify its owner.
+/// Include the parent only when the preview did not cover it.
+pub(super) async fn recover_family_activity(
+    parent: Option<(&PathBuf, Option<i64>)>,
+    workers: &[(&PathBuf, Option<i64>)],
+    agent: AgentKind,
+    previous: &SessionRecord,
+    read: Option<&ScanRead>,
+    visible: Option<i64>,
+    cursor: &str,
+) -> Option<i64> {
+    let epoch = previous.updated_at_epoch?;
+    let previous_cursor = &previous.activity_cursor;
+    let needs_recovery = |at: Option<i64>| match agent {
+        AgentKind::Claude => Some(epoch) >= at,
+        AgentKind::Pi | AgentKind::Codex => {
+            Some(epoch) > visible
+                && previous.subagent_count > 0
+                && previous_cursor.starts_with("[[")
+        }
+        _ => false,
+    };
+    let parent = parent.filter(|(_, at)| needs_recovery(*at));
+    if parent.is_none() && !workers.iter().any(|(_, at)| needs_recovery(*at)) {
+        return None;
+    }
+    let mut changed = Vec::new();
+    let mut unchanged = Vec::new();
+    if agent == AgentKind::Claude
+        && let (Ok((_, _, old)), Ok((_, _, new))) = (
+            serde_json::from_str::<FamilyCursor>(previous_cursor),
+            serde_json::from_str::<FamilyCursor>(cursor),
+        )
+    {
+        let generations: std::collections::HashMap<_, _> = old
+            .into_iter()
+            .map(|(path, stamp, _)| (path, stamp))
+            .collect();
+        for ((path, stamp, _), (_, at)) in new.into_iter().zip(workers) {
+            if !needs_recovery(*at) {
+                continue;
+            }
+            if generations.get(&path) == Some(&stamp) {
+                unchanged.push(path);
+            } else {
+                changed.push(path);
+            }
+        }
+    } else {
+        changed.extend(
+            workers
+                .iter()
+                .filter(|(_, at)| needs_recovery(*at))
+                .map(|(path, _)| (*path).clone()),
+        );
+    }
+    if let Some((path, _)) = parent {
+        if agent == AgentKind::Claude && read.is_some_and(|read| read.parent_matches(previous)) {
+            unchanged.push(path.clone());
+        } else {
+            changed.push(path.clone());
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut latest = visible.filter(|_| agent == AgentKind::Claude);
+        for path in &changed {
+            latest = latest.max(file_activity(path, agent, epoch));
+            if agent != AgentKind::Claude && latest.is_some() {
+                return latest;
+            }
+        }
+        for path in &unchanged {
+            if latest >= Some(epoch) {
+                break;
+            }
+            latest = latest.max(file_activity(path, agent, epoch));
+        }
+        latest
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Only accept an event that still exists in the same file generation.
+fn file_activity(path: &std::path::Path, agent: AgentKind, epoch: i64) -> Option<i64> {
+    use antiburn_local::discovery::{ACTIVITY_TAIL_BYTES, SourceStat, source_path_access};
+    use std::io::{BufRead, BufReader, Read};
+    let open = || {
+        if !source_path_access(path).is_allowed() {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let stat = SourceStat::from_open_std_file(&file)?;
+        stat.identity.as_ref()?;
+        stat.modified_nanos?;
+        stat.changed_nanos?;
+        Some((file, stat))
+    };
+    let (file, stat) = open()?;
+    // The tail already covers every record in a small transcript.
+    if agent == AgentKind::Claude && stat.size <= ACTIVITY_TAIL_BYTES {
+        return None;
+    }
+    let mut latest = None;
+    let mut reader = BufReader::new(file.take(stat.size));
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let bytes = reader
+            .by_ref()
+            .take(ACTIVITY_TAIL_BYTES + 1)
+            .read_until(b'\n', &mut line)
+            .ok()?;
+        if bytes == 0 {
+            break;
+        }
+        if bytes as u64 > ACTIVITY_TAIL_BYTES {
+            if !line.ends_with(b"\n") {
+                reader.skip_until(b'\n').ok()?;
+            }
+            continue;
+        }
+        if let Ok(text) = std::str::from_utf8(&line)
+            && let Some(at) = scanner::max_activity_event_epoch(text, agent)
+        {
+            if agent == AgentKind::Claude {
+                latest = latest.max(Some(at));
+            } else if at == epoch {
+                latest = Some(at);
+                break;
+            }
+        }
+    }
+    let latest = latest?;
+    (open()?.1 == stat).then_some(latest)
 }
 
 fn has_transcript_activity(agent: AgentKind) -> bool {

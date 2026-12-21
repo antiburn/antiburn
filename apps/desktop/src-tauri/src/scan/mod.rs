@@ -664,6 +664,15 @@ impl ScanController {
         pending.take_live()
     }
 
+    fn has_pending_burst(&self) -> bool {
+        !self
+            .pending_burst
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+    }
+
+    #[cfg(test)]
     fn peek_burst(&self) -> Option<watch::WatchBurst> {
         let bursts = self
             .pending_burst
@@ -3487,7 +3496,6 @@ fn opencode_header_matches(previous: &SessionRecord, header: &scanner::SessionMe
 }
 
 /// Stat the children and read Claude sidecars in one blocking task per parent.
-/// Include the file generation for Claude children that can change without growing.
 /// Refresh legacy size cursors once. They cannot rule out a same-size replacement.
 async fn source_activity_cursor(
     agent: AgentKind,
@@ -3501,32 +3509,28 @@ async fn source_activity_cursor(
     let parent = parent.to_path_buf();
     let children = children.to_vec();
     tokio::task::spawn_blocking(move || {
-        if agent == AgentKind::Claude {
-            use antiburn_local::discovery::source_version::{
-                claude_child_generation, claude_sidecar_fingerprint,
+        use antiburn_local::discovery::source_version::{
+            claude_child_generation as file_generation, claude_sidecar_fingerprint,
+        };
+        let mut generations = Vec::with_capacity(children.len());
+        for path in &children {
+            let generation = match file_generation(path) {
+                Some(generation) => generation,
+                // A child can disappear after listing. Other errors leave
+                // its identity unknown, so do not cache those failures.
+                None if agent == AgentKind::Claude && !path.try_exists().ok()? => {
+                    "missing".to_owned()
+                }
+                None => return None,
             };
-            let mut generations = Vec::with_capacity(children.len());
-            for path in &children {
-                let generation = match claude_child_generation(path) {
-                    Some(generation) => generation,
-                    // A child can disappear after listing. Other errors leave
-                    // its identity unknown, so do not cache those failures.
-                    None if !path.try_exists().ok()? => "missing".to_owned(),
-                    None => return None,
-                };
-                let sidecar = claude_sidecar_fingerprint(path).ok()?;
-                generations.push((path, generation, sidecar));
-            }
-            return serde_json::to_string(&(parent, size, generations)).ok();
+            let sidecar = if agent == AgentKind::Claude {
+                Some(claude_sidecar_fingerprint(path).ok()?)
+            } else {
+                None
+            };
+            generations.push((path, generation, sidecar));
         }
-        let child_sizes = children
-            .into_iter()
-            .map(|path| {
-                let size = std::fs::metadata(&path).ok().map(|meta| meta.len());
-                (path, size)
-            })
-            .collect::<Vec<_>>();
-        Some(activity_cursor(&parent, size, &child_sizes))
+        serde_json::to_string(&(parent, size, generations)).ok()
     })
     .await
     .ok()
@@ -3547,10 +3551,8 @@ async fn reuse_unchanged_record(
     if cursor != previous.activity_cursor {
         return None;
     }
-    // An "event" row takes its activity from transcript content, and the
-    // cursor covers the sizes of that content. Any other row tracks the file
-    // mtime. A rewrite can keep the size, so such a row also needs the same
-    // discovered mtime before the pass can reuse it.
+    // Only event rows use transcript activity. Other rows must also match
+    // the discovered mtime before the pass can reuse them.
     let mtime_matches =
         previous.activity_source == "event" || previous.updated_at_epoch == log.updated_at;
     if !mtime_matches {
@@ -3600,15 +3602,22 @@ async fn semantic_activity_for_log(
     // A prior event can be outside the parent preview or a worker tail.
     let preview = read.and_then(|read| read.source.content.as_deref());
     let preview_is_complete = preview.is_some_and(|content| size <= content.len() as u64);
+    let verify_claude = log.agent_type == AgentKind::Claude && log.environment.is_native();
     let mut latest = previous
         .filter(|state| state.activity_source == "event")
         .filter(|state| {
-            read.is_none_or(|read| {
-                (!preview_is_complete && read.grew_since(state))
-                    || source_read::keep_child_activity(log.agent_type, state, read, &cursor)
-            })
+            if state.subagent_count > 0 {
+                return read.map_or(!verify_claude, |read| {
+                    source_read::keep_child_activity(state, read, &cursor, !verify_claude)
+                });
+            }
+            if verify_claude {
+                return children.is_empty() && read.is_some_and(|read| read.parent_matches(state));
+            }
+            read.is_none_or(|read| !preview_is_complete && read.grew_since(state))
         })
         .and_then(|state| state.updated_at_epoch);
+    let reused_activity = latest.is_some();
 
     // `describe_one_with_activity` already fetched the bounded preview for
     // metadata/title work. Reuse it for normal-sized files; larger files use
@@ -3619,17 +3628,25 @@ async fn semantic_activity_for_log(
         latest = latest.max(scanner::max_activity_event_epoch(&tail, log.agent_type));
     }
 
-    // Child transcripts are separate append-only files. Their semantic work
-    // belongs to the orchestrator's activity row; child mtimes are discovery
-    // hints only.
-    for child in children {
-        let child_source = SessionSource::File(child.clone());
-        if let Some(epoch) = session_source_tail(&child_source)
-            .await
-            .and_then(|tail| scanner::max_activity_event_epoch(&tail, log.agent_type))
-        {
-            latest = Some(latest.map_or(epoch, |current| current.max(epoch)));
-        }
+    let parent_activity = latest;
+    let workers = source_read::worker_activity(children, log.agent_type).await;
+    latest = latest.max(workers.iter().filter_map(|(_, at)| *at).max());
+
+    if !reused_activity
+        && log.environment.is_native()
+        && let Some(previous) = previous.filter(|state| state.activity_source == "event")
+    {
+        let recovered = source_read::recover_family_activity(
+            (!preview_is_complete).then_some((path, parent_activity)),
+            &workers,
+            log.agent_type,
+            previous,
+            read,
+            latest,
+            &cursor,
+        )
+        .await;
+        latest = latest.max(recovered);
     }
 
     match latest {

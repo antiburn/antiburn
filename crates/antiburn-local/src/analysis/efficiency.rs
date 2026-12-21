@@ -896,6 +896,31 @@ mod tests {
     }
 
     #[test]
+    fn resumed_keyed_turn_uses_the_final_tier() {
+        let mut reducer = EfficiencyReducer::default();
+        let mut input = EfficiencyInput {
+            ordinal: 0,
+            ts_ms: Some(1),
+            role: Role::Assistant,
+            source: EventSource::Parent,
+            message_id: Some("message"),
+            model: Some("gpt-6-astra"),
+            speed: None,
+            usage: turn(1, 0, 500_000, 0, 0).usage,
+        };
+        reducer.observe(input);
+        let bytes = postcard::to_allocvec(&reducer).unwrap();
+        let mut resumed: EfficiencyReducer = postcard::from_bytes(&bytes).unwrap();
+        input.ordinal = 1;
+        input.model = None;
+        input.speed = Some("ultrafast");
+        resumed.observe(input);
+        let totals = resumed.finish(None);
+        assert_eq!(totals.priced_turns, 1);
+        assert!((totals.total_usd - 300.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn ultrafast_survives_model_backfill_and_session_fallback() {
         let mut speed = turn(1, 0, 500_000, 0, 0);
         speed.message_id = Some("message".into());

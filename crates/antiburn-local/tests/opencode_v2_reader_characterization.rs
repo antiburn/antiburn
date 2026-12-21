@@ -1254,6 +1254,11 @@ fn proven_subagent_launches_exclude_continuations_provider_calls_and_unbound_chi
         metrics.record(NormalizedRecord::MetricsEvent(Box::new(event)));
     }
     let summary = sink.summary.unwrap();
+    assert!(
+        summary
+            .coverage_gaps
+            .contains(&antiburn_local::analysis::PartialReason::MalformedRecord)
+    );
     row_sink.finish(summary.clone());
     metrics.finish(summary.clone());
     assert_eq!(

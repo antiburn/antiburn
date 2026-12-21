@@ -2765,20 +2765,26 @@ fn step_to_event(step: &Value, sink: &mut dyn RecordSink) -> Option<NormalizedEv
     // result steps (VIEW_FILE, GREP_SEARCH, …). The names live in `tool_calls`,
     // so read them off every step regardless of role.
     push_tool_calls(obj, &mut ev);
-    if let Some(calls) = obj.get("tool_calls").filter(|calls| !calls.is_null())
-        && calls
-            .as_array()
-            .is_none_or(|calls| calls.len() != ev.tools.len())
-    {
-        sink.record(NormalizedRecord::Unusable(PartialReason::MalformedRecord));
+    let mut malformed = obj
+        .get("tool_calls")
+        .filter(|calls| !calls.is_null())
+        .is_some_and(|calls| {
+            calls
+                .as_array()
+                .is_none_or(|calls| calls.len() != ev.tools.len())
+        });
+    if role == Role::Tool {
+        let (name, invalid_alias) = inline_tool_name(obj);
+        malformed |= invalid_alias;
+        if ev.tools.is_empty()
+            && let Some(name) = name
+        {
+            let input = obj.get("args").or_else(|| obj.get("input"));
+            ev.tools.push(tool_call_from_input(name, input));
+        }
     }
-    // Fallback: a Tool-role step that names its tool inline (no tool_calls).
-    if ev.tools.is_empty()
-        && role == Role::Tool
-        && let Some(name) = tool_name(obj)
-    {
-        let input = obj.get("args").or_else(|| obj.get("input"));
-        ev.tools.push(tool_call_from_input(&name, input));
+    if malformed {
+        sink.record(NormalizedRecord::Unusable(PartialReason::MalformedRecord));
     }
 
     ev.usage = parse_usage(obj.get("usage"));
@@ -2898,15 +2904,18 @@ fn step_content_parts(step: &Value, role: Role) -> Vec<ContentPart> {
         return parts;
     }
 
-    let tool_name = tool_name(object).or_else(|| {
-        object
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .and_then(|calls| calls.first())
-            .and_then(|call| call.get("name"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    });
+    let tool_name = inline_tool_name(object)
+        .0
+        .or_else(|| {
+            object
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .and_then(|calls| calls.first())
+                .and_then(|call| call.get("name"))
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+        })
+        .map(str::to_owned);
     let call_id = object
         .get("tool_call_id")
         .or_else(|| object.get("toolCallId"))
@@ -3013,27 +3022,25 @@ fn push_tool_calls(obj: &serde_json::Map<String, Value>, ev: &mut NormalizedEven
     }
 }
 
-/// Pull a tool name from the first present of the likely field locations.
-fn tool_name(obj: &serde_json::Map<String, Value>) -> Option<String> {
-    let direct = obj
-        .get("toolName")
-        .or_else(|| obj.get("tool_name"))
-        .or_else(|| obj.get("name"))
-        .and_then(|v| v.as_str());
-    if let Some(name) = direct.filter(|n| !n.is_empty()) {
-        return Some(name.to_string());
-    }
-    for container in ["toolCall", "tool", "action"] {
-        if let Some(name) = obj
-            .get(container)
-            .and_then(|c| c.get("name"))
-            .and_then(|v| v.as_str())
-            .filter(|n| !n.is_empty())
-        {
-            return Some(name.to_string());
+/// Return the first usable name and flag any invalid explicit name.
+/// Action results can omit all names when the planner already lists the call.
+fn inline_tool_name(obj: &serde_json::Map<String, Value>) -> (Option<&str>, bool) {
+    let direct = ["toolName", "tool_name", "name"]
+        .into_iter()
+        .filter_map(|key| obj.get(key));
+    let nested = ["toolCall", "tool", "action"]
+        .into_iter()
+        .filter_map(|key| obj.get(key)?.get("name"));
+    let mut name = None;
+    let mut malformed = false;
+    for value in direct.chain(nested) {
+        if let Some(valid) = value.as_str().filter(|s| !s.trim().is_empty()) {
+            name.get_or_insert(valid);
+        } else {
+            malformed = true;
         }
     }
-    None
+    (name, malformed)
 }
 
 #[cfg(test)]

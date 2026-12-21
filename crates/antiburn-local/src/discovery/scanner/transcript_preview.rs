@@ -75,13 +75,21 @@ impl PreviewCache {
 }
 
 /// Read a local file preview and its latest activity from the same open file.
-/// For Pi, return `None` if the path no longer identifies the same file generation.
+/// Retry once if a Pi file grows. Reject replacements and unstable retries.
 /// Callers must read the tail and child files separately. Use `session_log_read`
 /// for mounted WSL logs because they need title lookup and path conversion.
 pub async fn read_native_transcript(
     path: &Path,
     agent: AgentKind,
 ) -> Option<(SourceRead, Option<i64>)> {
+    let preview = read_preview(path, agent).await?;
+    if agent == AgentKind::Pi {
+        return validate_pi_preview(path, preview).await;
+    }
+    Some(preview)
+}
+
+async fn read_preview(path: &Path, agent: AgentKind) -> Option<(SourceRead, Option<i64>)> {
     let (stat, head_hash, content) = read_file_source(path)
         .await
         .map_or((None, None, None), |(stat, hash, content)| {
@@ -106,9 +114,6 @@ pub async fn read_native_transcript(
         metadata,
     )
     .await;
-    if agent == AgentKind::Pi && !same_pi_generation(path, stat.as_ref()).await {
-        return None;
-    }
     Some((
         SourceRead {
             metadata,
@@ -120,15 +125,34 @@ pub async fn read_native_transcript(
     ))
 }
 
-/// Reopen the path after parsing. The original handle cannot detect a replacement.
-async fn same_pi_generation(path: &Path, original: Option<&SourceStat>) -> bool {
-    let Some(original) = original.filter(|stat| stat.identity.is_some()) else {
-        return false;
-    };
-    let Ok(current) = source_fs::asynchronous::open(path).await else {
-        return false;
-    };
-    SourceStat::from_open_file(&current).await.as_ref() == Some(original)
+/// Growth can include edits to earlier lines. Read the whole preview again
+/// and check that the path still names the original file after parsing.
+async fn validate_pi_preview(
+    path: &Path,
+    preview: (SourceRead, Option<i64>),
+) -> Option<(SourceRead, Option<i64>)> {
+    let original = preview.0.stat.as_ref()?;
+    let current = pi_path_stat(path).await?;
+    if original == &current {
+        return Some(preview);
+    }
+    if original.identity != current.identity || current.size <= original.size {
+        return None;
+    }
+    let retry = read_preview(path, AgentKind::Pi).await?;
+    let stat = retry.0.stat.as_ref()?;
+    if stat.identity != current.identity || stat.size < current.size {
+        return None;
+    }
+    (stat == &pi_path_stat(path).await?).then_some(retry)
+}
+
+/// Reopen the path because the original handle cannot detect a replacement.
+async fn pi_path_stat(path: &Path) -> Option<SourceStat> {
+    let file = source_fs::asynchronous::open(path).await.ok()?;
+    SourceStat::from_open_file(&file)
+        .await
+        .filter(|stat| stat.identity.is_some())
 }
 
 fn parse_preview(

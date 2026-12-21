@@ -414,6 +414,41 @@ fn cached_skill_tokens_cannot_bypass_admission_or_restore_removed_definitions() 
 
 #[cfg(unix)]
 #[test]
+fn full_skill_cache_accepts_new_definitions_and_refreshes_edits() {
+    let (_temporary, home, _) = roots();
+    let path = home.join(".claude/skills/review/SKILL.md");
+    write(&path, "---\nname: review\ndescription: Short.\n---\n");
+    let metadata = fs::metadata(&path).unwrap();
+    let context = ConfigContext::native(AgentKind::Claude, &home, None);
+    let cache = ReportSkillRoots::default();
+    cache
+        .definitions
+        .borrow_mut()
+        .extend((0..MAX_CACHED_SKILL_DEFINITIONS).map(|i| {
+            (
+                home.join(i.to_string()),
+                (skill_version(&metadata).unwrap(), None),
+            )
+        }));
+    let discover = || {
+        ResourceInventory::discover_with_skill_roots(&context, [], None, None, Some(&cache))
+            .unwrap();
+        assert_eq!(
+            cache.definitions.borrow().len(),
+            MAX_CACHED_SKILL_DEFINITIONS
+        );
+    };
+    discover();
+    discover();
+    assert_eq!(cache.reads.get(), 1);
+    write(&path, "---\nname: review\n---\n");
+    discover();
+    discover();
+    assert_eq!(cache.reads.get(), 2);
+}
+
+#[cfg(unix)]
+#[test]
 fn cached_skill_tokens_reject_replacements_with_matching_size_and_mtime() {
     let (_temporary, home, _) = roots();
     let path = home.join(".claude/skills/review/SKILL.md");

@@ -1440,6 +1440,9 @@ Antigravity brain records are pinned to `nizos/probity` commit
 `f750c1d82d2bcc842d4bfe7f00401758a3584b56`. Only scalar `USER_INPUT` content
 with `source: USER_EXPLICIT` establishes human origin. Nested and cascade
 compatibility text remains unknown authority and creates an attribution gap.
+Brain tool steps accept `toolName`, `tool_name`, `name`, and a `name` inside
+`toolCall`, `tool`, or `action`. Each explicit name must be a nonblank string.
+An action result can omit the name when the planner lists the call.
 The agy 1.0.16 SQLite subset requires `user_version = 1`; its decoder pin is
 `ccusage` commit `90e296efd1bdd25a9db07019854255284588d720`. A brain companion
 must match the owning database stem and is rechecked during claimed reads.
@@ -1720,9 +1723,10 @@ historical YAML assessments.
 
 ## Desktop Refresh
 
-Desktop checks the identity and timestamps of a native Pi file again after
-parsing its preview. If the file changed or disappeared, Desktop discards
-the preview. For Claude sessions with workers, Desktop refreshes older
+Desktop rechecks the identity, size, and timestamps of a native Pi file after
+parsing its preview. If the same file grew, Desktop retries once and checks
+the new preview again. It rejects replacements and unstable reads.
+For Claude sessions with workers, Desktop refreshes older
 size-only cursors once. A replacement worker can have the same size.
 
 The desktop watcher requests a scoped refresh when a native source changes.

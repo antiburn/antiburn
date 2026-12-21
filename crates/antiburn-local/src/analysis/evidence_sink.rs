@@ -976,8 +976,7 @@ impl SessionEvidenceAccumulator {
         }
     }
 
-    /// A specific child loss reason replaces a cap reason. The cap is the
-    /// weakest claim — the same rule [`Self::set_record_loss_reason`] uses.
+    /// A specific child loss reason replaces a cap reason.
     fn set_child_loss_reason(&mut self, reason: CoverageReason) {
         if self.child_loss_reason.is_none()
             || (self.child_loss_reason == Some(CoverageReason::CapExceeded)
@@ -1846,22 +1845,17 @@ impl SessionEvidenceAccumulator {
     }
 
     fn set_record_loss_reason(&mut self, reason: CoverageReason) {
-        // Only attribution loss leaves Brain tool calls complete. Preserve
-        // any other loss, even a cap, regardless of observation order.
-        if self.capabilities.source_format == crate::analysis::SourceFormat::AntigravityBrainJsonl {
-            if self.record_loss_reason == Some(CoverageReason::AttributionIncomplete) {
-                self.record_loss_reason = Some(reason);
-                return;
-            }
-            if reason == CoverageReason::AttributionIncomplete && self.record_loss_reason.is_some()
-            {
-                return;
-            }
-        }
-        // A specific loss reason replaces a cap reason. The cap is the weakest claim.
-        if self.record_loss_reason.is_none()
-            || (self.record_loss_reason == Some(CoverageReason::CapExceeded)
-                && reason != CoverageReason::CapExceeded)
+        // Only attribution loss leaves Brain tool calls complete.
+        let brain =
+            self.capabilities.source_format == crate::analysis::SourceFormat::AntigravityBrainJsonl;
+        let priority = |loss| match loss {
+            CoverageReason::AttributionIncomplete if brain => 0,
+            CoverageReason::CapExceeded => 1,
+            _ => 2,
+        };
+        if self
+            .record_loss_reason
+            .is_none_or(|current| priority(reason) > priority(current))
         {
             self.record_loss_reason = Some(reason);
         }

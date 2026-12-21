@@ -27,6 +27,9 @@ pub mod skill_definitions;
 const MAX_RESOURCES: usize = 512;
 const MAX_DIRECTORY_ENTRIES: usize = 256;
 const MAX_SKILL_DIRECTORIES: usize = 4096;
+#[cfg(unix)]
+const MAX_CACHED_SKILL_DEFINITIONS: usize = 4096;
+const MAX_CACHED_SKILL_LISTINGS: usize = 4096;
 const MAX_RESOURCE_NAME_BYTES: usize = 256;
 const PI_MCP_PACKAGE: &str = "pi-mcp-extension";
 const PI_MCP_VERSION: &str = "1.5.0";
@@ -539,7 +542,8 @@ fn object<'a>(
 }
 
 /// Share only the cost of unchanged global definitions within one report.
-/// Each workspace lists current entries and checks access before reuse.
+/// List each directory again to check read access and find changes inside
+/// categories that do not change the root directory's timestamps.
 #[derive(Default)]
 pub(crate) struct ReportSkillRoots {
     definitions: std::cell::RefCell<BTreeMap<PathBuf, (SkillVersion, Option<u64>)>>,
@@ -613,16 +617,17 @@ fn skill_definition_tokens(
     #[cfg(unix)]
     if let Some((cache, version)) = pending
         && file.identity == version.identity
-        && cache.definitions.borrow().len() < MAX_SKILL_DIRECTORIES
     {
         check()?;
         if let Ok(after) = std::fs::symlink_metadata(path)
             && skill_version(&after).as_ref() == Some(&version)
         {
-            cache
-                .definitions
-                .borrow_mut()
-                .insert(path.to_owned(), (version, tokens));
+            let mut definitions = cache.definitions.borrow_mut();
+            if definitions.len() >= MAX_CACHED_SKILL_DEFINITIONS && !definitions.contains_key(path)
+            {
+                definitions.pop_first();
+            }
+            definitions.insert(path.to_owned(), (version, tokens));
         }
     }
     Ok(tokens)
@@ -854,9 +859,9 @@ fn skill_listing_tokens(bytes: &[u8]) -> Option<u64> {
     let frontmatter = text.strip_prefix("---\n")?.split_once("\n---")?.0;
     type Entry = ([u8; 32], Option<u64>);
     static CACHE: LazyLock<Mutex<Vec<Option<Entry>>>> =
-        LazyLock::new(|| Mutex::new(vec![None; MAX_SKILL_DIRECTORIES]));
+        LazyLock::new(|| Mutex::new(vec![None; MAX_CACHED_SKILL_LISTINGS]));
     let digest: [u8; 32] = Sha256::digest(frontmatter.as_bytes()).into();
-    let index = usize::from(u16::from_le_bytes([digest[0], digest[1]])) % MAX_SKILL_DIRECTORIES;
+    let index = usize::from(u16::from_le_bytes([digest[0], digest[1]])) % MAX_CACHED_SKILL_LISTINGS;
     if let Ok(cache) = CACHE.lock()
         && let Some((key, tokens)) = cache[index]
         && key == digest

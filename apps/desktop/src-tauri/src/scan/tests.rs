@@ -1729,6 +1729,78 @@ async fn claude_cursor_tracks_a_child_that_disappears_after_listing() {
 }
 
 #[tokio::test]
+async fn pi_and_codex_cursors_detect_replaced_workers_with_matching_size_and_mtime() {
+    let home = tempfile::tempdir().unwrap();
+    let parent = home.path().join("parent.jsonl");
+    let child = home.path().join("child.jsonl");
+    for agent in [AgentKind::Pi, AgentKind::Codex] {
+        let cursor = || source_activity_cursor(agent, &parent, 42, std::slice::from_ref(&child));
+        std::fs::write(&child, "old").unwrap();
+        let before = cursor().await.unwrap();
+        assert_eq!(cursor().await.as_ref(), Some(&before));
+        let replacement = home.path().join("new");
+        std::fs::write(&replacement, "new").unwrap();
+        let modified = std::fs::metadata(&child).unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::remove_file(&child).unwrap();
+        std::fs::rename(replacement, &child).unwrap();
+        assert_ne!(cursor().await.unwrap(), before);
+        std::fs::remove_file(&child).unwrap();
+        assert!(cursor().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn legacy_codex_family_event_must_still_exist_between_preview_and_tail() {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let child = home.path().join("worker.jsonl");
+    let event = r#"{"type":"event_msg","timestamp":"2026-08-01T10:02:00Z","payload":{"type":"agent_message"}}"#;
+    let epoch = scanner::max_activity_event_epoch(event, AgentKind::Codex).unwrap();
+    let mut file = std::fs::File::create(&child).unwrap();
+    let padding = "x".repeat(300_000);
+    for _ in 0..56 {
+        writeln!(file, "{{\"type\":\"metadata\",\"data\":\"{padding}\"}}").unwrap();
+    }
+    writeln!(file, "{event}").unwrap();
+    writeln!(file, "{{\"type\":\"metadata\",\"data\":\"{padding}\"}}").unwrap();
+    drop(file);
+    let other = home.path().join("other.jsonl");
+    std::fs::write(&other, "{}\n").unwrap();
+    for (parent, worker) in [(&other, &child), (&child, &other)] {
+        let source = log(AgentKind::Codex, parent.clone(), 1);
+        let read = scan_read(&source).await.unwrap();
+        let mut previous = record("codex", "family", Some(epoch));
+        previous.activity_source = "event".into();
+        previous.subagent_count = 1;
+        previous.activity_cursor = activity_cursor(
+            parent,
+            std::fs::metadata(parent).unwrap().len(),
+            &[(
+                worker.clone(),
+                Some(std::fs::metadata(worker).unwrap().len()),
+            )],
+        );
+        for expected in [Some(epoch), Some(1)] {
+            let (at, _, _) = semantic_activity_for_log(
+                &source,
+                Some(&previous),
+                std::slice::from_ref(worker),
+                Some(&read),
+            )
+            .await;
+            assert_eq!(at, expected);
+            previous.updated_at_epoch = Some(epoch + 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn claude_cursor_detects_equal_size_child_replacement_rename_and_removal() {
     let home = tempfile::tempdir().unwrap();
     let parent = write_claude_session(home.path(), "tracked");
@@ -2738,6 +2810,7 @@ fn live_hints_only_repeat_dirty_paths_and_leave_overflow_for_reconciliation() {
     controller.push_burst(hint("b", false));
     assert_eq!(controller.take_live_hints().unwrap().paths.len(), 2);
     assert!(controller.take_live_hints().is_none());
+    assert!(controller.has_pending_burst());
     controller.push_burst(hint("b", false));
     controller.push_burst(hint("b", true));
     let snapshot = controller.peek_burst().unwrap();
@@ -2751,6 +2824,7 @@ fn live_hints_only_repeat_dirty_paths_and_leave_overflow_for_reconciliation() {
     assert_eq!(replay.events, 4);
     assert!(replay.overflowed);
     assert_eq!(replay.paths.len(), 2);
+    assert!(!controller.has_pending_burst());
     assert!(controller.take_live_hints().is_none());
 }
 

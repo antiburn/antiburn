@@ -1066,7 +1066,7 @@ async fn run_with_titles(
                 // A timer probe has no watcher burst to replay. Finish its bounded
                 // work instead of scheduling another full scan on every long pass.
                 if app.is_some()
-                    && controller.is_some_and(|owner| owner.peek_burst().is_none())
+                    && controller.is_some_and(|owner| !owner.has_pending_burst())
                     && (!probes.is_empty() || !inbox.is_empty() || !queue.is_empty())
                 {
                     draining_poll = true;
@@ -1538,7 +1538,7 @@ async fn run_with_titles(
     if let Some(controller) = controller {
         let needs_reconciliation = overflow
             || (!queue.is_empty() || !probes.is_empty() || !hints.is_empty() || !inbox.is_empty())
-                && controller.peek_burst().is_none();
+                && !controller.has_pending_burst();
         if writer.storage_busy() && !writer.io.cancelled() {
             // A later scan can see already-saved sessions as unchanged.
             // Keep the repository refresh that those writes still need.

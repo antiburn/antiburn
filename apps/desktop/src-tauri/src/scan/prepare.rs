@@ -1118,14 +1118,45 @@ mod tests {
         assert_eq!(record.subagent_count, 1);
         assert_eq!(PI_ROSTER_READS.get(), 1);
         PI_ROSTER_READS.set(0);
-        let (_, changed) = accepted(scan(Some(*record)).await);
+        let (record, changed) = accepted(scan(Some(*record)).await);
         assert!(!changed);
         assert_eq!(PI_ROSTER_READS.get(), 1);
+
+        let mut legacy = *record;
+        legacy.activity_cursor = activity_cursor(
+            &parent,
+            std::fs::metadata(&parent).unwrap().len(),
+            &[(
+                child.clone(),
+                Some(std::fs::metadata(&child).unwrap().len()),
+            )],
+        );
+        writeln!(
+            std::fs::OpenOptions::new().append(true).open(&child).unwrap(),
+            "{}",
+            json!({"type":"custom","id":"padding","parentId":"work","timestamp":old,"data":"x".repeat(300_000)})
+        ).unwrap();
+        let (record, changed) = accepted(scan(Some(legacy)).await);
+        assert!(changed);
+        assert_eq!(record.updated_at_epoch, Some(cutoff));
+
+        // A replacement can move the only recent event outside the window.
+        let original = std::fs::read_to_string(&child).unwrap();
+        let replacement = child.with_extension("tmp");
+        let rewritten = original.replace(EVENT_TIME, old);
+        assert_eq!(original.len(), rewritten.len());
+        std::fs::write(&replacement, rewritten).unwrap();
+        std::fs::remove_file(&child).unwrap();
+        std::fs::rename(replacement, child).unwrap();
+        assert!(matches!(
+            scan(Some(*record)).await.outcome,
+            PreparationOutcome::OutsideWindow
+        ));
     }
 
     #[tokio::test]
-    async fn child_housekeeping_beyond_the_activity_tail_keeps_the_last_event() {
-        use std::io::Write;
+    async fn claude_upgrade_checks_the_child_event_before_and_after_growth() {
+        use std::io::{Seek, SeekFrom, Write};
         let fixture = Fixture::new();
         let SessionSource::File(parent) = &fixture.log.source else {
             unreachable!()
@@ -1133,11 +1164,16 @@ mod tests {
         let directory = parent.parent().unwrap().join(SESSION_ID).join("subagents");
         std::fs::create_dir_all(&directory).unwrap();
         let child = directory.join("agent-child.jsonl");
-        std::fs::write(
-            &child,
-            "{\"type\":\"assistant\",\"timestamp\":\"2026-08-01T10:02:00Z\"}\n",
+        let padding = json!({"type":"permission-mode","padding":"x".repeat(300_000)});
+        let mut file = std::fs::File::create(&child).unwrap();
+        writeln!(file, "{padding}").unwrap();
+        let offset = file.stream_position().unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"assistant","timestamp":"2026-08-01T10:02:00Z"}}"#
         )
         .unwrap();
+        drop(file);
         let cutoff = event_epoch() + 60;
         let scan = |previous| {
             prepare_description(
@@ -1150,24 +1186,148 @@ mod tests {
         };
         let (first, _) = accepted(scan(None).await);
         assert_eq!(first.updated_at_epoch, Some(cutoff));
-        let padding = "x".repeat(300_000);
-        writeln!(
-            std::fs::OpenOptions::new()
+        let mut legacy = *first;
+        legacy.activity_cursor = activity_cursor(
+            parent,
+            std::fs::metadata(parent).unwrap().len(),
+            &[(
+                child.clone(),
+                Some(std::fs::metadata(&child).unwrap().len()),
+            )],
+        );
+        let append = || {
+            let mut file = std::fs::OpenOptions::new()
                 .append(true)
                 .open(&child)
-                .unwrap(),
-            "{}",
-            json!({"type":"permission-mode","padding":padding})
-        )
-        .unwrap();
-        let (next, changed) = accepted(scan(Some(*first)).await);
+                .unwrap();
+            writeln!(file, "{padding}").unwrap();
+        };
+        append();
+        let (upgraded, changed) = accepted(scan(Some(legacy.clone())).await);
+        assert!(changed);
+        assert_eq!(upgraded.updated_at_epoch, Some(cutoff));
+        append();
+        let (next, changed) = accepted(scan(Some(*upgraded)).await);
         assert!(changed);
         assert_eq!(next.updated_at_epoch, Some(cutoff));
+
+        // Rewrite the middle in place, then grow the file.
+        let rewrite = |time: &str| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&child)
+                .unwrap();
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            writeln!(
+                file,
+                r#"{{"type":"assistant","timestamp":"2026-08-01T{time}Z"}}"#
+            )
+            .unwrap();
+            drop(file);
+            append();
+        };
+        rewrite("10:03:00");
+        for previous in [legacy.clone(), *next.clone()] {
+            let (rewritten, _) = accepted(scan(Some(previous)).await);
+            assert_eq!(rewritten.updated_at_epoch, Some(cutoff + 60));
+        }
+        rewrite("10:00:00");
+        for previous in [legacy, *next.clone()] {
+            assert!(matches!(
+                scan(Some(previous)).await.outcome,
+                PreparationOutcome::OutsideWindow
+            ));
+        }
         std::fs::remove_file(child).unwrap();
         assert!(matches!(
             scan(Some(*next)).await.outcome,
             PreparationOutcome::OutsideWindow
         ));
+    }
+
+    #[tokio::test]
+    async fn claude_recovery_checks_later_events_and_workers_before_reusing_the_timestamp() {
+        let fixture = Fixture::new();
+        let SessionSource::File(parent) = &fixture.log.source else {
+            unreachable!()
+        };
+        let directory = parent.parent().unwrap().join(SESSION_ID).join("subagents");
+        std::fs::create_dir_all(&directory).unwrap();
+        let first = directory.join("agent-a.jsonl");
+        let second = directory.join("agent-b.jsonl");
+        let event = |minute| {
+            format!(
+                "{}\n",
+                json!({"type":"assistant","timestamp":format!("2026-08-01T10:{minute:02}:00Z")})
+            )
+        };
+        let padding = json!({"type":"permission-mode","padding":"x".repeat(300_000)});
+        let scan = |previous| {
+            prepare_description(
+                fixture.log.clone(),
+                fixture.home(),
+                HashSet::new(),
+                previous,
+                Some(event_epoch() + 60),
+            )
+        };
+        std::fs::write(&first, event(2)).unwrap();
+        let (original, _) = accepted(scan(None).await);
+        std::fs::write(&first, format!("{}{}{padding}\n", event(2), event(3))).unwrap();
+        let (rewritten, _) = accepted(scan(Some(*original)).await);
+        assert_eq!(rewritten.updated_at_epoch, Some(event_epoch() + 120));
+
+        std::fs::write(&first, format!("{}{padding}\n{padding}\n", event(3))).unwrap();
+        std::fs::write(&second, format!("{}{padding}\n", event(4))).unwrap();
+        let (family, _) = accepted(scan(Some(*rewritten)).await);
+        assert_eq!(family.updated_at_epoch, Some(event_epoch() + 180));
+        let (reused, changed) = accepted(scan(Some(*family)).await);
+        assert!(!changed);
+        assert_eq!(reused.updated_at_epoch, Some(event_epoch() + 180));
+
+        std::fs::write(&first, event(4)).unwrap();
+        std::fs::write(&second, format!("{}{padding}\n", event(5))).unwrap();
+        let (visible, _) = accepted(scan(Some(*reused)).await);
+        assert_eq!(visible.updated_at_epoch, Some(event_epoch() + 240));
+
+        std::fs::write(&first, event(6)).unwrap();
+        std::fs::write(&second, format!("{}{padding}\n", event(7))).unwrap();
+        let (newer, _) = accepted(scan(Some(*visible)).await);
+        assert_eq!(newer.updated_at_epoch, Some(event_epoch() + 360));
+    }
+
+    #[tokio::test]
+    async fn claude_parent_with_a_newer_visible_event_skips_recovery() {
+        let fixture = Fixture::new();
+        let SessionSource::File(parent) = &fixture.log.source else {
+            unreachable!()
+        };
+        let DescribeOutcome::Session(previous) =
+            describe_one(fixture.log.clone(), &fixture.home(), None).await
+        else {
+            panic!("expected a Claude session");
+        };
+        fixture.write_events(&[
+            fixture.user_event(),
+            json!({"type":"permission-mode","padding":"x".repeat(300_000)}),
+            json!({"type":"assistant","timestamp":"2026-08-01T10:02:00Z"}),
+        ]);
+        let tail = session_source_tail(&fixture.log.source).await.unwrap();
+        let visible = scanner::max_activity_event_epoch(&tail, AgentKind::Claude);
+        assert_eq!(visible, Some(event_epoch() + 60));
+        assert_eq!(
+            source_read::recover_family_activity(
+                Some((parent, visible)),
+                &[],
+                AgentKind::Claude,
+                &previous,
+                None,
+                visible,
+                ""
+            )
+            .await,
+            None
+        );
     }
 
     #[tokio::test]
