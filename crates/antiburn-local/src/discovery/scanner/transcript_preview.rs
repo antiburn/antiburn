@@ -1,7 +1,7 @@
 //! Keep only the state of complete lines. A preview can end inside a record.
 
 use super::{AgentKind, Explorers, PreviewState, finish_file_metadata};
-use crate::discovery::{SourceRead, read_file_source};
+use crate::discovery::{SourceRead, SourceStat, read_file_source, source_fs};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -75,6 +75,7 @@ impl PreviewCache {
 }
 
 /// Read a local file preview and its latest activity from the same open file.
+/// For Pi, return `None` if the path no longer identifies the same file generation.
 /// Callers must read the tail and child files separately. Use `session_log_read`
 /// for mounted WSL logs because they need title lookup and path conversion.
 pub async fn read_native_transcript(
@@ -105,6 +106,9 @@ pub async fn read_native_transcript(
         metadata,
     )
     .await;
+    if agent == AgentKind::Pi && !same_pi_generation(path, stat.as_ref()).await {
+        return None;
+    }
     Some((
         SourceRead {
             metadata,
@@ -114,6 +118,17 @@ pub async fn read_native_transcript(
         },
         activity,
     ))
+}
+
+/// Reopen the path after parsing. The original handle cannot detect a replacement.
+async fn same_pi_generation(path: &Path, original: Option<&SourceStat>) -> bool {
+    let Some(original) = original.filter(|stat| stat.identity.is_some()) else {
+        return false;
+    };
+    let Ok(current) = source_fs::asynchronous::open(path).await else {
+        return false;
+    };
+    SourceStat::from_open_file(&current).await.as_ref() == Some(original)
 }
 
 fn parse_preview(
@@ -143,6 +158,8 @@ fn parse_preview(
     let mut hashed = 0;
     if let Some(previous) = previous {
         hashed = previous.complete;
+        // An in-place edit can preserve the file identity and every byte in the
+        // head fingerprint. Verify all complete lines before reusing their state.
         hash.update(&text.as_bytes()[..hashed]);
         if hash.clone().finalize()[..] == previous.digest {
             state = previous.state;

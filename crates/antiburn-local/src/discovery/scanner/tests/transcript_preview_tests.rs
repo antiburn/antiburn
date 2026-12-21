@@ -2,6 +2,53 @@ use super::*;
 use crate::discovery::scanner::{max_activity_event_epoch, parse_session_metadata_with_agent};
 
 #[tokio::test]
+async fn native_pi_requires_the_original_file_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    assert!(read_native_transcript(&path, AgentKind::Pi).await.is_none());
+
+    let header = "{\"type\":\"session\",\"id\":\"first\"}\n";
+    tokio::fs::write(&path, header).await.unwrap();
+    let (read, _) = read_native_transcript(&path, AgentKind::Pi).await.unwrap();
+    let original = read.stat.unwrap();
+    assert!(same_pi_generation(&path, Some(&original)).await);
+    let mut unidentified = original.clone();
+    unidentified.identity = None;
+    assert!(!same_pi_generation(&path, Some(&unidentified)).await);
+
+    tokio::fs::rename(&path, dir.path().join("old.jsonl"))
+        .await
+        .unwrap();
+    assert!(!same_pi_generation(&path, Some(&original)).await);
+    tokio::fs::write(&path, header).await.unwrap();
+    assert!(!same_pi_generation(&path, Some(&original)).await);
+    let (read, _) = read_native_transcript(&path, AgentKind::Pi).await.unwrap();
+    tokio::fs::write(&path, format!("{header}{{}}\n"))
+        .await
+        .unwrap();
+    assert!(!same_pi_generation(&path, read.stat.as_ref()).await);
+}
+
+#[test]
+fn preview_rechecks_edits_beyond_the_head_fingerprint() {
+    use crate::discovery::source_version::{FINGERPRINT_HEAD_BYTES, head_hash_of};
+
+    let cache = Mutex::new(PreviewCache::default());
+    let path = Path::new("session.jsonl");
+    let padding = " ".repeat(FINGERPRINT_HEAD_BYTES);
+    let before = format!("{padding}\n{{\"type\":\"custom-title\",\"customTitle\":\"one\"}}\n");
+    let after = before.replace("one", "two");
+    assert_eq!(
+        head_hash_of(before.as_bytes()),
+        head_hash_of(after.as_bytes())
+    );
+    let parse = |text: &str| parse_preview(&cache, path, Some("id"), AgentKind::Claude, text);
+    assert_eq!(parse(&before).metadata.title.as_deref(), Some("one"));
+    assert_eq!(parse(&after).metadata.title.as_deref(), Some("two"));
+    assert_eq!(parse(&after).decodes, 0);
+}
+
+#[tokio::test]
 async fn previews_match_fresh_metadata_and_activity_after_edits() {
     let cache = Mutex::new(PreviewCache::default());
     let path = Path::new("session.jsonl");
