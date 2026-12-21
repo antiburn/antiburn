@@ -340,6 +340,97 @@ fn stored_called_tools_reads_only_the_tools_field() {
 const SYNTHETIC_GENERATION: Option<i64> = Some(1);
 
 #[test]
+fn session_hygiene_prices_only_current_confirmed_unused_resources() {
+    use crate::store::EvidenceStatus;
+    use antiburn_local::analysis::{MemoryTurnRowStore, RawSource, SessionInput, SourceFormat};
+    use antiburn_local::insights::DetectorId;
+
+    let text = include_str!(
+        "../../../../../crates/antiburn-local/tests/fixtures/claude_characterization/mcp_and_skill_sources.jsonl"
+    )
+    .replace("\"type\":\"assistant\"", "\"type\":\"assistant\",\"version\":\"2.1.246\"")
+    .replace("claude-3-5-haiku-20241022", "claude-fable-5");
+    let document = r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"Base directory for this skill: /synthetic/skills/atlas-index\nIndex the notes."}}"#;
+    let parse = |prefix: &str| {
+        let id = "synthetic-hygiene";
+        let input = SessionInput {
+            agent: "claude".into(),
+            session_id: id.into(),
+            source: RawSource::Jsonl(format!("{prefix}{document}\n{text}")),
+            source_format: SourceFormat::ClaudeJsonl,
+            fork_parent_session_id: None,
+        };
+        analysis::evidence_pass_with_turn_rows(
+            &[input],
+            &|| false,
+            Some(MemoryTurnRowStore::new("claude", id)),
+        )
+        .evidence
+        .unwrap()
+    };
+    let evidence = parse("");
+    let ready = || Some(evidence_row(EvidenceStatus::Ready, Some(evidence.clone())));
+    let resources = session_hygiene_payload(ready(), Some(1))
+        .unused_resources
+        .unwrap();
+    assert_eq!(resources.mcp_servers.len(), 1);
+    assert_eq!(resources.mcp_servers[0].name, "lunar-data");
+    assert_eq!(resources.skills.len(), 1);
+    assert_eq!(resources.skills[0].name, "atlas-index");
+    assert_eq!(
+        resources
+            .built_in_tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "ReportFindings",
+            "ScheduleWakeup",
+            "WebFetch",
+            "WebSearch",
+            "Workflow"
+        ]
+    );
+    assert!(
+        resources
+            .built_in_tools
+            .iter()
+            .any(|tool| tool.cost_usd.is_some())
+    );
+    let selected = session_hygiene_payload_with_selection(
+        ready(),
+        Some(1),
+        &DetectorSelection::from_enabled([DetectorId::UnusedSkills]),
+    )
+    .unused_resources
+    .unwrap();
+    assert_eq!(selected.skills, resources.skills);
+    assert!(selected.mcp_servers.is_empty() && selected.built_in_tools.is_empty());
+
+    let partial = parse("{broken\n");
+    assert!(matches!(partial.tools, EvidenceValue::Partial { .. }));
+    let row = evidence_row(EvidenceStatus::Ready, Some(partial));
+    assert!(
+        session_hygiene_payload(Some(row), Some(1))
+            .unused_resources
+            .is_none()
+    );
+    for payload in [
+        session_hygiene_payload(ready(), Some(2)),
+        session_hygiene_payload(
+            Some(evidence_row(
+                EvidenceStatus::Pending,
+                Some(evidence.clone()),
+            )),
+            Some(1),
+        ),
+    ] {
+        assert_eq!(payload.evidence_state, "stale");
+        assert!(payload.unused_resources.is_none());
+    }
+}
+
+#[test]
 fn checks_report_selection_keeps_only_enabled_deterministic_checks() {
     use antiburn_local::insights::DetectorId;
 

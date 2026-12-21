@@ -11,11 +11,10 @@
 //! never labels.
 
 use crate::provider_usage::live::{Detection, LoginCarrier, SourceErrorDetail};
-use antiburn_local::analysis::tool_catalog::{comparable_tool_name, situational_tools};
 use antiburn_local::analysis::{
-    ActiveSessionsSummary, EfficiencyTotals, EvidenceValue, FAST_SPEED_KEY, LoadedSource,
-    ModelEvidence, ModelRun, RepeatedContextAccounting, SessionCost, SessionEvidence, SourceFormat,
-    ToolClass, ToolDefinition, ToolEvidence, lookup_pricing,
+    ActiveSessionsSummary, EfficiencyTotals, EvidenceValue, FAST_SPEED_KEY, ModelEvidence,
+    ModelRun, RepeatedContextAccounting, SessionCost, SessionEvidence, SourceFormat, ToolClass,
+    ToolEvidence, lookup_pricing,
 };
 use antiburn_local::insights::{
     BadgeId, BadgeStatus, DetectorId, DetectorSelection, DetectorStatus, EfficiencyReport,
@@ -1796,9 +1795,8 @@ pub struct SessionHygienePayload {
     pub unused_resources: Option<SessionUnusedResourcesPayload>,
 }
 
-/// Resources that sat in every request's context this session and were
-/// never called, with what the session paid to replay each one.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// Unused resources from session findings, with estimated replay costs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionUnusedResourcesPayload {
     pub mcp_servers: Vec<UnusedResourcePayload>,
@@ -2089,91 +2087,60 @@ fn unused_resource_cost_usd(token_count: u64, models: Option<&ModelEvidence>) ->
     priced_any.then_some(total_usd)
 }
 
-/// Builds one payload entry per injected, never-invoked MCP server or
-/// skill, matching `unused_mcp_servers`/`unused_skills`'s own `evaluate`.
-fn unused_loaded_source_payloads(
-    sources: &BTreeMap<String, LoadedSource>,
-    models: Option<&ModelEvidence>,
-) -> Vec<UnusedResourcePayload> {
-    sources
-        .iter()
-        .filter(|(_, source)| source.injected && !source.invoked)
-        .map(|(name, source)| UnusedResourcePayload {
-            name: name.clone(),
-            cost_usd: source
-                .token_count
-                .and_then(|tokens| unused_resource_cost_usd(tokens, models)),
-        })
-        .collect()
-}
-
-/// Builds one payload entry per unused built-in tool definition, matching
-/// `unused_built_in_tools::has_unused_definition`: a real, non-deferred,
-/// never-invoked, non-situational definition.
-fn unused_built_in_tool_payloads(
-    agent: &str,
-    definitions: &BTreeMap<String, ToolDefinition>,
-    models: Option<&ModelEvidence>,
-) -> Vec<UnusedResourcePayload> {
-    let situational: Vec<String> = situational_tools(agent)
-        .iter()
-        .map(|name| comparable_tool_name(name))
-        .collect();
-    definitions
-        .iter()
-        .filter(|(name, definition)| {
-            definition.tokens > 0
-                && !definition.deferred
-                && !definition.invoked
-                && !situational.contains(&comparable_tool_name(name))
-        })
-        .map(|(name, definition)| UnusedResourcePayload {
-            name: name.clone(),
-            cost_usd: unused_resource_cost_usd(u64::from(definition.tokens), models),
-        })
-        .collect()
-}
-
-/// Builds the session's priced idle-context section from evidence: every
-/// injected-but-unused MCP server, built-in tool, and skill.
+/// Use the engine's findings because a missing call can hide resource use.
 fn session_unused_resources(
     evidence: &SessionEvidence,
+    catalogs: &ReportCatalogs,
     selection: &DetectorSelection,
 ) -> Option<SessionUnusedResourcesPayload> {
-    let any_enabled = [
+    use antiburn_local::remediation::{
+        BuiltInToolTokens, FindingAssessment, FindingCause, assess_detector,
+    };
+
+    let sources = observed(&evidence.context_sources)?;
+    let models = observed(&evidence.models);
+    let mut resources = SessionUnusedResourcesPayload::default();
+    for detector in [
         DetectorId::UnusedMcpServers,
         DetectorId::UnusedBuiltInTools,
         DetectorId::UnusedSkills,
-    ]
-    .into_iter()
-    .any(|detector| selection.contains(detector));
-    if !any_enabled {
-        return None;
+    ] {
+        if !selection.contains(detector) {
+            continue;
+        }
+        let FindingAssessment::Findings(findings) = assess_detector(detector, evidence, catalogs)
+        else {
+            continue;
+        };
+        for finding in findings {
+            let (rows, name, tokens) = match finding.cause() {
+                FindingCause::UnusedMcpServer { server, .. } => (
+                    &mut resources.mcp_servers,
+                    server,
+                    sources.mcp_servers.get(server).and_then(|s| s.token_count),
+                ),
+                FindingCause::UnusedSkill { skill, .. } => (
+                    &mut resources.skills,
+                    skill,
+                    sources.skills.get(skill).and_then(|s| s.token_count),
+                ),
+                FindingCause::UnusedBuiltInTool {
+                    tool,
+                    tokens: BuiltInToolTokens::Definition(tokens),
+                    ..
+                } => (&mut resources.built_in_tools, tool, Some(*tokens)),
+                _ => continue,
+            };
+            rows.push(UnusedResourcePayload {
+                name: name.clone(),
+                cost_usd: tokens.and_then(|count| unused_resource_cost_usd(count, models)),
+            });
+        }
     }
-    let sources = observed(&evidence.context_sources)?;
-    let models = observed(&evidence.models);
-    let built_in_tools = if selection.contains(DetectorId::UnusedBuiltInTools) {
-        observed(&sources.tool_definitions)
-            .map(|definitions| {
-                unused_built_in_tool_payloads(&evidence.identity.agent, definitions, models)
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    Some(SessionUnusedResourcesPayload {
-        mcp_servers: if selection.contains(DetectorId::UnusedMcpServers) {
-            unused_loaded_source_payloads(&sources.mcp_servers, models)
-        } else {
-            Vec::new()
-        },
-        built_in_tools,
-        skills: if selection.contains(DetectorId::UnusedSkills) {
-            unused_loaded_source_payloads(&sources.skills, models)
-        } else {
-            Vec::new()
-        },
-    })
+    (!resources.mcp_servers.is_empty()
+        || !resources.built_in_tools.is_empty()
+        || !resources.skills.is_empty())
+    .then_some(resources)
 }
 
 /// The longest called-tool list the session payload carries. A session can
@@ -2344,7 +2311,11 @@ impl SessionHygienePayload {
                 })
                 .collect(),
             evidence_state,
-            unused_resources: session_unused_resources(evidence, selection),
+            unused_resources: if evidence_state == "stale" {
+                None
+            } else {
+                session_unused_resources(evidence, catalogs, selection)
+            },
         }
     }
 

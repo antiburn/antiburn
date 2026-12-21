@@ -1403,7 +1403,7 @@ fn measured_resource_session_retention_is_bounded() {
 }
 
 #[test]
-fn complete_scan_and_use_permit_a_clean_result() {
+fn unsupported_built_ins_cannot_pass_or_retain_a_historical_estimate() {
     let mut builder = ResourceAssessmentBuilder::default();
     builder.observe_inventory(
         inventory(
@@ -1417,19 +1417,96 @@ fn complete_scan_and_use_permit_a_clean_result() {
         ),
         None,
     );
-    let mut evidence = evidence(AgentKind::Pi, "used");
+    observe_complete_session(&mut builder, AgentKind::Pi, "pi", None);
+
+    let mut prior = evidence(AgentKind::Claude, "prior");
+    set_complete_empty_sources(&mut prior);
+    prior.eligibility.as_complete_mut().unwrap().assistant_turns = 1;
+    prior
+        .context_sources
+        .as_complete_mut()
+        .unwrap()
+        .tool_definitions = EvidenceValue::Complete(BTreeMap::from([(
+        "WebSearch".into(),
+        ToolDefinition {
+            tokens: 100,
+            invoked: false,
+            deferred: false,
+        },
+    )]));
+    let mut accumulator = antiburn_local::insights::EfficiencyReportAccumulator::new();
+    accumulator.observe_session(prior);
+    let report = accumulator.finish(report().context);
+    let index = DetectorId::UnusedBuiltInTools.index();
+    let prior_payload = crate::dto::ChecksReportPayload::from_report(&report, true, 0, 0);
+    assert_eq!(prior_payload.categories[index].finding, 1);
+    assert!(prior_payload.estimated_token_burn_basis_points_by_detector_mask[1 << index].is_some());
+    let assessment = builder.finish(&report);
+    let payload = crate::dto::ChecksReportPayload::from_reduced_report(
+        &crate::insights_report::ReducedReport {
+            report,
+            resources: assessment,
+            evidence_settled: true,
+            pending_evidence: 0,
+            deferred_evidence: 0,
+            enabled_detectors: antiburn_local::insights::DetectorSelection::all(),
+        },
+    );
+    let category = &payload.categories[index];
+    assert_eq!(
+        (category.finding, category.clean, category.unavailable),
+        (0, 0, 1)
+    );
+    assert!(category.agents.is_empty());
+    assert_eq!(category.estimated_token_burn_basis_points, None);
+    assert_eq!(
+        payload.estimated_token_burn_basis_points_by_detector_mask[1 << index],
+        None
+    );
+}
+
+#[test]
+fn complete_scan_and_use_permit_a_clean_result_only_for_applicable_agents() {
+    let mut builder = ResourceAssessmentBuilder::default();
+    builder.observe_inventory(inventory(AgentKind::Pi, vec![]), None);
+    builder.observe_session(
+        "native",
+        AgentKind::Pi,
+        "pi",
+        None,
+        &evidence(AgentKind::Pi, "pi"),
+        None,
+    );
+    builder.observe_inventory(
+        inventory(
+            AgentKind::Claude,
+            vec![candidate(
+                AgentKind::Claude,
+                ResourceKind::BuiltInTool,
+                "WebSearch",
+                ResourceScope::Global,
+            )],
+        ),
+        None,
+    );
+    let mut evidence = evidence(AgentKind::Claude, "used");
     set_complete_empty_sources(&mut evidence);
     evidence.tools.as_complete_mut().unwrap().by_name.insert(
-        "read".into(),
+        "WebSearch".into(),
         ToolUse {
             calls: 1,
             class: ToolClass::Unclassified,
         },
     );
-    builder.observe_session("native", AgentKind::Pi, "used", None, &evidence, None);
-
+    builder.observe_session("native", AgentKind::Claude, "used", None, &evidence, None);
     let assessment = builder.finish(&report());
     let detector = assessment.detector(DetectorId::UnusedBuiltInTools).unwrap();
+    assert_eq!(detector.candidate_count, 1);
+    assert_eq!(detector.used_count, 1);
+    assert_eq!(
+        detector.clean_agents,
+        BTreeSet::from([AgentKind::Claude.slug().to_owned()])
+    );
     assert_eq!(detector.unused_count, 0);
     assert!(detector.clean);
     assert!(!detector.unavailable);

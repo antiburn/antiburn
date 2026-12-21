@@ -1057,6 +1057,13 @@ M/B/K estimates can use measured replicated tokens when available and otherwise
 the bounded finding-rate fallback. The fallback is not measured token or price
 evidence.
 
+Session details show unused resources and their estimated costs only for
+current historical findings. A missing call can hide use, so incomplete
+invocation evidence cannot support these rows. The aggregate built-in tool
+check can pass only when the report includes an agent with reviewed optional
+tools and the applicable scans and usage evidence are complete. A report
+with only unsupported agents has no built-in tool estimate.
+
 ## Second-Tier Product Coverage
 
 GitHub Copilot, Cline, Kiro, Amp, Devin, and Oh My Pi remain second-tier in

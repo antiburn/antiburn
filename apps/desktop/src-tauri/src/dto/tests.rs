@@ -1045,13 +1045,15 @@ mod insights {
     /// used resource of each kind is absent from the payload.
     #[test]
     fn for_evidence_prices_unused_resources_and_omits_used_ones() {
+        let mut facts = TurnFacts::default();
+        facts.eligibility.assistant_turns = 5;
         let mut evidence = SessionEvidenceAccumulator::new(EvidenceSource {
             agent: "claude-code".to_owned(),
             session_id: "unused-resources".to_owned(),
             kind: SourceKind::File,
             capabilities: SourceCapabilities::claude(),
         })
-        .evidence(&TurnFacts::default());
+        .evidence(&facts);
         let catalogs = ReportCatalogs::default();
 
         let EvidenceValue::Complete(models) = &mut evidence.models else {
@@ -1075,6 +1077,8 @@ mod insights {
         let EvidenceValue::Complete(sources) = &mut evidence.context_sources else {
             panic!("synthetic context source evidence must be complete");
         };
+        sources.mcp_coverage = EvidenceValue::Complete(());
+        sources.skill_coverage = EvidenceValue::Complete(());
         sources.mcp_servers.insert(
             "unused-server".to_owned(),
             LoadedSource {
@@ -1125,7 +1129,7 @@ mod insights {
         );
         let mut definitions = BTreeMap::new();
         definitions.insert(
-            "unused-tool".to_owned(),
+            "WebSearch".to_owned(),
             ToolDefinition {
                 tokens: 50,
                 invoked: false,
@@ -1133,7 +1137,7 @@ mod insights {
             },
         );
         definitions.insert(
-            "used-tool".to_owned(),
+            "WebFetch".to_owned(),
             ToolDefinition {
                 tokens: 50,
                 invoked: true,
@@ -1157,7 +1161,7 @@ mod insights {
                     cost_usd: Some(expected_cost(100.0)),
                 }],
                 built_in_tools: vec![UnusedResourcePayload {
-                    name: "unused-tool".to_owned(),
+                    name: "WebSearch".to_owned(),
                     cost_usd: Some(expected_cost(50.0)),
                 }],
                 skills: vec![UnusedResourcePayload {

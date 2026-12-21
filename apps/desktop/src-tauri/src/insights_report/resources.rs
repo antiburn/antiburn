@@ -642,6 +642,12 @@ impl ResourceAssessmentBuilder {
             let relevant_agents = resource_assessment_agents()
                 .into_iter()
                 .filter(|agent| {
+                    kind != ResourceKind::BuiltInTool
+                        || antiburn_local::analysis::tool_catalog::has_optional_built_in_tools(
+                            agent.slug(),
+                        )
+                })
+                .filter(|agent| {
                     self.cohort_agents.contains(agent)
                         || self
                             .candidates
@@ -650,10 +656,9 @@ impl ResourceAssessmentBuilder {
                 })
                 .collect::<Vec<_>>();
             let complete = !assessment.truncated
-                && !self
-                    .dropped_uses
-                    .iter()
-                    .any(|(_, dropped_kind)| *dropped_kind == kind)
+                && !self.dropped_uses.iter().any(|(agent, dropped_kind)| {
+                    *dropped_kind == kind && relevant_agents.contains(agent)
+                })
                 && !relevant_agents.is_empty()
                 && relevant_agents.iter().all(|agent| {
                     self.scanned.contains(&(*agent, kind))
