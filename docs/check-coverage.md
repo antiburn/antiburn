@@ -421,8 +421,8 @@ capture sequence. Unbound removals report coverage gaps; page absence never
 removes evidence. Strict historical replay still does not support whole-message
 deletion.
 
-The source parser is revision 69, analyzer is 25, evidence schema is 22, file
-cursor is 5, resume snapshot is 28, and V1 live journal is 5. Compatible
+The source parser is revision 69, analyzer is 26, evidence schema is 22, file
+cursor is 5, resume snapshot is 29, and V1 live journal is 5. Compatible
 cursor/state-5 receipts from parsers 63 through 68 retain committed
 progress. Named parser-62/file-V4 and V1 journal-V4 conversions retain
 old result progress, result identities, joins, and result seed semantics. They
@@ -1052,7 +1052,20 @@ Auto Fix. The limit stays beside the row it qualifies.
 | Antigravity | C     | N       | N      | N        | N            | N        | No compatible request-accounting contract exists.                                                                                                                                         |
 
 Cursor and Antigravity M/K are current-inventory targets, not historical
-exposure claims. Pi S remains limited to reviewed example-extension evidence.
+exposure claims. Antigravity Brain JSONL can supply complete tool calls even
+when a step lacks model, time, or user attribution. A malformed `tool_calls`
+array or a missing or blank call name leaves usage partial. Other recorded
+calls still count as use.
+
+OpenCode V2 S counts a new `subagent` launch only once per child. Follow-ups
+with an input `sessionID` and failed calls do not count. An unresolved new
+launch blocks a clean S result but preserves proven findings and unrelated
+request evidence. A worker can launch another worker. A model comparison
+requires a completed foreground call, the child's first step within the call
+interval, and reviewed routes for both requests. An unrelated request with
+the same model cannot supply or invalidate either route.
+
+Pi S remains limited to reviewed example-extension evidence.
 M/B/K estimates can use measured replicated tokens when available and otherwise
 the bounded finding-rate fallback. The fallback is not measured token or price
 evidence.
@@ -1144,6 +1157,12 @@ unsupported facts, malformed or dynamic applicable inventory, unknown scope,
 ambiguous aliases, failed scans, and repository, context, use, directory, or
 target caps block clean. They do not remove a known finding from an unrelated
 kind, scope, or agent. Disabled current resources do not become candidates.
+
+Incomplete tool calls can hide use of any global resource or any resource in
+the session's repository for the same agent and source group. The report
+withholds unused findings for those candidates. If the repository is unknown,
+this rule covers every repository in that group. A known repository leaves
+findings in other repositories eligible.
 
 Global candidates share use only across the same agent. Project candidates
 share use only inside one canonical accessible repository. A raw call with no

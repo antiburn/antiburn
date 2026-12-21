@@ -567,13 +567,19 @@ their source-specific meaning; none proves a served tier or measured savings.
 
 ### Saved-state revisions and conversion
 
-Parser revision is 69, analyzer revision is 25, evidence schema revision is 22,
-and resume snapshot revision is 28. Native file cursor and OpenCode V1 live
+Parser revision is 69, analyzer revision is 26, evidence schema revision is 22,
+and resume snapshot revision is 29. Native file cursor and OpenCode V1 live
 journal revisions are both 5. Compatible parser 63 through 68
 cursor/state-5 receipts retain committed progress. The named parser-62 predecessor
 uses claim-fenced conversion. Batch resume snapshots require the current parser.
 Unknown parser or cursor revisions fail closed; they do not authorize a rewind
 or resend.
+
+Efficiency pricing keeps standard, fast, and ultrafast usage separate. When
+fragments of one assistant message supply the model and speed separately, the
+analyzer uses the highest recorded tier for that turn. Turns without a model
+keep their tier when priced with the session fallback model. Older resume
+snapshots lack these separate totals and cannot restore the calculation.
 
 The regular file loader accepts parser 62 with cursor 4, or parsers 63 through 69
 with cursor 5. V1 live journal validation accepts parser 62 with live state 4
@@ -916,7 +922,7 @@ Request-history records include message metadata and user text parts.
 | Limit                        |   Value | Scope                                                           |
 | ---------------------------- | ------: | --------------------------------------------------------------- |
 | Parser revision              |      69 | Accepted source parser revision                                 |
-| Resume snapshot revision     |      28 | File-reader resume state                                        |
+| Resume snapshot revision     |      29 | File-reader resume state                                        |
 | Result observations          |    4096 | Retained results per strict journal page or legacy sink window  |
 | Result payload bytes         | 4194304 | Serialized result payload per strict page or legacy sink window |
 | Request history records      |    4096 | Combined message metadata and retained user text parts          |
@@ -1447,7 +1453,7 @@ and Pi can bind matched call and result strings to different known records.
 Codex retains both encoded argument and output string ranges; absent native IDs
 remain absent. Headers, context, comments, skipped lifecycle, and acceptance order
 survive explicit selected storage and contribute to its digest. Parser revision
-69 and resume snapshot revision 28 fence incompatible parser and scope snapshots.
+69 and resume snapshot revision 29 fence incompatible parser and scope snapshots.
 Claude Code, Codex and Pi-family file readers verify the entire consumed prefix
 before resuming. A partial final line requires a fresh read.
 
@@ -2065,8 +2071,8 @@ compactions, or incomplete history prevent clean. OpenCode uses validated
 ordered history, not `parentID` as a fabricated predecessor link.
 
 The route columns use engine turn migration 7 and desktop migration 39. Current
-revisions are parser 69, analyzer 25, evidence schema 22, coverage schema 7, and
-resume snapshot 28. Existing revision gates invalidate old projections and
+revisions are parser 69, analyzer 26, evidence schema 22, coverage schema 7, and
+resume snapshot 29. Existing revision gates invalidate old projections and
 snapshots; JSON and binary
 evidence round trips and full/resumed replay are covered by tests.
 
