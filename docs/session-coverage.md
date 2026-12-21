@@ -31,7 +31,9 @@ the message fields. Session counters can cover extra generation work.
 The SQLite reader uses `event_aggregate_seq_idx` to find steps. When an
 assistant message has no inline content, it uses `session_part_session_message_idx`
 to read parts for that session and message in ordinal order. Split tool calls
-retain the part identity. Nonempty inline content takes precedence. Without
+retain the message ID and part ordinal. The reader discards parts with a
+duplicate ordinal even when one copy exceeds the size limit.
+Nonempty inline content takes precedence. Without
 the matching index, it skips that optional lookup. Steps and parts share
 the snapshot limits with messages. Changes to this evidence trigger a new
 analysis even if the message row stays the same.

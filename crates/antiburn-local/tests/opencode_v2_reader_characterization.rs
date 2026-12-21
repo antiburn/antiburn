@@ -2264,6 +2264,16 @@ fn split_tool_bindings_use_native_keys_and_only_owned_edits_invalidate_claims() 
         assert!(sink.unusable.contains(&PartialReason::MalformedRecord));
         assert!(sink.events[0].tools.is_empty());
     }
+    db.execute_batch(
+        "UPDATE session_part SET data=zeroblob(8388609) WHERE rowid=(
+            SELECT max(rowid) FROM session_part
+            WHERE session_id='ses_v2' AND message_id='msg' AND ordinal=7)",
+    )
+    .unwrap();
+    let mut sink = CaptureSink::default();
+    OpenCodeV2SessionReader.visit(&input, &mut sink).unwrap();
+    assert!(sink.unusable.contains(&PartialReason::Oversized));
+    assert!(sink.events[0].tools.is_empty());
 }
 
 #[test]

@@ -215,4 +215,12 @@ fn split_batches_keep_message_sequence_and_charge_unusable_parts() {
         (8, 2048),
     );
     assert!(matches!(result,Err(error) if error.to_string().contains("cancelled")));
+    db.execute_batch("INSERT INTO session_part SELECT * FROM session_part WHERE ordinal=2;")
+        .unwrap();
+    let limited = schema
+        .read(&db, "root", &["a"], &|| false, (3, 2048))
+        .unwrap();
+    assert!(limited.exhausted);
+    assert_eq!(limited.rows, 3);
+    assert!(limited.by_message["a"].is_empty());
 }

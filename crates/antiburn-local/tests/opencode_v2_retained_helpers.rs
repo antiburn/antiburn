@@ -110,6 +110,15 @@ fn published(
     messages: Vec<Value>,
     selection: JevInputSelection,
 ) -> PublishedContent {
+    publish_fixture(source_format, messages, selection, None)
+}
+
+fn publish_fixture(
+    source_format: SourceFormat,
+    messages: Vec<Value>,
+    selection: JevInputSelection,
+    split_tool: Option<Value>,
+) -> PublishedContent {
     let directory = tempfile::tempdir().unwrap();
     let native = directory.path().join("source.db");
     let source = if source_format == SourceFormat::OpenCodeSqliteV2 {
@@ -137,6 +146,22 @@ fn published(
                         index as i64,
                         data.to_string()
                     ],
+                )
+                .unwrap();
+        }
+        if let Some(tool) = split_tool {
+            connection
+                .execute_batch(
+                    "CREATE TABLE session_part(session_id TEXT, message_id TEXT, ordinal INTEGER,
+                    type TEXT, call_id TEXT, data TEXT);
+                 CREATE INDEX session_part_session_message_idx
+                    ON session_part(session_id, message_id, ordinal);",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO session_part VALUES ('root', 'message', 1070, 'tool', 'call', ?1)",
+                    [tool.to_string()],
                 )
                 .unwrap();
         }
@@ -177,6 +202,96 @@ fn prepared(
     selection: JevInputSelection,
 ) -> SessionContentEvidence {
     prepare_session_content("session", source, published(source, messages, selection))
+}
+
+#[test]
+fn split_read_keeps_the_file_extent_only_for_the_same_native_part() {
+    let source = SourceFormat::OpenCodeSqliteV2;
+    let page = publish_fixture(
+        source,
+        vec![assistant(vec![])],
+        READ_SELECTION,
+        Some(tool(
+            "read",
+            json!({"path":"src/lib.rs","offset":7,"limit":2}),
+            "Read file src/lib.rs, lines 7-8\n7: first\n8: second",
+        )),
+    );
+    let content = prepare_session_content("session", source, page.clone());
+    let request = content.actions[0].metadata.read_request.as_ref().unwrap();
+    let result = content.actions[1].metadata.read_result.as_ref().unwrap();
+    assert_eq!(request.extent.unit, JevReadUnit::Lines);
+    assert_eq!(request.extent_contract.as_deref(), Some(READ_PIN));
+    assert_eq!(result.status, JevReadStatus::Success);
+    assert_eq!(result.kind, JevReadResultKind::File);
+    assert_eq!(result.extent_contract.as_deref(), Some(READ_PIN));
+    assert_eq!(
+        result.returned_extent.as_ref().unwrap().end_inclusive,
+        Some(8)
+    );
+
+    for (input, output) in [
+        ("message:1070", "message:1071"),
+        ("other:1070", "other:1070"),
+        ("message:01", "message:01"),
+        ("message:-1", "message:-1"),
+    ] {
+        let mut altered = page.clone();
+        for part in &mut altered.parts {
+            let key = if part.part.kind == ContentKind::ToolInput {
+                input
+            } else {
+                output
+            };
+            for binding in &mut part.part.metadata.bindings {
+                binding.native_record_id = Some(key.into());
+            }
+        }
+        let content = prepare_session_content("session", source, altered);
+        let result = content.actions[1].metadata.read_result.as_ref().unwrap();
+        assert_eq!(result.extent_contract, None, "{input}, {output}");
+        assert_eq!(result.returned_extent, None);
+    }
+}
+
+#[test]
+fn split_skill_keeps_proof_only_when_all_ranges_share_the_request_part() {
+    let source = SourceFormat::OpenCodeSqliteV2;
+    let mut skill = tool("skill", json!({"id":"review-id"}), "Review instructions");
+    skill["state"]["metadata"] = json!({"name":"Review"});
+    let page = publish_fixture(
+        source,
+        vec![assistant(vec![])],
+        SKILL_USE_SELECTION,
+        Some(skill),
+    );
+    let content = prepare_session_content("session", source, page.clone());
+    let selected = select_session_content(&content, SKILL_USE_SELECTION);
+    assert_eq!(selected.actions.len(), 2);
+    for action in &selected.actions {
+        let fact = action.metadata.recorded_skill_result.as_ref().unwrap();
+        assert!(fact.matches_action(action, source));
+        assert_eq!(fact.native_skill.as_ref().unwrap().id, "review-id");
+        assert!(fact.ranges.iter().all(|range| {
+            range.container == JevNativeFieldContainer::Part
+                && range.native_record_id.as_deref() == Some("message:1070")
+        }));
+    }
+    for body_only in [true, false] {
+        let mut altered = page.clone();
+        let metadata = &mut altered.parts[1].part.metadata;
+        let fact = metadata.recorded_skill_result.as_mut().unwrap();
+        for range in metadata.bindings.iter_mut().chain(&mut fact.ranges) {
+            if !body_only || range.pointer.ends_with("/text") {
+                range.native_record_id = Some("message:1071".into());
+            }
+        }
+        let content = prepare_session_content("session", source, altered);
+        let selected = select_session_content(&content, SKILL_USE_SELECTION);
+        assert!(selected.actions.iter().all(|action| {
+            action.kind != "tool_result" || action.metadata.recorded_skill_result.is_none()
+        }));
+    }
 }
 
 #[test]

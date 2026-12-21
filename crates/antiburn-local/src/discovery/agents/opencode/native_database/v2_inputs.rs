@@ -266,11 +266,6 @@ impl PartLayout {
             if cancel() {
                 return Err(OpenCodeV2SnapshotError::Cancelled.into());
             }
-            if result.rows >= row_limit {
-                result.exhausted = true;
-                break;
-            }
-            result.rows += 1;
             let id = row
                 .get_ref(0)?
                 .as_str()
@@ -284,6 +279,21 @@ impl PartLayout {
                 bytes = 0;
                 previous = None;
             }
+            // Even the lookahead row can make the last retained native key ambiguous.
+            let ordinal = row.get_ref(1)?.as_i64().ok();
+            let duplicate = ordinal.is_some() && ordinal == previous;
+            if duplicate
+                && let Some(parts) = result.by_message.get_mut(id)
+                && parts.last().is_some_and(|(last, _)| Some(*last) == ordinal)
+            {
+                parts.pop();
+            }
+            previous = ordinal;
+            if result.rows >= row_limit {
+                result.exhausted = true;
+                break;
+            }
+            result.rows += 1;
             count += 1;
             let size = row.get::<_, u64>(2)?;
             // The SQL projection omits individual payloads over the limit.
@@ -312,19 +322,11 @@ impl PartLayout {
                 }
                 continue;
             }
-            let Ok(ordinal) = row.get_ref(1)?.as_i64() else {
+            let Some(ordinal) = ordinal.filter(|n| *n >= 0 && !duplicate) else {
                 result.malformed += 1;
                 continue;
             };
             let parts = result.by_message.entry(current.clone()).or_default();
-            if ordinal < 0 || previous == Some(ordinal) {
-                if parts.last().is_some_and(|(last, _)| *last == ordinal) {
-                    parts.pop();
-                }
-                result.malformed += 1;
-                continue;
-            }
-            previous = Some(ordinal);
             let kind = row.get_ref(3)?.as_str().ok();
             let call = row.get_ref(4)?;
             let Some(mut part) = row
