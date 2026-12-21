@@ -468,6 +468,60 @@ async fn a_claude_desktop_transcript_in_the_shared_tree_is_labelled_desktop() {
 }
 
 #[tokio::test]
+async fn codex_titles_follow_scoped_keys_and_restore_the_transcript_after_a_clear() {
+    let home = tempfile::tempdir().unwrap();
+    let id = "shared-thread";
+    let first = write_codex_session(home.path(), id);
+    let other = home.path().join("other");
+    let second = write_codex_session(&other, id);
+    let raw = SessionKey::new("native", "codex", id);
+    let scoped = raw.for_file_store(&other.join(".codex/sessions"));
+    let paths = [(&raw, first.as_path()), (&scoped, second.as_path())];
+    let index = other.join(".codex/session_index.jsonl");
+    std::fs::write(
+        home.path().join(".codex/session_index.jsonl"),
+        "{\"id\":\"shared-thread\",\"thread_name\":\"First\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &index,
+        "{\"id\":\"shared-thread\",\"thread_name\":\"Second\"}\n",
+    )
+    .unwrap();
+    let titles = codex_titles::for_rollouts(paths).await;
+    assert_eq!(titles[&raw].as_ref().unwrap().text, "First");
+    assert_eq!(titles[&scoped].as_ref().unwrap().text, "Second");
+    let source = log(AgentKind::Codex, second.clone(), 100);
+    let mut description = prepare_description_logs(vec![source], &std::collections::HashMap::new())
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    description.key = scoped.clone();
+    assert_eq!(
+        prepare::indexed_title_for_candidate(&mut description, None).await,
+        titles[&scoped]
+    );
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&index)
+        .unwrap()
+        .write_all(b"{\"id\":\"shared-thread\",\"thread_name\":null}\n")
+        .unwrap();
+    let refreshed = codex_titles::for_rollouts(paths).await;
+    assert_eq!(refreshed[&raw], titles[&raw]);
+    assert_eq!(refreshed[&scoped], None);
+    let mut row = record("codex", id, Some(100));
+    row.key = scoped;
+    row.source_label = second.to_string_lossy().into_owned();
+    row.title = Some("Second".into());
+    row.title_source = Some("aiGenerated".into());
+    assert!(codex_titles::restore_transcript_title(&mut row).await);
+    assert_eq!(row.title.as_deref(), Some("Fallback transcript request"));
+    assert_eq!(row.title_source.as_deref(), Some("firstMessage"));
+}
+
+#[tokio::test]
 async fn a_native_codex_title_refreshes_while_wsl_keeps_its_own_fallback() {
     let home = tempfile::TempDir::new().unwrap();
     let session_id = "same-id-in-two-environments";
@@ -694,6 +748,158 @@ async fn a_second_pass_over_an_unchanged_source_performs_no_head_read() {
 }
 
 #[tokio::test]
+#[ignore = "replay large local transcripts with the scanner performance suite"]
+async fn five_second_appends_match_fresh_activity_at_and_beyond_the_preview_limit() {
+    let home = tempfile::tempdir().unwrap();
+    for agent in [AgentKind::Claude, AgentKind::Codex, AgentKind::Pi] {
+        for bytes in [1024, 16 * 1024 * 1024, 80_000_000] {
+            let path = home.path().join(format!("{}-{bytes}.jsonl", agent.slug()));
+            let header = "{\"type\":\"session\",\"id\":\"fixture\",\"sessionId\":\"fixture\",\"cwd\":\"/synthetic\"}\n";
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            file.write_all(header.as_bytes()).unwrap();
+            let mut remaining = bytes - header.len();
+            let line = format!("{{}}{}\n", " ".repeat(65533));
+            while remaining >= line.len() {
+                file.write_all(line.as_bytes()).unwrap();
+                remaining -= line.len();
+            }
+            if remaining > 0 {
+                writeln!(file, "{}", " ".repeat(remaining - 1)).unwrap();
+            }
+            file.flush().unwrap();
+            let source = log(agent, path.clone(), 999);
+            let mut previous = None;
+            for timestamp in [100, 105, 110] {
+                let kind = match agent {
+                    AgentKind::Claude => r#""type":"user""#,
+                    AgentKind::Codex => r#""type":"event_msg","payload":{"type":"task_started"}"#,
+                    AgentKind::Pi => r#""type":"message","message":{"role":"user"}"#,
+                    _ => unreachable!(),
+                };
+                writeln!(file, "{{{kind},\"timestamp\":{timestamp}}}").unwrap();
+                file.flush().unwrap();
+                let started = Instant::now();
+                let read = scan_read(&source).await.unwrap();
+                let elapsed = started.elapsed();
+                let preview = read.source.content.as_deref().unwrap();
+                assert_eq!(
+                    preview.len(),
+                    (file.get_ref().metadata().unwrap().len() as usize).min(16 * 1024 * 1024)
+                );
+                assert_eq!(
+                    read.activity,
+                    scanner::max_activity_event_epoch(preview, agent)
+                );
+                let fresh =
+                    scanner::parse_session_metadata_with_agent(&path, preview, Some(agent)).await;
+                assert_eq!(read.source.metadata.session_id, fresh.session_id);
+                assert_eq!(read.source.metadata.cwd, fresh.cwd);
+                assert_eq!(read.source.metadata.title, fresh.title);
+                eprintln!(
+                    "{agent} size={bytes} event={timestamp} preview_bytes={} elapsed={elapsed:?}",
+                    preview.len()
+                );
+                let DescribeOutcome::Session(row) = describe_one_with_activity(
+                    source.clone(),
+                    home.path(),
+                    None,
+                    previous,
+                    None,
+                    Some(read),
+                    None,
+                )
+                .await
+                else {
+                    panic!("expected transcript");
+                };
+                assert_eq!(row.updated_at_epoch, Some(timestamp));
+                previous = Some(*row);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rewrite_after_identity_invalidates_the_cached_window_activity() {
+    let home = tempfile::tempdir().unwrap();
+    let path = write_claude_session(home.path(), "rewritten");
+    let source = log(AgentKind::Claude, path.clone(), 1_800_000_000);
+    let DescribeOutcome::Session(first) = describe_one(source.clone(), home.path(), None).await
+    else {
+        panic!("expected original")
+    };
+    let known = std::collections::HashMap::from([(
+        SessionActivityKey::new("native", first.key.agent.clone(), source.source_label()),
+        (*first).clone(),
+    )]);
+    let mut descriptions = prepare_description_logs(vec![source], &known)
+        .await
+        .unwrap();
+    let description = descriptions.pop().unwrap();
+    assert!(description.read.is_none());
+    let activity = CandidateActivity {
+        updated_at_epoch: first.updated_at_epoch,
+        activity_source: first.activity_source.clone(),
+        activity_cursor: first.activity_cursor.clone(),
+        window_uncertain: false,
+    };
+    let original = std::fs::read_to_string(&path).unwrap();
+    let rewritten = original.replace("10:01:00Z", "10:09:00Z");
+    assert_eq!(original.len(), rewritten.len());
+    std::fs::write(&path, rewritten).unwrap();
+    let expected = first.updated_at_epoch.unwrap() + 480;
+    let (_, outcome, changed) = describe_candidate_with_read(
+        description,
+        home.path().to_owned(),
+        Some(*first),
+        Some(activity),
+        None,
+        Instant::now(),
+    )
+    .await;
+    assert!(changed);
+    let DescribeOutcome::Session(row) = outcome else {
+        panic!("expected rewritten session")
+    };
+    assert_eq!(row.updated_at_epoch, Some(expected));
+}
+
+#[tokio::test]
+async fn same_size_replacement_refreshes_identity_title_and_activity_without_a_hint() {
+    let home = tempfile::TempDir::new().unwrap();
+    let path = home.path().join("session.jsonl");
+    let source = log(AgentKind::Claude, path.clone(), 999);
+    let content = "{\"type\":\"user\",\"sessionId\":\"one\",\"timestamp\":300}\n{\"type\":\"custom-title\",\"customTitle\":\"old\"}\n";
+    std::fs::write(&path, content).unwrap();
+    let DescribeOutcome::Session(first) = describe_one(source.clone(), home.path(), None).await
+    else {
+        panic!("expected source");
+    };
+    let replacement = path.with_extension("new");
+    let changed = content
+        .replace("one", "two")
+        .replace("old", "new")
+        .replace("300", "200");
+    assert_eq!(changed.len(), content.len());
+    std::fs::write(&replacement, changed).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(replacement, &path).unwrap();
+    assert!(
+        reuse_unchanged_record(&source, Some(&first), None, None)
+            .await
+            .is_none()
+    );
+    let DescribeOutcome::Session(second) =
+        describe_one_with_activity(source, home.path(), None, Some(*first), None, None, None).await
+    else {
+        panic!("expected replacement");
+    };
+    assert_eq!(second.key.session_id, "two");
+    assert_eq!(second.title.as_deref(), Some("new"));
+    assert_eq!(second.updated_at_epoch, Some(200));
+}
+
+#[tokio::test]
 async fn an_unchanged_rollout_accepts_a_fresh_indexed_title_without_a_head_read() {
     let home = tempfile::TempDir::new().unwrap();
     let path = write_codex_session(home.path(), "indexed-after-discovery");
@@ -711,6 +917,7 @@ async fn an_unchanged_rollout_accepts_a_fresh_indexed_title_without_a_head_read(
             "Review scan freshness",
             TitleSource::AiGenerated,
         )),
+        None,
     )
     .await
     .expect("unchanged source should be reused");
@@ -1449,6 +1656,48 @@ async fn an_orchestrator_cursor_gates_unchanged_children_and_advances_on_child_g
 }
 
 #[tokio::test]
+async fn claude_cursor_detects_equal_size_child_replacement_rename_and_removal() {
+    let home = tempfile::tempdir().unwrap();
+    let parent = write_claude_session(home.path(), "tracked");
+    let dir = parent.parent().unwrap().join("tracked/subagents");
+    std::fs::create_dir_all(&dir).unwrap();
+    let child = dir.join("agent-one.jsonl");
+    std::fs::write(&child, "{\"type\":\"user\",\"timestamp\":100}\n").unwrap();
+    let source = log(AgentKind::Claude, parent, 100);
+    let DescribeOutcome::Session(first) = describe_one(source.clone(), home.path(), None).await
+    else {
+        panic!("missing parent");
+    };
+    let original = first.activity_cursor.clone();
+    assert_eq!(
+        stat_activity_cursor(&source, &first, None).await,
+        Some(original.clone())
+    );
+    let replacement = home.path().join("replacement");
+    std::fs::write(&replacement, "{\"type\":\"user\",\"timestamp\":200}\n").unwrap();
+    let modified = std::fs::metadata(&child).unwrap().modified().unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    std::fs::remove_file(&child).unwrap();
+    std::fs::rename(replacement, &child).unwrap();
+    let replaced = stat_activity_cursor(&source, &first, None).await.unwrap();
+    assert_ne!(original, replaced);
+    let renamed = dir.join("agent-two.jsonl");
+    std::fs::rename(&child, &renamed).unwrap();
+    let moved = stat_activity_cursor(&source, &first, None).await.unwrap();
+    assert_ne!(replaced, moved);
+    std::fs::remove_file(renamed).unwrap();
+    assert_ne!(
+        stat_activity_cursor(&source, &first, None).await.unwrap(),
+        moved
+    );
+}
+
+#[tokio::test]
 async fn claude_sidecar_changes_bypass_the_unchanged_source_gate() {
     let home = tempfile::TempDir::new().unwrap();
     let parent = write_claude_session(home.path(), "sidecar-source");
@@ -1476,7 +1725,7 @@ async fn claude_sidecar_changes_bypass_the_unchanged_source_gate() {
             .upsert_sessions(std::slice::from_ref(&previous), &agents::evidence_cohort())
             .unwrap();
         assert!(
-            reuse_unchanged_record(&log, Some(&previous), None)
+            reuse_unchanged_record(&log, Some(&previous), None, None)
                 .await
                 .is_some()
         );
@@ -1485,7 +1734,7 @@ async fn claude_sidecar_changes_bypass_the_unchanged_source_gate() {
             None => std::fs::remove_file(&sidecar).unwrap(),
         }
         assert!(
-            reuse_unchanged_record(&log, Some(&previous), None)
+            reuse_unchanged_record(&log, Some(&previous), None, None)
                 .await
                 .is_none()
         );
@@ -2405,6 +2654,30 @@ fn source_refresh_runs_only_the_requested_agent_scope() {
 }
 
 #[test]
+fn live_hints_only_repeat_dirty_paths_and_leave_overflow_for_reconciliation() {
+    let controller = ScanController::default();
+    let hint = |name: &str, overflowed| watch::WatchBurst {
+        paths: vec![PathBuf::from(name)],
+        events: 1,
+        overflowed,
+    };
+    controller.push_burst(hint("a", false));
+    controller.push_burst(hint("b", false));
+    assert_eq!(controller.take_live_hints().unwrap().paths.len(), 2);
+    assert!(controller.take_live_hints().is_none());
+    controller.push_burst(hint("b", false));
+    controller.push_burst(hint("b", true));
+    let next = controller.take_live_hints().unwrap();
+    assert_eq!(next.paths, vec![PathBuf::from("b")]);
+    assert_eq!(next.events, 2);
+    let replay = controller.take_burst().unwrap();
+    assert_eq!(replay.events, 4);
+    assert!(replay.overflowed);
+    assert_eq!(replay.paths.len(), 2);
+    assert!(controller.take_live_hints().is_none());
+}
+
+#[test]
 fn a_slow_scheduler_retains_one_bounded_merged_watcher_burst() {
     let controller = ScanController::default();
     for index in 0..10_000 {
@@ -2422,7 +2695,10 @@ fn a_slow_scheduler_retains_one_bounded_merged_watcher_burst() {
         .pending_burst
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let burst = pending.as_ref().expect("one merged burst stays pending");
+    let burst = pending
+        .scheduler
+        .as_ref()
+        .expect("one merged burst stays pending");
     assert_eq!(burst.events, 10_000);
     assert!(burst.overflowed);
     assert!(burst.paths.len() <= watch::MAX_BURST_PATHS);
@@ -2556,7 +2832,7 @@ async fn an_unchanged_pass_emits_nothing_and_reports_no_list_change() {
     assert!(!second.list_changed);
 
     assert!(
-        row_change_facets(&second.records, &second.changed, &previous).is_empty(),
+        row_change_facets(&second.records, &second.changed, &prior_sessions(&previous)).is_empty(),
         "an unchanged pass reports no row change"
     );
 }
@@ -2600,7 +2876,7 @@ async fn a_moved_cursor_reports_exactly_one_row_change_and_no_list_change() {
         .upsert_sessions(&second.records, &agents::evidence_cohort())
         .unwrap();
 
-    let changes = row_change_facets(&second.records, &second.changed, &previous);
+    let changes = row_change_facets(&second.records, &second.changed, &prior_sessions(&previous));
     assert_eq!(changes.len(), 1);
     let (session, facets) = &changes[0];
     assert_eq!(session.session_id, "moving");
@@ -2627,7 +2903,14 @@ async fn a_new_session_reports_no_row_change_and_reports_a_list_change() {
 
     // A brand-new session has no row on screen to patch; the list's own
     // `list_changed` refetch is what picks it up, not a row fact.
-    assert!(row_change_facets(&described.records, &described.changed, &previous).is_empty());
+    assert!(
+        row_change_facets(
+            &described.records,
+            &described.changed,
+            &prior_sessions(&previous)
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -2678,6 +2961,38 @@ fn record_for_facets(session_id: &str, title: Option<&str>, at: i64) -> SessionR
     }
 }
 
+fn prior_sessions(
+    previous: &std::collections::HashMap<SessionActivityKey, SessionRecord>,
+) -> PriorSessions {
+    previous
+        .values()
+        .map(|record| (record.key.clone(), record.clone()))
+        .collect()
+}
+
+#[test]
+fn reporting_looks_up_prior_sessions_twice_per_active_upsert() {
+    for rows in [1000, 5000, 10000] {
+        let mut prior = PriorSessions::new();
+        REPORT_LOOKUPS.set(0);
+        for index in 0..rows {
+            let record = record_for_facets(&format!("row{index}"), None, 1000);
+            let reports = discovery_report(
+                1001,
+                std::slice::from_ref(&record),
+                &[(record.key.clone(), crate::store::Incarnation(1))],
+                std::slice::from_ref(&record.key),
+                &prior,
+                crate::store::Revision(1),
+            )
+            .count();
+            assert_eq!(reports, 1);
+            prior.insert(record.key.clone(), record);
+        }
+        assert_eq!(REPORT_LOOKUPS.get(), 2 * rows);
+    }
+}
+
 #[test]
 fn a_reused_source_label_with_a_new_identity_still_reads_as_new() {
     let previous_owner = record_for_facets("first-owner", None, 1_000);
@@ -2697,7 +3012,7 @@ fn a_reused_source_label_with_a_new_identity_still_reads_as_new() {
         2_010,
         std::slice::from_ref(&reused_label),
         &[reused_label.key.clone()],
-        &previous_records,
+        &prior_sessions(&previous_records),
         &[(reused_label.key.clone(), crate::store::Incarnation(7))],
     );
 
@@ -2717,7 +3032,7 @@ fn a_reused_source_label_with_a_new_identity_still_reads_as_new() {
         2_010,
         std::slice::from_ref(&reused_label),
         &[reused_label.key.clone()],
-        &previous_records,
+        &prior_sessions(&previous_records),
         &[],
     );
     assert!(sessions.is_empty());
@@ -2731,7 +3046,7 @@ fn a_reused_source_label_with_a_new_identity_still_reads_as_new() {
         2_010,
         std::slice::from_ref(&known),
         &[known.key.clone()],
-        &previous_records,
+        &prior_sessions(&previous_records),
         &[(known.key.clone(), crate::store::Incarnation(1))],
     );
     assert_eq!(sessions.len(), 1);
@@ -2768,7 +3083,14 @@ async fn a_reused_source_label_reports_a_list_change_for_the_new_identity() {
         "a new identity behind a known label is a membership change"
     );
     // No previously known row to patch: the list refetch is the path.
-    assert!(row_change_facets(&described.records, &described.changed, &previous_map).is_empty());
+    assert!(
+        row_change_facets(
+            &described.records,
+            &described.changed,
+            &prior_sessions(&previous_map)
+        )
+        .is_empty()
+    );
 }
 
 #[tokio::test]

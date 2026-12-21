@@ -139,7 +139,7 @@ pub(super) async fn prepare_description(
 }
 
 pub(super) async fn prepare_description_with_read(
-    description: DescriptionLog,
+    mut description: DescriptionLog,
     home: PathBuf,
     previous: Option<SessionRecord>,
     cutoff: Option<i64>,
@@ -153,19 +153,46 @@ pub(super) async fn prepare_description_with_read(
     }
     let mut gate = GateCounts::default();
     let activity = if let Some(cutoff) = cutoff {
-        let children = subagent_children_for(&log).await;
         let mut window_uncertain = false;
-        let (mut updated_at_epoch, mut activity_source, activity_cursor) =
-            semantic_activity_for_log(
-                &log,
-                previous.as_ref(),
-                &children,
-                description
-                    .read
-                    .as_ref()
-                    .and_then(|read| read.content.as_deref()),
+        // Expired files can exit before the final reuse check. A recent
+        // rewrite must still have a chance to enter the window.
+        if description.read.is_none()
+            && matches!(log.source, SessionSource::File(_))
+            && let Some(record) = previous.as_ref()
+            && record.updated_at_epoch.is_some_and(|at| at < cutoff)
+            && stat_activity_cursor(&log, record, description.pi_children.as_deref())
+                .await
+                .as_ref()
+                != Some(&record.activity_cursor)
+        {
+            description.read = scan_read(&log).await;
+            description.pi_children = None;
+        }
+        let cached = previous.as_ref().filter(|record| {
+            description.read.is_none()
+                && matches!(log.source, SessionSource::File(_))
+                && record.key == description.key
+                && record.activity_source == "event"
+        });
+        let (mut updated_at_epoch, mut activity_source, activity_cursor) = if let Some(record) =
+            cached
+        {
+            (
+                record.updated_at_epoch,
+                record.activity_source.clone(),
+                record.activity_cursor.clone(),
             )
-            .await;
+        } else {
+            let listed;
+            let children = if let Some(children) = &description.pi_children {
+                children
+            } else {
+                listed = subagent_children_for(&log).await;
+                &listed
+            };
+            semantic_activity_for_log(&log, previous.as_ref(), children, description.read.as_ref())
+                .await
+        };
         if activity_source != "unknown" && updated_at_epoch.is_some_and(|at| at < cutoff) {
             match folder_evidence::codex_window_activity(policy.store, &description, unix_now())
                 .await
@@ -205,16 +232,18 @@ pub(super) async fn prepare_description_with_read(
     if let Some(hooks) = &hooks {
         hooks.wait(&log, PreparationStage::Title).await;
     }
+    let had_read = description.read.is_some();
     let indexed_title = if description.admission_revision.is_none() {
-        indexed_title_for_candidate(&log, &description.key).await
+        indexed_title_for_candidate(&mut description, previous.as_ref()).await
     } else {
         None
     };
+    let refreshed_for_title = !had_read && description.read.is_some();
     let (_, described, changed) = describe_candidate_with_read(
         description,
         home,
         previous.clone(),
-        activity,
+        activity.filter(|_| !refreshed_for_title),
         indexed_title,
         Instant::now(),
     )
@@ -241,8 +270,30 @@ pub(super) async fn prepare_description_with_read(
     }
 }
 
-async fn indexed_title_for_candidate(log: &SessionLog, key: &SessionKey) -> Option<ResolvedTitle> {
-    if !should_batch_indexed_title(log) || key.provider_session_id() != key.session_id {
+pub(super) async fn indexed_title_for_candidate(
+    description: &mut DescriptionLog,
+    previous: Option<&SessionRecord>,
+) -> Option<ResolvedTitle> {
+    let log = &description.log;
+    let key = &description.key;
+    if !should_batch_indexed_title(log) {
+        return None;
+    }
+    if log.agent_type == AgentKind::Codex {
+        let SessionSource::File(path) = &log.source else {
+            return None;
+        };
+        let mut titles = codex_titles::for_rollouts([(key, path.as_path())]).await;
+        let title = titles.remove(key)?;
+        if title.is_none()
+            && description.read.is_none()
+            && previous.is_some_and(codex_titles::has_indexed_title)
+        {
+            description.read = scan_read(log).await;
+        }
+        return title;
+    }
+    if key.provider_session_id() != key.session_id {
         return None;
     }
     Explorers::DISK
@@ -1005,6 +1056,118 @@ mod tests {
         let (row, _) = accepted(prepared);
         assert_eq!(row.activity_source, "unknown");
         assert_eq!(row.updated_at_epoch, None);
+    }
+
+    #[tokio::test]
+    async fn expired_pi_parent_recovers_on_worker_creation_and_append_with_one_roster_read() {
+        use std::io::Write;
+        let fixture = Fixture::new();
+        let parent = fixture.cwd.join("fixture_parent.jsonl");
+        let child = parent.with_extension("").join("batch/run-0/session.jsonl");
+        let log = SessionLog {
+            agent_type: AgentKind::Pi,
+            source: SessionSource::File(parent.clone()),
+            updated_at: Some(1),
+            environment: DiscoveryEnvironment::Native,
+        };
+        let old = "2026-06-01T10:00:00Z";
+        let lines = [
+            json!({"type":"session","version":3,"id":"parent","timestamp":old,"cwd":fixture.cwd}),
+            json!({"type":"message","id":"launch","parentId":null,"timestamp":old,
+                "message":{"role":"assistant","content":[{"type":"toolCall","name":"subagent","id":"call"}]}}),
+            json!({"type":"message","id":"result","parentId":"launch","timestamp":old,
+                "message":{"role":"toolResult","toolCallId":"call","toolName":"subagent",
+                "details":{"runId":"batch","results":[{"sessionFile":child,"index":0}]}}}),
+        ];
+        std::fs::write(
+            &parent,
+            lines
+                .iter()
+                .map(|row| format!("{row}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let cutoff = event_epoch();
+        let scan = |previous| {
+            prepare_description(
+                log.clone(),
+                fixture.home(),
+                HashSet::new(),
+                previous,
+                Some(cutoff),
+            )
+        };
+        let expired = scan(None).await;
+        assert!(matches!(expired.outcome, PreparationOutcome::OutsideWindow));
+        assert!(cold_pi::is_expired(&log, cutoff).await);
+        std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+        let mut file = std::fs::File::create(&child).unwrap();
+        writeln!(file, "{}", json!({"type":"session","version":3,"id":"child","timestamp":old,"parentSession":parent})).unwrap();
+        writeln!(file, "{}", json!({"type":"message","id":"start","parentId":null,"timestamp":old,"message":{"role":"user"}})).unwrap();
+        assert!(!cold_pi::is_expired(&log, cutoff).await);
+        assert!(matches!(
+            scan(None).await.outcome,
+            PreparationOutcome::OutsideWindow
+        ));
+        writeln!(file, "{}", json!({"type":"message","id":"work","parentId":"start","timestamp":EVENT_TIME,"message":{"role":"assistant"}})).unwrap();
+        drop(file);
+        assert!(!cold_pi::is_expired(&log, cutoff).await);
+        PI_ROSTER_READS.set(0);
+        let (record, _) = accepted(scan(None).await);
+        assert_eq!(record.updated_at_epoch, Some(cutoff));
+        assert_eq!(record.subagent_count, 1);
+        assert_eq!(PI_ROSTER_READS.get(), 1);
+        PI_ROSTER_READS.set(0);
+        let (_, changed) = accepted(scan(Some(*record)).await);
+        assert!(!changed);
+        assert_eq!(PI_ROSTER_READS.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn child_housekeeping_beyond_the_activity_tail_keeps_the_last_event() {
+        use std::io::Write;
+        let fixture = Fixture::new();
+        let SessionSource::File(parent) = &fixture.log.source else {
+            unreachable!()
+        };
+        let directory = parent.parent().unwrap().join(SESSION_ID).join("subagents");
+        std::fs::create_dir_all(&directory).unwrap();
+        let child = directory.join("agent-child.jsonl");
+        std::fs::write(
+            &child,
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-08-01T10:02:00Z\"}\n",
+        )
+        .unwrap();
+        let cutoff = event_epoch() + 60;
+        let scan = |previous| {
+            prepare_description(
+                fixture.log.clone(),
+                fixture.home(),
+                HashSet::new(),
+                previous,
+                Some(cutoff),
+            )
+        };
+        let (first, _) = accepted(scan(None).await);
+        assert_eq!(first.updated_at_epoch, Some(cutoff));
+        let padding = "x".repeat(300_000);
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&child)
+                .unwrap(),
+            "{}",
+            json!({"type":"permission-mode","padding":padding})
+        )
+        .unwrap();
+        let (next, changed) = accepted(scan(Some(*first)).await);
+        assert!(changed);
+        assert_eq!(next.updated_at_epoch, Some(cutoff));
+        std::fs::remove_file(child).unwrap();
+        assert!(matches!(
+            scan(Some(*next)).await.outcome,
+            PreparationOutcome::OutsideWindow
+        ));
     }
 
     #[tokio::test]

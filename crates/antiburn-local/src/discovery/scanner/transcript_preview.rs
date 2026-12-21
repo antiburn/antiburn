@@ -1,0 +1,183 @@
+//! Keep only the state of complete lines. A preview can end inside a record.
+
+use super::{AgentKind, Explorers, PreviewState, finish_file_metadata};
+use crate::discovery::{SourceRead, read_file_source};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
+
+const CACHE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FILES: usize = 8192;
+static PREVIEWS: LazyLock<Mutex<PreviewCache>> = LazyLock::new(Default::default);
+
+#[derive(Clone)]
+struct SavedPreview {
+    agent: AgentKind,
+    identity: String,
+    complete: usize,
+    digest: [u8; 32],
+    state: PreviewState,
+}
+
+impl SavedPreview {
+    fn bytes(&self, path: &Path) -> usize {
+        let metadata = &self.state.metadata;
+        let strings = [
+            &metadata.session_id,
+            &metadata.cwd,
+            &metadata.recorded_cwd,
+            &metadata.title,
+            &self.state.pi_header_id,
+        ];
+        size_of::<Self>()
+            + 2 * (size_of::<PathBuf>() + path.as_os_str().len())
+            + self.identity.capacity()
+            + strings
+                .into_iter()
+                .flatten()
+                .map(String::capacity)
+                .sum::<usize>()
+    }
+}
+
+#[derive(Default)]
+struct PreviewCache {
+    entries: HashMap<PathBuf, SavedPreview>,
+    order: VecDeque<PathBuf>,
+    bytes: usize,
+}
+
+impl PreviewCache {
+    fn save(&mut self, path: &Path, entry: SavedPreview) {
+        let bytes = entry.bytes(path);
+        if bytes > CACHE_BYTES {
+            return;
+        }
+        if let Some(previous) = self.entries.insert(path.to_owned(), entry) {
+            self.bytes -= previous.bytes(path);
+        } else {
+            self.order.push_back(path.to_owned());
+        }
+        self.bytes += bytes;
+        while self.bytes > CACHE_BYTES || self.entries.len() > MAX_FILES {
+            let oldest = self
+                .order
+                .pop_front()
+                .expect("each preview has an insertion order");
+            let removed = self
+                .entries
+                .remove(&oldest)
+                .expect("each path has a preview");
+            self.bytes -= removed.bytes(&oldest);
+        }
+    }
+}
+
+/// Read a local file preview and its latest activity from the same open file.
+/// Callers must read the tail and child files separately. Use `session_log_read`
+/// for mounted WSL logs because they need title lookup and path conversion.
+pub async fn read_native_transcript(
+    path: &Path,
+    agent: AgentKind,
+) -> Option<(SourceRead, Option<i64>)> {
+    let (stat, head_hash, content) = read_file_source(path)
+        .await
+        .map_or((None, None, None), |(stat, hash, content)| {
+            (stat, Some(hash), content)
+        });
+    let file = path.to_owned();
+    let identity = stat.as_ref().and_then(|stat| stat.identity.clone());
+    let (content, metadata, activity) = tokio::task::spawn_blocking(move || {
+        let text = content.as_deref().unwrap_or_default();
+        let state = parse_preview(&PREVIEWS, &file, identity.as_deref(), agent, text);
+        let activity = state.activity;
+        let metadata = state.finish(text, Some(agent));
+        (content, metadata, activity)
+    })
+    .await
+    .ok()?;
+    let metadata = finish_file_metadata(
+        Explorers::DISK,
+        path,
+        content.as_deref().unwrap_or_default(),
+        agent,
+        metadata,
+    )
+    .await;
+    Some((
+        SourceRead {
+            metadata,
+            stat,
+            head_hash,
+            content,
+        },
+        activity,
+    ))
+}
+
+fn parse_preview(
+    cache: &Mutex<PreviewCache>,
+    path: &Path,
+    identity: Option<&str>,
+    agent: AgentKind,
+    text: &str,
+) -> PreviewState {
+    let complete = text.rfind('\n').map_or(0, |end| end + 1);
+    let mut state = PreviewState::default();
+    let Some(identity) = identity.filter(|_| complete > 0) else {
+        state.parse(text, Some(agent));
+        return state;
+    };
+    let previous = cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entries
+        .get(path)
+        .filter(|saved| {
+            saved.agent == agent && saved.identity == identity && saved.complete <= complete
+        })
+        .cloned();
+    let mut hash = Sha256::new();
+    let mut start = 0;
+    let mut hashed = 0;
+    if let Some(previous) = previous {
+        hashed = previous.complete;
+        hash.update(&text.as_bytes()[..hashed]);
+        if hash.clone().finalize()[..] == previous.digest {
+            state = previous.state;
+            #[cfg(test)]
+            {
+                state.decodes = 0;
+            }
+            start = hashed;
+        }
+    }
+    if start < complete {
+        hash.update(&text.as_bytes()[hashed..complete]);
+        state.parse(&text[start..complete], Some(agent));
+        let saved = SavedPreview {
+            agent,
+            identity: identity.to_owned(),
+            complete,
+            digest: hash.finalize().into(),
+            state: state.clone(),
+        };
+        cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .save(path, saved);
+    }
+    state.parse(&text[complete..], Some(agent));
+    tracing::trace!(
+        event = "scan_preview_parsed",
+        preview_bytes = text.len(),
+        hashed_bytes = complete,
+        reused_bytes = start
+    );
+    state
+}
+
+#[cfg(test)]
+#[path = "tests/transcript_preview_tests.rs"]
+mod tests;

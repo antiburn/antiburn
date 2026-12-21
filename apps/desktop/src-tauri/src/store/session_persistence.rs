@@ -1,5 +1,105 @@
 use super::*;
 
+/// Only the cached fields that the activity list displays.
+pub(crate) struct ActivityDetails {
+    pub(crate) breakdowns: Option<(String, String, String)>,
+    pub(crate) fork_child_count: u32,
+}
+
+impl Store {
+    /// Read one result per requested key, including duplicates and missing rows.
+    /// Each query must return one row per position. Restore order here so SQLite
+    /// does not copy large evidence strings into a temporary sort table.
+    fn session_page<T>(
+        &self,
+        keys: &[SessionKey],
+        select: &str,
+        decode: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut results = Vec::with_capacity(keys.len());
+        if keys.is_empty() {
+            return Ok(results);
+        }
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        for chunk in keys.chunks(SCAN_HISTORY_KEY_BATCH_SIZE) {
+            let values = (0..chunk.len())
+                .map(|i| format!("({i}, ?, ?, ?)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "WITH requested(position, environment_key, agent, session_id) AS (VALUES {values})
+                 {select}"
+            );
+            let mut statement = transaction.prepare_cached(&sql)?;
+            let bindings = chunk
+                .iter()
+                .flat_map(|key| [&key.environment_key, &key.agent, &key.session_id]);
+            let mut ordered = std::iter::repeat_with(|| None)
+                .take(chunk.len())
+                .collect::<Vec<_>>();
+            let rows = statement.query_map(rusqlite::params_from_iter(bindings), |row| {
+                Ok((row.get::<_, usize>("position")?, decode(row)?))
+            })?;
+            for row in rows {
+                let (position, value) = row?;
+                ordered[position] = Some(value);
+            }
+            for value in ordered {
+                results
+                    .push(value.ok_or_else(|| anyhow::anyhow!("missing session page position"))?);
+            }
+        }
+        transaction.commit()?;
+        Ok(results)
+    }
+
+    /// Count children without loading their IDs or the full analysis.
+    pub(crate) fn activity_details(&self, keys: &[SessionKey]) -> Result<Vec<ActivityDetails>> {
+        self.session_page(keys,
+            "SELECT a.model_breakdown_json, a.pricing_breakdown_json, a.inclusive_models_json,
+                    (SELECT COUNT(*) FROM session_relation r
+                      WHERE r.environment_key = requested.environment_key
+                        AND r.agent = requested.agent AND r.kind = 'forkParent'
+                        AND r.related_id = requested.session_id), requested.position
+               FROM requested LEFT JOIN session_analysis a USING (environment_key, agent, session_id)",
+            |row| Ok(ActivityDetails {
+                breakdowns: match row.get::<_, Option<String>>(0)? {
+                    Some(models) => Some((models, row.get(1)?, row.get(2)?)),
+                    None => None,
+                },
+                fork_child_count: row.get(3)?,
+            }))
+    }
+
+    /// Read evidence and generation in the same snapshot so badges cannot mix revisions.
+    pub(crate) fn hygiene_page(
+        &self,
+        keys: &[SessionKey],
+    ) -> Result<Vec<(Option<EvidenceRow>, Option<i64>)>> {
+        self.session_page(
+            keys,
+            "SELECT e.environment_key, e.agent, e.session_id, e.status,
+                    e.analyzed_generation, e.processed_fingerprint,
+                    e.parser_revision, e.analyzer_revision, e.evidence_schema_revision,
+                    e.evidence_json, e.retry_count, e.claim_fence,
+                    e.claimed_at_epoch, e.lease_expires_at_epoch, e.next_attempt_at_epoch,
+                    e.analyzed_at_epoch, e.last_error, e.published_fence, s.source_generation,
+                    requested.position
+               FROM requested
+               LEFT JOIN session_evidence e USING (environment_key, agent, session_id)
+               LEFT JOIN session s USING (environment_key, agent, session_id)",
+            |row| {
+                let evidence = match row.get_ref(0)? {
+                    rusqlite::types::ValueRef::Null => None,
+                    _ => Some(evidence_from_row(row)?),
+                };
+                Ok((evidence, row.get(18)?))
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 mod admission_tests {
     use super::*;
@@ -1132,7 +1232,9 @@ impl TurnRowStore for FencedTurnRowStore {
     fn write_turn_rows(&self, rows: &[TurnRow]) -> Result<(), TurnRowError> {
         // One transaction per batch: one fsync for the batch instead of
         // one for each row, and the lock is held only for the batch.
+        let started = std::time::Instant::now();
         let mut connection = self.store.lock();
+        let acquired = std::time::Instant::now();
         let transaction = connection.transaction()?;
         self.require_active_claim(&transaction)?;
         insert_turn_rows(
@@ -1142,6 +1244,13 @@ impl TurnRowStore for FencedTurnRowStore {
             rows,
         )?;
         transaction.commit()?;
+        drop(connection);
+        ::tracing::debug!(
+            event = "evidence_turn_write",
+            rows = rows.len(),
+            wait_us = acquired.duration_since(started).as_micros(),
+            held_us = acquired.elapsed().as_micros()
+        );
         Ok(())
     }
 

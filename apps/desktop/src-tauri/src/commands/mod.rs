@@ -757,7 +757,7 @@ fn record_settings_transition(app: &tauri::AppHandle, previous: &AppSettings, sa
 /// without writing a setting first.
 ///
 /// The list reads through [`crate::UiReadStore`], so long writer transactions
-/// do not delay it. It takes the connection lock about twice per row.
+/// do not delay it. Enrichment takes the reader lock once per page.
 #[tauri::command]
 pub async fn list_recent_sessions(
     app: tauri::AppHandle,
@@ -811,10 +811,12 @@ pub(crate) fn recent_activity_entries(
         store.recent_sessions_excluding(since, MAX_ACTIVITY_ROWS, &settings.disabled_agents)
     }?;
     let repositories = store.repositories()?;
-    sessions
-        .into_iter()
-        .map(|session| activity_entry(store, &repositories, session, None, now))
-        .collect()
+    activity_entries(
+        store,
+        &repositories,
+        sessions.into_iter().map(|row| (row, None)).collect(),
+        now,
+    )
 }
 
 /// Upper bound on rows one list request returns. Well past what any window can
@@ -826,57 +828,86 @@ pub(crate) fn activity_entry(
     store: &Store,
     repositories: &[RepositoryRecord],
     session: SessionRecord,
-    _source_incarnation: Option<i64>,
+    source_incarnation: Option<i64>,
     now: i64,
 ) -> anyhow::Result<ActivityEntry> {
-    let analysis = store.analysis(&session.key)?;
-    let (cost, models) = analysis
-        .as_ref()
-        .map(|record| {
-            analysis::price_cached_breakdown(
-                &record.model_breakdown_json,
-                &record.pricing_breakdown_json,
-            )
-        })
-        .unwrap_or((None, Vec::new()));
-    let model_runs = analysis
-        .as_ref()
-        .map(|record| analysis::cached_inclusive_model_runs(&record.inclusive_models_json))
-        .unwrap_or_default();
-    let total_tokens = analysis
-        .as_ref()
-        .map(|record| analysis::cached_total_tokens(&record.model_breakdown_json))
-        .unwrap_or(0);
+    activity_entries(
+        store,
+        repositories,
+        vec![(session, source_incarnation)],
+        now,
+    )?
+    .pop()
+    .ok_or_else(|| anyhow::anyhow!("missing activity row"))
+}
 
-    Ok(ActivityEntry {
-        agent: session.key.agent.clone(),
-        session_id: session.key.session_id.clone(),
-        repo: repository_label(
-            if session.key.remote_host_id().is_some() {
-                &[]
-            } else {
-                repositories
-            },
-            session.project_root.as_deref().or(session.cwd.as_deref()),
-        ),
-        timestamp: iso_from_epoch(session.updated_at_epoch),
-        is_active: session.key.remote_host_id().is_none()
-            && analysis::is_active(session.updated_at_epoch, now),
-        surface: session.surface.clone(),
-        wsl_distro: session.wsl_distro.clone(),
-        remote_host_id: session.key.remote_host_id().map(str::to_owned),
-        #[cfg(feature = "cloud")]
-        source_revision: _source_incarnation.and_then(|incarnation| {
-            crate::cloud::session_sync::activity_source_revision(&session, incarnation)
-        }),
-        title: session.title.clone(),
-        has_fork_parent: session.fork_parent_session_id.is_some(),
-        fork_child_count: store.fork_children(&session.key)?.len() as u32,
-        cost,
-        total_tokens,
-        models,
-        model_runs,
-    })
+/// Keep the cursor order and pair each row with its original incarnation.
+fn activity_entries(
+    store: &Store,
+    repositories: &[RepositoryRecord],
+    sessions: Vec<(SessionRecord, Option<i64>)>,
+    now: i64,
+) -> anyhow::Result<Vec<ActivityEntry>> {
+    let started = Instant::now();
+    let keys = sessions
+        .iter()
+        .map(|(row, _)| row.key.clone())
+        .collect::<Vec<_>>();
+    let details = store.activity_details(&keys)?;
+    let entries = sessions
+        .into_iter()
+        .zip(details)
+        .map(|((session, _source_incarnation), details)| {
+            let (cost, models, total_tokens, model_runs) = details
+                .breakdowns
+                .map(|(models, pricing, runs)| {
+                    let (cost, models, tokens) =
+                        analysis::cached_activity_metrics(&models, &pricing);
+                    (
+                        cost,
+                        models,
+                        tokens,
+                        analysis::cached_inclusive_model_runs(&runs),
+                    )
+                })
+                .unwrap_or_default();
+            ActivityEntry {
+                agent: session.key.agent.clone(),
+                session_id: session.key.session_id.clone(),
+                repo: repository_label(
+                    if session.key.remote_host_id().is_some() {
+                        &[]
+                    } else {
+                        repositories
+                    },
+                    session.project_root.as_deref().or(session.cwd.as_deref()),
+                ),
+                timestamp: iso_from_epoch(session.updated_at_epoch),
+                is_active: session.key.remote_host_id().is_none()
+                    && analysis::is_active(session.updated_at_epoch, now),
+                surface: session.surface.clone(),
+                wsl_distro: session.wsl_distro.clone(),
+                remote_host_id: session.key.remote_host_id().map(str::to_owned),
+                #[cfg(feature = "cloud")]
+                source_revision: _source_incarnation.and_then(|incarnation| {
+                    crate::cloud::session_sync::activity_source_revision(&session, incarnation)
+                }),
+                title: session.title.clone(),
+                has_fork_parent: session.fork_parent_session_id.is_some(),
+                fork_child_count: details.fork_child_count,
+                cost,
+                total_tokens,
+                models,
+                model_runs,
+            }
+        })
+        .collect();
+    ::tracing::debug!(
+        event = "activity_enrichment",
+        rows = keys.len(),
+        elapsed_us = started.elapsed().as_micros()
+    );
+    Ok(entries)
 }
 
 /// The repository a working directory belongs to, as a short display name.
@@ -1410,6 +1441,7 @@ async fn build_checks_report(
             request.clone(),
             Arc::clone(&cancel),
             DetectorSelection::from_enabled(enabled_checks),
+            app.state::<InsightsController>().reductions.clone(),
         )
         .await?;
         ensure_not_cancelled(&cancel)?;
@@ -2037,13 +2069,15 @@ pub async fn get_session_hygiene(
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_owned())?;
         let store = app.state::<Store>();
-        let rows = store.evidence_batch(&keys).map_err(fail)?;
-        let source_generations = store.source_generation_batch(&keys).map_err(fail)?;
+        let rows = app
+            .state::<crate::UiReadStore>()
+            .0
+            .hygiene_page(&keys)
+            .map_err(fail)?;
         let (enabled_checks, check_preferences_revision) =
             store.check_preferences_snapshot().map_err(fail)?;
         let enabled_selection = DetectorSelection::from_enabled(enabled_checks.iter().copied());
-        let payloads =
-            session_hygiene_payloads_with_selection(rows, source_generations, &enabled_selection);
+        let payloads = session_hygiene_payloads_with_selection(rows, &enabled_selection);
         if store.check_preferences_revision().map_err(fail)? != check_preferences_revision {
             return Err(fail(
                 "check preferences changed while publishing session hygiene",
@@ -2060,21 +2094,26 @@ fn session_hygiene_payloads(
     rows: Vec<Option<crate::store::EvidenceRow>>,
     source_generations: Vec<Option<i64>>,
 ) -> Vec<SessionHygienePayload> {
-    session_hygiene_payloads_with_selection(rows, source_generations, &DetectorSelection::all())
+    session_hygiene_payloads_with_selection(
+        rows.into_iter().zip(source_generations),
+        &DetectorSelection::all(),
+    )
 }
 
 fn session_hygiene_payloads_with_selection(
-    rows: Vec<Option<crate::store::EvidenceRow>>,
-    source_generations: Vec<Option<i64>>,
+    rows: impl IntoIterator<Item = (Option<crate::store::EvidenceRow>, Option<i64>)>,
     selection: &DetectorSelection,
 ) -> Vec<SessionHygienePayload> {
     rows.into_iter()
-        .zip(source_generations)
         .map(|(row, source_generation)| {
             session_hygiene_payload_with_selection(row, source_generation, selection)
         })
         .collect()
 }
+
+// The built-in catalog is fixed for this binary. Each request supplies its own selection.
+static BADGE_CATALOGS: std::sync::LazyLock<ReportCatalogs> =
+    std::sync::LazyLock::new(ReportCatalogs::default);
 
 /// Parses `evidence_json` and, when it parses, serves its badges under
 /// `evidence_state`. Returns `None` when there is no prior evidence to
@@ -2086,11 +2125,10 @@ fn hygiene_payload_from_prior_evidence(
 ) -> Option<SessionHygienePayload> {
     let evidence_json = evidence_json?;
     let evidence = serde_json::from_str::<SessionEvidence>(&evidence_json).ok()?;
-    let catalogs = ReportCatalogs::default();
     Some(SessionHygienePayload::for_evidence_with_selection(
-        session_badges_with_selection(&evidence, &catalogs, selection),
+        session_badges_with_selection(&evidence, &BADGE_CATALOGS, selection),
         &evidence,
-        &catalogs,
+        &BADGE_CATALOGS,
         evidence_state,
         selection,
     ))
@@ -2166,11 +2204,10 @@ pub(crate) fn session_hygiene_payload_with_selection(
             } else {
                 "ready"
             };
-            let catalogs = ReportCatalogs::default();
             SessionHygienePayload::for_evidence_with_selection(
-                session_badges_with_selection(&evidence, &catalogs, selection),
+                session_badges_with_selection(&evidence, &BADGE_CATALOGS, selection),
                 &evidence,
-                &catalogs,
+                &BADGE_CATALOGS,
                 evidence_state,
                 selection,
             )

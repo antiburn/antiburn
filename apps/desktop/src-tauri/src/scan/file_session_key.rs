@@ -56,7 +56,7 @@ pub(super) async fn bind(
         && !description
             .read
             .as_ref()
-            .and_then(|read| read.content.as_deref())
+            .and_then(|read| read.source.content.as_deref())
             .is_some_and(|content| {
                 verified_header(content, log.agent_type, bound.provider_session_id())
             })

@@ -571,6 +571,24 @@ fn file_fingerprint(path: &Path) -> String {
     format!("{mtime}:{}", metadata.len())
 }
 
+/// Identify a Claude child without reading transcript bytes. Call on a blocking worker.
+pub fn claude_child_generation(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    let stat = SourceStat::from_unix_metadata(&super::source_fs::listed_file_metadata(path).ok()?);
+    #[cfg(not(unix))]
+    let stat = SourceStat::from_open_std_file(&super::source_fs::open(path).ok()?)?;
+    stat.identity.as_ref()?;
+    stat.modified_nanos?;
+    stat.changed_nanos?;
+    Some(
+        FingerprintInputs {
+            stat,
+            head_hash: None,
+        }
+        .fingerprint(),
+    )
+}
+
 /// Identity and time inputs from an open handle or a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceStat {

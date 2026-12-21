@@ -4,6 +4,70 @@
 
 use super::*;
 
+#[test]
+fn unchanged_refreshes_do_not_claim_current_evidence() {
+    let store = store();
+    let record = seed_current_session_evidence(&store, "unchanged");
+    let agents = crate::agents::evidence_cohort();
+    for _ in 0..3 {
+        store
+            .upsert_sessions(std::slice::from_ref(&record), &agents)
+            .unwrap();
+        store
+            .reconcile_evidence_revisions(&agents, projection_revisions())
+            .unwrap();
+        let page = std::slice::from_ref(&record.key);
+        assert!(
+            store.activity_details(page).unwrap()[0]
+                .breakdowns
+                .is_some()
+        );
+        let (row, generation) = store.hygiene_page(page).unwrap().pop().unwrap();
+        let row = row.unwrap();
+        assert_eq!(row.status, EvidenceStatus::Ready);
+        assert_eq!(row.analyzed_generation, generation);
+        assert!(
+            store
+                .claim_next_evidence(&agents, 2000, 60)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn page_details_and_badges_preserve_full_identity_order_and_duplicates() {
+    let store = store();
+    let first = seed_current_session_evidence(&store, "first");
+    let child = seed_current_session_evidence(&store, "child");
+    store.record_fork_parent(&child.key, "first").unwrap();
+    let keys = [
+        child.key.clone(),
+        SessionKey::new("wsl:other", &first.key.agent, "first"),
+        first.key.clone(),
+        SessionKey::new("native", "codex", "first"),
+        first.key.clone(),
+    ];
+    for size in [0, 50, 500] {
+        let page = keys.iter().cycle().take(size).cloned().collect::<Vec<_>>();
+        for _ in 0..2 {
+            let start = std::time::Instant::now();
+            let details = store.activity_details(&page).unwrap();
+            let badges = store.hygiene_page(&page).unwrap();
+            eprintln!("{size} activity and badge rows: {:?}", start.elapsed());
+            assert_eq!(details.len(), size);
+            assert_eq!(badges.len(), size);
+            for ((key, activity), (row, generation)) in page.iter().zip(details).zip(badges) {
+                let present = key == &first.key || key == &child.key;
+                assert_eq!(activity.fork_child_count, u32::from(key == &first.key));
+                assert_eq!(activity.breakdowns.is_some(), present);
+                assert_eq!(row.as_ref().map(|row| &row.key), present.then_some(key));
+                assert_eq!(generation, present.then_some(1));
+            }
+        }
+    }
+}
+
 /// Walk the active window from the first page to the last, `limit` rows
 /// per page, and return every page in order.
 fn walk_active_pages(store: &Store, since: i64, limit: usize) -> Vec<Vec<Presence>> {

@@ -937,7 +937,13 @@ async fn apply_outcome_blocking(
     let store = store.clone();
     let claim = claim.clone();
     tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
         let outcome = publish(&store, &claim, &pass, now)?;
+        ::tracing::debug!(
+            event = "evidence_publication",
+            applied = outcome.applied,
+            elapsed_us = started.elapsed().as_micros()
+        );
         if pass.outcome != PassOutcome::Published {
             let row = store.evidence(&claim.key)?;
             ::tracing::info!(
@@ -1113,11 +1119,26 @@ async fn process_next_with_progress(
 ) -> anyhow::Result<bool> {
     // Newest-active session first, so a current session never waits behind
     // a history one in the same backlog.
-    let Some(claim) = store.claim_next_evidence_by_recency(
-        &crate::agents::evidence_cohort(),
-        clock(),
-        LEASE_SECS,
-    )?
+    let claim_store = store.clone();
+    let claim_clock = clock.clone();
+    let Some((claim, record)) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let Some(claim) = claim_store.claim_next_evidence_by_recency(
+            &crate::agents::evidence_cohort(),
+            claim_clock(),
+            LEASE_SECS,
+        )?
+        else {
+            return Ok(None);
+        };
+        let started = std::time::Instant::now();
+        let record = claim_store.session(&claim.key)?;
+        ::tracing::debug!(
+            event = "evidence_session_snapshot",
+            elapsed_us = started.elapsed().as_micros()
+        );
+        Ok(Some((claim, record)))
+    })
+    .await??
     else {
         return Ok(false);
     };
@@ -1127,7 +1148,7 @@ async fn process_next_with_progress(
     // return to also flip the backlog signal would let the event arrive
     // while the backlog still read idle.
     (progress.claimed)();
-    let Some(record) = store.session(&claim.key)? else {
+    let Some(record) = record else {
         return Ok(true);
     };
     let Some(_agent) = crate::agents::kind_from_slug(&record.key.agent) else {

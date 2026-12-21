@@ -2309,6 +2309,7 @@ fn stream_vendor_with_delivery(
             // too. It replays both with `evidence_from_facts`. A resumed
             // pass with no live fold needs the same rebuild, so the worker
             // exercises it on every publish.
+            let aggregation_started = std::time::Instant::now();
             let evidence = match folded_residual {
                 Some(residual) => {
                     let record = residual.coverage_record();
@@ -2353,6 +2354,10 @@ fn stream_vendor_with_delivery(
                     return StreamOutcome::ParentUnreadable(UnreadableReason::RowsReadbackFailed);
                 }
             };
+            ::tracing::debug!(
+                event = "evidence_aggregation",
+                elapsed_us = aggregation_started.elapsed().as_micros()
+            );
             (
                 evidence,
                 Some(RowProjections {
@@ -3656,40 +3661,30 @@ pub fn is_active(updated_at_epoch: Option<i64>, now: i64) -> bool {
     updated_at_epoch.is_some_and(|updated| now.saturating_sub(updated) < ACTIVE_SESSION_WINDOW_SECS)
 }
 
-/// Re-price a cached model breakdown against the current pricing table.
-pub fn price_cached_breakdown(
+/// Decode the display breakdown once. Invalid pricing still permits token totals.
+pub(crate) fn cached_activity_metrics(
     model_breakdown_json: &str,
     pricing_breakdown_json: &str,
-) -> (Option<SessionCost>, Vec<String>) {
+) -> (Option<SessionCost>, Vec<String>, u64) {
     let Ok(models) = serde_json::from_str::<HashMap<String, ModelTokens>>(model_breakdown_json)
     else {
-        return (None, Vec::new());
+        return (None, Vec::new(), 0);
     };
-    let Ok(pricing) = serde_json::from_str::<HashMap<String, ModelTokens>>(pricing_breakdown_json)
-    else {
-        return (None, sorted_models(&models));
+    let cost = if pricing_breakdown_json == model_breakdown_json {
+        price_breakdown(&models)
+    } else {
+        serde_json::from_str::<HashMap<String, ModelTokens>>(pricing_breakdown_json)
+            .ok()
+            .and_then(|pricing| price_breakdown(&pricing))
     };
-    (price_breakdown(&pricing), sorted_models(&models))
-}
-
-/// Sum input, cache-creation, output, and cache-read tokens across every
-/// model in a cached breakdown.
-///
-/// The breakdown covers the parent transcript and every sub-agent. Unparseable
-/// JSON reads as zero, the same "no evidence yet" reading the rest of this
-/// cache uses.
-pub fn cached_total_tokens(model_breakdown_json: &str) -> u64 {
-    let Ok(models) = serde_json::from_str::<HashMap<String, ModelTokens>>(model_breakdown_json)
-    else {
-        return 0;
-    };
-    models.values().fold(0u64, |total, tokens| {
+    let tokens = models.values().fold(0u64, |total, tokens| {
         total
             .saturating_add(tokens.input_tokens)
             .saturating_add(tokens.cache_creation_tokens)
             .saturating_add(tokens.output_tokens)
             .saturating_add(tokens.cache_read_tokens)
-    })
+    });
+    (cost, sorted_models(&models), tokens)
 }
 
 #[cfg(test)]

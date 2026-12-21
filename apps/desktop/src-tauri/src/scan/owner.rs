@@ -315,6 +315,28 @@ pub(super) async fn refresh_titles(
                     return;
                 }
             };
+            if agent == AgentKind::Codex {
+                for page in guards.chunks(256) {
+                    let mut titles = codex_titles::for_rollouts(
+                        page.iter()
+                            .filter_map(|guard| Some((&guard.key, guard.file_path()?))),
+                    )
+                    .await;
+                    for guard in page {
+                        let Some(title) = titles.remove(&guard.key) else {
+                            continue;
+                        };
+                        if title_sender
+                            .send(TitleInput::Prepared(Box::new(guard.clone()), title))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                continue;
+            }
             let guards = guards
                 .into_iter()
                 .filter(|guard| guard.key.provider_session_id() == guard.key.session_id)
@@ -727,6 +749,7 @@ async fn prepare_scanned_candidate(
         .await?;
         return Ok((
             Some(DescriptionLog {
+                pi_children: None,
                 log,
                 key,
                 read: None,
@@ -829,7 +852,6 @@ async fn run_with_titles(
     let mut probe_agents = HashMap::new();
     let mut dirty_agents = BTreeSet::new();
     let mut inbox = ProbeInbox::new();
-    let mut last_burst = None;
     let mut overflow = false;
     let mut completed = 0;
     let mut found = 0;
@@ -1164,7 +1186,13 @@ async fn run_with_titles(
                         };
                         let Some(mut record) = records.into_iter().next() else { continue; };
                         let previous = record.clone();
-                        let changed = title.is_some_and(|title| AgentKind::from_slug(&record.key.agent).is_some_and(|agent| apply_indexed_title(&mut record, &agent, title)));
+                        let changed = match (AgentKind::from_slug(&record.key.agent), title) {
+                            (Some(agent), Some(title)) => apply_indexed_title(&mut record, &agent, title),
+                            (Some(AgentKind::Codex), None) if guard.file_path() == Some(std::path::Path::new(&record.source_label)) => {
+                                codex_titles::restore_transcript_title(&mut record).await
+                            }
+                            _ => false,
+                        };
                         if !changed {
                             writer.outcomes.insert(record.key.clone(), AttemptOutcome::Accepted(Box::new(record), false));
                             continue;
@@ -1181,7 +1209,7 @@ async fn run_with_titles(
                         match writer.io.checked(StorageOperation::SessionIndex, updated) {
                             Ok(true) => {
                                 writer.io.note_written(StorageOperation::SessionIndex);
-                                let previous_map = HashMap::from([(SessionActivityKey::new(previous.key.environment_key.clone(), previous.key.agent.clone(), previous.source_label.clone()), previous)]);
+                                let previous_map = HashMap::from([(previous.key.clone(), previous)]);
                                 for (session, facets) in row_change_facets(std::slice::from_ref(&record), std::slice::from_ref(&record.key), &previous_map) {
                                     writer.io.report(session_lifecycle::Observation::RowChanged { session, facets, at: writer.io.now() }).await;
                                 }
@@ -1389,7 +1417,7 @@ async fn run_with_titles(
                         }
                         debug_assert_eq!(identity(&prepared.log), owner.key);
                         if let Some(previous) = prepared.previous {
-                            writer.previous_records.insert(SessionActivityKey::new(previous.key.environment_key.clone(), previous.key.agent.clone(), previous.source_label.clone()), previous);
+                            writer.previous_records.insert(previous.key.clone(), previous);
                         }
                         let (outcome, deferral) = match prepared.outcome {
                             PreparationOutcome::ProjectDeferred { record, changed, path, access } => {
@@ -1463,7 +1491,7 @@ async fn run_with_titles(
                         if !finite_keys.contains(&key) {
                             writer.outcomes.remove(&key);
                             if !owners.values().any(|owner| owner.session_key.as_ref() == Some(&key)) { selected.remove(&key); }
-                            writer.previous_records.retain(|_, record| record.key != key);
+                            writer.previous_records.remove(&key);
                         }
                     }
                     Ok((_, PreparedTask::Identity(Ok(None), _))) => {}
@@ -1476,16 +1504,13 @@ async fn run_with_titles(
             _ = poll.tick() => {
                 if let Some(app) = app {
                     if !draining_poll && scheduled_scanning_allowed(app) {
-                        let burst = app.state::<ScanController>().peek_burst();
-                        let signature = burst.as_ref().map(|burst| (burst.events, burst.paths.clone()));
                         let now = tokio::time::Instant::now();
                         if dirty_agents.contains(&AgentKind::OpenCode) && !probing.contains(&AgentKind::OpenCode)
                             && app.state::<ScanController>().opencode_schedule().admit_hint(now) {
                             dirty_agents.remove(&AgentKind::OpenCode);
                             spawn_agent_probe(&mut probes, &mut probing, &mut probe_agents, AgentKind::OpenCode, project_access.clone(), &inbox);
                         }
-                        if signature != last_burst && hints.is_empty() {
-                            last_burst = signature;
+                        if hints.is_empty() && let Some(burst) = app.state::<ScanController>().take_live_hints() {
                             spawn_live_hints(&mut hints, app.clone(), burst, inbox.other_sender.clone());
                         }
                         if now >= next_probe {
@@ -1640,15 +1665,12 @@ async fn run_with_titles(
 fn spawn_live_hints(
     hints: &mut JoinSet<anyhow::Result<BTreeSet<AgentKind>>>,
     app: AppHandle,
-    burst: Option<watch::WatchBurst>,
+    burst: watch::WatchBurst,
     sender: mpsc::Sender<DiscoveryBatch>,
 ) {
     hints.spawn(async move {
         let store = app.state::<Store>();
         let home = home_dir().unwrap_or_default();
-        let Some(burst) = burst else {
-            return Ok(BTreeSet::new());
-        };
         let work = scoped::classify_store_burst(&store, home.clone(), burst.paths.clone()).await?;
         report_touched(
             &app,

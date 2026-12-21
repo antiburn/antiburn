@@ -116,6 +116,7 @@ struct ResourceKey {
 struct InventoryBuilder<'a> {
     context: ConfigContext,
     admission: Option<InventoryAdmission<'a>>,
+    skill_roots: Option<&'a ReportSkillRoots>,
     stale: Cell<bool>,
     agent: AgentKind,
     resources: BTreeMap<ResourceKey, AdvisoryResource>,
@@ -127,6 +128,7 @@ impl InventoryBuilder<'_> {
         Self {
             context: context.clone(),
             admission: None,
+            skill_roots: None,
             stale: Cell::new(false),
             agent: context.agent,
             resources: BTreeMap::new(),
@@ -342,6 +344,18 @@ impl ResourceInventory {
         authority: Option<&super::opencode_config_authority::CurrentConfigAuthority>,
         admission: Option<InventoryAdmission<'_>>,
     ) -> Result<ResourceInventory, ConfigUnavailableReason> {
+        Self::discover_with_skill_roots(context, indexed, authority, admission, None)
+    }
+
+    /// A report shares one global directory listing across workspace contexts.
+    /// Each context applies its own config and precedence to that listing.
+    pub(crate) fn discover_with_skill_roots<'a>(
+        context: &ConfigContext,
+        indexed: impl IntoIterator<Item = IndexedResourceEvidence<'a>>,
+        authority: Option<&super::opencode_config_authority::CurrentConfigAuthority>,
+        admission: Option<InventoryAdmission<'_>>,
+        skill_roots: Option<&ReportSkillRoots>,
+    ) -> Result<ResourceInventory, ConfigUnavailableReason> {
         let indexed = indexed.into_iter().collect::<Vec<_>>();
         if context.source_format.is_some_and(|source| {
             indexed
@@ -357,7 +371,7 @@ impl ResourceInventory {
             let authority = authority.ok_or(ConfigUnavailableReason::RuntimeOverride)?;
             return super::opencode_current::current_inventory(context, authority, admission);
         }
-        let inventory = discover_inventory(context, indexed, admission)?.finish();
+        let inventory = discover_inventory(context, indexed, admission, skill_roots)?.finish();
         ensure_inventory_current(admission)?;
         Ok(inventory)
     }
@@ -367,6 +381,7 @@ fn discover_inventory<'a, 'policy>(
     context: &ConfigContext,
     indexed: impl IntoIterator<Item = IndexedResourceEvidence<'a>>,
     admission: Option<InventoryAdmission<'policy>>,
+    skill_roots: Option<&'policy ReportSkillRoots>,
 ) -> Result<InventoryBuilder<'policy>, ConfigUnavailableReason> {
     if !context.native_environment {
         return Err(ConfigUnavailableReason::UnsupportedEnvironment);
@@ -390,6 +405,7 @@ fn discover_inventory<'a, 'policy>(
     }
     let mut builder = InventoryBuilder::new(context);
     builder.admission = admission;
+    builder.skill_roots = skill_roots;
     let home = builder.canonical_path(&context.home_root)?;
     let (cwd, trusted_root) = canonical_workspace(&builder)?;
     if context.runtime_override_present {
@@ -522,12 +538,50 @@ fn object<'a>(
     }
 }
 
+type GlobalSkillRoot = (AgentKind, PathBuf, PathBuf);
+type SkillListing = Vec<(String, Option<u64>)>;
+
+/// Keep only complete global listings for one report and one admission policy.
+/// The next report reads the directories again, including new and removed files.
+#[derive(Default)]
+pub(crate) struct ReportSkillRoots {
+    listings: std::cell::RefCell<BTreeMap<GlobalSkillRoot, SkillListing>>,
+}
+
 fn enumerate_skill_root(
     builder: &mut InventoryBuilder,
     directory: &Path,
     safety_root: &Path,
     scope: ResourceScope,
 ) {
+    let cache = builder
+        .skill_roots
+        .filter(|_| scope == ResourceScope::Global);
+    let key = cache.map(|_| (builder.agent, directory.to_owned(), safety_root.to_owned()));
+    if let (Some(cache), Some(key)) = (cache, key.as_ref())
+        && let Some(listing) = cache.listings.borrow().get(key)
+    {
+        if builder.check_admission(directory).is_err() {
+            builder.issue(
+                Some(ResourceKind::Skill),
+                scope,
+                InventoryIssueReason::Config(ConfigUnavailableReason::UnsafePath),
+            );
+            return;
+        }
+        for (name, tokens) in listing {
+            builder.add_with_tokens(
+                ResourceKind::Skill,
+                name,
+                EnabledState::Enabled,
+                scope,
+                ResourceProvenance::StandardDirectory,
+                *tokens,
+            );
+        }
+        return;
+    }
+    let mut listing = cache.map(|_| Vec::new());
     let mut directories_remaining = MAX_SKILL_DIRECTORIES;
     enumerate_skill_directory(
         builder,
@@ -535,7 +589,19 @@ fn enumerate_skill_root(
         safety_root,
         scope,
         &mut directories_remaining,
+        &mut listing,
     );
+    if let (Some(cache), Some(key), Some(listing)) = (cache, key, listing)
+        && builder.check_current().is_ok()
+        && !listing.is_empty()
+        && !builder
+            .issues
+            .iter()
+            .any(|issue| issue.kind == Some(ResourceKind::Skill) && issue.scope == scope)
+        && cache.listings.borrow().len() < 32
+    {
+        cache.listings.borrow_mut().insert(key, listing);
+    }
 }
 
 fn enumerate_skill_directory(
@@ -544,6 +610,7 @@ fn enumerate_skill_directory(
     safety_root: &Path,
     scope: ResourceScope,
     directories_remaining: &mut usize,
+    listing: &mut Option<SkillListing>,
 ) {
     if *directories_remaining == 0 {
         builder.issue(
@@ -691,13 +758,21 @@ fn enumerate_skill_directory(
                 builder.check_admission(&skill)
             }) {
                 Ok(file) => {
+                    let tokens = skill_listing_tokens(&file.bytes);
+                    if let Some(items) = listing {
+                        if items.len() < MAX_RESOURCES && name.len() <= MAX_RESOURCE_NAME_BYTES {
+                            items.push((name.clone(), tokens));
+                        } else {
+                            *listing = None;
+                        }
+                    }
                     builder.add_with_tokens(
                         ResourceKind::Skill,
                         &name,
                         EnabledState::Enabled,
                         scope,
                         ResourceProvenance::StandardDirectory,
-                        skill_listing_tokens(&file.bytes),
+                        tokens,
                     );
                 }
                 Err(reason) => builder.issue(
@@ -720,6 +795,7 @@ fn enumerate_skill_directory(
                         safety_root,
                         scope,
                         directories_remaining,
+                        listing,
                     );
                 }
             }
@@ -732,9 +808,33 @@ fn enumerate_skill_directory(
     }
 }
 
+/// Cache only the listing cost. Each discovery still checks admission, directory
+/// membership, file identity, scope and overrides before it uses this value.
 fn skill_listing_tokens(bytes: &[u8]) -> Option<u64> {
+    use sha2::{Digest, Sha256};
+    use std::sync::{LazyLock, Mutex};
+
     let text = std::str::from_utf8(bytes).ok()?;
     let frontmatter = text.strip_prefix("---\n")?.split_once("\n---")?.0;
+    type Entry = ([u8; 32], Option<u64>);
+    static CACHE: LazyLock<Mutex<Vec<Option<Entry>>>> =
+        LazyLock::new(|| Mutex::new(vec![None; MAX_SKILL_DIRECTORIES]));
+    let digest: [u8; 32] = Sha256::digest(frontmatter.as_bytes()).into();
+    let index = usize::from(u16::from_le_bytes([digest[0], digest[1]])) % MAX_SKILL_DIRECTORIES;
+    if let Ok(cache) = CACHE.lock()
+        && let Some((key, tokens)) = cache[index]
+        && key == digest
+    {
+        return tokens;
+    }
+    let tokens = parse_listing_tokens(frontmatter);
+    if let Ok(mut cache) = CACHE.lock() {
+        cache[index] = Some((digest, tokens));
+    }
+    tokens
+}
+
+fn parse_listing_tokens(frontmatter: &str) -> Option<u64> {
     let mut title = None;
     let mut name = None;
     let mut description = None;

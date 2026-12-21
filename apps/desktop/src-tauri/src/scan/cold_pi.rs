@@ -32,8 +32,8 @@ impl ExpiredFiles {
     }
 }
 
-/// Skip an expired leaf transcript without reopening its content. Codex
-/// parents can become active through a changed child and never use this cache.
+/// Skip only expired leaves. A new worker directory or a change inside an
+/// existing one can make the parent active without changing the parent file.
 pub(super) async fn is_expired(log: &SessionLog, cutoff: i64) -> bool {
     let Some(path) = native_pi_path(log) else {
         return false;
@@ -45,7 +45,18 @@ pub(super) async fn is_expired(log: &SessionLog, cutoff: i64) -> bool {
     let Some((version, activity)) = cached else {
         return false;
     };
-    activity < cutoff && session_history::file_history_stat(path).await.as_ref() == Some(&version)
+    if activity >= cutoff
+        || session_history::file_history_stat(path).await.as_ref() != Some(&version)
+    {
+        return false;
+    }
+    let workers = path.with_extension("");
+    tokio::task::spawn_blocking(move || {
+        antiburn_local::discovery::source_path_access(&workers).is_allowed()
+            && matches!(workers.try_exists(), Ok(false))
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Keep only complete first-party Pi reads with a verified date outside the
@@ -54,7 +65,7 @@ pub(super) async fn remember_expired(description: &DescriptionLog, cutoff: i64, 
     let Some(path) = native_pi_path(&description.log) else {
         return;
     };
-    let Some(read) = &description.read else {
+    let Some(read) = description.read.as_ref().map(|read| &read.source) else {
         return;
     };
     let Some((stat, content)) = read.stat.as_ref().zip(read.content.as_ref()) else {
@@ -117,7 +128,7 @@ fn expired_files_cache_evicts_the_oldest_entry_at_capacity() {
 #[cfg(test)]
 #[tokio::test]
 async fn old_pi_cache_reopens_when_the_same_file_changes() {
-    use super::{DiscoveryEnvironment, SessionKey, session_log_read};
+    use super::{DiscoveryEnvironment, SessionKey, scan_read};
     use std::fs::{File, FileTimes};
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -144,7 +155,8 @@ async fn old_pi_cache_reopens_when_the_same_file_changes() {
         environment: DiscoveryEnvironment::Native,
     };
     let description = DescriptionLog {
-        read: session_log_read(&log).await,
+        pi_children: None,
+        read: scan_read(&log).await,
         log: log.clone(),
         key: SessionKey::new("native", "pi", "old"),
         admission_revision: None,

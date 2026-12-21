@@ -12,6 +12,8 @@ use time::format_description::well_known::Rfc3339;
 /// one import for "metadata plus the agent it came from"; the canonical
 /// definition lives in [`crate::model`].
 pub use crate::model::AgentKind;
+mod transcript_preview;
+pub use transcript_preview::read_native_transcript;
 
 /// Minimal metadata parsed from a session log file.
 ///

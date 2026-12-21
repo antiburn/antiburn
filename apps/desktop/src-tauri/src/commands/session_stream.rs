@@ -12,7 +12,7 @@ use crate::store::{
     ActiveCursor, DisabledAgents, MAX_ACTIVITY_DAYS, MIN_ACTIVITY_DAYS, RepositoryRecord, Store,
 };
 
-use super::{CommandResult, activity_entry, fail, run_blocking};
+use super::{CommandResult, activity_entries, fail, run_blocking};
 
 const BATCH_SIZE: usize = 50;
 
@@ -263,12 +263,15 @@ pub(crate) async fn session_activity_stream(
         } else {
             &[]
         };
-        let entries = rows
-            .into_iter()
-            .map(|(row, incarnation)| {
-                activity_entry(&store, repositories, row, Some(incarnation), now).map_err(fail)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let entries = activity_entries(
+            &app.state::<crate::UiReadStore>().0,
+            repositories,
+            rows.into_iter()
+                .map(|(row, incarnation)| (row, Some(incarnation)))
+                .collect(),
+            now,
+        )
+        .map_err(fail)?;
         if entries
             .iter()
             .any(|entry| entry.cost.is_none() && !entry.models.is_empty())

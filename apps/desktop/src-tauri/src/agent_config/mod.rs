@@ -17,6 +17,7 @@ pub use config::{
     EffectiveModel, PhysicalSelector, PreparedChange, PreparedOperation,
 };
 pub use editor::AgentConfigEditor;
+pub(crate) use inventory::ReportSkillRoots;
 pub use inventory::{
     AdvisoryResource, EnabledState, IndexedResourceEvidence, InventoryIssue, InventoryIssueReason,
     ResourceInventory, ResourceKind, ResourceProvenance, ResourceScope,

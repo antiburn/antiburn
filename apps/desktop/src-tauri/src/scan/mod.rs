@@ -120,6 +120,7 @@ use crate::store::{
 };
 
 mod checkout_observation;
+mod codex_titles;
 mod cold_pi;
 mod file_session_key;
 mod fingerprint;
@@ -133,7 +134,9 @@ mod progress;
 use progress::{apply_admitted_agent_counts, per_agent_totals};
 use progress::{finish_scan_status, scan_report};
 pub mod scoped;
+mod source_read;
 mod store_retry;
+use source_read::{ScanRead, scan_read, stat_activity_cursor};
 pub mod watch;
 
 /// How often the scheduler wakes up for its unconditional full pass.
@@ -423,7 +426,7 @@ pub struct ScanController {
     full_retry_due: Mutex<Option<tokio::time::Instant>>,
     /// The one watcher burst waiting for the scheduler loop. New bursts merge
     /// into its fixed path budgets while a pass is running.
-    pending_burst: Mutex<Option<watch::WatchBurst>>,
+    pending_burst: Mutex<PendingBursts>,
     /// One refresh bit per agent whose evidence reader rejected a stale claim.
     /// This stays separate from the coalesced one-shot trigger.
     source_refreshes: Mutex<SourceRefreshQueue>,
@@ -433,6 +436,13 @@ pub struct ScanController {
     first_current_pass_done: AtomicBool,
     /// A previous owner stopped before it could release all fingerprint claims.
     fingerprint_claims_interrupted: AtomicBool,
+}
+
+/// The scheduler owns reconciliation. A running scan only takes new hints.
+#[derive(Default)]
+struct PendingBursts {
+    scheduler: Option<watch::WatchBurst>,
+    live: Option<watch::WatchBurst>,
 }
 
 struct ProjectDeferralRetry {
@@ -637,23 +647,27 @@ impl ScanController {
             .pending_burst
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match pending.as_mut() {
-            Some(existing) => existing.merge(burst),
-            None => {
-                let mut bounded = watch::WatchBurst::default();
-                bounded.merge(burst);
-                *pending = Some(bounded);
-            }
-        }
+        pending.live.get_or_insert_default().merge(burst.clone());
+        pending.scheduler.get_or_insert_default().merge(burst);
         drop(pending);
         self.kick.notify_one();
     }
 
     /// Take the merged burst queued since the last scheduler drain.
     fn take_burst(&self) -> Option<watch::WatchBurst> {
+        let mut pending = self
+            .pending_burst
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.live = None;
+        pending.scheduler.take()
+    }
+
+    fn take_live_hints(&self) -> Option<watch::WatchBurst> {
         self.pending_burst
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .live
             .take()
     }
 
@@ -661,6 +675,7 @@ impl ScanController {
         self.pending_burst
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .scheduler
             .clone()
     }
 
@@ -1699,13 +1714,26 @@ async fn report_covered(app: &AppHandle, covers: Vec<AnonymousCover>) {
     .await;
 }
 
+type PriorSessions = std::collections::HashMap<SessionKey, SessionRecord>;
+
+#[cfg(test)]
+thread_local! {
+    static REPORT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn prior_session<'a>(prior: &'a PriorSessions, key: &SessionKey) -> Option<&'a SessionRecord> {
+    #[cfg(test)]
+    REPORT_LOOKUPS.with(|count| count.set(count.get() + 1));
+    prior.get(key)
+}
+
 /// Derive bounded discovery facts without loading rich rows or accessing the registry.
 fn discovery_report(
     now: i64,
     records: &[SessionRecord],
     incarnations: &[(SessionKey, crate::store::Incarnation)],
     changed: &[SessionKey],
-    previous_records: &std::collections::HashMap<SessionActivityKey, SessionRecord>,
+    previous_records: &PriorSessions,
     revision: crate::store::Revision,
 ) -> impl Iterator<Item = session_lifecycle::Observation> {
     let mut sessions =
@@ -1737,7 +1765,7 @@ fn indexed_sessions_for_report(
     now: i64,
     records: &[SessionRecord],
     changed: &[SessionKey],
-    previous_records: &std::collections::HashMap<SessionActivityKey, SessionRecord>,
+    previous_records: &PriorSessions,
     incarnations: &[(SessionKey, crate::store::Incarnation)],
 ) -> Vec<session_lifecycle::IndexedSession> {
     let changed: std::collections::HashSet<&SessionKey> = changed.iter().collect();
@@ -1746,7 +1774,6 @@ fn indexed_sessions_for_report(
             .iter()
             .map(|(key, incarnation)| (key, *incarnation))
             .collect();
-    let previously_known = previously_known_keys(previous_records);
     let mut sessions = Vec::new();
     for record in records {
         if !changed.contains(&record.key) {
@@ -1769,7 +1796,7 @@ fn indexed_sessions_for_report(
             agent,
             incarnation,
             at,
-            is_new: !previously_known.contains(&record.key),
+            is_new: prior_session(previous_records, &record.key).is_none(),
         });
     }
     sessions
@@ -1784,20 +1811,15 @@ fn wake_session_workers(app: &AppHandle) {
 fn row_change_facets(
     records: &[SessionRecord],
     changed: &[SessionKey],
-    previous_records: &std::collections::HashMap<SessionActivityKey, SessionRecord>,
+    previous_records: &PriorSessions,
 ) -> Vec<(SessionKey, session_lifecycle::UpdateFacets)> {
     let changed: std::collections::HashSet<&SessionKey> = changed.iter().collect();
-    let previous_by_identity: std::collections::HashMap<&SessionKey, &SessionRecord> =
-        previous_records
-            .values()
-            .map(|record| (&record.key, record))
-            .collect();
     let mut out = Vec::new();
     for record in records {
         if !changed.contains(&record.key) {
             continue;
         }
-        let Some(&previous) = previous_by_identity.get(&record.key) else {
+        let Some(previous) = prior_session(previous_records, &record.key) else {
             continue;
         };
         let facets = facets_between(previous, record);
@@ -2074,7 +2096,7 @@ async fn source_is_available(source: &SessionSource, record: &SessionRecord) -> 
 struct IncrementalAdmission<'a> {
     io: AdmissionIo,
     store: &'a Store,
-    previous_records: std::collections::HashMap<SessionActivityKey, SessionRecord>,
+    previous_records: PriorSessions,
     evidence_agents: Vec<&'static str>,
     write_fence: u64,
     error: Option<anyhow::Error>,
@@ -2252,17 +2274,13 @@ impl IncrementalAdmission<'_> {
         if database_revision.is_some() {
             // A strict hash can complete after preparation. Only the hash worker can write it.
             write_record.source_fingerprint = None;
-            let activity_key = SessionActivityKey::new(
-                record.key.environment_key.clone(),
-                record.key.agent.clone(),
-                record.source_label.clone(),
-            );
             if let Some(parent) = record.fork_parent_session_id.as_ref()
                 && self
                     .previous_records
-                    .get(&activity_key)
+                    .get(&record.key)
                     .is_some_and(|previous| {
-                        previous.activity_cursor == record.activity_cursor
+                        previous.source_label == record.source_label
+                            && previous.activity_cursor == record.activity_cursor
                             && previous.fork_parent_session_id.as_ref() == Some(parent)
                     })
             {
@@ -2347,14 +2365,8 @@ impl IncrementalAdmission<'_> {
             record.key.clone(),
             AttemptOutcome::Accepted(Box::new(record.clone()), changed || changed_earlier),
         );
-        self.previous_records.insert(
-            SessionActivityKey::new(
-                record.key.environment_key.clone(),
-                record.key.agent.clone(),
-                record.source_label.clone(),
-            ),
-            record.clone(),
-        );
+        self.previous_records
+            .insert(record.key.clone(), record.clone());
         Some(incarnations[0].1)
     }
 
@@ -2395,7 +2407,7 @@ impl IncrementalAdmission<'_> {
                         .await;
                     self.io.report_index_changed().await;
                 }
-                self.previous_records.retain(|_, record| &record.key != key);
+                self.previous_records.remove(key);
                 self.outcomes.insert(key.clone(), AttemptOutcome::Rejected);
                 true
             }
@@ -2423,7 +2435,10 @@ fn physical_source(log: &SessionLog) -> String {
 struct DescriptionLog {
     log: SessionLog,
     key: SessionKey,
-    read: Option<antiburn_local::discovery::SourceRead>,
+    read: Option<ScanRead>,
+    // Pi verifies the full parent and worker journals to establish ownership.
+    // Share that roster only within this candidate's preparation.
+    pi_children: Option<Vec<PathBuf>>,
     admission_revision: Option<String>,
 }
 
@@ -2467,14 +2482,22 @@ async fn prepare_description_logs(
         );
         let previous = previous_records.get(&activity_key);
         let mut read = None;
+        let pi_children =
+            if log.agent_type == AgentKind::Pi && matches!(log.source, SessionSource::File(_)) {
+                Some(subagent_children_for(&log).await)
+            } else {
+                None
+            };
         let id = match &log.source {
             SessionSource::File(_) => {
-                if let Some(record) = reuse_unchanged_record(&log, previous, None).await {
+                if let Some(record) =
+                    reuse_unchanged_record(&log, previous, None, pi_children.as_deref()).await
+                {
                     Some(record.key.provider_session_id().to_owned())
                 } else {
-                    read = session_log_read(&log).await;
+                    read = scan_read(&log).await;
                     read.as_ref()
-                        .and_then(|read| read.metadata.session_id.clone())
+                        .and_then(|read| read.source.metadata.session_id.clone())
                         .or_else(|| recovered_id(&log))
                 }
             }
@@ -2489,6 +2512,7 @@ async fn prepare_description_logs(
                 log,
                 key,
                 read,
+                pi_children,
                 admission_revision: None,
             });
         }
@@ -2532,10 +2556,19 @@ impl CandidateActivity {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static PI_ROSTER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The sub-agent transcripts one orchestrator-capable log lists, or an empty
 /// list for an agent that records no orchestration. Shared by the current-
 /// window filter and by describe, so both ask the engine the same question.
 async fn subagent_children_for(log: &SessionLog) -> Vec<std::path::PathBuf> {
+    #[cfg(test)]
+    if log.agent_type == AgentKind::Pi {
+        PI_ROSTER_READS.set(PI_ROSTER_READS.get() + 1);
+    }
     match &log.source {
         SessionSource::File(path)
             if matches!(
@@ -3093,11 +3126,7 @@ fn is_git_project_permission_error(error: &anyhow::Error) -> bool {
         && (message.contains("Permission denied") || message.contains("Operation not permitted"))
 }
 
-/// Every session key `previous_records` already held, keyed the way
-/// [`Described::changed`] is: by session identity rather than by activity
-/// source. Shared by the `list_changed` check above and by
-/// [`announce_changed_rows`], which both ask the same question — was this
-/// key already on the reader's list — of the same map.
+#[cfg(test)]
 fn previously_known_keys(
     previous_records: &std::collections::HashMap<SessionActivityKey, SessionRecord>,
 ) -> std::collections::HashSet<&SessionKey> {
@@ -3105,35 +3134,6 @@ fn previously_known_keys(
         .values()
         .map(|record| &record.key)
         .collect()
-}
-
-/// Read each durable vendor title store once for the sessions in this pass.
-/// Transcript fallback stays inside `describe_one`, which already has bounded
-/// metadata and preview reads for the same log.
-#[cfg(test)]
-async fn indexed_titles_for_logs(
-    logs: &[SessionLog],
-) -> std::collections::HashMap<(AgentKind, String), ResolvedTitle> {
-    let mut indexed = std::collections::HashMap::new();
-    for agent in AgentKind::ALL {
-        let mut session_ids: Vec<String> = logs
-            .iter()
-            .filter(|log| log.agent_type == *agent && should_batch_indexed_title(log))
-            .filter_map(recovered_id)
-            .collect();
-        session_ids.sort_unstable();
-        session_ids.dedup();
-        if session_ids.is_empty() {
-            continue;
-        }
-        for (session_id, title) in Explorers::DISK
-            .indexed_session_titles_for(agent, &session_ids)
-            .await
-        {
-            indexed.insert((*agent, session_id), title);
-        }
-    }
-    indexed
 }
 
 fn sort_logs_newest_first(logs: &mut [SessionLog]) {
@@ -3188,6 +3188,7 @@ fn enqueue_opencode_probe_log(
     };
     let session_key = SessionKey::new(log.environment.key(), log.agent_type.slug(), session_id);
     let prepared = DescriptionLog {
+        pi_children: None,
         log,
         key: session_key,
         read: None,
@@ -3274,7 +3275,8 @@ fn spawn_pending_descriptions(
         );
         let previous = incremental
             .as_ref()
-            .and_then(|writer| writer.previous_records.get(&activity_key))
+            .and_then(|writer| writer.previous_records.get(&key))
+            .filter(|previous| previous.source_label == activity_key.source_label)
             .or_else(|| context.previous_records.get(&activity_key))
             .cloned();
         let activity = context
@@ -3289,10 +3291,9 @@ fn spawn_pending_descriptions(
         let home = context.home.to_path_buf();
         let task_key = key.clone();
         let handle = set.spawn(async move {
-            let log = &description.log;
-            let indexed_titles = indexed_titles_for_logs(std::slice::from_ref(log)).await;
+            let mut description = description;
             let indexed_title =
-                recovered_id(log).and_then(|id| indexed_titles.get(&(log.agent_type, id)).cloned());
+                prepare::indexed_title_for_candidate(&mut description, previous.as_ref()).await;
             let (_, outcome, changed) = describe_candidate_with_read(
                 description,
                 home,
@@ -3357,6 +3358,7 @@ async fn describe_candidate_with_read(
         log,
         key,
         mut read,
+        pi_children,
         admission_revision,
     } = description;
     let agent = log.agent_type.slug();
@@ -3377,7 +3379,7 @@ async fn describe_candidate_with_read(
     });
     if cached_opencode.is_some() && read.is_none() {
         let started = Instant::now();
-        read = session_log_read(&log).await;
+        read = scan_read(&log).await;
         if read.is_none() {
             ::tracing::debug!(
                 event = "scan_metadata_finished",
@@ -3391,7 +3393,7 @@ async fn describe_candidate_with_read(
     }
     if let Some(previous) = cached_opencode
         && let Some(read) = read.as_ref()
-        && opencode_header_matches(previous, &read.metadata)
+        && opencode_header_matches(previous, &read.source.metadata)
     {
         // Database pages can find the same root through several rows and tables.
         // A page's activity can be older than the activity already indexed.
@@ -3436,20 +3438,32 @@ async fn describe_candidate_with_read(
                         && record.updated_at_epoch == activity.updated_at_epoch
                 })
         })
-        && let Some(reused) =
-            reuse_unchanged_record(&log, previous.as_ref(), indexed_title.as_ref()).await
+        && let Some(reused) = reuse_unchanged_record(
+            &log,
+            previous.as_ref(),
+            indexed_title.as_ref(),
+            pi_children.as_deref(),
+        )
+        .await
     {
         let changed = previous.as_ref().is_some_and(|stored| stored != &reused);
         (DescribeOutcome::Session(Box::new(reused)), changed)
     } else {
+        // A second stat can invalidate the source used for the window check.
+        // Never attach its activity or verified workers to a new read.
+        let refresh = read.is_none() && matches!(log.source, SessionSource::File(_));
         let outcome = describe_one_with_activity(
             log,
             &home,
             indexed_title,
             previous,
-            activity,
+            activity.filter(|_| !refresh),
             read,
-            Some((key, admission_revision)),
+            Some(SourceAdmission {
+                key,
+                revision: admission_revision,
+                pi_children: pi_children.filter(|_| !refresh),
+            }),
         )
         .await;
         (outcome, true)
@@ -3513,26 +3527,8 @@ fn activity_cursor(
     serde_json::to_string(&cursor_parts).expect("activity cursor is serializable")
 }
 
-/// Stat the parent and its children the same way [`semantic_activity_for_log`]
-/// does, and return the cursor those sizes produce. `None` when the source is
-/// not eligible for the unchanged-source skip: not a native file source, or a
-/// stat failed.
-async fn stat_activity_cursor(log: &SessionLog) -> Option<String> {
-    if !log.environment.is_native() {
-        // A WSL mount's stat behaviour is not trusted for this skip; describe
-        // it every pass, as today.
-        return None;
-    }
-    let SessionSource::File(path) = &log.source else {
-        return None;
-    };
-    let size = tokio::fs::metadata(path).await.ok()?.len();
-    let children = subagent_children_for(log).await;
-    source_activity_cursor(log.agent_type, path, size, &children).await
-}
-
 /// Stat the children and read Claude sidecars in one blocking task per parent.
-/// Keep the child order for Claude sidecars and the stored cursor format.
+/// Include the file generation for Claude children that can change without growing.
 async fn source_activity_cursor(
     agent: AgentKind,
     parent: &std::path::Path,
@@ -3545,6 +3541,18 @@ async fn source_activity_cursor(
     let parent = parent.to_path_buf();
     let children = children.to_vec();
     tokio::task::spawn_blocking(move || {
+        if agent == AgentKind::Claude {
+            use antiburn_local::discovery::source_version::{
+                claude_child_generation, claude_sidecar_fingerprint,
+            };
+            let mut generations = Vec::with_capacity(children.len());
+            for path in &children {
+                let generation = claude_child_generation(path)?;
+                let sidecar = claude_sidecar_fingerprint(path).ok()?;
+                generations.push((path, generation, sidecar));
+            }
+            return serde_json::to_string(&(parent, size, generations)).ok();
+        }
         let child_sizes = children
             .into_iter()
             .map(|path| {
@@ -3552,19 +3560,7 @@ async fn source_activity_cursor(
                 (path, size)
             })
             .collect::<Vec<_>>();
-        let cursor = activity_cursor(&parent, size, &child_sizes);
-        if agent != AgentKind::Claude {
-            return Some(cursor);
-        }
-        let sidecars = child_sizes
-            .iter()
-            .map(|(path, _)| {
-                antiburn_local::discovery::source_version::claude_sidecar_fingerprint(path)
-                    .map(|fingerprint| (path, fingerprint))
-            })
-            .collect::<std::io::Result<Vec<_>>>()
-            .ok()?;
-        Some(serde_json::to_string(&(cursor, sidecars)).expect("source cursor is serializable"))
+        Some(activity_cursor(&parent, size, &child_sizes))
     })
     .await
     .ok()
@@ -3577,10 +3573,11 @@ async fn reuse_unchanged_record(
     log: &SessionLog,
     previous: Option<&SessionRecord>,
     indexed_title: Option<&ResolvedTitle>,
+    pi_children: Option<&[PathBuf]>,
 ) -> Option<SessionRecord> {
     let previous = previous?;
     previous.recorded_cwd.as_ref()?;
-    let cursor = stat_activity_cursor(log).await?;
+    let cursor = stat_activity_cursor(log, previous, pi_children).await?;
     if cursor != previous.activity_cursor {
         return None;
     }
@@ -3606,7 +3603,7 @@ async fn semantic_activity_for_log(
     log: &SessionLog,
     previous: Option<&SessionRecord>,
     children: &[std::path::PathBuf],
-    preview: Option<&str>,
+    read: Option<&ScanRead>,
 ) -> (Option<i64>, String, String) {
     let SessionSource::File(path) = &log.source else {
         return (log.updated_at, "unknown".to_string(), String::new());
@@ -3620,8 +3617,11 @@ async fn semantic_activity_for_log(
         .await
         .unwrap_or_default();
 
-    let unchanged_event = previous
-        .is_some_and(|state| state.activity_source == "event" && state.activity_cursor == cursor);
+    let unchanged_event = read.is_none()
+        && !cursor.is_empty()
+        && previous.is_some_and(|state| {
+            state.activity_source == "event" && state.activity_cursor == cursor
+        });
     if unchanged_event {
         let state = previous.expect("checked above");
         return (
@@ -3631,28 +3631,26 @@ async fn semantic_activity_for_log(
         );
     }
 
-    // Preserve a known event timestamp before looking at changed content. A
-    // size-growing append containing only housekeeping must never fall back to
-    // its new mtime or promote an otherwise idle session.
+    // A prior event can be outside the parent preview or a worker tail.
+    let preview = read.and_then(|read| read.source.content.as_deref());
+    let preview_is_complete = preview.is_some_and(|content| size <= content.len() as u64);
     let mut latest = previous
         .filter(|state| state.activity_source == "event")
+        .filter(|state| {
+            read.is_none_or(|read| {
+                (!preview_is_complete && read.grew_since(state))
+                    || source_read::keep_child_activity(log.agent_type, state, read, &cursor)
+            })
+        })
         .and_then(|state| state.updated_at_epoch);
-    let mut consider = |content: &str| {
-        if let Some(epoch) = scanner::max_activity_event_epoch(content, log.agent_type) {
-            latest = Some(latest.map_or(epoch, |current| current.max(epoch)));
-        }
-    };
 
     // `describe_one_with_activity` already fetched the bounded preview for
     // metadata/title work. Reuse it for normal-sized files; larger files use
     // both the preview and a line-aligned tail so old activity can heal a
     // migrated mtime row even when the tail is housekeeping-only.
-    if let Some(preview) = preview {
-        consider(preview);
-    }
-    let preview_is_complete = preview.is_some_and(|content| size <= content.len() as u64);
+    latest = latest.max(read.and_then(|read| read.activity));
     if !preview_is_complete && let Some(tail) = session_source_tail(&log.source).await {
-        consider(&tail);
+        latest = latest.max(scanner::max_activity_event_epoch(&tail, log.agent_type));
     }
 
     // Child transcripts are separate append-only files. Their semantic work
@@ -3683,29 +3681,39 @@ async fn describe_one(
     describe_one_with_activity(log, home, indexed_title, None, None, None, None).await
 }
 
+struct SourceAdmission {
+    key: SessionKey,
+    revision: Option<String>,
+    pi_children: Option<Vec<PathBuf>>,
+}
+
 async fn describe_one_with_activity(
     log: SessionLog,
     home: &std::path::Path,
     indexed_title: Option<ResolvedTitle>,
     previous: Option<SessionRecord>,
     precomputed_activity: Option<CandidateActivity>,
-    read: Option<antiburn_local::discovery::SourceRead>,
-    source_admission: Option<(SessionKey, Option<String>)>,
+    read: Option<ScanRead>,
+    source_admission: Option<SourceAdmission>,
 ) -> DescribeOutcome {
-    let (indexed_key, bounded_revision) = if let Some((key, revision)) = source_admission {
-        (Some(key), revision)
+    let (indexed_key, bounded_revision, pi_children) = if let Some(admission) = source_admission {
+        (
+            Some(admission.key),
+            admission.revision,
+            admission.pi_children,
+        )
     } else if fingerprint::uses_bounded_admission(&log) {
         let Some(revision) = fingerprint::admission_revision(&log).await else {
             return DescribeOutcome::Skip;
         };
-        (None, Some(revision))
+        (None, Some(revision), None)
     } else {
-        (None, None)
+        (None, None, None)
     };
     let metadata_started = Instant::now();
     let read = match read {
         Some(read) => Some(read),
-        None => session_log_read(&log).await,
+        None => scan_read(&log).await,
     };
     ::tracing::debug!(
         event = "scan_metadata_finished",
@@ -3717,7 +3725,7 @@ async fn describe_one_with_activity(
         // The admission revision cannot prove which header values entered the index.
         return DescribeOutcome::Skip;
     }
-    let metadata = read.as_ref().map(|read| &read.metadata);
+    let metadata = read.as_ref().map(|read| &read.source.metadata);
     let Some(session_id) = metadata
         .and_then(|metadata| metadata.session_id.clone())
         .or_else(|| recovered_id(&log))
@@ -3742,9 +3750,9 @@ async fn describe_one_with_activity(
         )
     });
     let preview = match log.agent_type {
-        AgentKind::Claude | AgentKind::Codex => {
-            read.as_ref().and_then(|read| read.content.as_deref())
-        }
+        AgentKind::Claude | AgentKind::Codex => read
+            .as_ref()
+            .and_then(|read| read.source.content.as_deref()),
         _ => None,
     };
     if is_subagent_transcript(&log, &session_id, preview) {
@@ -3767,7 +3775,10 @@ async fn describe_one_with_activity(
     // A dir listing per orchestrator-capable session; vendors that record no
     // orchestration return empty without touching the disk.
     let lineage_started = Instant::now();
-    let children = subagent_children_for(&log).await;
+    let children = match pi_children {
+        Some(children) => children,
+        None => subagent_children_for(&log).await,
+    };
     let subagent_count = children.len() as u32;
     let fork_parent_session_id = fork_parent_session_id_for(&log, preview).await;
     ::tracing::debug!(
@@ -3779,15 +3790,16 @@ async fn describe_one_with_activity(
 
     // Reuse an event date or an incomplete Codex window check. A file mtime
     // fallback can miss events in the metadata preview.
-    let (updated_at_epoch, activity_source, activity_cursor) =
-        match precomputed_activity.filter(CandidateActivity::use_for_description) {
-            Some(activity) => (
-                activity.updated_at_epoch,
-                activity.activity_source,
-                activity.activity_cursor,
-            ),
-            None => semantic_activity_for_log(&log, previous.as_ref(), &children, preview).await,
-        };
+    let (updated_at_epoch, activity_source, activity_cursor) = match precomputed_activity
+        .filter(CandidateActivity::use_for_description)
+    {
+        Some(activity) => (
+            activity.updated_at_epoch,
+            activity.activity_source,
+            activity.activity_cursor,
+        ),
+        None => semantic_activity_for_log(&log, previous.as_ref(), &children, read.as_ref()).await,
+    };
     let surface = session_surface(&log, preview, home);
     let descriptor = SourceDescriptor {
         agent: log.agent_type,
@@ -3802,7 +3814,7 @@ async fn describe_one_with_activity(
         None
     } else {
         Explorers::DISK
-            .source_version(&descriptor, read.as_ref())
+            .source_version(&descriptor, read.as_ref().map(|read| &read.source))
             .await
             .map(|version| version.fingerprint)
     };

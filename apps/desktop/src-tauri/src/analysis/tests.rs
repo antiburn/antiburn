@@ -180,13 +180,16 @@ fn cached_total_tokens_sums_every_model_and_component() {
         "claude-opus-4-6": {"input_tokens": 10, "output_tokens": 20, "cache_read_tokens": 5, "cache_creation_tokens": 3},
         "claude-haiku-4-5": {"input_tokens": 1, "output_tokens": 2, "cache_read_tokens": 0, "cache_creation_tokens": 0}
     }"#;
-    assert_eq!(cached_total_tokens(json), 41);
+    let (cost, models, tokens) = cached_activity_metrics(json, "invalid pricing");
+    assert_eq!(tokens, 41);
+    assert_eq!(models.len(), 2);
+    assert!(cost.is_none());
 }
 
 #[test]
 fn cached_total_tokens_reads_unparseable_json_as_zero() {
-    assert_eq!(cached_total_tokens("not json"), 0);
-    assert_eq!(cached_total_tokens("{}"), 0);
+    assert_eq!(cached_activity_metrics("not json", "{}").2, 0);
+    assert_eq!(cached_activity_metrics("{}", "{}").2, 0);
 }
 
 #[test]
@@ -1394,7 +1397,7 @@ fn mixed_astra_speeds_match_live_rows_cache_and_child_costs() {
             .pricing_breakdown,
     )
     .unwrap();
-    let (cached, displayed) = price_cached_breakdown(&model_json, &pricing_json);
+    let (cached, displayed, _) = cached_activity_metrics(&model_json, &pricing_json);
     let cached = cached.expect("the cached projection prices").total_usd;
     let child = session.subagents[0]
         .0
@@ -2278,7 +2281,7 @@ fn cached_costs_re_price_from_the_stored_breakdown() {
     )]))
     .unwrap();
 
-    let (cost, models) = price_cached_breakdown(&stored, &stored);
+    let (cost, models, _) = cached_activity_metrics(&stored, &stored);
     assert_eq!(models, vec!["claude-opus-4-6".to_string()]);
     let cost = cost.expect("a known model prices");
     assert!((cost.input_usd - 5.0).abs() < 1e-9);
@@ -2292,12 +2295,12 @@ fn cached_costs_re_price_from_the_stored_breakdown() {
         },
     )]))
     .unwrap();
-    let (cost, models) = price_cached_breakdown(&unknown, &unknown);
+    let (cost, models, _) = cached_activity_metrics(&unknown, &unknown);
     assert!(cost.unwrap().input_usd > 0.0);
     assert_eq!(models, vec!["some-unreleased-model".to_string()]);
 
     // Garbage in the cache degrades to "unknown", never to a panic.
-    assert_eq!(price_cached_breakdown("not json", "not json").0, None);
+    assert_eq!(cached_activity_metrics("not json", "not json").0, None);
 }
 
 #[test]
@@ -2379,7 +2382,7 @@ fn cached_mixed_astra_speeds_keep_the_display_identity() {
     ]))
     .unwrap();
 
-    let (cost, displayed) = price_cached_breakdown(&models, &pricing);
+    let (cost, displayed, _) = cached_activity_metrics(&models, &pricing);
 
     assert_eq!(displayed, ["gpt-6-astra"]);
     assert!((cost.expect("both tiers price").total_usd - 150.0).abs() < 1e-9);

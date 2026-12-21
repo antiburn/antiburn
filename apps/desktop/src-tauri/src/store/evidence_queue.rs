@@ -76,8 +76,6 @@ impl Store {
             return Ok(None);
         }
 
-        let mut connection = self.lock();
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let agent_placeholders = vec!["?"; agents.len()].join(", ");
         let mut values: Vec<rusqlite::types::Value> = agents
             .iter()
@@ -85,6 +83,10 @@ impl Store {
             .collect();
         values.push(rusqlite::types::Value::Integer(now_epoch));
         let now_parameter = values.len();
+        let started = std::time::Instant::now();
+        let mut connection = self.lock();
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let acquired = std::time::Instant::now();
         let unassigned = transaction.query_row(
             &format!(
                 "SELECT COUNT(*) FROM session_evidence AS evidence
@@ -128,11 +130,11 @@ impl Store {
                 [unassigned],
             )?;
         }
-        let fair_turn = transaction.query_row(
-            "SELECT successful_turns % 4 = 3 FROM work_queue_schedule
+        let (fair_turn, next_ticket) = transaction.query_row(
+            "SELECT successful_turns % 4 = 3, next_ticket FROM work_queue_schedule
               WHERE domain = 'evidence'",
             [],
-            |row| row.get::<_, bool>(0),
+            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)),
         )?;
         let order_prefix = if fair_turn {
             "evidence.service_ticket ASC,"
@@ -142,7 +144,8 @@ impl Store {
         let candidate = transaction
             .query_row(
                 &format!(
-                    "SELECT evidence.environment_key, evidence.agent, evidence.session_id
+                    "SELECT evidence.environment_key, evidence.agent, evidence.session_id,
+                            session.source_generation, evidence.retry_count
                        FROM session_evidence AS evidence
                        JOIN current_session AS session
                          ON session.environment_key = evidence.environment_key
@@ -166,29 +169,23 @@ impl Store {
                 ),
                 rusqlite::params_from_iter(values.iter()),
                 |row| {
-                    Ok(SessionKey::new(
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
+                    Ok((
+                        SessionKey::new(
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ),
+                        row.get(3)?,
+                        row.get(4)?,
                     ))
                 },
             )
             .optional()?;
-        let Some(key) = candidate else {
+        let Some((key, source_generation, retry_count)) = candidate else {
             transaction.commit()?;
             return Ok(None);
         };
 
-        let next_ticket: i64 = transaction.query_row(
-            "SELECT next_ticket FROM work_queue_schedule WHERE domain = 'evidence'",
-            [],
-            |row| row.get(0),
-        )?;
-        transaction.execute(
-            "UPDATE session_evidence SET service_ticket = ?4
-              WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3",
-            params![key.environment_key, key.agent, key.session_id, next_ticket],
-        )?;
         transaction.execute(
             "UPDATE work_queue_schedule
                 SET next_ticket = next_ticket + 1, successful_turns = successful_turns + 1
@@ -198,7 +195,7 @@ impl Store {
         let claim_fence = next_claim_fence_in(&transaction)?;
         transaction.execute(
             "UPDATE session_evidence
-                SET status = 'processing', claim_fence = ?6,
+                SET status = 'processing', claim_fence = ?6, service_ticket = ?7,
                     claimed_at_epoch = ?4, lease_expires_at_epoch = ?5
               WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3",
             params![
@@ -208,21 +205,16 @@ impl Store {
                 now_epoch,
                 now_epoch + lease_secs,
                 claim_fence,
+                next_ticket,
             ],
         )?;
-        let (source_generation, retry_count) = transaction.query_row(
-            "SELECT session.source_generation, evidence.retry_count
-               FROM session_evidence AS evidence
-               JOIN session
-                 ON session.environment_key = evidence.environment_key
-                AND session.agent = evidence.agent
-                AND session.session_id = evidence.session_id
-              WHERE evidence.environment_key = ?1
-                AND evidence.agent = ?2 AND evidence.session_id = ?3",
-            params![key.environment_key, key.agent, key.session_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
         transaction.commit()?;
+        drop(connection);
+        ::tracing::debug!(
+            event = "evidence_claim",
+            wait_us = acquired.duration_since(started).as_micros(),
+            held_us = acquired.elapsed().as_micros()
+        );
         Ok(Some(EvidenceClaim {
             key,
             source_generation,
@@ -395,6 +387,48 @@ mod tests {
             fork_parent_session_id: None,
             source_fingerprint: Some("original".into()),
         }
+    }
+
+    #[test]
+    fn failed_claim_rolls_back_the_fence_and_leaves_work_available() {
+        let state = tempfile::tempdir().unwrap();
+        let store = Store::open(state.path()).unwrap();
+        let agents = ["claude-code"];
+        let record = retry_fixture(agents[0]);
+        store
+            .upsert_sessions(std::slice::from_ref(&record), &agents)
+            .unwrap();
+        let fence = || {
+            store
+                .lock()
+                .query_row(
+                    "SELECT value FROM evidence_claim_fence_seq WHERE id = 1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let before = fence();
+        store
+            .lock()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_claim BEFORE UPDATE OF status ON session_evidence
+             WHEN NEW.status = 'processing' BEGIN SELECT RAISE(ABORT, 'failed claim'); END;",
+            )
+            .unwrap();
+        assert!(store.claim_next_evidence(&agents, 100, 60).is_err());
+        assert_eq!(fence(), before);
+        store
+            .lock()
+            .execute_batch("DROP TRIGGER reject_claim")
+            .unwrap();
+        let claim = store
+            .claim_next_evidence(&agents, 100, 60)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.key, record.key);
+        assert_eq!(claim.claim_fence, before + 1);
+        assert_eq!(claim.retry_count, 0);
     }
 
     #[test]
