@@ -31,9 +31,10 @@ async fn saved_workers_recover_after_arrival_and_recheck_replaced_headers() {
     let home = TempDir::new().unwrap();
     let root = pi_sessions_dir(home.path());
     let roots = std::slice::from_ref(&root);
-    let parent = root.join("--missing-worktree--/time_parent.jsonl");
-    let first = parent.with_extension("").join("run/run-0/session.jsonl");
-    let second = parent.with_extension("").join("run/run-1/session.jsonl");
+    let parent = root.join("--missing-worktree--").join("time_parent.jsonl");
+    let run = parent.with_extension("").join("run");
+    let first = run.join("run-0").join("session.jsonl");
+    let second = run.join("run-1").join("session.jsonl");
     let header = |id: &str| json!({"type":"session","version":3,"id":id,"cwd":"/missing-worktree","timestamp":"2026-01-01T00:00:00Z"});
     let call = |id: &str| {
         json!({"type":"message","id":id,"parentId":null,"timestamp":"2026-01-01T00:00:01Z",
@@ -52,11 +53,7 @@ async fn saved_workers_recover_after_arrival_and_recheck_replaced_headers() {
     };
     save(&first, "one", &parent);
     save(&second, "two", &parent);
-    save(
-        &parent.with_extension("").join("run/logs/session.jsonl"),
-        "log",
-        &parent,
-    );
+    save(&run.join("logs").join("session.jsonl"), "log", &parent);
     assert_eq!(
         PiExplorer.list_subagents(&parent).await,
         [first.clone(), second.clone()]
@@ -102,7 +99,11 @@ async fn saved_workers_recover_after_arrival_and_recheck_replaced_headers() {
     );
     save(&second, "two", &first);
     assert!(PiExplorer.locate_subagent(&parent, "two").await.is_none());
-    let nested = first.with_extension("").join("run/run-0/session.jsonl");
+    let nested = first
+        .with_extension("")
+        .join("run")
+        .join("run-0")
+        .join("session.jsonl");
     let mut child_header = header("new");
     child_header["parentSession"] = json!(parent);
     let mut nested_result = result(&nested);
@@ -143,8 +144,14 @@ async fn saved_workers_recover_after_arrival_and_recheck_replaced_headers() {
 async fn delegated_forks_require_a_matching_launch_and_an_exact_copied_branch() {
     use serde_json::json;
     let home = TempDir::new().unwrap();
-    let parent = pi_sessions_dir(home.path()).join("--work--/time_parent.jsonl");
-    let path = parent.with_extension("").join("forks/run/time_child.jsonl");
+    let parent = pi_sessions_dir(home.path())
+        .join("--work--")
+        .join("time_parent.jsonl");
+    let path = parent
+        .with_extension("")
+        .join("forks")
+        .join("run")
+        .join("time_child.jsonl");
     let prompt = json!({"type":"message","id":"user","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"original"}});
     let copied = json!({"type":"session","id":"child","version":3,"parentSession":parent,"timestamp":"2026-01-01T00:00:03Z"});
     let owned = json!({"type":"message","id":"owned","parentId":"user","timestamp":"2026-01-01T00:00:04Z","message":{"role":"user","content":"task"}});

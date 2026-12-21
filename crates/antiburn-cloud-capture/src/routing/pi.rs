@@ -612,7 +612,7 @@ mod tests {
     #[test]
     fn only_known_accounting_rows_preserve_a_write_binding() {
         for (kind, count) in [("cache_warm", 1), ("subagent", 1), ("unknown", 0)] {
-            let cwd = std::env::temp_dir();
+            let cwd = std::env::temp_dir().join("synthetic-project");
             let mut state = Journal::new(cwd.clone());
             let rows = [
                 json!({"type":"message","id":"call","parentId":null,"cwd":cwd,"message":{"role":"assistant","content":[{"type":"toolCall","name":"write","id":"w","arguments":{"path":"a","content":"x"}}]}}),
