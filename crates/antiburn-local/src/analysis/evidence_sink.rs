@@ -1846,6 +1846,18 @@ impl SessionEvidenceAccumulator {
     }
 
     fn set_record_loss_reason(&mut self, reason: CoverageReason) {
+        // Only attribution loss leaves Brain tool calls complete. Preserve
+        // any other loss, even a cap, regardless of observation order.
+        if self.capabilities.source_format == crate::analysis::SourceFormat::AntigravityBrainJsonl {
+            if self.record_loss_reason == Some(CoverageReason::AttributionIncomplete) {
+                self.record_loss_reason = Some(reason);
+                return;
+            }
+            if reason == CoverageReason::AttributionIncomplete && self.record_loss_reason.is_some()
+            {
+                return;
+            }
+        }
         // A specific loss reason replaces a cap reason. The cap is the weakest claim.
         if self.record_loss_reason.is_none()
             || (self.record_loss_reason == Some(CoverageReason::CapExceeded)

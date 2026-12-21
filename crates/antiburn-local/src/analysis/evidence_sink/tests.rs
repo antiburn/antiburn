@@ -921,6 +921,56 @@ fn an_evidence_bearing_unrecognized_record_still_fails_closed() {
 }
 
 #[test]
+fn brain_tools_are_complete_only_for_attribution_loss_alone() {
+    let brain = || {
+        SessionEvidenceAccumulator::new(EvidenceSource {
+            agent: "antigravity".into(),
+            session_id: "brain".into(),
+            kind: SourceKind::Jsonl,
+            capabilities: SourceCapabilities {
+                source_format: crate::analysis::SourceFormat::AntigravityBrainJsonl,
+                ..SourceCapabilities::antigravity()
+            },
+        })
+    };
+    let summary = SessionSummary {
+        coverage_gaps: vec![PartialReason::AttributionIncomplete],
+        ..SessionSummary::default()
+    };
+    let facts = TurnFacts::default();
+    let mut prefix = brain();
+    prefix.observe_summary(&summary);
+    assert!(matches!(
+        prefix.evidence(&facts).tools,
+        EvidenceValue::Complete(_)
+    ));
+    prefix.observe_source_outcome(VisitOutcome::AcceptedPrefix { boundary: 100 });
+    assert!(matches!(
+        prefix.evidence(&facts).tools,
+        EvidenceValue::Partial {
+            reason: CoverageReason::PinnedPrefix,
+            ..
+        }
+    ));
+
+    let mut capped = brain();
+    for index in 0..=MAX_UNRECOGNIZED_TYPES {
+        capped.observe_observation(&EvidenceObservation::UnrecognizedType {
+            discriminator: format!("type-{index}"),
+            inert: true,
+        });
+    }
+    capped.observe_summary(&summary);
+    assert!(matches!(
+        capped.evidence(&facts).tools,
+        EvidenceValue::Partial {
+            reason: CoverageReason::CapExceeded,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn diagnostics_unrecognized_types_overflows_to_partial() {
     let mut accumulator = accumulator(true);
     for index in 0..(MAX_UNRECOGNIZED_TYPES * 2) {
