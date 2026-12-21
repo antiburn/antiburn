@@ -1010,6 +1010,23 @@ async fn indexed_titles_from_stores(
 type IndexTitles = std::sync::Arc<HashMap<String, Option<String>>>;
 type CachedIndex = (crate::discovery::SourceStat, IndexTitles);
 
+const INDEX_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Keep the file size shortcut for small indexes. A larger file can contain
+/// many old names, so estimate the space for the latest titles after parsing.
+fn latest_titles_fit_cache(titles: &HashMap<String, Option<String>>) -> bool {
+    let buckets = titles.capacity().next_power_of_two();
+    let table = buckets * (size_of::<(String, Option<String>)>() + 1);
+    if table > INDEX_CACHE_BYTES {
+        return false;
+    }
+    let strings = titles
+        .iter()
+        .map(|(id, title)| id.capacity() + title.as_ref().map_or(0, String::capacity))
+        .sum::<usize>();
+    table + strings <= INDEX_CACHE_BYTES
+}
+
 /// Serialize reads for a store. Check the open handle and the path again after a read.
 fn index_titles(path: &Path) -> Option<IndexTitles> {
     use crate::discovery::{SourceStat, source_fs};
@@ -1052,7 +1069,7 @@ fn index_titles(path: &Path) -> Option<IndexTitles> {
     if stat.identity.is_some()
         && stat.changed_nanos.is_some()
         && stat.modified_nanos.is_some()
-        && stat.size <= 16 * 1024 * 1024
+        && (stat.size <= INDEX_CACHE_BYTES as u64 || latest_titles_fit_cache(&titles))
     {
         *cache = Some((stat, titles.clone()));
     }
@@ -1239,6 +1256,36 @@ mod tests {
             index_title_for_rollout(&rollout, "thread").await.as_deref(),
             Some("Latest")
         );
+    }
+
+    #[test]
+    fn large_index_reuses_only_a_compact_set_of_latest_titles() {
+        use std::io::Write;
+        use std::sync::Arc;
+
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("session_index.jsonl");
+        let name = "a".repeat(4096);
+        let write_index = |distinct: bool| {
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            for i in 0..=INDEX_CACHE_BYTES / name.len() {
+                let id = if distinct { i } else { 0 };
+                writeln!(file, r#"{{"id":"{id}","thread_name":"{name}"}}"#).unwrap();
+            }
+            writeln!(file, r#"{{"id":"0","thread_name":""}}"#).unwrap();
+            file.flush().unwrap();
+        };
+        write_index(false);
+        let compact = index_titles(&path).unwrap();
+        assert_eq!(compact["0"], None);
+        assert!(Arc::ptr_eq(&compact, &index_titles(&path).unwrap()));
+
+        write_index(true);
+        let first = index_titles(&path).unwrap();
+        let second = index_titles(&path).unwrap();
+        assert_eq!(first["1"].as_deref(), Some(name.as_str()));
+        assert_eq!(second["1"], first["1"]);
+        assert!(!Arc::ptr_eq(&first, &second));
     }
 
     #[test]
