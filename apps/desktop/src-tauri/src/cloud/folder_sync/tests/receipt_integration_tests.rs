@@ -618,24 +618,24 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     .expect("the selected capture should send a part");
     assert!(queue.policy_progress(&owner).await.unwrap().uploads_left > 0);
     release.add_permits(1);
-    let finalized = tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let finalized: BTreeSet<_> = server
-                .state
-                .lock()
-                .unwrap()
-                .finalizations
-                .iter()
-                .cloned()
-                .collect();
-            if finalized.len() == count {
-                break finalized;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    // A slow host can take more than 20 seconds for the batch. Only a
+    // new capture ID counts as progress, so retries cannot hide a stall.
+    let mut finalized = BTreeSet::new();
+    let mut last_progress = tokio::time::Instant::now();
+    while finalized.len() < count {
+        let previous = finalized.len();
+        finalized.extend(server.state.lock().unwrap().finalizations.iter().cloned());
+        if finalized.len() > previous {
+            last_progress = tokio::time::Instant::now();
+            continue;
         }
-    })
-    .await
-    .expect("all uploads should reach finalization");
+        assert!(
+            last_progress.elapsed() < Duration::from_secs(20),
+            "finalization stalled after {previous} of {count} uploads"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(finalized.len(), count);
     let mut changes = queue.subscribe_changes();
     tokio::time::timeout(Duration::from_secs(5), async {
         while confirmations().await.unwrap() != confirmation_count {
