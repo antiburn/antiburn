@@ -3,21 +3,6 @@ use antiburn_cloud_capture::CaptureSourceKind;
 use rusqlite::Connection;
 use std::fs;
 
-#[tokio::test(start_paused = true)]
-async fn page_turns_share_the_cpu_budget_without_waiting_for_a_worker_tick() {
-    let mut start = tokio::time::Instant::now();
-    let initial = start;
-    for _ in 0..10 {
-        tokio::time::advance(SCAN_SLICE / 10).await;
-        pace_discovery(&mut start).await;
-    }
-    assert_eq!(initial.elapsed(), SCAN_SLICE * 2);
-    tokio::time::advance(Duration::from_secs(5)).await;
-    let before = tokio::time::Instant::now();
-    pace_discovery(&mut start).await;
-    assert_eq!(before.elapsed(), Duration::from_secs(1));
-}
-
 #[tokio::test]
 async fn project_directory_replacement_cannot_extend_an_approval() {
     let temp = tempfile::tempdir().unwrap();

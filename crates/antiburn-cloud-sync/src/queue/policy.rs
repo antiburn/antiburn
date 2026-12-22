@@ -2,9 +2,9 @@
 
 use super::{Delivery, DeliveryState, FolderProof, LiveOriginProof, Queue, QueueError, open};
 use crate::policy::{
-    BytesLeft, FolderChoice, PolicyError, PolicyOwner,
-    PolicySnapshot, PolicyStore, RetryPermission, RouteEvidence, SaveAuthority, SourceEvidence,
-    SyncProgress, Workspace, historical_path_is_under, retry_permission, route_paths_equal,
+    BytesLeft, FolderChoice, PolicyError, PolicyOwner, PolicySnapshot, PolicyStore,
+    RetryPermission, RouteEvidence, SaveAuthority, SourceEvidence, SyncProgress, Workspace,
+    historical_path_is_under, retry_permission, route_paths_equal,
 };
 use antiburn_cloud_capture::TransportError;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};

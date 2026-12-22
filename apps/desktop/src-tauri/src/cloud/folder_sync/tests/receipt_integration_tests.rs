@@ -499,7 +499,7 @@ async fn approve_large_inventory(
     fs::create_dir(&unrelated).unwrap();
     let neighbor = fixtures::materialize(
         Path::new(PACKAGE),
-        &root.join("neighbor"),
+        &root.join("0-neighbor"),
         &unrelated,
         CaptureSourceKind::ClaudeJsonl,
     );
@@ -567,14 +567,16 @@ async fn approve_large_inventory(
             .iter()
             .all(|grant| grant.source_scope != last.source_scope_id)
     );
-    let id = policy.choices.keys().next().unwrap().clone();
+    let (scopes, folders) = worker::pending_projects(&policy, &inventory.projects);
+    assert_eq!(scopes, BTreeSet::from([last.source_scope_id.clone()]));
+    let id = folders.keys().next().unwrap().clone();
+    assert_eq!(&folders[&id], workspace);
     let workspace = workspace.clone();
     let scope = last.source_scope_id.clone();
     queue
         .write(move |tx| {
             let mut stale = workspace.clone();
             stale.membership_generation = Some("stale".into());
-            let scopes = BTreeSet::from([scope.clone()]);
             let extend = |revision, destination| {
                 Queue::extend_folder_scopes_in(
                     tx,
@@ -588,6 +590,11 @@ async fn approve_large_inventory(
             assert!(extend(policy.revision - 1, workspace.clone()).is_err());
             let updated = extend(policy.revision, workspace.clone())?;
             assert!(updated.revision > policy.revision);
+            assert!(
+                worker::pending_projects(&updated, &inventory.projects)
+                    .0
+                    .is_empty()
+            );
             let updated = PolicyStore::load_for_scope(tx, &workspace.owner, &scope)?;
             assert!(
                 updated
@@ -702,8 +709,10 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     seed_pi_child(Path::new(&pi_store.path), &project);
     let pi_child_source = format!("{}/pi/{PI_CHILD_ID}", pi_store.source_scope_id);
     assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
-    let (later, first): (Vec<_>, Vec<_>) = sources.iter().cloned().partition(|source|
-        onboarding && source.source_kind == SourceKind::ClaudeJsonl);
+    let (later, first): (Vec<_>, Vec<_>) = sources
+        .iter()
+        .cloned()
+        .partition(|source| onboarding && source.source_kind == SourceKind::ClaudeJsonl);
     let mut expected = scan_sources(&queue, &owner, first).await;
     let expected_ids = [
         ("synthetic-main-session", None),
@@ -782,7 +791,10 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
                 .any(|(id, agent)| id == native_id && agent.as_deref() == child)
         );
     }
-    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, count);
+    assert_eq!(
+        queue.policy_progress(&owner).await.unwrap().uploads_left,
+        count
+    );
     release.add_permits(1);
     // A slow host can take more than 20 seconds for the batch. Only a
     // new capture ID counts as progress, so retries cannot hide a stall.

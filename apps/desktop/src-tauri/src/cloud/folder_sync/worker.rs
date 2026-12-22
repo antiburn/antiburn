@@ -428,6 +428,28 @@ async fn scan_approved(
     Ok(enumerated)
 }
 
+/// Only existing approvals can acquire a newly verified project store.
+pub(super) fn pending_projects(
+    policy: &PolicySnapshot,
+    projects: &BTreeSet<String>,
+) -> (BTreeSet<String>, BTreeMap<String, super::Workspace>) {
+    let mut scopes = BTreeSet::new();
+    let mut pending = BTreeMap::new();
+    for choice in policy.choices.values() {
+        if let FolderDecision::Approved {
+            workspace,
+            source_scopes,
+            ..
+        } = &choice.decision
+            && !projects.is_subset(source_scopes)
+        {
+            scopes.extend(projects.difference(source_scopes).cloned());
+            pending.insert(choice.id.clone(), workspace.clone());
+        }
+    }
+    (scopes, pending)
+}
+
 /// Reuse only reviewed folder rules. Claude creates a store per project.
 /// A new database or provider home still needs explicit approval.
 async fn attach_projects(
@@ -439,20 +461,7 @@ async fn attach_projects(
     inventory: &mut source_scan::Inventory,
 ) -> Result<Option<PolicySnapshot>, CoverageGap> {
     use super::super::folder_catalog::FolderAccess;
-    let mut scopes = BTreeSet::new();
-    let mut pending = Vec::new();
-    for choice in policy.choices.values() {
-        if let FolderDecision::Approved {
-            workspace,
-            source_scopes,
-            ..
-        } = &choice.decision
-            && !inventory.projects.is_subset(source_scopes)
-        {
-            scopes.extend(inventory.projects.difference(source_scopes).cloned());
-            pending.push((&choice.id, workspace));
-        }
-    }
+    let (scopes, pending) = pending_projects(policy, &inventory.projects);
     if pending.is_empty() {
         return Ok(None);
     }
@@ -460,7 +469,7 @@ async fn attach_projects(
     let roots = host.roots(app).await;
     let mut folders = BTreeMap::new();
     for (id, workspace) in pending {
-        let Some(folder) = saved.folders.get(id) else {
+        let Some(folder) = saved.folders.get(&id) else {
             return Err(CoverageGap::StorageUnavailable);
         };
         let checked = super::inspect_saved_folder(&folder.path, roots).await;
@@ -470,7 +479,7 @@ async fn attach_projects(
             inventory.coverage.gaps.insert(CoverageGap::SourceAccess);
             continue;
         }
-        folders.insert(id.clone(), workspace.clone());
+        folders.insert(id, workspace);
     }
     if folders.is_empty() {
         return Ok(None);
@@ -497,26 +506,50 @@ async fn attach_projects(
     let mut revision = policy.revision;
     let mut updated = None;
     let scopes: Vec<_> = scopes.into_iter().collect();
+    let mut started = Instant::now();
     for page in scopes.chunks(super::sources::ROOT_PAGE_SIZE) {
-        let roots: Vec<_> = page.iter().map(|scope| inventory.roots[scope].clone()).collect();
+        source_scan::pace_discovery(&mut started).await;
+        let roots: Vec<_> = page
+            .iter()
+            .map(|scope| inventory.roots[scope].clone())
+            .collect();
         let owner = account.owner.clone();
-        let verified = app.state::<Controller>().sync_work.run(move || {
-            Ok(roots.into_iter().filter_map(|root| {
-                let live = source_scan::scope_at(&owner, root.source_kind, std::path::Path::new(&root.path)).ok()?;
-                (live == root.source_scope_id).then_some(live)
-            }).collect::<BTreeSet<_>>())
-        }).await.map_err(|_| CoverageGap::SourceAccess)?;
+        let verified = app
+            .state::<Controller>()
+            .sync_work
+            .run(move || {
+                Ok(roots
+                    .into_iter()
+                    .filter_map(|root| {
+                        let live = source_scan::scope_at(
+                            &owner,
+                            root.source_kind,
+                            std::path::Path::new(&root.path),
+                        )
+                        .ok()?;
+                        (live == root.source_scope_id).then_some(live)
+                    })
+                    .collect::<BTreeSet<_>>())
+            })
+            .await
+            .map_err(|_| CoverageGap::SourceAccess)?;
         if verified.len() != page.len() {
             inventory.coverage.gaps.insert(CoverageGap::SourceAccess);
         }
         if verified.is_empty() {
             continue;
         }
-        let next = attach_page(app, queue, access.clone(), (revision, saved.revision, inventory.local_generation),
-            folders.clone(), verified).await?;
+        let next = attach_page(
+            app,
+            queue,
+            access.clone(),
+            (revision, saved.revision, inventory.local_generation),
+            folders.clone(),
+            verified,
+        )
+        .await?;
         revision = next.revision;
         updated = Some(next);
-        tokio::task::yield_now().await;
     }
     Ok(updated)
 }

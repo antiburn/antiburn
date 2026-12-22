@@ -358,12 +358,22 @@ impl PolicyStore {
     ) -> Result<PolicySnapshot> {
         let mut policy = Self::load_choices(tx, owner)?;
         if policy.revision != revision {
-            return Err(PolicyError::StaleRevision { current: policy.revision });
+            return Err(PolicyError::StaleRevision {
+                current: policy.revision,
+            });
         }
         let mut additions = BTreeMap::new();
         for (id, destination) in folders {
-            let choice = policy.choices.get_mut(id).ok_or(PolicyError::InvalidChoice)?;
-            let FolderDecision::Approved { workspace, source_scopes, .. } = &mut choice.decision else {
+            let choice = policy
+                .choices
+                .get_mut(id)
+                .ok_or(PolicyError::InvalidChoice)?;
+            let FolderDecision::Approved {
+                workspace,
+                source_scopes,
+                ..
+            } = &mut choice.decision
+            else {
                 return Err(PolicyError::UnavailableChoice);
             };
             if &*workspace != destination || &workspace.owner != owner {
@@ -373,7 +383,7 @@ impl PolicyStore {
             if !new.is_empty() {
                 source_scopes.extend(new.iter().cloned());
                 let mut added = choice.clone();
-                if let FolderDecision::Approved {source_scopes, ..} = &mut added.decision {
+                if let FolderDecision::Approved { source_scopes, .. } = &mut added.decision {
                     *source_scopes = new;
                 }
                 additions.insert(id.clone(), added);
@@ -389,8 +399,14 @@ impl PolicyStore {
             "SELECT workspace, rule, max(approved_at_ms) FROM cloud_policy_approval
              WHERE owner = ?1 GROUP BY workspace, rule",
         )?;
-        let dates = select.query_map([&owner], |row| Ok(((row.get::<_,String>(0)?, row.get::<_,String>(1)?), row.get::<_,i64>(2)?)))?
-            .collect::<rusqlite::Result<BTreeMap<_,_>>>()?;
+        let dates = select
+            .query_map([&owner], |row| {
+                Ok((
+                    (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
         let mut write = tx.prepare_cached(
             "INSERT INTO cloud_policy_approval(owner, workspace, scope, rule, approved_at_ms, folders)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -407,11 +423,17 @@ impl PolicyStore {
             write.execute(params![owner, key.0, scope, key.1, date, encode(&ids)?])?;
         }
         for id in additions.keys() {
-            tx.prepare_cached("UPDATE cloud_policy_choice SET choice = ?3 WHERE owner = ?1 AND folder = ?2")?
-                .execute(params![owner, id, encode(&policy.choices[id])?])?;
+            tx.prepare_cached(
+                "UPDATE cloud_policy_choice SET choice = ?3 WHERE owner = ?1 AND folder = ?2",
+            )?
+            .execute(params![owner, id, encode(&policy.choices[id])?])?;
         }
-        policy.revision = tx.query_row("UPDATE cloud_policy_account SET revision = revision + 1
-            WHERE owner = ?1 RETURNING revision", [&owner], |row| row.get(0))?;
+        policy.revision = tx.query_row(
+            "UPDATE cloud_policy_account SET revision = revision + 1
+            WHERE owner = ?1 RETURNING revision",
+            [&owner],
+            |row| row.get(0),
+        )?;
         Ok(policy)
     }
 

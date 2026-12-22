@@ -53,7 +53,7 @@ pub(super) struct RootPage {
 }
 
 impl RootDiscovery {
-    #[cfg(test)]
+    #[cfg(all(test, debug_assertions))]
     pub(super) fn synthetic(ready: VecDeque<SourceSelection>) -> Self {
         Self {
             home: None,

@@ -36,7 +36,7 @@ const SCAN_SLICE: Duration = Duration::from_millis(100);
 
 /// Pause between pages without dropping tree handles or restarting discovery.
 /// Cap the pause so a slow filesystem does not add a second long wait.
-async fn pace_discovery(started: &mut tokio::time::Instant) {
+pub(super) async fn pace_discovery(started: &mut tokio::time::Instant) {
     let elapsed = started.elapsed();
     if elapsed >= SCAN_SLICE {
         tokio::time::sleep(elapsed.min(Duration::from_secs(1))).await;
