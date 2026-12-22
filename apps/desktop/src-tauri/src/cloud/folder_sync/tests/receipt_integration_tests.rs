@@ -482,6 +482,132 @@ async fn approve_project(
         .unwrap();
 }
 
+/// Recreate an old approval that stopped before the last Claude store.
+/// The caller checks all receipts and repeats discovery after restart.
+async fn approve_large_inventory(
+    queue: &Queue,
+    store: &crate::store::Store,
+    root: &Path,
+    project: &Path,
+    workspace: &Workspace,
+    sources: &[RootScope],
+    binding: Binding,
+) -> RootScope {
+    use crate::store::cloud_capture::SourceSelection;
+    let owner = &workspace.owner;
+    let unrelated = root.join("unapproved");
+    fs::create_dir(&unrelated).unwrap();
+    let neighbor = fixtures::materialize(
+        Path::new(PACKAGE),
+        &root.join("neighbor"),
+        &unrelated,
+        CaptureSourceKind::ClaudeJsonl,
+    );
+    let last = sources
+        .iter()
+        .find(|r| r.source_kind == SourceKind::ClaudeJsonl)
+        .unwrap();
+    let mut paths = Vec::new();
+    for n in 0..511 {
+        let path = root.join(format!("store-{n}"));
+        fs::create_dir(&path).unwrap();
+        paths.push(path);
+    }
+    paths.insert(12, root.join("unreadable"));
+    paths.push(neighbor.clone());
+    paths.push(PathBuf::from(&last.path));
+    let mut discovery = sources::RootDiscovery::synthetic(
+        paths
+            .into_iter()
+            .map(|path| SourceSelection {
+                source_kind: SourceKind::ClaudeJsonl,
+                path: path.to_str().unwrap().into(),
+            })
+            .collect(),
+    );
+    let generation = store.repository_policy_snapshot().unwrap().generation;
+    let mut inventory = source_scan::Inventory::new(HashSet::new(), generation);
+    let mut ordered = Vec::new();
+    while inventory.coverage.discovering {
+        let page = discovery
+            .next_page(&BTreeSet::new(), &|| true, &mut |selection| {
+                source_scan::scope_at(owner, selection.source_kind, Path::new(&selection.path))
+                    .map(Some)
+            })
+            .unwrap();
+        assert!(page.roots.len() <= sources::ROOT_PAGE_SIZE);
+        ordered.extend(page.roots.iter().cloned());
+        inventory.admit_page(store, owner, page).unwrap();
+    }
+    assert_eq!(inventory.roots.len(), 513);
+    assert!(
+        inventory
+            .coverage
+            .gaps
+            .contains(&antiburn_cloud_sync::policy::CoverageGap::SourceAccess)
+    );
+    assert!(inventory.projects.contains(&last.source_scope_id));
+    assert_eq!(ordered.pop().as_ref(), Some(last));
+    let neighbor = ordered
+        .iter()
+        .find(|r| Path::new(&r.path) == neighbor)
+        .unwrap()
+        .clone();
+    ordered.extend(
+        sources
+            .iter()
+            .filter(|r| r.source_kind != SourceKind::ClaudeJsonl)
+            .cloned(),
+    );
+    approve_project(queue, workspace, project, &ordered, Some(binding)).await;
+    let policy = queue.load_policy(owner).await.unwrap();
+    assert!(
+        policy
+            .approvals
+            .iter()
+            .all(|grant| grant.source_scope != last.source_scope_id)
+    );
+    let id = policy.choices.keys().next().unwrap().clone();
+    let workspace = workspace.clone();
+    let scope = last.source_scope_id.clone();
+    queue
+        .write(move |tx| {
+            let mut stale = workspace.clone();
+            stale.membership_generation = Some("stale".into());
+            let scopes = BTreeSet::from([scope.clone()]);
+            let extend = |revision, destination| {
+                Queue::extend_folder_scopes_in(
+                    tx,
+                    &workspace.owner,
+                    revision,
+                    &BTreeMap::from([(id.clone(), destination)]),
+                    &scopes,
+                )
+            };
+            assert!(extend(policy.revision, stale).is_err());
+            assert!(extend(policy.revision - 1, workspace.clone()).is_err());
+            let updated = extend(policy.revision, workspace.clone())?;
+            assert!(updated.revision > policy.revision);
+            let updated = PolicyStore::load_for_scope(tx, &workspace.owner, &scope)?;
+            assert!(
+                updated
+                    .approvals
+                    .iter()
+                    .any(|grant| grant.source_scope == scope)
+            );
+            assert!(
+                updated
+                    .approvals
+                    .iter()
+                    .all(|grant| grant.approved_at_ms == APPROVED_AT)
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    neighbor
+}
+
 async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     let temp = tempfile::tempdir().unwrap();
     let root = crate::cloud::tests::desktop_profile_with(&temp, seed_legacy_data);
@@ -536,25 +662,33 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
     drop(queue);
     let queue = open_queue(database.clone()).await.unwrap();
-    let sources = materialize_sources(&root, &project, &owner);
+    let mut sources = materialize_sources(&root, &project, &owner);
     // The selected folder is empty at approval. Add its first Pi session
     // after reopening the queue under the same approved store identity.
     let pi_store = sources
         .iter()
         .find(|source| source.source_kind == SourceKind::PiJsonl)
+        .cloned()
         .unwrap();
     let journal =
         Path::new(&pi_store.path).join("2026-01-01T00-00-00-000Z_synthetic-pi-session.jsonl");
     let pending_journal = fs::read(&journal).unwrap();
     fs::remove_file(&journal).unwrap();
-    approve_project(
-        &queue,
-        &workspace,
-        &project,
-        &sources,
-        onboarding.then(|| binding.clone()),
-    )
-    .await;
+    if onboarding {
+        let neighbor = approve_large_inventory(
+            &queue,
+            &store,
+            &root,
+            &project,
+            &workspace,
+            &sources,
+            binding.clone(),
+        )
+        .await;
+        sources.push(neighbor);
+    } else {
+        approve_project(&queue, &workspace, &project, &sources, None).await;
+    }
     let queue = open_queue(database.clone()).await.unwrap();
     let draft =
         SavedDraft::decode(store.cloud_draft(&owner.account_id, &workspace.id).unwrap()).unwrap();
@@ -568,7 +702,9 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     seed_pi_child(Path::new(&pi_store.path), &project);
     let pi_child_source = format!("{}/pi/{PI_CHILD_ID}", pi_store.source_scope_id);
     assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, 0);
-    let mut expected = scan_sources(&queue, &owner, sources.clone()).await;
+    let (later, first): (Vec<_>, Vec<_>) = sources.iter().cloned().partition(|source|
+        onboarding && source.source_kind == SourceKind::ClaudeJsonl);
+    let mut expected = scan_sources(&queue, &owner, first).await;
     let expected_ids = [
         ("synthetic-main-session", None),
         ("synthetic-main-session", Some("synthetic-worker")),
@@ -584,17 +720,9 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     ];
     let count = expected_ids.len();
     let confirmation_count = u64::try_from(count).unwrap();
-    assert_eq!(expected.len(), count);
-    for (native_id, child) in expected_ids {
-        assert!(
-            expected
-                .values()
-                .any(|(id, agent)| id == native_id && agent.as_deref() == child)
-        );
-    }
     assert_eq!(
         queue.policy_progress(&owner).await.unwrap().uploads_left,
-        count
+        expected.len()
     );
 
     let service = server.service.clone();
@@ -639,6 +767,22 @@ async fn assert_reviewed_folder_receipts(mode: selection::Mode) {
     .await
     .expect("the worker should send the first part");
     assert!(queue.policy_progress(&owner).await.unwrap().uploads_left > 0);
+    // The last project and its unrelated neighbor can finish discovery
+    // while another store still has an active upload.
+    if onboarding {
+        let found = scan_sources(&queue, &owner, later).await;
+        assert_eq!(found.len(), 2);
+        expected.extend(found);
+    }
+    assert_eq!(expected.len(), count);
+    for (native_id, child) in expected_ids {
+        assert!(
+            expected
+                .values()
+                .any(|(id, agent)| id == native_id && agent.as_deref() == child)
+        );
+    }
+    assert_eq!(queue.policy_progress(&owner).await.unwrap().uploads_left, count);
     release.add_permits(1);
     // A slow host can take more than 20 seconds for the batch. Only a
     // new capture ID counts as progress, so retries cannot hide a stall.

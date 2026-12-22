@@ -379,7 +379,15 @@ pub(super) async fn finish(
 }
 
 fn discovery_idle(progress: &SyncProgress) -> bool {
-    !progress.coverage.discovering && !progress.routing_pending
+    // A missing or unreadable root has no final cursor. Only the host
+    // knows whether it attempted every page. Keep the gap in user status.
+    !progress.routing_pending
+        && (!progress.coverage.discovering
+            || progress.coverage.gaps.contains(&CoverageGap::SourceAccess)
+            || progress
+                .coverage
+                .gaps
+                .contains(&CoverageGap::UnsupportedSource))
 }
 
 /// Capture the request before waiting for account or queue access.

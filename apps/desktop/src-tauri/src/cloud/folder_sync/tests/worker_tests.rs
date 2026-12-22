@@ -54,24 +54,21 @@ async fn changes_join_a_due_retry_and_never_postpone_reconciliation() {
 }
 
 #[test]
-fn a_root_limit_does_not_hide_interrupted_pages_or_transient_errors() {
+fn permanent_gaps_rest_but_interrupted_pages_and_storage_failures_retry() {
     let mut coverage = Coverage {
         discovering: false,
         gaps: BTreeSet::from([CoverageGap::IncompleteEvidence]),
     };
-    let mut complete = BTreeSet::from(["healthy".to_owned()]);
-    let finished = |coverage: &Coverage, complete: &BTreeSet<String>| {
-        enumeration_finished(coverage, ["healthy", "interrupted"].into_iter(), complete)
-    };
-    assert!(!finished(&coverage, &complete));
-    complete.insert("interrupted".to_owned());
-    assert!(finished(&coverage, &complete));
-    assert!(!coverage.is_complete());
-    for gap in [CoverageGap::SourceAccess, CoverageGap::StorageUnavailable] {
+    for gap in [CoverageGap::SourceAccess, CoverageGap::UnsupportedSource] {
         coverage.gaps.insert(gap);
-        assert!(!finished(&coverage, &complete));
-        coverage.gaps.remove(&gap);
+        assert!(enumeration_finished(&coverage));
+        assert!(!coverage.is_complete());
     }
+    coverage.discovering = true;
+    assert!(!enumeration_finished(&coverage));
+    coverage.discovering = false;
+    coverage.gaps.insert(CoverageGap::StorageUnavailable);
+    assert!(!enumeration_finished(&coverage));
 }
 
 #[tokio::test(start_paused = true)]

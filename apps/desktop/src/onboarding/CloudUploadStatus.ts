@@ -255,7 +255,7 @@ function sentenceCase(text: string) {
   return text.charAt(0).toUpperCase() + text.slice(1)
 }
 
-/** Incomplete evidence and unknown activity limit counts but need no user action. */
+/** Keep access problems visible even when discovery also lacks evidence. */
 function coverageNotice(gaps: readonly CloudSyncCoverageGap[]) {
   if (gaps.includes("WorkspaceAccess")) return "some workspaces need access"
   if (gaps.includes("StorageUnavailable")) return "sync storage is unavailable"
@@ -279,7 +279,10 @@ export function cloudSyncCheckMessage(status: CloudFolderSyncStatus, requestId: 
     (coverageGaps.includes("SourceAccess")
       ? "some session sources could not be read"
       : undefined) ??
-    (coveragePending ? "more sessions will be checked automatically" : undefined)
+    (coveragePending ? "more sessions will be checked automatically" : undefined) ??
+    (coverageGaps.includes("IncompleteEvidence")
+      ? "some sessions could not be checked"
+      : undefined)
   if (notice)
     return sessionsLeft > 0
       ? `At least ${sessions(sessionsLeft)} left after the check. ${sentenceCase(notice)}.`
@@ -375,10 +378,12 @@ export function cloudUploadMessage(
       ? "up to date"
       : status.coverageGaps.includes("SourceAccess")
         ? "will check again"
-        : status.coverageGaps.length > 0 && !status.discovering
-          ? "check complete"
-          : status.lastCheckedAt !== null
-            ? "more sessions to check"
-            : "ready to check for sessions"
+        : status.coverageGaps.includes("IncompleteEvidence")
+          ? "some sessions could not be checked"
+          : status.coverageGaps.length > 0 && !status.discovering
+            ? "check complete"
+            : status.lastCheckedAt !== null
+              ? "more sessions to check"
+              : "ready to check for sessions"
   return message(phase, phase, uploaded)
 }

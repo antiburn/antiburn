@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ROOT_PAGE_SIZE: usize = 64;
+pub(super) const ROOT_PAGE_SIZE: usize = 64;
 const CLAUDE_ROOT_VISITS: usize = 128;
 const CLAUDE_DESKTOP_DEPTH: u8 = 4;
 const SOURCE_PAGE_SIZE: usize = 64;
@@ -53,6 +53,17 @@ pub(super) struct RootPage {
 }
 
 impl RootDiscovery {
+    #[cfg(test)]
+    pub(super) fn synthetic(ready: VecDeque<SourceSelection>) -> Self {
+        Self {
+            home: None,
+            ready,
+            cursor: CursorRoots::default(),
+            claude: ClaudeRoots::default(),
+            partial: false,
+        }
+    }
+
     /// Prepare a root listing. The caller must authorize metadata inspection of
     /// the configured provider locations, including their environment overrides.
     pub(super) fn new(home: &Path) -> Self {

@@ -50,7 +50,7 @@ it("distinguishes more work to check from a verified empty upload list", () => {
 it.each([
   ["SourceAccess", "Will check again"],
   ["UnsupportedSource", "Some session formats aren't supported for sync"],
-  ["IncompleteEvidence", "Check complete"],
+  ["IncompleteEvidence", "Some sessions could not be checked"],
   ["UnknownActivity", "Check complete"],
   ["WorkspaceAccess", "Some workspaces need access"],
   ["StorageUnavailable", "Sync storage is unavailable"],

@@ -54,6 +54,8 @@ with SQLite, the capture spool, and Tokio HTTP. It also requires the explicit
 The worker can run without Tauri or a local session index. The Desktop folder
 editor supplies the current [folder policy](desktop-contract.md#destination-and-content-consent)
 and binds each approval to exact provider source scopes in the verified inventory.
+Desktop can extend an existing rule to a [new Claude project store](desktop-contract.md#source-access-and-discovery-limits)
+after it checks the store and current access. This does not approve a new folder.
 
 ### Select sessions and resume discovery
 

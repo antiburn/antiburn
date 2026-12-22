@@ -1704,13 +1704,14 @@ impl Queue {
                     ))
                 },
             )?;
-            if retry_routing {
-                let policy = crate::policy::PolicyStore::load(tx, &policy_owner)
+            if retry_routing
+                && crate::policy::PolicyStore::has_approvals(tx, &policy_owner)
+                    .map_err(|_| QueueError::Unavailable)?
+            {
+                let revision = crate::policy::PolicyStore::revision(tx, &policy_owner)
                     .map_err(|_| QueueError::Unavailable)?;
-                if !policy.approvals.is_empty() {
-                    observations::schedule_reevaluation(tx, &policy_owner, policy.revision)
-                        .map_err(|_| QueueError::Unavailable)?;
-                }
+                observations::schedule_reevaluation(tx, &policy_owner, revision)
+                    .map_err(|_| QueueError::Unavailable)?;
             }
             Ok(())
         })

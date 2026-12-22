@@ -241,6 +241,10 @@ pub(super) fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS sync_source_inventory (
              owner TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL, coverage TEXT NOT NULL
          ) STRICT;
+         CREATE TABLE IF NOT EXISTS sync_inventory_finished (
+             owner TEXT NOT NULL, root TEXT NOT NULL, revision INTEGER NOT NULL,
+             PRIMARY KEY(owner, root)
+         ) STRICT;
          CREATE TABLE IF NOT EXISTS sync_source_observations (
              owner TEXT NOT NULL, source_id TEXT NOT NULL, observation BLOB NOT NULL,
              read_at_ms INTEGER NOT NULL, gap TEXT, PRIMARY KEY (owner, source_id)
@@ -656,6 +660,28 @@ impl Queue {
         .await
     }
 
+    /// Resume a round by exact store identity. Directory offsets do not survive
+    /// a restart or a change in listing order. Always list the roots again.
+    pub async fn finished_inventory_roots(
+        &self,
+        owner: &PolicyOwner,
+        revision: i64,
+    ) -> Result<BTreeSet<String>> {
+        let owner = owner.clone();
+        self.read(move |tx| {
+            require_revision(tx, &owner, revision)?;
+            let mut select = tx.prepare_cached(
+                "SELECT root FROM sync_inventory_finished WHERE owner = ?1 AND revision = ?2",
+            )?;
+            Ok(select
+                .query_map(params![serde_json::to_string(&owner)?, revision], |row| {
+                    row.get(0)
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
     /// Report whether the host has enumerated all readable roots for this
     /// revision. Per-root pages still have to prove their own coverage.
     pub async fn set_inventory_coverage(
@@ -667,6 +693,10 @@ impl Queue {
         let owner = owner.clone();
         self.write(move |tx| {
             require_revision(tx, &owner, revision)?;
+            if !coverage.discovering {
+                tx.execute("DELETE FROM sync_inventory_finished WHERE owner = ?1",
+                    [serde_json::to_string(&owner)?])?;
+            }
             tx.execute(
                 "INSERT INTO sync_source_inventory (owner, revision, coverage) VALUES (?1, ?2, ?3)
                  ON CONFLICT (owner) DO UPDATE SET revision = excluded.revision, coverage = excluded.coverage",
@@ -1152,6 +1182,19 @@ fn resume_page(
             complete
         ],
     )?;
+    if !work.coverage.discovering
+        && !work
+            .coverage
+            .gaps
+            .contains(&CoverageGap::StorageUnavailable)
+    {
+        tx.execute(
+            "INSERT OR REPLACE INTO sync_inventory_finished(owner, root, revision)
+             SELECT owner, ?2, revision FROM sync_source_inventory
+             WHERE owner = ?1 AND revision = ?3 AND json_extract(coverage, '$.discovering')",
+            params![owner_key, root, work.revision],
+        )?;
+    }
     delete_pending_page(tx, owner_key, root)?;
     Ok(PageTurn::Finished(Some(SourcePageResult {
         cursor: SourceCursor {
@@ -2131,8 +2174,7 @@ fn reevaluating_source(tx: &Transaction<'_>, owner: &str) -> Result<Option<Strin
 
 /// Read durable coverage and report whether saved work still needs routing.
 pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<(Coverage, bool)> {
-    let scopes = PolicyStore::approved_scopes(tx, owner)?;
-    if scopes.is_empty() {
+    if !PolicyStore::has_approvals(tx, owner)? {
         return Ok((
             Coverage {
                 discovering: false,
@@ -2174,22 +2216,33 @@ pub(super) fn coverage(tx: &Transaction<'_>, owner: &PolicyOwner) -> Result<(Cov
         |row| row.get::<_, bool>(0),
     )?;
     result.discovering |= routing_pending;
-    for scope in &scopes {
-        let cursor = load_cursor(tx, &owner_key, scope)?;
-        result.discovering |= cursor.coverage.discovering;
-        result.gaps.extend(cursor.coverage.gaps);
-        let mut statement = tx.prepare_cached(
-            "SELECT DISTINCT gap FROM sync_source_observations
-             WHERE owner = ?1 AND source_scope = ?2 AND gap IS NOT NULL
-               AND seen_sequence >= coalesce((
-                   SELECT complete_start FROM sync_source_cursors WHERE owner = ?1 AND root = ?2
-               ), 0)",
-        )?;
-        let mut rows = statement.query(params![owner_key, scope])?;
-        while let Some(row) = rows.next()? {
-            let gap: String = row.get(0)?;
-            result.gaps.insert(serde_json::from_str(&gap)?);
-        }
+    // A missing cursor means the store still needs its first page.
+    let mut cursors = tx.prepare_cached(
+        "SELECT DISTINCT c.coverage
+         FROM (SELECT DISTINCT scope FROM cloud_policy_approval WHERE owner = ?1) a
+         LEFT JOIN sync_source_cursors c ON c.owner = ?1 AND c.root = a.scope",
+    )?;
+    let mut rows = cursors.query([&owner_key])?;
+    while let Some(row) = rows.next()? {
+        let saved: Option<String> = row.get(0)?;
+        let cursor: Coverage = saved
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?
+            .unwrap_or_default();
+        result.discovering |= cursor.discovering;
+        result.gaps.extend(cursor.gaps);
+    }
+    let mut gaps = tx.prepare_cached(
+        "SELECT DISTINCT o.gap FROM sync_source_observations o
+         LEFT JOIN sync_source_cursors c ON c.owner = o.owner AND c.root = o.source_scope
+         WHERE o.owner = ?1 AND o.gap IS NOT NULL AND o.seen_sequence >= coalesce(c.complete_start, 0)
+           AND EXISTS (SELECT 1 FROM cloud_policy_approval a
+                       WHERE a.owner = o.owner AND a.scope = o.source_scope)",
+    )?;
+    let mut rows = gaps.query([&owner_key])?;
+    while let Some(row) = rows.next()? {
+        let gap: String = row.get(0)?;
+        result.gaps.insert(serde_json::from_str(&gap)?);
     }
     Ok((
         PolicyStore::merge_recorded_coverage(tx, owner, result)?,

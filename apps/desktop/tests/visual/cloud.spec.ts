@@ -54,11 +54,13 @@ test("a skipped session leaves Sync now available after a manual check", async (
   )
   await page.getByRole("tab", { name: "Sessions", exact: true }).click()
   const upload = page.locator('[data-settings-control="cloudUpload"]')
-  await expect(upload.getByTitle("Check complete · 42 sessions uploaded")).toBeVisible()
+  await expect(
+    upload.getByTitle("Some sessions could not be checked · 42 sessions uploaded"),
+  ).toBeVisible()
   const sync = upload.getByRole("button", { name: "Sync now" })
   await sync.click()
   await expect(page.locator("body")).toHaveAttribute("data-sync-request", "1")
-  await expect(upload.getByRole("status")).toHaveText("Check complete")
+  await expect(upload.getByRole("status")).toHaveText("Some sessions could not be checked")
   await expect(sync).toBeEnabled()
   await sync.click()
   await expect(page.locator("body")).toHaveAttribute("data-sync-request", "2")

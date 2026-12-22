@@ -332,6 +332,10 @@ async fn open_queue(path: PathBuf) -> anyhow::Result<Queue> {
                     owner TEXT PRIMARY KEY NOT NULL,
                     json TEXT NOT NULL
                 ) STRICT;
+                CREATE TABLE IF NOT EXISTS cloud_project_store (
+                    location TEXT PRIMARY KEY NOT NULL,
+                    scope TEXT NOT NULL
+                ) STRICT;
                 CREATE TABLE IF NOT EXISTS cloud_codex_state_seen (
                     scope TEXT PRIMARY KEY NOT NULL
                 ) STRICT;

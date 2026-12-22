@@ -550,11 +550,22 @@ and generic tool paths give no project permission. Each child or fork is a
 separate source. OpenCode support follows the structural [V2 source
 contract](opencode.md). V1 and unsafe or unsupported stores cannot upload.
 
+Desktop lists up to 64 stores per page and keeps the directory open for the
+next page. There is no fixed total. After a restart, Desktop lists the stores
+again and skips stores that finished in the interrupted round. It matches
+store identities because directory order can change.
+
+Claude Code can create a project store after you approve a folder. Desktop
+checks the store identity, saved folder, account and workspace access before
+it adds that store to the existing folder rules. This keeps the approval date.
+Each session still needs its own activity and project evidence. A replacement
+at a known project location needs explicit approval.
+
 Discovery can finish while uploads continue. A failed store does not make
-Desktop repeat completed stores on every retry. Desktop checks again within
-five minutes after a pass, or sooner on a local change, folder edit or
-manual request. A session that cannot supply the required evidence does
-not block other sessions.
+Desktop repeat completed stores on every retry. Unreadable and unsupported
+stores wait for the next check. Desktop checks again within five minutes
+after a pass. Local edits can start a check after 30 seconds. A folder edit
+or manual request can start one immediately.
 
 For Claude Code, OpenCode V2, Codex, and Cursor, the worker uses proved
 source-owned CWD evidence. For example, bounded Claude records can prove CWD
@@ -685,8 +696,9 @@ During discovery, a known session count is a lower bound. Access, source, or
 activity gaps cannot produce an exact total or **Up to date**. Settings shows
 **Up to date** only after discovery and routing finish without gaps under the
 current grant and saved folder choices, and the queue owes no deliveries.
-Desktop skips sessions that lack required evidence and checks them again
-later. Settings shows **Check complete** when only these gaps remain.
+Settings shows **More sessions to check** while discovery is pending.
+If evidence is incomplete, Settings shows **Some sessions could not be
+checked**. **Check complete** can appear when only activity dates are unknown.
 If Desktop cannot read a store, the idle status says **Will check again**. A
 failed delivery backs off while other ready deliveries can proceed. Settings
 shows the number of sessions still owed during this work. Routine preparation

@@ -365,6 +365,95 @@ async fn benchmark_approval_reads_and_5230_restored_sessions() {
     }
 }
 
+#[tokio::test]
+async fn lookup_page_preserves_order_and_rechecks_authority_on_each_pass() {
+    let (temp, queue, policy) = setup(2, 3, false).await;
+    let destination = workspace("personal");
+    let time = now_ms() - 10;
+    let mut first = observation(&queue, 1, time, CaptureSourceKind::OpenCodeSqliteV2).await;
+    let mut skipped = observation(&queue, 2, time, CaptureSourceKind::OpenCodeSqliteV2).await;
+    skipped.evidence.activity = None;
+    let mut last = observation(&queue, 3, time, CaptureSourceKind::OpenCodeSqliteV2).await;
+    for read in [&mut first, &mut skipped, &mut last] {
+        read.locator.location = temp.path().join("opencode.db");
+        read.capture_folders = vec![temp.path().to_owned()];
+        read.recorded_cwds = Some(read.capture_folders.clone());
+    }
+    let reads = [&first, &skipped, &last];
+    let routes = queue.lookup_needed_page(&policy, &reads).await.unwrap();
+    assert_eq!(
+        routes,
+        [vec![destination.clone()], vec![], vec![destination.clone()]]
+    );
+    queue
+        .defer_lookup(
+            &destination,
+            vec![first.source_id.clone()],
+            policy.revision,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let deliveries = queue
+        .lookup_delivery_page(&policy, &reads, &destination)
+        .await
+        .unwrap();
+    assert!(deliveries[0].is_none() && deliveries[1].is_none());
+    assert_eq!(
+        deliveries[2].as_ref().unwrap().identity.source_id,
+        last.source_id
+    );
+
+    let owner = destination.owner.clone();
+    queue
+        .write(move |tx| Queue::set_paused_in(tx, &owner, true))
+        .await
+        .unwrap();
+    assert!(
+        queue
+            .lookup_delivery_page(&policy, &reads, &destination)
+            .await
+            .unwrap()
+            .iter()
+            .all(Option::is_none)
+    );
+    let owner = destination.owner.clone();
+    queue
+        .write(move |tx| Queue::set_paused_in(tx, &owner, false))
+        .await
+        .unwrap();
+    queue
+        .save_policy(
+            &destination.owner,
+            policy.revision,
+            Default::default(),
+            Default::default(),
+            now_ms(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        queue
+            .lookup_delivery_page(&policy, &reads, &destination)
+            .await
+            .unwrap()
+            .iter()
+            .all(Option::is_none)
+    );
+    let mut other = last.clone();
+    other.evidence.source_scope = "scope-1".into();
+    assert_eq!(
+        queue.lookup_needed_page(&policy, &[&first, &other]).await,
+        Err(PolicyError::InvalidRecord)
+    );
+    assert_eq!(
+        queue
+            .lookup_needed_page(&policy, &[&first; crate::queue::MAX_BATCH_DELIVERIES + 1])
+            .await,
+        Err(PolicyError::InvalidRecord)
+    );
+}
+
 async fn receipt_pages(queue: &Queue, policy: &PolicySnapshot) {
     let mut routing = Samples::default();
     let mut lookup = Samples::default();
@@ -383,23 +472,29 @@ async fn receipt_pages(queue: &Queue, policy: &PolicySnapshot) {
             let destinations = resolve(policy, &read.evidence);
             routing.record(started);
             assert!(matches!(destinations, Routing::Matched(routes) if routes.len() == 1));
-            let started = Samples::start();
-            let routes = queue.lookup_needed(policy, &read).await.unwrap();
-            let delivery = queue
-                .lookup_delivery(policy, &read, &routes[0])
-                .await
-                .unwrap()
-                .unwrap();
-            lookup.record(started);
-            assert_eq!(delivery.lookup_digest(), read.lookup_digest());
+            reads.push(read);
+        }
+        let inputs = reads.iter().collect::<Vec<_>>();
+        let started = Samples::start();
+        let routes = queue.lookup_needed_page(policy, &inputs).await.unwrap();
+        let destination = &routes[0][0];
+        let deliveries = queue
+            .lookup_delivery_page(policy, &inputs, destination)
+            .await
+            .unwrap();
+        lookup.record(started);
+        assert_eq!(deliveries.len(), reads.len());
+        assert_eq!(routes.len(), reads.len());
+        for (offset, (read, delivery)) in reads.iter().zip(deliveries).enumerate() {
+            assert_eq!(routes[offset], std::slice::from_ref(destination));
+            assert_eq!(delivery.unwrap().lookup_digest(), read.lookup_digest());
             receipts.push(LookupAcceptance {
-                workspace: routes[0].clone(),
+                workspace: destination.clone(),
                 source_id: read.source_id.clone(),
                 activity_sha256: read.lookup_digest().unwrap(),
-                capture_id: format!("accepted-{index}"),
+                capture_id: format!("accepted-{}", start + offset),
                 source_fingerprint: "a".repeat(64),
             });
-            reads.push(read);
         }
         queue
             .restore_acceptances(policy.revision, receipts)
@@ -417,14 +512,17 @@ async fn receipt_pages(queue: &Queue, policy: &PolicySnapshot) {
         assert_eq!(result.new_deliveries, 0);
         sequence = result.cursor.sequence;
     }
-    assert_eq!((sequence, lookup.elapsed.len()), (654, 5230));
+    assert_eq!(
+        (sequence, lookup.elapsed.len(), verification.elapsed.len()),
+        (654, 654, 5230)
+    );
     assert_eq!(routing.grants, 0);
     let grants_per_scope = policy.approvals_for_scope(ROOT).count();
-    assert!(lookup.grants <= 2 * grants_per_scope * lookup.elapsed.len());
+    assert_eq!(lookup.grants, 2 * grants_per_scope * lookup.elapsed.len());
     assert!(verification.grants <= grants_per_scope * verification.elapsed.len());
     assert!(pages.grants <= grants_per_scope * pages.elapsed.len());
     routing.report("resolve");
-    lookup.report("lookup and selection");
+    lookup.report("lookup and selection per page");
     verification.report("verify restored receipt");
     pages.report("submit page");
     let revision = policy.revision;

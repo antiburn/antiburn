@@ -2,13 +2,13 @@
 
 use super::{Delivery, DeliveryState, FolderProof, LiveOriginProof, Queue, QueueError, open};
 use crate::policy::{
-    BytesLeft, FolderChoice, PolicyError, PolicyOwner, PolicySnapshot, PolicyStore,
-    RetryPermission, RouteEvidence, SaveAuthority, SourceEvidence, SyncProgress, Workspace,
-    historical_path_is_under, retry_permission, route_paths_equal,
+    BytesLeft, FolderChoice, PolicyError, PolicyOwner,
+    PolicySnapshot, PolicyStore, RetryPermission, RouteEvidence, SaveAuthority, SourceEvidence,
+    SyncProgress, Workspace, historical_path_is_under, retry_permission, route_paths_equal,
 };
 use antiburn_cloud_capture::TransportError;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -545,6 +545,28 @@ impl Queue {
             }
         }
         Ok(policy)
+    }
+
+    /// Attach verified stores to existing folder rules. The host must verify
+    /// store identities, folder access and live memberships before this write.
+    /// Roll back on error. Returns choices without grants. Read each store's
+    /// grants separately. A new store never moves the backfill cutoff.
+    pub fn extend_folder_scopes_in(
+        tx: &Transaction<'_>,
+        owner: &PolicyOwner,
+        revision: i64,
+        folders: &BTreeMap<String, Workspace>,
+        scopes: &BTreeSet<String>,
+    ) -> Result<PolicySnapshot> {
+        if Self::paused_in(tx, owner)? {
+            return Err(PolicyError::UnavailableChoice);
+        }
+        let updated = PolicyStore::extend_scopes(tx, owner, revision, folders, scopes)?;
+        if updated.revision != revision {
+            // No old grant changed. Saved evidence can gain a new destination.
+            super::observations::schedule_reevaluation(tx, owner, updated.revision)?;
+        }
+        Ok(updated)
     }
 
     /// Read current discovery coverage and owed work in one SQLite snapshot.

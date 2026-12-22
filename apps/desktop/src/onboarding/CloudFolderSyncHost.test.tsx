@@ -801,7 +801,7 @@ it("saves a Settings change only on confirmation and publishes one durable statu
   expect(folderSync.save).toHaveBeenCalledTimes(2)
 })
 
-it("allows another check after a quiet skip and a fresh idle read without a request", async () => {
+it("allows another check when some sessions could not be checked", async () => {
   const { port, folderSync, publishStatus } = fixture()
   publishStatus({ hasApprovals: true, syncing: true, sessionsLeft: 1 })
   render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
@@ -812,9 +812,11 @@ it("allows another check after a quiet skip and a fresh idle read without a requ
     sessionsLeft: 0,
   } as const
   publishStatus({ ...result, syncing: false, sessionsUploaded: 1, lastCheckedAt: 1 })
-  expect(await screen.findByTitle("Check complete · 1 session uploaded")).toBeVisible()
   expect(
-    screen.getByText("Check complete", { selector: '[role="status"]' }),
+    await screen.findByTitle("Some sessions could not be checked · 1 session uploaded"),
+  ).toBeVisible()
+  expect(
+    screen.getByText("Some sessions could not be checked", { selector: '[role="status"]' }),
   ).toBeInTheDocument()
   expect(sync).not.toHaveAttribute("aria-disabled")
   folderSync.syncNow.mockImplementationOnce(async () => {
@@ -824,13 +826,11 @@ it("allows another check after a quiet skip and a fresh idle read without a requ
     return 1
   })
   await act(async () => fireEvent.click(sync))
-  expect(
-    screen.queryByText(/missing details|more sessions|could not be checked|up to date/i),
-  ).toBeNull()
+  expect(screen.queryByText(/missing details|more sessions|up to date/i)).toBeNull()
   expect(sync).not.toHaveAttribute("aria-disabled")
   publishStatus({ coverageGaps: [], coverageComplete: true })
   expect(await screen.findByTitle("Up to date · 1 session uploaded")).toBeVisible()
-  expect(screen.getByText("Check complete.")).toBeVisible()
+  expect(screen.getByText("Some sessions could not be checked.")).toBeVisible()
   folderSync.syncNow.mockResolvedValueOnce(2)
   await act(async () => fireEvent.click(sync))
   expect(folderSync.syncNow).toHaveBeenCalledTimes(2)

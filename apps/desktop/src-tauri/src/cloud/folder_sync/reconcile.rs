@@ -156,16 +156,17 @@ impl Page<'_> {
 
     async fn restore(&self, pending: &mut [Pending]) -> Result<(), CoverageGap> {
         let mut batches = BTreeMap::<Workspace, Vec<Item>>::new();
-        for source in pending.iter() {
-            let read = &source.observation;
-            if read.verified_no_work {
-                continue;
-            }
-            let destinations = self
-                .queue
-                .lookup_needed(self.policy, read)
-                .await
-                .map_err(|_| CoverageGap::StorageUnavailable)?;
+        let reads = pending
+            .iter()
+            .map(|source| &source.observation)
+            .filter(|read| !read.verified_no_work)
+            .collect::<Vec<_>>();
+        let routes = self
+            .queue
+            .lookup_needed_page(self.policy, &reads)
+            .await
+            .map_err(|_| CoverageGap::StorageUnavailable)?;
+        for (read, destinations) in reads.into_iter().zip(routes) {
             if destinations.is_empty() {
                 continue;
             }
@@ -187,21 +188,26 @@ impl Page<'_> {
         pending: &mut [Pending],
     ) -> Result<(), CoverageGap> {
         for pass in 0..2 {
-            let mut selections = Vec::new();
-            for item in items {
-                let source = pending
-                    .iter()
-                    .find(|p| p.observation.source_id == item.source_id)
-                    .ok_or(CoverageGap::IncompleteEvidence)?;
-                if let Some(delivery) = self
-                    .queue
-                    .lookup_delivery(self.policy, &source.observation, workspace)
-                    .await
-                    .map_err(|_| CoverageGap::StorageUnavailable)?
-                {
-                    selections.push((item, delivery));
-                }
-            }
+            let reads = items
+                .iter()
+                .map(|item| {
+                    pending
+                        .iter()
+                        .find(|p| p.observation.source_id == item.source_id)
+                        .map(|source| &source.observation)
+                        .ok_or(CoverageGap::IncompleteEvidence)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let deliveries = self
+                .queue
+                .lookup_delivery_page(self.policy, &reads, workspace)
+                .await
+                .map_err(|_| CoverageGap::StorageUnavailable)?;
+            let selections = items
+                .into_iter()
+                .zip(deliveries)
+                .filter_map(|(item, delivery)| Some((item, delivery?)))
+                .collect::<Vec<_>>();
             if selections.is_empty() {
                 break;
             }

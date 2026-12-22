@@ -3,6 +3,120 @@ use antiburn_cloud_capture::CaptureSourceKind;
 use rusqlite::Connection;
 use std::fs;
 
+#[tokio::test(start_paused = true)]
+async fn page_turns_share_the_cpu_budget_without_waiting_for_a_worker_tick() {
+    let mut start = tokio::time::Instant::now();
+    let initial = start;
+    for _ in 0..10 {
+        tokio::time::advance(SCAN_SLICE / 10).await;
+        pace_discovery(&mut start).await;
+    }
+    assert_eq!(initial.elapsed(), SCAN_SLICE * 2);
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let before = tokio::time::Instant::now();
+    pace_discovery(&mut start).await;
+    assert_eq!(before.elapsed(), Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn project_directory_replacement_cannot_extend_an_approval() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = crate::cloud::tests::desktop_profile(&temp);
+    let db = crate::store::database_path(&profile);
+    let _queue = super::super::open_queue(db.clone()).await.unwrap();
+    let db = Connection::open(db).unwrap();
+    let owner = PolicyOwner {
+        account_id: "account".into(),
+        issuer: "https://example.test".into(),
+        resource: "https://example.test".into(),
+    };
+    let project = profile.join("store");
+    let identify = || RootScope {
+        path: project.to_str().unwrap().into(),
+        source_kind: SourceKind::ClaudeJsonl,
+        source_scope_id: scope_at(&owner, SourceKind::ClaudeJsonl, &project).unwrap(),
+    };
+    fs::create_dir(&project).unwrap();
+    let old = identify();
+    assert!(project_store_matches(&db, &owner, &old).unwrap());
+    fs::rename(&project, profile.join("old")).unwrap();
+    fs::create_dir(&project).unwrap();
+    let new = identify();
+    assert_ne!(old.source_scope_id, new.source_scope_id);
+    assert!(!project_store_matches(&db, &owner, &new).unwrap());
+}
+
+#[tokio::test]
+async fn restart_skips_finished_scopes_after_reordering_and_visits_new_stores() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = crate::store::database_path(&crate::cloud::tests::desktop_profile(&temp));
+    let owner = PolicyOwner {
+        account_id: "account".into(),
+        issuer: "https://example.test".into(),
+        resource: "https://example.test".into(),
+    };
+    let queue = super::super::open_queue(db.clone()).await.unwrap();
+    queue
+        .set_inventory_coverage(&owner, 0, Coverage::default())
+        .await
+        .unwrap();
+    for (scope, pending) in [("done", false), ("removed", false), ("partial", true)] {
+        queue
+            .submit_source_page(SourcePage {
+                owner: owner.clone(),
+                revision: 0,
+                root: scope.into(),
+                expected_sequence: 0,
+                next_cursor: pending.then(|| "next".into()),
+                coverage: Coverage {
+                    discovering: pending,
+                    gaps: BTreeSet::new(),
+                },
+                observations: Vec::new(),
+            })
+            .await
+            .unwrap();
+    }
+    drop(queue);
+    let queue = super::super::open_queue(db).await.unwrap();
+    let mut complete = queue.finished_inventory_roots(&owner, 0).await.unwrap();
+    assert_eq!(complete, BTreeSet::from(["done".into(), "removed".into()]));
+    let mut inventory = Inventory::new(HashSet::new(), 0);
+    for scope in ["partial", "new", "done"] {
+        inventory.admit_root(
+            &owner,
+            RootScope {
+                path: format!("/synthetic/{scope}"),
+                source_kind: SourceKind::ClaudeJsonl,
+                source_scope_id: scope.into(),
+            },
+        );
+    }
+    assert_eq!(
+        inventory.pending_scopes(["partial", "done", "new"].into_iter(), &mut complete),
+        BTreeSet::from(["partial", "new"])
+    );
+    assert!(!complete.contains("removed"));
+    queue
+        .set_inventory_coverage(
+            &owner,
+            0,
+            Coverage {
+                discovering: false,
+                gaps: BTreeSet::from([CoverageGap::SourceAccess]),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        queue
+            .finished_inventory_roots(&owner, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn interrupted_store_resumes_the_committed_page_after_restart() {
     use super::super::open_queue;
@@ -78,7 +192,7 @@ fn partial_listings_remain_visible_without_repeating_completed_stores() {
 }
 
 #[test]
-fn capped_inventory_retries_only_missing_and_interrupted_stores() {
+fn inventory_retries_only_missing_and_interrupted_stores() {
     let owner = PolicyOwner {
         account_id: "account".into(),
         issuer: "https://example.test".into(),
@@ -92,6 +206,8 @@ fn capped_inventory_retries_only_missing_and_interrupted_stores() {
             gaps: BTreeSet::new(),
         },
         ignored: Arc::default(),
+        projects: BTreeSet::new(),
+        local_generation: 0,
     };
     let root = |id: usize| RootScope {
         path: format!("/synthetic/{id}"),
@@ -99,17 +215,13 @@ fn capped_inventory_retries_only_missing_and_interrupted_stores() {
         source_kind: SourceKind::OpenCodeSqliteV2,
     };
     for id in 0..512 {
-        assert!(inventory.admit_root(&owner, root(id)));
+        inventory.admit_root(&owner, root(id));
     }
-    assert!(inventory.admit_root(&owner, root(0)));
+    inventory.admit_root(&owner, root(0));
     assert!(inventory.coverage.is_complete());
-    assert!(!inventory.admit_root(&owner, root(512)));
-    assert_eq!(inventory.roots.len(), 512);
-    assert!(!inventory.roots.contains_key("store-512"));
-    assert_eq!(
-        inventory.coverage.gaps,
-        BTreeSet::from([CoverageGap::IncompleteEvidence])
-    );
+    inventory.admit_root(&owner, root(512));
+    assert_eq!(inventory.roots.len(), 513);
+    assert!(inventory.roots.contains_key("store-512"));
 
     let approved = ["store-0", "store-1", "store-2", "store-2"];
     let mut complete = BTreeSet::from(["store-0".to_owned(), "store-1".to_owned()]);
@@ -119,7 +231,7 @@ fn capped_inventory_retries_only_missing_and_interrupted_stores() {
         BTreeSet::from(["store-1", "store-2"])
     );
     complete.insert("store-2".to_owned());
-    assert!(inventory.admit_root(&owner, root(1)));
+    inventory.admit_root(&owner, root(1));
     assert_eq!(
         inventory.pending_scopes(approved.into_iter(), &mut complete),
         BTreeSet::from(["store-1"])
@@ -130,7 +242,7 @@ fn capped_inventory_retries_only_missing_and_interrupted_stores() {
             .pending_scopes(approved.into_iter(), &mut complete)
             .is_empty()
     );
-    assert!(!inventory.coverage.is_complete());
+    assert!(inventory.coverage.is_complete());
 }
 
 #[test]

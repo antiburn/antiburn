@@ -16,7 +16,7 @@ use crate::{
 use antiburn_cloud_capture::title::CodexTitleHome;
 use antiburn_cloud_capture::{Candidate, Error, Limits, SourceLocator};
 use antiburn_cloud_sync::{
-    policy::{Coverage, CoverageGap, PolicyOwner, PolicySnapshot},
+    policy::{Coverage, CoverageGap, PolicyOwner, PolicySnapshot, PolicyStore, route_paths_equal},
     queue::{Queue, SourceCursor, SourcePage},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -30,7 +30,6 @@ use std::{
 use tauri::{AppHandle, Manager};
 
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(8);
-const MAX_ROOTS: usize = 512;
 pub(super) const PAGE_SOURCES: usize = 8;
 const ACTIVE_TREE_SCANS: usize = 8;
 const SCAN_SLICE: Duration = Duration::from_millis(100);
@@ -51,17 +50,60 @@ pub(super) struct Inventory {
     pub(super) roots: BTreeMap<String, RootScope>,
     pub(super) codex_title_homes: BTreeMap<String, CodexTitleHome>,
     pub(super) coverage: Coverage,
+    pub(super) local_generation: u64,
+    pub(super) projects: BTreeSet<String>,
     ignored: Arc<HashSet<String>>,
 }
 
 impl Inventory {
-    /// A duplicate scope does not consume another slot. Stop at the first
-    /// omitted store and keep the gap visible until the next inventory.
-    fn admit_root(&mut self, owner: &PolicyOwner, root: RootScope) -> bool {
-        if self.roots.len() == MAX_ROOTS && !self.roots.contains_key(&root.source_scope_id) {
-            self.coverage.gaps.insert(CoverageGap::IncompleteEvidence);
-            return false;
+    pub(super) fn new(ignored: HashSet<String>, local_generation: u64) -> Self {
+        Self {
+            roots: BTreeMap::new(),
+            codex_title_homes: BTreeMap::new(),
+            coverage: Coverage::default(),
+            ignored: Arc::new(ignored),
+            local_generation,
+            projects: BTreeSet::new(),
         }
+    }
+
+    /// Register the verified project locations in a single page transaction.
+    pub(super) fn admit_page(
+        &mut self,
+        store: &Store,
+        owner: &PolicyOwner,
+        page: super::sources::RootPage,
+    ) -> anyhow::Result<()> {
+        if page.partial {
+            self.coverage.gaps.insert(CoverageGap::SourceAccess);
+        }
+        {
+            let mut db = store.lock();
+            let tx = db.transaction()?;
+            for root in &page.roots {
+                if root.source_kind == SourceKind::ClaudeJsonl {
+                    if project_store_matches(&tx, owner, root)? {
+                        if root.source_scope_id.starts_with("source-v3-") {
+                            self.projects.insert(root.source_scope_id.clone());
+                        }
+                    } else {
+                        self.coverage.gaps.insert(CoverageGap::SourceAccess);
+                    }
+                }
+            }
+            anyhow::ensure!(
+                crate::store::read_repository_policy_generation(&tx)? == self.local_generation
+            );
+            tx.commit()?;
+        }
+        for root in page.roots {
+            self.admit_root(owner, root);
+        }
+        self.coverage.discovering = !page.complete;
+        Ok(())
+    }
+
+    fn admit_root(&mut self, owner: &PolicyOwner, root: RootScope) {
         if root.source_kind == SourceKind::CodexJsonl
             && let Ok((scope, identities)) =
                 scope_with_identities(owner, root.source_kind, Path::new(&root.path))
@@ -74,7 +116,6 @@ impl Inventory {
             self.codex_title_homes.insert(scope, home);
         }
         self.roots.insert(root.source_scope_id.clone(), root);
-        true
     }
 
     /// A store that disappeared after a successful pass needs a new scan
@@ -123,71 +164,102 @@ pub(super) async fn resume_staged_pages(
     complete
 }
 
-/// List a bounded inventory. If the OS stalls, the blocking lane stays owned
-/// until the filesystem call returns.
+/// Retain the directory handles between bounded turns. A slow listing must
+/// not spend the whole timeout on the same prefix on every attempt.
 pub(super) async fn inventory(
     app: &AppHandle,
     account: &Access,
     reads: &BlockingWork,
 ) -> Result<Inventory, String> {
-    let app = app.clone();
-    let owner = account.owner.clone();
     let generation = account.generation;
-    let deadline = tokio::time::Instant::now() + INVENTORY_TIMEOUT;
-    tokio::time::timeout_at(
-        deadline,
-        reads.run(move || {
+    let handle = app.clone();
+    let (mut discovery, mut inventory) = reads
+        .run(move || {
+            let app = handle;
             let store = app.state::<Store>();
             let policy = store
                 .repository_policy_snapshot()
                 .map_err(|_| "Could not read saved source access.")?;
             let home =
                 antiburn_local::paths::home_dir().ok_or("Could not find the home directory.")?;
-            let mut discovery = RootDiscovery::new(&home);
-            let current =
-                || current_account(&app, generation) && tokio::time::Instant::now() < deadline;
-            let mut inventory = Inventory {
-                roots: BTreeMap::new(),
-                codex_title_homes: BTreeMap::new(),
-                coverage: Coverage {
-                    discovering: false,
-                    gaps: BTreeSet::new(),
-                },
-                ignored: Arc::new(policy.ignored_paths),
-            };
-            let ignored = Arc::clone(&inventory.ignored);
-            let mut scope_for = |root: &SourceSelection| {
-                let path = Path::new(&root.path);
-                if is_ignored(path, &ignored) {
-                    return Ok(None);
-                }
-                if !antiburn_local::discovery::source_path_access(path).is_allowed() {
-                    return Err(Error::InvalidSource);
-                }
-                let keys = store_keys(&owner, root.source_kind, path)?;
-                super::store_migration::adopt(&store, &owner, keys.stable, keys.legacy, &current)
+            let inventory = Inventory::new(policy.ignored_paths, policy.generation);
+            Ok((RootDiscovery::new(&home), inventory))
+        })
+        .await?;
+    let mut started = tokio::time::Instant::now();
+    loop {
+        pace_discovery(&mut started).await;
+        let app = app.clone();
+        let owner = account.owner.clone();
+        let deadline = tokio::time::Instant::now() + INVENTORY_TIMEOUT;
+        (discovery, inventory) = tokio::time::timeout_at(
+            deadline,
+            reads.run(move || {
+                let store = app.state::<Store>();
+                let current =
+                    || current_account(&app, generation) && tokio::time::Instant::now() < deadline;
+                let ignored = Arc::clone(&inventory.ignored);
+                let mut scope_for = |root: &SourceSelection| {
+                    let path = Path::new(&root.path);
+                    if is_ignored(path, &ignored) {
+                        return Ok(None);
+                    }
+                    if !antiburn_local::discovery::source_path_access(path).is_allowed() {
+                        return Err(Error::InvalidSource);
+                    }
+                    let keys = store_keys(&owner, root.source_kind, path)?;
+                    super::store_migration::adopt(
+                        &store,
+                        &owner,
+                        keys.stable,
+                        keys.legacy,
+                        &current,
+                    )
                     .map(Some)
-            };
-            loop {
+                };
                 let page = discovery
                     .next_page(&BTreeSet::new(), &current, &mut scope_for)
                     .map_err(|_| "Could not list the session stores.")?;
-                if page.partial {
-                    inventory.coverage.gaps.insert(CoverageGap::SourceAccess);
-                }
-                for root in page.roots {
-                    if !inventory.admit_root(&owner, root) {
-                        return Ok(inventory);
-                    }
-                }
-                if page.complete {
-                    return Ok(inventory);
-                }
-            }
-        }),
-    )
-    .await
-    .map_err(|_| "Could not finish listing the session stores.".to_owned())?
+                inventory
+                    .admit_page(&store, &owner, page)
+                    .map_err(|_| "Could not verify store access.")?;
+                Ok((discovery, inventory))
+            }),
+        )
+        .await
+        .map_err(|_| "Could not finish listing the session stores.")??;
+        if !inventory.coverage.discovering {
+            return Ok(inventory);
+        }
+    }
+}
+
+/// A replacement at a known project location needs explicit approval.
+/// This record can only restrict automatic discovery. It grants no access.
+fn project_store_matches(
+    db: &rusqlite::Connection,
+    owner: &PolicyOwner,
+    root: &RootScope,
+) -> anyhow::Result<bool> {
+    let location = serde_json::to_vec(&(owner, root.source_kind, &root.path))?;
+    let key = URL_SAFE_NO_PAD.encode(Sha256::digest(location));
+    db.prepare_cached(
+        "INSERT INTO cloud_project_store(location, scope) VALUES (?1, ?2)
+        ON CONFLICT(location) DO UPDATE SET scope = excluded.scope
+        WHERE scope <> excluded.scope AND EXISTS (
+            SELECT 1 FROM cloud_policy_approval WHERE owner = ?3 AND scope = ?2
+        )",
+    )?
+    .execute(rusqlite::params![
+        key,
+        root.source_scope_id,
+        serde_json::to_string(owner)?
+    ])?;
+    Ok(db
+        .prepare_cached("SELECT scope = ?2 FROM cloud_project_store WHERE location = ?1")?
+        .query_row(rusqlite::params![key, root.source_scope_id], |row| {
+            row.get(0)
+        })?)
 }
 
 /// Rotate one page at a time across approved stores. Tree scans hold directory
@@ -197,17 +269,34 @@ pub(super) async fn scan_roots(
     queue: &Queue,
     account: &Access,
     saved: &SavedEditor,
-    policy: &PolicySnapshot,
+    policy: &mut PolicySnapshot,
     inventory: &Inventory,
     complete: &mut BTreeSet<String>,
 ) -> Result<Coverage, String> {
-    let scopes = inventory.pending_scopes(
-        policy
-            .approvals
-            .iter()
-            .map(|approval| approval.source_scope.as_str()),
-        complete,
-    );
+    // Legacy aliases need the oldest grant across all scopes to break ties.
+    let aliases = saved.folders.values().enumerate().any(|(i, folder)| {
+        saved
+            .folders
+            .values()
+            .take(i)
+            .any(|other| route_paths_equal(&folder.path, &other.path))
+    });
+    let owner = account.owner.clone();
+    let revision = policy.revision;
+    let (approved, grants) = queue
+        .read(move |tx| {
+            anyhow::ensure!(PolicyStore::revision(tx, &owner)? == revision);
+            let grants = if aliases {
+                PolicyStore::load(tx, &owner)?.approvals
+            } else {
+                Vec::new()
+            };
+            Ok::<_, anyhow::Error>((PolicyStore::approved_scopes(tx, &owner)?, grants))
+        })
+        .await
+        .map_err(|_| "Could not check approved session stores.")?;
+    policy.approvals = grants;
+    let scopes = inventory.pending_scopes(approved.iter().map(String::as_str), complete);
     let mut coverage = inventory.coverage.clone();
     let mut pending_trees = VecDeque::new();
     let mut ready = VecDeque::new();
@@ -236,12 +325,25 @@ pub(super) async fn scan_roots(
         if !current_account(app, account.generation) {
             return Err("The Cloud account changed.".into());
         }
+        let owner = account.owner.clone();
+        let scope = root.source_scope_id.clone();
         match queue
-            .source_scan_is_current(&account.owner, policy.revision)
+            .read(move |tx| {
+                if Queue::paused_in(tx, &owner)? || PolicyStore::revision(tx, &owner)? != revision {
+                    return Ok(None);
+                }
+                let grants = if aliases {
+                    Vec::new()
+                } else {
+                    PolicyStore::grants_for_scope(tx, &owner, revision, &scope)?
+                };
+                Ok::<_, anyhow::Error>(Some(grants))
+            })
             .await
         {
-            Ok(true) => {}
-            Ok(false) => return Err("Cloud discovery was interrupted.".into()),
+            Ok(Some(grants)) if !aliases => policy.approvals = grants,
+            Ok(Some(_)) => {}
+            Ok(None) => return Err("Cloud discovery was interrupted.".into()),
             Err(_) => {
                 coverage.gaps.insert(CoverageGap::StorageUnavailable);
                 break;
