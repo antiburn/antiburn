@@ -172,6 +172,47 @@ describe("useSessionHygiene", () => {
     expect(ipcMocks.invoke).toHaveBeenCalledTimes(2)
   })
 
+  it("limits filter retries to failed reads and stops while hidden or paused", async () => {
+    vi.useFakeTimers()
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false)
+    const sessions = Array.from({ length: 33 }, (_, index) => ({
+      ...FIRST,
+      sessionId: `synthetic-${index}`,
+    }))
+    ipcMocks.invoke
+      .mockRejectedValueOnce(new Error("Transport unavailable"))
+      .mockResolvedValueOnce(sessions.slice(0, 32).map(() => payload("notAssessed")))
+      .mockRejectedValueOnce(new Error("Transport unavailable"))
+    const { result, rerender } = renderHook(
+      (active) => useSessionHygieneResource(sessions, active),
+      { initialProps: true },
+    )
+    await advanceClock(0)
+    result.current.setFilterReadFailures!([...result.current.snapshot.keys()])
+    await advanceClock(15_000)
+    expect(ipcMocks.invoke).toHaveBeenLastCalledWith("get_session_hygiene", {
+      sessions: sessions.slice(0, 32),
+    })
+    hidden.mockReturnValue(true)
+    document.dispatchEvent(new Event("visibilitychange"))
+    await advanceClock(60_000)
+    expect(ipcMocks.invoke).toHaveBeenCalledTimes(2)
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event("visibilitychange"))
+    await advanceClock(0)
+    expect(ipcMocks.invoke).toHaveBeenLastCalledWith("get_session_hygiene", {
+      sessions: sessions.slice(32),
+    })
+    result.current.setFilterReadFailures!([])
+    await advanceClock(60_000)
+    expect(ipcMocks.invoke).toHaveBeenCalledTimes(3)
+    result.current.setFilterReadFailures!([...result.current.snapshot.keys()])
+    await advanceClock(0)
+    rerender(false)
+    await advanceClock(60_000)
+    expect(ipcMocks.invoke).toHaveBeenCalledTimes(3)
+  })
+
   it("retries a failed transport read for unfinished work but stops on a backend failure", async () => {
     vi.useFakeTimers()
     ipcMocks.invoke

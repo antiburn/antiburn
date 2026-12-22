@@ -19,6 +19,11 @@ const FAILED_HYGIENE_READ: SessionHygienePayload = {
   evidenceState: "failed",
 }
 
+/** A missing reply can recover on retry. A backend failure is a result. */
+export function isSessionHygieneReadFailure(payload: SessionHygienePayload | undefined) {
+  return payload === FAILED_HYGIENE_READ
+}
+
 // Events carry normal updates. Limit recovery after a missed event to one small read per interval.
 const RECHECK_INTERVAL_MS = 15_000
 const RECHECK_BATCH_SIZE = 32
@@ -40,6 +45,8 @@ export interface SessionHygieneResource {
   getSnapshot: () => SessionHygieneSnapshot
   /** The virtual list reports visible rows separately from the full filter inventory. */
   setVisibleSessions?: (sessions: readonly LocalSessionIdentity[]) => void
+  /** Report missing replies that can change membership in the active result filter. */
+  setFilterReadFailures?: (keys: readonly string[]) => void
   /** Publish retained results, mark missing reads as failed, and report whether the read was complete. */
   resolve: (
     identities: readonly LocalSessionIdentity[],
@@ -109,6 +116,7 @@ function createSessionHygieneStore() {
   let notifyLatest: (() => void) | undefined
   let scheduleLatest: (() => void) | undefined
   let visibleKeys = new Set<string>()
+  let filterReadFailures = new Set<string>()
 
   function publish(
     batch: readonly LocalSessionIdentity[],
@@ -156,6 +164,10 @@ function createSessionHygieneStore() {
       // Check the final range so rerenders cannot keep resetting a pending timer.
       queueMicrotask(() => scheduleLatest?.())
     },
+    setFilterReadFailures(keys: readonly string[]) {
+      filterReadFailures = new Set(keys)
+      queueMicrotask(() => scheduleLatest?.())
+    },
     async resolve(
       identities: readonly LocalSessionIdentity[],
       signal: AbortSignal,
@@ -188,7 +200,7 @@ function createSessionHygieneStore() {
         const key = identityKey(session)
         const cached = snapshot.get(key)
         // A missed event can change which rows match the filter. Refresh once
-        // on resume, then limit periodic retries to the viewport.
+        // on resume, then retry visible rows and missing filter results.
         return unfinished.has(key) || !cached || cached === FAILED_HYGIENE_READ
       })
       for (const key of unfinished) if (!identities.has(key)) unfinished.delete(key)
@@ -206,13 +218,17 @@ function createSessionHygieneStore() {
       const { signal } = controller
       let refreshing = false
       let timer: ReturnType<typeof setTimeout> | undefined
-      function hasVisibleWork() {
+      function needsFilterRetry(key: string) {
+        return filterReadFailures.has(key) && isSessionHygieneReadFailure(snapshot.get(key))
+      }
+      function hasRecheckWork() {
         if (!visibleOnly) return awaitingResults.size > 0
         for (const key of visibleKeys) if (awaitingResults.has(key)) return true
+        for (const key of filterReadFailures) if (needsFilterRetry(key)) return true
         return false
       }
       function scheduleRecheck() {
-        if (signal.aborted || document.hidden || !hasVisibleWork()) {
+        if (signal.aborted || document.hidden || !hasRecheckWork()) {
           clearTimeout(timer)
           timer = undefined
         } else if (!refreshing && timer === undefined) {
@@ -226,7 +242,7 @@ function createSessionHygieneStore() {
         if (document.hidden || signal.aborted || refreshing) return
         const batch: LocalSessionIdentity[] = []
         for (const key of awaitingResults) {
-          if (visibleOnly && !visibleKeys.has(key)) continue
+          if (visibleOnly && !visibleKeys.has(key) && !needsFilterRetry(key)) continue
           const session = identities.get(key)
           if (session) batch.push(session)
           if (batch.length === RECHECK_BATCH_SIZE) break
@@ -346,6 +362,7 @@ export function useSessionHygieneResource(
     getSnapshot: store.getSnapshot,
     resolve: store.resolve,
     setVisibleSessions: store.setVisibleSessions,
+    setFilterReadFailures: store.setFilterReadFailures,
   }
 }
 
