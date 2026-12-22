@@ -302,7 +302,7 @@ export function cloudUploadMessage(
   requested: boolean,
   measuredBytesLeft: number | null,
 ): UploadMessage {
-  const { check, sessionsUploaded, sessionsLeft, uploading } = status
+  const { sessionsUploaded, sessionsLeft } = status
   const active = status.syncing || requested
   const complete =
     status.deviceAccess &&
@@ -311,7 +311,7 @@ export function cloudUploadMessage(
     !status.coveragePending &&
     status.coverageGaps.length === 0
   const uploaded =
-    sessionsUploaded > 0 || (sessionsLeft > 0 && (status.syncing || requested))
+    sessionsUploaded > 0 || (sessionsLeft > 0 && active)
       ? `${sessions(sessionsUploaded)} uploaded`
       : undefined
   const left =
@@ -328,10 +328,7 @@ export function cloudUploadMessage(
 
   if (!status.hasApprovals && !status.hasHeldRecovery)
     return message("choose a folder to sync", "choose a folder to sync")
-  if (status.paused) {
-    const phase = status.syncing ? "pausing sync…" : "sync paused"
-    return message(phase, phase, uploaded, left)
-  }
+  if (status.paused) return message("sync paused", "sync paused", uploaded, left)
   if (!status.deviceAccess)
     return message(
       "update device access to sync",
@@ -348,42 +345,28 @@ export function cloudUploadMessage(
     return message(retry, retry, uploaded, left)
   }
 
-  let activity
-  if (uploading > 0) activity = `${numbers.format(uploading)} uploading`
-  else if (status.preparing) activity = "preparing uploads"
-  else if (status.awaitingConfirmation > 0) activity = "awaiting confirmation"
-  else if (status.waitingForCloud) activity = "waiting for Antiburn"
-  else if (requested || check?.phase === "requested") activity = "starting sync…"
-  else if (status.retrying && sessionsLeft > 0) activity = "waiting to retry"
-
-  const notice =
-    coverageNotice(status.coverageGaps) ??
-    (!active && !activity && status.coveragePending ? "more sessions to check" : undefined)
+  const notice = coverageNotice(status.coverageGaps)
   const amount = measuredBytesLeft
     ? `${complete && status.bytesComplete ? "" : "at least "}${byteCount(measuredBytesLeft)} remaining`
     : undefined
-  if (left || activity || notice) {
-    return message(
-      notice ?? (uploading > 0 ? "uploading sessions" : (activity ?? "sessions left")),
-      uploaded,
-      left,
-      activity,
-      notice,
-      amount,
-    )
+  if (left || notice) return message(notice ?? "sessions left", uploaded, left, notice, amount)
+  const unreadable = status.coverageGaps.includes("SourceAccess")
+  if (!active && !status.coveragePending && !status.discovering && !unreadable) {
+    if (complete) return message("up to date", "up to date", uploaded)
+    if (status.coverageGaps.length > 0) {
+      const result = status.coverageGaps.includes("IncompleteEvidence")
+        ? "some sessions could not be checked"
+        : "check complete"
+      return message(result, result, uploaded)
+    }
   }
+  if (uploaded) return message("sessions uploaded", uploaded)
   const phase = active
     ? "syncing"
-    : complete
-      ? "up to date"
-      : status.coverageGaps.includes("SourceAccess")
-        ? "will check again"
-        : status.coverageGaps.includes("IncompleteEvidence")
-          ? "some sessions could not be checked"
-          : status.coverageGaps.length > 0 && !status.discovering
-            ? "check complete"
-            : status.lastCheckedAt !== null
-              ? "more sessions to check"
-              : "ready to check for sessions"
-  return message(phase, phase, uploaded)
+    : unreadable && !status.coveragePending
+      ? "will check again"
+      : status.coveragePending || status.lastCheckedAt !== null
+        ? "more sessions to check"
+        : "ready to check for sessions"
+  return message(phase, phase)
 }

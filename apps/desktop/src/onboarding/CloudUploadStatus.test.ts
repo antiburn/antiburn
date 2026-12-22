@@ -101,9 +101,7 @@ it("keeps checking after the source scan while routing is active", () => {
     discovering: true,
   }
   expect(cloudUploadMessage(status, false, null).text).toBe("Syncing")
-  expect(cloudUploadMessage({ ...status, paused: true }, false, null).text).toBe(
-    "Pausing sync…",
-  )
+  expect(cloudUploadMessage({ ...status, paused: true }, false, null).text).toBe("Sync paused")
   expect(cloudUploadMessage({ ...status, deviceAccess: false }, false, null).text).toBe(
     "Update device access to sync",
   )
@@ -181,13 +179,13 @@ it("states when a session count is only a lower bound", () => {
     "At least 1 session left",
   )
   expect(cloudUploadMessage(status, true, null).text).toBe(
-    "0 sessions uploaded · at least 1 left · starting sync…",
+    "0 sessions uploaded · at least 1 left",
   )
   expect(cloudUploadMessage({ ...status, paused: true }, false, null).text).toBe(
     "Sync paused · at least 1 session left",
   )
   expect(cloudUploadMessage({ ...status, paused: true, syncing: true }, false, null).text).toBe(
-    "Pausing sync… · 0 sessions uploaded · at least 1 left",
+    "Sync paused · 0 sessions uploaded · at least 1 left",
   )
 })
 
@@ -204,7 +202,7 @@ it("keeps the measured byte subtotal when discovery and transfer activity change
       false,
       5_099_999,
     ).text,
-  ).toBe("42 sessions uploaded · 4 left · 2 uploading · 5 MB remaining")
+  ).toBe("42 sessions uploaded · 4 left · 5 MB remaining")
   expect(
     cloudUploadMessage({ ...active, discovering: true, uploading: 0 }, false, 5_099_999).text,
   ).toBe("42 sessions uploaded · at least 4 left · at least 5 MB remaining")
@@ -220,26 +218,38 @@ it("keeps the measured byte subtotal when discovery and transfer activity change
       false,
       350,
     ).text,
-  ).toBe(
-    "42 sessions uploaded · at least 4 left · preparing uploads · at least 350 B remaining",
-  )
+  ).toBe("42 sessions uploaded · at least 4 left · at least 350 B remaining")
   expect(
     cloudUploadMessage({ ...active, uploading: 0, waitingForCloud: true }, false, null).text,
-  ).toBe("42 sessions uploaded · at least 4 left · waiting for Antiburn")
+  ).toBe("42 sessions uploaded · at least 4 left")
 })
 
-it("shows the current stage without counting workspace deliveries as sessions", () => {
-  const status = { ...initial, sessionsLeft: 1, awaitingConfirmation: 2, retrying: true }
+it.each([
+  { awaitingConfirmation: 2 },
+  { retrying: true },
+  { waitingForCloud: true },
+  { preparing: true },
+  { uploading: 1 },
+  { coveragePending: true },
+])("keeps counts and announcements stable during %j", (activity) => {
+  const status = { ...initial, sessionsUploaded: 42, sessionsLeft: 1, ...activity }
   expect(cloudUploadMessage(status, false, null)).toEqual({
-    text: "At least 1 session left · awaiting confirmation",
-    announcement: "Awaiting confirmation",
+    text: "42 sessions uploaded · at least 1 left",
+    announcement: "Sessions left",
   })
-  expect(cloudUploadMessage({ ...status, awaitingConfirmation: 0 }, false, null).text).toBe(
-    "At least 1 session left · waiting to retry",
-  )
-  expect(cloudUploadMessage({ ...status, paused: true }, false, null).text).toBe(
-    "Sync paused · at least 1 session left",
-  )
+})
+
+it("shows only confirmed uploads while discovery has no known work left", () => {
+  const status = { ...initial, sessionsUploaded: 42, coveragePending: true }
+  expect(cloudUploadMessage(status, false, null).text).toBe("42 sessions uploaded")
+  expect(cloudUploadMessage(status, true, null).text).toBe("42 sessions uploaded")
+  expect(
+    cloudUploadMessage(
+      { ...status, coveragePending: false, coverageGaps: ["SourceAccess"] },
+      false,
+      null,
+    ).text,
+  ).toBe("42 sessions uploaded")
 })
 
 it("keeps the uploaded and remaining counts through confirmation and completion", () => {

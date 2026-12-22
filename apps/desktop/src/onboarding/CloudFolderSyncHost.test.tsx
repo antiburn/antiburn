@@ -754,7 +754,7 @@ it("saves a Settings change only on confirmation and publishes one durable statu
   })
   expect(
     await screen.findByTitle(
-      "42 sessions uploaded · at least 3 left · 2 uploading · at least 4 MB remaining",
+      "42 sessions uploaded · at least 3 left · at least 4 MB remaining",
       {},
       { timeout: 3_000 },
     ),
@@ -762,11 +762,12 @@ it("saves a Settings change only on confirmation and publishes one durable statu
   publishStatus({
     uploading: 0,
     discovering: true,
+    measuredBytesLeft: 3_000_000,
     coverageGaps: ["IncompleteEvidence"],
   })
   expect(
     await screen.findByTitle(
-      "42 sessions uploaded · at least 3 left · at least 4 MB remaining",
+      "42 sessions uploaded · at least 3 left · at least 3 MB remaining",
     ),
   ).toBeVisible()
   publishStatus({
@@ -857,7 +858,7 @@ it("offers Sync now for a held upload even when another upload awaits confirmati
   )
   fireEvent.click(screen.getByRole("button", { name: "Sync now" }))
   await waitFor(() => expect(folderSync.syncNow).toHaveBeenCalledExactlyOnceWith(binding, 0))
-  await screen.findByTitle("At least 2 sessions left · awaiting confirmation")
+  await screen.findByTitle("At least 2 sessions left")
 })
 
 it("retries a held cancellation without enabling uploads or choosing a folder", async () => {
@@ -932,7 +933,7 @@ it("shows the result of Sync now while the queue continues in the background", a
   const sync = screen.getByRole("button", { name: "Sync now" })
   fireEvent.click(sync)
   expect(folderSync.syncNow).toHaveBeenCalledExactlyOnceWith(binding, 0)
-  expect(await screen.findByTitle("Starting sync…")).toBeVisible()
+  expect(await screen.findByTitle("Syncing")).toBeVisible()
   publishStatus({
     syncing: true,
     preparing: true,
@@ -947,9 +948,7 @@ it("shows the result of Sync now while the queue continues in the background", a
       result: { coverageGaps: ["SourceAccess"], coveragePending: false, sessionsLeft: 1 },
     },
   })
-  expect(
-    await screen.findByTitle("0 sessions uploaded · at least 1 left · preparing uploads"),
-  ).toBeVisible()
+  expect(await screen.findByTitle("0 sessions uploaded · at least 1 left")).toBeVisible()
   expect(
     screen.getByText(
       "At least 1 session left after the check. Some session sources could not be read.",
@@ -990,9 +989,7 @@ it("uses a fresh status when Sync now races automatic work and returns no reques
   expect(sync).toHaveAttribute("aria-disabled", "true")
   expect(screen.queryByText(/after the check|could not start/i)).not.toBeInTheDocument()
   publishStatus({ waitingForCloud: true })
-  expect(
-    await screen.findByTitle("At least 3 sessions left · waiting for Antiburn"),
-  ).toBeVisible()
+  expect(await screen.findByTitle("At least 3 sessions left")).toBeVisible()
   expect(screen.getByRole("button", { name: "Sync now" })).toBe(sync)
   expect(sync).not.toHaveAttribute("aria-disabled")
 })
@@ -1063,15 +1060,13 @@ it("pauses during a requested check and keeps upload progress when workspace ref
   publishStatus({ syncing: true, uploading: 1 })
   fireEvent.click(screen.getByRole("button", { name: "Refresh workspaces" }))
   expect(await screen.findByRole("alert")).toHaveTextContent("Could not refresh workspaces.")
-  expect(
-    await screen.findByTitle("0 sessions uploaded · at least 1 left · 1 uploading"),
-  ).toBeVisible()
+  expect(await screen.findByTitle("0 sessions uploaded · at least 1 left")).toBeVisible()
   fireEvent.click(pause)
   expect(folderSync.setPaused).toHaveBeenCalledExactlyOnceWith(binding, 0, true)
   expect(folderSync.syncNow).toHaveBeenCalledOnce()
   await act(async () => acknowledge(2))
   expect(
-    await screen.findByTitle("Pausing sync… · 0 sessions uploaded · at least 1 left"),
+    await screen.findByTitle("Sync paused · 0 sessions uploaded · at least 1 left"),
   ).toBeVisible()
   expect(screen.getByRole("button", { name: "Syncing.." })).toBe(sync)
   publishStatus({ syncing: false, uploading: 0 })
