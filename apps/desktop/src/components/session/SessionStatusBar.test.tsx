@@ -205,12 +205,14 @@ describe("SessionStatusBar", () => {
     render(<SessionStatusBar checks={checks} evidenceState="ready" />)
     const verdict = screen.getByLabelText(/Limited session data. 2 not assessed/)
     expect(verdict).toHaveTextContent("Limited session data")
-    expect(verdict).toHaveAccessibleName(/Overpowered subagents not assessed: couldn't read/)
+    expect(verdict).toHaveAccessibleName(
+      /Overpowered subagents not assessed: the session lacks/,
+    )
     expect(verdict).toHaveAccessibleName(
       /Model overthinking not assessed: this session did not record/,
     )
     fireEvent.focus(verdict)
-    expect(await screen.findByText(/couldn't read the whole session log/)).toBeVisible()
+    expect(await screen.findByText(/the session lacks some evidence/)).toBeVisible()
     expect(screen.getByText(/this session did not record the setting/)).toBeVisible()
   })
 
@@ -286,7 +288,7 @@ describe("SessionStatusBar", () => {
     )
     expect(await screen.findByText("Session overdepth detected")).toBeTruthy()
     expect(screen.getByText("Overpowered subagents")).toBeInTheDocument()
-    expect(screen.getByText(/couldn't read the whole session log/)).toBeInTheDocument()
+    expect(screen.getByText(/the session lacks some evidence/)).toBeInTheDocument()
     expect(screen.queryByText("Overpowered subagents not assessed")).toBeNull()
     expect(screen.getByText("Failed · 1")).toHaveClass("text-label-tertiary")
     expect(screen.getByText("Failed · 1")).not.toHaveClass("text-burn-check-failure-text")

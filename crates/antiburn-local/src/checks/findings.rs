@@ -32,14 +32,9 @@ pub(crate) struct DetectorFold {
     pub examples: Vec<SessionExample>,
     pub contract_incomplete: u64,
     pub signal_missing: u64,
-    pub partial_sessions: u64,
 }
 impl DetectorFold {
     pub(crate) fn observe(&mut self, observation: Observation, evidence: &SessionEvidence) {
-        self.partial_sessions += u64::from(matches!(
-            evidence.coverage,
-            crate::analysis::EvidenceCoverage::Partial(_)
-        ));
         match observation {
             Observation::Finding => {
                 self.finding_sessions += 1;
@@ -127,7 +122,7 @@ pub(crate) fn status(
     if fold.signal_missing > 0 {
         return DetectorStatus::NotAssessed(NotAssessedReason::SignalMissing);
     }
-    if counts.clean == counts.eligible && fold.partial_sessions == 0 {
+    if counts.clean == counts.eligible {
         return DetectorStatus::Clean;
     }
     DetectorStatus::NotAssessed(NotAssessedReason::IncompleteEvidence)
@@ -152,7 +147,6 @@ mod tests {
     fn findings_win_over_incomplete_coverage() {
         let fold = DetectorFold {
             finding_sessions: 1,
-            partial_sessions: 1,
             ..DetectorFold::default()
         };
         assert!(matches!(

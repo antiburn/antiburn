@@ -187,11 +187,7 @@ fn empty_snapshot(session: &str) -> StreamSnapshot {
     sink.observe_source_outcome(VisitOutcome::AcceptedFull);
     sink.finish(SessionSummary::default());
     sink.snapshot(crate::analysis::AdapterResume {
-        point: crate::analysis::ResumePoint {
-            offset: 0,
-            tail_hash: head_hash_of(&[]),
-            tail_len: 0,
-        },
+        point: crate::analysis::ResumePoint::default(),
         adapter: CodexSessionReader.empty_resume_state().unwrap(),
     })
     .unwrap()

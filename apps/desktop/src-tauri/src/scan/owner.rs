@@ -1710,7 +1710,7 @@ fn spawn_live_hints(
     });
 }
 
-fn project_access_snapshot(
+pub(crate) fn project_access_snapshot(
     store: &Store,
     policy: &RepositoryPolicySnapshot,
 ) -> ProjectAccessSnapshot {

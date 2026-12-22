@@ -232,14 +232,13 @@ impl PiSessionReader {
     }
 
     /// Streams a file from a verified [`StreamSnapshot`], restoring
-    /// [`PiStreamState`] from `resume.adapter` and reading only the bytes
+    /// [`PiStreamState`] from `resume.adapter` and parsing only the bytes
     /// past `resume.resume.offset`. Mirrors
     /// [`crate::analysis::vendors::claude::ClaudeSessionReader::visit_claimed_resumed`]
     /// exactly; see its doc comment for the full read/recheck/snapshot shape.
     ///
     /// The snapshot retains branch policies so a resumed pass can follow earlier parent links.
-    /// This method's `resume` is `None` only when `outcome` is
-    /// [`VisitOutcome::SourceChanged`].
+    /// A changed file or an unfinished line prevents resume.
     pub fn visit_claimed_resumed(
         &self,
         input: &SessionInput,
@@ -271,8 +270,12 @@ impl PiSessionReader {
             let RawSource::File(path) = &input.source else {
                 anyhow::bail!("a claimed {label} source must be a file");
             };
-            let mut pinned = match PinnedSource::open_resumed(path, claim.clone(), &resume.resume)?
-            {
+            let mut pinned = match PinnedSource::open_resumed_with_cancel(
+                path,
+                claim.clone(),
+                &resume.resume,
+                cancel,
+            )? {
                 Ok(pinned) => pinned,
                 Err(reason) => {
                     return Ok(ResumedVisit {
@@ -302,6 +305,13 @@ impl PiSessionReader {
                 });
             }
             state.emit_native_tool_results(sink);
+            if !pinned.at_record_boundary() {
+                sink.finish(state.finish());
+                return Ok(ResumedVisit {
+                    outcome,
+                    resume: None,
+                });
+            }
             let adapter = postcard::to_allocvec(&state)
                 .with_context(|| format!("encoding {label} adapter snapshot"))?;
             let new_resume = pinned.resume_point()?;
@@ -463,6 +473,7 @@ struct PiPolicy {
     model: Option<String>,
     provider: Option<String>,
     thinking_mode: Option<String>,
+    call_batch: Option<String>,
 }
 
 const MAX_SUBAGENT_CALLS: usize = 1024;
@@ -743,10 +754,12 @@ impl PiStreamState {
         if !self.threads.capped()
             && let Some(id) = id
         {
+            let call_batch = self.call_batch(&value);
             self.policy_by_id.entry(id).or_insert_with(|| PiPolicy {
                 model: self.current_model.clone(),
                 provider: self.current_provider.clone(),
                 thinking_mode: self.current_thinking_mode.clone(),
+                call_batch,
             });
         }
         Ok(())
@@ -990,6 +1003,14 @@ impl PiStreamState {
             });
         event.speed = None;
         event.thread_id = thread_id;
+        if role == "toolResult"
+            && matches!(
+                value["message"]["toolName"].as_str(),
+                Some("subagent" | "subagent_wait" | "subagent_resume")
+            )
+        {
+            event.usage = Default::default();
+        }
 
         if role == "assistant" {
             self.observe_assistant_metadata(value, false);
@@ -1097,7 +1118,7 @@ impl PiStreamState {
         if role == "toolResult"
             && value.pointer("/message/toolName").and_then(Value::as_str) == Some("subagent")
         {
-            self.observe_subagent_result(&value["message"], sink);
+            self.observe_subagent_result(value, sink);
         }
         for discriminator in &unknown_blocks {
             sink.record(NormalizedRecord::Observation(Box::new(
@@ -1338,6 +1359,24 @@ impl PiStreamState {
         }
     }
 
+    /// Follow only accounting rows and sibling results on this entry's ancestry.
+    fn call_batch(&self, value: &Value) -> Option<String> {
+        if value["type"] == "message" && value["message"]["role"] == "assistant" {
+            // Each result in the chain retains a copy of this ID.
+            return pi_subagent_id(value, "id")
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+        }
+        if native::reviewed_usage(value)
+            || (value["type"] == "message" && value["message"]["role"] == "toolResult")
+        {
+            let parent = value["parentId"].as_str()?;
+            return self.policy_by_id.get(parent)?.call_batch.clone();
+        }
+        None
+    }
+
     fn observe_native_tool_result(&mut self, value: &Value, record_index: u64) {
         if !self.native_tool_results_enabled {
             return;
@@ -1365,7 +1404,9 @@ impl PiStreamState {
         let is_error = message.get("isError").and_then(Value::as_bool);
         let pending = PiPendingToolResult {
             record_id: thread_identity_field(value, "id"),
-            parent_id: value["parentId"].as_str().map(str::to_owned),
+            parent_id: self
+                .call_batch(value)
+                .or_else(|| thread_identity_field(value, "parentId")),
             call_id: message
                 .get("toolCallId")
                 .and_then(Value::as_str)
@@ -1533,7 +1574,14 @@ impl PiStreamState {
                 self.subagent_incomplete = true;
                 continue;
             };
-            if self.subagent_calls.contains_key(id) {
+            let batch = value["id"].as_str();
+            if batch.is_some_and(|id| id.len() > crate::analysis::EVIDENCE_STRING_CAP) {
+                self.subagent_incomplete = true;
+                continue;
+            }
+            let key = subagent_call_key(batch, id);
+            if self.subagent_calls.contains_key(&key) {
+                self.subagent_incomplete = true;
                 continue;
             }
             if self.subagent_calls.len() == MAX_SUBAGENT_CALLS {
@@ -1541,7 +1589,7 @@ impl PiStreamState {
                 continue;
             }
             self.subagent_calls.insert(
-                id.to_owned(),
+                key.clone(),
                 PiSubagentCall {
                     ordinal: self.subagent_calls.len(),
                     parent_model: event.model.as_deref().and_then(bounded_provider_hint_value),
@@ -1553,7 +1601,7 @@ impl PiStreamState {
                 EvidenceObservation::SubagentSpawn {
                     ts_ms: event.ts_ms,
                     parent_model: event.model.as_deref().and_then(bounded_provider_hint_value),
-                    parent_call_id: Some(format!("{id}:0")),
+                    parent_call_id: Some(format!("{key}:0")),
                     child_model: None,
                     provenance: crate::analysis::interface::RelationProvenance::TaskToolUse,
                     config_binding: None,
@@ -1562,9 +1610,12 @@ impl PiStreamState {
         }
     }
 
-    fn observe_subagent_result(&mut self, message: &Value, sink: &mut dyn RecordSink) {
+    fn observe_subagent_result(&mut self, value: &Value, sink: &mut dyn RecordSink) {
+        let message = &value["message"];
+        let batch = self.call_batch(value);
         let Some((id, call)) = pi_subagent_id(message, "toolCallId")
-            .and_then(|id| self.subagent_calls.get_mut(id).map(|call| (id, call)))
+            .map(|id| subagent_call_key(batch.as_deref(), id))
+            .and_then(|id| self.subagent_calls.get_mut(&id).map(|call| (id, call)))
         else {
             self.subagent_incomplete = true;
             return;
@@ -1573,6 +1624,16 @@ impl PiStreamState {
             return;
         }
         let details = &message["details"];
+        if details["runId"].is_string()
+            || details["asyncId"].is_string()
+            || details["results"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row.get("sessionFile").is_some()))
+        {
+            // Resolve saved sessions during discovery, never from the reported path.
+            call.resolved = true;
+            return;
+        }
         if !matches!(
             details["mode"].as_str(),
             Some("single" | "parallel" | "chain")
@@ -1885,6 +1946,14 @@ impl PiStreamState {
             return;
         }
 
+        if value["kind"] == "subagent" {
+            // A wait can replay a cumulative amount after a restart. Only the
+            // worker transcript can prove which requests belong to this run.
+            if !native::reviewed_usage(value) {
+                unrecognized("usage", sink);
+            }
+            return;
+        }
         let mut event = NormalizedEvent::new(Role::System);
         event.ts_ms = Some(timestamp);
         event.thread_id = thread_id;
@@ -1935,7 +2004,7 @@ impl PiStreamState {
         if self.branched_tree {
             coverage_gaps.push(PartialReason::AttributionIncomplete);
         }
-        if self.subagent_incomplete || self.subagent_calls.values().any(|call| !call.resolved) {
+        if self.subagent_incomplete {
             coverage_gaps.push(PartialReason::AttributionIncomplete);
         }
         if self.legacy_migration_incomplete {
@@ -1995,6 +2064,13 @@ fn pi_header_version(value: &Value) -> Option<u8> {
         Some(Value::String(version)) => version.parse().ok(),
         Some(_) => None,
     }
+}
+
+fn subagent_call_key(batch: Option<&str>, id: &str) -> String {
+    batch.map_or_else(
+        || id.to_owned(),
+        |batch| format!("{}:{batch}:{id}", batch.len()),
+    )
 }
 
 fn pi_subagent_id<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -2389,11 +2465,7 @@ mod tests {
     /// start: [`PinnedSource::open_resumed`]'s offset-zero case.
     fn fresh_snapshot() -> StreamSnapshot {
         snapshot_from(AdapterResume {
-            point: ResumePoint {
-                offset: 0,
-                tail_hash: head_hash_of(&[]),
-                tail_len: 0,
-            },
+            point: ResumePoint::default(),
             adapter: PiSessionReader::empty_adapter_snapshot(),
         })
     }
@@ -2444,6 +2516,30 @@ mod tests {
                      "usage":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0}}]
             })).collect::<Vec<_>>()}
         }})
+    }
+
+    #[test]
+    fn oversized_assistant_ids_do_not_propagate_to_pi_call_batches() {
+        let mut state = PiStreamState {
+            scope_enabled: true,
+            ..PiStreamState::default()
+        };
+        let mut sink = SubagentSink::default();
+        let oversized = "a".repeat(crate::analysis::EVIDENCE_STRING_CAP + 1);
+        let mut call = subagent_call();
+        call["id"] = json!(oversized);
+        state.observe(call, false, &mut sink);
+        for (id, parent) in [("first", oversized.as_str()), ("second", "first")] {
+            state.observe(
+                json!({"type":"message","id":id,"parentId":parent,"timestamp":2,
+                    "message":{"role":"toolResult","toolName":"read","toolCallId":id,"content":[]}}),
+                false,
+                &mut sink,
+            );
+            assert!(state.policy_by_id[id].call_batch.is_none());
+        }
+        assert!(state.subagent_calls.is_empty());
+        assert!(state.subagent_incomplete);
     }
 
     #[test]
@@ -2584,12 +2680,7 @@ mod tests {
         }
         let mut state = PiStreamState::default();
         state.observe(subagent_call(), false, &mut SubagentSink::default());
-        assert!(
-            state
-                .finish()
-                .coverage_gaps
-                .contains(&PartialReason::AttributionIncomplete)
-        );
+        assert!(state.finish().coverage_gaps.is_empty());
     }
 
     #[test]

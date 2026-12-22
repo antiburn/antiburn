@@ -91,6 +91,8 @@ pub struct PublishedContent {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnFacts {
     pub eligibility: EligibilityEvidence,
+    /// An output charge proves a request even if the rollout omits all input counts.
+    pub codex_request_depth_missing: bool,
     pub max_request_context_tokens: u64,
     pub top_depth_examples: Vec<DepthExample>,
     pub time_range: SessionTimeRange,
@@ -261,6 +263,7 @@ pub fn query_turn_facts(
 
     Ok(TurnFacts {
         eligibility: core.eligibility,
+        codex_request_depth_missing: core.codex_request_depth_missing,
         max_request_context_tokens: core.max_request_context_tokens,
         top_depth_examples,
         time_range: core.time_range,
@@ -336,6 +339,7 @@ fn note_collection_cap(diagnostics: &mut ParseDiagnostics, field: &'static str) 
 
 struct Core {
     eligibility: EligibilityEvidence,
+    codex_request_depth_missing: bool,
     max_request_context_tokens: u64,
     time_range: SessionTimeRange,
     cache_read_tokens: u64,
@@ -351,10 +355,12 @@ struct Core {
 /// this equals `Usage::context_tokens()`.
 const CORE_SQL: &str = "SELECT
     COUNT(*),
-    COALESCE(SUM(role = 'assistant'), 0),
+    COALESCE(SUM(role = 'assistant' AND (?2 != 'opencode' OR scope = 'main')), 0),
     COALESCE(SUM(role = 'tool'), 0),
-    COALESCE(SUM((input_tokens + cache_read_tokens + cache_write_tokens) > 0), 0),
-    COALESCE(MAX(input_tokens + cache_read_tokens + cache_write_tokens), 0),
+    COALESCE(SUM((input_tokens + cache_read_tokens + cache_write_tokens) > 0)
+        FILTER (WHERE ?2 != 'opencode' OR (scope = 'main' AND role = 'assistant')), 0),
+    COALESCE(MAX(input_tokens + cache_read_tokens + cache_write_tokens)
+        FILTER (WHERE ?2 != 'opencode' OR (scope = 'main' AND role = 'assistant')), 0),
     COALESCE(MIN(ts_ms), 0),
     COALESCE(MAX(ts_ms), 0),
     COALESCE(SUM(ts_ms IS NOT NULL), 0),
@@ -364,7 +370,9 @@ const CORE_SQL: &str = "SELECT
     COALESCE(SUM(role = 'assistant' AND model IS NULL AND (input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) > 0), 0),
     COALESCE(SUM(scope = 'delegated'), 0),
     COALESCE(SUM(scope = 'delegated' AND role = 'assistant' AND model IS NULL AND (input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) > 0), 0),
-    COALESCE(SUM(uuid IS NULL), 0)
+    COALESCE(SUM(uuid IS NULL), 0),
+    COUNT(*) FILTER (WHERE ?2 = 'codex' AND role = 'assistant' AND output_tokens > 0
+        AND input_tokens + cache_read_tokens + cache_write_tokens = 0)
   FROM turn
  WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3 AND claim_fence IN (?4, ?5) AND (claim_fence = ?4 OR (claim_fence = ?5 AND source_key IN (SELECT value FROM json_each(?6))))";
 
@@ -401,6 +409,7 @@ fn query_core(
             let delegated_model_missing: i64 = row.get(13)?;
             let thread_identity_missing: i64 = row.get(14)?;
             Ok(Core {
+                codex_request_depth_missing: row.get::<_, i64>(15)? > 0,
                 eligibility: EligibilityEvidence {
                     turns: as_u64(turns),
                     assistant_turns: as_u64(assistant_turns),
@@ -546,6 +555,7 @@ const TOP_DEPTH_EXAMPLES_SQL: &str = "SELECT ts_ms,
         (input_tokens + cache_read_tokens + cache_write_tokens) AS depth, model
    FROM turn
   WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3 AND claim_fence IN (?4, ?5) AND (claim_fence = ?4 OR (claim_fence = ?5 AND source_key IN (SELECT value FROM json_each(?6))))
+    AND (?2 != 'opencode' OR (scope = 'main' AND role = 'assistant'))
     AND ts_ms IS NOT NULL
     AND (input_tokens + cache_read_tokens + cache_write_tokens) > 0
   ORDER BY depth DESC, ts_ms ASC, thread_id, turn_index, rowid

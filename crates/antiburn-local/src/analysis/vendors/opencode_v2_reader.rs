@@ -10,8 +10,8 @@ mod tools;
 pub(crate) use tools::tool_category as opencode_v2_tool_category;
 
 use super::opencode_v2_snapshot::{
-    MAX_SNAPSHOT_ROWS, MAX_SNAPSHOT_TOTAL_BYTES, SnapshotMessage, SnapshotSession,
-    session_cluster_ids, visit_snapshot_connection,
+    MAX_SNAPSHOT_ROWS, MAX_SNAPSHOT_TOTAL_BYTES, SnapshotMessage, SnapshotSchema, SnapshotSession,
+    session_cluster_ids,
 };
 use crate::analysis::jev::JevInputField;
 use crate::analysis::jev_evidence::{
@@ -122,6 +122,7 @@ fn visit_database(
     let mut state = ReaderState::default();
     let mut rows_remaining = MAX_SNAPSHOT_ROWS;
     let mut bytes_remaining = MAX_SNAPSHOT_TOTAL_BYTES;
+    let schema = SnapshotSchema::read(&connection)?;
     for id in session_cluster_ids(&connection, &input.session_id)? {
         if cancel() {
             anyhow::bail!("OpenCode V2 snapshot read was cancelled");
@@ -153,18 +154,19 @@ fn visit_database(
             sink.source_member(&id, label.unwrap_or(&id));
         }
         sink.begin_source(&id);
-        let snapshot = visit_snapshot_connection(
-            &connection,
-            &id,
-            cancel,
-            &mut |message| {
-                source_state.observe(message, sink);
-                Ok(())
-            },
-            rows_remaining,
-            bytes_remaining,
-        )
-        .context("reading OpenCode V2 session snapshot")?;
+        let snapshot = schema
+            .visit(
+                &connection,
+                &id,
+                cancel,
+                &mut |message| {
+                    source_state.observe(message, sink);
+                    Ok(())
+                },
+                rows_remaining,
+                bytes_remaining,
+            )
+            .context("reading OpenCode V2 session snapshot")?;
         rows_remaining = rows_remaining.saturating_sub(snapshot.rows_seen);
         bytes_remaining = bytes_remaining.saturating_sub(snapshot.bytes_visited);
         if snapshot.is_partial() {
@@ -282,6 +284,7 @@ fn visit_transfer(
         }
         state.observe(
             SnapshotMessage {
+                split_ordinals: Vec::new(),
                 session_id: input.session_id.clone(),
                 seq: index as i64,
                 value: message,
@@ -441,7 +444,10 @@ impl ReaderState {
                 Some(crate::analysis::interface::UserTextOrigin::AcceptedUserSlot);
         }
         match value.get("files") {
-            Some(Value::Array(files)) if !files.is_empty() => {
+            Some(Value::Array(files)) if files.len() > MAX_USER_MESSAGE_PARTS => {
+                self.partial(PartialReason::CapacityExceeded, sink);
+            }
+            Some(Value::Array(files)) if !files.iter().all(known_attachment) => {
                 self.partial(PartialReason::UnrecognizedRecordType, sink);
             }
             Some(Value::Array(_)) | None => {}
@@ -537,8 +543,24 @@ impl ReaderState {
         for (index, content) in contents.iter().take(MAX_USER_MESSAGE_PARTS).enumerate() {
             match content.get("type").and_then(Value::as_str) {
                 Some("text") => {
-                    if !capture_assistant_text(content, &mut captured) {
+                    let Some(text) = content["text"].as_str() else {
                         self.partial(PartialReason::MalformedRecord, sink);
+                        continue;
+                    };
+                    let first = captured.parts.len();
+                    captured.push(ContentKind::AssistantText, text, None, None);
+                    if let Some(ordinal) = message.split_ordinals.get(index)
+                        && let Some(part) = captured.parts.get_mut(first)
+                        && !part.truncated
+                    {
+                        part.metadata.bindings.push(JevNativeFieldRange {
+                            native_record_id: Some(format!("{message_id}:{ordinal}")),
+                            field: JevInputField::AssistantMessage,
+                            container: JevNativeFieldContainer::Part,
+                            pointer: "/text".into(),
+                            start: 0,
+                            end: text.len(),
+                        });
                     }
                 }
                 Some("reasoning") => {
@@ -653,6 +675,9 @@ impl ReaderState {
                 Some(cost) => self.accounting.aggregate_calculated_cost = Some(cost),
                 None => self.partial(PartialReason::MalformedRecord, sink),
             }
+        }
+        if self.accounting.has_unallocated_request_usage() {
+            return;
         }
         if matches!(
             self.accounting.token_reconciliation(),
@@ -779,7 +804,7 @@ impl ReaderState {
             self.partial(PartialReason::Oversized, sink);
         }
         if captured.incomplete {
-            self.partial(PartialReason::IncompleteTail, sink);
+            self.partial(PartialReason::AttributionIncomplete, sink);
         }
         self.record_event(event, sink);
         if !captured.parts.is_empty() {
@@ -968,12 +993,66 @@ impl CapturedContent {
     }
 }
 
-fn capture_assistant_text(value: &Value, output: &mut CapturedContent) -> bool {
-    let Some(text) = value.get("text").and_then(Value::as_str) else {
-        return false;
+/// Check OpenCode 2.6.6 Prompt attachment metadata without resolving the source.
+fn known_attachment(file: &Value) -> bool {
+    let source = &file["source"];
+    let known_source = match source["type"].as_str() {
+        Some("inline") => source.get("uri").is_none(),
+        Some("uri") => source["uri"].is_string(),
+        _ => false,
     };
-    output.push(ContentKind::AssistantText, text, None, None);
-    true
+    let known_payload = match (file.get("data"), file.get("uri")) {
+        (Some(Value::String(data)), None) => {
+            let unpadded = data.trim_end_matches('=');
+            data.len().is_multiple_of(4)
+                && data.len() - unpadded.len() <= 2
+                && unpadded
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+        }
+        (None, Some(Value::String(uri))) => {
+            uri.strip_prefix("media:").is_some_and(|digest| {
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }) && ["bytes", "width", "height"]
+                .iter()
+                .all(|key| file.get(*key).is_none_or(Value::is_u64))
+        }
+        _ => false,
+    };
+    known_source
+        && known_payload
+        && file.as_object().is_some_and(|fields| {
+            fields.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "mime"
+                        | "source"
+                        | "name"
+                        | "description"
+                        | "mention"
+                        | "data"
+                        | "uri"
+                        | "bytes"
+                        | "width"
+                        | "height"
+                )
+            })
+        })
+        && source.as_object().is_some_and(|fields| {
+            fields
+                .keys()
+                .all(|key| matches!(key.as_str(), "type" | "uri"))
+        })
+        && file["mime"].is_string()
+        && ["name", "description"]
+            .iter()
+            .all(|key| file.get(*key).is_none_or(Value::is_string))
+        && file
+            .get("mention")
+            .is_none_or(|m| m["start"].is_number() && m["end"].is_number() && m["text"].is_string())
 }
 
 #[cfg(test)]
@@ -1000,6 +1079,7 @@ mod user_origin_tests {
         for transfer in [false, true] {
             let mut sink = ContentSink::default();
             ReaderState::default().observe_user(SnapshotMessage {
+                split_ordinals: Vec::new(),
                 session_id: "session".into(),
                 seq: 1,
                 value: json!({"type": "user", "time": {"created": 1},

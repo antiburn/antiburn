@@ -63,7 +63,13 @@ fn saved_results(store: &Store) -> (String, String, String, String) {
 }
 
 #[test]
-fn parser_67_reconciliation_keeps_parser_66_results_unknown_delivery_and_usage() {
+fn parser_70_reconciliation_keeps_prior_results_unknown_delivery_and_usage() {
+    for parser_revision in [66, 67, 68, 69] {
+        check_reconciliation_after_restart(parser_revision);
+    }
+}
+
+fn check_reconciliation_after_restart(parser_revision: i64) {
     let directory = tempfile::tempdir().unwrap();
     let (store, adapter, active) =
         fixture_with_store(Arc::new(Store::open(directory.path()).unwrap()));
@@ -123,11 +129,12 @@ fn parser_67_reconciliation_keeps_parser_66_results_unknown_delivery_and_usage()
         .execute(
             "INSERT INTO session_evidence (environment_key, agent, session_id, status,
              analyzed_generation, parser_revision, analyzer_revision, evidence_schema_revision)
-         SELECT environment_key, agent, session_id, 'ready', source_generation, 66, ?1, ?2
+         SELECT environment_key, agent, session_id, 'ready', source_generation, ?3, ?1, ?2
            FROM session",
             params![
                 antiburn_local::analysis::ANALYZER_REVISION,
-                antiburn_local::analysis::EVIDENCE_SCHEMA_REVISION
+                antiburn_local::analysis::EVIDENCE_SCHEMA_REVISION,
+                parser_revision
             ],
         )
         .unwrap();
@@ -151,7 +158,7 @@ fn parser_67_reconciliation_keeps_parser_66_results_unknown_delivery_and_usage()
     };
     let before_attempts = attempts(&store);
     let revisions = crate::analysis::projection_revisions();
-    assert_eq!(revisions.parser_revision, 68);
+    assert_eq!(revisions.parser_revision, 70);
     assert_eq!(
         store
             .reconcile_evidence_revisions(&["fixture"], revisions)
@@ -169,7 +176,7 @@ fn parser_67_reconciliation_keeps_parser_66_results_unknown_delivery_and_usage()
     let adapter = Arc::new(
         StoreCheckStore::new(
             store.clone(),
-            "parser-67-restart".into(),
+            "parser-70-restart".into(),
             active.id.scope.clone(),
         )
         .unwrap(),

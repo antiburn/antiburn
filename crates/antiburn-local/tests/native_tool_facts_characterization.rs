@@ -16,6 +16,7 @@ use tempfile::TempDir;
 mod jsonl_fixture;
 
 const CLAUDE: &str = include_str!("fixtures/native_tool_facts/claude.jsonl");
+const CLAUDE_309: &str = include_str!("fixtures/native_tool_facts/claude_309.jsonl");
 const CODEX: &str = include_str!("fixtures/native_tool_facts/codex.jsonl");
 const CODEX_COMPLETED: &str = include_str!("fixtures/native_tool_facts/codex_completed.jsonl");
 const CODEX_MODE_COMPLETED: &str =
@@ -515,6 +516,15 @@ fn native_request_facts_use_exact_calls_not_result_or_selected_models() {
             CheckToolCategory::Read,
         ),
         (
+            "claude",
+            SourceFormat::ClaudeJsonl,
+            CLAUDE_309,
+            None,
+            "claude-opus-test",
+            Some(true),
+            CheckToolCategory::Read,
+        ),
+        (
             "codex",
             SourceFormat::CodexRolloutJsonl,
             CODEX,
@@ -560,6 +570,7 @@ fn native_request_facts_use_exact_calls_not_result_or_selected_models() {
 fn native_file_facts_survive_every_call_result_cursor_boundary() {
     for (agent, format, source) in [
         ("claude", SourceFormat::ClaudeJsonl, CLAUDE),
+        ("claude", SourceFormat::ClaudeJsonl, CLAUDE_309),
         ("codex", SourceFormat::CodexRolloutJsonl, CODEX),
         ("codex", SourceFormat::CodexRolloutJsonl, CODEX_COMPLETED),
         (
@@ -598,6 +609,21 @@ fn native_file_facts_survive_every_call_result_cursor_boundary() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn claude_tool_facts_require_a_characterized_cli_call() {
+    for (version, entrypoint) in [("2.1.310", "cli"), ("2.1.309", "sdk")] {
+        let source = change(CLAUDE_309, |record| {
+            if record["type"] == "assistant" {
+                record["version"] = json!(version);
+                record["entrypoint"] = json!(entrypoint);
+            }
+        });
+        let results = parse("claude", SourceFormat::ClaudeJsonl, &source);
+        assert_eq!(results.len(), 1);
+        assert!(results[0].facts.is_none());
     }
 }
 

@@ -255,6 +255,16 @@ type RecordAnalyzer<'a> = dyn Fn(
     + Sync
     + 'a;
 
+fn cursor_claim_outcome(
+    error: antiburn_local::discovery::agents::cursor::ClaimError,
+) -> PassOutcome {
+    use antiburn_local::discovery::agents::cursor::ClaimError;
+    match error {
+        ClaimError::Changed => PassOutcome::SourceChanged,
+        ClaimError::Missing => PassOutcome::SourceMissing,
+    }
+}
+
 /// `store` is a cheap handle (see [`Store`]'s doc comment): this clones it
 /// once per pass into a [`FencedTurnRowStore`] stamped with `claim_fence`,
 /// so turn rows this pass writes are attributable and cleaned up correctly
@@ -275,6 +285,11 @@ fn run_record_pass(
     )
     .filter(|_| record.wsl_distro.is_none())
     .map(|format| (format, record.activity_cursor.clone()));
+    let cursor_claim = (record.key.agent == AgentKind::Cursor.slug()
+        && record.key.environment_key == "native"
+        && record.wsl_distro.is_none()
+        && record.source_kind == "inline")
+        .then(|| (store.clone(), record.source_label.clone()));
     run_record_pass_with(
         record,
         signal,
@@ -288,39 +303,50 @@ fn run_record_pass(
                turn_row_store,
                fork_parent_session_id| {
             let opencode_database = opencode_database.clone();
+            let cursor_claim = cursor_claim.clone();
             Box::pin(async move {
-                if let Some((format, cursor)) = opencode_database {
-                    let Some(source) =
-                        analysis::locate_opencode_database(&session_id, format, &cursor).await
-                    else {
-                        return analysis::unavailable_evidence_pass(
-                            PassOutcome::SourceMissing,
-                            None,
-                            None,
-                        );
-                    };
-                    return analysis::analyze_located_for_evidence(
+                let source = if let Some((store, label)) = cursor_claim {
+                    analysis::locate_cursor_claim(
+                        store,
+                        label,
+                        session_id.clone(),
+                        fork_parent_session_id.clone(),
+                    )
+                    .await
+                    .map_err(cursor_claim_outcome)
+                } else if let Some((format, cursor)) = opencode_database {
+                    analysis::locate_opencode_database(&session_id, format, &cursor)
+                        .await
+                        .ok_or(PassOutcome::SourceMissing)
+                } else {
+                    return analysis::analyze_for_evidence(
                         agent,
                         &session_id,
+                        wsl_distro.as_deref(),
                         claimed,
                         signal,
                         turn_row_store,
                         fork_parent_session_id,
-                        analysis::LocatedTranscripts {
-                            source,
-                            children: Vec::new(),
-                        },
                     )
                     .await;
-                }
-                analysis::analyze_for_evidence(
+                };
+                let source = match source {
+                    Ok(source) => source,
+                    Err(outcome) => {
+                        return analysis::unavailable_evidence_pass(outcome, None, None);
+                    }
+                };
+                analysis::analyze_located_for_evidence(
                     agent,
                     &session_id,
-                    wsl_distro.as_deref(),
                     claimed,
                     signal,
                     turn_row_store,
                     fork_parent_session_id,
+                    analysis::LocatedTranscripts {
+                        source,
+                        children: Vec::new(),
+                    },
                 )
                 .await
             })

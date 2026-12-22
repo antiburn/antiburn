@@ -213,6 +213,7 @@ const CURRENT_MODELS: &[(&str, ModelFamily)] = &[
     ("gpt-5.6-sol", ModelFamily::OpenAi),
     ("gpt-5.6-luna", ModelFamily::OpenAi),
     ("gpt-6-astra", ModelFamily::OpenAi),
+    ("gpt-6.3-astra", ModelFamily::OpenAi),
     ("gemini-3.8-pro", ModelFamily::Google),
     ("gemini-3.8-flash", ModelFamily::Google),
 ];
@@ -284,6 +285,9 @@ impl ModelCatalog for ReviewedModelCatalog<'_> {
         };
 
         let canonical = canonical_model_key(&target.model);
+        if canonical == "gpt-6.3-astra" && target.model != canonical {
+            return unknown(CapabilityReason::UnknownModel);
+        }
         let Support::Supported(state) =
             reviewed_model_state(&self.report_catalogs.model_replacements, &canonical)
         else {
@@ -361,6 +365,13 @@ fn resolve_effort(raw: Option<&str>, policy: &FamilyPolicy) -> Support<Option<St
     }
 }
 
+/// Group accelerated response tiers for checks. Pricing keeps the exact tier.
+pub(crate) fn is_fast_service_tier(raw: &str) -> bool {
+    ["priority", "fast", "ultrafast"]
+        .iter()
+        .any(|tier| raw.trim().eq_ignore_ascii_case(tier))
+}
+
 fn resolve_service_tier(agent: &str, raw: Option<&str>) -> Support<Option<String>> {
     if !matches!(agent, "codex" | "claude" | "opencode") {
         return Support::Unsupported {
@@ -371,7 +382,7 @@ fn resolve_service_tier(agent: &str, raw: Option<&str>) -> Support<Option<String
         return Support::Supported(None);
     };
     match normalized_label(raw).as_str() {
-        "priority" | "fast" | "ultrafast" => Support::Supported(Some("fast".to_owned())),
+        tier if is_fast_service_tier(tier) => Support::Supported(Some("fast".to_owned())),
         "default" | "standard" => Support::Supported(Some("standard".to_owned())),
         _ => unknown(CapabilityReason::UnrecognizedServiceTier),
     }
@@ -579,6 +590,37 @@ mod tests {
         for agent in ["opencode", "pi", "antigravity"] {
             assert_eq!(fixed_route_target(agent, "claude-sonnet-5"), None);
         }
+    }
+
+    #[test]
+    fn opencode_astra_uses_the_direct_route_and_keeps_effort_unsupported() {
+        let catalog = ReviewedModelCatalog::default();
+        let mut target = model_control_target("opencode", Some("openai"), None, "gpt-6.3-astra");
+        target.raw_effort = Some("max".into());
+        for (raw, tier) in [
+            (Some("priority"), Some("fast")),
+            (Some("fast"), Some("fast")),
+            (Some("ultrafast"), Some("fast")),
+            (Some("default"), Some("standard")),
+            (Some("standard"), Some("standard")),
+            (None, None),
+        ] {
+            target.service_tier = raw.map(str::to_owned);
+            let model = definition(catalog.resolve(&target));
+            assert_eq!(model.state, ModelState::Current);
+            assert!(model.family_policy.premium.is_premium("gpt-6.3-astra"));
+            assert!(!model.family_policy.premium.is_premium("gpt-6.3-astra-beta"));
+            assert!(matches!(model.effort, Support::Unsupported { .. }));
+            assert_eq!(
+                model.service_tier,
+                Support::Supported(tier.map(str::to_owned))
+            );
+        }
+        target.service_tier = Some("unreviewed".into());
+        assert!(matches!(
+            definition(catalog.resolve(&target)).service_tier,
+            Support::Unknown { .. }
+        ));
     }
 
     #[test]

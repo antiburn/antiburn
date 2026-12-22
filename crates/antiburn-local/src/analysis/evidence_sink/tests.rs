@@ -776,13 +776,80 @@ fn subagents_children_overflows_to_partial() {
 }
 
 #[test]
-fn subagents_examples_overflows_to_partial() {
+fn subagent_examples_stop_at_the_display_limit() {
     let evidence = subagents_overflow();
     assert_capped_collection(&evidence, "subagents.examples");
     assert_eq!(
         assert_cap_partial(evidence.subagents).examples.len(),
         MAX_EVIDENCE_EXAMPLES
     );
+}
+
+#[test]
+fn pi_display_limit_preserves_worker_evidence_until_a_child_link_is_lost() {
+    let mut sink = SessionEvidenceAccumulator::new(EvidenceSource {
+        agent: "pi".into(),
+        session_id: "root".into(),
+        kind: SourceKind::Jsonl,
+        capabilities: SourceCapabilities::pi(),
+    });
+    for index in 0..=MAX_EVIDENCE_EXAMPLES {
+        sink.observe_subagent_spawn(
+            Some(1000),
+            Some("parent"),
+            Some(&format!("call-{index}")),
+            Some("worker"),
+            crate::analysis::RelationProvenance::TaskToolUse,
+            None,
+        );
+    }
+    let evidence = sink.evidence(&TurnFacts::default());
+    assert_capped_collection(&evidence, "subagents.examples");
+    assert!(matches!(evidence.context, EvidenceValue::Complete(_)));
+    assert!(matches!(evidence.models, EvidenceValue::Complete(_)));
+    assert!(matches!(evidence.eligibility, EvidenceValue::Complete(_)));
+    assert!(matches!(evidence.cache, EvidenceValue::Complete(_)));
+
+    sink.observe_subagent_spawn(
+        Some(1001),
+        Some("parent"),
+        Some(&long_string()),
+        Some("worker"),
+        crate::analysis::RelationProvenance::TaskToolUse,
+        None,
+    );
+    let evidence = sink.evidence(&TurnFacts::default());
+    assert_truncated_string(&evidence, "subagents.children.parent_call_id");
+    assert!(matches!(evidence.context, EvidenceValue::Partial { .. }));
+}
+
+#[test]
+fn complete_child_links_outlive_the_example_limit() {
+    let mut sink = SessionEvidenceAccumulator::new(EvidenceSource {
+        agent: "opencode".into(),
+        session_id: "root".into(),
+        kind: SourceKind::Sqlite,
+        capabilities: SourceCapabilities::opencode_v2(),
+    });
+    for index in 0..=MAX_EVIDENCE_EXAMPLES {
+        sink.record(NormalizedRecord::Observation(Box::new(
+            EvidenceObservation::SubagentSpawn {
+                ts_ms: Some(1000),
+                parent_model: Some("gpt-6.3-astra".into()),
+                parent_call_id: Some(format!("call-{index}")),
+                child_model: Some("gpt-5.6-luna".into()),
+                provenance: crate::analysis::RelationProvenance::SessionParentLink,
+                config_binding: None,
+            },
+        )));
+    }
+    let evidence = sink.evidence(&TurnFacts::default());
+    assert_capped_collection(&evidence, "subagents.examples");
+    let EvidenceValue::Complete(children) = evidence.subagents else {
+        panic!("only the examples reached their limit");
+    };
+    assert_eq!(children.children.len(), MAX_EVIDENCE_EXAMPLES + 1);
+    assert_eq!(children.examples.len(), MAX_EVIDENCE_EXAMPLES);
 }
 
 #[test]
@@ -1567,11 +1634,7 @@ fn restored_generic_results_receive_every_unsafe_admission_with_exact_byte_accou
         sink.finish(SessionSummary::default());
         let snapshot = sink
             .snapshot(AdapterResume {
-                point: crate::analysis::ResumePoint {
-                    offset: 0,
-                    tail_hash: 0,
-                    tail_len: 0,
-                },
+                point: crate::analysis::ResumePoint::default(),
                 adapter: crate::analysis::AdapterSnapshot(Vec::new()),
             })
             .unwrap();
@@ -1683,11 +1746,7 @@ fn generic_evidence_count_limit_keeps_a_recent_window_without_history_growth() {
     sink.finish(SessionSummary::default());
     let snapshot = sink
         .snapshot(AdapterResume {
-            point: crate::analysis::ResumePoint {
-                offset: 0,
-                tail_hash: 0,
-                tail_len: 0,
-            },
+            point: crate::analysis::ResumePoint::default(),
             adapter: crate::analysis::AdapterSnapshot(Vec::new()),
         })
         .unwrap();
@@ -1871,11 +1930,7 @@ fn typed_source_admission_invalidates_every_public_kind_and_survives_snapshot_ev
         }
         let snapshot = sink
             .snapshot(AdapterResume {
-                point: crate::analysis::ResumePoint {
-                    offset: 0,
-                    tail_hash: 0,
-                    tail_len: 0,
-                },
+                point: crate::analysis::ResumePoint::default(),
                 adapter: crate::analysis::AdapterSnapshot(Vec::new()),
             })
             .unwrap();
@@ -1985,11 +2040,7 @@ fn tool_result_resume_keeps_a_recent_window_and_accepts_new_results_after_overfl
     sink.finish(SessionSummary::default());
     let snapshot = sink
         .snapshot(AdapterResume {
-            point: crate::analysis::ResumePoint {
-                offset: 0,
-                tail_hash: 0,
-                tail_len: 0,
-            },
+            point: crate::analysis::ResumePoint::default(),
             adapter: crate::analysis::AdapterSnapshot(Vec::new()),
         })
         .unwrap();

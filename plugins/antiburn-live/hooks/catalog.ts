@@ -6,7 +6,7 @@ export const CATALOG = /* catalog:begin */
   "schema": 1,
   "revision": 2,
   "date": "2026-10-09",
-  "reportCatalogRevision": 8,
+  "reportCatalogRevision": 9,
   "modelRegistryRevision": 2,
   "policy": {
     "depthCapTokens": 400000,

@@ -24,6 +24,7 @@ pub(super) struct FilePages {
     next_file: Option<SessionLog>,
     min_depth: usize,
     max_depth: usize,
+    accepts: fn(&Path, usize, bool) -> bool,
     has_gap: bool,
 }
 
@@ -36,8 +37,15 @@ impl FilePages {
             next_file: None,
             min_depth,
             max_depth,
+            accepts: |_, _, _| true,
             has_gap: false,
         }
+    }
+
+    /// Limit descent and file selection to the vendor's store layout.
+    pub(super) fn with_layout(mut self, accepts: fn(&Path, usize, bool) -> bool) -> Self {
+        self.accepts = accepts;
+        self
     }
 
     fn read(
@@ -88,6 +96,9 @@ impl FilePages {
             };
             let path = entry.path();
             let depth = self.directories.len() - 1;
+            if !(self.accepts)(&path, depth, file_type.is_dir()) {
+                continue;
+            }
             if file_type.is_dir() && depth < self.max_depth {
                 if let Ok(entries) = source_fs::read_dir(path) {
                     self.directories.push(entries);
@@ -96,14 +107,22 @@ impl FilePages {
                 }
                 continue;
             }
-            if depth < self.min_depth || !matches(&path) {
+            if depth < self.min_depth {
                 continue;
             }
             if !file_type.is_file() {
-                self.has_gap |= file_type.is_symlink();
+                self.has_gap |= file_type.is_symlink()
+                    && if agent == AgentKind::Pi {
+                        is_jsonl(&path)
+                    } else {
+                        matches(&path)
+                    };
                 continue;
             }
-            let Ok(metadata) = source_fs::metadata(&path) else {
+            if !matches(&path) {
+                continue;
+            }
+            let Ok(metadata) = source_fs::listed_file_metadata(&path) else {
                 self.has_gap = true;
                 continue;
             };

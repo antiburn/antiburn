@@ -313,7 +313,27 @@ export function notAssessedReasonLabel(reason: InsightsNotAssessedReason): strin
     case "capabilityMissing":
       return "this agent's logs don't record what this check needs"
     case "incompleteEvidence":
-      return "couldn't read the whole session log"
+      return "the session lacks some evidence this check needs"
+    case "unsupportedEffort":
+      return "OpenCode does not confirm the reasoning effort the model used"
+    case "unknownModelRoute":
+      return "the model or provider route could not be verified"
+    case "unknownSpeedRoute":
+      return "the service tier could not be verified for this model and provider"
+    case "missingSpeed":
+      return "at least one request has no recorded service tier"
+    case "missingToolEvidence":
+      return "the session lacks complete subagent call or model details"
+    case "missingRequestUsage":
+      return "at least one assistant request has no recorded context size"
+    case "unallocatedUsage":
+      return "some usage could not be linked to a request"
+    case "incompleteTail":
+      return "the last session record is incomplete"
+    case "readFailed":
+      return "Antiburn could not read the session data"
+    case "evidenceLimit":
+      return "the session exceeded an evidence limit"
     case "evidenceContractIncomplete":
       return "the log is missing data this check needs"
     case "signalMissing":

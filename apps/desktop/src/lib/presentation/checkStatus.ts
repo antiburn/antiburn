@@ -274,7 +274,11 @@ export function sessionBurnCheckPresentation(
     if (evidenceState !== "ready") return base
     const unsupported =
       checks.length > 0 &&
-      checks.every((check) => check.notAssessedReason === "capabilityMissing")
+      checks.every(
+        (check) =>
+          check.notAssessedReason === "capabilityMissing" ||
+          check.notAssessedReason === "unsupportedEffort",
+      )
     const headline =
       checks.length === 0
         ? "No active session checks"

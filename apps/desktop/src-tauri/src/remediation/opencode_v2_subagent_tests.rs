@@ -34,18 +34,33 @@ impl Fixture {
         std::fs::create_dir_all(&cwd).unwrap();
         let store = Store::open(&root).unwrap();
         let mut evidence = opencode_v2_tests::model_evidence(SourceFormat::OpenCodeSqliteV2);
+        // The observed requests stay the same when the proposed config binding is wrong.
+        let model = "gpt-5.6-sol";
+        let EvidenceValue::Complete(models) = &mut evidence.models else {
+            panic!("the fixture requires model evidence")
+        };
+        let [route] = models.control_observations.as_mut_slice() else {
+            panic!("the parent and child share one OpenAI route")
+        };
+        let mut usage = models.by_model.remove(&route.model).unwrap();
+        route.model = model.into();
+        route.turns.delegated = 1;
+        usage.turns = route.turns.main_loop + route.turns.delegated;
+        models.by_model.insert(model.into(), usage);
         let EvidenceValue::Complete(subagents) = &mut evidence.subagents else {
             panic!("the fixture requires subagent evidence")
         };
         subagents.spawn_count = 1;
+        subagents.delegated_turns = 1;
+        subagents.delegated_models.insert(model.into());
         subagents.children.push(SubagentChild {
             ordinal: 1,
-            parent_model: Some("gpt-5.6-sol".into()),
+            parent_model: Some(model.into()),
             parent_call_id: Some("call".into()),
-            observed_child_models: ["gpt-5.6-sol".into()].into(),
+            observed_child_models: [model.into()].into(),
             child_model: EvidenceValue::Complete(()),
             confidence: RelationConfidence::Observed,
-            provenance: RelationProvenance::TaskToolUse,
+            provenance: RelationProvenance::SessionParentLink,
             config_binding: binding,
         });
         opencode_v2_tests::publish_evidence(&store, &evidence);

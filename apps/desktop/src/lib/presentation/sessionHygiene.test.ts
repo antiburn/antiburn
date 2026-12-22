@@ -229,6 +229,15 @@ describe("sessionHygieneChecks", () => {
     expect(sessionHygieneStateLabel(INITIAL_SESSION_HYGIENE.evidenceState)).toBe("Computing")
   })
 
+  it("distinguishes missing facts from read failures", () => {
+    expect(notAssessedReasonLabel("unsupportedEffort")).toContain("reasoning effort")
+    expect(notAssessedReasonLabel("unknownModelRoute")).toContain("provider route")
+    expect(notAssessedReasonLabel("unallocatedUsage")).toContain("linked to a request")
+    expect(notAssessedReasonLabel("missingToolEvidence")).toContain("subagent call")
+    expect(notAssessedReasonLabel("incompleteTail")).toContain("last session record")
+    expect(notAssessedReasonLabel("readFailed")).toContain("could not read")
+  })
+
   it("names the signal-missing reason without claiming a clean result", () => {
     expect(notAssessedReasonLabel("signalMissing")).toBe(
       "this session did not record the setting this check needs",

@@ -110,7 +110,10 @@ impl OnlineTallies {
             .billable_cache_creation_tokens
             .saturating_add(turn.usage.cache_creation_tokens);
         if source == EventSource::Parent {
-            self.peak_context_tokens = self.peak_context_tokens.max(turn.usage.context_tokens());
+            if !turn.native_accounting || turn.role == Role::Assistant {
+                self.peak_context_tokens =
+                    self.peak_context_tokens.max(turn.usage.context_tokens());
+            }
             self.compaction_count = self
                 .compaction_count
                 .saturating_add(u64::from(turn.is_compaction_boundary));

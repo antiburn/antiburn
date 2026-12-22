@@ -34,6 +34,14 @@ impl Fixture {
             },
         }
     }
+    fn child(&self, id: &str, parent: &str) {
+        self.connection
+            .execute(
+                "INSERT INTO session_v2 VALUES (?1, ?2, '/synthetic', '', 0, 0)",
+                params![id, parent],
+            )
+            .unwrap();
+    }
     fn message(&self, session: &str, id: &str, kind: &str, seq: i64, data: Value) {
         self.connection
             .execute(
@@ -133,6 +141,147 @@ fn complete_native_request_supports_clean_results() {
             BadgeStatus::Clean
         };
         assert_eq!(badge.status, expected, "{:?}", badge.id);
+    }
+}
+
+#[test]
+fn extra_aggregate_usage_keeps_the_same_retained_request_assessments() {
+    let fixture = Fixture::new();
+    let mut request = assistant("gpt-6.3-astra", 2_000_000_000_000, 100, 0);
+    request["native"] = json!({"serviceTier":"default"});
+    request["model"]["variant"] = json!("max");
+    fixture.message("root", "a", "assistant", 0, request);
+    fixture
+        .connection
+        .execute_batch(
+            "
+        ALTER TABLE session_v2 ADD COLUMN cost REAL DEFAULT 0;
+        ALTER TABLE session_v2 ADD COLUMN tokens_input INTEGER DEFAULT 100;
+        ALTER TABLE session_v2 ADD COLUMN tokens_output INTEGER DEFAULT 1;
+        ALTER TABLE session_v2 ADD COLUMN tokens_reasoning INTEGER DEFAULT 0;
+        ALTER TABLE session_v2 ADD COLUMN tokens_cache_read INTEGER DEFAULT 0;
+        ALTER TABLE session_v2 ADD COLUMN tokens_cache_write INTEGER DEFAULT 0;
+    ",
+        )
+        .unwrap();
+    let catalogs = ReportCatalogs::default();
+    let before = session_badges(&fixture.evidence(), &catalogs);
+    fixture
+        .connection
+        .execute_batch("UPDATE session_v2 SET title='Title', tokens_input=716, tokens_output=10")
+        .unwrap();
+    let evidence: SessionEvidence =
+        serde_json::from_slice(&serde_json::to_vec(&fixture.evidence()).unwrap()).unwrap();
+    assert_eq!(
+        evidence.coverage,
+        EvidenceCoverage::Partial(CoverageReason::UnallocatedUsage)
+    );
+    assert_eq!(evidence.diagnostics.records_unusable, 0);
+    assert_eq!(before, session_badges(&evidence, &catalogs));
+    let mut accumulator = EfficiencyReportAccumulator::with_catalogs(catalogs.clone());
+    accumulator.observe_session(evidence.clone());
+    let report = accumulator.finish(ReportContext {
+        environment_key: "native".into(),
+        window: ReportWindow {
+            start_epoch: 0,
+            end_epoch: 2_000_000_010,
+        },
+        computed_at_epoch: 2_000_000_010,
+        parser_revision: PARSER_REVISION,
+        analyzer_revision: ANALYZER_REVISION,
+        evidence_schema_revision: EVIDENCE_SCHEMA_REVISION,
+        coverage: CoverageCounts {
+            ready: 1,
+            discovered: 1,
+            ..Default::default()
+        },
+    });
+    for badge in before {
+        let detector = badge.id.detector();
+        if badge.id == BadgeId::ModelOverthinking {
+            assert_eq!(
+                badge.status,
+                BadgeStatus::NotAssessed(NotAssessedReason::CapabilityMissing)
+            );
+            assert!(!has_finding(detector, &evidence));
+        } else {
+            assert_eq!(badge.status, BadgeStatus::Clean, "{detector:?}");
+            assert_eq!(
+                report.detector_statuses[detector.index()],
+                antiburn_local::insights::DetectorStatus::Clean
+            );
+            assert!(matches!(
+                assess_detector(detector, &evidence, &catalogs),
+                FindingAssessment::Clean
+            ));
+        }
+    }
+    fixture
+        .connection
+        .execute_batch("UPDATE session_v2 SET tokens_cache_read=2")
+        .unwrap();
+    assert!(
+        session_badges(&fixture.evidence(), &catalogs)
+            .iter()
+            .all(|badge| badge.status != BadgeStatus::Clean)
+    );
+}
+
+#[test]
+fn a_compaction_cannot_replace_a_missing_request_or_raise_its_depth() {
+    for missing in [true, false] {
+        let fixture = Fixture::new();
+        let mut request = assistant("gpt-6.3-astra", 1000, 100, 0);
+        if missing {
+            request.as_object_mut().unwrap().remove("tokens");
+        }
+        fixture.message("root", "a", "assistant", 0, request);
+        let mut compact = assistant("gpt-6.3-astra", 2000, 1_000_000, 0);
+        compact["status"] = json!("completed");
+        compact["reason"] = json!("auto");
+        fixture.message("root", "c", "compaction", 1, compact);
+        let sink = fixture.analyze();
+        assert_eq!(
+            sink.metrics().unwrap().peak_context_tokens,
+            if missing { 0 } else { 100 }
+        );
+        let evidence = sink.evidence().unwrap();
+        let badges = session_badges(&evidence, &ReportCatalogs::default());
+        let depth = badges
+            .iter()
+            .find(|badge| badge.id == BadgeId::SessionOverdepth)
+            .unwrap();
+        assert_eq!(
+            depth.status,
+            if missing {
+                BadgeStatus::NotAssessed(NotAssessedReason::IncompleteEvidence)
+            } else {
+                BadgeStatus::Clean
+            }
+        );
+    }
+}
+
+#[test]
+fn unreviewed_routes_and_model_aliases_cannot_clear_lifecycle_or_speed() {
+    for (provider, model) in [
+        ("proxy", "gpt-6.3-astra"),
+        ("openai", "reseller/gpt-6.3-astra"),
+        ("openai", "gpt-6.3-astra-beta"),
+    ] {
+        let fixture = Fixture::new();
+        let mut request = assistant(model, 1000, 100, 0);
+        request["model"]["providerID"] = json!(provider);
+        request["native"] = json!({"serviceTier":"default"});
+        fixture.message("root", "a", "assistant", 0, request);
+        for badge in session_badges(&fixture.evidence(), &ReportCatalogs::default()) {
+            if matches!(badge.id, BadgeId::FastModeOveruse | BadgeId::ObsoleteModel) {
+                assert!(
+                    matches!(badge.status, BadgeStatus::NotAssessed(_)),
+                    "{badge:?}"
+                );
+            }
+        }
     }
 }
 
@@ -308,20 +457,83 @@ fn native_depth_and_old_model_findings_require_observed_request_facts() {
     }
 }
 
+fn launch(call: &str, child: &str) -> Value {
+    json!({"type":"tool","id":call,"name":"subagent",
+        "time":{"created":2_000_000_000_000_i64,"ran":2_000_000_000_001_i64,"completed":2_000_000_000_010_i64},
+        "state":{"status":"completed","input":{"agent":"review","description":"Review changes","prompt":"Review the test change."},
+        "metadata":{"sessionID":child,"status":"completed"},"content":[{"type":"text","text":"Reviewed."}]}})
+}
+
 fn child_evidence(bound: bool, child: Value) -> SessionEvidence {
     let fixture = Fixture::new();
-    fixture
-        .connection
-        .execute(
-            "INSERT INTO session_v2 VALUES ('child', 'root', '/synthetic', '', 0, 0)",
-            [],
-        )
-        .unwrap();
+    fixture.child("child", "root");
     let mut parent = assistant("gpt-5.6-sol", 2_000_000_000_000, 100, 0);
-    parent["content"] = json!([{"type":"tool","id":"delegate","name":"subagent","time":{"created":2_000_000_000_000_i64,"ran":2_000_000_000_001_i64,"completed":2_000_000_000_010_i64},"state":{"status":"completed","input":{"agent":"review","description":"Review changes","prompt":"Review the test change."},"metadata":{"sessionID":if bound { "child" } else { "other" },"status":"completed"},"content":[{"type":"text","text":"Reviewed."}]}}]);
+    parent["content"] = json!([launch("delegate", if bound { "child" } else { "other" })]);
     fixture.message("root", "parent", "assistant", 0, parent);
     fixture.message("child", "worker", "assistant", 0, child);
     fixture.evidence()
+}
+
+#[test]
+fn nested_premium_pair_requires_a_reviewed_delegated_parent_route() {
+    for (provider, expected) in [("openai", true), ("proxy", false)] {
+        let fixture = Fixture::new();
+        fixture.child("child", "root");
+        fixture.child("leaf", "child");
+        let start = 2_000_000_000_000;
+        let mut root = assistant("gpt-5.6-luna", start, 100, 0);
+        root["content"] = json!([launch("outer", "child")]);
+        let mut child = assistant("gpt-5.6-sol", start + 2, 100, 0);
+        let mut nested = launch("inner", "leaf");
+        nested["time"]["created"] = json!(start + 3);
+        nested["time"]["ran"] = json!(start + 4);
+        child["content"] = json!([nested]);
+        child["model"]["providerID"] = json!(provider);
+        fixture.message("root", "a", "assistant", 0, root);
+        fixture.message("child", "b", "assistant", 0, child);
+        fixture.message(
+            "leaf",
+            "c",
+            "assistant",
+            0,
+            assistant("gpt-6.3-astra", start + 5, 100, 0),
+        );
+
+        let evidence = fixture.evidence();
+        let detector = DetectorId::OverpoweredSubagents;
+        let badges = session_badges(&evidence, &ReportCatalogs::default());
+        let badge = badges
+            .iter()
+            .find(|badge| badge.id.detector() == detector)
+            .unwrap();
+        assert_eq!(badge.status == BadgeStatus::Finding, expected, "{provider}");
+        assert_eq!(has_finding(detector, &evidence), expected, "{provider}");
+    }
+}
+
+#[test]
+fn delegated_astra_needs_a_recorded_tier_for_a_fast_finding() {
+    for (tier, fast) in [
+        (Some("priority"), true),
+        (Some("fast"), true),
+        (Some("ultrafast"), true),
+        (Some("standard"), false),
+        (Some("default"), false),
+        (Some("unknown"), false),
+        (None, false),
+    ] {
+        let mut child = assistant("gpt-6.3-astra", 2_000_000_000_005, 100, 0);
+        if let Some(tier) = tier {
+            child["native"] = json!({"serviceTier":tier});
+        }
+        let evidence = child_evidence(true, child);
+        assert_eq!(
+            has_finding(DetectorId::OveruseOfFastMode, &evidence),
+            fast,
+            "{tier:?}"
+        );
+        assert!(has_finding(DetectorId::OverpoweredSubagents, &evidence));
+    }
 }
 
 #[test]

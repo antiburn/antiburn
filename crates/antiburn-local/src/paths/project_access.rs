@@ -230,10 +230,8 @@ fn path_access_with(
         if matches!(component, Component::Prefix(_)) || !prefix.is_absolute() {
             continue;
         }
-        let decision = project_access_decision_in(home, &prefix, granted);
-        if !decision.is_allowed() {
-            return decision;
-        }
+        // The full path check covers every protected component and rejects
+        // malformed prefixes. Verify each physical component on every walk.
         match metadata(&prefix) {
             Ok(false) => {}
             // macOS owns these fixed aliases. Reject other aliases.
@@ -434,7 +432,8 @@ fn git_directory_access(git_dir: &Path, granted: &HashSet<String>) -> ProjectAcc
     } else {
         git_dir.to_path_buf()
     };
-    for dir in [git_dir, common.as_path()] {
+    // A regular checkout keeps both sets of metadata in the same directory.
+    for dir in std::iter::once(git_dir).chain((common != git_dir).then_some(common.as_path())) {
         for name in [
             "config",
             "config.worktree",
@@ -716,6 +715,51 @@ mod tests {
         );
         assert_eq!(decision, ProjectAccessDecision::DeferredUncertain);
         assert_eq!(visited.last().unwrap(), &alias);
+    }
+
+    #[test]
+    fn reopening_a_sibling_rechecks_a_replaced_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().join("checkout");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        std::fs::create_dir(checkout.join("first")).unwrap();
+        let grants = HashSet::new();
+        assert!(git_project_access(&checkout.join("first"), &grants).is_allowed());
+        std::fs::rename(&checkout, temp.path().join("original")).unwrap();
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        std::fs::create_dir(checkout.join("second")).unwrap();
+        std::fs::write(
+            checkout.join(".git/config"),
+            "[include]\npath = /never-probed\n",
+        )
+        .unwrap();
+        assert_eq!(
+            git_project_access(&checkout.join("second"), &grants),
+            ProjectAccessDecision::DeferredUncertain
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sibling_walks_recheck_each_reparse_point() {
+        let parent = Path::new(r"C:\store\project");
+        let grants = HashSet::new();
+        assert!(
+            path_access_with(None, &parent.join("first.jsonl"), &grants, &mut |_| Ok(
+                false
+            ))
+            .is_allowed()
+        );
+        let sibling = parent.join("second.jsonl");
+        for replaced in [parent, sibling.as_path()] {
+            let mut visited = Vec::new();
+            let decision = path_access_with(None, &sibling, &grants, &mut |path| {
+                visited.push(path.to_owned());
+                Ok(path == replaced)
+            });
+            assert_eq!(decision, ProjectAccessDecision::DeferredUncertain);
+            assert_eq!(visited.last().unwrap(), replaced);
+        }
     }
 
     #[test]

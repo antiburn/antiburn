@@ -36,7 +36,7 @@ use crate::analysis::source_validity::ResumePoint;
 pub struct AdapterSnapshot(pub Vec<u8>);
 
 /// One adapter's own resume state after a streaming pass: the verified
-/// byte offset and tail hash an offset reader checks on reopen, plus the
+/// byte offset and prefix digest an offset reader checks on reopen, plus the
 /// adapter's own opaque whole-stream state.
 ///
 /// This is the half of a [`StreamSnapshot`] an adapter can build on its
@@ -169,11 +169,7 @@ mod tests {
         });
         StreamSnapshot {
             revision,
-            resume: ResumePoint {
-                offset: 0,
-                tail_hash: 0,
-                tail_len: 0,
-            },
+            resume: ResumePoint::default(),
             adapter: AdapterSnapshot(Vec::new()),
             metrics: SessionMetricsAccumulator::new("claude", "s1"),
             evidence: EvidenceSnapshot {
@@ -211,6 +207,27 @@ mod tests {
         assert_eq!(restored.revision, snapshot.revision);
         assert_eq!(restored.next_turn_index, snapshot.next_turn_index);
         assert!(restored.is_current());
+    }
+
+    #[test]
+    fn snapshots_keep_the_usage_flag_even_when_json_omits_it() {
+        for unallocated in [false, true] {
+            let mut snapshot = sample_snapshot(RESUME_SNAPSHOT_REVISION);
+            let record = &mut snapshot.evidence.record;
+            record.diagnostics.unallocated_usage = unallocated;
+            record.diagnostics.records_replayed = 7;
+            record.record_loss_reason = Some(crate::analysis::CoverageReason::IncompleteTail);
+            record.session_cap_exceeded = true;
+
+            let json = serde_json::to_value(&record.diagnostics).unwrap();
+            assert_eq!(
+                json.get("unallocatedUsage").cloned(),
+                unallocated.then_some(serde_json::Value::Bool(true))
+            );
+            assert_eq!(json["recordsReplayed"], 7);
+            let restored = StreamSnapshot::decode(&snapshot.encode()).unwrap();
+            assert_eq!(restored.evidence.record, snapshot.evidence.record);
+        }
     }
 
     #[test]

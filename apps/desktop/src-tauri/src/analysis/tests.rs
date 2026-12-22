@@ -6,6 +6,61 @@ use antiburn_local::platform::environment::DiscoveryEnvironment;
 mod claude_parent_child;
 
 #[tokio::test]
+async fn pi_worker_replacement_invalidates_discovered_paths_and_parsed_roster() {
+    use serde_json::json;
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let parent = temp.path().join("time_parent.jsonl");
+    let child = parent
+        .with_extension("")
+        .join("run")
+        .join("run-0")
+        .join("session.jsonl");
+    tokio::fs::create_dir_all(child.parent().unwrap())
+        .await
+        .unwrap();
+    let rows = [
+        json!({"type":"session","version":3,"id":"parent"}),
+        json!({"type":"message","id":"launch","parentId":null,"message":{"role":"assistant","content":[{"type":"toolCall","id":"call","name":"subagent"}]}}),
+        json!({"type":"message","id":"result","parentId":"launch","message":{"role":"toolResult","toolCallId":"call","toolName":"subagent","details":{"runId":"run","results":[{"sessionFile":child}]}}}),
+    ];
+    tokio::fs::write(&parent, rows.map(|row| format!("{row}\n")).concat())
+        .await
+        .unwrap();
+    let worker = |id: &str, launcher: &std::path::Path| {
+        let header = json!({"type":"session","version":3,"id":id,"parentSession":launcher,"timestamp":"2026-01-01T00:00:00Z"});
+        let message = json!({"type":"message","id":"owned","parentId":null,"timestamp":"2026-01-01T00:00:01Z","message":{"role":"user","content":"task"}});
+        format!("{header}\n{message}\n")
+    };
+    tokio::fs::write(&child, worker("one", &parent))
+        .await
+        .unwrap();
+    let paths = Explorers::DISK
+        .list_subagents_for_transcript(&AgentKind::Pi, &parent)
+        .await;
+    let source = SessionSource::File(parent.clone());
+    let (children, roster) = identify_subagents(AgentKind::Pi, &source, paths.clone())
+        .await
+        .unwrap();
+    assert_eq!(children, [("one".to_string(), child.clone())]);
+    tokio::fs::rename(&child, child.with_extension("old"))
+        .await
+        .unwrap();
+    tokio::fs::write(
+        &child,
+        worker("other", &parent.with_file_name("time_other.jsonl")),
+    )
+    .await
+    .unwrap();
+    assert!(!roster.unchanged().await);
+    assert!(
+        identify_subagents(AgentKind::Pi, &source, paths)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn parser_panic_before_progress_returns_adapter_failed() {
     let signal = PassSignal::new();
     let task = signal.spawn_parser(|| {
@@ -1574,9 +1629,13 @@ fn a_child_only_fast_signal_reaches_the_parents_evidence() {
 fn codex_spawn_parent_record(model: &str) -> String {
     format!(
         concat!(
+            r#"{{"timestamp":"2026-08-12T09:59:59Z","type":"session_meta","payload":{{"id":"spawn-parent","model_provider":"openai"}}}}"#,
+            "\n",
             r#"{{"timestamp":"2026-08-12T10:00:00Z","type":"turn_context","payload":{{"model":"{model}","effort":"medium"}}}}"#,
             "\n",
             r#"{{"timestamp":"2026-08-12T10:00:01Z","type":"response_item","payload":{{"type":"function_call","name":"spawn_agent","arguments":"{{\"agent_type\":\"worker\"}}","call_id":"call-spawn"}}}}"#,
+            "\n",
+            r#"{{"timestamp":"2026-08-12T10:00:02Z","type":"event_msg","payload":{{"type":"collab_agent_spawn_end","sender_thread_id":"spawn-parent","new_thread_id":"spawn-child","call_id":"call-spawn"}}}}"#,
             "\n",
         ),
         model = model,
@@ -1590,7 +1649,7 @@ fn codex_spawn_parent_record(model: &str) -> String {
 fn codex_spawn_child_record(model: &str) -> String {
     format!(
         concat!(
-            r#"{{"timestamp":"2026-08-12T10:00:02Z","type":"session_meta","payload":{{"id":"synthetic-spawn-child","thread_source":"subagent","agent_path":"worker","source":"cli"}}}}"#,
+            r#"{{"timestamp":"2026-08-12T10:00:02Z","type":"session_meta","payload":{{"id":"spawn-child","model_provider":"openai","thread_source":"subagent","agent_path":"worker","source":"cli"}}}}"#,
             "\n",
             r#"{{"timestamp":"2026-08-12T10:00:03Z","type":"event_msg","payload":{{"type":"task_started"}}}}"#,
             "\n",

@@ -49,6 +49,8 @@ pub enum CoverageReason {
     PinnedPrefix,
     CapExceeded,
     AttributionIncomplete,
+    /// The source reports extra usage outside the retained request rows.
+    UnallocatedUsage,
 }
 
 impl From<PartialReason> for CoverageReason {
@@ -1153,7 +1155,7 @@ pub struct SessionProvenance {
 ///
 /// `records_observed` counts metrics events, unusable records, and observed inert unknowns.
 /// It excludes known eventless records when their parser-readable shapes are inert.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParseDiagnostics {
     pub records_observed: u64,
@@ -1181,6 +1183,35 @@ pub struct ParseDiagnostics {
     /// does not degrade any evidence group or change eligibility.
     #[serde(default)]
     pub records_replayed: u64,
+    /// The aggregate includes input or output with no retained request.
+    #[serde(default)]
+    pub unallocated_usage: bool,
+}
+
+impl Serialize for ParseDiagnostics {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        // Postcard reads fields by position. Only JSON can omit a false flag.
+        let include_usage = !serializer.is_human_readable() || self.unallocated_usage;
+        let mut state =
+            serializer.serialize_struct("ParseDiagnostics", 11 + usize::from(include_usage))?;
+        state.serialize_field("recordsObserved", &self.records_observed)?;
+        state.serialize_field("recordsUnusable", &self.records_unusable)?;
+        state.serialize_field("recordsUnrecognizedInert", &self.records_unrecognized_inert)?;
+        state.serialize_field("unusableReasons", &self.unusable_reasons)?;
+        state.serialize_field("unrecognizedTypes", &self.unrecognized_types)?;
+        state.serialize_field("truncatedStrings", &self.truncated_strings)?;
+        state.serialize_field("cappedCollections", &self.capped_collections)?;
+        state.serialize_field("childrenDiscovered", &self.children_discovered)?;
+        state.serialize_field("childrenUnreadable", &self.children_unreadable)?;
+        state.serialize_field("duplicateTurnIdentities", &self.duplicate_turn_identities)?;
+        state.serialize_field("recordsReplayed", &self.records_replayed)?;
+        if include_usage {
+            state.serialize_field("unallocatedUsage", &self.unallocated_usage)?;
+        }
+        state.end()
+    }
 }
 
 impl ParseDiagnostics {
@@ -1304,6 +1335,15 @@ pub struct SessionCoverageRecord {
     pub model_control_observations: Vec<ModelControlObservation>,
     pub subagent_spawn_count: u64,
     pub subagent_children: Vec<SubagentChild>,
+    /// Owned Codex spawn results as call and thread IDs, bounded by `MAX_SUBAGENT_CHILDREN`.
+    #[serde(default)]
+    pub(crate) codex_spawn_ends: Vec<(String, String)>,
+    #[serde(default)]
+    pub(crate) codex_thread_identity: bool,
+    #[serde(default)]
+    pub(crate) codex_owned_child: bool,
+    #[serde(default)]
+    pub(crate) codex_join_unavailable: bool,
     pub subagent_examples: Vec<SubagentExample>,
     pub subagents_cap_exceeded: bool,
     #[serde(default)]

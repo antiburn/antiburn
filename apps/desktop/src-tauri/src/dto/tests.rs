@@ -850,6 +850,51 @@ mod insights {
     }
 
     #[test]
+    fn opencode_badges_explain_missing_facts_and_read_failures_separately() {
+        use antiburn_local::analysis::{CoverageReason, EvidenceCoverage};
+        let mut evidence = SessionEvidenceAccumulator::new(EvidenceSource {
+            agent: "opencode".into(),
+            session_id: "root".into(),
+            kind: SourceKind::Sqlite,
+            capabilities: SourceCapabilities::opencode_v2(),
+        })
+        .evidence(&TurnFacts::default());
+        for (id, reason, expected) in [
+            (
+                BadgeId::ModelOverthinking,
+                NotAssessedReason::CapabilityMissing,
+                "unsupportedEffort",
+            ),
+            (
+                BadgeId::FastModeOveruse,
+                NotAssessedReason::SignalMissing,
+                "missingSpeed",
+            ),
+            (
+                BadgeId::ObsoleteModel,
+                NotAssessedReason::EvidenceContractIncomplete,
+                "unknownModelRoute",
+            ),
+        ] {
+            assert_eq!(session_badge_reason(id, reason, &evidence), expected);
+        }
+        for (reason, expected) in [
+            (CoverageReason::IncompleteTail, "incompleteTail"),
+            (CoverageReason::ReadFailed, "readFailed"),
+        ] {
+            evidence.coverage = EvidenceCoverage::Partial(reason);
+            assert_eq!(
+                session_badge_reason(
+                    BadgeId::SessionOverdepth,
+                    NotAssessedReason::IncompleteEvidence,
+                    &evidence
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn the_session_hygiene_payload_serializes_finding_evidence() {
         let mut evidence = SessionEvidenceAccumulator::new(EvidenceSource {
             agent: "claude-code".to_owned(),

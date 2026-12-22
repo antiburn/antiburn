@@ -487,6 +487,7 @@ pub(crate) fn old_model_remediation_evidence(
           WHERE t.environment_key = :environment_key AND t.agent = :agent AND t.role = 'assistant'
             AND t.scope = 'main' AND t.ts_ms IS NOT NULL AND t.ts_ms > :boundary_ms
             AND e.status = 'ready' AND e.published_fence = t.claim_fence
+            AND s.strict_fingerprint_pending = 0
             AND {current_evidence}
           ORDER BY t.ts_ms, t.rowid"
     );

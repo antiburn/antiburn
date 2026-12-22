@@ -256,6 +256,28 @@ fn rows(connection: &Connection, table: &str, columns: &[String]) -> Vec<Vec<Val
         .unwrap()
 }
 
+/// Store startup schedules the OpenCode V2 hash upgrade. Check its marker
+/// separately so the remaining rows must match the historical snapshot.
+fn historical_rows_after_open(
+    connection: &Connection,
+    table: &str,
+    columns: &[String],
+) -> Vec<Vec<Value>> {
+    let mut values = rows(connection, table, columns);
+    if table == "setting" {
+        let marker = [
+            Value::Text("internal:openCodeV2AnalysisInputs2".into()),
+            Value::Text("true".into()),
+        ];
+        let index = values
+            .iter()
+            .position(|row| row.as_slice() == marker)
+            .expect("store startup must record the OpenCode V2 hash upgrade");
+        values.remove(index);
+    }
+    values
+}
+
 fn snapshot(connection: &Connection) -> BTreeMap<String, (Vec<String>, Vec<Vec<Value>>)> {
     let tables: Vec<String> = connection
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
@@ -323,7 +345,7 @@ fn pinned_histories_preserve_populated_state_through_disk_open_and_reopen() {
                 assert_eq!(read_profile(&connection).unwrap(), Profile::canonical(94));
                 for (table, (columns, expected)) in &before {
                     assert_eq!(
-                        rows(&connection, table, columns),
+                        historical_rows_after_open(&connection, table, columns),
                         *expected,
                         "branch={branch}, version={version}, table={table}"
                     );
@@ -476,7 +498,7 @@ fn v92_indexes_preserve_v91_rows_and_roll_back_failed_creation() {
                 .unwrap();
         }
         store.migrate().unwrap();
-        for _ in 0..2 {
+        for reopened in [false, true] {
             assert_eq!(
                 store.schema_version().unwrap(),
                 crate::store::schema::MIGRATIONS.len() as i64
@@ -485,7 +507,12 @@ fn v92_indexes_preserve_v91_rows_and_roll_back_failed_creation() {
                 let connection = store.lock();
                 assert_eq!(read_profile(&connection).unwrap(), Profile::canonical(94));
                 for (table, (columns, expected)) in &before {
-                    assert_eq!(rows(&connection, table, columns), *expected, "{table}");
+                    let actual = if reopened {
+                        historical_rows_after_open(&connection, table, columns)
+                    } else {
+                        rows(&connection, table, columns)
+                    };
+                    assert_eq!(actual, *expected, "{table}");
                 }
                 let mut statement = connection
                     .prepare(
@@ -546,7 +573,7 @@ fn pre_registry_branch_versions_keep_populated_state_through_open_and_reopen() {
             assert_eq!(read_profile(&connection).unwrap(), Profile::canonical(94));
             for (table, (columns, expected)) in &before {
                 assert_eq!(
-                    rows(&connection, table, columns),
+                    historical_rows_after_open(&connection, table, columns),
                     *expected,
                     "version={version}, table={table}"
                 );
@@ -1203,7 +1230,7 @@ fn untyped_soft_history_gaps_stay_partial_without_changing_accepted_data_or_prog
             }
             for (table, (columns, expected)) in &before {
                 assert_eq!(
-                    rows(&store.lock(), table, columns),
+                    historical_rows_after_open(&store.lock(), table, columns),
                     *expected,
                     "branch={branch}, version={version}, table={table}"
                 );

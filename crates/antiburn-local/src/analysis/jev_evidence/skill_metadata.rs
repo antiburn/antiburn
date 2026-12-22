@@ -55,6 +55,33 @@ pub(super) fn opencode_v2_index(value: &str) -> bool {
         .is_ok_and(|index| index < 1024 && index.to_string() == value)
 }
 
+/// Split SQLite rows use the native ordinal, which can differ from the action index.
+pub(super) fn opencode_v2_tool_state<'a>(
+    source: SourceFormat,
+    message: &str,
+    range: &'a JevNativeFieldRange,
+    suffix: &str,
+) -> Option<&'a str> {
+    let key = range.native_record_id.as_deref()?;
+    let state = range.pointer.strip_suffix(suffix)?;
+    match range.container {
+        JevNativeFieldContainer::Record if key == message => {
+            let index = state.strip_prefix("/content/")?.strip_suffix("/state")?;
+            opencode_v2_index(index).then_some(state)
+        }
+        JevNativeFieldContainer::Part
+            if source == SourceFormat::OpenCodeSqliteV2 && state == "/state" =>
+        {
+            let ordinal = key.strip_prefix(message)?.strip_prefix(':')?;
+            ordinal
+                .parse::<i64>()
+                .is_ok_and(|n| n >= 0 && n.to_string() == ordinal)
+                .then_some(state)
+        }
+        _ => None,
+    }
+}
+
 /// Adapter-validated skill evidence. Completion does not mean task success.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JevRecordedSkillResult {
@@ -334,6 +361,9 @@ impl JevRecordedSkillResult {
         let Some(proof) = &self.native_skill else {
             return false;
         };
+        let Some(first) = self.ranges.first() else {
+            return false;
+        };
         if !opencode_v2_source(source)
             || self.source_format != source
             || !opencode_v2_reference(action)
@@ -355,9 +385,12 @@ impl JevRecordedSkillResult {
                 .display_name
                 .as_deref()
                 .is_some_and(|name| !native_skill_identity_is_valid(name))
+            || (proof.origin.is_injected()
+                && (first.native_record_id != self.message_id
+                    || first.container != JevNativeFieldContainer::Record))
             || self.ranges.iter().any(|range| {
-                range.native_record_id != self.message_id
-                    || range.container != JevNativeFieldContainer::Record
+                range.native_record_id != first.native_record_id
+                    || range.container != first.container
                     || range.field != self.field
                     || range.start != 0
                     || range.end > crate::analysis::interface::MAX_CONTENT_PART_BYTES
@@ -386,7 +419,7 @@ impl JevRecordedSkillResult {
                     && proof.display_name.is_none()
                     && self.ranges.len() == 1
                     && self.ranges[0].end == proof.id.len()
-                    && opencode_v2_skill_pointer(&self.ranges[0].pointer, "/input/id")
+                    && self.skill_tool_state(first).is_some()
             }
             JevNativeSkillOrigin::ToolResult => self.matches_opencode_v2_result(action, proof),
             JevNativeSkillOrigin::PromptAttachment { index } => {
@@ -407,17 +440,25 @@ impl JevRecordedSkillResult {
         }
     }
 
+    fn skill_tool_state<'a>(&self, range: &'a JevNativeFieldRange) -> Option<&'a str> {
+        opencode_v2_tool_state(
+            self.source_format,
+            self.message_id.as_deref()?,
+            range,
+            "/input/id",
+        )
+    }
+
     fn matches_opencode_v2_result(
         &self,
         action: &super::ContentAction,
         proof: &JevNativeSkillProof,
     ) -> bool {
-        let Some(prefix) = self.ranges.iter().find_map(|range| {
-            range
-                .pointer
-                .strip_suffix("/input/id")
-                .filter(|_| opencode_v2_skill_pointer(&range.pointer, "/input/id"))
-        }) else {
+        let Some(prefix) = self
+            .ranges
+            .iter()
+            .find_map(|range| self.skill_tool_state(range))
+        else {
             return false;
         };
         self.field == super::JevInputField::OtherToolOutput
@@ -565,14 +606,6 @@ pub(crate) fn native_skill_identity_is_valid(value: &str) -> bool {
     !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
 }
 
-fn opencode_v2_skill_pointer(pointer: &str, suffix: &str) -> bool {
-    pointer
-        .strip_prefix("/content/")
-        .and_then(|rest| rest.strip_suffix(suffix))
-        .and_then(|rest| rest.strip_suffix("/state"))
-        .is_some_and(opencode_v2_index)
-}
-
 fn opencode_v2_skill_request_id(action: &super::ContentAction) -> Option<String> {
     if action.kind != "tool_input"
         || action.authority != "assistant"
@@ -596,19 +629,7 @@ fn opencode_v2_skill_request_id(action: &super::ContentAction) -> Option<String>
     if input.len() != 1 || !native_skill_identity_is_valid(id) {
         return None;
     }
-    action
-        .metadata
-        .bindings
-        .iter()
-        .any(|range| {
-            range.field == super::JevInputField::OtherToolInput
-                && range.native_record_id == action.reference.native_record_id
-                && range.container == JevNativeFieldContainer::Record
-                && range.start == 0
-                && range.end == id.len()
-                && opencode_v2_skill_pointer(&range.pointer, "/input/id")
-        })
-        .then(|| id.to_owned())
+    Some(id.to_owned())
 }
 
 pub fn skill_name_is_valid(name: &str) -> bool {

@@ -192,6 +192,19 @@ impl<T> UsageReconciliation<T> {
 }
 
 impl SourceAccounting {
+    /// Only the aggregate has extra input or output. This does not identify
+    /// the operation that used it. Keep conflicts and cache gaps separate.
+    pub(crate) fn has_unallocated_request_usage(self) -> bool {
+        matches!(
+            self.token_reconciliation(),
+            UsageReconciliation::Unallocated(TokenClasses {
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                ..
+            })
+        ) && self.cost_reconciliation() == UsageReconciliation::Matched
+    }
+
     /// Return the counts to allocate and the categories to replace for one
     /// OpenCode source. The order is input, output, cache read, cache write.
     /// OpenCode can resize step counts to fit the context. Only a positive

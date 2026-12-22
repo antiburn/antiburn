@@ -1,6 +1,55 @@
 use super::*;
 use std::{collections::HashSet, fs};
 
+#[cfg(unix)]
+#[test]
+fn sibling_reads_recheck_the_leaf_and_ancestors_after_a_replacement() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let store = root.join("store");
+    let moved = root.join("moved");
+    fs::create_dir(&store).unwrap();
+    let first = store.join("first.jsonl");
+    let sibling = store.join("second.jsonl");
+    fs::write(&first, "first").unwrap();
+    fs::write(&sibling, "second").unwrap();
+    assert_eq!(source_fs::listed_file_metadata(&first).unwrap().len(), 5);
+    fs::remove_file(&sibling).unwrap();
+    symlink(&first, &sibling).unwrap();
+    assert_eq!(
+        source_fs::listed_file_metadata(&sibling)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::PermissionDenied
+    );
+    fs::remove_file(&sibling).unwrap();
+    fs::write(&sibling, "second").unwrap();
+    fs::rename(&store, &moved).unwrap();
+    symlink(&moved, &store).unwrap();
+    assert_eq!(
+        source_fs::listed_file_metadata(&sibling)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        source_fs::open(&sibling).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    assert_eq!(
+        source_fs::listed_file_metadata(&sibling)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::PermissionDenied
+    );
+    fs::remove_file(&store).unwrap();
+    fs::create_dir(&store).unwrap();
+    fs::write(&sibling, "new").unwrap();
+    assert_eq!(source_fs::listed_file_metadata(&sibling).unwrap().len(), 3);
+}
+
 #[tokio::test]
 async fn streams_multiple_stores_and_finds_a_late_insert_on_the_next_walk() {
     let temp = tempfile::tempdir().unwrap();

@@ -299,12 +299,13 @@ pub(super) async fn discover_cursor_batches(
     if !access.is_current() || sender.is_closed() {
         return;
     }
-    let mut remaining = tokio::select! {
+    let (mut remaining, index) = tokio::select! {
         biased;
         _ = sender.closed() => return,
         sessions = discover_cursor_cli_and_legacy(home, now, since_secs, &access) => sessions,
     };
     let user = app_config_dir_in("Cursor", home).join("User");
+    let home = home.to_owned();
     let worker_sender = sender.clone();
     let runtime = tokio::runtime::Handle::current();
     let remaining = tokio::task::spawn_blocking(move || {
@@ -326,6 +327,15 @@ pub(super) async fn discover_cursor_batches(
                 };
                 let key = cursor_discovered_key(&candidate);
                 if emitted.insert(key.clone()) {
+                    runtime.block_on(index.supplement_composer(
+                        &home,
+                        &mut candidate,
+                        &access,
+                        remaining.get(&key),
+                    ));
+                    if !access.is_current() || worker_sender.is_closed() {
+                        return ControlFlow::Break(());
+                    }
                     if let Some(other) = remaining.remove(&key) {
                         merge_cursor_candidate_metadata(&mut candidate, &other);
                     }

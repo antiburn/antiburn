@@ -25,6 +25,74 @@ fn insert_fingerprint_work(store: &Store, id: &str, next_attempt: i64) {
 }
 
 #[test]
+fn idle_v2_upgrade_blocks_evidence_until_rehash_and_survives_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    insert_fingerprint_work(&store, "idle", 180_000);
+    insert_fingerprint_work(&store, "legacy", 180_000);
+    store.lock().execute_batch(
+        "UPDATE session SET source_fingerprint='sv1:db:1:3',source_generation=5,
+            strict_fingerprint_pending=0,updated_at_epoch=1,activity_cursor='preserved';
+         UPDATE session SET source_format='\"open_code_sqlite_v2\"' WHERE session_id='legacy';
+         INSERT INTO session_evidence(environment_key,agent,session_id) VALUES('native','opencode','idle');"
+    ).unwrap();
+    store
+        .lock()
+        .execute("DELETE FROM setting WHERE key=?1", [super::V2_HASH_UPGRADE])
+        .unwrap();
+    drop(store);
+    let store = Store::open(directory.path()).unwrap();
+    let now = 100_000;
+    assert!(
+        store
+            .claim_next_evidence(&["opencode"], now, 60)
+            .unwrap()
+            .is_none()
+    );
+    let work = store
+        .claim_source_fingerprints(now, &HashSet::new(), 1, now, || false)
+        .unwrap();
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].key.session_id, "idle");
+    assert!(
+        !store
+            .complete_source_fingerprint(&work[0], "stopped", now, || true)
+            .unwrap()
+    );
+    drop(store);
+    let store = Store::open(directory.path()).unwrap();
+    let retry = store
+        .claim_source_fingerprints(now, &HashSet::new(), 1, now, || false)
+        .unwrap();
+    assert!(
+        store
+            .complete_source_fingerprint(&retry[0], "sv1:db:2:3", now, || false)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .complete_source_fingerprint(&work[0], "stale", now, || false)
+            .unwrap()
+    );
+    assert!(
+        store
+            .claim_next_evidence(&["opencode"], now, 60)
+            .unwrap()
+            .is_some()
+    );
+    drop(store);
+    let store = Store::open(directory.path()).unwrap();
+    assert!(
+        store
+            .claim_source_fingerprints(now + 1, &HashSet::new(), 2, now + 1, || false)
+            .unwrap()
+            .is_empty()
+    );
+    let state:(i64,String,String)=store.lock().query_row("SELECT source_generation,source_fingerprint,activity_cursor FROM session WHERE session_id='idle'",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap();
+    assert_eq!(state, (6, "sv1:db:2:3".into(), "preserved".into()));
+}
+
+#[test]
 fn hidden_aliases_take_no_queue_slots_or_fingerprint_wakeups() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open_in_memory(directory.path()).unwrap();

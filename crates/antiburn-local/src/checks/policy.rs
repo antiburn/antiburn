@@ -53,6 +53,8 @@ pub struct SpeedPolicy {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PremiumPolicy {
     pub reviewed: bool,
+    /// Model IDs that have no reviewed aliases.
+    pub exact: BTreeSet<String>,
     /// A canonical key is premium when it contains any listed substring.
     pub substrings: Vec<String>,
     /// A canonical key is premium when it starts with any listed prefix.
@@ -66,9 +68,11 @@ impl PremiumPolicy {
         if self.exceptions.contains(canonical) {
             return false;
         }
-        self.substrings
-            .iter()
-            .any(|s| canonical.contains(s.as_str()))
+        self.exact.contains(canonical)
+            || self
+                .substrings
+                .iter()
+                .any(|s| canonical.contains(s.as_str()))
             || self
                 .prefixes
                 .iter()
@@ -133,6 +137,7 @@ impl Default for ReportCatalogs {
                 },
                 premium: PremiumPolicy {
                     reviewed: true,
+                    exact: BTreeSet::new(),
                     substrings: ["opus", "fable", "mythos"]
                         .into_iter()
                         .map(str::to_owned)
@@ -163,6 +168,7 @@ impl Default for ReportCatalogs {
                 },
                 premium: PremiumPolicy {
                     reviewed: true,
+                    exact: BTreeSet::from(["gpt-6.3-astra".to_owned()]),
                     substrings: Vec::new(),
                     prefixes: vec![
                         "gpt-6-astra".to_owned(),
@@ -188,6 +194,7 @@ impl Default for ReportCatalogs {
             FamilyPolicy {
                 premium: PremiumPolicy {
                     reviewed: true,
+                    exact: BTreeSet::new(),
                     substrings: vec!["pro".to_owned()],
                     prefixes: Vec::new(),
                     exceptions: BTreeSet::new(),
@@ -198,7 +205,7 @@ impl Default for ReportCatalogs {
         );
         families.insert(ModelFamily::Unknown, FamilyPolicy::default());
         Self {
-            revision: 8,
+            revision: 9,
             depth_cap_tokens: 400_000,
             families,
             model_replacements: default_registry(),

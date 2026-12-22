@@ -238,7 +238,7 @@ fn supports_subagents_only_for_subagent_vendors() {
         (AgentKind::OpenCode, false),
         (AgentKind::AmpCode, false),
         (AgentKind::Windsurf, false),
-        (AgentKind::Pi, false),
+        (AgentKind::Pi, true),
     ] {
         assert_eq!(
             Explorers::DISK.get(&agent).supports_subagents(),

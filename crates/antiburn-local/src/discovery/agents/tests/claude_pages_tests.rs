@@ -335,7 +335,7 @@ async fn native_pages_preserve_companion_precedence_and_cowork_sources() {
     );
     let mut expected = super::super::discover_recent_in(home.path(), NOW, 10).await;
     expected.sort_by_key(SessionLog::source_label);
-    assert_eq!(actual.len(), 4);
+    assert_eq!(actual.len(), 5);
     assert_eq!(actual.len(), expected.len());
     for (actual, expected) in actual.iter().zip(expected) {
         assert_eq!(actual.source_label(), expected.source_label());

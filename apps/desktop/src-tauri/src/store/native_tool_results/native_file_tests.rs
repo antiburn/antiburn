@@ -700,7 +700,7 @@ fn prior_receipt(store: &Store, parser_revision: i64, now: i64) {
 
 #[test]
 fn compatible_parser_receipts_keep_partial_records_baselines_and_completed_results() {
-    for parser_revision in [63, 64, 65, 66, 67] {
+    for parser_revision in [63, 64, 65, 66, 67, 68, 69] {
         let lines: Vec<_> = CLAUDE_RESULTS.split_inclusive('\n').collect();
         let pending = lines[4];
         let split = pending.len() / 2;
@@ -733,7 +733,7 @@ fn compatible_parser_receipts_keep_partial_records_baselines_and_completed_resul
         );
         assert!(idle.pending_tail);
         assert!(idle.results.is_empty() && idle.evidence.events.is_empty());
-        if matches!(parser_revision, 65..=67) {
+        if matches!(parser_revision, 65..=69) {
             assert_eq!(serde_json::to_string(&idle.cursor).unwrap(), saved);
             assert_eq!(
                 store
@@ -760,7 +760,7 @@ fn compatible_parser_receipts_keep_partial_records_baselines_and_completed_resul
         let coverage = &after[publications.len()..];
         assert_eq!(
             coverage.len(),
-            usize::from(matches!(parser_revision, 65..=67))
+            usize::from(matches!(parser_revision, 65..=69))
         );
         for publication in coverage {
             assert_eq!(
@@ -819,8 +819,88 @@ fn compatible_parser_receipts_keep_partial_records_baselines_and_completed_resul
 }
 
 #[test]
+fn parser_68_pending_claude_309_call_keeps_its_frontier_and_missing_facts() {
+    let source = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../crates/antiburn-local/tests/fixtures/native_tool_facts/claude_309.jsonl"
+    ))
+    .replace("\"facts\"", "\"scope-test\"");
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
+    let (directory, store, input) = fixture(&lines[..2].concat());
+    let (claim, first) = next_page(&store, &input, 100);
+    assert!(first.results.is_empty());
+    store
+        .publish_native_file_page(&claim, &first, &[], 100)
+        .unwrap();
+
+    // Parser 68 saved the call identity and arguments for 2.1.309. It saved
+    // requester facts only for 2.1.278. Recreate both byte counters as well.
+    let mut saved = serde_json::to_value(&first.cursor).unwrap();
+    let parser = &mut saved["adapter"]["Claude"]["parser"];
+    let call = &mut parser["native_calls"]["read-1"];
+    assert!(call["facts"].is_object());
+    let retained = ["name", "record_id", "arguments"]
+        .iter()
+        .map(|key| call[*key].as_str().unwrap().len())
+        .sum::<usize>();
+    call["facts"] = Value::Null;
+    call["retained_bytes"] = json!(retained);
+    parser["native_call_bytes"] = json!("read-1".len() + retained);
+    store
+        .lock()
+        .execute(
+            "UPDATE native_file_delivery SET cursor_json = ?1",
+            [saved.to_string()],
+        )
+        .unwrap();
+    prior_receipt(&store, 68, 101);
+    drop(store);
+
+    let store = Store::open(directory.path()).unwrap();
+    append(&input, lines[2]);
+    let (claim, resumed) = next_page(&store, &input, 101);
+    assert_eq!(claim.parser_revision, Some(68));
+    assert!(!claim.reset);
+    assert_eq!(resumed.bytes_read, lines[2].len() as u64);
+    assert_eq!(resumed.cursor.offset(), source.len() as u64);
+    assert_eq!(resumed.baseline_offset, first.baseline_offset);
+    assert_eq!(
+        resumed.cursor.evidence_baseline_offset(),
+        first.cursor.evidence_baseline_offset()
+    );
+    assert_eq!(resumed.results.len(), 1);
+    let result = &resumed.results[0];
+    assert!(result.live_eligible);
+    assert_eq!(result.observation.call_id.as_deref(), Some("read-1"));
+    assert_eq!(result.observation.tool_name.as_deref(), Some("Read"));
+    assert!(result.observation.facts.is_none());
+    store
+        .publish_native_file_page(&claim, &resumed, &[], 101)
+        .unwrap();
+
+    let mut next_call: Value = serde_json::from_str(lines[1]).unwrap();
+    next_call["uuid"] = json!("next-call");
+    next_call["parentUuid"] = json!("result");
+    next_call["message"]["content"][0]["id"] = json!("read-2");
+    let mut next_result: Value = serde_json::from_str(lines[2]).unwrap();
+    next_result["uuid"] = json!("next-result");
+    next_result["parentUuid"] = json!("next-call");
+    next_result["message"]["content"][0]["tool_use_id"] = json!("read-2");
+    append(&input, &format!("{next_call}\n{next_result}\n"));
+    let (claim, fresh) = next_page(&store, &input, 102);
+    assert_eq!(claim.parser_revision, Some(PARSER_REVISION));
+    assert_eq!(fresh.results.len(), 1);
+    let result = &fresh.results[0].observation;
+    assert_eq!(result.call_id.as_deref(), Some("read-2"));
+    assert_eq!(
+        result.facts.as_ref().unwrap().requester.fast_mode,
+        Some(true)
+    );
+}
+
+#[test]
 fn compatible_parser_receipts_keep_pending_output_without_reading_or_replaying_completed_results() {
-    for parser_revision in [64, 65, 66, 67] {
+    for parser_revision in [64, 65, 66, 67, 68, 69] {
         let lines: Vec<_> = CLAUDE_RESULTS.lines().collect();
         let mut call: Value = serde_json::from_str(lines[1]).unwrap();
         call["message"]["content"] = json!(
@@ -1035,6 +1115,12 @@ fn native_cursor_loader_requires_exact_parser_and_cursor_revision_pairs() {
         (67, 1, false),
         (67, 4, false),
         (67, 5, true),
+        (68, 1, false),
+        (68, 4, false),
+        (68, 5, true),
+        (69, 1, false),
+        (69, 4, false),
+        (69, 5, true),
         (PARSER_REVISION, 1, false),
         (PARSER_REVISION, 4, false),
         (PARSER_REVISION, 5, true),
@@ -1042,6 +1128,8 @@ fn native_cursor_loader_requires_exact_parser_and_cursor_revision_pairs() {
         (65, 6, false),
         (66, 6, false),
         (67, 6, false),
+        (68, 6, false),
+        (69, 6, false),
         (PARSER_REVISION, 6, false),
     ] {
         let (_directory, store, input) = fixture(CLAUDE_RESULTS);
@@ -1078,7 +1166,7 @@ fn native_cursor_loader_requires_exact_parser_and_cursor_revision_pairs() {
             assert_eq!(loaded.baseline_offset(), first.baseline_offset);
             assert_eq!(
                 serde_json::to_string(&loaded).unwrap().contains(CANARY),
-                matches!(parser, 65..=67 | PARSER_REVISION)
+                matches!(parser, 65..=69 | PARSER_REVISION)
             );
         } else {
             store

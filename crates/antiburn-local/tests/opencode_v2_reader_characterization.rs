@@ -733,7 +733,7 @@ fn truncated_and_background_results_do_not_prove_complete_program_output() {
     );
     let mut sink = CaptureSink::default();
     OpenCodeV2SessionReader.visit(&input, &mut sink).unwrap();
-    assert!(sink.unusable.contains(&PartialReason::IncompleteTail));
+    assert!(!sink.unusable.contains(&PartialReason::IncompleteTail));
     let result = sink.contents[0]
         .parts
         .iter()
@@ -1114,8 +1114,13 @@ fn descendants_are_inclusive_and_delegation_uses_actual_child_history_not_curren
     assert_eq!(sink.events[1].thread_id.as_deref(), Some("ses_child"));
     assert!(sink.observations.iter().any(|observation| matches!(observation,
         EvidenceObservation::SubagentSpawn { child_model: Some(model), parent_call_id: Some(call), config_binding: Some(_), .. } if model == "actual-child-model" && call == "delegate-1")));
-    assert!(sink.observations.iter().any(|observation| matches!(observation,
-        EvidenceObservation::SubagentSpawn { child_model: Some(model), parent_call_id: Some(call), config_binding: None, .. } if model == "actual-child-model" && call == "delegate-2")));
+    assert_eq!(
+        sink.observations
+            .iter()
+            .filter(|o| matches!(o, EvidenceObservation::SubagentSpawn { .. }))
+            .count(),
+        1
+    );
     child["model"]["id"] = serde_json::json!("later-child-model");
     Connection::open(&path).unwrap().execute(
         "INSERT INTO session_message (id,session_id,type,seq,data) VALUES ('msg_child_later','ses_child','assistant',1,?1)", [child.to_string()],
@@ -1199,6 +1204,16 @@ fn proven_subagent_launches_exclude_continuations_provider_calls_and_unbound_chi
     assert_eq!(sink.events.len(), 2);
     assert_eq!(sink.events[0].subagent_launch_count(), 2);
     assert_eq!(sink.events[1].subagent_launch_count(), 0);
+    assert_eq!(
+        sink.observations
+            .iter()
+            .filter(|o| matches!(
+                o,
+                antiburn_local::analysis::EvidenceObservation::SubagentSpawn { .. }
+            ))
+            .count(),
+        2
+    );
     assert!(
         sink.events[0]
             .tools
@@ -1981,7 +1996,8 @@ fn truncated_companion_paths_are_not_opened_or_treated_as_complete_output() {
     let mut sink = CaptureSink::default();
     OpenCodeV2SessionReader.visit(&input, &mut sink).unwrap();
     assert!(
-        sink.unusable
+        !sink
+            .unusable
             .contains(&antiburn_local::analysis::PartialReason::IncompleteTail)
     );
     let results = sink
@@ -2137,14 +2153,184 @@ fn continued_or_background_children_do_not_inherit_an_old_child_model() {
         );
         let mut sink = CaptureSink::default();
         OpenCodeV2SessionReader.visit(&input, &mut sink).unwrap();
-        assert!(sink.observations.iter().any(|observation| matches!(
-            observation,
-            EvidenceObservation::SubagentSpawn {
-                child_model: None,
-                ..
-            }
-        )));
+        assert_eq!(
+            sink.observations.iter().any(|observation| matches!(
+                observation,
+                EvidenceObservation::SubagentSpawn {
+                    child_model: None,
+                    ..
+                }
+            )),
+            background
+        );
     }
+}
+
+#[test]
+fn known_attachments_keep_user_text_without_loading_or_emitting_media() {
+    use serde_json::json;
+    let (_dir, path, input) = fixture();
+    insert_value(
+        &path,
+        "user",
+        "user",
+        0,
+        json!({"time":{"created":1},"text":"Review","files":[
+            {"mime":"image/png","source":{"type":"uri","uri":"file:///private/absent.png"},"data":"YQ=="},
+            {"mime":"image/jpeg","source":{"type":"inline"},"uri":format!("media:{}","a".repeat(64))}
+        ]}),
+    );
+    let mut sink = CaptureSink::default();
+    OpenCodeV2SessionReader.visit(&input, &mut sink).unwrap();
+    assert!(sink.unusable.is_empty());
+    assert_eq!(sink.contents[0].parts.len(), 1);
+    assert_eq!(sink.contents[0].parts[0].text, "Review");
+}
+
+#[test]
+fn split_tool_bindings_use_native_keys_and_only_owned_edits_invalidate_claims() {
+    use antiburn_local::analysis::{PartialReason, jev_evidence::JevNativeFieldContainer};
+    use antiburn_local::discovery::agents::opencode::db_session_fingerprint_snapshot;
+    use serde_json::json;
+    let (_dir, path, input) = fixture();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(r#"CREATE TABLE session_part(session_id TEXT,message_id TEXT,ordinal INTEGER,type TEXT,call_id TEXT,data TEXT);
+        CREATE INDEX session_part_session_message_idx ON session_part(session_id,message_id,ordinal);
+        INSERT INTO session_part VALUES ('ses_v2','msg',2,'reasoning',NULL,'{"type":"reasoning","text":"private reasoning"}');"#).unwrap();
+    insert_value(&path, "msg", "assistant", 1, native_assistant(json!([])));
+    let tool = native_tool(
+        "shell",
+        "run",
+        json!({"command":"example"}),
+        json!({"status":"completed","exit":0}),
+        "first",
+    );
+    db.execute(
+        "INSERT INTO session_part VALUES ('ses_v2','msg',7,'tool','run',?1)",
+        [tool.to_string()],
+    )
+    .unwrap();
+    let hash = || {
+        let (_, (hash, rows)) =
+            db_session_fingerprint_snapshot(&path, "ses_v2", &|| false).unwrap();
+        format!("sv1:db:{hash}:{rows}")
+    };
+    let original = hash();
+    let mut sink = CaptureSink::default();
+    assert!(matches!(
+        OpenCodeV2SessionReader
+            .visit_db_claimed(&input, &original, &|| false, &mut sink)
+            .unwrap(),
+        VisitOutcome::AcceptedFull
+    ));
+    assert!(sink.events[0].has_thinking);
+    assert_eq!(sink.contents[0].parts.len(), 2);
+    let result = &sink.contents[0].parts[1];
+    assert_eq!(result.text, "first");
+    assert_eq!(result.tool_call_id.as_deref(), Some("run"));
+    let binding = &result.metadata.bindings[0];
+    assert_eq!(binding.native_record_id.as_deref(), Some("msg:7"));
+    assert_eq!(binding.container, JevNativeFieldContainer::Part);
+    assert_eq!(binding.pointer, "/state/content/0/text");
+    db.execute_batch("INSERT INTO session_part SELECT 'other',message_id,ordinal,type,call_id,data FROM session_part;
+        INSERT INTO session_part SELECT session_id,'unrelated',ordinal,type,call_id,data FROM session_part;").unwrap();
+    assert_eq!(hash(), original);
+    db.execute_batch("UPDATE session_part SET data=replace(data,'first','other') WHERE ordinal=7")
+        .unwrap();
+    let updated = hash();
+    assert_ne!(updated, original);
+    let mut sink = CaptureSink::default();
+    assert!(matches!(
+        OpenCodeV2SessionReader
+            .visit_db_claimed(&input, &original, &|| false, &mut sink)
+            .unwrap(),
+        VisitOutcome::SourceChanged(_)
+    ));
+    assert!(sink.events.is_empty());
+    assert!(matches!(
+        OpenCodeV2SessionReader
+            .visit_db_claimed(&input, &updated, &|| false, &mut sink)
+            .unwrap(),
+        VisitOutcome::AcceptedFull
+    ));
+    assert_eq!(sink.contents[0].parts[1].text, "other");
+    for sql in [
+        "UPDATE session_part SET call_id='wrong' WHERE ordinal=7",
+        "UPDATE session_part SET call_id='run' WHERE ordinal=7; INSERT INTO session_part SELECT * FROM session_part WHERE ordinal=7",
+    ] {
+        db.execute_batch(sql).unwrap();
+        let mut sink = CaptureSink::default();
+        OpenCodeV2SessionReader.visit(&input, &mut sink).unwrap();
+        assert!(sink.unusable.contains(&PartialReason::MalformedRecord));
+        assert!(sink.events[0].tools.is_empty());
+    }
+    db.execute_batch(
+        "UPDATE session_part SET data=zeroblob(8388609) WHERE rowid=(
+            SELECT max(rowid) FROM session_part
+            WHERE session_id='ses_v2' AND message_id='msg' AND ordinal=7)",
+    )
+    .unwrap();
+    let mut sink = CaptureSink::default();
+    OpenCodeV2SessionReader.visit(&input, &mut sink).unwrap();
+    assert!(sink.unusable.contains(&PartialReason::Oversized));
+    assert!(sink.events[0].tools.is_empty());
+}
+
+#[test]
+fn split_launch_counts_outlive_example_and_child_samples() {
+    use antiburn_local::analysis::{
+        EvidenceSource, EvidenceValue, SessionEvidenceAccumulator, SourceKind, TurnFacts,
+    };
+    use serde_json::json;
+    let (_dir, path, input) = fixture();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("ALTER TABLE session_v2 ADD COLUMN fork_session_id TEXT;
+        CREATE TABLE session_part(session_id TEXT,message_id TEXT,ordinal INTEGER,type TEXT,call_id TEXT,data TEXT);
+        CREATE INDEX session_part_session_message_idx ON session_part(session_id,message_id,ordinal);").unwrap();
+    insert_value(&path, "parent", "assistant", 0, native_assistant(json!([])));
+    for index in 0..80 {
+        let child = format!("child{:02}", index.min(66));
+        if index < 66 {
+            db.execute("INSERT INTO session_v2(id,parent_id,fork_session_id) VALUES (?1,'ses_v2',CASE WHEN ?2=65 THEN 'fork-source' END)",params![child,index]).unwrap();
+        }
+        let mut args = json!({"agent":"review","description":"Review","prompt":"Synthetic"});
+        if index > 66 {
+            args["sessionID"] = json!("child00");
+        }
+        let id = format!("launch{index}");
+        let tool = native_tool(
+            "subagent",
+            &id,
+            args,
+            json!({"sessionID":if index>66 {"child00"} else {&child},"status":"running"}),
+            "running",
+        );
+        db.execute(
+            "INSERT INTO session_part VALUES ('ses_v2','parent',?1,'tool',?2,?3)",
+            params![index, id, tool.to_string()],
+        )
+        .unwrap();
+    }
+    let mut sink = CaptureSink::default();
+    OpenCodeV2SessionReader.visit(&input, &mut sink).unwrap();
+    assert_eq!(sink.events[0].subagent_launch_count(), 65);
+    let mut evidence = SessionEvidenceAccumulator::new(EvidenceSource {
+        agent: input.agent.clone(),
+        session_id: input.session_id.clone(),
+        kind: SourceKind::from(&input.source),
+        capabilities: OpenCodeV2SessionReader.capabilities(&input),
+    });
+    OpenCodeV2SessionReader
+        .visit(&input, &mut evidence)
+        .unwrap();
+    let EvidenceValue::Partial { observed, .. } =
+        evidence.evidence(&TurnFacts::default()).subagents
+    else {
+        panic!("expected capped child evidence");
+    };
+    assert_eq!(observed.spawn_count, 65);
+    assert_eq!(observed.children.len(), 64);
+    assert_eq!(observed.examples.len(), 8);
 }
 
 #[test]

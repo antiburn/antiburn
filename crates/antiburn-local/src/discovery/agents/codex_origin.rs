@@ -76,6 +76,10 @@ struct Spawn {
 }
 
 impl Payload {
+    pub(super) fn is_fork_or_side_chat(&self) -> bool {
+        self.forked_from_id.is_some() || self.attached_thread
+    }
+
     pub(super) fn kind(&self, expected_id: &str) -> CodexRolloutKind {
         use CodexRolloutKind::*;
         if self.id != expected_id || !valid_thread_id(expected_id) {

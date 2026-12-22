@@ -8,11 +8,11 @@ use crate::analysis::model::{
 };
 use crate::analysis::rows::{MemoryTurnRowStore, TurnRowSink, TurnRowStore};
 use crate::analysis::{
-    CompositeSink, ContextWindowSource, EvidenceSource, EvidenceValue, NormalizedRecord,
-    PartialReason, RawSource, RecordCoverage, RecordSink, SessionCollector, SessionCoverageRecord,
-    SessionEvidence, SessionEvidenceAccumulator, SessionInput, SessionMetricsAccumulator,
-    SessionSummary, SourceCapabilities, SourceFormat, SourceKind, VisitOutcome, analyze_sources,
-    normalize_source, reader_for,
+    CompositeSink, ContextWindowSource, EvidenceObservation, EvidenceSource, EvidenceValue,
+    NormalizedRecord, PartialReason, RawSource, RecordCoverage, RecordSink, SessionCollector,
+    SessionCoverageRecord, SessionEvidence, SessionEvidenceAccumulator, SessionInput,
+    SessionMetricsAccumulator, SessionSummary, SourceCapabilities, SourceFormat, SourceKind,
+    VisitOutcome, analyze_sources, normalize_source, reader_for,
 };
 
 /// Runs `jsonl` through the Claude adapter into a [`CompositeSink`], the
@@ -253,11 +253,16 @@ fn claude_agent_tool_use_counts_as_a_subagent_spawn() {
 #[derive(Default)]
 struct CountingSink {
     records: usize,
+    missing_codex_joins: usize,
     finishes: usize,
 }
 
 impl RecordSink for CountingSink {
-    fn record(&mut self, _record: NormalizedRecord) {
+    fn record(&mut self, record: NormalizedRecord) {
+        if matches!(record, NormalizedRecord::Observation(fact) if matches!(*fact, EvidenceObservation::CodexJoinUnavailable))
+        {
+            self.missing_codex_joins += 1;
+        }
         self.records += 1;
     }
 
@@ -710,7 +715,7 @@ fn a_legacy_adapter_read_reports_unvalidated() {
 }
 
 #[test]
-fn a_legacy_adapter_stream_is_unchanged() {
+fn missing_codex_identity_adds_evidence_without_changing_metrics() {
     let source = concat!(
         r#"{"timestamp":"2024-06-01T12:00:00Z","type":"session_meta","payload":{"model":"gpt-5.4"}}"#,
         "\n",
@@ -735,7 +740,8 @@ fn a_legacy_adapter_stream_is_unchanged() {
 
     assert_eq!(outcome, VisitOutcome::Unvalidated);
     assert_eq!(actual, expected);
-    assert_eq!(counter.records, expected.events.len());
+    assert_eq!(counter.missing_codex_joins, 1);
+    assert_eq!(counter.records, expected.events.len() + 1);
     assert_eq!(counter.finishes, 1);
 }
 

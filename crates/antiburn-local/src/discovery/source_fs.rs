@@ -85,6 +85,35 @@ pub(super) fn read_dir(path: impl AsRef<Path>) -> std::io::Result<std::fs::ReadD
     admit(path.as_ref())?;
     std::fs::read_dir(path)
 }
+
+/// Read a file's listing metadata without following a replaced leaf.
+/// Recheck each ancestor even when the iterator still holds the directory open.
+pub(super) fn listed_file_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(unix)]
+    {
+        if !crate::paths::protected::project_access_decision(path, &Default::default()).is_allowed()
+        {
+            return Err(access_deferred());
+        }
+        admit(path.parent().ok_or_else(access_deferred)?)?;
+    }
+    #[cfg(not(unix))]
+    admit(path)?;
+    // A renamed directory can leave the iterator attached to an old checkout.
+    let metadata = std::fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(access_deferred());
+        }
+    }
+    if !metadata.is_file() {
+        return Err(access_deferred());
+    }
+    Ok(metadata)
+}
 pub(super) fn metadata(path: impl AsRef<Path>) -> std::io::Result<std::fs::Metadata> {
     admit(path.as_ref())?;
     std::fs::metadata(path)
@@ -130,8 +159,8 @@ pub(super) mod asynchronous {
         tokio::fs::read_dir(path).await
     }
     pub(crate) async fn metadata(path: impl AsRef<Path>) -> std::io::Result<std::fs::Metadata> {
-        admit(path.as_ref())?;
-        tokio::fs::metadata(path).await
+        let path = path.as_ref().to_owned();
+        tokio::task::spawn_blocking(move || super::metadata(path)).await?
     }
     pub(crate) async fn read(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
         admit(path.as_ref())?;
@@ -142,8 +171,9 @@ pub(super) mod asynchronous {
         tokio::fs::read_to_string(path).await
     }
     pub(crate) async fn open(path: impl AsRef<Path>) -> std::io::Result<tokio::fs::File> {
-        admit(path.as_ref())?;
-        tokio::fs::File::open(path).await
+        let path = path.as_ref().to_owned();
+        let file = tokio::task::spawn_blocking(move || super::open(path)).await??;
+        Ok(tokio::fs::File::from_std(file))
     }
     pub(crate) async fn try_exists(path: impl AsRef<Path>) -> std::io::Result<bool> {
         admit(path.as_ref())?;

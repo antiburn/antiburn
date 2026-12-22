@@ -11,7 +11,6 @@ use super::{
     AgentKind, DiscoveryBatch, ForkJobLog, SessionLog, SessionSource, file_mtime,
     file_mtime_epoch_blocking, interactive_fork_jobs, is_audit_log, is_cli_session_id,
     log_roots_in, merge_session_log, read_desktop_manifest, recent_desktop_manifest_files,
-    subagents_dir_mtime_epoch_blocking,
 };
 use crate::discovery::{agents::claude_subagents, source_fs};
 
@@ -314,7 +313,7 @@ struct TranscriptPages {
 struct ParentActivity {
     path: PathBuf,
     updated_at: i64,
-    children: Option<ReadDir>,
+    children: Option<claude_subagents::ChildEntries>,
 }
 
 /// Visit project directories in lookup order without keeping a project list.
@@ -455,7 +454,7 @@ impl TranscriptPages {
 
 impl ParentActivity {
     /// Use the transcript entry for both fresh and stale parents. A stale
-    /// transcript needs a real session directory and a recent child roster.
+    /// transcript needs a real session directory.
     fn open(path: PathBuf, cutoff: i64) -> Option<Self> {
         path.file_name()?.to_str()?;
         if !path.extension()?.to_str()?.eq_ignore_ascii_case("jsonl") || is_audit_log(&path) {
@@ -465,8 +464,7 @@ impl ParentActivity {
         let children = claude_subagents::subagents_dir(&path).and_then(|dir| {
             if updated_at < cutoff {
                 let session = dir.parent()?;
-                if subagents_dir_mtime_epoch_blocking(&path).is_none_or(|mtime| mtime < cutoff)
-                    || source_fs::admit(session).is_err()
+                if source_fs::admit(session).is_err()
                     || !std::fs::symlink_metadata(session).is_ok_and(|metadata| metadata.is_dir())
                 {
                     return None;
@@ -474,7 +472,7 @@ impl ParentActivity {
             }
             #[cfg(any(test, feature = "test-instrumentation"))]
             super::record_tracked_subagent_sweep(&path);
-            source_fs::read_dir(dir).ok()
+            claude_subagents::ChildEntries::open(dir)
         });
         Some(Self {
             path,
@@ -488,13 +486,10 @@ impl ParentActivity {
         let Some(entry) = self.children.as_mut().and_then(Iterator::next) else {
             return false;
         };
-        if let Ok(entry) = entry {
-            let path = entry.path();
-            if claude_subagents::is_subagent_transcript(&path)
-                && let Some(mtime) = file_mtime_epoch_blocking(&path)
-            {
-                self.updated_at = self.updated_at.max(mtime);
-            }
+        if let Some(path) = entry
+            && let Some(mtime) = file_mtime_epoch_blocking(&path)
+        {
+            self.updated_at = self.updated_at.max(mtime);
         }
         true
     }

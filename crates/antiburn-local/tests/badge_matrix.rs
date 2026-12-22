@@ -643,13 +643,8 @@ fn matrix() -> Vec<Row> {
             badge: ModelOverthinking,
             expected: NotAssessed(SignalMissing),
         },
-        // OverpoweredSubagents:Finding needs a genuine `scope = 'delegated'` turn.
-        // For Codex that scope only comes from a discovered child rollout file
-        // (apps/desktop's `discovery/agents/codex_subagents.rs`, joined via
-        // `~/.codex/state_5.sqlite`'s `thread_spawn_edges`), which lives outside
-        // this crate's `SessionInput -> composite sink` pipeline. Not
-        // constructible here; the eligible/not-eligible split is unaffected
-        // since `spawn_agent.jsonl` still keeps the detector eligible.
+        // The paired rollout tests in claude_codex_checks.rs exercise both
+        // delegation findings with a native launch and owned child usage.
         Row {
             harness: "codex",
             fixture: "records_all_kinds",
@@ -669,8 +664,6 @@ fn matrix() -> Vec<Row> {
             badge: ObsoleteModel,
             expected: Finding,
         },
-        // FastModeOveruse:Finding has the same `scope = 'delegated'` gap as
-        // OverpoweredSubagents:Finding above.
         Row {
             harness: "codex",
             fixture: "service_tier_priority",

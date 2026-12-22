@@ -315,6 +315,43 @@ async fn a_growing_transcript_with_a_child_matches_fresh_full_reads_at_every_ste
     }
 }
 
+#[tokio::test]
+async fn an_unfinished_record_drops_the_snapshot_before_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("parent.jsonl");
+    let database = tmp.path().join("store");
+    let id = "partial-record";
+    let key = record(id).key;
+    let first = lines("parent", 0..2, 0);
+    let next = assistant_line("parent", 2, 0);
+    let partial = format!("{first}{}", next.trim_end());
+    let complete = format!("{partial}\n");
+    let appended = format!("{complete}{}", assistant_line("parent", 3, 0));
+    for (step, (content, expected_mode)) in [
+        (first, SourcePublishMode::Full),
+        (partial, SourcePublishMode::Resumed),
+        (complete, SourcePublishMode::Full),
+        (appended, SourcePublishMode::Resumed),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        std::fs::write(&path, &content).unwrap();
+        let store = Store::open(&database).unwrap();
+        let now = 1_770_200_000 + step as i64;
+        let modes = run_worker_step(&store, id, now, step == 0, &path, None).await;
+        assert_eq!(modes.get(id), Some(&expected_mode), "step {step}");
+        let fence = store.evidence(&key).unwrap().unwrap().claim_fence;
+        let rows = FencedTurnRowStore::new(store.clone(), key.clone(), fence);
+        assert_eq!(
+            rows.read_resume(id).unwrap().is_some(),
+            content.ends_with('\n')
+        );
+        let reference = fresh_full_read(id, now, &path, None).await;
+        assert_projections_match(&store, &reference, id, &format!("restart {step}"));
+    }
+}
+
 /// A resume snapshot stored under a revision the worker no longer
 /// recognizes (simulating a leftover row from before a revision bump) must
 /// be ignored, not restored: the next pass falls back to a full bootstrap

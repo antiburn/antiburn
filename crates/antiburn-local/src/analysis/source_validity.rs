@@ -7,16 +7,14 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::analysis::interface::SourceChangedReason;
 use crate::discovery::source_version::{
     FINGERPRINT_HEAD_BYTES, FingerprintInputs, SourceStat, head_hash_of,
 };
 
-/// Bytes of trailing window a [`ResumePoint`] hashes, ending at its
-/// `offset`. Matches [`FINGERPRINT_HEAD_BYTES`]: large enough to make a
-/// coincidental hash collision after a rewrite very unlikely, small enough
-/// to hash on every resume without a noticeable read.
+/// Size of each sampled window for native file delivery.
 pub const RESUME_TAIL_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,18 +42,20 @@ impl std::fmt::Display for NativeFileReadError {
 
 impl std::error::Error for NativeFileReadError {}
 
-/// A verified point to resume a stream from: the byte offset already
-/// consumed, and a hash of the window before it.
-///
-/// [`PinnedSource::open_resumed`] trusts this offset only when the trailing
-/// window still hashes to `tail_hash` — a rewrite inside that window (not
-/// just an append after it) invalidates the resume.
+/// The consumed byte count and SHA-256 digest of those exact bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumePoint {
     pub offset: u64,
-    pub tail_hash: u64,
-    /// `min(offset, RESUME_TAIL_BYTES)`. Zero when `offset` is zero.
-    pub tail_len: u32,
+    pub prefix_digest: [u8; 32],
+}
+
+impl Default for ResumePoint {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            prefix_digest: Sha256::digest([]).into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +102,8 @@ pub struct PinnedSource {
     /// against the claimed boundary.
     base_offset: u64,
     consumed: u64,
+    prefix: Option<Sha256>,
+    at_record_boundary: bool,
 }
 
 impl PinnedSource {
@@ -128,56 +130,59 @@ impl PinnedSource {
             claim,
             base_offset: 0,
             consumed: 0,
+            prefix: Some(Sha256::new()),
+            at_record_boundary: true,
         }))
     }
 
-    /// Opens the path and validates it the same way [`Self::open`] does,
-    /// plus a resume-specific check: the file must be at least
-    /// `resume.offset` bytes, and the window
-    /// `[resume.offset - resume.tail_len, resume.offset)` must still hash to
-    /// `resume.tail_hash`. Either failure returns
-    /// [`SourceChangedReason::ResumeTailMismatch`] — a rewrite inside the
-    /// tail window, not just an append after it, invalidates the resume.
+    /// Verify all prior bytes before the caller restores any records.
     pub fn open_resumed(
         path: &Path,
         claim: SourceClaim,
         resume: &ResumePoint,
     ) -> anyhow::Result<PinnedOpen> {
-        if u64::from(resume.tail_len) != resume.offset.min(RESUME_TAIL_BYTES) {
+        Self::open_resumed_with_cancel(path, claim, resume, &|| false)
+    }
+
+    /// Check cancellation between bounded reads of the saved prefix.
+    pub(crate) fn open_resumed_with_cancel(
+        path: &Path,
+        claim: SourceClaim,
+        resume: &ResumePoint,
+        cancel: &dyn Fn() -> bool,
+    ) -> anyhow::Result<PinnedOpen> {
+        let mut source = match Self::open(path, claim)? {
+            Ok(source) => source,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        if !source.verify_resume_prefix(resume, cancel)? {
             return Ok(Err(SourceChangedReason::ResumeTailMismatch));
         }
-        let mut file = File::open(path)?;
-        let stat = stat_from_handle(&file)?;
-        if stat.identity != claim.identity {
-            return Ok(Err(SourceChangedReason::IdentityMismatch));
+        source.base_offset = resume.offset;
+        source.consumed = 0;
+        Ok(Ok(source))
+    }
+
+    /// Keep the hash state for the suffix so each byte enters the digest once.
+    fn verify_resume_prefix(
+        &mut self,
+        resume: &ResumePoint,
+        cancel: &dyn Fn() -> bool,
+    ) -> anyhow::Result<bool> {
+        if resume.offset > self.claim.boundary {
+            return Ok(false);
         }
-        if stat.size < claim.boundary {
-            return Ok(Err(SourceChangedReason::ShortAtOpen {
-                size: stat.size,
-                boundary: claim.boundary,
-            }));
+        if resume.offset > 0 {
+            let mut reader = self.reader(resume.offset);
+            let mut buffer = vec![0; super::framing::SCAN_QUANTUM_BYTES];
+            loop {
+                anyhow::ensure!(!cancel(), "resume verification was cancelled");
+                if reader.read(&mut buffer)? == 0 {
+                    break;
+                }
+            }
         }
-        let head_hash = read_head_hash(&mut file, claim.boundary)?;
-        if claim.head_hash.is_some() && claim.head_hash != Some(head_hash) {
-            return Ok(Err(SourceChangedReason::HeadRegionMismatch));
-        }
-        if stat.size < resume.offset {
-            return Ok(Err(SourceChangedReason::ResumeTailMismatch));
-        }
-        let tail_start = resume.offset - u64::from(resume.tail_len);
-        file.seek(SeekFrom::Start(tail_start))?;
-        let mut tail = vec![0_u8; resume.tail_len as usize];
-        file.read_exact(&mut tail)?;
-        if head_hash_of(&tail) != resume.tail_hash {
-            return Ok(Err(SourceChangedReason::ResumeTailMismatch));
-        }
-        file.seek(SeekFrom::Start(0))?;
-        Ok(Ok(Self {
-            file,
-            claim,
-            base_offset: 0,
-            consumed: 0,
-        }))
+        Ok(self.at_record_boundary && self.resume_point()? == *resume)
     }
 
     pub fn claim(&self) -> &SourceClaim {
@@ -190,27 +195,27 @@ impl PinnedSource {
 
     /// Reads from offset zero and delivers at most `limit` bytes.
     pub fn reader(&mut self, limit: u64) -> PinnedReader<'_> {
-        self.base_offset = 0;
-        self.consumed = 0;
-        let seek_error = self.file.seek(SeekFrom::Start(0)).err();
-        PinnedReader {
-            file: &mut self.file,
-            consumed: &mut self.consumed,
-            remaining: limit,
-            seek_error,
-        }
+        self.reader_from(0, limit)
     }
 
     /// Reads from `offset` and delivers at most `limit` bytes. Pairs with
     /// [`Self::open_resumed`]: `offset` is normally the [`ResumePoint`] it
     /// verified.
     pub fn reader_from(&mut self, offset: u64, limit: u64) -> PinnedReader<'_> {
+        if offset == 0 {
+            self.prefix = Some(Sha256::new());
+            self.at_record_boundary = true;
+        } else if offset != self.base_offset + self.consumed {
+            self.prefix = None;
+        }
         self.base_offset = offset;
         self.consumed = 0;
         let seek_error = self.file.seek(SeekFrom::Start(offset)).err();
         PinnedReader {
             file: &mut self.file,
             consumed: &mut self.consumed,
+            prefix: self.prefix.as_mut(),
+            at_record_boundary: &mut self.at_record_boundary,
             remaining: limit,
             seek_error,
         }
@@ -238,21 +243,24 @@ impl PinnedSource {
         Ok(None)
     }
 
-    /// Builds a [`ResumePoint`] for the position this source has read to so
-    /// far (`base_offset` plus bytes consumed by the last reader), hashing
-    /// the [`RESUME_TAIL_BYTES`] window immediately before it. Call after a
-    /// successful read and [`Self::recheck_prefix`], the same way
-    /// [`Self::claim`] describes a validated state.
-    pub fn resume_point(&mut self) -> anyhow::Result<ResumePoint> {
+    /// An unfinished line changes parser and evidence state. Discard the
+    /// whole snapshot even when the line contains valid JSON.
+    pub(crate) fn at_record_boundary(&self) -> bool {
+        self.at_record_boundary
+    }
+
+    /// Use the bytes delivered to the reader. A second file read could
+    /// include a rewrite that the parser never saw.
+    pub fn resume_point(&self) -> anyhow::Result<ResumePoint> {
+        anyhow::ensure!(self.at_record_boundary, "cannot resume inside a record");
         let offset = self.base_offset.saturating_add(self.consumed);
-        let tail_len = offset.min(RESUME_TAIL_BYTES);
-        self.file.seek(SeekFrom::Start(offset - tail_len))?;
-        let mut tail = vec![0_u8; tail_len as usize];
-        self.file.read_exact(&mut tail)?;
+        let prefix = self
+            .prefix
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing prefix bytes"))?;
         Ok(ResumePoint {
             offset,
-            tail_hash: head_hash_of(&tail),
-            tail_len: u32::try_from(tail_len).unwrap_or(u32::MAX),
+            prefix_digest: prefix.clone().finalize().into(),
         })
     }
 
@@ -272,13 +280,21 @@ impl PinnedSource {
     }
 }
 
+/// A sampled window in the native delivery cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NativeFilePoint {
+    pub offset: u64,
+    tail_hash: u64,
+    tail_len: u32,
+}
+
 /// Bounded anchors for native file delivery. They do not prove the omitted prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct NativeFileAnchor {
     pub identity: Option<String>,
     pub boundary: u64,
-    pub head: ResumePoint,
-    pub tail: ResumePoint,
+    pub head: NativeFilePoint,
+    pub tail: NativeFilePoint,
 }
 
 pub(crate) struct NativeFileSource {
@@ -328,14 +344,14 @@ impl NativeFileSource {
         Ok(bytes)
     }
 
-    pub fn point(&mut self, offset: u64) -> anyhow::Result<ResumePoint> {
+    pub fn point(&mut self, offset: u64) -> anyhow::Result<NativeFilePoint> {
         let tail_len = offset.min(RESUME_TAIL_BYTES);
         let bytes = self.read(offset - tail_len, tail_len)?;
         anyhow::ensure!(
             bytes.len() as u64 == tail_len,
             NativeFileReadError::SourceChanged
         );
-        Ok(ResumePoint {
+        Ok(NativeFilePoint {
             offset,
             tail_len: tail_len as u32,
             tail_hash: head_hash_of(&bytes),
@@ -385,6 +401,8 @@ impl NativeFileSource {
 pub struct PinnedReader<'a> {
     file: &'a mut File,
     consumed: &'a mut u64,
+    prefix: Option<&'a mut Sha256>,
+    at_record_boundary: &'a mut bool,
     remaining: u64,
     seek_error: Option<io::Error>,
 }
@@ -400,6 +418,12 @@ impl Read for PinnedReader<'_> {
         let available = usize::try_from(self.remaining).unwrap_or(usize::MAX);
         let read_limit = buffer.len().min(available);
         let read = self.file.read(&mut buffer[..read_limit])?;
+        if read > 0 {
+            if let Some(prefix) = &mut self.prefix {
+                prefix.update(&buffer[..read]);
+            }
+            *self.at_record_boundary = buffer[read - 1] == b'\n';
+        }
         self.remaining -= read as u64;
         *self.consumed += read as u64;
         Ok(read)
@@ -645,6 +669,65 @@ mod tests {
     }
 
     #[test]
+    fn verification_stops_on_cancellation_before_the_next_block() {
+        let dir = TempDir::new().unwrap();
+        let bytes = vec![b'\n'; 2 * super::super::framing::SCAN_QUANTUM_BYTES];
+        let path = write_source(&dir, "cancel.jsonl", &bytes);
+        let mut source = PinnedSource::open(&path, claim_for_path(&path))
+            .unwrap()
+            .unwrap();
+        let point = ResumePoint {
+            offset: bytes.len() as u64,
+            prefix_digest: Sha256::digest(&bytes).into(),
+        };
+        let started = std::cell::Cell::new(false);
+        let error = source
+            .verify_resume_prefix(&point, &|| started.replace(true))
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        assert_eq!(source.consumed(), point.offset / 2);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn measure_resume_verification_without_discovery_or_head_reads() {
+        fn thread_cpu() -> Duration {
+            let mut time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: The clock writes one timespec to a valid local value.
+            let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+            assert_eq!(result, 0);
+            Duration::new(
+                time.tv_sec.try_into().unwrap(),
+                time.tv_nsec.try_into().unwrap(),
+            )
+        }
+
+        let dir = TempDir::new().unwrap();
+        let bytes = vec![b'\n'; 1024 * 1024];
+        let path = write_source(&dir, "verify.jsonl", &bytes);
+        let mut source = PinnedSource::open(&path, claim_for_path(&path))
+            .unwrap()
+            .unwrap();
+        let point = ResumePoint {
+            offset: bytes.len() as u64,
+            prefix_digest: Sha256::digest(&bytes).into(),
+        };
+        let start = thread_cpu();
+        assert!(source.verify_resume_prefix(&point, &|| false).unwrap());
+        let elapsed = thread_cpu() - start;
+        assert_eq!(source.consumed(), point.offset);
+        eprintln!(
+            "resume verification: bytes={} extra_vs_tail={} thread_cpu_ns={}",
+            source.consumed(),
+            source.consumed() - RESUME_TAIL_BYTES,
+            elapsed.as_nanos()
+        );
+    }
+
+    #[test]
     fn resume_after_append_reads_only_the_suffix() {
         let directory = TempDir::new().expect("tempdir");
         let path = write_source(&directory, "session.jsonl", b"first record\n");
@@ -716,9 +799,10 @@ mod tests {
     #[test]
     fn a_same_size_tail_rewrite_past_the_head_region_is_detected() {
         let directory = TempDir::new().expect("tempdir");
-        let head = vec![b'a'; FINGERPRINT_HEAD_BYTES + 1024];
+        let mut head = vec![b'a'; FINGERPRINT_HEAD_BYTES + 1024];
+        head.push(b'\n');
         let path = write_source(&directory, "session.jsonl", &head);
-        let claim = claim_for_offset(&path, FINGERPRINT_HEAD_BYTES as u64);
+        let claim = claim_for_path(&path);
         let mut pinned = PinnedSource::open(&path, claim.clone())
             .expect("open pinned source")
             .expect("matching source");
@@ -753,11 +837,7 @@ mod tests {
         let directory = TempDir::new().expect("tempdir");
         let path = write_source(&directory, "session.jsonl", b"");
         let claim = claim_for_offset(&path, 0);
-        let resume = ResumePoint {
-            offset: 0,
-            tail_hash: head_hash_of(&[]),
-            tail_len: 0,
-        };
+        let resume = ResumePoint::default();
         std::fs::write(&path, b"first record\n").expect("grow source");
 
         let mut resumed = PinnedSource::open_resumed(&path, claim, &resume)

@@ -58,6 +58,47 @@ impl LocalSource {
     }
 }
 
+/// Match Desktop's provider_session_id rules. Leave legacy IDs and malformed keys intact.
+fn provider_session_id(identity: &SessionIdentity) -> &str {
+    let key = identity.session_id.as_str();
+    let prefix = match (identity.environment_key.as_str(), identity.agent.as_str()) {
+        ("native", "opencode") => "opencode-db:",
+        ("native", "pi" | "codex") => "file-store:",
+        _ => return key,
+    };
+    if let Some((scope, id)) = key
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.split_once(':'))
+        && scope.len() == 64
+        && scope.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && !id.is_empty()
+    {
+        return id;
+    }
+    key
+}
+
+/// Check the same first line that Desktop uses to admit a scoped file.
+fn verified_header(content: &str, format: SourceFormat, native_id: &str) -> bool {
+    let Some(line) = content
+        .lines()
+        .next()
+        .filter(|line| line.len() <= 256 * 1024)
+    else {
+        return false;
+    };
+    let Ok(header) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    match format {
+        SourceFormat::PiV3Jsonl => header["type"] == "session" && header["id"] == native_id,
+        SourceFormat::CodexRolloutJsonl => {
+            header["type"] == "session_meta" && header["payload"]["id"] == native_id
+        }
+        _ => false,
+    }
+}
+
 /// Read a bounded snapshot and project it with the local engine's reader.
 pub(crate) fn read_local(
     source: LocalSource,
@@ -74,6 +115,7 @@ pub(crate) fn read_local(
         supported_file_format(&source)?;
         return pages::read_claude(source, view, continuation, full);
     }
+    let native_id = provider_session_id(&source.identity);
     let (format, raw, tail_incomplete, fingerprint) = if source.is_opencode_v2() {
         let binding = source.database.ok_or("the indexed OpenCode V2 database is not ready; refresh the session in Antiburn Desktop")?;
         let path = Path::new(&binding.path);
@@ -93,11 +135,15 @@ pub(crate) fn read_local(
     } else {
         let format = supported_file_format(&source)?;
         let (content, tail_incomplete) = read_snapshot(Path::new(&source.label))?;
+        if native_id != source.identity.session_id && !verified_header(&content, format, native_id)
+        {
+            return Err("the local session file does not match the indexed session; refresh the session in Antiburn Desktop".into());
+        }
         (format, RawSource::Jsonl(content), tail_incomplete, None)
     };
     let input = SessionInput {
-        agent: source.identity.agent,
-        session_id: source.identity.session_id,
+        agent: source.identity.agent.clone(),
+        session_id: native_id.to_owned(),
         source: raw,
         source_format: format,
         fork_parent_session_id: None,
@@ -107,7 +153,12 @@ pub(crate) fn read_local(
         database_session_id: fingerprint.as_ref().map(|_| input.session_id.clone()),
         ..Projection::default()
     };
-    visit_source(&input, fingerprint.as_deref(), &mut sink)?;
+    if let Some(fingerprint) = fingerprint {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        visit_database(&input, &fingerprint, deadline, &mut sink)?;
+    } else {
+        visit_file(&input, &mut sink)?;
+    }
     if sink.capacity_exceeded {
         return Err("local session document exceeds the size limit".into());
     }
@@ -120,8 +171,7 @@ pub(crate) fn read_local(
         }
     }
     Ok(local_document(
-        input,
-        source.identity.environment_key,
+        source.identity,
         source.title,
         sink,
         view,
@@ -129,33 +179,34 @@ pub(crate) fn read_local(
     ))
 }
 
-fn visit_source(
+fn visit_database(
     input: &SessionInput,
-    fingerprint: Option<&str>,
+    fingerprint: &str,
+    deadline: Instant,
     sink: &mut Projection,
 ) -> Result<(), String> {
-    if let Some(fingerprint) = fingerprint {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let cancel = || Instant::now() >= deadline;
-        return match reader_for_input(input).visit_db_claimed(input, fingerprint, &cancel, sink) {
-            Ok(VisitOutcome::AcceptedFull) => Ok(()),
-            Ok(_) => Err(
-                "the indexed OpenCode V2 source changed; refresh the session in Antiburn Desktop"
-                    .into(),
-            ),
-            Err(_) if cancel() => Err("the local OpenCode V2 read exceeded the time limit".into()),
-            Err(error)
-                if error.downcast_ref::<OpenCodeV2SnapshotError>()
-                    == Some(&OpenCodeV2SnapshotError::SourceLimit) =>
-            {
-                Err("the local OpenCode V2 source exceeds the size limit".into())
-            }
-            Err(_) => Err(
-                "the indexed OpenCode V2 database could not be read or has an unsupported schema"
-                    .into(),
-            ),
-        };
+    let cancel = || Instant::now() >= deadline;
+    match reader_for_input(input).visit_db_claimed(input, fingerprint, &cancel, sink) {
+        Ok(VisitOutcome::AcceptedFull) => Ok(()),
+        Ok(_) => Err(
+            "the indexed OpenCode V2 source changed; refresh the session in Antiburn Desktop"
+                .into(),
+        ),
+        Err(_) if cancel() => Err("the local OpenCode V2 read exceeded the time limit".into()),
+        Err(error)
+            if error.downcast_ref::<OpenCodeV2SnapshotError>()
+                == Some(&OpenCodeV2SnapshotError::SourceLimit) =>
+        {
+            Err("the local OpenCode V2 source exceeds the size limit".into())
+        }
+        Err(_) => Err(
+            "the indexed OpenCode V2 database could not be read or has an unsupported schema"
+                .into(),
+        ),
     }
+}
+
+fn visit_file(input: &SessionInput, sink: &mut Projection) -> Result<(), String> {
     reader_for_input(input)
         .visit(input, sink)
         .map_err(|_| "the local session source could not be parsed")?;
@@ -163,8 +214,7 @@ fn visit_source(
 }
 
 fn local_document(
-    input: SessionInput,
-    environment_key: String,
+    identity: SessionIdentity,
     title: Option<String>,
     sink: Projection,
     view: MessageView,
@@ -172,15 +222,15 @@ fn local_document(
 ) -> SessionDocument {
     SessionDocument {
         source: "local",
-        session_id: input.session_id,
-        environment_key,
+        session_id: identity.session_id,
+        environment_key: identity.environment_key,
         message_view: Some(view),
         page: Some(page),
         document: Document {
             version: SCHEMA_VERSION,
             header: Header {
                 agent: Agent {
-                    name: input.agent,
+                    name: identity.agent,
                     version: None,
                 },
                 title,

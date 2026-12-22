@@ -28,6 +28,8 @@ pub(super) const MAX_SNAPSHOT_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 /// One source-shaped message reconstructed from the V2 projection row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SnapshotMessage {
+    /// Native ordinals parallel to split content. Inline messages have none.
+    pub(super) split_ordinals: Vec<i64>,
     pub session_id: String,
     pub seq: i64,
     pub value: Value,
@@ -89,7 +91,7 @@ impl SnapshotReadSummary {
     }
 }
 
-/// Stream one session in the caller's read-only transaction, with shared cluster limits.
+#[cfg(test)]
 pub(super) fn visit_snapshot_connection(
     connection: &Connection,
     session_id: &str,
@@ -98,28 +100,57 @@ pub(super) fn visit_snapshot_connection(
     row_limit: u64,
     byte_limit: u64,
 ) -> anyhow::Result<SnapshotReadSummary> {
-    validate_schema(connection)?;
+    SnapshotSchema::read(connection)?.visit(
+        connection, session_id, cancel, visitor, row_limit, byte_limit,
+    )
+}
 
-    let session_exists = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM session_v2 WHERE id = ?1)",
-        [session_id],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if !session_exists {
-        return Err(OpenCodeV2SnapshotError::ScopeChanged.into());
+/// Reuse the schema only within the transaction that supplied it.
+pub(super) struct SnapshotSchema {
+    parts: v2_inputs::PartLayout,
+    steps: bool,
+    columns: HashSet<String>,
+}
+
+impl SnapshotSchema {
+    pub(super) fn read(connection: &Connection) -> anyhow::Result<Self> {
+        validate_schema(connection)?;
+        Ok(Self {
+            parts: v2_inputs::part_layout(connection)?,
+            steps: v2_inputs::has_steps(connection)?,
+            columns: crate::analysis::opencode_v2_schema::table_columns(connection, "session_v2")?,
+        })
     }
-    let mut session = read_session(connection, session_id)?;
-    let has_parts = v2_inputs::has_parts(connection)?;
-    let steps = if v2_inputs::has_steps(connection)? {
-        v2_inputs::read_steps(connection, session_id, cancel, row_limit, byte_limit)?
-    } else {
-        v2_inputs::Steps::default()
-    };
-    session.served_tiers = steps.by_message;
-    let session = Arc::new(session);
 
-    let mut statement = connection.prepare(
-        "SELECT
+    /// Stream one session in the caller's transaction, with shared cluster limits.
+    pub(super) fn visit(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+        cancel: &dyn Fn() -> bool,
+        visitor: &mut dyn FnMut(SnapshotMessage) -> anyhow::Result<()>,
+        row_limit: u64,
+        byte_limit: u64,
+    ) -> anyhow::Result<SnapshotReadSummary> {
+        let session_exists = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session_v2 WHERE id = ?1)",
+            [session_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !session_exists {
+            return Err(OpenCodeV2SnapshotError::ScopeChanged.into());
+        }
+        let mut session = read_session(connection, session_id, &self.columns, cancel)?;
+        let steps = if self.steps {
+            v2_inputs::read_steps(connection, session_id, cancel, row_limit, byte_limit)?
+        } else {
+            v2_inputs::Steps::default()
+        };
+        session.served_tiers = steps.by_message;
+        let session = Arc::new(session);
+
+        let mut statement = connection.prepare(
+            "SELECT
              CASE WHEN row_bytes <= ?2 THEN id END,
              CASE WHEN row_bytes <= ?2 THEN session_id END,
              CASE WHEN row_bytes <= ?2 THEN type END,
@@ -136,100 +167,143 @@ pub(super) fn visit_snapshot_connection(
               WHERE session_id = ?1
            )
           ORDER BY session_id, seq",
-    )?;
-    let mut rows = statement.query(params![session_id, MAX_SNAPSHOT_ROW_BYTES])?;
-    let mut summary = SnapshotReadSummary {
-        rows_seen: steps.rows,
-        oversized_rows: steps.oversized,
-        malformed_rows: 0,
-        capacity_limit_reached: steps.exhausted,
-        bytes_visited: steps.bytes,
-        session: Arc::clone(&session),
-    };
-    if summary.capacity_limit_reached {
-        return Ok(summary);
-    }
-    let mut previous_seq = None;
-    while let Some(row) = rows.next()? {
-        if summary.rows_seen >= row_limit {
-            summary.capacity_limit_reached = true;
-            break;
-        }
-        if cancel() {
-            return Err(OpenCodeV2SnapshotError::Cancelled.into());
-        }
-        summary.rows_seen = summary.rows_seen.saturating_add(1);
-        let row_bytes = row
-            .get::<_, Option<i64>>(5)?
-            .context("invalid message row size")?;
-        if row_bytes > MAX_SNAPSHOT_ROW_BYTES {
-            summary.oversized_rows = summary.oversized_rows.saturating_add(1);
-            continue;
-        }
-        let row_bytes = row_bytes as u64;
-        if summary.bytes_visited.saturating_add(row_bytes) > byte_limit {
-            summary.capacity_limit_reached = true;
-            break;
-        }
-        summary.bytes_visited = summary.bytes_visited.saturating_add(row_bytes);
-
-        let id = required_text(row, 0, "message id")?;
-        let row_session_id = required_text(row, 1, "message session id")?;
-        let message_type = required_text(row, 2, "message type")?;
-        let seq = row.get::<_, i64>(3).context("invalid message sequence")?;
-        let data = required_text(row, 4, "message data")?;
-
-        if row_session_id != session_id {
-            return Err(OpenCodeV2SnapshotError::ScopeChanged.into());
-        }
-        if previous_seq.is_some_and(|previous| seq <= previous) {
-            return Err(OpenCodeV2SnapshotError::ScopeChanged.into());
-        }
-        previous_seq = Some(seq);
-        if seq < 0 {
-            summary.malformed_rows += 1;
-            continue;
-        }
-        let Ok(mut value) = serde_json::from_str::<Value>(&data) else {
-            summary.malformed_rows += 1;
-            continue;
+        )?;
+        let mut rows = statement.query(params![session_id, MAX_SNAPSHOT_ROW_BYTES])?;
+        let mut summary = SnapshotReadSummary {
+            rows_seen: steps.rows,
+            oversized_rows: steps.oversized,
+            malformed_rows: 0,
+            capacity_limit_reached: steps.exhausted,
+            bytes_visited: steps.bytes,
+            session: Arc::clone(&session),
         };
-        if has_parts && message_type == "assistant" && v2_inputs::needs_parts(&value) {
-            let parts = v2_inputs::read_parts(
+        if summary.capacity_limit_reached {
+            return Ok(summary);
+        }
+        let mut previous_seq = None;
+        let mut batch = Vec::<SnapshotMessage>::new();
+        let mut batch_bytes = 0;
+        let flush = |batch: &mut Vec<SnapshotMessage>,
+                     summary: &mut SnapshotReadSummary,
+                     visitor: &mut dyn FnMut(SnapshotMessage) -> anyhow::Result<()>|
+         -> anyhow::Result<()> {
+            let ids = batch
+                .iter()
+                .filter(|m| m.value["type"] == "assistant" && v2_inputs::needs_parts(&m.value))
+                .filter_map(|m| m.value["id"].as_str())
+                .collect::<Vec<_>>();
+            let mut parts = self.parts.read(
                 connection,
                 session_id,
-                &id,
+                &ids,
                 cancel,
-                row_limit - summary.rows_seen,
-                byte_limit - summary.bytes_visited,
+                (
+                    row_limit - summary.rows_seen,
+                    byte_limit - summary.bytes_visited,
+                ),
             )?;
             summary.rows_seen += parts.rows;
             summary.bytes_visited += parts.bytes;
             summary.oversized_rows += parts.oversized;
             summary.malformed_rows += parts.malformed;
             summary.capacity_limit_reached |= parts.exhausted;
-            if !parts.content.is_empty() {
-                value["content"] = Value::Array(parts.content);
+            for mut message in batch.drain(..) {
+                if cancel() {
+                    return Err(OpenCodeV2SnapshotError::Cancelled.into());
+                }
+                if let Some(id) = message.value["id"].as_str()
+                    && let Some(content) = parts.by_message.remove(id)
+                {
+                    let (ordinals, values) = content.into_iter().unzip();
+                    message.split_ordinals = ordinals;
+                    message.value["content"] = Value::Array(values);
+                }
+                visitor(message)?;
+            }
+            Ok(())
+        };
+        while let Some(row) = rows.next()? {
+            if summary.rows_seen >= row_limit {
+                summary.capacity_limit_reached = true;
+                break;
+            }
+            if cancel() {
+                return Err(OpenCodeV2SnapshotError::Cancelled.into());
+            }
+            summary.rows_seen = summary.rows_seen.saturating_add(1);
+            let row_bytes = row
+                .get::<_, Option<i64>>(5)?
+                .context("invalid message row size")?;
+            if row_bytes > MAX_SNAPSHOT_ROW_BYTES {
+                summary.oversized_rows = summary.oversized_rows.saturating_add(1);
+                continue;
+            }
+            let row_bytes = row_bytes as u64;
+            if summary.bytes_visited.saturating_add(row_bytes) > byte_limit {
+                summary.capacity_limit_reached = true;
+                break;
+            }
+            summary.bytes_visited = summary.bytes_visited.saturating_add(row_bytes);
+
+            let id = required_text(row, 0, "message id")?;
+            let row_session_id = required_text(row, 1, "message session id")?;
+            let message_type = required_text(row, 2, "message type")?;
+            let seq = row.get::<_, i64>(3).context("invalid message sequence")?;
+            let data = required_text(row, 4, "message data")?;
+
+            if row_session_id != session_id {
+                return Err(OpenCodeV2SnapshotError::ScopeChanged.into());
+            }
+            if previous_seq.is_some_and(|previous| seq <= previous) {
+                return Err(OpenCodeV2SnapshotError::ScopeChanged.into());
+            }
+            previous_seq = Some(seq);
+            if seq < 0 || id.is_empty() || id.len() > crate::analysis::EVIDENCE_STRING_CAP {
+                summary.malformed_rows += 1;
+                continue;
+            }
+            let Ok(mut value) = serde_json::from_str::<Value>(&data) else {
+                summary.malformed_rows += 1;
+                continue;
+            };
+            let Some(object) = value.as_object_mut() else {
+                summary.malformed_rows += 1;
+                continue;
+            };
+            if object
+                .get("id")
+                .is_some_and(|v| v.as_str() != Some(id.as_str()))
+                || object.get("sessionID").is_some_and(|v| v != session_id)
+                || object
+                    .get("type")
+                    .is_some_and(|v| v.as_str() != Some(message_type.as_str()))
+            {
+                summary.malformed_rows += 1;
+                continue;
+            }
+            object.insert("id".into(), Value::String(id));
+            object.insert("type".into(), Value::String(message_type));
+            batch.push(SnapshotMessage {
+                split_ordinals: Vec::new(),
+                session_id: row_session_id,
+                seq,
+                value,
+                session: Arc::clone(&session),
+            });
+            batch_bytes += row_bytes;
+            if batch.len() == v2_inputs::PART_BATCH || batch_bytes >= MAX_SNAPSHOT_ROW_BYTES as u64
+            {
+                flush(&mut batch, &mut summary, visitor)?;
+                batch_bytes = 0;
+            }
+            if summary.capacity_limit_reached {
+                break;
             }
         }
-        let Some(object) = value.as_object_mut() else {
-            summary.malformed_rows += 1;
-            continue;
-        };
-        object.insert("id".into(), Value::String(id));
-        object.insert("type".into(), Value::String(message_type));
-        visitor(SnapshotMessage {
-            session_id: row_session_id,
-            seq,
-            value,
-            session: Arc::clone(&session),
-        })?;
-        if summary.capacity_limit_reached {
-            break;
-        }
-    }
 
-    Ok(summary)
+        flush(&mut batch, &mut summary, visitor)?;
+        Ok(summary)
+    }
 }
 
 /// Read the bounded parent/descendant cluster without following fork links.
@@ -385,8 +459,12 @@ fn required_text(row: &rusqlite::Row<'_>, index: usize, label: &str) -> anyhow::
         .with_context(|| format!("OpenCode V2 snapshot has invalid {label}"))
 }
 
-fn read_session(connection: &Connection, session_id: &str) -> anyhow::Result<SnapshotSession> {
-    let names = crate::analysis::opencode_v2_schema::table_columns(connection, "session_v2")?;
+fn read_session(
+    connection: &Connection,
+    session_id: &str,
+    names: &HashSet<String>,
+    cancel: &dyn Fn() -> bool,
+) -> anyhow::Result<SnapshotSession> {
     let optional = |name: &str| {
         if names.contains(name) {
             format!("CASE WHEN length(CAST({name} AS BLOB)) <= 4096 THEN {name} END")
@@ -480,35 +558,76 @@ fn read_session(connection: &Connection, session_id: &str) -> anyhow::Result<Sna
             });
         session.unresolved_fork = session.inherited_through.is_none();
     }
-    let mut children = connection.prepare(
-        "SELECT CASE WHEN length(CAST(id AS BLOB)) <= 256 THEN id END FROM session_v2 WHERE parent_id = ?1 ORDER BY id LIMIT 65",
-    )?;
+    let fork_filter = if names.contains("fork_session_id") {
+        "AND fork_session_id IS NULL"
+    } else {
+        ""
+    };
+    let mut children = connection.prepare_cached(&format!(
+        "SELECT CASE WHEN length(CAST(id AS BLOB)) <= 256 THEN id END FROM session_v2 WHERE parent_id = ?1 AND id <> ?1 {fork_filter} ORDER BY id LIMIT 256",
+    ))?;
     let child_ids = children
         .query_map([session_id], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    for child in child_ids.into_iter().take(64) {
-        let mut messages = connection.prepare(
-            "SELECT CASE WHEN length(CAST(data AS BLOB)) <= 8192 AND json_valid(data)\
-                    THEN CASE WHEN json_type(data, '$.model.id') = 'text'\
-                              THEN json_extract(data, '$.model.id') END END,\
-                    CASE WHEN length(CAST(data AS BLOB)) <= 8192 AND json_valid(data)\
-                    THEN CASE WHEN json_type(data, '$.model.providerID') = 'text'\
-                              THEN json_extract(data, '$.model.providerID') END END,\
-                    CASE WHEN length(CAST(data AS BLOB)) <= 8192 AND json_valid(data)\
-                    THEN CASE WHEN json_type(data, '$.time.created') = 'integer'\
-                                   AND typeof(json_extract(data, '$.time.created')) = 'integer'\
-                              THEN json_extract(data, '$.time.created') END END \
-               FROM session_message WHERE session_id = ?1 AND type = 'assistant' ORDER BY seq LIMIT 33",
+    for (index, child) in child_ids.into_iter().enumerate() {
+        if cancel() {
+            return Err(OpenCodeV2SnapshotError::Cancelled.into());
+        }
+        // Keep the parent link for launch counts after the model sample fills.
+        if index >= 64 {
+            session
+                .child_models
+                .insert(child, SnapshotChildModel::default());
+            continue;
+        }
+        let mut messages = connection.prepare_cached(
+            "SELECT type = 'assistant',
+                    CASE WHEN type = 'assistant' AND octet_length(data) <= 8192
+                         AND octet_length(id) <= 256 THEN id END,
+                    CASE WHEN type = 'assistant' AND octet_length(data) <= 8192 THEN data END
+               FROM session_message WHERE session_id = ?1 ORDER BY seq LIMIT 65",
         )?;
-        let models = messages
-            .query_map([&child], |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut rows = messages.query([&child])?;
+        let mut models = Vec::new();
+        let mut visited = 0;
+        while let Some(row) = rows.next()? {
+            visited += 1;
+            if visited > 64 {
+                models.clear();
+                break;
+            }
+            if !row.get::<_, bool>(0)? {
+                continue;
+            }
+            let id = row.get_ref(1)?.as_str().ok();
+            let Some(value) = row
+                .get_ref(2)?
+                .as_str()
+                .ok()
+                .and_then(|data| serde_json::from_str::<Value>(data).ok())
+            else {
+                models.clear();
+                break;
+            };
+            if id.is_none_or(str::is_empty)
+                || value.get("id").is_some_and(|v| v.as_str() != id)
+                || value
+                    .get("sessionID")
+                    .is_some_and(|v| v.as_str() != Some(child.as_str()))
+                || value.get("type").is_some_and(|v| v != "assistant")
+            {
+                models.clear();
+                break;
+            }
+            models.push((
+                value["model"]["id"].as_str().map(str::to_owned),
+                value["model"]["providerID"].as_str().map(str::to_owned),
+                value["time"]["created"].as_i64(),
+            ));
+            if models.len() > 32 {
+                break;
+            }
+        }
         let model = models
             .first()
             .and_then(|(model, _, _)| model.as_deref())
