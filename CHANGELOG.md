@@ -22,6 +22,7 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
 ### Changed
 
 - Desktop uses less CPU when checking your session history for changes.
+- During a scan, Desktop distinguishes sessions it keeps from files it skips.
 - Sync reuses connections when checking Team access. Settings shows when
   Desktop is preparing, uploading, or waiting for confirmation.
 - Recent activity now reflects work that Claude Code subagents do after
@@ -38,6 +39,11 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
   session scan.
 - If an upload gets stuck, **Sync now** can retry checking its status or
   canceling it. Your sync settings stay the same.
+
+### Removed
+
+- On macOS, Desktop no longer checks free disk space, shows it in the menu
+  bar, or sends low disk space warnings. Desktop still reports failed saves.
 
 ## [0.14.0] - 2026-12-15
 
