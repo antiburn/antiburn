@@ -36,7 +36,9 @@ antiburn search 'invoice retry' --source local --json
 antiburn get '<session_id>' --source local --agent '<agent>' --environment '<environment_key>' --json
 ```
 
-For large Claude Code sessions, pass `page.next_cursor` to `--continuation`
+Check [Paging](#paging) before reporting a total.
+
+For large Claude Code sessions, use `get` and pass `page.next_cursor` to `--continuation`
 with the same local identity and view. On `source_changed`, discard earlier pages
 and start again without the cursor. For tool details missing from the
 conversation, try `--message-view original` or check the recording app.
@@ -68,8 +70,11 @@ the query while keeping the workspace, author, and time constraints.
 ```sh
 antiburn members --workspace '<workspace_id>' --name-prefix 'Rin' --json
 antiburn list --workspace '<workspace_id>' --pr 71 --json
-antiburn search 'chart labels' --source cloud --workspace '<workspace_id>' --pr 'harbor/maps#71' --json
+antiburn search 'chart labels' --source cloud --workspace '<workspace_id>' --pr 'harbor/maps#71' --limit 100 --json
+antiburn search 'chart labels' --source cloud --workspace '<workspace_id>' --pr 'harbor/maps#71' --limit 100 --json --after '<next_cursor>'
 ```
+
+See [Paging](#paging) for when to run the second search.
 
 - For a person, use `items[].user_id` with `--author-id`. Team owners and
   admins can resolve `--author-name` or `--author-email`. On `author_ambiguous`,
@@ -138,11 +143,22 @@ exclude the end. Use `--event-from` and `--event-before` for actions, `--active-
   Follow the request pages before comparing models.
   Use `--group-by repo` for exclusive groups by visible repository.
 
+## Paging
+
+**Local search** has no cursor. If `page.truncated` is `true`, narrow the
+query or raise `--limit` to 100. A narrower query covers only that subset.
+Report a partial count if results still omit matches.
+
+**Cloud search** returns at most 100 results per page. Replace `<next_cursor>`
+in the second example with `page.next_cursor`. Pass each new cursor to
+`--after` until `page.next_cursor` is `null`. Keep the same query, source,
+workspace, filters, sort, summary option and limit. Use the same rule for
+`list` and other collections with cursors. Stop if a cursor repeats. Report
+a partial count if you stop early or miss a page.
+
 ## Check completeness and answer
 
-For collections, pass `page.next_cursor` to `--after` with the same query,
-source, workspace, filters, sort, summary option, and limit.
-If local search reports `page.truncated`, narrow the query or raise `--limit` to 100.
+Check [Paging](#paging) for searches and lists.
 For Cloud documents, pass `page.next_cursor` to `--continuation` with the same
 workspace, session, and view. Omit revision and target flags. Stop on a repeated
 cursor. Check `page.ranges` and join `page.fragments` by path and byte offset.
