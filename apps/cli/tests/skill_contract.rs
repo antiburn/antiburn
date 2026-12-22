@@ -2,7 +2,8 @@ const SKILL: &str = include_str!("../skills/antiburn/SKILL.md");
 
 #[test]
 fn skill_distinguishes_local_truncation_from_cloud_paging() {
-    let mut sections = SKILL
+    let text = SKILL.replace("\r\n", "\n");
+    let mut sections = text
         .split("\n## ")
         .filter_map(|s| s.strip_prefix("Paging\n"));
     let paging = sections.next().expect("missing Paging section");
