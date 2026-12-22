@@ -332,6 +332,14 @@ Built-in checks use the evidence saved for each session. Open a session to
 see which checks ran. Incomplete records can support a finding without
 proving a pass. Check the reason shown for each unassessed check.
 
+While a session changes, its card keeps the counts from the last completed
+Burn checks. Hover over the counts to see which checks ran. A previous pass
+does not put the session in the **Passing** filter. Before the first result,
+the card can show **Waiting for burn checks**.
+
+If a Claude session contains only commands, the card can show **No assistant
+replies**. These checks need at least one assistant reply to give a verdict.
+
 Installed checks use new activity after activation. Loading a definition
 does not run it against older sessions. Check **Settings → Checks →
 Model-based checks** for the selected connection and **Run checks**.

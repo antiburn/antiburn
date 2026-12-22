@@ -1171,7 +1171,7 @@ describe("SessionList — rows", () => {
     ).toBeNull()
   })
 
-  it("keeps stale findings without implying a refresh is running", () => {
+  it("keeps the last completed counts when the session changes", () => {
     const session = entry({ sessionId: "synthetic-hygiene-stale" })
     list({
       entries: [session],
@@ -1180,6 +1180,9 @@ describe("SessionList — rows", () => {
           session,
           {
             evidenceState: "stale",
+            waitReason: "snapshot",
+            checkedAtEpoch: 3600,
+            retryAtEpoch: 7200,
             unusedResources: null,
             badges: [
               { id: "sessionOverdepth", status: "finding", notAssessedReason: null },
@@ -1194,8 +1197,8 @@ describe("SessionList — rows", () => {
       ]),
     })
 
-    expect(screen.getByLabelText(/Evidence incomplete/)).toHaveTextContent(
-      "Burn checks out of date",
+    expect(screen.getByLabelText(/Last completed burn checks.*5 passed/)).toHaveTextContent(
+      "1/6 failed",
     )
     expect(screen.queryByText(/Refreshing/)).toBeNull()
   })

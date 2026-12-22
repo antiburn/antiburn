@@ -13,6 +13,7 @@ import type { LocalSessionIdentity } from "./types/session"
 
 /** Why a category could not be assessed. Wording belongs to the reader. */
 export type InsightsNotAssessedReason =
+  | "noAssistantTurns"
   | "noSessionsInWindow"
   | "capabilityMissing"
   | "incompleteEvidence"

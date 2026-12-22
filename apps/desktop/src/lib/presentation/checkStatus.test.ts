@@ -122,8 +122,8 @@ describe("sessionBurnCheckPresentation", () => {
   it.each([
     ["pending", "Waiting for burn checks"],
     ["processing", "Running burn checks…"],
-    ["stale", "Burn checks out of date"],
-    ["activelyGrowing", "Waiting for session data"],
+    ["stale", "Waiting for burn checks"],
+    ["activelyGrowing", "Waiting for burn checks"],
     ["unsupported", "Burn checks not supported"],
     ["failed", "Burn checks unavailable"],
     ["ready", "No active session checks"],
@@ -152,22 +152,31 @@ describe("sessionBurnCheckPresentation", () => {
     expect(value.headline).toBe("Burn checks not supported")
   })
 
-  it("does not count stale passes with or without a previous finding", () => {
+  it("keeps the generic label when checks lack different evidence", () => {
+    const value = sessionBurnCheckPresentation(
+      [
+        { status: "notAssessed", title: "Depth", notAssessedReason: "noAssistantTurns" },
+        { status: "notAssessed", title: "Speed", notAssessedReason: "missingSpeed" },
+      ],
+      "ready",
+    )
+    expect(value.headline).toBe("Limited session data")
+  })
+
+  it("shows previous counts without treating them as current", () => {
     const stale = sessionBurnCheckPresentation(sessionStatuses("clean", "notAssessed"), "stale")
-    expect(stale.compactPhrase.text).toBe("Burn checks out of date")
-    expect(stale.indicator.kind).toBe("neutral")
+    expect(stale.compactPhrase.text).toBe("1 passed · 1 not assessed")
+    expect(stale.indicator.kind).toBe("segments")
     const mixed = sessionBurnCheckPresentation(sessionStatuses("finding", "clean"), "stale")
-    expect(mixed.counts).toEqual({ failed: 1, passed: 0, unassessed: 1 })
-    expect(mixed.accessibleDescription).not.toContain("passed")
+    expect(mixed.counts).toEqual({ failed: 1, passed: 1, unassessed: 0 })
+    expect(mixed.evidenceComplete).toBe(false)
+    expect(mixed.accessibleDescription).toContain("Last completed burn checks")
   })
 
   it("distinguishes previous results from current findings", () => {
     const checks = sessionStatuses("finding", "clean")
-    expect(sessionBurnCheckPresentation(checks, "stale").contextPhrases).toEqual([
-      "Evidence incomplete",
-    ])
+    expect(sessionBurnCheckPresentation(checks, "stale").contextPhrases).toEqual([])
     expect(sessionBurnCheckPresentation(checks, "activelyGrowing").contextPhrases).toEqual([
-      "Session still growing",
       "Evidence incomplete",
     ])
     expect(sessionBurnCheckPresentation(checks, "failed").contextPhrases).toEqual([
@@ -185,13 +194,13 @@ describe("sessionBurnCheckPresentation", () => {
       "stale",
     )
     expect(value.accessibleDescription).toBe(
-      "Burn checks out of date. 2 session burn checks. 2 failed: session overdepth detected, MCP setup issue. Unknown. Evidence incomplete.",
+      "Last completed burn checks. 2 session burn checks. 2 failed: session overdepth detected, MCP setup issue. Unknown.",
     )
   })
 
   it("keeps processing separate from unavailable and unassessed counts", () => {
     const value = sessionBurnCheckPresentation(sessionStatuses("clean"), "processing")
-    expect(value.compactPhrase.text).toBe("1 passed · Running")
+    expect(value.compactPhrase.text).toBe("1/1 passed")
     expect(value.accessibleDescription).not.toContain("All passed")
     expect(value.counts.unassessed).toBe(0)
     expect(value.contextPhrases).toEqual(["Running", "Evidence incomplete"])

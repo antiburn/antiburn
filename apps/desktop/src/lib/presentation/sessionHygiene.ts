@@ -176,8 +176,20 @@ export function sessionHygieneExplainers(): Array<{
 
 /** Omitted checks are disabled. Prior findings can remain visible, but a prior pass cannot cover new turns. */
 export function sessionHygieneChecks(payload: SessionHygienePayload): SessionHygieneCheck[] {
+  return checksForBadges(payload.badges, payload.evidenceState !== "stale")
+}
+
+/** Only session cards can show passes from the last completed assessment. */
+export function sessionCardChecks(payload: SessionHygienePayload): SessionHygieneCheck[] {
+  return checksForBadges(payload.badges, true)
+}
+
+function checksForBadges(
+  badges: SessionHygieneBadgePayload[],
+  includePasses: boolean,
+): SessionHygieneCheck[] {
   return CHECKS.flatMap<SessionHygieneCheck>((definition) => {
-    const badge = payload.badges.find((candidate) => candidate.id === definition.id)
+    const badge = badges.find((candidate) => candidate.id === definition.id)
     if (!badge) return []
     const detail =
       badge.status === "finding" && badge.accounting
@@ -192,7 +204,7 @@ export function sessionHygieneChecks(payload: SessionHygienePayload): SessionHyg
         ink: "system-red-text" as const,
       }
     }
-    if (badge.status === "clean" && payload.evidenceState !== "stale") {
+    if (badge.status === "clean" && includePasses) {
       return {
         ...badge,
         title: definition.cleanTitle,
@@ -303,6 +315,8 @@ export function sessionHygieneStateLabel(state: SessionHygieneEvidenceState): st
 /** Reader wording for why one check was not assessed. */
 export function notAssessedReasonLabel(reason: InsightsNotAssessedReason): string {
   switch (reason) {
+    case "noAssistantTurns":
+      return "this check needs an assistant reply"
     case "capabilityMissing":
       return "this agent's logs don't record what this check needs"
     case "incompleteEvidence":

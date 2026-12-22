@@ -33,7 +33,7 @@ import {
 import { localSessionKey } from "../../lib/presentation/localIdentity"
 import {
   INITIAL_SESSION_HYGIENE,
-  sessionHygieneChecks,
+  sessionCardChecks,
 } from "../../lib/presentation/sessionHygiene"
 import {
   modelRunNames,
@@ -665,7 +665,7 @@ export function SessionRow({
     : ""
   const compactTrailingTime = hasRepo && repositoryLabel.length > 18
   const hygieneChecks = visibleSessionHygieneChecks(
-    sessionHygieneChecks(hygiene),
+    sessionCardChecks(hygiene),
     snoozedDetectors,
   )
   const hasContextDetails = !!entry.branch || !!entry.wslDistro

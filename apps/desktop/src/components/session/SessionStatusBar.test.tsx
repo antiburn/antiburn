@@ -156,33 +156,28 @@ describe("SessionStatusBar", () => {
     expect(screen.queryByText(/Not assessed ·/)).toBeNull()
   })
 
-  it.each([
-    ["fingerprint", "Preparing session data…"],
-    ["snapshot", "Waiting for a session snapshot"],
-    ["retry", "Waiting to retry burn checks"],
-  ] as const)("explains a %s wait without a running indicator", (waitReason, label) => {
-    render(
-      <SessionStatusBar
-        checks={[]}
-        evidenceState={{
-          evidenceState: "pending",
-          waitReason,
-          badges: [],
-          unusedResources: null,
-        }}
-      />,
-    )
-    const verdict = screen.getByLabelText(label)
-    expect(verdict).toHaveTextContent(label)
-    expect(verdict.querySelector('[data-burn-check-indicator="running"]')).toBeNull()
-  })
+  it.each(["fingerprint", "snapshot", "retry"] as const)(
+    "keeps a %s wait quiet before the first result",
+    (waitReason) => {
+      render(
+        <SessionStatusBar
+          checks={[]}
+          evidenceState={{
+            evidenceState: "pending",
+            waitReason,
+            retryAtEpoch: 7200,
+            badges: [],
+            unusedResources: null,
+          }}
+        />,
+      )
+      const verdict = screen.getByLabelText("Waiting for burn checks")
+      expect(verdict).toHaveTextContent(/^Waiting for burn checks$/)
+      expect(verdict.querySelector('[data-burn-check-indicator="running"]')).toBeNull()
+    },
+  )
 
-  it("dates an earlier result and shows the retry time and evidence limits", async () => {
-    const time = (epoch: number) =>
-      new Date(epoch * 1000).toLocaleTimeString(undefined, {
-        hour: "numeric",
-        minute: "2-digit",
-      })
+  it("keeps the last counts and explains evidence limits without retry times", async () => {
     render(
       <SessionStatusBar
         checks={WITH_NOT_ASSESSED}
@@ -190,17 +185,20 @@ describe("SessionStatusBar", () => {
           evidenceState: "stale",
           checkedAtEpoch: 3600,
           retryAtEpoch: 7200,
-          waitReason: "retry",
+          waitReason: "snapshot",
           badges: [],
           unusedResources: null,
         }}
       />,
     )
-    const verdict = screen.getByLabelText(/Checked at /)
-    expect(verdict).toHaveTextContent(`Checked at ${time(3600)} · Retry at ${time(7200)}`)
-    expect(verdict).not.toHaveAccessibleName(/passed/i)
+    const verdict = screen.getByLabelText(/Last completed burn checks.*4 passed/)
+    expect(verdict).toHaveTextContent(/^1\/5 failed$/)
+    expect(verdict).not.toHaveAccessibleName(/Session changed|Checked at|Retry at/i)
     fireEvent.focus(verdict)
     expect(await screen.findByText(/the session lacks some evidence/)).toBeVisible()
+    expect(screen.getByText("Last completed burn checks")).toBeVisible()
+    expect(screen.getByText("Passed · 4")).toBeVisible()
+    expect(screen.queryByText(/Session changed|Checked at|Retry at/i)).toBeNull()
   })
 
   it("keeps the ellipsis off settled evidence states", () => {
@@ -215,14 +213,13 @@ describe("SessionStatusBar", () => {
     expect(verdict).toHaveTextContent("1/6 failed")
   })
 
-  it("keeps prior findings without stale passes in the verdict or tooltip", async () => {
-    render(<SessionStatusBar checks={CHECKS} evidenceState="stale" />)
-    const verdict = screen.getByLabelText(/Evidence incomplete/)
-    expect(verdict).toHaveTextContent("Burn checks out of date")
-    expect(verdict).not.toHaveAccessibleName(/passed/i)
+  it("shows previous passes without a current pass mark", async () => {
+    render(<SessionStatusBar checks={ALL_PASSED} evidenceState="stale" />)
+    const verdict = screen.getByLabelText(/Last completed burn checks.*6 passed/)
+    expect(verdict).toHaveTextContent("6/6 passed")
+    expect(verdict.querySelector('[data-burn-check-indicator="pass"]')).toBeNull()
     fireEvent.focus(verdict)
-    expect(await screen.findByText("Failed · 1")).toBeVisible()
-    expect(screen.queryByText(/Passed ·/)).toBeNull()
+    expect(await screen.findByText("Passed · 6")).toBeVisible()
   })
 
   it("distinguishes one finding from checks without a verdict", () => {
@@ -264,6 +261,21 @@ describe("SessionStatusBar", () => {
     fireEvent.focus(verdict)
     expect(await screen.findByText(/the session lacks some evidence/)).toBeVisible()
     expect(screen.getByText(/this session did not record the setting/)).toBeVisible()
+  })
+
+  it("explains why a command-only session has no verdict", async () => {
+    const checks = CHECKS.map((check) => ({
+      ...check,
+      status: "notAssessed" as const,
+      notAssessedReason: "noAssistantTurns" as const,
+      title: `${check.name} not assessed`,
+    }))
+    render(<SessionStatusBar checks={checks} />)
+    const verdict = screen.getByLabelText(/No assistant replies. 6 not assessed/)
+    expect(verdict).toHaveTextContent(/^No assistant replies$/)
+    expect(verdict.querySelector('[data-burn-check-indicator="neutral"]')).not.toBeNull()
+    fireEvent.focus(verdict)
+    expect((await screen.findAllByText(/this check needs an assistant reply/))[0]).toBeVisible()
   })
 
   it("distinguishes unsupported checks from limited evidence", () => {

@@ -15,7 +15,7 @@ import { SessionLimitBadge, type SessionLimitBadgeInfo } from "./metrics/Session
 
 export interface SessionStatusBarProps {
   checks: SessionHygieneCheck[]
-  /** Supply the payload when the backend includes wait or assessment times. */
+  /** Pass the original payload so the initial read stays distinct from a pending check. */
   evidenceState?: SessionHygieneEvidenceState | SessionHygienePayload
   /** Display values for the cost figure; omit when nothing priced the session. */
   cost?: SessionCostBadgeProps | null | undefined
