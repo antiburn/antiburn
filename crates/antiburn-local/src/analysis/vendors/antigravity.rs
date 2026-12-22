@@ -860,7 +860,7 @@ struct UsageInvocation {
 struct DatabaseUsageState {
     // A conflict stays unresolved for both step joins and generation-only usage.
     models: HashMap<Vec<u8>, Option<String>>,
-    seen: HashSet<Vec<u8>>,
+    seen: HashMap<Vec<u8>, Usage>,
     model_saturated: bool,
     seen_saturated: bool,
     reported_limit: bool,
@@ -899,7 +899,13 @@ impl DatabaseUsageState {
         sink: &mut dyn RecordSink,
         summary: &mut SessionSummary,
     ) {
-        if self.seen_saturated || self.seen.contains(&invocation.identity) {
+        if self.seen_saturated {
+            return;
+        }
+        if let Some(previous) = self.seen.get(&invocation.identity) {
+            if *previous != invocation.usage {
+                sink.record(NormalizedRecord::Unusable(PartialReason::MalformedRecord));
+            }
             return;
         }
         if self.seen.len() == MAX_TRACKED_RESPONSE_IDS {
@@ -907,7 +913,8 @@ impl DatabaseUsageState {
             self.report_limit(sink);
             return;
         }
-        self.seen.insert(invocation.identity.clone());
+        self.seen
+            .insert(invocation.identity.clone(), invocation.usage);
         let model = self.models.get(&invocation.identity).cloned().flatten();
         let mut event = NormalizedEvent::new(Role::Assistant);
         event.ts_ms = ts_ms;

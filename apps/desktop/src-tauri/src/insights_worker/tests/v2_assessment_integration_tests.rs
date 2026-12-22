@@ -404,6 +404,18 @@ async fn idle_pending_families_wait_for_the_hash_and_unreadable_sources_never_pa
 }
 
 #[tokio::test]
+async fn replacing_a_closed_database_invalidates_the_last_assessment() {
+    let family = Family::new();
+    let store = store();
+    let key = family.admit(&store, "ses_parent", 1);
+    assert!(run(&store, 1, || {}).await);
+    assert_eq!(displayed(&store, &key).checked_at_epoch, Some(1));
+    let _directory = family.directory.clone();
+    family.replace_database();
+    assert!(displayed(&store, &key).checked_at_epoch.is_none());
+}
+
+#[tokio::test]
 async fn late_assessments_cannot_restore_an_invalidated_family() {
     for change in [
         "account",
@@ -412,6 +424,8 @@ async fn late_assessments_cannot_restore_an_invalidated_family() {
         "delete",
         "family",
         "source",
+        // Windows prevents replacement while the assessment holds its reader.
+        #[cfg(not(windows))]
         "replace",
     ] {
         let family = Family::new();

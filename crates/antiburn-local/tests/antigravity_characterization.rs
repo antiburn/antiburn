@@ -321,6 +321,28 @@ fn insert_generation(connection: &Connection, idx: i64, usage: &[u8], model: &st
 }
 
 #[test]
+fn conflicting_request_sizes_cannot_prove_a_depth_pass() {
+    let (_directory, source) = database(false, true, false, false);
+    let RawSource::Sqlite(path) = &source.source else {
+        unreachable!()
+    };
+    let usage = [0x10, 0x81, 0xb5, 0x18, 0x18, 2, 0x3a, 1, b'a'];
+    insert_generation(
+        &Connection::open(path).unwrap(),
+        0,
+        &usage,
+        "gemini-3.6-flash",
+    );
+    let mut row = evidence(&source);
+    row.provenance.source_acceptance = antiburn_local::analysis::SourceAcceptance::AcceptedFull;
+    assert!(matches!(row.coverage, EvidenceCoverage::Partial(_)));
+    assert_eq!(
+        report(row).detectors[DetectorId::SessionsOverDepth.index()].clean,
+        0
+    );
+}
+
+#[test]
 fn joined_sqlite_usage_supplies_context_and_model_with_or_without_a_companion() {
     for companion in [false, true] {
         let (directory, source) = database(companion, true, false, false);

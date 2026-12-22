@@ -442,6 +442,12 @@ fn source_supports_clean(detector: DetectorId, format: SourceFormat) -> bool {
 /// A source that only supports findings cannot prove a clean result, even
 /// when all observed facts are complete.
 pub fn clean_fact_unsupported(detector: DetectorId, evidence: &SessionEvidence) -> bool {
+    if evidence.capabilities.source_format == SourceFormat::AntigravitySqlite {
+        return !matches!(
+            detector,
+            DetectorId::SessionsOverDepth | DetectorId::OldModelUsage
+        );
+    }
     !source_supports_clean(detector, evidence.capabilities.source_format)
         || requirements(detector)
             .clean
