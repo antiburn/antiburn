@@ -33,8 +33,8 @@ version and refuses the release if there is none.
   If a snapshot's revision differs from `RESUME_SNAPSHOT_REVISION`, discard it
   and read the source again.
   The reader checks all consumed bytes and requires a complete record.
-- Reparse saved sources with parser 69. Compatible live delivery cursors
-  retain their progress, including receipts from parser 68.
+- Reparse saved sources with parser 70. Compatible live delivery cursors
+  retain their progress, including receipts from parser 69.
 - `PremiumPolicy` adds `exact` for reviewed model IDs. Callers that construct
   the policy directly must supply this set.
 - Pi discovery checks saved workers under the parent session stem. It
