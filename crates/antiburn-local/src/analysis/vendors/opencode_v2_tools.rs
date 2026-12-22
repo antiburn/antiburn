@@ -17,6 +17,7 @@ use crate::analysis::{
     NativeToolOutcome, NormalizedEvent, NormalizedRecord, RecordSink, RelationProvenance, ToolCall,
     ToolCategory,
 };
+use crate::model_catalog::opencode_launch_route;
 
 const PRODUCER: &str = "opencode@843a6c514e606b436a7fe713422ace0a93ad3d61";
 const READ_CONTRACT: &str = "opencode/tool/plugin/read.ts@843a6c514e606b436a7fe713422ace0a93ad3d61";
@@ -136,6 +137,7 @@ fn native_input_valid(name: &str, input: &Value) -> bool {
             "subagent" => {
                 input.get("background").is_none_or(Value::is_boolean)
                     && input.get("sessionID").is_none_or(Value::is_string)
+                    && input.get("model").is_none_or(Value::is_string)
             }
             "skill" => {
                 input.as_object().is_some_and(|input| input.len() == 1)
@@ -664,15 +666,18 @@ fn capture_nested_activity(
     (nested, valid)
 }
 
+/// Return false when a possible new launch lacks proof. Such calls cannot
+/// increment the launch count or establish a clean subagent assessment.
 pub(super) fn observe_tool_relations(
     message: &SnapshotMessage,
     event: &mut NormalizedEvent,
     launched_children: &mut std::collections::HashSet<String>,
     sink: &mut dyn RecordSink,
-) {
+) -> bool {
+    let mut complete = true;
     event.proven_subagent_launches = Some(0);
     let Some(content) = message.value.get("content").and_then(Value::as_array) else {
-        return;
+        return false;
     };
     let mut call_counts = std::collections::HashMap::new();
     for tool in content
@@ -733,22 +738,32 @@ pub(super) fn observe_tool_relations(
         if tool["name"] != "subagent" {
             continue;
         }
+        // Follow-ups can reference an existing child without launching a new one.
+        if tool
+            .pointer("/state/input/sessionID")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+        {
+            continue;
+        }
+        if tool["state"]["status"] == "error" {
+            // A failed call can still identify a child that started work.
+            complete &= tool.pointer("/state/metadata/sessionID").is_none();
+            continue;
+        }
+        let Some(call_id) = text(tool.get("id")) else {
+            complete = false;
+            continue;
+        };
         let Some(child) = text(tool.pointer("/state/metadata/sessionID")) else {
+            complete = false;
             continue;
         };
         let Some(observed) = message.session.child_models.get(child) else {
+            complete = false;
             continue;
         };
-        let Some(call_id) = text(tool.get("id")) else {
-            continue;
-        };
-        let new_session = match tool.pointer("/state/input/sessionID") {
-            None => true,
-            Some(Value::String(id)) => id.is_empty(),
-            _ => false,
-        };
-        let launch = new_session
-            && tool.pointer("/state/status").and_then(Value::as_str) == Some("completed")
+        let launch = tool.pointer("/state/status").and_then(Value::as_str) == Some("completed")
             && matches!(
                 tool.pointer("/state/metadata/status")
                     .and_then(Value::as_str),
@@ -758,9 +773,12 @@ pub(super) fn observe_tool_relations(
                 .pointer("/time/ran")
                 .and_then(Value::as_i64)
                 .zip(tool.pointer("/time/completed").and_then(Value::as_i64))
-                .is_some_and(|(ran, completed)| completed >= ran)
-            && launched_children.insert(child.to_owned());
+                .is_some_and(|(ran, completed)| completed >= ran);
         if !launch {
+            complete = false;
+            continue;
+        }
+        if !launched_children.insert(child.to_owned()) {
             continue;
         }
         event.proven_subagent_launches = Some(event.subagent_launch_count().saturating_add(1));
@@ -805,10 +823,18 @@ pub(super) fn observe_tool_relations(
                     model_id: model_id.to_owned(),
                 })
             });
+        // Bind the exact requests before aggregation. A proxy must not
+        // borrow a direct route from another request for the same model.
+        let parent_model = event.model.as_ref().filter(|model| {
+            opencode_launch_route(event.provider.as_deref(), model)
+                && child_model
+                    .as_deref()
+                    .is_none_or(|child| opencode_launch_route(observed.provider.as_deref(), child))
+        });
         sink.record(NormalizedRecord::Observation(Box::new(
             EvidenceObservation::SubagentSpawn {
                 ts_ms: tool.pointer("/time/ran").and_then(Value::as_i64),
-                parent_model: event.model.clone(),
+                parent_model: parent_model.cloned(),
                 parent_call_id: Some(call_id.to_owned()),
                 child_model,
                 provenance: RelationProvenance::SessionParentLink,
@@ -816,6 +842,7 @@ pub(super) fn observe_tool_relations(
             },
         )));
     }
+    complete
 }
 
 fn valid_config_identifier(value: &str) -> bool {

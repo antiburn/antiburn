@@ -657,7 +657,7 @@ fn targeted_sessions(
     keys: &BTreeSet<SessionActivityKey>,
 ) -> anyhow::Result<(
     u64,
-    HashMap<SessionActivityKey, SessionRecord>,
+    HashMap<super::SessionKey, SessionRecord>,
     Vec<SessionLog>,
 )> {
     let write_fence = store.capture_destructive_write_epoch();
@@ -684,7 +684,7 @@ fn targeted_sessions(
             continue;
         };
         logs.push(log);
-        previous_records.insert(key.clone(), record);
+        previous_records.insert(record.key.clone(), record);
     }
     Ok((write_fence, previous_records, logs))
 }

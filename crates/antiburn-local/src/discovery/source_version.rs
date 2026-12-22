@@ -571,6 +571,25 @@ fn file_fingerprint(path: &Path) -> String {
     format!("{mtime}:{}", metadata.len())
 }
 
+/// Identify a child transcript by file metadata alone. Call on a blocking worker.
+/// Check provider sidecars separately. Return `None` if the file identity or timestamps are unavailable.
+pub fn child_file_generation(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    let stat = SourceStat::from_unix_metadata(&super::source_fs::listed_file_metadata(path).ok()?);
+    #[cfg(not(unix))]
+    let stat = SourceStat::from_open_std_file(&super::source_fs::open(path).ok()?)?;
+    stat.identity.as_ref()?;
+    stat.modified_nanos?;
+    stat.changed_nanos?;
+    Some(
+        FingerprintInputs {
+            stat,
+            head_hash: None,
+        }
+        .fingerprint(),
+    )
+}
+
 /// Identity and time inputs from an open handle or a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceStat {
@@ -756,6 +775,42 @@ pub struct FingerprintInputs {
 }
 
 impl FingerprintInputs {
+    /// Decode a file fingerprint or a child generation. Unknown versions and
+    /// database fingerprints cannot prove that a file is safe to reuse.
+    pub fn parse(stamp: &str) -> Option<Self> {
+        fn nanos(value: &str) -> Option<Option<i128>> {
+            match value {
+                "-" => Some(None),
+                _ => value.parse().ok().map(Some),
+            }
+        }
+
+        // Device and file IDs can contain colons.
+        let mut fields = stamp.strip_prefix("sv1:")?.rsplitn(5, ':');
+        let head_hash = match fields.next()? {
+            "-" => None,
+            hash if hash.len() == 16 => Some(u64::from_str_radix(hash, 16).ok()?),
+            _ => return None,
+        };
+        let changed_nanos = nanos(fields.next()?)?;
+        let modified_nanos = nanos(fields.next()?)?;
+        let size = fields.next()?.parse().ok()?;
+        let identity = match fields.next()? {
+            "" => return None,
+            "-" => None,
+            id => Some(id.to_owned()),
+        };
+        Some(Self {
+            stat: SourceStat {
+                identity,
+                size,
+                modified_nanos,
+                changed_nanos,
+            },
+            head_hash,
+        })
+    }
+
     pub fn fingerprint(&self) -> String {
         format!(
             "sv1:{}:{}:{}:{}:{}",
@@ -934,6 +989,34 @@ mod tests {
         };
 
         assert_eq!(inputs.fingerprint(), "sv1:-:12:-:-:-");
+        assert_eq!(
+            FingerprintInputs::parse(&inputs.fingerprint()),
+            Some(inputs)
+        );
+    }
+
+    #[test]
+    fn file_fingerprint_round_trips_child_and_parent_generations() {
+        let mut inputs = fixed_inputs(b"file");
+        inputs.stat.identity = Some("1:2:3".into());
+        inputs.stat.modified_nanos = Some(-12);
+        for hash in [Some(0), Some(u64::MAX), None] {
+            inputs.head_hash = hash;
+            assert_eq!(
+                FingerprintInputs::parse(&inputs.fingerprint()).unwrap(),
+                inputs
+            );
+        }
+        for invalid in [
+            "sv2:id:1:2:3:-",
+            "sv1:db:12:3",
+            "sv1::1:2:3:-",
+            "sv1:id:-1:2:3:-",
+            "sv1:id:1:bad:3:-",
+            "sv1:id:1:2:3:123",
+        ] {
+            assert_eq!(FingerprintInputs::parse(invalid), None);
+        }
     }
 
     #[cfg(unix)]

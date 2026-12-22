@@ -12,7 +12,6 @@ import { cn } from "../../lib/cn"
 import {
   postSampleNotification,
   postTestNotification,
-  type DiskSpaceDisplay,
   type Milestones,
   type NudgePlacement,
   type SampleNotificationKind,
@@ -46,24 +45,9 @@ const PLACEMENTS: readonly { value: NudgePlacement; label: string }[] = [
   { value: "topRight", label: "Top right" },
 ]
 
-const DISK_DISPLAYS: readonly { value: DiskSpaceDisplay; label: string }[] = [
-  { value: "always", label: "Always" },
-  { value: "whenLow", label: "When low" },
-  { value: "never", label: "Never" },
-]
-
-/** The threshold presets. The store accepts 5–2000; these are the sensible
- *  stops, matching the tray's own "N GB" rendering. */
-const DISK_THRESHOLDS: readonly { value: string; label: string }[] = [
-  { value: "25", label: "25 GB" },
-  { value: "50", label: "50 GB" },
-  { value: "100", label: "100 GB" },
-]
-
 /** Every kind the shell can post, for the debug-only sample row. */
 const SAMPLE_KINDS: readonly { value: SampleNotificationKind; label: string }[] = [
   { value: "updateAvailable", label: "Update" },
-  { value: "diskSpaceLow", label: "Disk low" },
   { value: "usageMilestone", label: "Milestone" },
   { value: "test", label: "Test" },
 ]
@@ -148,7 +132,7 @@ export function NotificationsPane({ settings, update }: NotificationsPaneProps) 
         <Card>
           <SettingsToggleRow
             searchId="notifications"
-            description="Get notifications before automatic updates and when usage reaches a milestone. On macOS, get a warning when disk space is low."
+            description="Get notifications before automatic updates and when usage reaches a milestone."
             checked={on}
             onChange={(next) => void update({ notificationsEnabled: next })}
           />
@@ -256,45 +240,6 @@ export function NotificationsPane({ settings, update }: NotificationsPaneProps) 
           </SettingsRow>
         </Card>
       </SectionGroup>
-
-      {macOS && (
-        <SectionGroup title="Remaining disk space">
-          <Card>
-            <SettingsRow
-              searchId="diskDisplay"
-              description="Free space on your startup disk, next to the antiburn icon. The number matches what Finder reports."
-              trailing={
-                <SegmentedControl
-                  options={DISK_DISPLAYS}
-                  value={settings.diskSpaceDisplay}
-                  onChange={(next) => void update({ diskSpaceDisplay: next })}
-                  ariaLabel="When to show free disk space in the menu bar"
-                />
-              }
-            />
-            <SettingsRow
-              searchId="diskThreshold"
-              description="The level that counts as running low."
-              trailing={
-                <SegmentedControl
-                  options={DISK_THRESHOLDS}
-                  value={String(settings.diskSpaceThresholdGb)}
-                  onChange={(next) => void update({ diskSpaceThresholdGb: Number(next) })}
-                  ariaLabel="Low disk space threshold"
-                />
-              }
-            />
-            <SettingsToggleRow
-              searchId="diskNotify"
-              description="Once each time free space drops below the level, and again only after it recovers."
-              checked={settings.notifyDiskSpaceLow}
-              onChange={(next) => void update({ notifyDiskSpaceLow: next })}
-              dimmed={!on}
-              disabled={!on}
-            />
-          </Card>
-        </SectionGroup>
-      )}
     </Pane>
   )
 }

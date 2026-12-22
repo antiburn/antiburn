@@ -4,6 +4,9 @@
 
 use super::*;
 
+#[path = "activity_integration_tests.rs"]
+mod activity_integration_tests;
+
 /// Walk the active window from the first page to the last, `limit` rows
 /// per page, and return every page in order.
 fn walk_active_pages(store: &Store, since: i64, limit: usize) -> Vec<Vec<Presence>> {

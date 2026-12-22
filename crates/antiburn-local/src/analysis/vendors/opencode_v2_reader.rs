@@ -4,6 +4,7 @@ use anyhow::Context;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[path = "opencode_v2_tools.rs"]
 mod tools;
@@ -35,6 +36,98 @@ const MAX_TRANSFER_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSFER_MESSAGES: usize = 100_000;
 
 pub struct OpenCodeV2SessionReader;
+
+/// Identity of the whole family read in one SQLite transaction. This
+/// observation alone does not authorize publication against a prior claim.
+pub struct OpenCodeV2Observation {
+    pub fingerprint: String,
+    pub scope: String,
+    connection: std::sync::Mutex<Connection>,
+    version: i64,
+}
+
+impl OpenCodeV2Observation {
+    /// SQLite data versions are comparable only on the same connection.
+    /// The read transaction has ended, so this check also sees WAL commits.
+    pub fn unchanged(&self) -> bool {
+        self.connection.lock().is_ok_and(|connection| {
+            connection
+                .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                .is_ok_and(|version| version == self.version)
+        })
+    }
+}
+
+/// Read a mutable V2 family for a local assessment. Discard the sink on
+/// error. Only an exact match to the current claim can publish its rows.
+pub fn observe_opencode_v2(
+    input: &SessionInput,
+    expected_identity: &str,
+    cancel: &dyn Fn() -> bool,
+    sink: &mut dyn RecordSink,
+) -> anyhow::Result<OpenCodeV2Observation> {
+    use crate::analysis::OpenCodeV2SnapshotError;
+    use crate::discovery::agents::opencode::{
+        DbFingerprintAttempt, db_session_admission_revision_connection_with_identity,
+        db_session_source_format_connection, fingerprint_attempt,
+    };
+    let (SourceFormat::OpenCodeSqliteV2, RawSource::Sqlite(path)) =
+        (input.source_format, &input.source)
+    else {
+        return Err(OpenCodeV2SnapshotError::UnsupportedSource.into());
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let stopped = || cancel() || Instant::now() >= deadline;
+    if stopped() {
+        return Err(OpenCodeV2SnapshotError::Cancelled.into());
+    }
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.busy_timeout(Duration::from_millis(250))?;
+    let version = connection.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+    connection.progress_handler(10_000, Some(move || Instant::now() >= deadline));
+    let snapshot = connection.unchecked_transaction()?;
+    if verify_database_identity(&snapshot, expected_identity).is_none()
+        || db_session_source_format_connection(&snapshot, &input.session_id)
+            != Some(input.source_format)
+    {
+        return Err(OpenCodeV2SnapshotError::ScopeChanged.into());
+    }
+    let scope = db_session_admission_revision_connection_with_identity(
+        &snapshot,
+        &input.session_id,
+        expected_identity,
+    )
+    .context("reading OpenCode V2 family")?;
+    let fingerprint =
+        match fingerprint_attempt(&snapshot, &input.session_id, expected_identity, &stopped)
+            .context("reading OpenCode V2 fingerprint")?
+        {
+            DbFingerprintAttempt::TooLarge => {
+                return Err(OpenCodeV2SnapshotError::SourceLimit.into());
+            }
+            DbFingerprintAttempt::Complete((hash, rows)) => {
+                crate::discovery::source_version::provider_db_fingerprint(hash, rows)
+            }
+        };
+    // The hash installs and removes its own SQLite instruction budget.
+    snapshot.progress_handler(10_000, Some(move || Instant::now() >= deadline));
+    let state = visit_family(&snapshot, input, &stopped, sink)?;
+    if verify_database_identity(&snapshot, expected_identity).is_none() || stopped() {
+        return Err(OpenCodeV2SnapshotError::ScopeChanged.into());
+    }
+    snapshot.commit()?;
+    sink.tool_result_gap();
+    sink.finish(state.finish());
+    Ok(OpenCodeV2Observation {
+        fingerprint,
+        scope,
+        connection: std::sync::Mutex::new(connection),
+        version,
+    })
+}
 
 impl SessionReader for OpenCodeV2SessionReader {
     fn agent(&self) -> &'static str {
@@ -119,11 +212,33 @@ fn visit_database(
             ));
         }
     }
+    let state = visit_family(&connection, input, cancel, sink)?;
+    if verify_database_identity(&connection, &database_identity).is_none() {
+        return Ok(VisitOutcome::SourceChanged(
+            SourceChangedReason::FingerprintMismatch,
+        ));
+    }
+    connection.execute_batch("COMMIT")?;
+    sink.tool_result_gap();
+    sink.finish(state.finish());
+    Ok(if claimed.is_some() {
+        VisitOutcome::AcceptedFull
+    } else {
+        VisitOutcome::Unvalidated
+    })
+}
+
+fn visit_family(
+    connection: &Connection,
+    input: &SessionInput,
+    cancel: &dyn Fn() -> bool,
+    sink: &mut dyn RecordSink,
+) -> anyhow::Result<ReaderState> {
     let mut state = ReaderState::default();
     let mut rows_remaining = MAX_SNAPSHOT_ROWS;
     let mut bytes_remaining = MAX_SNAPSHOT_TOTAL_BYTES;
-    let schema = SnapshotSchema::read(&connection)?;
-    for id in session_cluster_ids(&connection, &input.session_id)? {
+    let schema = SnapshotSchema::read(connection)?;
+    for id in session_cluster_ids(connection, &input.session_id)? {
         if cancel() {
             anyhow::bail!("OpenCode V2 snapshot read was cancelled");
         }
@@ -156,7 +271,7 @@ fn visit_database(
         sink.begin_source(&id);
         let snapshot = schema
             .visit(
-                &connection,
+                connection,
                 &id,
                 cancel,
                 &mut |message| {
@@ -190,19 +305,7 @@ fn visit_database(
     if cancel() {
         anyhow::bail!("OpenCode V2 snapshot read was cancelled");
     }
-    if verify_database_identity(&connection, &database_identity).is_none() {
-        return Ok(VisitOutcome::SourceChanged(
-            SourceChangedReason::FingerprintMismatch,
-        ));
-    }
-    connection.execute_batch("COMMIT")?;
-    sink.tool_result_gap();
-    sink.finish(state.finish());
-    Ok(if claimed.is_some() {
-        VisitOutcome::AcceptedFull
-    } else {
-        VisitOutcome::Unvalidated
-    })
+    Ok(state)
 }
 
 fn visit_with_cancel(
@@ -310,6 +413,7 @@ struct ReaderState {
     included_sources: usize,
     delegated: bool,
     launched_children: std::collections::HashSet<String>,
+    unresolved_launch: bool,
 }
 
 impl Default for ReaderState {
@@ -324,6 +428,7 @@ impl Default for ReaderState {
             included_sources: 0,
             delegated: false,
             launched_children: std::collections::HashSet::new(),
+            unresolved_launch: false,
         }
     }
 }
@@ -340,6 +445,7 @@ impl ReaderState {
             .assistant_messages
             .saturating_add(source.assistant_messages);
         self.cache_write_complete &= source.cache_write_complete;
+        self.unresolved_launch |= source.unresolved_launch;
         if !source.delegated {
             self.model.clone_from(&source.model);
         }
@@ -589,7 +695,8 @@ impl ReaderState {
         if captured.omitted_non_text {
             self.partial(PartialReason::UnrecognizedRecordType, sink);
         }
-        tools::observe_tool_relations(&message, &mut event, &mut self.launched_children, sink);
+        self.unresolved_launch |=
+            !tools::observe_tool_relations(&message, &mut event, &mut self.launched_children, sink);
         self.emit(event, captured, sink);
     }
 
@@ -815,11 +922,18 @@ impl ReaderState {
     }
 
     fn finish(&self) -> SessionSummary {
+        // Record loss also emits Unusable. A summary-only attribution gap
+        // means a launch lacks proof, while the request itself is readable.
+        let mut coverage_gaps = self.coverage_gaps.clone();
+        if self.unresolved_launch && !coverage_gaps.contains(&PartialReason::AttributionIncomplete)
+        {
+            coverage_gaps.push(PartialReason::AttributionIncomplete);
+        }
         SessionSummary {
             accounting: Some(self.accounting),
             cache_write_tokens_available: self.assistant_messages > 0 && self.cache_write_complete,
             model: self.model.clone(),
-            coverage_gaps: self.coverage_gaps.clone(),
+            coverage_gaps,
             provider_hints: self.provider_hints.clone(),
             ..SessionSummary::default()
         }

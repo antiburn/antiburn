@@ -427,6 +427,7 @@ fn spawn_learning_worker(
                 before_claim: &continue_before_claim,
             },
             &WorkerLoopReports {
+                hygiene: &|_| {},
                 ingested: &|_, _| {},
                 source_changed: &|_| {},
                 publication_drained: &|generation| {
@@ -568,6 +569,7 @@ async fn a_busy_old_publication_cannot_enable_learning_after_reset_and_a_failed_
                 before_claim: &wait_for_gate,
             },
             &WorkerLoopReports {
+                hygiene: &|_| {},
                 ingested: &|_, _| {},
                 source_changed: &|_| {},
                 publication_drained: &|generation| {

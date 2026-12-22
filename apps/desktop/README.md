@@ -576,11 +576,10 @@ Settings teardown, and the memory rules behind those policies.
   CPU, memory, and disk I/O are product constraints: background work must be no
   more frequent or intensive than the visible feature requires. See the policy
   at the top of `src-tauri/src/scan/mod.rs`.
-- **Notifications.** Five kinds, all posted by the shell and never by the webview
-  (which is granted no notification permission): an automatic update, a failed
-  scan, low disk space, a crossed usage milestone, and the settings pane's own
-  test. The test bypasses the master switch because it follows a direct action. Other
-  kinds use the master preference and their own gate, and nothing repeats. See
+- **Notifications.** The shell posts automatic update notices, usage milestones,
+  and the test notification from Settings. The webview has no notification
+  permission. The test bypasses the master switch because it follows a direct
+  action. Updates and milestones use the master switch and their own settings. See
   the policy at the top of
   `src-tauri/src/notifications.rs`. Delivery is Antiburn's own always-on-top
   window rather than the platform's notification centre: the `antiburn-nudge`

@@ -290,7 +290,7 @@ fn reconciling_backfills_existing_pi_sessions_with_current_revisions() {
         crate::analysis::projection_revisions(),
         ProjectionRevisions {
             parser_revision: crate::analysis::projection_revisions().parser_revision,
-            analyzer_revision: 25,
+            analyzer_revision: 26,
             metrics_schema_revision: antiburn_local::analysis::METRICS_SCHEMA_REVISION,
             evidence_schema_revision: 22,
         }

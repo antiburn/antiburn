@@ -165,6 +165,9 @@ enum ObservedScope {
     Global,
     Project(PathBuf),
     Context(Option<PathBuf>),
+    /// A recorded invocation can rule out an unused finding without identifying a definition.
+    Unresolved(Option<PathBuf>),
+    ProjectWithoutRoot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -202,7 +205,8 @@ pub(crate) struct ResourceAssessmentBuilder {
     limited: BTreeSet<(AgentKind, ResourceKind)>,
     scanned: BTreeSet<(AgentKind, ResourceKind)>,
     cohort_agents: BTreeSet<AgentKind>,
-    use_cap_exceeded: bool,
+    dropped_uses: BTreeSet<(AgentKind, ResourceKind)>,
+    incomplete_calls: BTreeMap<(AgentKind, ResourceSourceKey), BTreeSet<Option<PathBuf>>>,
     estimate_cap_exceeded: bool,
     candidate_cap_exceeded: BTreeSet<ResourceKind>,
     turns: BTreeMap<ResourceTurnKey, u64>,
@@ -248,8 +252,13 @@ impl ResourceAssessmentBuilder {
             self.observe_inventory_issue(inventory.agent, issue);
         }
         for resource in inventory.resources {
-            if resource.enabled == EnabledState::Disabled {
-                continue;
+            match resource.enabled {
+                EnabledState::Enabled => {}
+                EnabledState::Disabled => continue,
+                EnabledState::Unknown => {
+                    self.limited.insert((resource.agent, resource.kind));
+                    continue;
+                }
             }
             let scope = match resource.scope {
                 ResourceScope::Global => ResourceAssessmentScope::Global,
@@ -279,13 +288,7 @@ impl ResourceAssessmentBuilder {
         initial_context: Option<&InitialContextBreakdown>,
     ) {
         self.cohort_agents.insert(agent);
-        let observed_at_ms = match &evidence.time_range {
-            EvidenceValue::Complete(range)
-            | EvidenceValue::Partial {
-                observed: range, ..
-            } => range.last_ts_ms,
-            EvidenceValue::Unsupported => 0,
-        };
+        let observed_at_ms = observed(&evidence.time_range).map_or(0, |range| range.last_ts_ms);
         let context = SessionContext {
             environment_key,
             agent,
@@ -352,13 +355,7 @@ impl ResourceAssessmentBuilder {
         evidence: &SessionEvidence,
         initial_context: Option<&InitialContextBreakdown>,
     ) {
-        let observed_at_ms = match &evidence.time_range {
-            EvidenceValue::Complete(range)
-            | EvidenceValue::Partial {
-                observed: range, ..
-            } => range.last_ts_ms,
-            EvidenceValue::Unsupported => 0,
-        };
+        let observed_at_ms = observed(&evidence.time_range).map_or(0, |range| range.last_ts_ms);
         let context = SessionContext {
             environment_key,
             agent,
@@ -545,17 +542,26 @@ impl ResourceAssessmentBuilder {
                     .iter()
                     .filter(|(key, _)| used.contains(*key))
                     .count() as u64,
-                unused_count: candidates
-                    .iter()
-                    .filter(|(key, _)| !used.contains(*key) && !ambiguous.contains(*key))
-                    .count() as u64,
                 ..ResourceDetectorAssessment::default()
             };
             let mut missing_supporting_session = false;
             let mut replicated_tokens_by_session = Some(BTreeMap::<usize, u128>::new());
             assessment.truncated = self.candidate_cap_exceeded.contains(&kind);
             for (key, state) in candidates {
-                if used.contains(key) || ambiguous.contains(key) {
+                // A dropped invocation could match any candidate for this agent and kind.
+                if self.dropped_uses.contains(&(key.agent, kind))
+                    || self
+                        .incomplete_calls
+                        .get(&(key.agent, key.source_key))
+                        .is_some_and(|roots| match &key.scope {
+                            ResourceAssessmentScope::Global => true,
+                            ResourceAssessmentScope::Project(root) => {
+                                roots.contains(&None) || roots.contains(&Some(root.clone()))
+                            }
+                        })
+                    || used.contains(key)
+                    || ambiguous.contains(key)
+                {
                     continue;
                 }
                 if state.supporting_sessions.is_empty() {
@@ -609,7 +615,8 @@ impl ResourceAssessmentBuilder {
             }
             assessment.truncated |= missing_supporting_session;
             assessment.unused_count = assessment.targets.len() as u64;
-            assessment.replicated_tokens_by_session = (!assessment.truncated)
+            assessment.replicated_tokens_by_session = (!assessment.truncated
+                && assessment.unused_count > 0)
                 .then_some(replicated_tokens_by_session)
                 .flatten();
             assessment.replicated_tokens = assessment
@@ -633,6 +640,12 @@ impl ResourceAssessmentBuilder {
             let relevant_agents = resource_assessment_agents()
                 .into_iter()
                 .filter(|agent| {
+                    kind != ResourceKind::BuiltInTool
+                        || antiburn_local::analysis::tool_catalog::has_optional_built_in_tools(
+                            agent.slug(),
+                        )
+                })
+                .filter(|agent| {
                     self.cohort_agents.contains(agent)
                         || self
                             .candidates
@@ -640,8 +653,10 @@ impl ResourceAssessmentBuilder {
                             .any(|candidate| candidate.agent == *agent && candidate.kind == kind)
                 })
                 .collect::<Vec<_>>();
-            let complete = !self.use_cap_exceeded
-                && !assessment.truncated
+            let complete = !assessment.truncated
+                && !self.dropped_uses.iter().any(|(agent, dropped_kind)| {
+                    *dropped_kind == kind && relevant_agents.contains(agent)
+                })
                 && !relevant_agents.is_empty()
                 && relevant_agents.iter().all(|agent| {
                     self.scanned.contains(&(*agent, kind))
@@ -754,20 +769,25 @@ impl ResourceAssessmentBuilder {
     }
 
     fn observe_tool_uses(&mut self, context: &SessionContext<'_>, evidence: &SessionEvidence) {
+        // Missing calls can hide global use or use in this project. An
+        // unknown project leaves every project in this source possible.
+        if !matches!(evidence.tools, EvidenceValue::Complete(_)) {
+            let roots = self
+                .incomplete_calls
+                .entry((context.agent, source_key(context.source_format)))
+                .or_default();
+            if roots.len() >= MAX_OBSERVED_USES {
+                roots.insert(None);
+            } else {
+                roots.insert(context.project_root.map(Path::to_owned));
+            }
+            for kind in resource_kinds() {
+                self.limited.insert((context.agent, kind));
+            }
+        }
         let tools = match &evidence.tools {
-            EvidenceValue::Unsupported => {
-                for kind in resource_kinds() {
-                    self.limited.insert((context.agent, kind));
-                }
-                return;
-            }
-            EvidenceValue::Partial { observed, .. } => {
-                for kind in resource_kinds() {
-                    self.limited.insert((context.agent, kind));
-                }
-                observed
-            }
-            EvidenceValue::Complete(observed) => observed,
+            EvidenceValue::Unsupported => return,
+            EvidenceValue::Partial { observed, .. } | EvidenceValue::Complete(observed) => observed,
         };
         for (name, tool) in &tools.by_name {
             if tool.calls == 0 {
@@ -846,9 +866,29 @@ impl ResourceAssessmentBuilder {
             (ResourceKind::McpServer, &sources.mcp_servers),
         ] {
             for (name, source) in values {
-                let Some(scope) = source_scope(&source.origin, context.project_root) else {
-                    self.limited.insert((context.agent, kind));
-                    continue;
+                self.observe_nested_coverage(context.agent, kind, &source.origin);
+                let scope = source_scope(&source.origin, context.project_root);
+                if source.invoked {
+                    self.add_use(
+                        context,
+                        kind,
+                        name,
+                        scope.clone(),
+                        ObservedIdentityKind::ExactResource,
+                    );
+                }
+                let (resource_scope, assessment_scope) = match scope {
+                    ObservedScope::Global => {
+                        (ResourceScope::Global, ResourceAssessmentScope::Global)
+                    }
+                    ObservedScope::Project(root) => (
+                        ResourceScope::Project,
+                        ResourceAssessmentScope::Project(root),
+                    ),
+                    _ => {
+                        self.limited.insert((context.agent, kind));
+                        continue;
+                    }
                 };
                 let sample = session_sample(context);
                 self.add_candidate(
@@ -857,23 +897,14 @@ impl ResourceAssessmentBuilder {
                         kind,
                         canonical_name: name.clone(),
                         enabled: EnabledState::Unknown,
-                        scope: resource_scope(&scope),
+                        scope: resource_scope,
                         provenance: vec![crate::agent_config::ResourceProvenance::IndexedSession],
                         definition_tokens: None,
                     },
                     context.source_format,
-                    assessment_scope(&scope),
+                    assessment_scope,
                     Some(sample),
                 );
-                if source.invoked {
-                    self.add_use(
-                        context,
-                        kind,
-                        name,
-                        scope,
-                        ObservedIdentityKind::ExactResource,
-                    );
-                }
             }
         }
         let definitions = match &sources.tool_definitions {
@@ -925,9 +956,8 @@ impl ResourceAssessmentBuilder {
         context: &SessionContext<'_>,
         evidence: &SessionEvidence,
     ) {
-        let sources = match &evidence.context_sources {
-            EvidenceValue::Partial { observed, .. } | EvidenceValue::Complete(observed) => observed,
-            EvidenceValue::Unsupported => return,
+        let Some(sources) = observed(&evidence.context_sources) else {
+            return;
         };
         for (kind, values) in [
             (ResourceKind::Skill, &sources.skills),
@@ -937,27 +967,18 @@ impl ResourceAssessmentBuilder {
                 if !source.invoked {
                     continue;
                 }
-                let Some(scope) =
-                    source_scope(&source.origin, context.project_root).or_else(|| {
-                        (context.source_format == SourceFormat::OpenCodeSqliteV2).then(|| {
-                            ObservedScope::Context(context.project_root.map(Path::to_owned))
-                        })
-                    })
-                else {
-                    continue;
-                };
+                self.observe_nested_coverage(context.agent, kind, &source.origin);
                 self.add_use(
                     context,
                     kind,
                     name,
-                    scope,
+                    source_scope(&source.origin, context.project_root),
                     ObservedIdentityKind::ExactResource,
                 );
             }
         }
-        let definitions = match &sources.tool_definitions {
-            EvidenceValue::Partial { observed, .. } | EvidenceValue::Complete(observed) => observed,
-            EvidenceValue::Unsupported => return,
+        let Some(definitions) = observed(&sources.tool_definitions) else {
+            return;
         };
         for (name, definition) in definitions {
             if definition.invoked {
@@ -1005,16 +1026,10 @@ impl ResourceAssessmentBuilder {
                 "builtin_tool" if !source.deferred => ResourceKind::BuiltInTool,
                 _ => continue,
             };
-            let scope = match source.origin {
-                SourceOrigin::Bundled | SourceOrigin::User => ObservedScope::Global,
-                SourceOrigin::Project => context.project_root.map_or_else(
-                    || ObservedScope::Context(None),
-                    |root| ObservedScope::Project(root.to_owned()),
-                ),
-                SourceOrigin::Plugin | SourceOrigin::Unknown => {
-                    ObservedScope::Context(context.project_root.map(Path::to_owned))
-                }
-            };
+            let scope = source_scope(
+                &EvidenceValue::Complete(source.origin),
+                context.project_root,
+            );
             self.add_use(
                 context,
                 kind,
@@ -1025,13 +1040,13 @@ impl ResourceAssessmentBuilder {
         }
     }
 
-    fn observe_nested_coverage(
+    fn observe_nested_coverage<T>(
         &mut self,
         agent: AgentKind,
         kind: ResourceKind,
-        coverage: &EvidenceValue<()>,
+        coverage: &EvidenceValue<T>,
     ) {
-        if !matches!(coverage, EvidenceValue::Complete(())) {
+        if !matches!(coverage, EvidenceValue::Complete(_)) {
             self.limited.insert((agent, kind));
         }
     }
@@ -1056,8 +1071,7 @@ impl ResourceAssessmentBuilder {
             identity_kind,
         };
         if !self.uses.contains_key(&key) && self.uses.len() == MAX_OBSERVED_USES {
-            self.use_cap_exceeded = true;
-            self.limited.insert((context.agent, kind));
+            self.dropped_uses.insert((context.agent, kind));
             return;
         }
         let samples = self.uses.entry(key).or_default();
@@ -1077,6 +1091,31 @@ impl ResourceAssessmentBuilder {
             .cloned()
             .collect::<Vec<_>>();
         let matching = match &observed.scope {
+            // Do not apply project precedence or credit a single remaining candidate.
+            // The actual definition might be absent from the current inventory.
+            ObservedScope::Unresolved(root) => {
+                return CandidateMatch::Ambiguous(
+                    named
+                        .into_iter()
+                        .filter(|candidate| match &candidate.scope {
+                            ResourceAssessmentScope::Global => true,
+                            ResourceAssessmentScope::Project(path) => {
+                                root.as_ref().is_none_or(|root| root == path)
+                            }
+                        })
+                        .collect(),
+                );
+            }
+            ObservedScope::ProjectWithoutRoot => {
+                return CandidateMatch::Ambiguous(
+                    named
+                        .into_iter()
+                        .filter(|candidate| {
+                            matches!(candidate.scope, ResourceAssessmentScope::Project(_))
+                        })
+                        .collect(),
+                );
+            }
             ObservedScope::Global => named
                 .into_iter()
                 .filter(|candidate| candidate.scope == ResourceAssessmentScope::Global)
@@ -1211,7 +1250,13 @@ fn pinned_built_in_tokens(agent: AgentKind, name: &str) -> Option<u64> {
 }
 
 fn identity_matches(candidate: &ResourceTargetKey, observed: &ObservedUseKey) -> bool {
-    if observed.identity_kind == ObservedIdentityKind::ExactResource {
+    let unresolved_skill = candidate.kind == ResourceKind::Skill
+        && matches!(candidate.agent, AgentKind::Claude | AgentKind::Codex)
+        && matches!(
+            observed.scope,
+            ObservedScope::Unresolved(_) | ObservedScope::ProjectWithoutRoot
+        );
+    if observed.identity_kind == ObservedIdentityKind::ExactResource && !unresolved_skill {
         return candidate.normalized_name == candidate.source_key.name_key(&observed.name);
     }
     match candidate.kind {
@@ -1344,37 +1389,24 @@ fn measured_source_scope(scope: &str, project_root: Option<&Path>) -> Option<Obs
     }
 }
 
-fn source_scope(
-    origin: &EvidenceValue<SourceOrigin>,
-    project: Option<&Path>,
-) -> Option<ObservedScope> {
-    let origin = match origin {
-        EvidenceValue::Complete(origin)
-        | EvidenceValue::Partial {
-            observed: origin, ..
-        } => *origin,
-        EvidenceValue::Unsupported => return None,
-    };
-    match origin {
-        SourceOrigin::Bundled | SourceOrigin::User => Some(ObservedScope::Global),
-        SourceOrigin::Project => project.map(|root| ObservedScope::Project(root.to_owned())),
-        SourceOrigin::Plugin | SourceOrigin::Unknown => None,
+fn observed<T>(evidence: &EvidenceValue<T>) -> Option<&T> {
+    match evidence {
+        EvidenceValue::Complete(observed) | EvidenceValue::Partial { observed, .. } => {
+            Some(observed)
+        }
+        EvidenceValue::Unsupported => None,
     }
 }
 
-fn assessment_scope(scope: &ObservedScope) -> ResourceAssessmentScope {
-    match scope {
-        ObservedScope::Global => ResourceAssessmentScope::Global,
-        ObservedScope::Project(root) => ResourceAssessmentScope::Project(root.clone()),
-        ObservedScope::Context(_) => unreachable!("candidate scopes are exact"),
-    }
-}
-
-fn resource_scope(scope: &ObservedScope) -> ResourceScope {
-    match scope {
-        ObservedScope::Global => ResourceScope::Global,
-        ObservedScope::Project(_) => ResourceScope::Project,
-        ObservedScope::Context(_) => ResourceScope::Unknown,
+fn source_scope(origin: &EvidenceValue<SourceOrigin>, project: Option<&Path>) -> ObservedScope {
+    match observed(origin).copied().unwrap_or(SourceOrigin::Unknown) {
+        SourceOrigin::Bundled | SourceOrigin::User => ObservedScope::Global,
+        SourceOrigin::Project => project.map_or(ObservedScope::ProjectWithoutRoot, |root| {
+            ObservedScope::Project(root.to_owned())
+        }),
+        SourceOrigin::Plugin | SourceOrigin::Unknown => {
+            ObservedScope::Unresolved(project.map(Path::to_owned))
+        }
     }
 }
 

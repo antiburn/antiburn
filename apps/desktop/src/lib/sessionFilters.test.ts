@@ -81,6 +81,22 @@ describe("filter boundaries", () => {
     }
   })
 
+  it("excludes previous passes from the passing filter and total", () => {
+    const session = entry()
+    const snapshot = hygieneSnapshotFor(session, {
+      ...hygienePayload(2, 0),
+      evidenceState: "stale",
+      waitReason: "snapshot",
+      checkedAtEpoch: 3600,
+    })
+    expect(filterSessionEntries([session], snapshot, parseSessionFilters("passing"))).toEqual(
+      [],
+    )
+    expect(
+      sessionFilterCounts([session], snapshot, parseSessionFilters("all")).result.passing,
+    ).toBe(0)
+  })
+
   it("treats a session without a transcript id as unassessed", () => {
     const session = entry({ sessionId: undefined })
     for (const filter of ["passing", "failing"]) {

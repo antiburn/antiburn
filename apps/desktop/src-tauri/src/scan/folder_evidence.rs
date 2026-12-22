@@ -115,7 +115,7 @@ pub(super) async fn codex_window_activity(
         return None;
     };
     let raw_id = description.key.provider_session_id().to_owned();
-    if let Some(read) = &description.read
+    if let Some(read) = description.read.as_ref().map(|read| &read.source)
         && let Some(content) = read.content.clone()
     {
         let complete_file = read

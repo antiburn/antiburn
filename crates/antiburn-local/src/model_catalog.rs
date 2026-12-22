@@ -436,6 +436,22 @@ fn opencode_direct_provider_api(provider: &str) -> Option<&'static str> {
     }
 }
 
+/// A V2 launch stores model names without providers. Only bind a route when
+/// the model family identifies one direct provider. Reports check model policy.
+pub(crate) fn opencode_launch_route(provider: Option<&str>, model: &str) -> bool {
+    let Some(provider) = provider else {
+        return false;
+    };
+    let family = crate::insights::model_family(model);
+    let mut routes = ROUTES
+        .iter()
+        .filter(|route| route.agent == "opencode" && route.family == family);
+    routes
+        .next()
+        .is_some_and(|route| route.provider == normalized_label(provider))
+        && routes.next().is_none()
+}
+
 fn normalized_label(value: &str) -> String {
     value.trim().to_ascii_lowercase()
 }

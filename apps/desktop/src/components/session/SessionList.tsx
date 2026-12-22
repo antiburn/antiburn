@@ -33,7 +33,7 @@ import {
 import { localSessionKey } from "../../lib/presentation/localIdentity"
 import {
   INITIAL_SESSION_HYGIENE,
-  sessionHygieneChecks,
+  sessionCardChecks,
 } from "../../lib/presentation/sessionHygiene"
 import {
   modelRunNames,
@@ -42,7 +42,12 @@ import {
 } from "../../lib/presentation/models"
 import { relativeTime } from "../../lib/presentation/relativeTime"
 import { visibleSessionHygieneChecks } from "../../lib/snoozedBurnChecks"
-import { sessionHygieneFor, type SessionHygieneSnapshot } from "../../lib/useSessionHygiene"
+import {
+  sessionHygieneFor,
+  sessionHygieneIdentities,
+  type SessionHygieneResource,
+  type SessionHygieneSnapshot,
+} from "../../lib/useSessionHygiene"
 import { Tooltip } from "../presentation/Tooltip"
 import { PushButton } from "../ui/PushButton"
 import { TruncatedText } from "../presentation/TruncatedText"
@@ -172,11 +177,13 @@ export interface SessionListProps {
   liveUsage?: LiveUsageSummaryPayload
   sessionLimitAllocations?: SessionLimitAllocationSummaryPayload
   /**
-   * Burn Check verdicts, keyed by local session identity. The caller fetches
+   * Burn check verdicts, keyed by local session identity. The caller fetches
    * this for the full unfiltered list, so a filtered view still shows the
-   * right verdict per row. Missing entries render as not-yet-assessed.
+   * right verdict per row. Missing entries show the loading state.
    */
   hygieneBySession?: SessionHygieneSnapshot
+  /** Report only the visible range, excluding overscan and retained focus targets. */
+  setVisibleSessions?: SessionHygieneResource["setVisibleSessions"]
 }
 
 /** The name a row shows for a session: its title, else a short id, else its agent. */
@@ -658,7 +665,7 @@ export function SessionRow({
     : ""
   const compactTrailingTime = hasRepo && repositoryLabel.length > 18
   const hygieneChecks = visibleSessionHygieneChecks(
-    sessionHygieneChecks(hygiene),
+    sessionCardChecks(hygiene),
     snoozedDetectors,
   )
   const hasContextDetails = !!entry.branch || !!entry.wslDistro
@@ -751,7 +758,7 @@ export function SessionRow({
       <div className="relative z-10 col-span-full">
         <SessionStatusBar
           checks={hygieneChecks}
-          evidenceState={hygiene.evidenceState}
+          evidenceState={hygiene}
           cost={showCost ? (entry.cost ?? null) : null}
           isHighCost={entry.cost?.isHighCost === true}
           limitBadge={limitBadge}
@@ -914,6 +921,7 @@ export function SessionList({
   liveUsage,
   sessionLimitAllocations,
   hygieneBySession = EMPTY_HYGIENE_SNAPSHOT,
+  setVisibleSessions,
 }: SessionListProps) {
   const fiveHourAvailable =
     badgeMetric === "fiveHourPercent" ||
@@ -1015,6 +1023,22 @@ export function SessionList({
     ? keepScrollOffset
     : undefined
   const measuredItems = virtualizer.getVirtualItems()
+  const firstVisible = virtualizer.range?.startIndex
+  const lastVisible = virtualizer.range?.endIndex
+  const bindVisibleSessions = useCallback(
+    (node: HTMLElement | null) => {
+      if (!node || !setVisibleSessions) return
+      const rows =
+        active && firstVisible !== undefined && lastVisible !== undefined
+          ? virtualItems
+              .slice(firstVisible, lastVisible + 1)
+              .flatMap((item) => (item.type === "row" ? [item.item.entry] : []))
+          : []
+      setVisibleSessions(sessionHygieneIdentities(rows))
+      return () => setVisibleSessions([])
+    },
+    [active, firstVisible, lastVisible, setVisibleSessions, virtualItems],
+  )
   const measureAndRestoreFocus = useCallback(
     (node: HTMLDivElement | null) => {
       virtualizer.measureElement(node)
@@ -1198,6 +1222,7 @@ export function SessionList({
   return (
     <section
       aria-label="Sessions"
+      ref={bindVisibleSessions}
       data-tauri-drag-region={draggableHeader ? "" : undefined}
       className={cn("flex h-full min-h-0 flex-col", !onBadgeMetricChange && "pt-2")}
       onKeyDownCapture={moveVirtualFocus}

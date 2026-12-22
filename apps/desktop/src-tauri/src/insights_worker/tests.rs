@@ -15,6 +15,7 @@ use crate::store::{Remediation, RemediationEvidenceGuard, RemediationState};
 mod insights_worker_integration_tests;
 mod resume_tests;
 mod supervision_tests;
+mod v2_assessment_integration_tests;
 
 use insights_worker_integration_tests::{record, store};
 
@@ -219,6 +220,7 @@ async fn live_journal_delivery_runs_while_evidence_and_verification_stay_ready()
                 &|_| {},
                 &|_, _| {},
                 &WorkProgress {
+                    hygiene: &|_| {},
                     claimed: &|| {},
                     published: &|| {},
                     source_changed: &|_| {},
@@ -304,6 +306,7 @@ async fn source_refresh_follows_only_a_committed_retry() {
                 &|_| {},
                 &|_, _| {},
                 &WorkProgress {
+                    hygiene: &|_| {},
                     claimed: &|| {},
                     published: &|| {},
                     source_changed: &refresh,
@@ -408,7 +411,7 @@ fn publication_keeps_the_configuration_attribution_prepared_by_the_worker() {
         ..Default::default()
     };
     assert!(
-        apply_outcome_with_attribution(&store, &claim, &pass, 100, Some(&attribution))
+        apply_outcome_with_attribution(&store, &claim, &pass, 100, Some(&attribution), None)
             .unwrap()
             .applied
     );

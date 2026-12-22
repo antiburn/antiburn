@@ -81,9 +81,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   nudgeAutoDismissSecs: 10,
   notificationSound: true,
   nudgesRespectDnd: false,
-  diskSpaceDisplay: "whenLow",
-  diskSpaceThresholdGb: 50,
-  notifyDiskSpaceLow: true,
   milestones5h: [10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
   milestonesWeekly: [10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
   liveUsageEnabled: true,
@@ -187,8 +184,7 @@ export async function postTestNotification(): Promise<void> {
 }
 
 /** The notification kinds the shell can post a sample of. */
-export type SampleNotificationKind =
-  "updateAvailable" | "diskSpaceLow" | "usageMilestone" | "test"
+export type SampleNotificationKind = "updateAvailable" | "usageMilestone" | "test"
 
 /**
  * Posts a sample notification of one kind, with fixed figures, so the copy

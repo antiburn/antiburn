@@ -421,9 +421,9 @@ capture sequence. Unbound removals report coverage gaps; page absence never
 removes evidence. Strict historical replay still does not support whole-message
 deletion.
 
-The source parser is revision 69, analyzer is 25, evidence schema is 22, file
-cursor is 5, resume snapshot is 28, and V1 live journal is 5. Compatible
-cursor/state-5 receipts from parsers 63 through 68 retain committed
+The source parser is revision 70, analyzer is 26, evidence schema is 22, file
+cursor is 5, resume snapshot is 30, and V1 live journal is 5. Compatible
+cursor/state-5 receipts from parsers 63 through 69 retain committed
 progress. Named parser-62/file-V4 and V1 journal-V4 conversions retain
 old result progress, result identities, joins, and result seed semantics. They
 establish a separate future-only public baseline without replaying old results.
@@ -437,7 +437,7 @@ unknown delivery still cannot trigger a resend. Startup selection cannot seed
 old request context merely because its selector cursor is newer.
 Transient read errors do not erase proved request origin or revoke otherwise
 current frozen work. Existing source-evidence and idle-continuity gates still apply.
-Batch resume snapshots require parser 69. Parser numbers alone do not establish
+Batch resume snapshots require parser 70. Parser numbers alone do not establish
 layout compatibility: parser 64 from the producer commit below used file cursor 1
 and V1 live state 2, not the accepted cursor/state-5 layouts. Named converters
 accept only the exact parser/layout pairs from producer commit
@@ -450,7 +450,7 @@ conversion candidates, not ready sources. Readiness requires a committed
 layout-5 page and the existing origin, health, and ownership gates. Conversion
 does not rewind, reseed, reset paid attempts, or rewrite accepted history and
 usage. Malformed and unsupported pairs remain blocked.
-A verified cursor-5 receipt from parsers 65 through 68 keeps its request-origin boundary
+A verified cursor-5 receipt from parsers 65 through 69 keeps its request-origin boundary
 and validated context without another reset. Unknown revisions fail closed
 without rewind or automatic resend. See
 [saved-state conversion](session-coverage.md#saved-state-revisions-and-conversion).
@@ -852,6 +852,18 @@ check requires a reviewed route for both the launcher and its child.
 Usage in session totals that has no matching request cannot establish a model,
 speed or reasoning effort. A model variant alone cannot prove applied effort.
 
+Codex reasoning updates apply only to subsequent owned requests. A Claude
+command without an assistant reply cannot establish a pass.
+
+Antigravity can support depth and old-model findings. A complete SQLite
+read can also establish a pass when the database identifies every request
+and supplies the measurements for the check. With partial data the card
+can show that the recorded requests stayed within the depth limit. This
+does not count as a pass. A named result consumes
+only the matching call. An unnamed result needs an earlier unused call.
+Conflicting model records cannot establish a model. Settings quoted in a
+message do not establish the session settings.
+
 Pi retains up to eight worker examples for display. Additional workers do
 not make the evidence incomplete unless the reader loses worker data.
 
@@ -956,7 +968,7 @@ source contracts above.
 | `AntigravityBrainJsonl`        | Partial     | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Partial     | Unsupported | Unsupported |
 | `AntigravityCascadeJson`       | Partial     | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Partial     | Unsupported | Unsupported |
 | `AntigravityWorkspaceChatJson` | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     |
-| `AntigravitySqlite`            | Partial     | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Partial     | Unsupported | Unsupported |
+| `AntigravitySqlite`            | Assessable  | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Assessable  | Unsupported | Unsupported |
 | `CopilotCliJsonl`              | Unsupported | Unsupported | Assessable  | Unsupported | Unsupported | Unsupported | Assessable  | Unsupported | Unsupported |
 | `CopilotIdeChatJson`           | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Partial     | Unknown     | Unknown     |
 | `ClineSessionJson`             | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     | Unknown     |
@@ -1041,21 +1053,46 @@ Auto Fix. The limit stays beside the row it qualifies.
 | Cursor      | O     | FO      | Y      | N        | N            | Y        | Characterized direct timed-model observations reach findings and prompts, but never clean or physical attribution.                                                                        |
 | Cursor      | F     | N       | N      | N        | N            | N        | No complete effective speed contract exists.                                                                                                                                              |
 | Cursor      | C     | N       | N      | N        | N            | N        | No compatible request-accounting contract exists.                                                                                                                                         |
-| Antigravity | D     | FO      | Y      | N        | N            | Y        | Direct depth evidence is positive-only.                                                                                                                                                   |
+| Antigravity | D     | Y       | Y      | N        | N            | Y        | Only complete SQLite request sizes can prove a pass. |
 | Antigravity | T     | N       | N      | N        | N            | N        | No complete effective effort contract exists.                                                                                                                                             |
 | Antigravity | S     | N       | N      | N        | N            | N        | No persisted detector-grade delegation contract exists.                                                                                                                                   |
 | Antigravity | M     | FO      | N      | N        | N            | Y        | Current inventory can produce a target; no Antigravity remediation recommendation exists.                                                                                                 |
 | Antigravity | B     | N       | N      | N        | N            | N        | No optional Antigravity built-in is eligible for a B target.                                                                                                                              |
 | Antigravity | K     | FO      | N      | N        | N            | Y        | Current inventory can produce a target; no Antigravity remediation recommendation exists.                                                                                                 |
-| Antigravity | O     | FO      | Y      | P        | N            | Y        | Direct model evidence reaches a prompt, but no physical model control is attributed.                                                                                                      |
+| Antigravity | O     | Y       | Y      | P        | N            | Y        | A pass requires complete SQLite model and time evidence. No physical model control is attributed. |
 | Antigravity | F     | N       | N      | N        | N            | N        | No complete effective speed contract exists.                                                                                                                                              |
 | Antigravity | C     | N       | N      | N        | N            | N        | No compatible request-accounting contract exists.                                                                                                                                         |
 
 Cursor and Antigravity M/K are current-inventory targets, not historical
-exposure claims. Pi S remains limited to reviewed example-extension evidence.
+exposure claims. Antigravity Brain JSONL can supply complete tool calls even
+when a step lacks model, time, or user attribution, if that is the only loss.
+A pinned prefix or a record cap leaves usage partial. A malformed `tool_calls`
+array or a missing call name also leaves usage partial. Brain and cascade
+readers check inline names only when `tool_calls` supplies no usable name.
+A blank or non-string fallback name or an unmatched result blocks a complete
+call count. Other valid calls still count as use.
+
+OpenCode V2 S counts a new `subagent` launch only once per child. Follow-ups
+with a nonempty input `sessionID` and failed calls do not count. A failed call
+with a child ID can indicate work that started, so it blocks a clean result.
+An unresolved new
+launch blocks a clean S result but preserves proven findings and unrelated
+request evidence. A worker can launch another worker. A model comparison
+requires a completed foreground call, the child's first step within the call
+interval, and reviewed routes for both requests. An unrelated request with
+the same model cannot supply or invalidate either route.
+
+Pi S remains limited to reviewed example-extension evidence.
 M/B/K estimates can use measured replicated tokens when available and otherwise
 the bounded finding-rate fallback. The fallback is not measured token or price
 evidence.
+
+Session details show unused resources and their estimated costs only for
+current historical findings. A missing call can hide use, so incomplete
+invocation evidence cannot support these rows. The aggregate built-in tool
+check can pass only when the report includes an agent with reviewed optional
+tools and the applicable scans and usage evidence are complete. A report
+with only unsupported agents has no built-in tool estimate.
 
 ## Second-Tier Product Coverage
 
@@ -1137,6 +1174,12 @@ unsupported facts, malformed or dynamic applicable inventory, unknown scope,
 ambiguous aliases, failed scans, and repository, context, use, directory, or
 target caps block clean. They do not remove a known finding from an unrelated
 kind, scope, or agent. Disabled current resources do not become candidates.
+
+Incomplete tool calls can hide use of any global resource or any resource in
+the session's repository for the same agent and source group. The report
+withholds unused findings for those candidates. If the repository is unknown,
+this rule covers every repository in that group. A known repository leaves
+findings in other repositories eligible.
 
 Global candidates share use only across the same agent. Project candidates
 share use only inside one canonical accessible repository. A raw call with no

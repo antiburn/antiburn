@@ -42,13 +42,13 @@ const usageMilestone: Nudge = {
 }
 
 /** A warning with no recommendations and a primary dismiss action. */
-const diskSpaceLow: Nudge = {
-  id: "disk-space-low-1",
-  kind: "diskSpaceLow",
+const usageWarning: Nudge = {
+  id: "usage-warning-1",
+  kind: "usageMilestone",
   tone: "warning",
-  title: "Free space is running low",
-  subtitle: "4 GB left on the startup volume.",
-  description: "Free space dropped below your warning threshold.",
+  title: "90% of your five-hour limit used",
+  subtitle: "You crossed the 90% milestone.",
+  description: "The provider reported this usage in the current window.",
   actions: [
     { id: "notification_settings", label: "Settings", primary: false },
     { id: "dismiss", label: "Got it", primary: true },
@@ -209,7 +209,7 @@ describe("NudgeView", () => {
       act(() => {
         vi.advanceTimersByTime(300)
       })
-      showNudge(diskSpaceLow)
+      showNudge(usageWarning)
 
       act(() => {
         vi.advanceTimersByTime(50)
@@ -274,13 +274,13 @@ describe("NudgeView", () => {
 
   it("expands a nudge that has no recommendations field without crashing", () => {
     const { container } = render(<NudgeView />)
-    showNudge(diskSpaceLow)
+    showNudge(usageWarning)
 
     act(() => {
       fireEvent.mouseEnter(container.firstElementChild as HTMLElement)
     })
 
-    expect(screen.getByText(diskSpaceLow.title)).toBeInTheDocument()
+    expect(screen.getByText(usageWarning.title)).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Got it" })).toBeInTheDocument()
   })
@@ -313,11 +313,11 @@ describe("NudgeView", () => {
 
   it("ignores an older ready replay during the replacement's exit", () => {
     const { container } = render(<NudgeView />)
-    showNudge(diskSpaceLow, 2)
-    fireEvent.click(screen.getByText(diskSpaceLow.title))
+    showNudge(usageWarning, 2)
+    fireEvent.click(screen.getByText(usageWarning.title))
     showNudge(usageMilestone, 1)
 
-    expect(screen.getByText(diskSpaceLow.title)).toBeInTheDocument()
+    expect(screen.getByText(usageWarning.title)).toBeInTheDocument()
     expect(callsTo("nudge_reveal")).toBe(1)
     expect(callsTo("nudge_action")).toBe(0)
     finishAnimation(notificationCard(container))
@@ -349,9 +349,9 @@ describe("NudgeView", () => {
     // A new nudge replaces it under the still-resting cursor — no `mouseLeave`
     // ever fires — so it should start collapsed rather than inherit the
     // outgoing nudge's expanded state.
-    showNudge(diskSpaceLow)
+    showNudge(usageWarning)
 
-    expect(screen.getByText(diskSpaceLow.title)).toBeInTheDocument()
+    expect(screen.getByText(usageWarning.title)).toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Got it" })).not.toBeInTheDocument()
   })
 
@@ -365,7 +365,7 @@ describe("NudgeView", () => {
     act(() => {
       fireEvent.click(screen.getByRole("button", { name: "View session" }))
     })
-    showNudge(diskSpaceLow)
+    showNudge(usageWarning)
 
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
       nudgeId: targeted.id,
@@ -385,7 +385,7 @@ describe("NudgeView", () => {
     act(() => {
       fireEvent.click(screen.getByRole("button", { name: "Settings" }))
     })
-    showNudge(diskSpaceLow)
+    showNudge(usageWarning)
 
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
       nudgeId: usageMilestone.id,
@@ -402,7 +402,7 @@ describe("NudgeView", () => {
     act(() => {
       fireEvent.click(screen.getByText(usageMilestone.title))
     })
-    showNudge(diskSpaceLow)
+    showNudge(usageWarning)
 
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
       nudgeId: usageMilestone.id,
@@ -457,7 +457,7 @@ describe("NudgeView", () => {
     act(() => {
       fireEvent.click(screen.getByText(targeted.title))
     })
-    showNudge(diskSpaceLow)
+    showNudge(usageWarning)
 
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
       nudgeId: targeted.id,
@@ -486,16 +486,16 @@ describe("NudgeView", () => {
 
   it("opens notification settings from the body when dismiss is primary", () => {
     render(<NudgeView />)
-    showNudge(diskSpaceLow)
+    showNudge(usageWarning)
 
     act(() => {
-      fireEvent.click(screen.getByText(diskSpaceLow.title))
+      fireEvent.click(screen.getByText(usageWarning.title))
     })
     showNudge(usageMilestone)
 
     expect(invoke).toHaveBeenCalledWith("nudge_action", {
-      nudgeId: diskSpaceLow.id,
-      kind: "diskSpaceLow",
+      nudgeId: usageWarning.id,
+      kind: "usageMilestone",
       actionId: "notification_settings",
       target: undefined,
     })
@@ -513,7 +513,7 @@ describe("NudgeView", () => {
       fireEvent.click(screen.getByRole("button", { name: "View session" }))
       fireEvent.click(screen.getByRole("button", { name: "View session" }))
     })
-    showNudge(diskSpaceLow)
+    showNudge(usageWarning)
 
     // The action bar is a sibling of the clickable body, so the button's click
     // never bubbles into it either.
@@ -538,7 +538,7 @@ describe("NudgeView", () => {
       fireEvent.click(screen.getByRole("button", { name: "Close" }))
       fireEvent.click(screen.getByRole("button", { name: "Close" }))
     })
-    showNudge(diskSpaceLow)
+    showNudge(usageWarning)
 
     expect(callsTo("nudge_dismiss")).toBe(1)
     expect(invoke).toHaveBeenCalledWith("nudge_dismiss", { nudgeId: usageMilestone.id })

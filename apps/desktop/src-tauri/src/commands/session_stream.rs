@@ -9,12 +9,54 @@ use tokio::sync::Mutex;
 use crate::dto::ActivityEntry;
 use crate::scan;
 use crate::store::{
-    ActiveCursor, DisabledAgents, MAX_ACTIVITY_DAYS, MIN_ACTIVITY_DAYS, RepositoryRecord, Store,
+    ActiveCursor, DisabledAgents, MAX_ACTIVITY_DAYS, MIN_ACTIVITY_DAYS, RepositoryRecord,
+    SessionKey, SessionRecord, Store,
 };
 
-use super::{CommandResult, activity_entry, fail, run_blocking};
+use super::{CommandResult, activity_entries, fail, run_blocking};
 
 const BATCH_SIZE: usize = 50;
+
+/// The stream always uses the same UI connection. SQLite changes data_version
+/// only for commits on other connections. The writer fallback therefore needs
+/// its own trigger revision.
+fn repository_labels(
+    store: &Store,
+    cached: &mut Option<(i64, Arc<[RepositoryRecord]>)>,
+) -> anyhow::Result<Arc<[RepositoryRecord]>> {
+    let revision = if store.lock().is_readonly(rusqlite::MAIN_DB)? {
+        store
+            .lock()
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?
+    } else {
+        store.activity_repository_revision()?
+    };
+    if let Some((previous, labels)) = cached
+        && *previous == revision
+    {
+        return Ok(Arc::clone(labels));
+    }
+    let labels = Arc::from(store.repositories()?);
+    *cached = Some((revision, Arc::clone(&labels)));
+    Ok(labels)
+}
+
+/// Keep exact origin keys alongside the display rows. The display fields alone
+/// cannot identify a session across environments.
+pub(crate) fn keyed_activity_entries(
+    store: &Store,
+    repositories: &[RepositoryRecord],
+    rows: &[(SessionRecord, Option<i64>)],
+    now: i64,
+) -> anyhow::Result<Vec<(SessionKey, ActivityEntry)>> {
+    let keys = rows
+        .iter()
+        .map(|(row, _)| row.key.clone())
+        .collect::<Vec<_>>();
+    let entries = activity_entries(store, repositories, rows, now)?;
+    anyhow::ensure!(keys.len() == entries.len(), "incomplete activity page");
+    Ok(keys.into_iter().zip(entries).collect())
+}
 
 /// The main window owns one scan position. The lock serializes reads and replacement.
 #[derive(Default)]
@@ -168,11 +210,14 @@ pub(crate) async fn session_activity_stream(
     let refresh = at_head && tail.is_some();
     let membership_sequence = stream.membership_sequence;
     let next_read_sequence = stream.next_read_sequence;
-    let mut repository_labels = stream.repository_labels.clone();
+    let mut cached_labels = stream.repository_labels.clone();
     let (batch, next_position, sequence, repository_labels) = run_blocking(move || {
-        let store = app.state::<Store>();
+        // Install the writer's temporary triggers before the first read so that
+        // no concurrent change falls outside the observation interval.
+        let writer = app.state::<Store>();
+        let store = &app.state::<crate::UiReadStore>().0;
         if at_head && !refresh {
-            store
+            writer
                 .start_activity_tracking(&excluded, false)
                 .map_err(fail)?;
         }
@@ -190,7 +235,7 @@ pub(crate) async fn session_activity_stream(
         let reset = if let (true, Some(tail)) = (refresh, &tail) {
             if rows.len() <= BATCH_SIZE
                 || (reconcile
-                    && store
+                    && writer
                         .activity_range_changed(tail.epoch.max(since))
                         .map_err(fail)?)
             {
@@ -213,7 +258,7 @@ pub(crate) async fn session_activity_stream(
         if reset {
             // Start tracking before re-reading the head so a concurrent write
             // cannot fall between the new snapshot and its observation interval.
-            store
+            writer
                 .start_activity_tracking(&excluded, true)
                 .map_err(fail)?;
             sequence = store.activity_membership_sequence().map_err(fail)?;
@@ -248,27 +293,20 @@ pub(crate) async fn session_activity_stream(
             row.key.remote_host_id().is_none()
                 && row.cwd.as_ref().is_some_and(|cwd| !cwd.is_empty())
         }) {
-            // Read the revision first so a concurrent label change invalidates the cache.
-            let revision = store.activity_repository_revision().map_err(fail)?;
-            if !repository_labels
-                .as_ref()
-                .is_some_and(|(cached, _)| *cached == revision)
-            {
-                repository_labels = Some((revision, store.repositories().map_err(fail)?.into()));
-            }
-            repository_labels
-                .as_ref()
-                .map(|(_, labels)| labels.as_ref())
-                .unwrap_or_default()
+            repository_labels(store, &mut cached_labels).map_err(fail)?
         } else {
-            &[]
+            Arc::default()
         };
-        let entries = rows
-            .into_iter()
-            .map(|(row, incarnation)| {
-                activity_entry(&store, repositories, row, Some(incarnation), now).map_err(fail)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let entries = activity_entries(
+            store,
+            &repositories,
+            &rows
+                .into_iter()
+                .map(|(row, incarnation)| (row, Some(incarnation)))
+                .collect::<Vec<_>>(),
+            now,
+        )
+        .map_err(fail)?;
         if entries
             .iter()
             .any(|entry| entry.cost.is_none() && !entry.models.is_empty())
@@ -276,7 +314,7 @@ pub(crate) async fn session_activity_stream(
             crate::runtime_pricing::request_refresh(&app);
         }
         if reset {
-            store.publish_activity_tracking().map_err(fail)?;
+            writer.publish_activity_tracking().map_err(fail)?;
         }
         Ok((
             ActivityBatch {
@@ -290,7 +328,7 @@ pub(crate) async fn session_activity_stream(
             },
             next_position,
             sequence,
-            repository_labels,
+            cached_labels,
         ))
     })
     .await?;
@@ -333,6 +371,10 @@ fn request_replay<'a, T>(
     }
     Ok(None)
 }
+
+#[cfg(test)]
+#[path = "tests/session_stream_integration_tests.rs"]
+mod integration_tests;
 
 #[cfg(test)]
 mod tests {

@@ -976,8 +976,7 @@ impl SessionEvidenceAccumulator {
         }
     }
 
-    /// A specific child loss reason replaces a cap reason. The cap is the
-    /// weakest claim — the same rule [`Self::set_record_loss_reason`] uses.
+    /// A specific child loss reason replaces a cap reason.
     fn set_child_loss_reason(&mut self, reason: CoverageReason) {
         if self.child_loss_reason.is_none()
             || (self.child_loss_reason == Some(CoverageReason::CapExceeded)
@@ -1041,7 +1040,15 @@ impl SessionEvidenceAccumulator {
             .accounting
             .is_some_and(|accounting| accounting.has_unallocated_request_usage());
         for reason in &summary.coverage_gaps {
-            self.set_record_loss_reason(CoverageReason::from(*reason));
+            // V2 reports unreadable records through Unusable during the read.
+            // A missing launch link alone affects only checks that need it.
+            if self.capabilities.source_format == crate::analysis::SourceFormat::OpenCodeSqliteV2
+                && *reason == crate::analysis::PartialReason::AttributionIncomplete
+            {
+                self.subagent_linkage_incomplete = true;
+            } else {
+                self.set_record_loss_reason(CoverageReason::from(*reason));
+            }
         }
         self.summary_observed = true;
     }
@@ -1509,12 +1516,21 @@ impl SessionEvidenceAccumulator {
                 false,
             ),
             eligibility: self.supported_value(eligibility, true, child_dependent_partial, false),
-            tools: self.supported_value(
-                ToolEvidence { by_name: tools },
-                self.capabilities.tool_invocations,
-                None,
-                self.tools_cap_exceeded,
-            ),
+            tools: if self.tool_calls_independent_of_attribution()
+                && self.capabilities.tool_invocations
+                && self.record_loss_reason == Some(CoverageReason::AttributionIncomplete)
+                && self.diagnostics.records_unusable == 0
+                && !self.tools_cap_exceeded
+            {
+                EvidenceValue::Complete(ToolEvidence { by_name: tools })
+            } else {
+                self.supported_value(
+                    ToolEvidence { by_name: tools },
+                    self.capabilities.tool_invocations,
+                    None,
+                    self.tools_cap_exceeded,
+                )
+            },
             context_sources: if !(self.capabilities.skill_inventory
                 || self.capabilities.mcp_inventory
                 || self.capabilities.tool_definitions
@@ -1825,11 +1841,29 @@ impl SessionEvidenceAccumulator {
         }
     }
 
+    /// Brain and Cascade report missing model, time or user attribution
+    /// separately from missing or malformed tool calls.
+    fn tool_calls_independent_of_attribution(&self) -> bool {
+        use crate::analysis::SourceFormat;
+        matches!(
+            self.capabilities.source_format,
+            SourceFormat::AntigravityBrainJsonl | SourceFormat::AntigravityCascadeJson
+        )
+    }
+
     fn set_record_loss_reason(&mut self, reason: CoverageReason) {
-        // A specific loss reason replaces a cap reason. The cap is the weakest claim.
-        if self.record_loss_reason.is_none()
-            || (self.record_loss_reason == Some(CoverageReason::CapExceeded)
-                && reason != CoverageReason::CapExceeded)
+        let priority = |loss| match loss {
+            CoverageReason::AttributionIncomplete
+                if self.tool_calls_independent_of_attribution() =>
+            {
+                0
+            }
+            CoverageReason::CapExceeded => 1,
+            _ => 2,
+        };
+        if self
+            .record_loss_reason
+            .is_none_or(|current| priority(reason) > priority(current))
         {
             self.record_loss_reason = Some(reason);
         }

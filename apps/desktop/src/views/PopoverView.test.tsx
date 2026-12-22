@@ -775,7 +775,7 @@ describe("PopoverView", () => {
     expect(screen.queryByTestId("burn-check-headline")).toBeNull()
   })
 
-  it("does not request Burn Checks reports in the popover", async () => {
+  it("does not request burn checks reports in the popover", async () => {
     render(<PopoverView />)
 
     await screen.findByText("Wire the tray popover")

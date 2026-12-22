@@ -87,6 +87,14 @@ pub(crate) struct SessionTitleRefreshGuard {
     pub(super) key_fence: u64,
 }
 
+impl SessionTitleRefreshGuard {
+    /// Use the captured file to select the title store before the guarded write.
+    pub(crate) fn file_path(&self) -> Option<&std::path::Path> {
+        (self.binding.source_kind == "file")
+            .then(|| std::path::Path::new(&self.binding.source_label))
+    }
+}
+
 /// Session metadata and evidence that must commit together.
 pub(crate) struct ScannedSession<'a> {
     pub record: &'a SessionRecord,

@@ -28,6 +28,11 @@ and model names. A database session still reports token metrics when its brain
 transcript is absent. Its title and workspace can remain unknown until the
 transcript or another metadata source appears.
 
+If CLI history has no title, Desktop uses the first explicit request between
+`<USER_REQUEST>` and `</USER_REQUEST>`. It skips the settings that follow.
+When the provider clips companion text, Desktop still checks the database
+usage. Unknown records and unreadable usage still limit the result.
+
 Older workspace-storage JSON, saved API cascades, and configured mirror files
 remain file sources. A matching native database replaces its brain transcript
 in discovery so one session cannot appear twice.

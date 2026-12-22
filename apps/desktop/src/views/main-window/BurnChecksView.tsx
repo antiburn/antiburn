@@ -54,12 +54,12 @@ export function BurnChecksView({
         ) : (
           <div
             role="region"
-            aria-label="Loading Burn checks"
+            aria-label="Loading burn checks"
             aria-busy="true"
             className="burn-checks-page w-full"
           >
             <p role="status" className="sr-only">
-              Loading Burn checks.
+              Loading burn checks.
             </p>
             <div className="burn-checks-report">
               <div className="burn-checks-layout">
@@ -122,7 +122,7 @@ export function BurnChecksView({
       <h1 className="sr-only">Burn checks</h1>
       {state.error && (
         <p role="status" className="px-6 pt-2 type-callout text-system-red-text">
-          Could not refresh Burn checks. Previous results remain visible.{" "}
+          Could not refresh burn checks. Previous results remain visible.{" "}
           <button className="underline" onClick={session.refresh}>
             Retry
           </button>

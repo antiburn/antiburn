@@ -548,6 +548,41 @@ pub struct WatchBurst {
     pub overflowed: bool,
 }
 
+/// A scan takes live hints once. The scheduler still needs all hints for reconciliation.
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
+pub(super) struct PendingBursts {
+    consumed: Option<WatchBurst>,
+    live: Option<WatchBurst>,
+}
+
+impl PendingBursts {
+    pub(super) fn push(&mut self, burst: WatchBurst) {
+        self.live.get_or_insert_default().merge(&burst);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.live.is_none() && self.consumed.is_none()
+    }
+
+    pub(super) fn take_live(&mut self) -> Option<WatchBurst> {
+        let live = self.live.take()?;
+        // Retain only new paths for reconciliation. Repeated hints stay live.
+        self.consumed.get_or_insert_default().merge(&live);
+        Some(live)
+    }
+
+    pub(super) fn for_scheduler(self) -> Option<WatchBurst> {
+        match (self.consumed, self.live) {
+            (Some(mut consumed), Some(live)) => {
+                consumed.merge(&live);
+                Some(consumed)
+            }
+            (consumed, live) => consumed.or(live),
+        }
+    }
+}
+
 impl WatchBurst {
     /// Fold one relevant event's paths into the burst.
     fn record(&mut self, event: &Event) {
@@ -562,15 +597,15 @@ impl WatchBurst {
     }
 
     /// Merge another pending burst without increasing either path bound.
-    pub(super) fn merge(&mut self, other: Self) {
+    pub(super) fn merge(&mut self, other: &Self) {
         self.events = self.events.saturating_add(other.events);
         self.overflowed |= other.overflowed;
-        for (index, path) in other.paths.into_iter().enumerate() {
+        for (index, path) in other.paths.iter().enumerate() {
             if index >= MAX_BURST_PATHS {
                 self.overflowed = true;
                 break;
             }
-            self.record_path(&path);
+            self.record_path(path);
         }
     }
 
@@ -896,7 +931,7 @@ mod tests {
             ..WatchBurst::default()
         };
 
-        burst.merge(WatchBurst {
+        burst.merge(&WatchBurst {
             events: 1,
             ..WatchBurst::default()
         });

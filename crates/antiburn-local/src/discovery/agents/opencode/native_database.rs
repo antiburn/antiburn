@@ -1148,7 +1148,7 @@ pub fn db_session_fingerprint_cancellable_with_identity(
     }
 }
 
-fn fingerprint_attempt(
+pub(crate) fn fingerprint_attempt(
     conn: &Connection,
     root_session_id: &str,
     expected_identity: &str,
@@ -1432,6 +1432,10 @@ fn db_session_v2_admission_revision(
     let has_event_sequence =
         crate::analysis::opencode_v2_schema::has_event_sequence_contract(conn).ok()?;
     let mut hash = DbFingerprintHash::new();
+    // The family stamp stays stable across message edits. It changes when
+    // a member moves, disappears, or starts a new session with the same ID.
+    let mut family = DbFingerprintHash::new();
+    hash_database_identity(&mut family, database_identity);
     hash_database_identity(&mut hash, database_identity);
     let mut bytes_seen = 0_u64;
     let mut queries = [
@@ -1498,6 +1502,9 @@ fn db_session_v2_admission_revision(
                 }
                 for index in 0..*column_count {
                     let value = row.get_ref(index).ok()?;
+                    if *table == "session_v2" && matches!(index, 0..=3 | 5) {
+                        family.write_value(value);
+                    }
                     bytes_seen = bytes_seen.saturating_add(value_ref_bytes(value));
                     if bytes_seen > MAX_V2_ADMISSION_BYTES as u64 {
                         return None;
@@ -1521,7 +1528,11 @@ fn db_session_v2_admission_revision(
             hash.write_value(seq.map(ValueRef::Integer).unwrap_or(ValueRef::Null));
         }
     }
-    Some(format!("scope-v2:{:016x}", hash.finish()))
+    Some(format!(
+        "scope-v2:{:016x}:{:016x}",
+        hash.finish(),
+        family.finish()
+    ))
 }
 
 fn db_session_v2_fingerprint_cancellable_with_identity(

@@ -51,6 +51,8 @@ impl Run {
 /// Owns the single report slot behind the insights IPC commands.
 #[derive(Default)]
 pub struct InsightsController {
+    /// Reuse turn totals across reads. Each run still checks the current files and policy.
+    pub(crate) reductions: insights_report::ReportCache,
     slot: Mutex<Option<Arc<Run>>>,
     consumers: Mutex<Consumers>,
     next_consumer_request: AtomicU64,

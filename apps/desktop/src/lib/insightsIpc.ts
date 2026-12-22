@@ -13,6 +13,8 @@ import type { LocalSessionIdentity } from "./types/session"
 
 /** Why a category could not be assessed. Wording belongs to the reader. */
 export type InsightsNotAssessedReason =
+  | "noAssistantTurns"
+  | "observedDepthWithinLimit"
   | "noSessionsInWindow"
   | "capabilityMissing"
   | "incompleteEvidence"
@@ -602,6 +604,9 @@ interface SessionUnusedResources {
 export interface SessionHygienePayload {
   badges: SessionHygieneBadgePayload[]
   evidenceState: SessionHygieneEvidenceState
+  waitReason?: "fingerprint" | "retry" | "snapshot"
+  retryAtEpoch?: number
+  checkedAtEpoch?: number
   unusedResources: SessionUnusedResources | null
 }
 

@@ -149,12 +149,6 @@ export interface SessionHygieneDocumentation {
   guidance: readonly string[]
 }
 
-const NOT_ASSESSED: SessionHygieneBadgePayload = {
-  id: "sessionOverdepth",
-  status: "notAssessed",
-  notAssessedReason: "incompleteEvidence",
-}
-
 /** Reader copy for an `excessCacheRehydration` finding, keyed by the
  *  vendor billing mechanism the badge payload names. */
 const ACCOUNTING_DETAIL: Record<
@@ -166,10 +160,7 @@ const ACCOUNTING_DETAIL: Record<
 }
 
 export const INITIAL_SESSION_HYGIENE: SessionHygienePayload = {
-  badges: CHECKS.map((check) => ({
-    ...NOT_ASSESSED,
-    id: check.id,
-  })),
+  badges: [],
   evidenceState: "pending",
   unusedResources: null,
 }
@@ -185,8 +176,20 @@ export function sessionHygieneExplainers(): Array<{
 
 /** Omitted checks are disabled. Prior findings can remain visible, but a prior pass cannot cover new turns. */
 export function sessionHygieneChecks(payload: SessionHygienePayload): SessionHygieneCheck[] {
+  return checksForBadges(payload.badges, payload.evidenceState !== "stale")
+}
+
+/** Only session cards can show passes from the last completed assessment. */
+export function sessionCardChecks(payload: SessionHygienePayload): SessionHygieneCheck[] {
+  return checksForBadges(payload.badges, true)
+}
+
+function checksForBadges(
+  badges: SessionHygieneBadgePayload[],
+  includePasses: boolean,
+): SessionHygieneCheck[] {
   return CHECKS.flatMap<SessionHygieneCheck>((definition) => {
-    const badge = payload.badges.find((candidate) => candidate.id === definition.id)
+    const badge = badges.find((candidate) => candidate.id === definition.id)
     if (!badge) return []
     const detail =
       badge.status === "finding" && badge.accounting
@@ -201,7 +204,7 @@ export function sessionHygieneChecks(payload: SessionHygienePayload): SessionHyg
         ink: "system-red-text" as const,
       }
     }
-    if (badge.status === "clean" && payload.evidenceState !== "stale") {
+    if (badge.status === "clean" && includePasses) {
       return {
         ...badge,
         title: definition.cleanTitle,
@@ -293,8 +296,9 @@ function sessionHygieneFindingDetails(check: SessionHygieneCheck): string[] {
 export function sessionHygieneStateLabel(state: SessionHygieneEvidenceState): string | null {
   switch (state) {
     case "pending":
+      return "Waiting"
     case "processing":
-      return "Computing"
+      return "Running"
     case "activelyGrowing":
       return "Still writing"
     case "unsupported":
@@ -302,6 +306,7 @@ export function sessionHygieneStateLabel(state: SessionHygieneEvidenceState): st
     case "failed":
       return "Unavailable"
     case "stale":
+      return "Out of date"
     case "ready":
       return null
   }
@@ -310,6 +315,10 @@ export function sessionHygieneStateLabel(state: SessionHygieneEvidenceState): st
 /** Reader wording for why one check was not assessed. */
 export function notAssessedReasonLabel(reason: InsightsNotAssessedReason): string {
   switch (reason) {
+    case "noAssistantTurns":
+      return "this check needs an assistant reply"
+    case "observedDepthWithinLimit":
+      return "recorded requests stayed within the depth limit, but some data is missing"
     case "capabilityMissing":
       return "this agent's logs don't record what this check needs"
     case "incompleteEvidence":

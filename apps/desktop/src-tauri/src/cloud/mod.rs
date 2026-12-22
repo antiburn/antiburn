@@ -433,7 +433,10 @@ pub(crate) fn prepare(app: &tauri::AppHandle, directory: &Path) {
         })
         .with_access_observer({
             let app = app.clone();
-            move || folder_sync::notify_access_changed(&app)
+            move || {
+                invalidate_session_assessments(&app);
+                folder_sync::notify_access_changed(&app)
+            }
         });
     if cfg!(feature = "analytics") {
         engine.restore_identity();
@@ -452,6 +455,15 @@ pub(crate) fn prepare(app: &tauri::AppHandle, directory: &Path) {
         account_admission: Arc::default(),
         recorded_status: Mutex::new(AuthStatus::Idle),
     });
+}
+
+fn invalidate_session_assessments(app: &tauri::AppHandle) {
+    for key in app
+        .state::<crate::store::Store>()
+        .invalidate_hygiene_snapshots()
+    {
+        crate::insights_worker::announce_hygiene(app, &key);
+    }
 }
 
 /// Register capabilities on the main thread before starting account workers.
@@ -967,6 +979,7 @@ async fn cancel_browser_attempt(
 #[tauri::command]
 pub async fn cloud_sign_out(app: tauri::AppHandle) -> Result<Snapshot, String> {
     invalidate_pending(&app);
+    invalidate_session_assessments(&app);
     let controller = app.state::<Controller>();
     let generation = {
         let _admission = controller.account_admission.lock().await;

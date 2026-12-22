@@ -616,12 +616,28 @@ async fn run_worker(app: tauri::AppHandle) {
         &signals,
         &WorkerLoopReports {
             ingested: &report_ingested,
+            hygiene: &|key| announce_hygiene(&app, key),
             source_changed: &source_changed,
             publication_drained: &publication_drained,
             generation: &generation,
         },
     )
     .await;
+}
+
+/// A display change has no publication or delivery side effects.
+pub(crate) fn announce_hygiene(app: &tauri::AppHandle, key: &SessionKey) {
+    crate::session_lifecycle::report(
+        app,
+        crate::session_lifecycle::SyncObservation::RowChanged {
+            session: key.clone(),
+            facets: crate::session_lifecycle::UpdateFacets {
+                checks: true,
+                ..Default::default()
+            },
+            at: unix_now(),
+        },
+    );
 }
 
 fn local_source_refresh_agent(key: &SessionKey) -> Option<AgentKind> {
@@ -761,7 +777,7 @@ pub(crate) fn apply_outcome(
     pass: &EvidencePass,
     now: i64,
 ) -> anyhow::Result<AppliedOutcome> {
-    apply_outcome_with_attribution(store, claim, pass, now, None)
+    apply_outcome_with_attribution(store, claim, pass, now, None, None)
 }
 
 fn apply_outcome_with_attribution(
@@ -770,6 +786,7 @@ fn apply_outcome_with_attribution(
     pass: &EvidencePass,
     now: i64,
     config_attribution: Option<&crate::remediation::PublicationConfigAttribution>,
+    attempt: Option<&crate::store::v2_assessment::Attempt>,
 ) -> anyhow::Result<AppliedOutcome> {
     match pass.outcome {
         PassOutcome::Published => {
@@ -846,6 +863,7 @@ fn apply_outcome_with_attribution(
                     batch: (!native_delivery).then_some(&tool_results),
                 },
                 config_attribution,
+                attempt,
             )?;
             let ingested = applied
                 .then(|| {
@@ -937,13 +955,18 @@ async fn apply_outcome_blocking(
     let store = store.clone();
     let claim = claim.clone();
     tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
         let outcome = publish(&store, &claim, &pass, now)?;
+        ::tracing::debug!(
+            event = "evidence_publication",
+            applied = outcome.applied,
+            elapsed_us = started.elapsed().as_micros()
+        );
         if pass.outcome != PassOutcome::Published {
             let row = store.evidence(&claim.key)?;
             ::tracing::info!(
                 event = "insights_evidence_not_published",
                 agent = %claim.key.agent,
-                session_id = %claim.key.session_id,
                 outcome = ?pass.outcome,
                 applied = outcome.applied,
                 retry_count = claim.retry_count,
@@ -1024,6 +1047,7 @@ pub(crate) async fn process_next(
         report_ingested,
         &WorkProgress {
             claimed: on_claimed,
+            hygiene: &|_| {},
             published: &|| {},
             source_changed: &|_| {},
             authorities: Arc::new(tokio::sync::Mutex::new(None)),
@@ -1033,6 +1057,7 @@ pub(crate) async fn process_next(
 }
 
 struct WorkProgress<'a> {
+    hygiene: &'a (dyn Fn(&SessionKey) + Send + Sync),
     claimed: &'a (dyn Fn() + Send + Sync),
     published: &'a (dyn Fn() + Send + Sync),
     source_changed: &'a (dyn Fn(&SessionKey) + Send + Sync),
@@ -1113,11 +1138,32 @@ async fn process_next_with_progress(
 ) -> anyhow::Result<bool> {
     // Newest-active session first, so a current session never waits behind
     // a history one in the same backlog.
-    let Some(claim) = store.claim_next_evidence_by_recency(
-        &crate::agents::evidence_cohort(),
-        clock(),
-        LEASE_SECS,
-    )?
+    let claim_store = store.clone();
+    let claim_clock = clock.clone();
+    let Some((claim, record, attempt)) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let started_at = claim_clock();
+            let Some(claim) = claim_store.claim_next_evidence_by_recency(
+                &crate::agents::evidence_cohort(),
+                started_at,
+                LEASE_SECS,
+            )?
+            else {
+                return Ok(None);
+            };
+            let started = std::time::Instant::now();
+            let record = claim_store.session(&claim.key)?;
+            let attempt = match &record {
+                Some(record) => claim_store.v2_attempt(&claim, record, started_at)?,
+                None => None,
+            };
+            ::tracing::debug!(
+                event = "evidence_session_snapshot",
+                elapsed_us = started.elapsed().as_micros()
+            );
+            Ok(Some((claim, record, attempt)))
+        })
+        .await??
     else {
         return Ok(false);
     };
@@ -1127,7 +1173,8 @@ async fn process_next_with_progress(
     // return to also flip the backlog signal would let the event arrive
     // while the backlog still read idle.
     (progress.claimed)();
-    let Some(record) = store.session(&claim.key)? else {
+    (progress.hygiene)(&claim.key);
+    let Some(record) = record else {
         return Ok(true);
     };
     let Some(_agent) = crate::agents::kind_from_slug(&record.key.agent) else {
@@ -1155,7 +1202,8 @@ async fn process_next_with_progress(
         )
         .await;
     }
-    let signal = PassSignal::new();
+    let mut signal = PassSignal::new();
+    signal.snapshot = attempt.as_ref().map(|attempt| attempt.snapshot.clone());
     // Construct the runner inside the panic boundary as well as polling it.
     let pass =
         catch_pass_panic(async { run_pass(&record, signal.clone(), claim.claim_fence).await });
@@ -1201,6 +1249,60 @@ async fn process_next_with_progress(
         .await;
     };
     pass.analysis.analyzed_generation = claim.source_generation;
+    let mut verified_attempt = None;
+    if let (Some(attempt), Some(snapshot)) = (attempt, signal.snapshot.as_ref()) {
+        if pass.outcome == PassOutcome::Published {
+            let task_store = store.clone();
+            let task_claim = claim.clone();
+            let snapshot = snapshot.clone();
+            let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let observation = snapshot
+                    .observation
+                    .get()
+                    .ok_or_else(|| anyhow::anyhow!("missing V2 observation"))?;
+                let evidence = pass
+                    .evidence
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("missing V2 evidence"))?;
+                let exact =
+                    task_store.finish_v2_snapshot(&task_claim, &attempt, observation, evidence)?;
+                Ok((exact, pass, attempt))
+            })
+            .await?;
+            match result {
+                Ok((true, exact, attempt)) => {
+                    pass = exact;
+                    verified_attempt = Some(attempt);
+                }
+                Ok((false, _, _)) => {
+                    (progress.hygiene)(&claim.key);
+                    (progress.source_changed)(&claim.key);
+                    return Ok(true);
+                }
+                Err(_) => {
+                    return settle_failed_claim(
+                        store,
+                        &claim,
+                        clock(),
+                        "worker-publication-failed",
+                        true,
+                        progress.hygiene,
+                        progress.published,
+                    )
+                    .await;
+                }
+            }
+        } else if snapshot.limited.load(Ordering::Acquire) {
+            let task_store = store.clone();
+            let task_claim = claim.clone();
+            tokio::task::spawn_blocking(move || {
+                task_store.finish_limited_snapshot(&task_claim, &attempt)
+            })
+            .await??;
+            (progress.hygiene)(&claim.key);
+            return Ok(true);
+        }
+    }
     let published = pass.outcome == PassOutcome::Published;
     let source_changed = pass.outcome == PassOutcome::SourceChanged;
     let changes_hygiene = matches!(
@@ -1239,7 +1341,14 @@ async fn process_next_with_progress(
             pass,
             clock(),
             move |store, claim, pass, now| {
-                apply_outcome_with_attribution(store, claim, pass, now, config_attribution.as_ref())
+                apply_outcome_with_attribution(
+                    store,
+                    claim,
+                    pass,
+                    now,
+                    config_attribution.as_ref(),
+                    verified_attempt.as_ref(),
+                )
             },
         )
         .await
@@ -1266,8 +1375,11 @@ async fn process_next_with_progress(
             (progress.published)();
         }
         announce(&claim.key);
+    } else if signal.snapshot.is_some() && !outcome.applied {
+        (progress.hygiene)(&claim.key);
     }
     if source_changed && outcome.applied {
+        (progress.hygiene)(&claim.key);
         (progress.source_changed)(&claim.key);
     }
     if let Some((agent, ingested)) = outcome.ingested {
@@ -1293,6 +1405,7 @@ pub(crate) async fn process_next_work(
         report_ingested,
         &WorkProgress {
             claimed: on_claimed,
+            hygiene: &|_| {},
             published: &|| {},
             source_changed: &|_| {},
             authorities: Arc::new(tokio::sync::Mutex::new(None)),
@@ -1421,6 +1534,7 @@ pub(crate) async fn worker_loop(
         signals,
         &WorkerLoopReports {
             ingested: report_ingested,
+            hygiene: &|_| {},
             source_changed: &|_| {},
             publication_drained: &|_| {},
             generation: &|| 0,
@@ -1430,6 +1544,7 @@ pub(crate) async fn worker_loop(
 }
 
 struct WorkerLoopReports<'a> {
+    hygiene: &'a (dyn Fn(&SessionKey) + Send + Sync),
     ingested: &'a (dyn Fn(AgentKind, IngestedIncidents) + Send + Sync),
     source_changed: &'a (dyn Fn(&SessionKey) + Send + Sync),
     publication_drained: &'a (dyn Fn(u64) + Send + Sync),
@@ -1469,6 +1584,7 @@ async fn worker_loop_with_reports(
         }
         let on_published = || handle.note_backlog_published(generation);
         let progress = WorkProgress {
+            hygiene: reports.hygiene,
             claimed: &on_claimed,
             published: &on_published,
             source_changed: reports.source_changed,

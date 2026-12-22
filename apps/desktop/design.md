@@ -948,8 +948,9 @@ Notes for what isn't expressible as a token:
   within the reading column at narrow widths and large interface scales.
   Excerpts can grow beyond this minimum. Background refreshes keep the loaded
   content and pause stale citation navigation instead of showing a skeleton.
-  Session-card rows use a 2px interline gap inside unchanged 12px vertical card padding. A zero-failure result with at least one assessed check uses an outlined ring and tick, even
-  when some checks are not assessed. Session cards keep the passing verdict visible above the title.
+  Session-card rows use a 2px interline gap inside unchanged 12px vertical card padding.
+  A current result with all checks passed uses an outlined ring and tick.
+  Session cards keep the passing verdict visible above the title.
   Failed and non-result states keep their explicit verdict wording. Session cards use
   fill alone in the default state, without inset top or bottom edges; their existing hover, tooltip-open, and selected fills
   remain unchanged. Their interaction transitions only the background fill and opts out of the generic
@@ -958,6 +959,10 @@ Notes for what isn't expressible as a token:
   vendor watermark form a paired opacity crossfade. Both wait for `--duration-fast`, then transition
   linearly over `--duration-medium`; metadata fades in while the watermark fades out. Pointer exit
   reverses the transition without a delay. The same state persists while a card tooltip is open.
+  Keep the last completed Burn Check counts on session cards while the session changes.
+  Identify previous results in the tooltip and accessible label.
+  Before the first result, use a short waiting label.
+  Omit retry times, assessment times and details about background work.
   The Burn Check tooltip uses system sans and groups details as Failed, Passed, then Not assessed.
   Its `type-callout` title uses semibold weight; group labels remain medium.
   It reuses the circular Burn Check alert, pass, and neutral icons in a leading 14px column. The

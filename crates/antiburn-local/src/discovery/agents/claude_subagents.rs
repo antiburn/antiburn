@@ -145,8 +145,12 @@ impl Iterator for ChildEntries {
                 && directory_generation(dir).as_ref() == Some(&stat)
                 && let Ok(mut cache) = ROSTERS.lock()
             {
-                if cache.len() >= 512 {
-                    cache.clear();
+                // Evict one arbitrary roster to keep the rest available without tracking access order.
+                if cache.len() >= 512
+                    && !cache.contains_key(dir)
+                    && let Some(victim) = cache.keys().next().cloned()
+                {
+                    cache.remove(&victim);
                 }
                 cache.insert(dir.clone(), (stat, paths));
             }

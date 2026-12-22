@@ -152,11 +152,18 @@ it.each([
   unsupportedModelMessage,
   "The selected provider did not report usable model limits.",
   "Could not read model limits from the selected provider. Check the connection and try again.",
-  "Could not cancel unfinished Burn Checks. Checks are paused. Retry the connection change.",
   "The connection revision limit was reached. Save a new connection.",
 ])("keeps the safe native error: %s", (message) =>
   expect(providerErrorMessage(new Error(message), "fallback")).toBe(message),
 )
+
+it("uses sentence case for a known burn checks error", () => {
+  const message =
+    "Could not cancel unfinished Burn Checks. Checks are paused. Retry the connection change."
+  expect(providerErrorMessage(message, "fallback")).toBe(
+    "Could not cancel unfinished burn checks. Checks are paused. Retry the connection change.",
+  )
+})
 
 it("does not expose unapproved credential errors or diagnostic payloads", () => {
   for (const error of [

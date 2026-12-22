@@ -110,18 +110,29 @@ pub fn comparable_tool_name(name: &str) -> String {
         .collect()
 }
 
+fn optional_built_in_tools(agent: &str) -> &'static [&'static str] {
+    match comparable_tool_name(agent).as_str() {
+        "claude" | "claudecode" => &[
+            "websearch",
+            "webfetch",
+            "workflow",
+            "reportfindings",
+            "schedulewakeup",
+        ],
+        "codex" => &["websearch"],
+        "opencode" => &["websearch", "webfetch"],
+        _ => &[],
+    }
+}
+
+/// An inventory scan can prove clean only for agents with reviewed optional tools.
+pub fn has_optional_built_in_tools(agent: &str) -> bool {
+    !optional_built_in_tools(agent).is_empty()
+}
+
 /// True only for built-in tools that the product can safely suggest disabling.
 pub fn optional_built_in_tool(agent: &str, name: &str) -> bool {
-    let agent = comparable_tool_name(agent);
-    let tool = comparable_tool_name(name);
-    matches!(
-        (agent.as_str(), tool.as_str()),
-        (
-            "claude" | "claudecode",
-            "websearch" | "webfetch" | "workflow" | "reportfindings" | "schedulewakeup"
-        ) | ("codex", "websearch")
-            | ("opencode", "websearch" | "webfetch")
-    )
+    optional_built_in_tools(agent).contains(&comparable_tool_name(name).as_str())
 }
 
 /// The parsed catalogue file. Immutable after construction.

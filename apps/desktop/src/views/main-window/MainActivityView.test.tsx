@@ -150,6 +150,7 @@ beforeEach(() => {
 
 afterEach(() => {
   sessions.forEach((session) => session.dispose())
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
@@ -353,6 +354,51 @@ describe("MainActivityView", () => {
     fireEvent.click(await screen.findByRole("menuitem", { name: "Clear filters" }))
     expect(await screen.findByText("one")).toBeVisible()
   })
+
+  it.each(["passing", "failing"] as const)(
+    "recovers a %s match after the initial read fails with an empty viewport",
+    async (result) => {
+      vi.useFakeTimers()
+      mocks.getSettings.mockResolvedValue({
+        ...DEFAULT_SETTINGS,
+        sessionFilter: serializeSessionFilters({
+          agents: ["claude-code"],
+          result,
+          spend: "all",
+        }),
+      })
+      mocks.listRecentSessions.mockResolvedValue([
+        entry("match"),
+        entry("other", { agent: "codex" }),
+      ])
+      const read = vi
+        .spyOn(InsightsIpc, "getSessionHygiene")
+        .mockRejectedValueOnce(new Error("Transport unavailable"))
+        .mockResolvedValueOnce([
+          {
+            ...cleanHygiene,
+            badges: [
+              {
+                id: "obsoleteModel",
+                status: result === "passing" ? "clean" : "finding",
+                notAssessedReason: null,
+              },
+            ],
+          },
+        ])
+      const session = new MainActivitySession()
+      sessions.push(session)
+      render(<MainActivityView active session={session} />)
+      await act(() => vi.advanceTimersByTimeAsync(0))
+      expect(screen.getByText("Some sessions still need check results.")).toBeVisible()
+      expect(read).toHaveBeenCalledOnce()
+      await act(() => vi.advanceTimersByTimeAsync(15_000))
+      expect(read.mock.calls[1]?.[0]).toEqual([expect.objectContaining({ sessionId: "match" })])
+      expect(screen.getByText("match")).toBeVisible()
+      await act(() => vi.advanceTimersByTimeAsync(60_000))
+      expect(read).toHaveBeenCalledTimes(2)
+    },
+  )
 
   it.each(["processing", "stale"] as const)(
     "shows the filtered empty state after %s check evidence settles",

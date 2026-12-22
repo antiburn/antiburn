@@ -184,6 +184,7 @@ pub use vendors::opencode::journal::{
     OpenCodeToolResultPage, opencode_journal_has_new_events, read_opencode_live_tool_result_page,
     read_opencode_tool_result_page,
 };
+pub use vendors::opencode_v2_reader::{OpenCodeV2Observation, observe_opencode_v2};
 pub use vendors::opencode_v2_snapshot::{CaptureBaseline, read_capture_baseline_for_scope};
 pub(crate) use vendors::opencode_v2_tool_category;
 pub use vendors::pi::PiSessionReader;
@@ -342,7 +343,8 @@ pub const PARSER_REVISION: i64 = 70;
 // Reassess sessions with the larger thread identity limit.
 // Compare actual requests and include every eligible payment in cache ratios.
 // +1 for durable cache-miss episode evidence and causal finding gates.
-pub const ANALYZER_REVISION: i64 = 25;
+// Recompute tier-specific efficiency and unresolved OpenCode delegation.
+pub const ANALYZER_REVISION: i64 = 26;
 // +1 for seam R2: the worker path now derives `inclusive_model_breakdown`
 // and `model_runs` from published turn rows instead of the accumulator
 // (`query_model_breakdown`, `query_model_runs`), so every session in the
@@ -427,7 +429,9 @@ pub const COVERAGE_SCHEMA_REVISION: i64 = 7;
 // Request rates, character weights and Codex counter baselines change the snapshot.
 // Each snapshot now binds the full consumed prefix to a record boundary.
 // Reject snapshots that could omit the unallocated usage flag in binary data.
-pub const RESUME_SNAPSHOT_REVISION: i64 = 28;
+// The efficiency reducer keeps separate fast and ultrafast prices and usage.
+// Keyed turns now store deferred pricing in place of the rate array.
+pub const RESUME_SNAPSHOT_REVISION: i64 = 30;
 
 /// Normalize and analyze a batch of live sessions into one averaged summary.
 ///

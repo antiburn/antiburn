@@ -340,6 +340,97 @@ fn stored_called_tools_reads_only_the_tools_field() {
 const SYNTHETIC_GENERATION: Option<i64> = Some(1);
 
 #[test]
+fn session_hygiene_prices_only_current_confirmed_unused_resources() {
+    use crate::store::EvidenceStatus;
+    use antiburn_local::analysis::{MemoryTurnRowStore, RawSource, SessionInput, SourceFormat};
+    use antiburn_local::insights::DetectorId;
+
+    let text = include_str!(
+        "../../../../../crates/antiburn-local/tests/fixtures/claude_characterization/mcp_and_skill_sources.jsonl"
+    )
+    .replace("\"type\":\"assistant\"", "\"type\":\"assistant\",\"version\":\"2.1.246\"")
+    .replace("claude-3-5-haiku-20241022", "claude-fable-5");
+    let document = r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"Base directory for this skill: /synthetic/skills/atlas-index\nIndex the notes."}}"#;
+    let parse = |prefix: &str| {
+        let id = "synthetic-hygiene";
+        let input = SessionInput {
+            agent: "claude".into(),
+            session_id: id.into(),
+            source: RawSource::Jsonl(format!("{prefix}{document}\n{text}")),
+            source_format: SourceFormat::ClaudeJsonl,
+            fork_parent_session_id: None,
+        };
+        analysis::evidence_pass_with_turn_rows(
+            &[input],
+            &|| false,
+            Some(MemoryTurnRowStore::new("claude", id)),
+        )
+        .evidence
+        .unwrap()
+    };
+    let evidence = parse("");
+    let ready = || Some(evidence_row(EvidenceStatus::Ready, Some(evidence.clone())));
+    let resources = session_hygiene_payload(ready(), Some(1))
+        .unused_resources
+        .unwrap();
+    assert_eq!(resources.mcp_servers.len(), 1);
+    assert_eq!(resources.mcp_servers[0].name, "lunar-data");
+    assert_eq!(resources.skills.len(), 1);
+    assert_eq!(resources.skills[0].name, "atlas-index");
+    assert_eq!(
+        resources
+            .built_in_tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "ReportFindings",
+            "ScheduleWakeup",
+            "WebFetch",
+            "WebSearch",
+            "Workflow"
+        ]
+    );
+    assert!(
+        resources
+            .built_in_tools
+            .iter()
+            .any(|tool| tool.cost_usd.is_some())
+    );
+    let selected = session_hygiene_payload_with_selection(
+        ready(),
+        Some(1),
+        &DetectorSelection::from_enabled([DetectorId::UnusedSkills]),
+    )
+    .unused_resources
+    .unwrap();
+    assert_eq!(selected.skills, resources.skills);
+    assert!(selected.mcp_servers.is_empty() && selected.built_in_tools.is_empty());
+
+    let partial = parse("{broken\n");
+    assert!(matches!(partial.tools, EvidenceValue::Partial { .. }));
+    let row = evidence_row(EvidenceStatus::Ready, Some(partial));
+    assert!(
+        session_hygiene_payload(Some(row), Some(1))
+            .unused_resources
+            .is_none()
+    );
+    for payload in [
+        session_hygiene_payload(ready(), Some(2)),
+        session_hygiene_payload(
+            Some(evidence_row(
+                EvidenceStatus::Pending,
+                Some(evidence.clone()),
+            )),
+            Some(1),
+        ),
+    ] {
+        assert_eq!(payload.evidence_state, "stale");
+        assert!(payload.unused_resources.is_none());
+    }
+}
+
+#[test]
 fn checks_report_selection_keeps_only_enabled_deterministic_checks() {
     use antiburn_local::insights::DetectorId;
 
@@ -406,7 +497,7 @@ fn session_hygiene_preserves_queue_states_without_a_false_clean_result() {
 }
 
 #[test]
-fn session_hygiene_shows_a_failed_attempt_instead_of_running_during_retry_backoff() {
+fn session_hygiene_reports_the_retry_time_instead_of_running_during_backoff() {
     for error in [
         "source-unreadable:adapter-failed",
         "worker-pass-panicked",
@@ -416,7 +507,9 @@ fn session_hygiene_shows_a_failed_attempt_instead_of_running_during_retry_backof
         row.last_error = Some(error.into());
         row.next_attempt_at_epoch = Some(200);
         let payload = session_hygiene_payload(Some(row), SYNTHETIC_GENERATION);
-        assert_eq!(payload.evidence_state, "failed", "{error}");
+        assert_eq!(payload.evidence_state, "pending", "{error}");
+        assert_eq!(payload.retry_at_epoch, Some(200));
+        assert_eq!(payload.wait_reason, Some("retry"));
     }
 
     for error in ["source-changed", "worker-claim-lost"] {
@@ -451,14 +544,32 @@ fn session_hygiene_omits_every_result_when_no_checks_are_enabled() {
     assert!(payload.unused_resources.is_none());
 }
 
-/// Debug strings of a payload's badge statuses, in badge order — a
-/// cheap stand-in for `PartialEq` (the DTO derives `Debug` only).
-fn badge_signature(payload: &SessionHygienePayload) -> Vec<String> {
-    payload
-        .badges
-        .iter()
-        .map(|badge| format!("{:?}", badge.status))
-        .collect()
+fn badge_signature(payload: &SessionHygienePayload) -> serde_json::Value {
+    serde_json::to_value(&payload.badges).unwrap()
+}
+
+#[test]
+fn dated_assessments_preserve_findings_and_prior_passes() {
+    use crate::dto::SessionHygieneStatus;
+    use antiburn_local::insights::{BadgeId, BadgeStatus, SessionBadge};
+    let payload = SessionHygienePayload::for_evidence(
+        [
+            SessionBadge {
+                id: BadgeId::SessionOverdepth,
+                status: BadgeStatus::Finding,
+            },
+            SessionBadge {
+                id: BadgeId::ObsoleteModel,
+                status: BadgeStatus::Clean,
+            },
+        ],
+        &synthetic_evidence(),
+        &BADGE_CATALOGS,
+        "stale",
+    );
+    assert_eq!(payload.badges[0].status, SessionHygieneStatus::Finding);
+    assert_eq!(payload.badges[1].status, SessionHygieneStatus::Clean);
+    assert!(payload.unused_resources.is_none());
 }
 
 #[test]
@@ -476,6 +587,7 @@ fn session_hygiene_serves_the_last_verdict_while_old_revisions_recompute() {
     let fresh_payload = session_hygiene_payload(Some(fresh_row), SYNTHETIC_GENERATION);
 
     assert_eq!(stale_payload.evidence_state, "stale");
+    assert_eq!(stale_payload.checked_at_epoch, Some(1));
     assert_eq!(
         badge_signature(&stale_payload),
         badge_signature(&fresh_payload),

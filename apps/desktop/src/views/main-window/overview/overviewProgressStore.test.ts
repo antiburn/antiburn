@@ -99,6 +99,7 @@ describe("advanceLastPass", () => {
     const previous: LastPass = {
       lastFound: [{ agent: "codex", sessions: 88, done: true }],
       lastRead: { completed: 88, total: 88 },
+      gate: null,
     }
     const midPass = status({
       running: true,
@@ -127,6 +128,7 @@ describe("advanceLastPass", () => {
     const previous: LastPass = {
       lastFound: [{ agent: "claude-code", sessions: 43, done: true }],
       lastRead: null,
+      gate: null,
     }
     const afterDiscovery = advanceLastPass(
       previous,
@@ -137,6 +139,16 @@ describe("advanceLastPass", () => {
       }),
     )
     expect(afterDiscovery.lastFound).toEqual(previous.lastFound)
+    const firstScan = status({
+      running: true,
+      phase: "reading",
+      foundByAgent: [{ agent: "claude-code", sessions: 47, done: true }],
+      read: { completed: 12, total: 47 },
+    })
+    expect(
+      deriveOverviewProgress(inputs({ scanStatus: firstScan }), INITIAL_LAST_PASS).sessions
+        .retained,
+    ).toBeNull()
     const afterReadStage = advanceLastPass(
       afterDiscovery,
       status({
@@ -168,6 +180,7 @@ describe("advanceLastPass", () => {
       status({
         running: false,
         phase: "saving",
+        foundByAgent: [{ agent: "codex", sessions: 1, done: true }],
         read: { completed: 49, total: 49 },
       }),
     )
@@ -195,8 +208,53 @@ it("shows current data and history without a setup decision", () => {
     INITIAL_LAST_PASS,
   )
   expect(progress.agents.rows[0]).toMatchObject({ label: "Codex", sessions: 3 })
-  expect(progress.sessions.displayCompleted).toBe(6)
-  expect(progress.sessions.displayTotal).toBe(9)
+  expect(progress.sessions.retained).toBe(3)
+  expect(progress.sessions.completed).toBe(2)
   expect(progress.history?.state).toBe("reading")
   expect(progress.failingCount).toBe(1)
 })
+
+it("uses accepted agent rows during reading and reconciles them with the index", () => {
+  const reading = status({
+    running: true,
+    phase: "reading",
+    read: { completed: 5186, total: 5200 },
+    foundByAgent: [
+      { agent: "pi", sessions: 498, done: false },
+      { agent: "claude-code", sessions: 1, done: false },
+    ],
+    gate: { kept: 499, excluded: 12, childTranscripts: 3 },
+  })
+  const live = deriveOverviewProgress(inputs({ scanStatus: reading }), INITIAL_LAST_PASS)
+  expect(live.sessions).toMatchObject({ retained: 499, done: false, gate: reading.gate })
+  const saved = status({
+    phase: "saving",
+    foundByAgent: [
+      { agent: "pi", sessions: 497, done: true },
+      { agent: "claude-code", sessions: 1, done: true },
+    ],
+    gate: { kept: 498, excluded: 12, childTranscripts: 3 },
+  })
+  const last = advanceLastPass(INITIAL_LAST_PASS, saved)
+  expect(deriveOverviewProgress(inputs({ scanStatus: saved }), last).sessions).toMatchObject({
+    retained: 498,
+    done: true,
+  })
+})
+
+it.each([{ cancelled: true }, { error: "Write failed" }])(
+  "does not cache interrupted writes: %o",
+  (failure) => {
+    const interrupted = status({
+      phase: "saving",
+      foundByAgent: [{ agent: "pi", sessions: 7, done: true }],
+      gate: { kept: 7, excluded: 4 },
+      ...failure,
+    })
+    const last = advanceLastPass(INITIAL_LAST_PASS, interrupted)
+    expect(last).toEqual(INITIAL_LAST_PASS)
+    expect(
+      deriveOverviewProgress(inputs({ scanStatus: interrupted }), last).sessions.retained,
+    ).toBeNull()
+  },
+)

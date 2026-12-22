@@ -11,11 +11,10 @@
 //! never labels.
 
 use crate::provider_usage::live::{Detection, LoginCarrier, SourceErrorDetail};
-use antiburn_local::analysis::tool_catalog::{comparable_tool_name, situational_tools};
 use antiburn_local::analysis::{
-    ActiveSessionsSummary, EfficiencyTotals, EvidenceValue, FAST_SPEED_KEY, LoadedSource,
-    ModelEvidence, ModelRun, RepeatedContextAccounting, SessionCost, SessionEvidence, SourceFormat,
-    ToolClass, ToolDefinition, ToolEvidence, lookup_pricing,
+    ActiveSessionsSummary, EfficiencyTotals, EvidenceValue, FAST_SPEED_KEY, ModelEvidence,
+    ModelRun, RepeatedContextAccounting, SessionCost, SessionEvidence, SourceFormat, ToolClass,
+    ToolEvidence, lookup_pricing,
 };
 use antiburn_local::insights::{
     BadgeId, BadgeStatus, DetectorId, DetectorSelection, DetectorStatus, EfficiencyReport,
@@ -307,7 +306,8 @@ pub struct ScanStatus {
     /// Agents whose pass has finished, out of the total.
     pub completed_agents: usize,
     pub total_agents: usize,
-    /// Sessions the current or last pass persisted.
+    /// Admitted sessions during a full pass, then current indexed sessions.
+    /// A scoped pass reports only its own work.
     pub sessions: usize,
     /// ISO-8601 stamp of the last completed scan.
     pub finished_at: Option<String>,
@@ -332,15 +332,12 @@ pub struct ScanStatus {
     /// pass moves it forward again from [`ScanPhase::Finding`].
     pub phase: ScanPhase,
     /// One entry for each agent a full pass searches, in a fixed order.
-    /// Discovery sets each entry's count to the candidate files it found and
-    /// marks it `done` when that agent's explorer finishes; the read stage
-    /// then replaces the count with the sessions it admits for that agent,
-    /// once the whole pass reaches [`ScanPhase::Saving`].
+    /// Live counts include accepted session keys. Saving replaces them with
+    /// current index counts. Scoped passes preserve the full pass rows.
     pub found_by_agent: Vec<AgentFoundCount>,
     /// Progress through the metadata-read stage.
     pub read: ReadProgress,
-    /// The read stage's repository gate outcome. `None` until a pass has
-    /// completed that stage at least once.
+    /// Admission results so far. `None` before the first read update.
     pub gate: Option<ReadGateCounts>,
     /// The retired historical scan always reports null for older callers.
     pub history: Option<()>,
@@ -361,10 +358,7 @@ pub enum ScanPhase {
     Saving,
 }
 
-/// One agent's count for the current or most recent pass. Before the pass
-/// reaches [`ScanPhase::Saving`], `sessions` is discovery's candidate-file
-/// count; from `Saving` on, it is the number of sessions the read stage
-/// admitted for this agent.
+/// One agent's admitted sessions. Discovery work belongs in `ReadProgress`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentFoundCount {
@@ -372,8 +366,7 @@ pub struct AgentFoundCount {
     /// payload carries the fact, not the wording.
     pub agent: String,
     pub sessions: usize,
-    /// Whether this agent's explorer has finished. Stays `true` while the
-    /// read stage later replaces `sessions` with the admitted count.
+    /// False until the scan reconciles this agent with the index.
     pub done: bool,
 }
 
@@ -399,11 +392,7 @@ pub struct SessionLocation {
 
 /// Progress through the metadata-read stage.
 ///
-/// `total` starts at the file count the discovery stage found, and shrinks by
-/// one each time the read stage recognizes a sub-agent transcript — a
-/// transcript can only be told apart from a session by reading it, so this is
-/// the earliest a companion can be excluded without a second read pass over
-/// the same files. `completed` never exceeds `total`.
+/// These are work counters. They can include child transcripts and excluded logs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadProgress {
@@ -418,6 +407,8 @@ pub struct ReadGateCounts {
     pub kept: usize,
     /// The CWD or repository matches a saved exclusion.
     pub excluded: usize,
+    /// Child transcripts belong to their parent sessions.
+    pub child_transcripts: usize,
 }
 
 /* -------------------------------------------------------------------------
@@ -1789,16 +1780,23 @@ pub struct SessionHygieneBadgePayload {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionHygienePayload {
+    /// For `stale` evidence these results describe the last check only.
+    /// A clean badge makes no claim about later session activity.
     pub badges: Vec<SessionHygieneBadgePayload>,
     pub evidence_state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_at_epoch: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_at_epoch: Option<i64>,
     /// Priced idle context for this one session, present only when
     /// evidence backs it. Informational: it carries no verdict.
     pub unused_resources: Option<SessionUnusedResourcesPayload>,
 }
 
-/// Resources that sat in every request's context this session and were
-/// never called, with what the session paid to replay each one.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// Unused resources from session findings, with estimated replay costs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionUnusedResourcesPayload {
     pub mcp_servers: Vec<UnusedResourcePayload>,
@@ -2089,91 +2087,60 @@ fn unused_resource_cost_usd(token_count: u64, models: Option<&ModelEvidence>) ->
     priced_any.then_some(total_usd)
 }
 
-/// Builds one payload entry per injected, never-invoked MCP server or
-/// skill, matching `unused_mcp_servers`/`unused_skills`'s own `evaluate`.
-fn unused_loaded_source_payloads(
-    sources: &BTreeMap<String, LoadedSource>,
-    models: Option<&ModelEvidence>,
-) -> Vec<UnusedResourcePayload> {
-    sources
-        .iter()
-        .filter(|(_, source)| source.injected && !source.invoked)
-        .map(|(name, source)| UnusedResourcePayload {
-            name: name.clone(),
-            cost_usd: source
-                .token_count
-                .and_then(|tokens| unused_resource_cost_usd(tokens, models)),
-        })
-        .collect()
-}
-
-/// Builds one payload entry per unused built-in tool definition, matching
-/// `unused_built_in_tools::has_unused_definition`: a real, non-deferred,
-/// never-invoked, non-situational definition.
-fn unused_built_in_tool_payloads(
-    agent: &str,
-    definitions: &BTreeMap<String, ToolDefinition>,
-    models: Option<&ModelEvidence>,
-) -> Vec<UnusedResourcePayload> {
-    let situational: Vec<String> = situational_tools(agent)
-        .iter()
-        .map(|name| comparable_tool_name(name))
-        .collect();
-    definitions
-        .iter()
-        .filter(|(name, definition)| {
-            definition.tokens > 0
-                && !definition.deferred
-                && !definition.invoked
-                && !situational.contains(&comparable_tool_name(name))
-        })
-        .map(|(name, definition)| UnusedResourcePayload {
-            name: name.clone(),
-            cost_usd: unused_resource_cost_usd(u64::from(definition.tokens), models),
-        })
-        .collect()
-}
-
-/// Builds the session's priced idle-context section from evidence: every
-/// injected-but-unused MCP server, built-in tool, and skill.
+/// Use the engine's findings because a missing call can hide resource use.
 fn session_unused_resources(
     evidence: &SessionEvidence,
+    catalogs: &ReportCatalogs,
     selection: &DetectorSelection,
 ) -> Option<SessionUnusedResourcesPayload> {
-    let any_enabled = [
+    use antiburn_local::remediation::{
+        BuiltInToolTokens, FindingAssessment, FindingCause, assess_detector,
+    };
+
+    let sources = observed(&evidence.context_sources)?;
+    let models = observed(&evidence.models);
+    let mut resources = SessionUnusedResourcesPayload::default();
+    for detector in [
         DetectorId::UnusedMcpServers,
         DetectorId::UnusedBuiltInTools,
         DetectorId::UnusedSkills,
-    ]
-    .into_iter()
-    .any(|detector| selection.contains(detector));
-    if !any_enabled {
-        return None;
+    ] {
+        if !selection.contains(detector) {
+            continue;
+        }
+        let FindingAssessment::Findings(findings) = assess_detector(detector, evidence, catalogs)
+        else {
+            continue;
+        };
+        for finding in findings {
+            let (rows, name, tokens) = match finding.cause() {
+                FindingCause::UnusedMcpServer { server, .. } => (
+                    &mut resources.mcp_servers,
+                    server,
+                    sources.mcp_servers.get(server).and_then(|s| s.token_count),
+                ),
+                FindingCause::UnusedSkill { skill, .. } => (
+                    &mut resources.skills,
+                    skill,
+                    sources.skills.get(skill).and_then(|s| s.token_count),
+                ),
+                FindingCause::UnusedBuiltInTool {
+                    tool,
+                    tokens: BuiltInToolTokens::Definition(tokens),
+                    ..
+                } => (&mut resources.built_in_tools, tool, Some(*tokens)),
+                _ => continue,
+            };
+            rows.push(UnusedResourcePayload {
+                name: name.clone(),
+                cost_usd: tokens.and_then(|count| unused_resource_cost_usd(count, models)),
+            });
+        }
     }
-    let sources = observed(&evidence.context_sources)?;
-    let models = observed(&evidence.models);
-    let built_in_tools = if selection.contains(DetectorId::UnusedBuiltInTools) {
-        observed(&sources.tool_definitions)
-            .map(|definitions| {
-                unused_built_in_tool_payloads(&evidence.identity.agent, definitions, models)
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    Some(SessionUnusedResourcesPayload {
-        mcp_servers: if selection.contains(DetectorId::UnusedMcpServers) {
-            unused_loaded_source_payloads(&sources.mcp_servers, models)
-        } else {
-            Vec::new()
-        },
-        built_in_tools,
-        skills: if selection.contains(DetectorId::UnusedSkills) {
-            unused_loaded_source_payloads(&sources.skills, models)
-        } else {
-            Vec::new()
-        },
-    })
+    (!resources.mcp_servers.is_empty()
+        || !resources.built_in_tools.is_empty()
+        || !resources.skills.is_empty())
+    .then_some(resources)
 }
 
 /// The longest called-tool list the session payload carries. A session can
@@ -2246,6 +2213,26 @@ fn session_badge_reason(
     evidence: &SessionEvidence,
 ) -> &'static str {
     use antiburn_local::analysis::{CoverageReason, EvidenceCoverage};
+    // A finding would already have won above the depth limit. Report what
+    // the measured requests show without claiming a pass for missing rows.
+    if evidence.capabilities.source_format == SourceFormat::AntigravitySqlite
+        && id == BadgeId::SessionOverdepth
+        && reason == NotAssessedReason::IncompleteEvidence
+        && !evidence
+            .diagnostics
+            .unusable_reasons
+            .contains_key(&CoverageReason::MalformedRecord)
+        && observed(&evidence.context).is_some_and(|context| context.max_request_context_tokens > 0)
+    {
+        return "observedDepthWithinLimit";
+    }
+    if evidence.capabilities.source_format == SourceFormat::ClaudeJsonl
+        && evidence.coverage == EvidenceCoverage::Complete
+        && matches!(&evidence.eligibility, EvidenceValue::Complete(counts)
+            if counts.turns > 0 && counts.assistant_turns == 0)
+    {
+        return "noAssistantTurns";
+    }
     if evidence.capabilities.source_format != SourceFormat::OpenCodeSqliteV2 {
         return not_assessed_reason_str(reason);
     }
@@ -2286,6 +2273,24 @@ fn session_badge_reason(
 }
 
 impl SessionHygienePayload {
+    /// Drop all prior judgments if their source can no longer be verified.
+    pub(crate) fn unavailable(&mut self) {
+        self.evidence_state = "failed";
+        self.badges.clear();
+        self.unused_resources = None;
+        self.checked_at_epoch = None;
+        self.retry_at_epoch = None;
+        self.wait_reason = None;
+    }
+
+    pub(crate) fn wait_for(&mut self, reason: &'static str) {
+        let retry = self.retry_at_epoch;
+        self.unavailable();
+        self.evidence_state = "pending";
+        self.wait_reason = Some(reason);
+        self.retry_at_epoch = retry;
+    }
+
     pub fn from_badges(
         badges: impl IntoIterator<Item = SessionBadge>,
         accounting: Option<&'static str>,
@@ -2297,6 +2302,9 @@ impl SessionHygienePayload {
                 .map(|badge| SessionHygieneBadgePayload::from_badge(badge, accounting, None))
                 .collect(),
             evidence_state,
+            wait_reason: None,
+            retry_at_epoch: None,
+            checked_at_epoch: None,
             unused_resources: None,
         }
     }
@@ -2344,7 +2352,14 @@ impl SessionHygienePayload {
                 })
                 .collect(),
             evidence_state,
-            unused_resources: session_unused_resources(evidence, selection),
+            wait_reason: None,
+            retry_at_epoch: None,
+            checked_at_epoch: None,
+            unused_resources: if evidence_state == "stale" {
+                None
+            } else {
+                session_unused_resources(evidence, catalogs, selection)
+            },
         }
     }
 
@@ -2964,9 +2979,12 @@ impl ChecksReportPayload {
             .iter()
             .cloned()
             .collect();
-            category.estimated_token_burn_basis_points = assessment
-                .estimated_token_burn_basis_points
-                .or(category.estimated_token_burn_basis_points);
+            // The current inventory can invalidate a historical estimate.
+            category.estimated_token_burn_basis_points = if assessment.clean {
+                Some(0)
+            } else {
+                assessment.estimated_token_burn_basis_points
+            };
         }
         payload
             .categories

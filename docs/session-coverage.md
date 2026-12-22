@@ -567,17 +567,23 @@ their source-specific meaning; none proves a served tier or measured savings.
 
 ### Saved-state revisions and conversion
 
-Parser revision is 69, analyzer revision is 25, evidence schema revision is 22,
-and resume snapshot revision is 28. Native file cursor and OpenCode V1 live
-journal revisions are both 5. Compatible parser 63 through 68
+Parser revision is 70, analyzer revision is 26, evidence schema revision is 22,
+and resume snapshot revision is 30. Native file cursor and OpenCode V1 live
+journal revisions are both 5. Compatible parser 63 through 69
 cursor/state-5 receipts retain committed progress. The named parser-62 predecessor
 uses claim-fenced conversion. Batch resume snapshots require the current parser.
 Unknown parser or cursor revisions fail closed; they do not authorize a rewind
 or resend.
 
-The regular file loader accepts parser 62 with cursor 4, or parsers 63 through 69
+Efficiency pricing keeps standard, fast, and ultrafast usage separate. When
+fragments of one assistant message supply the model and speed separately, the
+analyzer uses the highest recorded tier for that turn. Turns without a model
+keep their tier when priced with the session fallback model. Older resume
+snapshots lack these separate totals and cannot restore the calculation.
+
+The regular file loader accepts parser 62 with cursor 4, or parsers 63 through 70
 with cursor 5. V1 live journal validation accepts parser 62 with live state 4
-through its named converter, or parsers 63 through 69 with live state 5 and a
+through its named converter, or parsers 63 through 70 with live state 5 and a
 valid public baseline. Source identity, owner, sequence, and bounded source
 samples still require validation. A matching layout number alone does not admit
 another parser pair. The saved parser revision and cursor payload advance only
@@ -626,8 +632,8 @@ accepted results, cooldowns, attempts, or incurred usage. Startup selection also
 excludes pre-boundary publications; a newer selector cursor cannot make their
 older request context safe. The boundary binds the exact session incarnation,
 source, and project directory and survives restart.
-A verified cursor-5 receipt from parsers 65 through 68 keeps its validated
-request context when it advances to parser 69. The historical parser-65 boundary name does not
+A verified cursor-5 receipt from parsers 65 through 69 keeps its validated
+request context when it advances to parser 70. The historical parser-65 boundary name does not
 change, and the upgrade does not create another origin reset.
 Transient read errors do not revoke that request-origin proof. Current evidence
 and idle-continuity checks still apply; new attachments still require a ready source.
@@ -915,8 +921,8 @@ Request-history records include message metadata and user text parts.
 
 | Limit                        |   Value | Scope                                                           |
 | ---------------------------- | ------: | --------------------------------------------------------------- |
-| Parser revision              |      69 | Accepted source parser revision                                 |
-| Resume snapshot revision     |      28 | File-reader resume state                                        |
+| Parser revision              |      70 | Accepted source parser revision                                 |
+| Resume snapshot revision     |      30 | File-reader resume state                                        |
 | Result observations          |    4096 | Retained results per strict journal page or legacy sink window  |
 | Result payload bytes         | 4194304 | Serialized result payload per strict page or legacy sink window |
 | Request history records      |    4096 | Combined message metadata and retained user text parts          |
@@ -1430,13 +1436,31 @@ chronology proof; synthesized records carry an explicit attribution gap.
 The pin does not establish dedicated AskQuestion answers, Build approval, or
 approved plan-version linkage. ACP session-store discovery remains unavailable.
 
+Claude Code uses a local slash command as the title only if it has no
+prompt or better title. It excludes arguments and command output.
+Codex `response_item.configuration_update` sets `reasoning.effort` for
+later requests on the same owned branch. Unknown fields or an invalid
+effort leave the evidence incomplete.
+
 Antigravity brain records are pinned to `nizos/probity` commit
 `f750c1d82d2bcc842d4bfe7f00401758a3584b56`. Only scalar `USER_INPUT` content
 with `source: USER_EXPLICIT` establishes human origin. Nested and cascade
 compatibility text remains unknown authority and creates an attribution gap.
+Brain and cascade tool steps use `tool_calls` first. If it supplies no usable
+name, they check `toolName`, `tool_name`, `name`, then `name` inside `toolCall`,
+`tool`, or `action`, in that order. A string `tool` also names the call.
+Each explicit fallback name must be a
+nonblank string. An unnamed result must match an unused call from the preceding
+assistant or tool step. A result ID must match the call ID. Without an ID, the
+action must match the tool, or a generic `TOOL` must have one pending call.
+A new call step or a new turn clears pending calls. A later call cannot explain
+an earlier result.
 The agy 1.0.16 SQLite subset requires `user_version = 1`; its decoder pin is
 `ccusage` commit `90e296efd1bdd25a9db07019854255284588d720`. A brain companion
 must match the owning database stem and is rechecked during claimed reads.
+An explicit `<USER_REQUEST>` supplies a missing CLI title without trailing
+metadata. Clipped companion text remains truncated. It does not invalidate
+usage read separately from SQLite.
 Artifact files do not become sessions. Neither pin establishes review comments,
 Proceed approval, or approved artifact versions. Notifications and Always Proceed
 policy do not establish user acceptance. Mutable artifact text cannot prove a
@@ -1447,7 +1471,7 @@ and Pi can bind matched call and result strings to different known records.
 Codex retains both encoded argument and output string ranges; absent native IDs
 remain absent. Headers, context, comments, skipped lifecycle, and acceptance order
 survive explicit selected storage and contribute to its digest. Parser revision
-69 and resume snapshot revision 28 fence incompatible parser and scope snapshots.
+70 and resume snapshot revision 30 fence incompatible parser and scope snapshots.
 Claude Code, Codex and Pi-family file readers verify the entire consumed prefix
 before resuming. A partial final line requires a fresh read.
 
@@ -1713,6 +1737,12 @@ repairs stale transcript evidence through native reindexing; it does not enroll
 historical YAML assessments.
 
 ## Desktop Refresh
+
+Desktop rechecks the identity, size, and timestamps of a native Pi file after
+parsing its preview. If the same file grew, Desktop retries once and checks
+the new preview again. It rejects replacements and unstable reads.
+For Claude sessions with workers, Desktop refreshes older
+size-only cursors once. A replacement worker can have the same size.
 
 The desktop watcher requests a scoped refresh when a native source changes.
 A metadata poll also checks active native file sessions every five seconds.
@@ -2065,8 +2095,8 @@ compactions, or incomplete history prevent clean. OpenCode uses validated
 ordered history, not `parentID` as a fabricated predecessor link.
 
 The route columns use engine turn migration 7 and desktop migration 39. Current
-revisions are parser 69, analyzer 25, evidence schema 22, coverage schema 7, and
-resume snapshot 28. Existing revision gates invalidate old projections and
+revisions are parser 70, analyzer 26, evidence schema 22, coverage schema 7, and
+resume snapshot 30. Existing revision gates invalidate old projections and
 snapshots; JSON and binary
 evidence round trips and full/resumed replay are covered by tests.
 

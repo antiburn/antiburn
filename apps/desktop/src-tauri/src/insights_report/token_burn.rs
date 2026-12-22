@@ -5,6 +5,7 @@ use antiburn_local::insights::{
     TokenBurnTurnEvidence,
 };
 use antiburn_local::pricing::canonical_model_key;
+use std::mem::{size_of, size_of_val};
 
 pub(super) struct TokenBurnSessionKey<'a> {
     pub environment_key: &'a str,
@@ -27,6 +28,86 @@ pub(super) struct TokenBurnReportContext<'a> {
 pub(super) struct TokenBurnProbes<'a> {
     pub turn: &'a mut dyn FnMut(),
     pub resource_turn: &'a mut dyn FnMut(u128),
+}
+
+type ReductionKey = (String, String, String, i64);
+type TurnReduction = (SessionTokenBurnEvidence, Vec<u128>);
+
+/// Cache the result of the turn scan only. Replay the context counts into
+/// the new report so project scope and session order can change on each read.
+#[derive(Default)]
+pub(super) struct TurnReductions {
+    entries: BTreeMap<ReductionKey, TurnReduction>,
+    bytes: usize,
+    pub(super) hits: usize,
+}
+
+impl TurnReductions {
+    pub(super) fn reduce<'a>(
+        &mut self,
+        key: TokenBurnSessionKey<'a>,
+        probes: &mut TokenBurnProbes<'_>,
+        cancel: &AtomicBool,
+        scan: impl FnOnce(
+            TokenBurnSessionKey<'a>,
+            &mut TokenBurnProbes<'_>,
+        ) -> Result<SessionTokenBurnEvidence>,
+    ) -> Result<SessionTokenBurnEvidence> {
+        const LIMIT: usize = 4 * 1024 * 1024;
+        let id = (
+            key.environment_key.to_owned(),
+            key.agent.to_owned(),
+            key.session_id.to_owned(),
+            key.published_fence,
+        );
+        if let Some((result, contexts)) = self.entries.get(&id) {
+            ensure_not_cancelled(cancel)?;
+            for &context in contexts {
+                ensure_not_cancelled(cancel)?;
+                (probes.resource_turn)(context);
+            }
+            self.hits += 1;
+            return Ok(result.clone());
+        }
+        let available = LIMIT.saturating_sub(self.bytes);
+        let mut contexts = Vec::new();
+        let mut overflow = false;
+        let result = scan(
+            key,
+            &mut TokenBurnProbes {
+                turn: probes.turn,
+                resource_turn: &mut |context| {
+                    (probes.resource_turn)(context);
+                    if contexts.len() < available / size_of::<u128>() {
+                        contexts.push(context);
+                    } else {
+                        overflow = true;
+                    }
+                },
+            },
+        )?;
+        let bytes = size_of::<SessionTokenBurnEvidence>()
+            + size_of_val(&id)
+            + id.0.len()
+            + id.1.len()
+            + id.2.len()
+            + contexts.capacity() * size_of::<u128>()
+            + [
+                &result.mcp_sources,
+                &result.built_in_tool_sources,
+                &result.skill_sources,
+            ]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|source| size_of_val(source) + source.scope.len() + source.name.len())
+            .sum::<usize>();
+        if !overflow && bytes <= available {
+            self.bytes += bytes;
+            self.entries.insert(id, (result.clone(), contexts));
+        }
+        Ok(result)
+    }
 }
 
 pub(super) fn token_burn_evidence(

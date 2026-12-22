@@ -42,7 +42,7 @@ function view() {
 }
 
 describe("HygieneBreakdown", () => {
-  it.each([true, false])("uses Burn Check marks with inlineGuidance=%s", (inlineGuidance) => {
+  it.each([true, false])("uses burn check marks with inlineGuidance=%s", (inlineGuidance) => {
     render(
       <HygieneBreakdown
         checks={sessionHygieneChecks(PAYLOAD)}

@@ -63,21 +63,32 @@ pub async fn reduce_report(
     request: ReportRequest,
     cancel: Arc<AtomicBool>,
 ) -> Result<ReducedReport> {
-    reduce_report_with_selection(data_dir, request, cancel, DetectorSelection::all()).await
+    reduce_report_with_selection(
+        data_dir,
+        request,
+        cancel,
+        DetectorSelection::all(),
+        ReportCache::default(),
+    )
+    .await
 }
 
-pub async fn reduce_report_with_selection(
+pub(crate) async fn reduce_report_with_selection(
     data_dir: PathBuf,
     request: ReportRequest,
     cancel: Arc<AtomicBool>,
     enabled_detectors: DetectorSelection,
+    cache: ReportCache,
 ) -> Result<ReducedReport> {
     let resource_home = antiburn_local::paths::home_dir();
     tokio::task::spawn_blocking(move || {
         reduce_with_selection_on_snapshot(
             &data_dir,
             request,
-            &mut || {},
+            ReportRead {
+                after_denominator: &mut || {},
+                cache: Some(&cache),
+            },
             &cancel,
             &mut || {},
             resource_home.as_deref(),

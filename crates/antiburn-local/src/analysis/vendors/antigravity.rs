@@ -304,9 +304,6 @@ impl AntigravitySessionReader {
                         sink.record(NormalizedRecord::Unusable(PartialReason::MalformedRecord));
                         continue;
                     };
-                    if has_truncated_fields(&value) {
-                        sink.record(NormalizedRecord::Unusable(PartialReason::Oversized));
-                    }
                     state.observe(&value, suppress_usage, sink);
                 }
             }
@@ -348,6 +345,8 @@ impl AntigravitySessionReader {
             anyhow::bail!("Antigravity database has no usage tables");
         }
         let mut state = DatabaseUsageState::default();
+        // Only database response identities can attribute the usage below.
+        summary.model = None;
         if has_generations {
             visit_generation_rows(
                 connection,
@@ -372,7 +371,7 @@ impl AntigravitySessionReader {
                 sink,
                 |metadata, sink| {
                     for_each_chat_usage(metadata.data, |invocation| {
-                        state.emit(invocation, Some(metadata.model), None, sink, &mut summary);
+                        state.emit(invocation, None, sink, &mut summary);
                     })
                     .is_none_or(|scan| scan.malformed)
                 },
@@ -519,26 +518,158 @@ struct AntigravityStreamState {
     cascade_partial: bool,
     attribution_incomplete: bool,
     pending_content: Option<Vec<ContentPart>>,
+    pending_calls: Vec<PendingCall>,
+}
+
+struct PendingCall {
+    name: String,
+    id: Option<String>,
+    unnamed_result: Option<String>,
 }
 
 impl AntigravityStreamState {
+    /// Only the latest call step can explain consecutive unnamed results.
+    /// Consume each match once. Never use a later call to repair a gap.
+    fn observe_calls<'a>(
+        &mut self,
+        kind: &str,
+        event: &mut NormalizedEvent,
+        ids: impl Iterator<Item = Option<&'a str>>,
+        result_id: Option<&str>,
+    ) -> bool {
+        let mut ids = ids.peekable();
+        if event.role == Role::Tool
+            && ids.peek().is_none()
+            && let Some(matched) = self.observe_result(
+                kind,
+                result_id,
+                event.tools.first().map(|tool| tool.name.as_str()),
+            )
+        {
+            // The planner already counted this invocation.
+            if matched {
+                event.tools.clear();
+            }
+            return matched;
+        }
+        self.pending_calls.clear();
+        if matches!(event.role, Role::Assistant | Role::Tool)
+            && event.tools.len() <= MAX_CASCADE_TOOL_CALLS_PER_STEP
+        {
+            for call in &event.tools {
+                let id = ids.next().flatten();
+                if call.name.len() > MAX_CASCADE_STRING_BYTES
+                    || id.is_some_and(|id| id.len() > MAX_CASCADE_STRING_BYTES)
+                {
+                    self.pending_calls.clear();
+                    break;
+                }
+                self.pending_calls.push(PendingCall {
+                    name: call.name.clone(),
+                    id: id.map(str::to_owned),
+                    unnamed_result: None,
+                });
+            }
+        }
+        true
+    }
+
+    /// Return None for a new inline call. An error or an unmapped action can
+    /// occur without a corresponding planner call.
+    fn observe_result(&mut self, kind: &str, id: Option<&str>, name: Option<&str>) -> Option<bool> {
+        if let Some(id) = id {
+            return Some(self.match_id(id, name));
+        }
+        if let Some(name) = name {
+            return self
+                .pending_calls
+                .iter()
+                .any(|call| call.name.eq_ignore_ascii_case(name))
+                .then(|| self.match_action(name));
+        }
+        let requires_match = matches!(kind, "TOOL" | "VIEW_FILE" | "RUN_COMMAND")
+            || (!matches!(kind, "ERROR" | "ERROR_MESSAGE")
+                && self
+                    .pending_calls
+                    .iter()
+                    .any(|call| call.matches_action(kind)));
+        Some(!requires_match || self.match_action(kind))
+    }
+
+    fn match_id(&mut self, id: &str, name: Option<&str>) -> bool {
+        let mut matches = self
+            .pending_calls
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| call.id.as_deref() == Some(id));
+        let Some((index, call)) = matches.next() else {
+            return false;
+        };
+        if id.trim().is_empty()
+            || matches.next().is_some()
+            || name.is_some_and(|name| !call.name.eq_ignore_ascii_case(name))
+        {
+            return false;
+        }
+        // A later ID can disambiguate two calls with the same action.
+        let call = self.pending_calls.swap_remove(index);
+        call.unnamed_result
+            .is_none_or(|action| self.match_action(&action))
+    }
+
+    fn match_action(&mut self, kind: &str) -> bool {
+        let mut available = self
+            .pending_calls
+            .iter_mut()
+            .filter(|call| call.unnamed_result.is_none());
+        let Some(call) = available.find(|call| call.matches_action(kind)) else {
+            return false;
+        };
+        if kind == "TOOL" && available.next().is_some() {
+            return false;
+        }
+        call.unnamed_result = Some(kind.to_owned());
+        true
+    }
+
     fn observe(&mut self, value: &Value, suppress_usage: bool, sink: &mut dyn RecordSink) {
+        let clipped = value
+            .get("truncated_fields")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let content_clipped = clipped.iter().any(|field| field == "content");
+        // SQLite supplies all usage. A clipped companion message affects only
+        // its private text when the provider names no other clipped fields.
+        let content_only = suppress_usage
+            && content_clipped
+            && clipped.len() == 1
+            && value.get("content").is_some_and(Value::is_string);
+        if !clipped.is_empty() && !content_only {
+            sink.record(NormalizedRecord::Unusable(PartialReason::Oversized));
+        }
         if is_meta_line(value) {
             self.observe_model(value);
             return;
         }
         // The CLI records model changes inside USER_INPUT metadata, not in a
         // top-level model field. Keep that state for later assistant steps.
-        if let Some(model) = model_from_user_settings(value) {
-            self.model = Some(model);
+        if value.get("type").and_then(Value::as_str) == Some("USER_INPUT") {
+            let content = value
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !clipped.is_empty() {
+                self.model = None;
+            } else if content.contains("<USER_SETTINGS_CHANGE>") {
+                self.model = model_from_user_settings(value, content);
+            }
         }
-        let kind = normalize_type(value.get("type").and_then(Value::as_str).unwrap_or(""));
-        if role_for(&kind).is_none() {
+        let Some(mut event) = step_to_event(value, self, sink) else {
+            self.pending_calls.clear();
             sink.record(NormalizedRecord::Unusable(
                 PartialReason::UnrecognizedRecordType,
             ));
-        }
-        let Some(mut event) = step_to_event(value) else {
             return;
         };
         let mut skip_event = false;
@@ -557,8 +688,10 @@ impl AntigravityStreamState {
         if event.model.is_some() {
             self.observed_model = event.model.clone();
         }
-        self.attribution_incomplete |=
-            event.ts_ms.is_none() || (event.role == Role::Assistant && event.model.is_none());
+        // A companion response supplies text only. The database invocation
+        // must supply its own timestamp and model.
+        self.attribution_incomplete |= !skip_event
+            && (event.ts_ms.is_none() || (event.role == Role::Assistant && event.model.is_none()));
         if self.started_at_ms.is_none() {
             self.started_at_ms = event.ts_ms;
         }
@@ -568,11 +701,7 @@ impl AntigravityStreamState {
                 || content
                     .iter()
                     .any(|part| part.authority != ContentAuthority::User));
-        if value
-            .get("truncated_fields")
-            .and_then(Value::as_array)
-            .is_some_and(|fields| fields.iter().any(|field| field.as_str() == Some("content")))
-        {
+        if content_clipped {
             for part in &mut content {
                 if part.kind != ContentKind::ToolInput && part.kind != ContentKind::Thinking {
                     part.truncated = true;
@@ -615,6 +744,18 @@ impl AntigravityStreamState {
     }
 }
 
+impl PendingCall {
+    fn matches_action(&self, kind: &str) -> bool {
+        match kind {
+            "TOOL" => true,
+            "VIEW_FILE" if self.name.eq_ignore_ascii_case("read_file") => true,
+            "RUN_COMMAND" if self.name.eq_ignore_ascii_case("shell") => true,
+            "CODE_ACTION" if self.name.eq_ignore_ascii_case("write_to_file") => true,
+            _ => self.name.eq_ignore_ascii_case(kind),
+        }
+    }
+}
+
 fn model_from(value: &Value) -> Option<String> {
     value
         .get("model")
@@ -624,30 +765,30 @@ fn model_from(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn model_from_user_settings(value: &Value) -> Option<String> {
-    if normalize_type(value.get("type").and_then(Value::as_str).unwrap_or("")) != "USER_INPUT" {
+fn model_from_user_settings(value: &Value, content: &str) -> Option<String> {
+    if value.get("source").and_then(Value::as_str) != Some("USER_EXPLICIT") {
         return None;
     }
-    let content = value.get("content").and_then(Value::as_str)?;
-    let settings = content.split_once("<USER_SETTINGS_CHANGE>")?.1;
-    let model = settings
-        .split_once("Model Selection")?
-        .1
-        .split_once(" to ")?
-        .1
-        .lines()
-        .next()?
+    let (_, suffix) = content
         .trim()
-        .trim_end_matches('.')
-        .trim();
-    (!model.is_empty() && model.len() <= MAX_MODEL_BYTES).then(|| model.to_owned())
-}
-
-fn has_truncated_fields(value: &Value) -> bool {
-    value
-        .get("truncated_fields")
-        .and_then(Value::as_array)
-        .is_some_and(|fields| !fields.is_empty())
+        .strip_prefix("<USER_REQUEST>")?
+        .split_once("</USER_REQUEST>")?;
+    let change = suffix
+        .trim()
+        .strip_prefix("<USER_SETTINGS_CHANGE>")?
+        .strip_suffix("</USER_SETTINGS_CHANGE>")?
+        .trim()
+        .strip_prefix("The user changed setting `Model Selection` from ")?;
+    if change.contains(['<', '>', '\n', '\r']) {
+        return None;
+    }
+    let (previous, model) = change.strip_suffix('.')?.split_once(" to ")?;
+    let model = model.trim();
+    (!previous.trim().is_empty()
+        && !model.is_empty()
+        && !model.contains(" to ")
+        && model.len() <= MAX_MODEL_BYTES)
+        .then(|| model.to_owned())
 }
 
 fn open_database(path: &Path) -> anyhow::Result<Connection> {
@@ -717,8 +858,9 @@ struct UsageInvocation {
 
 #[derive(Default)]
 struct DatabaseUsageState {
-    models: HashMap<Vec<u8>, String>,
-    seen: HashSet<Vec<u8>>,
+    // A conflict stays unresolved for both step joins and generation-only usage.
+    models: HashMap<Vec<u8>, Option<String>>,
+    seen: HashMap<Vec<u8>, Usage>,
     model_saturated: bool,
     seen_saturated: bool,
     reported_limit: bool,
@@ -727,12 +869,15 @@ struct DatabaseUsageState {
 
 impl DatabaseUsageState {
     fn record_model(&mut self, identity: Vec<u8>, model: &str, sink: &mut dyn RecordSink) {
-        if let Some(previous) = self.models.get(&identity) {
-            if previous != model && !self.model_conflict_reported {
-                self.model_conflict_reported = true;
-                sink.record(NormalizedRecord::Unusable(
-                    PartialReason::AttributionIncomplete,
-                ));
+        if let Some(previous) = self.models.get_mut(&identity) {
+            if previous.as_deref() != Some(model) {
+                *previous = None;
+                if !self.model_conflict_reported {
+                    self.model_conflict_reported = true;
+                    sink.record(NormalizedRecord::Unusable(
+                        PartialReason::AttributionIncomplete,
+                    ));
+                }
             }
             return;
         }
@@ -744,18 +889,23 @@ impl DatabaseUsageState {
             self.report_limit(sink);
             return;
         }
-        self.models.insert(identity, model.to_owned());
+        self.models.insert(identity, Some(model.to_owned()));
     }
 
     fn emit(
         &mut self,
         invocation: UsageInvocation,
-        direct_model: Option<&str>,
         ts_ms: Option<i64>,
         sink: &mut dyn RecordSink,
         summary: &mut SessionSummary,
     ) {
-        if self.seen_saturated || self.seen.contains(&invocation.identity) {
+        if self.seen_saturated {
+            return;
+        }
+        if let Some(previous) = self.seen.get(&invocation.identity) {
+            if *previous != invocation.usage {
+                sink.record(NormalizedRecord::Unusable(PartialReason::MalformedRecord));
+            }
             return;
         }
         if self.seen.len() == MAX_TRACKED_RESPONSE_IDS {
@@ -763,19 +913,9 @@ impl DatabaseUsageState {
             self.report_limit(sink);
             return;
         }
-        self.seen.insert(invocation.identity.clone());
-        let model = direct_model
-            .map(str::to_owned)
-            .or_else(|| self.models.get(&invocation.identity).cloned());
-        if let (Some(direct), Some(joined)) = (direct_model, self.models.get(&invocation.identity))
-            && direct != joined
-            && !self.model_conflict_reported
-        {
-            self.model_conflict_reported = true;
-            sink.record(NormalizedRecord::Unusable(
-                PartialReason::AttributionIncomplete,
-            ));
-        }
+        self.seen
+            .insert(invocation.identity.clone(), invocation.usage);
+        let model = self.models.get(&invocation.identity).cloned().flatten();
         let mut event = NormalizedEvent::new(Role::Assistant);
         event.ts_ms = ts_ms;
         event.usage = invocation.usage;
@@ -882,7 +1022,7 @@ fn visit_step_rows(
             sink.record(NormalizedRecord::Unusable(PartialReason::MalformedRecord));
         }
         let _ = for_each_step_usage(&data, |invocation| {
-            state.emit(invocation, None, ts_ms, sink, summary);
+            state.emit(invocation, ts_ms, sink, summary);
         });
     }
     Ok(())
@@ -1317,7 +1457,7 @@ impl<'de> Visitor<'de> for ModelProbeVisitor<'_> {
     {
         while let Some(key) = map.next_key::<String>()? {
             if key == "model" {
-                let mut model = map.next_value_seed(ModelStringSeed)?;
+                let mut model = map.next_value_seed(OptionalStringSeed)?;
                 if let Some(value) = model.as_mut()
                     && value.len() > MAX_CASCADE_STRING_BYTES
                 {
@@ -1334,16 +1474,16 @@ impl<'de> Visitor<'de> for ModelProbeVisitor<'_> {
     }
 }
 
-struct ModelStringSeed;
+struct OptionalStringSeed;
 
-impl<'de> DeserializeSeed<'de> for ModelStringSeed {
+impl<'de> DeserializeSeed<'de> for OptionalStringSeed {
     type Value = Option<String>;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(HeaderModelVisitor)
+        deserializer.deserialize_any(OptionalStringVisitor)
     }
 }
 
@@ -1356,7 +1496,7 @@ impl<'de> DeserializeSeed<'de> for HeaderModelSeed<'_> {
     where
         D: Deserializer<'de>,
     {
-        let mut model = deserializer.deserialize_any(HeaderModelVisitor)?;
+        let mut model = deserializer.deserialize_any(OptionalStringVisitor)?;
         if let Some(value) = model.as_mut()
             && value.len() > MAX_CASCADE_STRING_BYTES
         {
@@ -1369,13 +1509,13 @@ impl<'de> DeserializeSeed<'de> for HeaderModelSeed<'_> {
     }
 }
 
-struct HeaderModelVisitor;
+struct OptionalStringVisitor;
 
-impl<'de> Visitor<'de> for HeaderModelVisitor {
+impl<'de> Visitor<'de> for OptionalStringVisitor {
     type Value = Option<String>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("an optional model string")
+        formatter.write_str("an optional string")
     }
 
     fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
@@ -1468,13 +1608,7 @@ impl<'de> Visitor<'de> for StepsVisitor<'_> {
                 .retained_high_water
                 .set(self.0.retained_high_water.get().max(step.retained_bytes));
             let partial = step.partial;
-            let kind = normalize_type(step.raw_type.as_deref().unwrap_or(""));
-            if role_for(&kind).is_none() {
-                self.0.sink.record(NormalizedRecord::Unusable(
-                    PartialReason::UnrecognizedRecordType,
-                ));
-            }
-            if let Some(event) = step.into_event(self.0.state) {
+            if let Some(event) = step.into_event(self.0.state, self.0.sink) {
                 self.0.state.attribution_incomplete |= event.ts_ms.is_none()
                     || (event.role == Role::Assistant && event.model.is_none())
                     || event.role == Role::User;
@@ -1491,6 +1625,11 @@ impl<'de> Visitor<'de> for StepsVisitor<'_> {
                             parts,
                         })));
                 }
+            } else {
+                self.0.state.pending_calls.clear();
+                self.0.sink.record(NormalizedRecord::Unusable(
+                    PartialReason::UnrecognizedRecordType,
+                ));
             }
             if partial {
                 self.0
@@ -1581,17 +1720,9 @@ impl<'de> Visitor<'de> for StepVisitor<'_> {
                         .is_some_and(|thinking| !thinking.is_empty());
                 }
                 "tool_calls" => map.next_value_seed(ToolCallsSeed(&mut step))?,
-                "toolName" | "tool_name" | "name" => {
-                    let name = map.next_value_seed(RetainedStringSeed(&mut step))?;
-                    if step.inline_tool_name.is_none() {
-                        step.inline_tool_name = name;
-                    }
-                }
-                "toolCall" | "tool" | "action" => {
-                    let name = map.next_value_seed(NamedContainerSeed(&mut step))?;
-                    if step.inline_tool_name.is_none() {
-                        step.inline_tool_name = name;
-                    }
+                "tool_call_id" | "toolCallId" => {
+                    let id = map.next_value_seed(OptionalStringSeed)?.unwrap_or_default();
+                    step.result_id = step.retain(id);
                 }
                 "args" | "input" => {
                     if step.inline_input.is_none() {
@@ -1601,7 +1732,6 @@ impl<'de> Visitor<'de> for StepVisitor<'_> {
                     }
                 }
                 "content" | "userInput" => {
-                    step.has_content = true;
                     if key == "content" {
                         step.content = map.next_value_seed(RetainedStringSeed(&mut step))?;
                     } else {
@@ -1609,7 +1739,12 @@ impl<'de> Visitor<'de> for StepVisitor<'_> {
                     }
                 }
                 _ => {
-                    map.next_value::<IgnoredAny>()?;
+                    if let Some(index) = INLINE_NAMES.iter().position(|alias| *alias == key) {
+                        let name = map.next_value_seed(InlineNameSeed(&key))?;
+                        step.inline_names[index] = name.and_then(|name| step.retain(name));
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
                 }
             }
         }
@@ -1656,9 +1791,10 @@ struct CascadeStep {
     model: Option<String>,
     usage: Usage,
     tools: Vec<PendingTool>,
-    inline_tool_name: Option<String>,
+    inline_names: [Option<String>; INLINE_NAMES.len()],
+    malformed_calls: bool,
+    result_id: Option<String>,
     inline_input: Option<Value>,
-    has_content: bool,
     content: Option<String>,
     user_response: Option<String>,
     user_items: Vec<String>,
@@ -1691,13 +1827,13 @@ impl CascadeStep {
         self.tools.push(tool);
     }
 
-    fn into_event(self, state: &mut AntigravityStreamState) -> Option<NormalizedEvent> {
+    fn into_event(
+        self,
+        state: &mut AntigravityStreamState,
+        sink: &mut dyn RecordSink,
+    ) -> Option<NormalizedEvent> {
         let kind = normalize_type(self.raw_type.as_deref().unwrap_or(""));
-        let role = match role_for(&kind) {
-            Some(role) => role,
-            None if self.has_content => Role::Assistant,
-            None => return None,
-        };
+        let role = role_for(&kind)?;
         let mut event = NormalizedEvent::new(role);
         event.ts_ms = self
             .created_at
@@ -1717,18 +1853,30 @@ impl CascadeStep {
         if event.model.is_some() {
             state.observed_model = event.model.clone();
         }
-        for tool in self.tools {
+        for tool in &self.tools {
             event
                 .tools
                 .push(tool_call_from_input(&tool.name, tool.input.as_ref()));
         }
-        if event.tools.is_empty()
-            && role == Role::Tool
-            && let Some(name) = self.inline_tool_name
-        {
-            event
-                .tools
-                .push(tool_call_from_input(&name, self.inline_input.as_ref()));
+        let mut malformed = self.malformed_calls;
+        if event.tools.is_empty() && role == Role::Tool {
+            let (name, invalid_alias) =
+                select_inline_name(self.inline_names.iter().filter_map(Option::as_deref));
+            malformed |= invalid_alias;
+            if let Some(name) = name {
+                event
+                    .tools
+                    .push(tool_call_from_input(name, self.inline_input.as_ref()));
+            }
+        }
+        let matched = state.observe_calls(
+            &kind,
+            &mut event,
+            self.tools.iter().map(|call| call.id.as_deref()),
+            self.result_id.as_deref(),
+        );
+        if !matched || malformed {
+            sink.record(NormalizedRecord::Unusable(PartialReason::MalformedRecord));
         }
         let content =
             cascade_content_parts(role, self.content, self.user_response, self.user_items);
@@ -2371,6 +2519,7 @@ impl<'de> Visitor<'de> for TokenNumberVisitor {
 }
 
 struct PendingTool {
+    id: Option<String>,
     name: String,
     input: Option<Value>,
 }
@@ -2402,8 +2551,10 @@ impl<'de> Visitor<'de> for ToolCallsVisitor<'_> {
         A: SeqAccess<'de>,
     {
         while let Some(tool) = sequence.next_element_seed(ToolSeed(self.0))? {
-            if let Some(tool) = tool {
+            if let Some(tool) = tool.filter(|tool| !tool.name.trim().is_empty()) {
                 self.0.push_tool(tool);
+            } else {
+                self.0.malformed_calls = true;
             }
         }
         Ok(())
@@ -2418,22 +2569,27 @@ impl<'de> Visitor<'de> for ToolCallsVisitor<'_> {
     }
 
     fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
+        self.0.malformed_calls = true;
         Ok(())
     }
 
     fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
+        self.0.malformed_calls = true;
         Ok(())
     }
 
     fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
+        self.0.malformed_calls = true;
         Ok(())
     }
 
     fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
+        self.0.malformed_calls = true;
         Ok(())
     }
 
     fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
+        self.0.malformed_calls = true;
         Ok(())
     }
 
@@ -2442,6 +2598,7 @@ impl<'de> Visitor<'de> for ToolCallsVisitor<'_> {
         A: MapAccess<'de>,
     {
         while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        self.0.malformed_calls = true;
         Ok(())
     }
 }
@@ -2472,20 +2629,22 @@ impl<'de> Visitor<'de> for ToolVisitor<'_> {
     where
         E: serde::de::Error,
     {
-        Ok(self
-            .0
-            .retain(value.to_owned())
-            .map(|name| PendingTool { name, input: None }))
+        Ok(self.0.retain(value.to_owned()).map(|name| PendingTool {
+            id: None,
+            name,
+            input: None,
+        }))
     }
 
     fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
     where
         E: serde::de::Error,
     {
-        Ok(self
-            .0
-            .retain(value)
-            .map(|name| PendingTool { name, input: None }))
+        Ok(self.0.retain(value).map(|name| PendingTool {
+            id: None,
+            name,
+            input: None,
+        }))
     }
 
     fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
@@ -2494,11 +2653,17 @@ impl<'de> Visitor<'de> for ToolVisitor<'_> {
     {
         let mut name = None;
         let mut input = None;
+        let mut id = None;
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
+                "id" => id = map.next_value_seed(RetainedStringSeed(self.0))?,
                 "name" => name = map.next_value_seed(RetainedStringSeed(self.0))?,
                 "function" if name.is_none() => {
-                    name = map.next_value_seed(NamedContainerSeed(self.0))?
+                    name = map
+                        .next_value_seed(NamedContainerSeed {
+                            allow_string: false,
+                        })?
+                        .and_then(|name| self.0.retain(name))
                 }
                 "args" | "input" if input.is_none() => {
                     input = map.next_value_seed(ToolInputSeed(self.0))?
@@ -2508,26 +2673,26 @@ impl<'de> Visitor<'de> for ToolVisitor<'_> {
                 }
             }
         }
-        Ok(name.map(|name| PendingTool { name, input }))
+        Ok(name.map(|name| PendingTool { id, name, input }))
     }
 }
 
-struct NamedContainerSeed<'a>(&'a mut CascadeStep);
+struct NamedContainerSeed {
+    allow_string: bool,
+}
 
-impl<'de> DeserializeSeed<'de> for NamedContainerSeed<'_> {
+impl<'de> DeserializeSeed<'de> for NamedContainerSeed {
     type Value = Option<String>;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(NamedContainerVisitor(self.0))
+        deserializer.deserialize_any(self)
     }
 }
 
-struct NamedContainerVisitor<'a>(&'a mut CascadeStep);
-
-impl<'de> Visitor<'de> for NamedContainerVisitor<'_> {
+impl<'de> Visitor<'de> for NamedContainerSeed {
     type Value = Option<String>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2541,7 +2706,8 @@ impl<'de> Visitor<'de> for NamedContainerVisitor<'_> {
         let mut name = None;
         while let Some(key) = map.next_key::<String>()? {
             if key == "name" && name.is_none() {
-                name = map.next_value_seed(RetainedStringSeed(self.0))?;
+                // Keep an explicit invalid name distinct from an absent field.
+                name = Some(map.next_value_seed(OptionalStringSeed)?.unwrap_or_default());
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
@@ -2550,11 +2716,7 @@ impl<'de> Visitor<'de> for NamedContainerVisitor<'_> {
     }
 
     fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-        Ok(self.0.retain(value.to_owned()))
-    }
-
-    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-        Ok(self.0.retain(value))
+        Ok(self.allow_string.then(|| value.to_owned()))
     }
 
     fn visit_none<E>(self) -> Result<Self::Value, E> {
@@ -2566,22 +2728,18 @@ impl<'de> Visitor<'de> for NamedContainerVisitor<'_> {
     }
 
     fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
-        self.0.partial = true;
         Ok(None)
     }
 
     fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
-        self.0.partial = true;
         Ok(None)
     }
 
     fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
-        self.0.partial = true;
         Ok(None)
     }
 
     fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
-        self.0.partial = true;
         Ok(None)
     }
 
@@ -2590,7 +2748,6 @@ impl<'de> Visitor<'de> for NamedContainerVisitor<'_> {
         A: SeqAccess<'de>,
     {
         while sequence.next_element::<IgnoredAny>()?.is_some() {}
-        self.0.partial = true;
         Ok(None)
     }
 }
@@ -2721,17 +2878,16 @@ fn is_meta_line(value: &Value) -> bool {
 
 /// Map one Antigravity step to a normalized event, or `None` when it carries no
 /// analyzable signal.
-fn step_to_event(step: &Value) -> Option<NormalizedEvent> {
+fn step_to_event(
+    step: &Value,
+    state: &mut AntigravityStreamState,
+    sink: &mut dyn RecordSink,
+) -> Option<NormalizedEvent> {
     let obj = step.as_object()?;
     let raw_type = obj.get("type").and_then(|t| t.as_str()).unwrap_or("");
     let kind = normalize_type(raw_type);
 
-    let has_content = obj.contains_key("content") || obj.contains_key("userInput");
-    let role = match role_for(&kind) {
-        Some(role) => role,
-        None if has_content => Role::Assistant,
-        None => return None,
-    };
+    let role = role_for(&kind)?;
 
     let mut ev = NormalizedEvent::new(role);
     ev.message_id = obj
@@ -2765,13 +2921,35 @@ fn step_to_event(step: &Value) -> Option<NormalizedEvent> {
     // result steps (VIEW_FILE, GREP_SEARCH, …). The names live in `tool_calls`,
     // so read them off every step regardless of role.
     push_tool_calls(obj, &mut ev);
-    // Fallback: a Tool-role step that names its tool inline (no tool_calls).
-    if ev.tools.is_empty()
-        && role == Role::Tool
-        && let Some(name) = tool_name(obj)
-    {
-        let input = obj.get("args").or_else(|| obj.get("input"));
-        ev.tools.push(tool_call_from_input(&name, input));
+    let mut malformed = obj
+        .get("tool_calls")
+        .filter(|calls| !calls.is_null())
+        .is_some_and(|calls| {
+            calls
+                .as_array()
+                .is_none_or(|calls| calls.len() != ev.tools.len())
+        });
+    if role == Role::Tool && ev.tools.is_empty() {
+        let (name, invalid_alias) = inline_tool_name(obj);
+        malformed |= invalid_alias;
+        if let Some(name) = name {
+            let input = obj.get("args").or_else(|| obj.get("input"));
+            ev.tools.push(tool_call_from_input(&name, input));
+        }
+    }
+    let ids = obj
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|call| call_name(call).is_some())
+        .map(|call| call.get("id").and_then(Value::as_str));
+    let result_id = obj
+        .get("tool_call_id")
+        .or_else(|| obj.get("toolCallId"))
+        .map(|id| id.as_str().unwrap_or_default());
+    if !state.observe_calls(&kind, &mut ev, ids, result_id) || malformed {
+        sink.record(NormalizedRecord::Unusable(PartialReason::MalformedRecord));
     }
 
     ev.usage = parse_usage(obj.get("usage"));
@@ -2891,15 +3069,12 @@ fn step_content_parts(step: &Value, role: Role) -> Vec<ContentPart> {
         return parts;
     }
 
-    let tool_name = tool_name(object).or_else(|| {
-        object
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .and_then(|calls| calls.first())
-            .and_then(|call| call.get("name"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    });
+    let tool_name = object
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .and_then(|calls| calls.iter().find_map(call_name))
+        .map(str::to_owned)
+        .or_else(|| inline_tool_name(object).0);
     let call_id = object
         .get("tool_call_id")
         .or_else(|| object.get("toolCallId"))
@@ -2934,51 +3109,48 @@ fn role_for(kind: &str) -> Option<Role> {
     if kind == "USER_INPUT" {
         return Some(Role::User);
     }
-    if kind.contains("PLAN") || kind.contains("THINK") || kind.contains("REASON") {
+    if matches!(
+        kind,
+        "PLAN"
+            | "PLANNER_RESPONSE"
+            | "CHAIN_OF_THINKING"
+            | "THINKING"
+            | "REASONING"
+            | "MODEL_RESPONSE"
+    ) {
         return Some(Role::Assistant);
     }
-    // Action / tool-result step types: the generic `TOOL`, plus the concrete
-    // action names Antigravity uses for tool *results* (VIEW_FILE,
-    // LIST_DIRECTORY, GREP_SEARCH, RUN_COMMAND, CODE_ACTION, …). Errors are
-    // tool-shaped too. The tool *names* come from `tool_calls[]` on the
-    // preceding planner step, so these result steps do not count tools again.
-    const TOOL_MARKERS: &[&str] = &[
-        "TOOL",
-        "ACTION",
-        "FILE",
-        "DIRECTORY",
-        "SEARCH",
-        "GREP",
-        "VIEW",
-        "LIST",
-        "COMMAND",
-        "RUN",
-        "EDIT",
-        "WRITE",
-        "TERMINAL",
-        "BROWSER",
-        "PERMISSION",
-        "ERROR",
-    ];
-    if TOOL_MARKERS.iter().any(|m| kind.contains(m)) {
+    if matches!(
+        kind,
+        "TOOL"
+            | "VIEW_FILE"
+            | "LIST_DIRECTORY"
+            | "LIST_DIR"
+            | "GREP_SEARCH"
+            | "RUN_COMMAND"
+            | "CODE_ACTION"
+            | "SEARCH_WEB"
+            | "WRITE_TO_FILE"
+            | "ERROR"
+            | "ERROR_MESSAGE"
+    ) {
         return Some(Role::Tool);
-    }
-    if kind.contains("RESPONSE") {
-        return Some(Role::Assistant);
     }
     // Framing / bookkeeping steps (CONVERSATION_HISTORY, KNOWLEDGE_ARTIFACTS,
     // EPHEMERAL_MESSAGE, GENERIC, settings, …): keep as System so they're not
     // misread as assistant work, but still carry timestamps for duration.
-    if kind.contains("SETTINGS")
-        || kind.contains("SYSTEM")
-        || kind.contains("META")
-        || kind.contains("HISTORY")
-        || kind.contains("KNOWLEDGE")
-        || kind.contains("ARTIFACT")
-        || kind.contains("EPHEMERAL")
-        || kind.contains("MESSAGE")
-        || kind == "GENERIC"
-    {
+    if matches!(
+        kind,
+        "SETTINGS"
+            | "USER_SETTINGS_CHANGE"
+            | "SYSTEM"
+            | "SYSTEM_MESSAGE"
+            | "METADATA"
+            | "CONVERSATION_HISTORY"
+            | "KNOWLEDGE_ARTIFACTS"
+            | "EPHEMERAL_MESSAGE"
+            | "GENERIC"
+    ) {
         return Some(Role::System);
     }
     None
@@ -2992,41 +3164,77 @@ fn push_tool_calls(obj: &serde_json::Map<String, Value>, ev: &mut NormalizedEven
         return;
     };
     for call in calls {
-        let name = match call {
-            Value::String(s) => Some(s.as_str()),
-            _ => call
-                .get("name")
-                .or_else(|| call.get("function").and_then(|f| f.get("name")))
-                .and_then(|n| n.as_str()),
-        };
-        if let Some(name) = name.filter(|n| !n.is_empty()) {
+        if let Some(name) = call_name(call) {
             let input = call.get("args").or_else(|| call.get("input"));
             ev.tools.push(tool_call_from_input(name, input));
         }
     }
 }
 
-/// Pull a tool name from the first present of the likely field locations.
-fn tool_name(obj: &serde_json::Map<String, Value>) -> Option<String> {
-    let direct = obj
-        .get("toolName")
-        .or_else(|| obj.get("tool_name"))
-        .or_else(|| obj.get("name"))
-        .and_then(|v| v.as_str());
-    if let Some(name) = direct.filter(|n| !n.is_empty()) {
-        return Some(name.to_string());
+fn call_name(call: &Value) -> Option<&str> {
+    match call {
+        Value::String(s) => Some(s.as_str()),
+        _ => call
+            .get("name")
+            .or_else(|| call.get("function").and_then(|f| f.get("name")))
+            .and_then(|n| n.as_str()),
     }
-    for container in ["toolCall", "tool", "action"] {
-        if let Some(name) = obj
-            .get(container)
-            .and_then(|c| c.get("name"))
-            .and_then(|v| v.as_str())
-            .filter(|n| !n.is_empty())
-        {
-            return Some(name.to_string());
+    .filter(|n| !n.trim().is_empty())
+}
+
+const INLINE_NAMES: [&str; 6] = [
+    "toolName",
+    "tool_name",
+    "name",
+    "toolCall",
+    "tool",
+    "action",
+];
+
+fn inline_tool_name(obj: &serde_json::Map<String, Value>) -> (Option<String>, bool) {
+    let names = INLINE_NAMES.map(|key| {
+        obj.get(key).and_then(|value| {
+            InlineNameSeed(key)
+                .deserialize(value)
+                .unwrap_or_else(|_| Some(String::new()))
+        })
+    });
+    let (name, invalid) = select_inline_name(names.iter().filter_map(Option::as_deref));
+    (name.map(str::to_owned), invalid)
+}
+
+/// Brain passes a borrowed JSON value. Cascade streams the same field.
+struct InlineNameSeed<'a>(&'a str);
+
+impl<'de> DeserializeSeed<'de> for InlineNameSeed<'_> {
+    type Value = Option<String>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        match self.0 {
+            "toolCall" | "tool" | "action" => NamedContainerSeed {
+                allow_string: self.0 == "tool",
+            }
+            .deserialize(deserializer),
+            _ => Ok(Some(
+                OptionalStringSeed
+                    .deserialize(deserializer)?
+                    .unwrap_or_default(),
+            )),
         }
     }
-    None
+}
+
+fn select_inline_name<'a>(aliases: impl Iterator<Item = &'a str>) -> (Option<&'a str>, bool) {
+    let mut name = None;
+    let mut malformed = false;
+    for value in aliases {
+        if value.trim().is_empty() {
+            malformed = true;
+        } else {
+            name.get_or_insert(value);
+        }
+    }
+    (name, malformed)
 }
 
 #[cfg(test)]
