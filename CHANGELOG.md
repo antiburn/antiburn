@@ -11,7 +11,7 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
 
 ## [Unreleased]
 
-## [0.15.0] - 2026-12-21
+## [0.15.0] - 2026-12-22
 
 ### Added
 
@@ -42,6 +42,11 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
   session scan.
 - If an upload gets stuck, **Sync now** can retry checking its status or
   canceling it. Your sync settings stay the same.
+- If you sign in to Antiburn Cloud, you should be asked to sign in again
+  less often. When your computer sleeps or your internet drops, Desktop
+  now reconnects on its own. If you switch to an older version while it
+  is still reconnecting, you can't sign in there. Return to this version
+  and let it reconnect first.
 
 ### Removed
 
