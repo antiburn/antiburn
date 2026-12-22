@@ -658,6 +658,13 @@ fn named_results_consume_only_their_call() {
         ] {
             for result in brain_and_cascade(&[planner, first, sibling]) {
                 assert_eq!(result.diagnostics.records_unusable, 0);
+                assert!(matches!(
+                    result.time_range,
+                    EvidenceValue::Partial {
+                        reason: CoverageReason::AttributionIncomplete,
+                        ..
+                    }
+                ));
                 let EvidenceValue::Complete(tools) = result.tools else {
                     panic!("the sibling must still match after {first}");
                 };
@@ -698,11 +705,39 @@ fn errors_and_unmapped_actions_do_not_require_or_consume_calls() {
     ];
     for result in brain_and_cascade(&steps) {
         assert_eq!(result.diagnostics.records_unusable, 0);
+        assert!(matches!(
+            result.models,
+            EvidenceValue::Partial {
+                reason: CoverageReason::AttributionIncomplete,
+                ..
+            }
+        ));
         let EvidenceValue::Complete(tools) = result.tools else {
             panic!("unmapped actions do not imply a missing call");
         };
         assert_eq!(tools.by_name.len(), 3);
+        for name in ["grep_search", "write_to_file", "list_dir"] {
+            assert_eq!(tools.by_name[name].calls, 1);
+        }
     }
+}
+
+#[test]
+fn cascade_attribution_gap_does_not_hide_an_oversized_header() {
+    let source = format!(
+        r#"{{"source":"antigravity_api","model":"{}","steps":[{{"type":"TOOL","name":"deploy"}}]}}"#,
+        "x".repeat(4097)
+    );
+    let result = evidence(&input(RawSource::Jsonl(source)));
+    assert_eq!(result.diagnostics.records_unusable, 0);
+    let EvidenceValue::Partial {
+        observed,
+        reason: CoverageReason::Oversized,
+    } = result.tools
+    else {
+        panic!("an oversized header must keep tool evidence partial");
+    };
+    assert_eq!(observed.by_name["deploy"].calls, 1);
 }
 
 #[test]
@@ -725,6 +760,10 @@ fn both_readers_apply_the_same_inline_name_rules() {
             let [brain, cascade] =
                 brain_and_cascade(&[&step, r#"{"type":"TOOL","name":"deploy"}"#]);
             assert_eq!(brain.tools, cascade.tools, "{step}");
+            assert_eq!(
+                brain.diagnostics.records_unusable, cascade.diagnostics.records_unusable,
+                "{step}"
+            );
             assert_eq!(
                 brain.diagnostics.records_unusable,
                 u64::from(value != r#""read_file""#),

@@ -1516,10 +1516,7 @@ impl SessionEvidenceAccumulator {
                 false,
             ),
             eligibility: self.supported_value(eligibility, true, child_dependent_partial, false),
-            // The Brain JSONL summary reports missing model, time or user
-            // attribution separately from the tool_calls array on each step.
-            tools: if self.capabilities.source_format
-                == crate::analysis::SourceFormat::AntigravityBrainJsonl
+            tools: if self.tool_calls_independent_of_attribution()
                 && self.capabilities.tool_invocations
                 && self.record_loss_reason == Some(CoverageReason::AttributionIncomplete)
                 && self.diagnostics.records_unusable == 0
@@ -1844,12 +1841,23 @@ impl SessionEvidenceAccumulator {
         }
     }
 
+    /// Brain and Cascade report missing model, time or user attribution
+    /// separately from missing or malformed tool calls.
+    fn tool_calls_independent_of_attribution(&self) -> bool {
+        use crate::analysis::SourceFormat;
+        matches!(
+            self.capabilities.source_format,
+            SourceFormat::AntigravityBrainJsonl | SourceFormat::AntigravityCascadeJson
+        )
+    }
+
     fn set_record_loss_reason(&mut self, reason: CoverageReason) {
-        // Only attribution loss leaves Brain tool calls complete.
-        let brain =
-            self.capabilities.source_format == crate::analysis::SourceFormat::AntigravityBrainJsonl;
         let priority = |loss| match loss {
-            CoverageReason::AttributionIncomplete if brain => 0,
+            CoverageReason::AttributionIncomplete
+                if self.tool_calls_independent_of_attribution() =>
+            {
+                0
+            }
             CoverageReason::CapExceeded => 1,
             _ => 2,
         };
