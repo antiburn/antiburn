@@ -9,6 +9,25 @@ and close other builds before you collect timings.
 Install the locked dependencies and build the web assets in each checkout.
 Run these commands from the repository root with Mise active.
 
+For a baseline that predates `synthetic_desktop_scan`, create a separate
+checkout. Set `harness` to the commit that adds the benchmarks before any
+scanner changes. Apply only the test modules, counters and report scripts:
+
+```bash
+baseline=25408620d
+harness=test/desktop-performance
+git worktree add --detach ../scan-baseline "$baseline"
+git diff "$baseline" "$harness" -- \
+  apps/desktop/src-tauri/src/{lib.rs,benchmark_usage.rs,scan/tests_owner.rs} \
+  apps/desktop/src-tauri/src/scan/tests/scan_benchmark_integration_tests.rs \
+  scripts/desktop-scan-report{,.test}.mjs | git -C ../scan-baseline apply
+git -C ../scan-baseline diff
+```
+
+Check that the tracked Rust changes only register test modules. Leave the
+scanner unchanged. Run the build and scan commands in each checkout with
+separate Cargo target directories.
+
 ```bash
 pnpm install --frozen-lockfile
 pnpm --dir apps/desktop build

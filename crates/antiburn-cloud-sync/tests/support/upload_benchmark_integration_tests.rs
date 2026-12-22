@@ -25,6 +25,10 @@ async fn synthetic_upload_backfill() {
     let server = Loopback::start().await;
     {
         let mut state = server.state.lock().unwrap();
+        if chunks > 2 {
+            // The largest fixture has 240 MiB of padding plus the header and metadata.
+            state.limit = Some(256 * 1024 * 1024);
+        }
         state.request_delay = Duration::from_millis(delay as u64);
         state.confirmation_delay = Duration::from_millis(confirmation as u64);
         state.reuse.all = chunks == 0;
