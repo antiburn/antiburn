@@ -1681,7 +1681,11 @@ fn codex_child_priority_is_assessed_only_after_grouping() {
     let child = directory.path().join("child.jsonl");
     let model = "gpt-5.6-sol";
     std::fs::write(&parent, codex_spawn_parent_record(model)).unwrap();
-    for tier in ["default", "priority"] {
+    for (tier, id) in [
+        ("default", "spawn-child"),
+        ("priority", "spawn-child"),
+        ("priority", "unrelated-child"),
+    ] {
         let settings = serde_json::json!({
             "timestamp":"2026-08-12T10:00:05Z","type":"event_msg",
             "payload":{"type":"thread_settings_applied","thread_settings":{"model":model,"service_tier":tier}}
@@ -1692,7 +1696,7 @@ fn codex_child_priority_is_assessed_only_after_grouping() {
         let evidence = evidence_pass_with_turn_rows(
             &[
                 codex_file_input(&parent, "spawn-parent"),
-                codex_file_input(&child, "synthetic-spawn-child"),
+                codex_file_input(&child, id),
             ],
             &|| false,
             Some(turn_row_store("codex", "spawn-parent")),
@@ -1703,15 +1707,8 @@ fn codex_child_priority_is_assessed_only_after_grouping() {
         let fast = DetectorId::OveruseOfFastMode;
         let premium = DetectorId::OverpoweredSubagents;
         let speed = assess_detector(fast, &evidence, &catalogs);
-        // The grouped turn proves delegated speed. The mismatched thread ID
-        // prevents binding the child model to the launch.
         let subagents = observed(&evidence.subagents);
         assert!(subagents.delegated_models.contains(model));
-        assert!(subagents.children[0].observed_child_models.is_empty());
-        assert_eq!(
-            assess_detector(premium, &evidence, &catalogs),
-            FindingAssessment::Unavailable(FindingUnavailableReason::IncompleteEvidence)
-        );
         let badges = session_badges_with_selection(&evidence, &catalogs, &DetectorSelection::all());
         let status = |id| {
             &badges
@@ -1720,6 +1717,18 @@ fn codex_child_priority_is_assessed_only_after_grouping() {
                 .unwrap()
                 .status
         };
+        if id != "spawn-child" {
+            assert!(subagents.children[0].observed_child_models.is_empty());
+            assert_eq!(
+                assess_detector(premium, &evidence, &catalogs),
+                FindingAssessment::Unavailable(FindingUnavailableReason::IncompleteEvidence)
+            );
+            assert!(matches!(status(premium), BadgeStatus::NotAssessed(_)));
+            assert!(matches!(status(fast), BadgeStatus::NotAssessed(_)));
+            continue;
+        }
+        assert!(subagents.children[0].observed_child_models.contains(model));
+        assert!(matches!(status(premium), BadgeStatus::Finding));
         if tier == "priority" {
             assert!(matches!(speed, FindingAssessment::Findings(_)));
             assert!(matches!(status(fast), BadgeStatus::Finding));
@@ -1731,7 +1740,6 @@ fn codex_child_priority_is_assessed_only_after_grouping() {
             );
             assert!(matches!(status(fast), BadgeStatus::NotAssessed(_)));
         }
-        assert!(matches!(status(premium), BadgeStatus::NotAssessed(_)));
     }
 }
 
