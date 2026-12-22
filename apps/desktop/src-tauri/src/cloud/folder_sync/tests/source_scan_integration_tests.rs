@@ -4,6 +4,81 @@ use rusqlite::Connection;
 use std::fs;
 
 #[tokio::test]
+async fn inventory_bounds_blocked_reads_and_permit_waits_without_releasing_the_worker() {
+    let reads = BlockingWork::default();
+    let running = reads.clone();
+    let (started, start) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (finished, finish) = tokio::sync::oneshot::channel();
+    let caller = tokio::spawn(async move {
+        inventory_turn(&running, move |active| {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            finished.send(active()).unwrap();
+            Ok(())
+        })
+        .await
+    });
+    start.await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(INVENTORY_WAIT + Duration::from_secs(1)).await;
+    assert!(caller.await.unwrap().is_err());
+
+    let queued = tokio::spawn(async move {
+        let result = inventory_turn(&reads, |_| Ok(())).await;
+        (reads, result)
+    });
+    tokio::task::yield_now().await;
+    tokio::time::advance(INVENTORY_WAIT + Duration::from_secs(1)).await;
+    let (reads, result) = queued.await.unwrap();
+    assert!(result.is_err());
+    tokio::time::resume();
+    release.send(()).unwrap();
+    assert!(!finish.await.unwrap());
+    inventory_turn(&reads, |_| Ok(())).await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_inventory_rolls_back_project_identity_before_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = crate::cloud::tests::desktop_profile(&temp);
+    let store = Store::open(&profile).unwrap();
+    let _queue = super::super::open_queue(crate::store::database_path(&profile))
+        .await
+        .unwrap();
+    let owner = PolicyOwner {
+        account_id: "account".into(),
+        issuer: "https://example.test".into(),
+        resource: "https://example.test".into(),
+    };
+    let path = profile.join("project");
+    fs::create_dir(&path).unwrap();
+    let page = super::super::sources::RootPage {
+        roots: vec![RootScope {
+            source_kind: SourceKind::ClaudeJsonl,
+            path: path.to_str().unwrap().into(),
+            source_scope_id: scope_at(&owner, SourceKind::ClaudeJsonl, &path).unwrap(),
+        }],
+        complete: true,
+        partial: false,
+    };
+    let generation = store.repository_policy_snapshot().unwrap().generation;
+    let mut inventory = Inventory::new(HashSet::new(), generation);
+    let active = std::cell::Cell::new(true);
+    let result = inventory.admit_page(&store, &owner, page, &|| {
+        active.replace(false).then_some(())
+    });
+    assert!(result.is_err());
+    assert!(inventory.roots.is_empty());
+    let saved: i64 = store.lock().query_row(
+        "SELECT (SELECT COUNT(*) FROM cloud_project_store) + (SELECT COUNT(*) FROM cloud_project_home)",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(saved, 0);
+}
+
+#[tokio::test]
 async fn slow_lookup_keeps_verified_stores_and_resumes_before_extending_approvals() {
     use antiburn_cloud_sync::policy::{FolderChoice, FolderRoutes, Workspace};
     use std::cell::Cell;
@@ -66,10 +141,12 @@ async fn slow_lookup_keeps_verified_stores_and_resumes_before_extending_approval
                         budget.set(false);
                         deadline = Instant::now();
                     }
-                    inventory.lookup_scope(&store, &owner, root, &|| true, deadline)
+                    inventory.lookup_scope(&store, &owner, root, &|| Some(()), deadline)
                 })
                 .unwrap();
-            inventory.admit_page(&store, &owner, page).unwrap();
+            inventory
+                .admit_page(&store, &owner, page, &|| Some(()))
+                .unwrap();
             if !inventory.coverage.discovering {
                 break;
             }
@@ -193,7 +270,9 @@ async fn upgrade_requires_a_live_approved_sibling_for_each_folder_and_home() {
             partial: false,
         },
     ] {
-        inventory.admit_page(&store, &owner, page).unwrap();
+        inventory
+            .admit_page(&store, &owner, page, &|| Some(()))
+            .unwrap();
     }
     assert_eq!(
         inventory.approved_project_homes(&policy),
@@ -228,6 +307,7 @@ async fn upgrade_requires_a_live_approved_sibling_for_each_folder_and_home() {
             complete: true,
             partial: false,
         },
+        &|| Some(()),
     )
     .unwrap();
     assert!(next.coverage.gaps.contains(&CoverageGap::SourceAccess));

@@ -559,6 +559,11 @@ If a single store identity check takes eight seconds, Desktop reports a
 source access gap and continues with other approved stores. It waits for
 a later check before adding new stores to the folder rules.
 
+Desktop waits up to 24 seconds for setup or any one page, including time
+waiting for the worker. If a system call stalls for longer, Desktop stops
+waiting and reports an access gap. The worker stays busy until the call
+returns. A later check starts a fresh listing.
+
 Claude Code can create a project store after you approve a folder. Desktop
 checks the store identity, saved folder, account and workspace access before
 it adds that store to the existing folder rules. This keeps the approval date.

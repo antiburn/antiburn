@@ -33,6 +33,8 @@ use std::{
 use tauri::{AppHandle, Manager};
 
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(8);
+// Allow a full page, a final store lookup and time to commit the page.
+const INVENTORY_WAIT: Duration = INVENTORY_TIMEOUT.saturating_mul(3);
 pub(super) const PAGE_SOURCES: usize = 8;
 const ACTIVE_TREE_SCANS: usize = 8;
 const SCAN_SLICE: Duration = Duration::from_millis(100);
@@ -55,7 +57,7 @@ pub(super) struct Inventory {
     pub(super) coverage: Coverage,
     pub(super) local_generation: u64,
     pub(super) projects: BTreeSet<String>,
-    store_timed_out: bool,
+    lookup_interrupted: bool,
     project_homes: BTreeMap<String, String>,
     ignored: Arc<HashSet<String>>,
 }
@@ -69,19 +71,19 @@ impl Inventory {
             ignored: Arc::new(ignored),
             local_generation,
             projects: BTreeSet::new(),
-            store_timed_out: false,
+            lookup_interrupted: false,
             project_homes: BTreeMap::new(),
         }
     }
 
     /// Give each store a full lookup budget, even near the end of a page.
     /// A timeout leaves the store out of this pass and blocks new approvals.
-    fn lookup_scope(
+    fn lookup_scope<G>(
         &mut self,
         store: &Store,
         owner: &PolicyOwner,
         root: &SourceSelection,
-        current: &dyn Fn() -> bool,
+        admit: &impl Fn() -> Option<G>,
         deadline: tokio::time::Instant,
     ) -> Result<Option<String>, Error> {
         let path = Path::new(&root.path);
@@ -91,25 +93,27 @@ impl Inventory {
         let scope = if antiburn_local::discovery::source_path_access(path).is_allowed() {
             store_keys(owner, root.source_kind, path).and_then(|keys| {
                 super::store_migration::adopt(store, owner, keys.stable, keys.legacy, &|| {
-                    current() && tokio::time::Instant::now() < deadline
+                    admit().filter(|_| tokio::time::Instant::now() < deadline)
                 })
             })
         } else {
             Err(Error::InvalidSource)
         };
-        if tokio::time::Instant::now() >= deadline {
-            self.store_timed_out = true;
+        if tokio::time::Instant::now() >= deadline || matches!(scope, Err(Error::Busy)) {
+            self.lookup_interrupted = true;
             return Err(Error::Busy);
         }
         scope.map(Some)
     }
 
-    /// Register the verified project locations in a single page transaction.
-    pub(super) fn admit_page(
+    /// Hold account admission across commit only. A cancelled page must roll
+    /// back even when it waited for the store lock or a SQLite write.
+    pub(super) fn admit_page<G>(
         &mut self,
         store: &Store,
         owner: &PolicyOwner,
         page: super::sources::RootPage,
+        admit: &impl Fn() -> Option<G>,
     ) -> anyhow::Result<()> {
         if page.partial {
             self.coverage.gaps.insert(CoverageGap::SourceAccess);
@@ -127,6 +131,7 @@ impl Inventory {
         }
         {
             let mut db = store.lock();
+            anyhow::ensure!(admit().is_some());
             let tx = db.transaction()?;
             for root in &page.roots {
                 if root.source_kind == SourceKind::ClaudeJsonl {
@@ -151,6 +156,7 @@ impl Inventory {
             anyhow::ensure!(
                 crate::store::read_repository_policy_generation(&tx)? == self.local_generation
             );
+            let _admission = admit().ok_or_else(|| anyhow::anyhow!("Inventory interrupted"))?;
             tx.commit()?;
         }
         for root in page.roots {
@@ -162,7 +168,7 @@ impl Inventory {
 
     /// An interrupted identity check cannot supply a new set of grants.
     pub(super) fn can_save_scopes(&self) -> bool {
-        !self.store_timed_out && !self.coverage.discovering
+        !self.lookup_interrupted && !self.coverage.discovering
     }
 
     /// Old approvals contain opaque IDs. Until every ID is accounted for, a
@@ -274,6 +280,26 @@ pub(super) async fn resume_staged_pages(
     complete
 }
 
+/// Bound both permit acquisition and the blocking call. The blocking task
+/// keeps its permit after timeout. Dropping the waiter cancels late writes.
+async fn inventory_turn<T: Send + 'static>(
+    reads: &BlockingWork,
+    operation: impl FnOnce(&dyn Fn() -> bool) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let deadline = tokio::time::Instant::now() + INVENTORY_WAIT;
+    let (cancel, _waiter) = tokio::sync::oneshot::channel::<()>();
+    let turn = reads.run(move || {
+        let active = || !cancel.is_closed() && tokio::time::Instant::now() < deadline;
+        if !active() {
+            return Err("Cloud discovery was interrupted.".into());
+        }
+        operation(&active)
+    });
+    tokio::time::timeout_at(deadline, turn)
+        .await
+        .map_err(|_| "Could not finish listing the session stores.".to_owned())?
+}
+
 /// Retain the directory handles between bounded turns. A slow listing must
 /// not spend the whole timeout on the same prefix on every attempt.
 pub(super) async fn inventory(
@@ -283,52 +309,61 @@ pub(super) async fn inventory(
 ) -> Result<Inventory, String> {
     let generation = account.generation;
     let handle = app.clone();
-    let (mut discovery, mut inventory) = reads
-        .run(move || {
-            let app = handle;
-            let store = app.state::<Store>();
-            let policy = store
-                .repository_policy_snapshot()
-                .map_err(|_| "Could not read saved source access.")?;
-            let home =
-                antiburn_local::paths::home_dir().ok_or("Could not find the home directory.")?;
-            let inventory = Inventory::new(policy.ignored_paths, policy.generation);
-            Ok((RootDiscovery::new(&home), inventory))
-        })
-        .await?;
+    let (mut discovery, mut inventory) = inventory_turn(reads, move |active| {
+        let app = handle;
+        let store = app.state::<Store>();
+        let policy = store
+            .repository_policy_snapshot()
+            .map_err(|_| "Could not read saved source access.")?;
+        if !active() || !current_account(&app, generation) {
+            return Err("Cloud discovery was interrupted.".into());
+        }
+        let home = antiburn_local::paths::home_dir().ok_or("Could not find the home directory.")?;
+        let inventory = Inventory::new(policy.ignored_paths, policy.generation);
+        Ok((RootDiscovery::new(&home), inventory))
+    })
+    .await?;
     let mut started = tokio::time::Instant::now();
     loop {
         pace_discovery(&mut started).await;
         let app = app.clone();
         let owner = account.owner.clone();
-        (discovery, inventory) = reads
-            .run(move || {
-                let store = app.state::<Store>();
-                let current = || current_account(&app, generation);
-                let deadline = tokio::time::Instant::now() + INVENTORY_TIMEOUT;
-                let mut scope_for = |root: &SourceSelection| {
-                    inventory.lookup_scope(
-                        &store,
-                        &owner,
-                        root,
-                        &current,
-                        tokio::time::Instant::now() + INVENTORY_TIMEOUT,
-                    )
-                };
-                let page = discovery
-                    .next_page(
-                        &BTreeSet::new(),
-                        &current,
-                        &|| tokio::time::Instant::now() < deadline,
-                        &mut scope_for,
-                    )
-                    .map_err(|_| "Could not list the session stores.")?;
-                inventory
-                    .admit_page(&store, &owner, page)
-                    .map_err(|_| "Could not verify store access.")?;
-                Ok((discovery, inventory))
-            })
-            .await?;
+        (discovery, inventory) = inventory_turn(reads, move |active| {
+            let store = app.state::<Store>();
+            let controller = app.state::<Controller>();
+            let current =
+                || active() && controller.account_generation.load(Ordering::Acquire) == generation;
+            let admit = || {
+                let guard = controller.account_admission.try_lock().ok()?;
+                current().then_some(guard)
+            };
+            let deadline = tokio::time::Instant::now() + INVENTORY_TIMEOUT;
+            let mut scope_for = |root: &SourceSelection| {
+                inventory.lookup_scope(
+                    &store,
+                    &owner,
+                    root,
+                    &admit,
+                    tokio::time::Instant::now() + INVENTORY_TIMEOUT,
+                )
+            };
+            let page = discovery
+                .next_page(
+                    &BTreeSet::new(),
+                    &current,
+                    &|| tokio::time::Instant::now() < deadline,
+                    &mut scope_for,
+                )
+                .map_err(|_| "Could not list the session stores.")?;
+            inventory
+                .admit_page(&store, &owner, page, &admit)
+                .map_err(|_| "Could not verify store access.")?;
+            if !current() {
+                return Err("Cloud discovery was interrupted.".into());
+            }
+            Ok((discovery, inventory))
+        })
+        .await?;
         if !inventory.coverage.discovering {
             return Ok(inventory);
         }

@@ -552,7 +552,9 @@ async fn approve_large_inventory(
         }
         assert!(page.roots.len() <= sources::ROOT_PAGE_SIZE);
         ordered.extend(page.roots.iter().cloned());
-        inventory.admit_page(store, owner, page).unwrap();
+        inventory
+            .admit_page(store, owner, page, &|| Some(()))
+            .unwrap();
     }
     assert_eq!(inventory.roots.len(), 513);
     assert!(inventory.coverage.gaps.remove(&CoverageGap::SourceAccess));
@@ -602,6 +604,7 @@ async fn approve_large_inventory(
                 complete: true,
                 partial: false,
             },
+            &|| Some(()),
         )
         .unwrap();
     assert!(inventory.coverage.gaps.is_empty());
