@@ -2305,6 +2305,19 @@ fn claude_launch_section_binds_only_the_child_companion() {
         proof
     };
     let layout = capture("layout", None);
+    assert_eq!(
+        layout.relationship(),
+        &Relationship::Child {
+            parent_source_id: "main".into(),
+            proof: "claude-subagents-layout-v1".into(),
+        }
+    );
+    fs::write(&companion, r#"{"isFork":false}"#).unwrap();
+    assert_eq!(capture("legacy", None), layout);
+    fs::write(&companion, r#"{"parentAgentId":"worker"}"#).unwrap();
+    let unverified = capture("parent-only", None);
+    assert_eq!(unverified.relationship(), &Relationship::Unknown);
+    assert_eq!(unverified.digest(), None);
     fs::write(&companion, claim).unwrap();
     let missing = capture("missing", None);
     assert_eq!(missing.relationship(), &Relationship::Unknown);

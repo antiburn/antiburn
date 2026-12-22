@@ -92,7 +92,7 @@ fn launch_section(bytes: &[u8], call: &str, state: &str) -> MetadataSection {
 }
 
 /// A fork companion identifies copied history independently of a tool launch.
-/// Only the original layout can supply a direct child without a tool ID.
+/// Without a tool ID, trust the layout only if the companion names no parent agent.
 pub(super) fn child_relationship(
     candidate: &Candidate,
     source: &ClaudeSource,
@@ -131,7 +131,11 @@ pub(super) fn child_relationship(
         });
     }
     let Some(call) = meta.tool_use_id else {
-        return Ok(source.relationship.clone());
+        return Ok(if meta.parent_agent_id.is_some() {
+            Relationship::Unknown
+        } else {
+            source.relationship.clone()
+        });
     };
     if !safe_id(&call) {
         return Ok(Relationship::Unknown);
