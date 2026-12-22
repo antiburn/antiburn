@@ -225,13 +225,14 @@ fn debug_loopback_http(url: &Url) -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
     Offline,
-    /// HTTP dispatch occurred. Only a replay-safe operation can use this delay.
+    /// HTTP dispatch occurred. A replay-safe operation can use this delay. A
+    /// refresh also uses it; see [`Failure::permits_refresh_retry`].
     Temporary {
         status: u16,
         retry_after: Option<i64>,
     },
     /// Token exchange failed during connection setup before sending HTTP proof.
-    /// Timeouts and failures after dispatch cannot use this retry-safe outcome.
+    /// Timeouts and failures after dispatch cannot claim that the proof is unused.
     OfflineBeforeSend,
     Rejected,
     InvalidResponse,
@@ -239,6 +240,20 @@ pub enum Failure {
     Cancelled,
     Unavailable,
     ReauthRequired,
+}
+
+impl Failure {
+    /// Report whether a refresh can send the same proof again after a delay.
+    ///
+    /// These failures do not show whether the service consumed the proof. The
+    /// service rejects a spent proof, so another exchange cannot restore a closed
+    /// grant. An authorization code exchange must not use this rule.
+    pub(super) fn permits_refresh_retry(self) -> bool {
+        matches!(
+            self,
+            Self::Offline | Self::OfflineBeforeSend | Self::Temporary { .. } | Self::Unavailable
+        )
+    }
 }
 
 /// Internal account binding plus display metadata; the display name never binds a grant.
@@ -898,7 +913,8 @@ pub trait Transport: Send + Sync {
     /// Return decoded tokens with a bounded refresh proof, even when other fields
     /// are invalid. The engine validates authority and saves rejected proof for
     /// logout. Return `OfflineBeforeSend` only when no HTTP proof was sent.
-    /// An uncertain exchange must not retry the predecessor.
+    /// Send one request per call. The engine schedules another refresh after an
+    /// uncertain result and never repeats an authorization code.
     fn exchange(&self, config: &Config, request: &TokenRequest<'_>) -> Result<Tokens, Failure>;
     /// Report safe transport detail when available without changing retry decisions.
     fn exchange_diagnosed(
@@ -1054,7 +1070,7 @@ fn exchange_cause(timeout: bool, connect: bool) -> ExchangeCause {
     }
 }
 
-/// Permit a later exchange only when connection setup failed before HTTP dispatch.
+/// Report an unused proof only when connection setup failed before HTTP dispatch.
 /// Keep timeouts uncertain even when the connector reports them.
 /// The transport must keep retries and redirects disabled.
 fn exchange_failure(error: reqwest::Error) -> Failure {

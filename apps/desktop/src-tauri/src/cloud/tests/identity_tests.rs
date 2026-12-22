@@ -122,6 +122,19 @@ fn cloud_identity_restores_offline_without_live_access_and_retires_on_rejection(
         .store(true, Ordering::Release);
     assert_eq!(
         fixture.engine.refresh(1_500, || true),
+        Err(Failure::Offline)
+    );
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Event::Resolved(Some(session().user.id), false)
+    );
+    fixture
+        .transport
+        .fail_exchange
+        .store(false, Ordering::Release);
+    *fixture.transport.exchange_failure.lock().unwrap() = Some(Failure::Rejected);
+    assert_eq!(
+        fixture.engine.refresh(2_000, || true),
         Err(Failure::ReauthRequired)
     );
     assert_eq!(events.try_recv().unwrap(), Event::Resolved(None, false));
