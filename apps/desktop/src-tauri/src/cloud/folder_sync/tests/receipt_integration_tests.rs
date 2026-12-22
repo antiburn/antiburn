@@ -25,6 +25,8 @@ mod family_replay;
 mod fixtures;
 #[path = "../../../../../../../crates/antiburn-cloud-sync/tests/support/loopback.rs"]
 mod loopback;
+#[path = "upload_throughput_integration_tests.rs"]
+mod upload_throughput;
 
 const PACKAGE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),

@@ -358,8 +358,10 @@ pub struct Outstanding {
     pub measured_bytes: u64,
 }
 
-/// Owed deliveries backed by a finalization reply or scheduled retry.
+/// Owed deliveries with a finalization reply, scheduled retry, or explicit hold.
 pub struct UploadProgress {
+    /// Held requests cannot advance through automatic confirmation or retry.
+    pub has_held_upload: bool,
     pub awaiting_confirmation: u64,
     /// At least one owed finalization can be checked without a service delay.
     pub confirming: bool,
@@ -1023,30 +1025,27 @@ impl Queue {
                  CROSS JOIN sync_deliveries AS job USING (capture_id)
                  WHERE job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
                    AND job.state IN ('selected', 'frozen')
+                   AND NOT EXISTS (SELECT 1 FROM sync_request_holds WHERE capture_id = job.capture_id)
              ), (
                  SELECT count(*) FROM (
                      SELECT capture_id FROM sync_deliveries
                      WHERE issuer = ?1 AND resource = ?2 AND account_id = ?3
                        AND state IN ('selected', 'frozen') AND failures > 0 AND ready_at_ms > ?4
                      UNION
-                     SELECT job.capture_id FROM sync_request_holds
-                     CROSS JOIN sync_deliveries AS job USING (capture_id)
-                     WHERE job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
-                       AND job.state = 'frozen'
-                     UNION
                      SELECT job.capture_id FROM sync_delivery_retries AS retry
                      CROSS JOIN sync_deliveries AS job USING (capture_id)
                      WHERE retry.ready_at_ms > ?4
                        AND job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
                        AND job.state IN ('selected', 'frozen')
-                 )
+                 ) AS retries
+                 WHERE NOT EXISTS (SELECT 1 FROM sync_request_holds WHERE capture_id = retries.capture_id)
                ), EXISTS (
                    SELECT 1 FROM sync_deliveries AS job
                   WHERE job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
                     AND job.state IN ('selected', 'frozen')
+                    AND NOT EXISTS (SELECT 1 FROM sync_request_holds WHERE capture_id = job.capture_id)
                     AND (
-                        EXISTS (SELECT 1 FROM sync_request_holds WHERE capture_id = job.capture_id)
-                        OR EXISTS (SELECT 1 FROM sync_delivery_retries
+                        EXISTS (SELECT 1 FROM sync_delivery_retries
                                    WHERE capture_id = job.capture_id AND ready_at_ms >= ?5)
                         OR EXISTS (SELECT 1 FROM sync_destination_retries AS retry
                                    WHERE (retry.issuer, retry.resource, retry.account_id, retry.destination_id) =
@@ -1066,6 +1065,11 @@ impl Queue {
                                      WHERE (retry.issuer, retry.resource, retry.account_id, retry.destination_id) =
                                            (job.issuer, job.resource, job.account_id, job.destination_id)
                                        AND retry.ready_at_ms > ?4)
+               ), EXISTS (
+                   SELECT 1 FROM sync_request_holds AS held
+                   CROSS JOIN sync_deliveries AS job USING (capture_id)
+                   WHERE job.issuer = ?1 AND job.resource = ?2 AND job.account_id = ?3
+                     AND job.state = 'frozen' AND job.spool_released = 0 AND job.export_started = 1
                )",
             params![
                 service.issuer,
@@ -1080,6 +1084,7 @@ impl Queue {
                     retrying: row.get(1)?,
                     waiting_for_cloud: row.get(2)?,
                     confirming: row.get(3)?,
+                    has_held_upload: row.get(4)?,
                 })
             },
         )?)

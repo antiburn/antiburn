@@ -831,6 +831,13 @@ bytes, and server-confirmed upload bytes. Before negotiation,
 `negotiated: false` means the transfer/reuse split is unknown. These counters do
 not establish integrity acceptance. Plan and confirmed status survive restart.
 
+The worker can send two parts during one claim. It saves the first receipt
+before sending the second part. Only a receipt for the same unexpired attempt
+can replace the next status check. The worker rechecks access, approval,
+priority, and shutdown before it continues. After a restart or an uncertain
+response, it checks service status again. A pending finalization releases
+the transfer slot and delays the first repeat poll by 250 ms.
+
 Completion intent is durable before submission. A lost completion response may
 repeat only the same idempotent request. Once submission succeeds, later library
 steps poll its status rather than resubmitting it. After validated status still

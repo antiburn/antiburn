@@ -29,6 +29,7 @@ use tokio::{
 };
 
 const TRANSFER_SLOTS: usize = 2;
+const FIRST_PENDING_RECHECK: Duration = Duration::from_millis(250);
 const QUEUE_RECHECK: Duration = Duration::from_secs(60);
 
 /// Register a provider for each supported source format. An optional
@@ -335,14 +336,14 @@ impl<T: TransportFactory> Runtime<T> {
                 }
                 if let Some(work) = schedule.export {
                     export_id.clone_from(&work.delivery.identity.capture_id);
-                    self.spawn_lane(&mut exports, work)?;
+                    self.spawn_lane(&mut exports, work, stop.clone())?;
                 }
                 for work in schedule.transfers {
                     if stopped(&stop) {
                         break;
                     }
                     transfer_ids.push(work.delivery.identity.capture_id.clone());
-                    self.spawn_lane(&mut transfers, work)?;
+                    self.spawn_lane(&mut transfers, work, stop.clone())?;
                 }
                 // Keep activity across immediately ready turns of the same delivery.
                 previous_activity.take();
@@ -448,7 +449,12 @@ impl<T: TransportFactory> Runtime<T> {
 
     /// Keep filesystem checks and protocol checkpoints off the Tokio pool
     /// used by its streamed file bodies. The caller already owns a lane slot.
-    fn spawn_lane(&self, lane: &mut LaneJobs, mut work: Work) -> Result<(), RuntimeError> {
+    fn spawn_lane(
+        &self,
+        lane: &mut LaneJobs,
+        mut work: Work,
+        stop: watch::Receiver<bool>,
+    ) -> Result<(), RuntimeError> {
         let worker = self.worker.clone();
         let activity = work.activity.take();
         let handle = tokio::runtime::Handle::current();
@@ -457,7 +463,7 @@ impl<T: TransportFactory> Runtime<T> {
             .name("cloud-sync".into())
             .spawn(move || {
                 let _enter = handle.enter();
-                let result = worker.step(work);
+                let result = worker.step(work, &stop);
                 // Release the lane's owner reference before shutdown can finish.
                 drop(worker);
                 let _ = send.send(result);
@@ -509,6 +515,12 @@ impl<T: TransportFactory> Runtime<T> {
             } => {
                 let delay = if backoff {
                     retry_delay(failures)
+                } else if entry.state == CaptureState::AwaitingIntegrity
+                    && entry.completion_submitted
+                {
+                    // The first status check still reports pending integrity.
+                    // Give the slot to other work before the next probe.
+                    FIRST_PENDING_RECHECK
                 } else {
                     Duration::ZERO
                 };
@@ -544,8 +556,9 @@ impl<T: TransportFactory> Runtime<T> {
 }
 
 impl<T: TransportFactory> Worker<T> {
-    fn step(&self, work: Work) -> Result<LaneResult, RuntimeError> {
+    fn step(&self, work: Work, stop: &watch::Receiver<bool>) -> Result<LaneResult, RuntimeError> {
         self.owner.check()?;
+        let failures = Cell::new(work.failures);
         let mut wait = None;
         let result = match work.state {
             DeliveryState::Selected => self.capture(
@@ -554,7 +567,7 @@ impl<T: TransportFactory> Worker<T> {
                 work.evidence.is_some(),
                 &mut wait,
             ),
-            DeliveryState::Frozen => self.transfer(&work.delivery, &mut wait),
+            DeliveryState::Frozen => self.transfer(&work.delivery, &mut wait, stop, &failures),
             DeliveryState::Revoked | DeliveryState::RecoveryRequired => {
                 self.reconcile(&work, &mut wait)
             }
@@ -590,7 +603,7 @@ impl<T: TransportFactory> Worker<T> {
         Ok((
             work.delivery.identity.capture_id,
             outcome,
-            work.failures,
+            failures.get(),
             wait,
         ))
     }
@@ -836,6 +849,8 @@ impl<T: TransportFactory> Worker<T> {
         &self,
         delivery: &Delivery,
         wait: &mut Option<RetryWait>,
+        stop: &watch::Receiver<bool>,
+        failures: &Cell<u32>,
     ) -> Result<Outcome, CaptureError> {
         let mut claim = self.owner.spool.claim_saved(delivery.identity.clone())?;
         let saved = claim.entry()?.ok_or(CaptureError::InterruptedCapture)?;
@@ -848,17 +863,17 @@ impl<T: TransportFactory> Worker<T> {
             .queue
             .dispatch_guard(self.owner.database.clone(), false);
         guard.check(delivery)?;
-        let admission = (|| {
+        let admission = |claim: &SpoolClaim| {
             self.transport.check_source(delivery)?;
             if delivery.locator.format == CaptureSourceKind::CodexJsonl {
                 self.providers
                     .get(&delivery.locator.format)
                     .ok_or(CaptureError::UnsupportedSource)?
-                    .check_frozen(&delivery.locator, &claim)?;
+                    .check_frozen(&delivery.locator, claim)?;
             }
             Ok(())
-        })();
-        match admission {
+        };
+        match admission(&claim) {
             Ok(()) => {}
             Err(
                 error @ (CaptureError::SourceExcluded
@@ -886,7 +901,28 @@ impl<T: TransportFactory> Worker<T> {
             claim.check_owner()?;
             guard.mark_manifest_dispatch(delivery)?;
         }
-        let mut result = claim.resume_step_without_finalization_replay(&mut transport);
+        let mut result = claim.resume_transfer_turn(&mut transport, |claim, entry| {
+            // Preserve the first receipt in Settings even if the next PUT stalls.
+            // Any failed check ends this turn. The next claim starts with status.
+            if stopped(stop) || !guard.still_first(delivery)? {
+                return Ok(false);
+            }
+            tokio::runtime::Handle::current()
+                .block_on(self.queue.save_entry(
+                    entry.clone(),
+                    Duration::ZERO,
+                    None,
+                    false,
+                    self.owner.clone(),
+                    None,
+                ))
+                .map_err(|_| TransportError::Offline)?;
+            // The committed checkpoint resets the queue's retry count.
+            // A failure on the next part starts a new backoff sequence.
+            failures.set(0);
+            admission(claim)?;
+            Ok(!stopped(stop))
+        });
         let replay = match &result {
             Err(CaptureError::Transport(TransportError::Conflict))
                 if saved.state == CaptureState::AwaitingIntegrity =>
@@ -911,7 +947,11 @@ impl<T: TransportFactory> Worker<T> {
         *wait = self.transport.retry_wait(&transport);
         let step = match result {
             Ok(step) => step,
-            Err(error @ (CaptureError::InterruptedCapture | CaptureError::CorruptSpool)) => {
+            Err(
+                error @ (CaptureError::InterruptedCapture
+                | CaptureError::CorruptSpool
+                | CaptureError::SourceExcluded),
+            ) => {
                 return Err(error);
             }
             Err(_) => {

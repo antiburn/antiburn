@@ -734,13 +734,10 @@ impl HttpTransport {
         });
         let response = match self.request(Route::PartGrant, &grant, check_spool) {
             Err(error) if error.is_conflict() => {
-                let previous_attempt = self.known_attempt.clone();
                 self.renew(&Binding::new(reservation, Some(plan)), check_spool)?;
-                if self.known_attempt != previous_attempt {
-                    // The spool saves the renewal and checks status before another part.
-                    return Err(TransportError::Offline.into());
-                }
-                self.request(Route::PartGrant, &grant, check_spool)?
+                // Even a renewal with the same ID can follow a change in
+                // provisional parts. Reconcile status before another grant.
+                return Err(TransportError::Offline.into());
             }
             result => result?,
         };

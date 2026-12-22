@@ -531,7 +531,7 @@ pub(super) fn saved_revision(tx: &Transaction<'_>, owner: &PolicyOwner) -> anyho
 /// Add a known workspace access gap without treating an unchecked list as a
 /// denial. Use the same queue snapshot for approvals, counts, and coverage.
 /// `approved` holds the workspaces that have at least one approval.
-fn progress_with_access(
+pub(super) fn progress_with_access(
     tx: &Transaction<'_>,
     owner: &PolicyOwner,
     approved: &BTreeSet<Workspace>,
@@ -552,6 +552,7 @@ pub(crate) struct UploadStatus {
     saved_revision: i64,
     has_approvals: bool,
     has_held_recovery: bool,
+    has_held_upload: bool,
     paused: bool,
     worker_ready: bool,
     device_access: bool,
@@ -568,6 +569,7 @@ pub(crate) struct UploadStatus {
     check: Option<Check>,
     sessions_left: usize,
     awaiting_confirmation: u64,
+    retrying: bool,
     measured_bytes_left: Option<u64>,
     bytes_complete: bool,
     onboarding_complete: bool,
@@ -690,6 +692,7 @@ pub(crate) async fn cloud_folder_sync_status(
                     saved_revision: revision,
                     has_approvals: !approved.is_empty(),
                     has_held_recovery: Queue::has_held_recovery_in(tx, owner)?,
+                    has_held_upload: transfers.has_held_upload,
                     paused,
                     worker_ready,
                     device_access: account.availability != Availability::DeviceAccess,
@@ -706,6 +709,7 @@ pub(crate) async fn cloud_folder_sync_status(
                     check,
                     sessions_left: progress.sessions_left,
                     awaiting_confirmation: transfers.awaiting_confirmation,
+                    retrying: transfers.retrying > 0,
                     measured_bytes_left,
                     bytes_complete,
                     onboarding_complete: account.grant.draft_screen(tx)? == super::Screen::Complete,

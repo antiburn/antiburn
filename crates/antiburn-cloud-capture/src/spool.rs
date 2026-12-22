@@ -732,7 +732,7 @@ impl Spool {
         identity: &CaptureIdentity,
         transport: &mut impl Transport,
     ) -> Result<ResumeStep> {
-        self.advance_capture(identity, transport, true)
+        self.advance_capture(identity, transport, true, None)
     }
 
     /// Advance a capture whose host owns the finalization replay budget.
@@ -748,14 +748,15 @@ impl Spool {
         identity: &CaptureIdentity,
         transport: &mut impl Transport,
     ) -> Result<ResumeStep> {
-        self.advance_capture(identity, transport, false)
+        self.advance_capture(identity, transport, false, None)
     }
 
     fn advance_capture(
-        &mut self,
+        &self,
         identity: &CaptureIdentity,
         transport: &mut impl Transport,
         replay_finalization: bool,
+        mut continue_transfer: Option<&dyn Fn(&QueueEntry) -> Result<bool>>,
     ) -> Result<ResumeStep> {
         identity.validate()?;
         let name = &identity.capture_id;
@@ -795,7 +796,7 @@ impl Spool {
             }
         };
         let attempt = entry.upload_attempt.clone();
-        let confirmed = self.reconcile_status(
+        let mut confirmed = self.reconcile_status(
             &directory,
             &mut entry,
             transport,
@@ -817,15 +818,34 @@ impl Spool {
             )?;
             return step_result(entry, None);
         }
-        let missing = plan.chunks.iter().find(|chunk| {
-            chunk.disposition == ChunkDisposition::Upload && !confirmed.contains(&chunk.key)
-        });
         let mut uploaded = None;
-        if let Some(planned) = missing
-            && !entry.attempt_retired
-        {
+        while !entry.attempt_retired {
+            let Some(planned) = plan.chunks.iter().find(|chunk| {
+                chunk.disposition == ChunkDisposition::Upload && !confirmed.contains(&chunk.key)
+            }) else {
+                break;
+            };
+            if uploaded.is_some() {
+                // Only the immediately preceding confirmation can replace a
+                // preflight. Never carry this permission across a return.
+                let Some(check) = continue_transfer.take() else {
+                    return step_result(entry, uploaded);
+                };
+                if attempt.is_none() || !check(&entry)? {
+                    return step_result(entry, uploaded);
+                }
+                self.check_lock()?;
+                if Self::retire_if_due(&mut entry, SystemTime::now()) {
+                    self.save(&directory, &entry)?;
+                    return step_result(entry, None);
+                }
+            }
             let chunk = manifest.chunk(&planned.key).ok_or(Error::CorruptSpool)?;
             let body = self.checked_part(&directory, &planned.key, chunk)?;
+            if Self::retire_if_due(&mut entry, SystemTime::now()) {
+                self.save(&directory, &entry)?;
+                return step_result(entry, None);
+            }
             self.transfer_call(&directory, &mut entry, transport, |transport| {
                 transport.upload_saved_part(
                     &reservation,
@@ -836,7 +856,7 @@ impl Spool {
                     &|| self.check_lock(),
                 )
             })?;
-            let confirmed = self.reconcile_status(
+            confirmed = self.reconcile_status(
                 &directory,
                 &mut entry,
                 transport,
@@ -856,9 +876,6 @@ impl Spool {
             if replay_finalization
                 || entry.state != CaptureState::Queued
                 || entry.upload_attempt != attempt
-                || plan.chunks.iter().any(|chunk| {
-                    chunk.disposition == ChunkDisposition::Upload && !confirmed.contains(&chunk.key)
-                })
             {
                 return step_result(entry, uploaded);
             }

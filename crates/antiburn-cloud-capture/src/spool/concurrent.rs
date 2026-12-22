@@ -368,6 +368,23 @@ impl SpoolClaim {
             .resume_step_without_finalization_replay(&self.identity, transport)
     }
 
+    /// Run up to two steps under this claim, without finalization replay.
+    /// Return the last step. Before the second part, the host must checkpoint
+    /// the first confirmation and recheck priority and source authority.
+    /// Return false to yield. The transport must authorize each request.
+    pub fn resume_transfer_turn(
+        &mut self,
+        transport: &mut impl Transport,
+        continue_transfer: impl Fn(&Self, &QueueEntry) -> Result<bool>,
+    ) -> Result<ResumeStep> {
+        self.spool.advance_capture(
+            &self.identity,
+            transport,
+            false,
+            Some(&|entry| continue_transfer(self, entry)),
+        )
+    }
+
     /// Recheck a saved finalization under the same reservation and plan.
     pub fn replay_finalization(
         &mut self,

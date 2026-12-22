@@ -114,6 +114,24 @@ impl DispatchGuard {
         self.check_in(&tx, delivery)
     }
 
+    /// Yield if the scheduler would now select another transfer. Include
+    /// active rows so a competing claim can only cause an extra yield.
+    pub(crate) fn still_first(
+        &self,
+        delivery: &Delivery,
+    ) -> std::result::Result<bool, TransportError> {
+        self.check_owner()?;
+        let mut connection = open(&self.queue).map_err(|_| TransportError::Offline)?;
+        let tx = connection
+            .transaction()
+            .map_err(|_| TransportError::Offline)?;
+        self.check_in(&tx, delivery)?;
+        let (first, _) = super::Lane::Transfer
+            .next_id(&tx, super::now_ms(), &Default::default(), None)
+            .map_err(|_| TransportError::Offline)?;
+        Ok(first.as_ref() == Some(&delivery.identity.capture_id))
+    }
+
     /// Admit a request under the same SQLite writer lock as policy and pause saves.
     /// Call `start` for the first poll only. Never wait for the network in
     /// `start`.

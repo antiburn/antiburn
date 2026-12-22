@@ -11,6 +11,7 @@ const initial: CloudFolderSyncStatus = {
   savedRevision: 1,
   hasApprovals: true,
   hasHeldRecovery: false,
+  hasHeldUpload: false,
   paused: false,
   workerReady: true,
   deviceAccess: true,
@@ -21,6 +22,8 @@ const initial: CloudFolderSyncStatus = {
   discovering: false,
   preparing: false,
   waitingForCloud: false,
+  awaitingConfirmation: 0,
+  retrying: false,
   sessionsUploaded: 0,
   uploading: 0,
   lastCheckedAt: null,
@@ -217,10 +220,26 @@ it("keeps the measured byte subtotal when discovery and transfer activity change
       false,
       350,
     ).text,
-  ).toBe("42 sessions uploaded · at least 4 left · at least 350 B remaining")
+  ).toBe(
+    "42 sessions uploaded · at least 4 left · preparing uploads · at least 350 B remaining",
+  )
   expect(
     cloudUploadMessage({ ...active, uploading: 0, waitingForCloud: true }, false, null).text,
   ).toBe("42 sessions uploaded · at least 4 left · waiting for Antiburn")
+})
+
+it("shows the current stage without counting workspace deliveries as sessions", () => {
+  const status = { ...initial, sessionsLeft: 1, awaitingConfirmation: 2, retrying: true }
+  expect(cloudUploadMessage(status, false, null)).toEqual({
+    text: "At least 1 session left · awaiting confirmation",
+    announcement: "Awaiting confirmation",
+  })
+  expect(cloudUploadMessage({ ...status, awaitingConfirmation: 0 }, false, null).text).toBe(
+    "At least 1 session left · waiting to retry",
+  )
+  expect(cloudUploadMessage({ ...status, paused: true }, false, null).text).toBe(
+    "Sync paused · at least 1 session left",
+  )
 })
 
 it("keeps the uploaded and remaining counts through confirmation and completion", () => {

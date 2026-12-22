@@ -602,7 +602,7 @@ mod device_grant;
 
 #[cfg(all(test, debug_assertions))]
 #[path = "tests/execution_http_integration_tests.rs"]
-mod execution_http_tests;
+pub(super) mod execution_http_tests;
 
 /// A local read error pauses capture without retiring the previous account.
 pub(super) enum IdentityChange<'a> {

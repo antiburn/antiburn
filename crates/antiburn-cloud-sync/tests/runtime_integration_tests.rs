@@ -1605,6 +1605,7 @@ async fn part_grant_conflict_and_pending_finalization_recover_under_the_same_id(
     {
         let mut state = server.state.lock().unwrap();
         state.refuse_first_part_grant = true;
+        state.attempt = Some(upload_recovery::ATTEMPT);
         state.pending_first_finalization = true;
     }
     let queue = Queue::open(tree.db_path()).await.unwrap();
@@ -1620,6 +1621,7 @@ async fn part_grant_conflict_and_pending_finalization_recover_under_the_same_id(
     assert_eq!(state.reserves.len(), 1);
     assert_eq!(state.renewals, 1);
     assert_eq!(state.finalizations, ["retry-transfer", "retry-transfer"]);
+    assert_eq!(state.probes_before_grant, [1, 2, 3]);
     assert_eq!(state.put_order, ["retry-transfer", "retry-transfer"]);
 }
 
@@ -1865,6 +1867,7 @@ async fn an_expired_part_lease_loses_byte_credit_but_keeps_finalization_evidence
 async fn newest_ready_across_workspaces_and_two_distinct_puts() {
     let tree = Tree::new();
     let server = Loopback::start().await;
+    server.state.lock().unwrap().attempt = Some(upload_recovery::ATTEMPT);
     let queue = Queue::open(tree.db_path()).await.unwrap();
     let newest = server.stall_first_put("newest");
     let second = server.stall_first_put("second");

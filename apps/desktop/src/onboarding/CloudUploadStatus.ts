@@ -338,15 +338,20 @@ export function cloudUploadMessage(
     )
   if (!status.workerReady)
     return message("Session sync is unavailable", "Session sync is unavailable", uploaded, left)
-  if (status.hasHeldRecovery && !status.syncing && !requested) {
-    const retry = "Select Sync now to retry cancellation"
+  if ((status.hasHeldRecovery || status.hasHeldUpload) && !active) {
+    const retry = status.hasHeldUpload
+      ? "Select Sync now to retry failed requests"
+      : "Select Sync now to retry cancellation"
     return message(retry, retry, uploaded, left)
   }
 
   let activity
   if (uploading > 0) activity = `${numbers.format(uploading)} uploading`
+  else if (status.preparing) activity = "preparing uploads"
+  else if (status.awaitingConfirmation > 0) activity = "awaiting confirmation"
   else if (status.waitingForCloud) activity = "waiting for Antiburn"
   else if (requested || check?.phase === "requested") activity = "starting sync…"
+  else if (status.retrying && sessionsLeft > 0) activity = "waiting to retry"
 
   const notice =
     coverageNotice(status.coverageGaps) ??

@@ -74,6 +74,19 @@ fn serve_with_headers(
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
+    let request = read_request(&mut stream);
+    if let Some((status, body)) = reply {
+        write!(
+                stream,
+                "HTTP/1.1 {status} Synthetic\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+    }
+    request
+}
+
+fn read_request(stream: &mut std::net::TcpStream) -> Request {
     let mut bytes = Vec::new();
     while !bytes.ends_with(b"\r\n\r\n") {
         assert!(bytes.len() < 16_384);
@@ -98,19 +111,49 @@ fn serve_with_headers(
     assert!(length < 16_384);
     let mut request_body = vec![0; length];
     stream.read_exact(&mut request_body).unwrap();
-    if let Some((status, body)) = reply {
-        write!(
-                stream,
-                "HTTP/1.1 {status} Synthetic\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-    }
     Request {
         line,
         headers,
         body: request_body,
     }
+}
+
+#[test]
+fn workspace_checks_share_one_connection_and_replace_the_bearer() {
+    let (config, listener) = server_listener();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        drop(listener);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        for (token, status) in [("first", 200), ("second", 200), ("second", 401)] {
+            let request = read_request(&mut stream);
+            request.native_only();
+            assert_eq!(request.line, "GET /v1/captures/destinations HTTP/1.1");
+            assert!(request.header("authorization") == Some(format!("Bearer {token}").as_str()));
+            let body = r#"{"workspaces":[]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 {status} Synthetic\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    HttpTransport.workspaces(&config, "first").unwrap();
+    HttpTransport.workspaces(&config.clone(), "second").unwrap();
+    let mut invalid = config.clone();
+    invalid.workspaces.set_username("invalid").unwrap();
+    assert!(matches!(
+        HttpTransport.workspaces(&invalid, "second"),
+        Err(Failure::Unavailable)
+    ));
+    assert!(matches!(
+        HttpTransport.workspaces(&config, "second"),
+        Err(Failure::ReauthRequired)
+    ));
+    worker.join().unwrap();
 }
 
 #[test]

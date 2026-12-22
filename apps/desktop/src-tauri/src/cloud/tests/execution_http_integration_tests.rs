@@ -8,6 +8,23 @@ const ACCOUNT: &str = "synthetic-user";
 const PERSONAL: &str = "00000000-0000-0000-0000-000000000001";
 
 fn connected(directory: &Path, origin: &str) -> Engine {
+    connected_with_token(directory, origin, "synthetic-api-access")
+}
+
+/// Use the capture fixture's bearer with a separate loopback workspace listener.
+pub(in crate::cloud) fn upload_engine(
+    directory: &Path,
+    origin: &str,
+    listener: std::net::SocketAddr,
+) -> Engine {
+    assert!(listener.ip().is_loopback());
+    let mut engine = connected_with_token(directory, origin, "synthetic-access");
+    engine.config.as_mut().unwrap().workspaces =
+        url::Url::parse(&format!("http://{listener}/v1/captures/destinations")).unwrap();
+    engine
+}
+
+fn connected_with_token(directory: &Path, origin: &str, token: &str) -> Engine {
     let config = Config::parse(origin, origin).unwrap();
     let mut session = super::super::tests::session();
     session.resource = origin.into();
@@ -22,7 +39,7 @@ fn connected(directory: &Path, origin: &str) -> Engine {
     .with_clock(|| 100);
     let record = engine.state.lock().unwrap().replace(Phase::Active).unwrap();
     engine.access = Some(Arc::new(Access {
-        token: "synthetic-api-access".into(),
+        token: token.into(),
         expires_at: 900,
         epoch: record.epoch,
         session,

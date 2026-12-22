@@ -45,6 +45,8 @@ pub struct State {
     active_requests: usize,
     pub peak_requests: usize,
     pub part_grants: usize,
+    pub probes_before_grant: Vec<usize>,
+    pub lose_put_reply: bool,
     pub reserves: Vec<(ReservationRequest, Vec<u8>)>,
     pub reservation_digests: Vec<String>,
     pub lookup_version: Option<u64>,
@@ -82,6 +84,7 @@ pub struct State {
     pub lose_first_finalization: bool,
     pub hold_integrity: bool,
     pub status_reads: Vec<String>,
+    pub pending_probes: Vec<tokio::time::Instant>,
     pub reject_status: BTreeSet<String>,
     pub reject_after_finalize: bool,
     pub malformed_first_status: bool,
@@ -93,6 +96,7 @@ pub struct State {
     pub manifests: usize,
     pub lose_first_manifest: bool,
     pub stalled_manifest: Option<Arc<Semaphore>>,
+    pub stalled_part_grant: Option<Arc<Semaphore>>,
     pub limit: Option<u64>,
     pub capabilities: usize,
     requests: BTreeMap<String, Capture>,
@@ -450,6 +454,9 @@ async fn serve(stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                 ("401 Unauthorized", &[][..])
             } else {
                 state.requests.get_mut(id).unwrap().parts.insert(key);
+                if std::mem::take(&mut state.lose_put_reply) {
+                    return;
+                }
                 ("200 OK", &[][..])
             }
         };
@@ -491,6 +498,8 @@ async fn serve(stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                 .or_else(|| {
                     if request.target.ends_with("/manifest") {
                         state.stalled_manifest.take()
+                    } else if request.target.ends_with("/part-urls") {
+                        state.stalled_part_grant.take()
                     } else {
                         None
                     }
@@ -623,6 +632,9 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
     if operation.is_empty() {
         assert_eq!(query, expected_query);
         state.status_reads.push(id.into());
+        if state.finalizations.iter().any(|saved| saved == id) && !capture.finalized {
+            state.pending_probes.push(tokio::time::Instant::now());
+        }
         if std::mem::take(&mut state.malformed_first_status) {
             return Some(("200 OK", Value::Null));
         }
@@ -674,6 +686,7 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
     match operation {
         "part-urls" => {
             state.part_grants += 1;
+            state.probes_before_grant.push(state.status_reads.len());
             if std::mem::take(&mut state.refuse_first_part_grant)
                 || (state.part_grant_requires_renewal && state.renewals == 0)
             {

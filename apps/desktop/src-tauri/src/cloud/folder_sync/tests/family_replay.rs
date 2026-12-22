@@ -343,7 +343,7 @@ async fn prepare_profile(
     (queue, runtime, found)
 }
 
-async fn captures(queue: &Queue) -> BTreeMap<String, String> {
+pub(super) async fn captures(queue: &Queue) -> BTreeMap<String, String> {
     queue
         .read(|tx| -> anyhow::Result<_> {
             let mut query = tx.prepare("SELECT capture_id,source_id FROM sync_deliveries")?;

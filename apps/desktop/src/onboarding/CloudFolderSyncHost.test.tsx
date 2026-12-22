@@ -61,6 +61,7 @@ function fixture() {
     paused: false,
     hasApprovals: false,
     hasHeldRecovery: false,
+    hasHeldUpload: false,
     workerReady: true,
     deviceAccess: true,
     coverageComplete: false,
@@ -70,6 +71,8 @@ function fixture() {
     discovering: false,
     preparing: false,
     waitingForCloud: false,
+    awaitingConfirmation: 0,
+    retrying: false,
     sessionsUploaded: 0,
     uploading: 0,
     lastCheckedAt: null,
@@ -835,6 +838,28 @@ it("allows another check after a quiet skip and a fresh idle read without a requ
   expect(sync).not.toHaveAttribute("aria-disabled")
 })
 
+it("offers Sync now for a held upload even when another upload awaits confirmation", async () => {
+  const { port, folderSync, publishStatus } = fixture()
+  publishStatus({
+    hasApprovals: true,
+    hasHeldUpload: true,
+    sessionsLeft: 2,
+    awaitingConfirmation: 1,
+    waitingForCloud: true,
+  })
+  folderSync.syncNow.mockImplementationOnce(async () => {
+    publishStatus({ hasHeldUpload: false })
+    return null
+  })
+  render(<SettingsCloud session={new CloudSession(port, cloudSettingsSessionOptions)} />)
+  await screen.findByTitle(
+    "Select Sync now to retry failed requests · at least 2 sessions left",
+  )
+  fireEvent.click(screen.getByRole("button", { name: "Sync now" }))
+  await waitFor(() => expect(folderSync.syncNow).toHaveBeenCalledExactlyOnceWith(binding, 0))
+  await screen.findByTitle("At least 2 sessions left · awaiting confirmation")
+})
+
 it("retries a held cancellation without enabling uploads or choosing a folder", async () => {
   const { port, folderSync, publishStatus } = fixture()
   publishStatus({ hasHeldRecovery: true, paused: true })
@@ -922,7 +947,9 @@ it("shows the result of Sync now while the queue continues in the background", a
       result: { coverageGaps: ["SourceAccess"], coveragePending: false, sessionsLeft: 1 },
     },
   })
-  expect(await screen.findByTitle("0 sessions uploaded · at least 1 left")).toBeVisible()
+  expect(
+    await screen.findByTitle("0 sessions uploaded · at least 1 left · preparing uploads"),
+  ).toBeVisible()
   expect(
     screen.getByText(
       "At least 1 session left after the check. Some session sources could not be read.",

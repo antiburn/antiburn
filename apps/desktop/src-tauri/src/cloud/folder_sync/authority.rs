@@ -35,6 +35,8 @@ enum Account {
     Desktop(AppHandle),
     #[cfg(test)]
     Loopback(PolicyOwner, String, String),
+    #[cfg(all(test, debug_assertions))]
+    Synthetic(std::sync::Arc<std::sync::Mutex<crate::cloud::engine::Engine>>),
 }
 
 impl Account {
@@ -43,6 +45,8 @@ impl Account {
             Self::Desktop(app) => Some(app),
             #[cfg(test)]
             Self::Loopback(..) => None,
+            #[cfg(all(test, debug_assertions))]
+            Self::Synthetic(_) => None,
         }
     }
 
@@ -74,11 +78,24 @@ impl Account {
                 }
                 Ok(token.clone())
             }
+            #[cfg(all(test, debug_assertions))]
+            Self::Synthetic(engine) => {
+                SharedEngine::new(engine, generation).capture_token(delivery, &|| true, &authorized)
+            }
         }
     }
 }
 
 impl DesktopAuthority {
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn synthetic(store: Store, engine: crate::cloud::engine::Engine) -> Self {
+        Self {
+            store,
+            reads: BlockingWork::new(4),
+            account: Account::Synthetic(std::sync::Arc::new(std::sync::Mutex::new(engine))),
+        }
+    }
+
     pub(super) fn new(app: AppHandle) -> Self {
         Self {
             store: app.state::<Store>().inner().clone(),
