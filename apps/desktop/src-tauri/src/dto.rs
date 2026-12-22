@@ -2218,6 +2218,10 @@ fn session_badge_reason(
     if evidence.capabilities.source_format == SourceFormat::AntigravitySqlite
         && id == BadgeId::SessionOverdepth
         && reason == NotAssessedReason::IncompleteEvidence
+        && !evidence
+            .diagnostics
+            .unusable_reasons
+            .contains_key(&CoverageReason::MalformedRecord)
         && observed(&evidence.context).is_some_and(|context| context.max_request_context_tokens > 0)
     {
         return "observedDepthWithinLimit";

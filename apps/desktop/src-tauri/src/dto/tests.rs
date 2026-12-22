@@ -936,6 +936,21 @@ mod insights {
                 matches!(badge.status, SessionHygieneStatus::Finding),
                 depth > catalogs.depth_cap_tokens
             );
+            if depth == 50_000 {
+                let mut conflicting = evidence.clone();
+                conflicting
+                    .diagnostics
+                    .unusable_reasons
+                    .insert(antiburn_local::analysis::CoverageReason::MalformedRecord, 1);
+                assert_ne!(
+                    session_badge_reason(
+                        BadgeId::SessionOverdepth,
+                        NotAssessedReason::IncompleteEvidence,
+                        &conflicting
+                    ),
+                    "observedDepthWithinLimit"
+                );
+            }
         }
     }
 
