@@ -32,6 +32,118 @@ async fn project_directory_replacement_cannot_extend_an_approval() {
 }
 
 #[tokio::test]
+async fn upgrade_requires_a_live_approved_sibling_for_each_folder_and_home() {
+    use super::super::sources::RootPage;
+    use antiburn_cloud_sync::policy::{FolderChoice, FolderRoutes, Workspace};
+
+    let temp = tempfile::tempdir().unwrap();
+    let profile = crate::cloud::tests::desktop_profile(&temp);
+    let store = Store::open(&profile).unwrap();
+    let _queue = super::super::open_queue(crate::store::database_path(&profile))
+        .await
+        .unwrap();
+    let owner = PolicyOwner {
+        account_id: "account".into(),
+        issuer: "https://example.test".into(),
+        resource: "https://example.test".into(),
+    };
+    let identify = |name: &str| {
+        let path = profile.join(name);
+        fs::create_dir_all(&path).unwrap();
+        RootScope {
+            path: path.to_str().unwrap().into(),
+            source_kind: SourceKind::ClaudeJsonl,
+            source_scope_id: scope_at(&owner, SourceKind::ClaudeJsonl, &path).unwrap(),
+        }
+    };
+    let first = identify("one/first");
+    let second = identify("two/second");
+    let late = identify("one/late");
+    let unknown = identify("three/unknown");
+    let old = identify("one/replaced");
+    fs::rename(&old.path, profile.join("retired")).unwrap();
+    let replacement = identify("one/replaced");
+    let choice = |id: &str, root: &RootScope| FolderChoice {
+        id: id.into(),
+        parent: None,
+        decision: FolderDecision::Approved {
+            workspace: Workspace {
+                owner: owner.clone(),
+                id: "personal".into(),
+                membership_generation: None,
+            },
+            source_scopes: [root.source_scope_id.clone()].into(),
+            inherited: false,
+            routes: FolderRoutes::Full { origin: None },
+        },
+    };
+    let mut policy = PolicySnapshot {
+        revision: 1,
+        choices: [
+            ("a".into(), choice("a", &first)),
+            ("b".into(), choice("b", &second)),
+            ("c".into(), choice("c", &old)),
+        ]
+        .into(),
+        approvals: Vec::new(),
+    };
+    let generation = store.repository_policy_snapshot().unwrap().generation;
+    let mut inventory = Inventory::new(HashSet::new(), generation);
+    // No location records exist yet. The unapproved projects arrive first.
+    for page in [
+        RootPage {
+            roots: vec![late.clone(), unknown.clone(), replacement],
+            complete: false,
+            partial: false,
+        },
+        RootPage {
+            roots: vec![first.clone(), second],
+            complete: true,
+            partial: false,
+        },
+    ] {
+        inventory.admit_page(&store, &owner, page).unwrap();
+    }
+    assert_eq!(
+        inventory.approved_project_homes(&policy),
+        Err(CoverageGap::SourceAccess)
+    );
+    policy.choices.remove("c");
+    let homes = inventory.approved_project_homes(&policy).unwrap();
+    let groups = inventory
+        .projects_by_home(
+            [
+                late.source_scope_id.clone(),
+                unknown.source_scope_id.clone(),
+            ]
+            .into(),
+        )
+        .unwrap();
+    let home = &inventory.project_homes[&first.source_scope_id];
+    assert_eq!(groups[home], vec![late.source_scope_id]);
+    assert_eq!(homes[home], BTreeSet::from(["a".to_owned()]));
+    assert!(!homes.contains_key(&inventory.project_homes[&unknown.source_scope_id]));
+
+    // A surviving child cannot prove a replacement projects directory.
+    fs::rename(profile.join("one"), profile.join("previous")).unwrap();
+    fs::create_dir(profile.join("one")).unwrap();
+    fs::rename(profile.join("previous/first"), &first.path).unwrap();
+    let mut next = Inventory::new(HashSet::new(), generation);
+    next.admit_page(
+        &store,
+        &owner,
+        RootPage {
+            roots: vec![identify("one/first"), identify("one/new")],
+            complete: true,
+            partial: false,
+        },
+    )
+    .unwrap();
+    assert!(next.coverage.gaps.contains(&CoverageGap::SourceAccess));
+    assert!(!next.project_homes.contains_key(&first.source_scope_id));
+}
+
+#[tokio::test]
 async fn restart_skips_finished_scopes_after_reordering_and_visits_new_stores() {
     let temp = tempfile::tempdir().unwrap();
     let db = crate::store::database_path(&crate::cloud::tests::desktop_profile(&temp));

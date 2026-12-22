@@ -494,6 +494,7 @@ async fn approve_large_inventory(
     binding: Binding,
 ) -> RootScope {
     use crate::store::cloud_capture::SourceSelection;
+    use antiburn_cloud_sync::policy::CoverageGap;
     let owner = &workspace.owner;
     let unrelated = root.join("unapproved");
     fs::create_dir(&unrelated).unwrap();
@@ -507,13 +508,14 @@ async fn approve_large_inventory(
         .iter()
         .find(|r| r.source_kind == SourceKind::ClaudeJsonl)
         .unwrap();
+    let projects = Path::new(&last.path).parent().unwrap();
     let mut paths = Vec::new();
     for n in 0..511 {
-        let path = root.join(format!("store-{n}"));
+        let path = projects.join(format!("store-{n}"));
         fs::create_dir(&path).unwrap();
         paths.push(path);
     }
-    paths.insert(12, root.join("unreadable"));
+    paths.insert(12, projects.join("unreadable"));
     paths.push(neighbor.clone());
     paths.push(PathBuf::from(&last.path));
     let mut discovery = sources::RootDiscovery::synthetic(
@@ -540,25 +542,21 @@ async fn approve_large_inventory(
         inventory.admit_page(store, owner, page).unwrap();
     }
     assert_eq!(inventory.roots.len(), 513);
-    assert!(
-        inventory
-            .coverage
-            .gaps
-            .contains(&antiburn_cloud_sync::policy::CoverageGap::SourceAccess)
-    );
+    assert!(inventory.coverage.gaps.remove(&CoverageGap::SourceAccess));
     assert!(inventory.projects.contains(&last.source_scope_id));
     assert_eq!(ordered.pop().as_ref(), Some(last));
+    assert_eq!(ordered.len(), 512);
     let neighbor = ordered
         .iter()
         .find(|r| Path::new(&r.path) == neighbor)
         .unwrap()
         .clone();
-    ordered.extend(
-        sources
-            .iter()
-            .filter(|r| r.source_kind != SourceKind::ClaudeJsonl)
-            .cloned(),
-    );
+    let mut other_roots: Vec<_> = sources
+        .iter()
+        .filter(|r| r.source_kind != SourceKind::ClaudeJsonl)
+        .cloned()
+        .collect();
+    ordered.extend(other_roots.iter().cloned());
     approve_project(queue, workspace, project, &ordered, Some(binding)).await;
     let policy = queue.load_policy(owner).await.unwrap();
     assert!(
@@ -567,9 +565,47 @@ async fn approve_large_inventory(
             .iter()
             .all(|grant| grant.source_scope != last.source_scope_id)
     );
-    let (scopes, folders) = worker::pending_projects(&policy, &inventory.projects);
+    // Until the other approved IDs are accounted for, the new path could
+    // belong to a replacement. No store can inherit the old approval.
+    let (pending, _) = worker::pending_projects(&policy, &inventory.projects);
+    assert!(matches!(
+        worker::eligible_projects(&policy, &mut inventory, pending),
+        Err(CoverageGap::SourceAccess)
+    ));
+    let foreign = root.join("new-home/projects/foreign");
+    fs::create_dir_all(&foreign).unwrap();
+    let rejected = source_scan::scope_at(owner, SourceKind::ClaudeJsonl, &foreign).unwrap();
+    other_roots.push(RootScope {
+        path: foreign.to_str().unwrap().into(),
+        source_kind: SourceKind::ClaudeJsonl,
+        source_scope_id: rejected.clone(),
+    });
+    inventory
+        .admit_page(
+            store,
+            owner,
+            sources::RootPage {
+                roots: other_roots,
+                complete: true,
+                partial: false,
+            },
+        )
+        .unwrap();
+    assert!(inventory.coverage.gaps.is_empty());
+    let (pending, folders) = worker::pending_projects(&policy, &inventory.projects);
+    assert_eq!(
+        pending,
+        BTreeSet::from([last.source_scope_id.clone(), rejected.clone()])
+    );
+    let mut groups = worker::eligible_projects(&policy, &mut inventory, pending).unwrap();
+    assert!(inventory.coverage.gaps.contains(&CoverageGap::SourceAccess));
+    assert_eq!(groups.len(), 1);
+    let group = groups.pop().unwrap();
+    assert_eq!(Some(group.home), source_scan::project_home(owner, projects));
+    let scopes = BTreeSet::from_iter(group.scopes);
     assert_eq!(scopes, BTreeSet::from([last.source_scope_id.clone()]));
     let id = folders.keys().next().unwrap().clone();
+    assert_eq!(group.folders, BTreeSet::from([id.clone()]));
     assert_eq!(&folders[&id], workspace);
     let workspace = workspace.clone();
     let scope = last.source_scope_id.clone();
@@ -590,9 +626,16 @@ async fn approve_large_inventory(
             assert!(extend(policy.revision - 1, workspace.clone()).is_err());
             let updated = extend(policy.revision, workspace.clone())?;
             assert!(updated.revision > policy.revision);
+            let (pending, _) = worker::pending_projects(&updated, &inventory.projects);
+            assert_eq!(pending, BTreeSet::from([rejected.clone()]));
             assert!(
-                worker::pending_projects(&updated, &inventory.projects)
-                    .0
+                worker::eligible_projects(&updated, &mut inventory, pending)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                PolicyStore::load_for_scope(tx, &workspace.owner, &rejected)?
+                    .approvals
                     .is_empty()
             );
             let updated = PolicyStore::load_for_scope(tx, &workspace.owner, &scope)?;

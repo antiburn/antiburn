@@ -450,6 +450,34 @@ pub(super) fn pending_projects(
     (scopes, pending)
 }
 
+/// Keep each home paired with the folders that proved continuity there.
+pub(super) struct ProjectGroup {
+    pub(super) home: String,
+    pub(super) scopes: Vec<String>,
+    pub(super) folders: BTreeSet<String>,
+}
+
+pub(super) fn eligible_projects(
+    policy: &PolicySnapshot,
+    inventory: &mut source_scan::Inventory,
+    scopes: BTreeSet<String>,
+) -> Result<Vec<ProjectGroup>, CoverageGap> {
+    let mut homes = inventory.approved_project_homes(policy)?;
+    let mut groups = Vec::new();
+    for (home, scopes) in inventory.projects_by_home(scopes)? {
+        if let Some(folders) = homes.remove(&home) {
+            groups.push(ProjectGroup {
+                home,
+                scopes,
+                folders,
+            });
+        } else {
+            inventory.coverage.gaps.insert(CoverageGap::SourceAccess);
+        }
+    }
+    Ok(groups)
+}
+
 /// Reuse only reviewed folder rules. Claude creates a store per project.
 /// A new database or provider home still needs explicit approval.
 async fn attach_projects(
@@ -463,6 +491,10 @@ async fn attach_projects(
     use super::super::folder_catalog::FolderAccess;
     let (scopes, pending) = pending_projects(policy, &inventory.projects);
     if pending.is_empty() {
+        return Ok(None);
+    }
+    let groups = eligible_projects(policy, inventory, scopes)?;
+    if groups.is_empty() {
         return Ok(None);
     }
     let host = &app.state::<Controller>().folder_sync;
@@ -505,51 +537,67 @@ async fn attach_projects(
     }
     let mut revision = policy.revision;
     let mut updated = None;
-    let scopes: Vec<_> = scopes.into_iter().collect();
     let mut started = Instant::now();
-    for page in scopes.chunks(super::sources::ROOT_PAGE_SIZE) {
-        source_scan::pace_discovery(&mut started).await;
-        let roots: Vec<_> = page
-            .iter()
-            .map(|scope| inventory.roots[scope].clone())
-            .collect();
-        let owner = account.owner.clone();
-        let verified = app
-            .state::<Controller>()
-            .sync_work
-            .run(move || {
-                Ok(roots
-                    .into_iter()
-                    .filter_map(|root| {
-                        let live = source_scan::scope_at(
-                            &owner,
-                            root.source_kind,
-                            std::path::Path::new(&root.path),
-                        )
-                        .ok()?;
-                        (live == root.source_scope_id).then_some(live)
-                    })
-                    .collect::<BTreeSet<_>>())
-            })
-            .await
-            .map_err(|_| CoverageGap::SourceAccess)?;
-        if verified.len() != page.len() {
+    for group in groups {
+        let mut allowed = folders.clone();
+        allowed.retain(|id, _| group.folders.contains(id));
+        if allowed.len() != folders.len() {
             inventory.coverage.gaps.insert(CoverageGap::SourceAccess);
         }
-        if verified.is_empty() {
+        if allowed.is_empty() {
             continue;
         }
-        let next = attach_page(
-            app,
-            queue,
-            access.clone(),
-            (revision, saved.revision, inventory.local_generation),
-            folders.clone(),
-            verified,
-        )
-        .await?;
-        revision = next.revision;
-        updated = Some(next);
+        for page in group.scopes.chunks(super::sources::ROOT_PAGE_SIZE) {
+            source_scan::pace_discovery(&mut started).await;
+            let roots: Vec<_> = page
+                .iter()
+                .map(|scope| inventory.roots[scope].clone())
+                .collect();
+            let owner = account.owner.clone();
+            let expected = group.home.clone();
+            let verified = app
+                .state::<Controller>()
+                .sync_work
+                .run(move || {
+                    let parent = std::path::Path::new(&roots[0].path).parent();
+                    if parent.and_then(|path| source_scan::project_home(&owner, path))
+                        != Some(expected)
+                    {
+                        return Err("The Claude projects directory changed.".into());
+                    }
+                    Ok(roots
+                        .into_iter()
+                        .filter_map(|root| {
+                            let live = source_scan::scope_at(
+                                &owner,
+                                root.source_kind,
+                                std::path::Path::new(&root.path),
+                            )
+                            .ok()?;
+                            (live == root.source_scope_id).then_some(live)
+                        })
+                        .collect::<BTreeSet<_>>())
+                })
+                .await
+                .map_err(|_| CoverageGap::SourceAccess)?;
+            if verified.len() != page.len() {
+                inventory.coverage.gaps.insert(CoverageGap::SourceAccess);
+            }
+            if verified.is_empty() {
+                continue;
+            }
+            let next = attach_page(
+                app,
+                queue,
+                access.clone(),
+                (revision, saved.revision, inventory.local_generation),
+                allowed.clone(),
+                verified,
+            )
+            .await?;
+            revision = next.revision;
+            updated = Some(next);
+        }
     }
     Ok(updated)
 }

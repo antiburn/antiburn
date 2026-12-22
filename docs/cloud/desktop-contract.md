@@ -559,7 +559,11 @@ Claude Code can create a project store after you approve a folder. Desktop
 checks the store identity, saved folder, account and workspace access before
 it adds that store to the existing folder rules. This keeps the approval date.
 Each session still needs its own activity and project evidence. A replacement
-at a known project location needs explicit approval.
+at a known project location needs explicit approval. Desktop adds a new
+store only when the folder already has an approved store in the same Claude
+projects directory. On upgrade, Desktop must match the saved store IDs to
+the current inventory. If a match is missing, Desktop reports a source access
+gap and leaves the new store unapproved.
 
 Discovery can finish while uploads continue. A failed store does not make
 Desktop repeat completed stores on every retry. Unreadable and unsupported

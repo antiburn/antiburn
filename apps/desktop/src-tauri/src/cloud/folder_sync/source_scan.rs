@@ -16,7 +16,10 @@ use crate::{
 use antiburn_cloud_capture::title::CodexTitleHome;
 use antiburn_cloud_capture::{Candidate, Error, Limits, SourceLocator};
 use antiburn_cloud_sync::{
-    policy::{Coverage, CoverageGap, PolicyOwner, PolicySnapshot, PolicyStore, route_paths_equal},
+    policy::{
+        Coverage, CoverageGap, FolderDecision, PolicyOwner, PolicySnapshot, PolicyStore,
+        route_paths_equal,
+    },
     queue::{Queue, SourceCursor, SourcePage},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -52,6 +55,7 @@ pub(super) struct Inventory {
     pub(super) coverage: Coverage,
     pub(super) local_generation: u64,
     pub(super) projects: BTreeSet<String>,
+    project_homes: BTreeMap<String, String>,
     ignored: Arc<HashSet<String>>,
 }
 
@@ -64,6 +68,7 @@ impl Inventory {
             ignored: Arc::new(ignored),
             local_generation,
             projects: BTreeSet::new(),
+            project_homes: BTreeMap::new(),
         }
     }
 
@@ -77,12 +82,32 @@ impl Inventory {
         if page.partial {
             self.coverage.gaps.insert(CoverageGap::SourceAccess);
         }
+        // Resolve each projects directory once per page, outside the SQLite lock.
+        let mut homes = BTreeMap::new();
+        for root in &page.roots {
+            if root.source_kind == SourceKind::ClaudeJsonl
+                && let Some(parent) = Path::new(&root.path).parent()
+            {
+                homes
+                    .entry(parent)
+                    .or_insert_with(|| project_home(owner, parent));
+            }
+        }
         {
             let mut db = store.lock();
             let tx = db.transaction()?;
             for root in &page.roots {
                 if root.source_kind == SourceKind::ClaudeJsonl {
-                    if project_store_matches(&tx, owner, root)? {
+                    let home = Path::new(&root.path)
+                        .parent()
+                        .and_then(|parent| homes.get(parent))
+                        .and_then(Option::as_ref);
+                    if project_store_matches(&tx, owner, root)?
+                        && let Some(home) = home
+                        && project_home_matches(&tx, &root.source_scope_id, home)?
+                    {
+                        self.project_homes
+                            .insert(root.source_scope_id.clone(), home.clone());
                         if root.source_scope_id.starts_with("source-v3-") {
                             self.projects.insert(root.source_scope_id.clone());
                         }
@@ -101,6 +126,51 @@ impl Inventory {
         }
         self.coverage.discovering = !page.complete;
         Ok(())
+    }
+
+    /// Old approvals contain opaque IDs. Until every ID is accounted for, a
+    /// first-seen path might be a replacement for a missing approved store.
+    /// Only a surviving sibling approved for this folder proves its home.
+    pub(super) fn approved_project_homes(
+        &self,
+        policy: &PolicySnapshot,
+    ) -> Result<BTreeMap<String, BTreeSet<String>>, CoverageGap> {
+        let mut homes = BTreeMap::<String, BTreeSet<String>>::new();
+        for choice in policy.choices.values() {
+            let FolderDecision::Approved { source_scopes, .. } = &choice.decision else {
+                continue;
+            };
+            let mut seen = BTreeSet::new();
+            for scope in source_scopes {
+                if !self.roots.contains_key(scope) {
+                    return Err(CoverageGap::SourceAccess);
+                }
+                if let Some(home) = self.project_homes.get(scope)
+                    && seen.insert(home)
+                {
+                    homes
+                        .entry(home.clone())
+                        .or_default()
+                        .insert(choice.id.clone());
+                }
+            }
+        }
+        Ok(homes)
+    }
+
+    pub(super) fn projects_by_home(
+        &self,
+        scopes: BTreeSet<String>,
+    ) -> Result<BTreeMap<String, Vec<String>>, CoverageGap> {
+        let mut groups = BTreeMap::<String, Vec<String>>::new();
+        for scope in scopes {
+            let home = self
+                .project_homes
+                .get(&scope)
+                .ok_or(CoverageGap::SourceAccess)?;
+            groups.entry(home.clone()).or_default().push(scope);
+        }
+        Ok(groups)
     }
 
     fn admit_root(&mut self, owner: &PolicyOwner, root: RootScope) {
@@ -232,6 +302,28 @@ pub(super) async fn inventory(
             return Ok(inventory);
         }
     }
+}
+
+pub(super) fn project_home(owner: &PolicyOwner, parent: &Path) -> Option<String> {
+    store_keys(owner, SourceKind::ClaudeJsonl, parent)
+        .ok()?
+        .stable
+}
+
+/// Pin the projects directory to the exact child identity. A moved child
+/// inside a replacement directory cannot establish continuity on its own.
+fn project_home_matches(
+    db: &rusqlite::Connection,
+    scope: &str,
+    home: &str,
+) -> anyhow::Result<bool> {
+    db.prepare_cached(
+        "INSERT INTO cloud_project_home(scope, home) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+    )?
+    .execute([scope, home])?;
+    Ok(db
+        .prepare_cached("SELECT home = ?2 FROM cloud_project_home WHERE scope = ?1")?
+        .query_row([scope, home], |row| row.get(0))?)
 }
 
 /// A replacement at a known project location needs explicit approval.
