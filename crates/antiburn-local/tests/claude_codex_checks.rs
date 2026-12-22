@@ -204,6 +204,42 @@ fn missing_request_size_blocks_depth_without_hiding_observed_effort() {
 }
 
 #[test]
+fn codex_only_metered_requests_need_a_depth_measurement() {
+    let assess = |rows: &[Value], missing: bool| {
+        let store = MemoryTurnRowStore::new("codex", "root");
+        let parent = read("codex", "root", rows, &store);
+        let facts = store.query_turn_facts().unwrap();
+        assert_eq!(facts.eligibility.depth_eligible_turns, 1);
+        assert_eq!(facts.codex_request_depth_missing, missing);
+        assert_eq!(
+            matches!(
+                parent.evidence(&facts).context,
+                EvidenceValue::Partial { .. }
+            ),
+            missing
+        );
+        verdicts(&parent, &store)
+    };
+    let mut rows = codex();
+    rows.push(
+        json!({"timestamp":"2026-12-01T10:00:03Z","type":"response_item","payload":{
+        "type":"message","role":"assistant","content":[{"type":"output_text","text":"Ready."}]}}),
+    );
+    assert_eq!(assess(&rows, false), [Clean; 6]);
+    rows.push(
+        json!({"timestamp":"2026-12-01T10:00:04Z","type":"event_msg","payload":{
+        "type":"token_count","info":{"last_token_usage":{"output_tokens":12}}}}),
+    );
+    let incomplete = NotAssessed(NotAssessedReason::IncompleteEvidence);
+    assert_eq!(
+        assess(&rows, true),
+        [incomplete, Clean, Clean, Clean, Clean, incomplete]
+    );
+    rows[2]["payload"]["info"]["last_token_usage"]["input_tokens"] = json!(500_000);
+    assert_eq!(assess(&rows, true)[0], Finding);
+}
+
+#[test]
 fn expired_miss_needs_recovery_in_the_same_thread_without_compaction() {
     for agent in ["claude", "codex"] {
         let mut rows = if agent == "claude" {
@@ -283,6 +319,7 @@ fn codex_delegation_requires_a_unique_launch_and_owned_child_usage() {
         "duplicate-result",
         "duplicate-launch",
         "configuration-only",
+        "replayed-controls",
         "unresolved",
     ] {
         let mut rows = codex();
@@ -300,13 +337,21 @@ fn codex_delegation_requires_a_unique_launch_and_owned_child_usage() {
             let mut child = codex();
             child[0]["payload"] = json!({"id":"child","model_provider":"openai","thread_source":"subagent","agent_path":"worker"});
             child[1]["payload"]["service_tier"] = json!("priority");
-            if case != "unresolved" {
+            if case == "replayed-controls" {
+                child[1]["payload"]["effort"] = json!("xhigh");
+                child.insert(2, json!({"timestamp":"2026-12-01T10:00:01Z","type":"response_item","payload":{"type":"agent_message","recipient":"worker"}}));
+            } else if case != "unresolved" {
                 child.insert(1, json!({"timestamp":"2026-12-01T10:00:00Z","type":"response_item","payload":{"type":"agent_message","recipient":"worker"}}));
             }
             let worker = read("codex", "child", &child, &store);
             parent.observe_child_coverage(&worker);
         }
         let result = verdicts(&parent, &store);
+        if case == "replayed-controls" {
+            for index in [1, 2, 4] {
+                assert!(matches!(result[index], NotAssessed(_)), "{result:?}");
+            }
+        }
         assert_eq!(
             result[2] == Finding,
             case == "matched",

@@ -1474,7 +1474,9 @@ impl SessionEvidenceAccumulator {
             context: self.supported_value(
                 context,
                 self.capabilities.request_context_tokens,
-                child_dependent_partial,
+                child_dependent_partial.or(facts
+                    .codex_request_depth_missing
+                    .then_some(CoverageReason::AttributionIncomplete)),
                 false,
             ),
             capabilities: self.capabilities,

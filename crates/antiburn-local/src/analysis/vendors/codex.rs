@@ -805,7 +805,6 @@ impl CodexStreamState {
         let payload_type = value.pointer("/payload/type").and_then(Value::as_str);
         let is_token_count = is_token_count_record(record_type, payload_type);
         let is_usage_record = is_token_count || record_type == Some("token_usage_record");
-        // Child requests inherit the explicit controls from the parent history.
         self.observe_model_and_effort(&value, usage_is_owned);
         if usage_is_owned {
             if self.context_window.is_none() {
@@ -1411,12 +1410,17 @@ impl CodexStreamState {
 
     fn observe_model_and_effort(&mut self, value: &Value, usage_is_owned: bool) {
         let record_type = value.get("type").and_then(Value::as_str);
+        // The child header precedes the replay. Keep its provider, but never
+        // apply the parent's model, effort, or tier to an owned request.
+        let child_header = record_type == Some("session_meta")
+            && (value["payload"]["thread_source"] == "subagent"
+                || value["payload"]["forked_from_id"].is_string());
         let payload_type = value.pointer("/payload/type").and_then(Value::as_str);
         let settings =
             record_type == Some("event_msg") && payload_type == Some("thread_settings_applied");
-        let provider = if record_type == Some("session_meta") {
+        let provider = if record_type == Some("session_meta") && (usage_is_owned || child_header) {
             value.pointer("/payload/model_provider")
-        } else if settings {
+        } else if settings && usage_is_owned {
             value.pointer("/payload/thread_settings/model_provider_id")
         } else {
             None
@@ -1425,6 +1429,9 @@ impl CodexStreamState {
             // An invalid explicit provider must not select the catalog's default route.
             self.current_provider =
                 Some(codex_control_value(provider).unwrap_or_else(|| "<unknown>".to_owned()));
+        }
+        if !usage_is_owned {
+            return;
         }
         if settings
             && value
@@ -1475,7 +1482,7 @@ impl CodexStreamState {
             .find_map(|pointer| value.pointer(pointer))
         {
             self.current_model = codex_control_value(next_model);
-            if usage_is_owned && self.model.is_none() {
+            if self.model.is_none() {
                 self.model = self.current_model.clone();
             }
         }
@@ -1903,7 +1910,7 @@ fn is_spawn_agent_call(
 /// payloads, and `response_item`/`agent_message` are proven eventless by
 /// shape alone: their own evidence-bearing fields — `turn_context.model` /
 /// `.effort`, `thread_settings_applied.thread_settings.service_tier` — are
-/// read by `observe_model_and_effort` / `service_tier_speed` on every record,
+/// read by `observe_model_and_effort` / `service_tier_speed` on owned records,
 /// before this predicate ever runs, so nothing about them is left unproven.
 ///
 /// `item_completed`, web-search lifecycle events, and top-level inter-agent
@@ -3950,7 +3957,8 @@ mod tests {
         // evidence. This changes no eventless or inertness rules.
         // Per-turn effort coverage replaces the session-wide effort flag.
         // The launch join reads only protocol fields on known event types.
-        const EXPECTED_FINGERPRINT: u64 = 8_481_910_062_393_521_383;
+        // The ownership check uses the existing session header and fork fields.
+        const EXPECTED_FINGERPRINT: u64 = 15_383_798_236_947_723_326;
         let source = include_str!("codex.rs").replace("\r\n", "\n");
         let start = source.find("fn observe_model_and_effort").unwrap();
         let end = source.find("\n#[cfg(test)]\nmod tests").unwrap();
@@ -4938,12 +4946,8 @@ mod tests {
         assert_eq!(event.speed, None);
     }
 
-    /// A `thread_settings_applied` record in the copied parent-history prefix
-    /// of a subagent rollout — the part `ForkOwnership::Pending` buffers and
-    /// attributes to no one — must still set the speed the child's later,
-    /// owned turns inherit. See `service_tier_speed`'s call in `process_value`.
     #[test]
-    fn a_tier_set_in_the_replayed_parent_prefix_reaches_the_child_s_owned_turns() {
+    fn replayed_parent_settings_do_not_supply_speed_for_owned_child_turns() {
         let jsonl = concat!(
             r#"{"timestamp":"2026-08-05T10:00:00Z","type":"session_meta","payload":{"id":"synthetic-child","thread_source":"subagent","agent_path":"worker","source":"cli"}}"#,
             "\n",
@@ -4981,13 +4985,13 @@ mod tests {
             .iter()
             .find(|event| event.model.as_deref() == Some("gpt-child"))
             .expect("the child's owned token_count turn is emitted");
-        assert_eq!(owned_event.speed.as_deref(), Some("fast"));
+        assert_eq!(owned_event.speed, None);
         assert!(
             session
                 .events
                 .iter()
                 .filter(|event| event.usage.output_tokens > 0)
-                .all(|event| event.speed.as_deref() == Some("fast"))
+                .all(|event| event.speed.is_none())
         );
     }
 

@@ -330,8 +330,9 @@ pub fn clean_facts_complete(detector: DetectorId, evidence: &SessionEvidence) ->
             .all(|fact| fact.state(evidence) == FactState::Complete)
 }
 
-/// A launch alone cannot rule out fast delegated work. Codex also writes
-/// unmetered assistant messages alongside its separate request usage rows.
+/// A launch alone cannot rule out fast delegated work. Codex writes
+/// unmetered assistant messages beside request rows. The row query marks
+/// context partial if any metered request lacks its input size.
 fn transcript_facts_complete(detector: DetectorId, evidence: &SessionEvidence) -> bool {
     let format = evidence.capabilities.source_format;
     if !matches!(
@@ -355,9 +356,13 @@ fn transcript_facts_complete(detector: DetectorId, evidence: &SessionEvidence) -
         DetectorId::SessionsOverDepth | DetectorId::CacheChurn => observed(&evidence.eligibility)
             .is_some_and(|turns| {
                 turns.assistant_turns == 0
-                    || (turns.depth_eligible_turns > 0
-                        && (format == SourceFormat::CodexRolloutJsonl
-                            || turns.depth_eligible_turns == turns.assistant_turns))
+                    || match format {
+                        SourceFormat::CodexRolloutJsonl => {
+                            turns.depth_eligible_turns > 0
+                                && Fact::MainLoopContext.state(evidence) == FactState::Complete
+                        }
+                        _ => turns.depth_eligible_turns == turns.assistant_turns,
+                    }
             }),
         _ => true,
     }

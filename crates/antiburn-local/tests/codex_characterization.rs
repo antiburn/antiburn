@@ -959,7 +959,7 @@ fn ambiguous_search_results_are_partial_not_injected() {
 }
 
 #[test]
-fn fork_requests_inherit_explicit_provider_and_controls_without_parent_usage() {
+fn fork_requests_keep_the_child_header_provider_without_parent_controls() {
     for provider in ["openai", "custom"] {
         let input = provider_input(vec![
             json!({"type":"session_meta","payload":{"thread_source":"subagent","agent_path":"worker","model_provider":provider}}),
@@ -977,24 +977,23 @@ fn fork_requests_inherit_explicit_provider_and_controls_without_parent_usage() {
             reader_for("codex").normalize(&input).unwrap().events
         );
         assert_eq!(streamed.events.len(), 1);
-        let (evidence, _) = composite(&input);
-        let EvidenceValue::Complete(models) = &evidence.models else {
-            panic!("provider evidence must be complete");
-        };
-        let observations = &models.control_observations;
-        assert_eq!(observations.len(), 1);
-        let row = &observations[0];
+        let row = &streamed.events[0];
         assert_eq!(row.provider.as_deref(), Some(provider));
         assert_eq!(
             row.api.as_deref(),
             (provider == "openai").then_some("responses")
         );
-        assert_eq!(row.effort.as_deref(), Some("high"));
-        assert_eq!(
-            row.speed.as_deref(),
-            (provider == "openai").then_some("fast")
-        );
-        assert_eq!(row.turns.main_loop, 1);
+        assert!(row.model.is_none());
+        assert!(row.thinking_mode.is_none());
+        assert!(row.speed.is_none());
+        let (evidence, _) = composite(&input);
+        let EvidenceValue::Partial {
+            observed: models, ..
+        } = evidence.models
+        else {
+            panic!("the child request has no observed model");
+        };
+        assert!(models.control_observations.is_empty());
     }
 }
 

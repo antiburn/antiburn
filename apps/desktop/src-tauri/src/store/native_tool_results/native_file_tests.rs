@@ -819,6 +819,86 @@ fn compatible_parser_receipts_keep_partial_records_baselines_and_completed_resul
 }
 
 #[test]
+fn parser_68_pending_claude_309_call_keeps_its_frontier_and_missing_facts() {
+    let source = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../crates/antiburn-local/tests/fixtures/native_tool_facts/claude_309.jsonl"
+    ))
+    .replace("\"facts\"", "\"scope-test\"");
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
+    let (directory, store, input) = fixture(&lines[..2].concat());
+    let (claim, first) = next_page(&store, &input, 100);
+    assert!(first.results.is_empty());
+    store
+        .publish_native_file_page(&claim, &first, &[], 100)
+        .unwrap();
+
+    // Parser 68 saved the call identity and arguments for 2.1.309. It saved
+    // requester facts only for 2.1.278. Recreate both byte counters as well.
+    let mut saved = serde_json::to_value(&first.cursor).unwrap();
+    let parser = &mut saved["adapter"]["Claude"]["parser"];
+    let call = &mut parser["native_calls"]["read-1"];
+    assert!(call["facts"].is_object());
+    let retained = ["name", "record_id", "arguments"]
+        .iter()
+        .map(|key| call[*key].as_str().unwrap().len())
+        .sum::<usize>();
+    call["facts"] = Value::Null;
+    call["retained_bytes"] = json!(retained);
+    parser["native_call_bytes"] = json!("read-1".len() + retained);
+    store
+        .lock()
+        .execute(
+            "UPDATE native_file_delivery SET cursor_json = ?1",
+            [saved.to_string()],
+        )
+        .unwrap();
+    prior_receipt(&store, 68, 101);
+    drop(store);
+
+    let store = Store::open(directory.path()).unwrap();
+    append(&input, lines[2]);
+    let (claim, resumed) = next_page(&store, &input, 101);
+    assert_eq!(claim.parser_revision, Some(68));
+    assert!(!claim.reset);
+    assert_eq!(resumed.bytes_read, lines[2].len() as u64);
+    assert_eq!(resumed.cursor.offset(), source.len() as u64);
+    assert_eq!(resumed.baseline_offset, first.baseline_offset);
+    assert_eq!(
+        resumed.cursor.evidence_baseline_offset(),
+        first.cursor.evidence_baseline_offset()
+    );
+    assert_eq!(resumed.results.len(), 1);
+    let result = &resumed.results[0];
+    assert!(result.live_eligible);
+    assert_eq!(result.observation.call_id.as_deref(), Some("read-1"));
+    assert_eq!(result.observation.tool_name.as_deref(), Some("Read"));
+    assert!(result.observation.facts.is_none());
+    store
+        .publish_native_file_page(&claim, &resumed, &[], 101)
+        .unwrap();
+
+    let mut next_call: Value = serde_json::from_str(lines[1]).unwrap();
+    next_call["uuid"] = json!("next-call");
+    next_call["parentUuid"] = json!("result");
+    next_call["message"]["content"][0]["id"] = json!("read-2");
+    let mut next_result: Value = serde_json::from_str(lines[2]).unwrap();
+    next_result["uuid"] = json!("next-result");
+    next_result["parentUuid"] = json!("next-call");
+    next_result["message"]["content"][0]["tool_use_id"] = json!("read-2");
+    append(&input, &format!("{next_call}\n{next_result}\n"));
+    let (claim, fresh) = next_page(&store, &input, 102);
+    assert_eq!(claim.parser_revision, Some(PARSER_REVISION));
+    assert_eq!(fresh.results.len(), 1);
+    let result = &fresh.results[0].observation;
+    assert_eq!(result.call_id.as_deref(), Some("read-2"));
+    assert_eq!(
+        result.facts.as_ref().unwrap().requester.fast_mode,
+        Some(true)
+    );
+}
+
+#[test]
 fn compatible_parser_receipts_keep_pending_output_without_reading_or_replaying_completed_results() {
     for parser_revision in [64, 65, 66, 67, 68] {
         let lines: Vec<_> = CLAUDE_RESULTS.lines().collect();
