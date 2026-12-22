@@ -6,10 +6,7 @@ use serde_json::json;
 use std::time::Instant;
 
 #[cfg(target_os = "macos")]
-#[path = "../../benchmark_usage.rs"]
-mod benchmark_usage;
-#[cfg(target_os = "macos")]
-use benchmark_usage::process_usage;
+use crate::benchmark_usage::process_usage;
 
 fn size(name: &str, choices: &[usize]) -> usize {
     let Some(value) = std::env::var_os(name) else {

@@ -6,8 +6,7 @@ use serde_json::json;
 use std::time::Instant;
 
 #[cfg(target_os = "macos")]
-#[path = "../../benchmark_usage.rs"]
-mod benchmark_usage;
+use crate::benchmark_usage;
 
 const NOW: i64 = 1_700_002_000;
 

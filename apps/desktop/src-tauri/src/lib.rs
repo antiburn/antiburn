@@ -56,6 +56,8 @@ mod agents;
 mod analysis;
 mod analytics;
 mod app_presence;
+#[cfg(all(test, target_os = "macos"))]
+mod benchmark_usage;
 pub mod check_store;
 pub mod cli_install;
 mod commands;
