@@ -68,6 +68,7 @@ pub enum TitleSource {
 enum TitleTier {
     #[default]
     None,
+    LocalCommand,
     FirstUserMessage,
     ExplicitField,
     Summary,
@@ -86,7 +87,9 @@ impl TitleTier {
     fn as_source(self) -> Option<TitleSource> {
         match self {
             TitleTier::None => None,
-            TitleTier::FirstUserMessage => Some(TitleSource::FirstMessage),
+            TitleTier::LocalCommand | TitleTier::FirstUserMessage => {
+                Some(TitleSource::FirstMessage)
+            }
             TitleTier::ExplicitField => Some(TitleSource::Explicit),
             // Claude's `summary` event is written by the agent's own
             // summarisation step, not by the user — treat it as AI-generated
@@ -570,7 +573,7 @@ fn apply_title_from_value(
     // Tier 1: first user message text. Only set if nothing better has been seen.
     // Skip records flagged synthetic by the agent (e.g. Claude Code's
     // `isMeta: true` caveat preamble) so the next real user record gets a turn.
-    if *tier == TitleTier::None
+    if *tier < TitleTier::FirstUserMessage
         && !value
             .get("isMeta")
             .and_then(|v| v.as_bool())
@@ -580,7 +583,35 @@ fn apply_title_from_value(
     {
         metadata.title = Some(normalize_title(&text));
         *tier = TitleTier::FirstUserMessage;
+    } else if *tier == TitleTier::None
+        && value["type"] == "user"
+        && value["message"]["role"] == "user"
+        && value["isMeta"] != true
+        && value["isSidechain"] != true
+        && let Some(command) = value["message"]["content"]
+            .as_str()
+            .and_then(claude_command_name)
+    {
+        metadata.title = Some(command.to_owned());
+        *tier = TitleTier::LocalCommand;
     }
+}
+
+/// Use only the command name when a Claude session has no prompt. Arguments
+/// and local output can contain credentials.
+fn claude_command_name(content: &str) -> Option<&str> {
+    let (name, rest) = content
+        .trim_start()
+        .strip_prefix("<command-name>")?
+        .split_once("</command-name>")?;
+    let command = name.strip_prefix('/')?;
+    (!command.is_empty()
+        && command.len() <= 64
+        && command
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+        && rest.trim_start().starts_with("<command-message>"))
+    .then_some(name)
 }
 
 // Diverged for Desktop: extract user-message text from a record. Handles:
@@ -2536,6 +2567,21 @@ also not json {{{{
         assert_eq!(
             metadata.title.as_deref(),
             Some("the current branch supports Zed editor AI sessions. Review now.")
+        );
+    }
+
+    #[test]
+    fn command_only_title_excludes_arguments_and_local_output() {
+        let command = r#"{"type":"user","message":{"role":"user","content":"<command-name>/login</command-name>\n<command-message>login</command-message>\n<command-args>private</command-args>"}}"#;
+        let output = r#"{"type":"user","message":{"role":"user","content":"<local-command-stdout>private</local-command-stdout>"}}"#;
+        let metadata = parse_session_metadata_str(&format!("{command}\n{output}"));
+        assert_eq!(metadata.title.as_deref(), Some("/login"));
+        assert_eq!(metadata.title_source, Some(TitleSource::FirstMessage));
+        assert!(claude_command_name("<command-name>/login private</command-name><command-message>login</command-message>").is_none());
+        assert!(
+            parse_session_metadata_str(&command.replace("\"type\"", "\"isMeta\":true,\"type\""))
+                .title
+                .is_none()
         );
     }
 

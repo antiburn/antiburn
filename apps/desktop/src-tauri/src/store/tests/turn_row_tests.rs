@@ -11,7 +11,7 @@ use super::*;
 #[test]
 fn the_migration_ladder_reaches_the_turn_row_schema() {
     // Pin the count so each new migration requires an explicit test update.
-    assert_eq!(super::schema::MIGRATIONS.len(), 109);
+    assert_eq!(super::schema::MIGRATIONS.len(), 110);
 
     let store = store();
     assert_eq!(
@@ -53,6 +53,36 @@ fn the_migration_ladder_reaches_the_turn_row_schema() {
         )
         .unwrap();
     assert!(normalized_fields_column);
+}
+
+#[test]
+fn title_refresh_only_invalidates_unnamed_claude_file_previews() {
+    let store = store();
+    let mut unnamed = session("unnamed", 1);
+    unnamed.title = None;
+    unnamed.title_source = None;
+    unnamed.activity_cursor = "[1]".into();
+    let mut named = session("named", 2);
+    named.activity_cursor = "[2]".into();
+    let mut retry = unnamed.clone();
+    retry.key.session_id = "retry".into();
+    retry.activity_cursor = "retry-activity:3".into();
+    store
+        .upsert_sessions(&[unnamed, named, retry], &[])
+        .unwrap();
+    let db = store.lock();
+    db.execute_batch(super::schema::MIGRATIONS[109]).unwrap();
+    let cursor = |id: &str| {
+        db.query_row(
+            "SELECT activity_cursor FROM session WHERE session_id=?1",
+            [id],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(cursor("unnamed"), "");
+    assert_eq!(cursor("named"), "[2]");
+    assert_eq!(cursor("retry"), "retry-activity:3");
 }
 
 #[test]
