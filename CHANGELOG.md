@@ -30,6 +30,8 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
 
 ### Fixed
 
+- Sync now checks beyond the first 512 session stores. If Desktop cannot
+  verify access to a store, it shows that the check is incomplete.
 - Burn checks now pick up OpenCode tool calls they previously missed.
   You can see when checks are waiting for more evidence or showing an
   earlier result.
