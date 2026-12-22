@@ -50,13 +50,23 @@ async fn observation(
     time: i64,
     format: CaptureSourceKind,
 ) -> SourceObservation {
+    scoped_observation(queue, ROOT, index, time, format).await
+}
+
+async fn scoped_observation(
+    queue: &Queue,
+    scope: &str,
+    index: usize,
+    time: i64,
+    format: CaptureSourceKind,
+) -> SourceObservation {
     let id = format!("session-{index}");
     let (provider, location) = match format {
         CaptureSourceKind::OpenCodeSqliteV2 => ("opencode", "/synthetic/opencode.db"),
         CaptureSourceKind::PiJsonl => ("pi", "/synthetic/session.jsonl"),
         _ => unreachable!(),
     };
-    let source_id = format!("{ROOT}/{provider}/{id}");
+    let source_id = format!("{scope}/{provider}/{id}");
     let fence = queue
         .begin_observation(&workspace("personal").owner, &source_id)
         .await
@@ -84,13 +94,13 @@ async fn observation(
             native_session_id: id,
             native_agent_id: None,
             pi_parent_ids: Vec::new(),
-            source_scope_id: ROOT.into(),
+            source_scope_id: scope.into(),
         },
         source_version: "version".into(),
         verified_no_work: false,
         title_fingerprint: None,
         evidence: SourceEvidence {
-            source_scope: ROOT.into(),
+            source_scope: scope.into(),
             read_at_ms,
             activity,
             routes: vec![RouteEvidence::OwnedCwd(path(&["folder-0"], None))],
@@ -454,6 +464,110 @@ async fn lookup_page_preserves_order_and_rechecks_authority_on_each_pass() {
     );
 }
 
+#[tokio::test]
+async fn final_receipts_keep_previous_checks_and_bind_only_current_matches() {
+    let (temp, queue, policy) = setup(1, 2, false).await;
+    let time = now_ms() - 10;
+    let mut reads = Vec::new();
+    for index in 0..3 {
+        let mut read = observation(&queue, index, time, CaptureSourceKind::OpenCodeSqliteV2).await;
+        read.locator.location = temp.path().join("opencode.db");
+        read.capture_folders = vec![temp.path().to_owned()];
+        read.recorded_cwds = Some(read.capture_folders.clone());
+        reads.push(read);
+    }
+    reads[1].verified_no_work = true;
+    reads[1].source_version.clear();
+    queue
+        .restore_acceptances(
+            policy.revision,
+            vec![LookupAcceptance {
+                workspace: workspace("personal"),
+                source_id: reads[2].source_id.clone(),
+                activity_sha256: reads[2].lookup_digest().unwrap(),
+                capture_id: "accepted-2".into(),
+                source_fingerprint: "a".repeat(64),
+            }],
+        )
+        .await
+        .unwrap();
+    let mut inputs = reads.iter_mut().collect::<Vec<_>>();
+    assert_eq!(
+        queue.apply_lookup_page(&policy, &mut inputs).await.unwrap(),
+        [false, false, true]
+    );
+    assert!(!reads[0].verified_no_work);
+    assert_eq!(reads[0].source_version, "version");
+    assert!(reads[1].verified_no_work && reads[2].verified_no_work);
+    assert!(reads[2].source_version.is_empty());
+
+    let next = queue
+        .write(move |tx| {
+            Queue::extend_folder_scopes_in(
+                tx,
+                &workspace("personal").owner,
+                policy.revision,
+                &[("folder-0".into(), workspace("personal"))].into(),
+                &["new-project".into()].into(),
+            )
+        })
+        .await
+        .unwrap();
+    assert_ne!(next.revision, policy.revision);
+    let current = queue
+        .load_policy(&workspace("personal").owner)
+        .await
+        .unwrap();
+    assert!(!queue.verify_lookup(&current, &mut reads[2]).await.unwrap());
+}
+
+#[tokio::test]
+async fn reevaluation_routes_only_the_approved_scope_in_a_mixed_page() {
+    let temp = tempfile::tempdir().unwrap();
+    let queue = Queue::open(temp.path().join("queue.sqlite")).await.unwrap();
+    let time = now_ms() - 10;
+    for scope in [SCOPE, ROOT] {
+        let mut read = scoped_observation(&queue, scope, 0, time, CaptureSourceKind::PiJsonl).await;
+        read.locator.location = temp.path().join("session.jsonl");
+        read.capture_folders = vec![temp.path().to_owned()];
+        read.recorded_cwds = Some(read.capture_folders.clone());
+        let mut input = page(0, 0, vec![read], false);
+        input.root = scope.into();
+        assert_eq!(
+            queue
+                .submit_source_page(input)
+                .await
+                .unwrap()
+                .new_deliveries,
+            0
+        );
+    }
+    let proposed = choices([folder("folder-0", "personal", None)]);
+    let authority = access(&proposed);
+    queue
+        .save_policy(
+            &workspace("personal").owner,
+            0,
+            proposed,
+            authority,
+            now_ms(),
+        )
+        .await
+        .unwrap();
+    assert!(queue.reevaluate_saved_page().await.unwrap());
+    let (count, source) = queue
+        .read(|tx| {
+            Ok::<_, PolicyError>(tx.query_row(
+                "SELECT count(*), min(source_id) FROM sync_deliveries",
+                [],
+                |row| Ok((row.get::<_, usize>(0)?, row.get::<_, String>(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!((count, source), (1, format!("{SCOPE}/pi/session-0")));
+}
+
 async fn receipt_pages(queue: &Queue, policy: &PolicySnapshot) {
     let mut routing = Samples::default();
     let mut lookup = Samples::default();
@@ -500,11 +614,12 @@ async fn receipt_pages(queue: &Queue, policy: &PolicySnapshot) {
             .restore_acceptances(policy.revision, receipts)
             .await
             .unwrap();
-        for read in &mut reads {
-            let started = Samples::start();
-            assert!(queue.verify_lookup(policy, read).await.unwrap());
-            verification.record(started);
-        }
+        let mut inputs = reads.iter_mut().collect::<Vec<_>>();
+        let started = Samples::start();
+        let bindings = queue.apply_lookup_page(policy, &mut inputs).await.unwrap();
+        verification.record(started);
+        assert_eq!(bindings, vec![true; reads.len()]);
+        assert!(reads.iter().all(|read| read.verified_no_work));
         let input = page(policy.revision, sequence, reads, start + 8 < 5230);
         let started = Samples::start();
         let result = queue.submit_source_page(input).await.unwrap();
@@ -514,16 +629,19 @@ async fn receipt_pages(queue: &Queue, policy: &PolicySnapshot) {
     }
     assert_eq!(
         (sequence, lookup.elapsed.len(), verification.elapsed.len()),
-        (654, 654, 5230)
+        (654, 654, 654)
     );
     assert_eq!(routing.grants, 0);
     let grants_per_scope = policy.approvals_for_scope(ROOT).count();
     assert_eq!(lookup.grants, 2 * grants_per_scope * lookup.elapsed.len());
-    assert!(verification.grants <= grants_per_scope * verification.elapsed.len());
+    assert_eq!(
+        verification.grants,
+        grants_per_scope * verification.elapsed.len()
+    );
     assert!(pages.grants <= grants_per_scope * pages.elapsed.len());
     routing.report("resolve");
     lookup.report("lookup and selection per page");
-    verification.report("verify restored receipt");
+    verification.report("verify restored receipts per page");
     pages.report("submit page");
     let revision = policy.revision;
     let read = observation(queue, 5230, time, CaptureSourceKind::OpenCodeSqliteV2).await;

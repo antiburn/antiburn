@@ -2083,8 +2083,13 @@ fn reevaluate_page(tx: &Transaction<'_>) -> Result<bool> {
         return Ok(false);
     };
     let policy_owner = serde_json::from_str(&owner)?;
-    require_revision(tx, &policy_owner, revision)?;
-    let mut policies = std::collections::BTreeMap::new();
+    let mut policy = PolicyStore::load_choices(tx, &policy_owner)?;
+    if policy.revision != revision {
+        return Err(PolicyError::StaleRevision {
+            current: policy.revision,
+        });
+    }
+    let mut grants = std::collections::BTreeMap::new();
     let mut statement = tx.prepare(
         "SELECT source_id, observation, seen_sequence FROM sync_source_observations o
          WHERE owner = ?1 AND source_id >= ?2 AND (source_id > ?2 OR ?4)
@@ -2120,11 +2125,11 @@ fn reevaluate_page(tx: &Transaction<'_>) -> Result<bool> {
         }
         let read: SavedObservation = serde_json::from_slice(&bytes)?;
         let scope = &read.evidence.source_scope;
-        let policy = match policies.entry(scope.clone()) {
+        let scoped = match grants.entry(scope.clone()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(PolicyStore::load_for_scope(tx, &policy_owner, scope)?)
-            }
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                PolicyStore::grants_for_scope(tx, &policy_owner, revision, scope)?,
+            ),
         };
         let source = row.get::<_, String>(0)?;
         let sequence = row.get::<_, i64>(2)?;
@@ -2137,7 +2142,10 @@ fn reevaluate_page(tx: &Transaction<'_>) -> Result<bool> {
             position.incomplete = saved_position.incomplete;
             position.workspace_access = saved_position.workspace_access;
         }
-        let turn = route_observation(tx, &owner, policy, &read, &mut position, &mut remaining)?;
+        // Keep the choices for this transaction and expose only this store's grants.
+        policy.approvals = std::mem::take(scoped);
+        let turn = route_observation(tx, &owner, &policy, &read, &mut position, &mut remaining)?;
+        *scoped = std::mem::take(&mut policy.approvals);
         last = Some(source);
         if !turn.complete {
             next_routing = Some(serde_json::to_string(&(sequence, position))?);

@@ -304,15 +304,42 @@ impl Queue {
         observation: &mut SourceObservation,
     ) -> Result<bool> {
         observation.verified_no_work = false;
-        let status = self
-            .lookup_page(policy, &[observation], LookupCheck::Receipts)
-            .await?
-            .remove(0);
-        if status.all_restored {
-            observation.source_version.clear();
-            observation.verified_no_work = true;
+        Ok(self.apply_lookup_page(policy, &mut [observation]).await?[0])
+    }
+
+    /// Check final receipts for one provider page after all requests finish.
+    /// Return one binding flag per input. Leave earlier verified reads alone.
+    /// Routing checks the revision and receipts again when the page commits.
+    pub async fn apply_lookup_page(
+        &self,
+        policy: &PolicySnapshot,
+        observations: &mut [&mut SourceObservation],
+    ) -> Result<Vec<bool>> {
+        if observations.len() > MAX_BATCH_DELIVERIES {
+            return Err(PolicyError::InvalidRecord);
         }
-        Ok(status.any_restored)
+        let reads = observations
+            .iter()
+            .filter(|read| !read.verified_no_work)
+            .map(|read| &**read)
+            .collect::<Vec<_>>();
+        let statuses = self
+            .lookup_page(policy, &reads, LookupCheck::Receipts)
+            .await?;
+        let mut bound = vec![false; observations.len()];
+        for ((index, read), status) in observations
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, read)| !read.verified_no_work)
+            .zip(statuses)
+        {
+            bound[index] = status.any_restored;
+            if status.all_restored {
+                read.source_version.clear();
+                read.verified_no_work = true;
+            }
+        }
+        Ok(bound)
     }
 
     async fn lookup_page(

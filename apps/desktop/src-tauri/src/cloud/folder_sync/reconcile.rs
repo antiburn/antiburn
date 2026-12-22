@@ -479,13 +479,16 @@ pub(super) async fn finish_page(
         .collect();
     let result = async {
         page.restore(&mut pending).await?;
-        let mut observations = Vec::new();
-        for mut source in pending {
-            let bound = !source.observation.verified_no_work
-                && queue
-                    .apply_lookup(policy, &mut source.observation)
-                    .await
-                    .map_err(|_| CoverageGap::StorageUnavailable)?;
+        let mut reads = pending
+            .iter_mut()
+            .map(|source| &mut source.observation)
+            .collect::<Vec<_>>();
+        let bindings = queue
+            .apply_lookup_page(policy, &mut reads)
+            .await
+            .map_err(|_| CoverageGap::StorageUnavailable)?;
+        let mut observations = Vec::with_capacity(pending.len());
+        for (source, bound) in pending.into_iter().zip(bindings) {
             observations.push(observe::finish(app, account, source, limits.clone(), bound).await?);
         }
         Ok(observations)
