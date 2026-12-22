@@ -2,16 +2,31 @@ const SKILL: &str = include_str!("../skills/antiburn/SKILL.md");
 
 #[test]
 fn skill_distinguishes_local_truncation_from_cloud_paging() {
-    let text = SKILL.split_whitespace().collect::<Vec<_>>().join(" ");
-    for rule in [
-        "Local search has no cursor",
-        "`page.truncated` is `true`",
-        "Narrow the query or raise `--limit` to 100",
-        "at most 100 results per page",
-        "until `page.next_cursor` is `null`",
-        "stop early or miss a page, report a partial count",
+    let mut sections = SKILL
+        .split("\n## ")
+        .filter_map(|s| s.strip_prefix("Paging\n"));
+    let paging = sections.next().expect("missing Paging section");
+    assert!(sections.next().is_none(), "duplicate Paging section");
+    let (local, cloud) = paging.split_once("**Cloud search**").unwrap();
+    for token in [
+        "**Local search**",
+        "page.truncated",
+        "--limit",
+        "100",
+        "partial",
     ] {
-        assert!(text.contains(rule), "missing search guidance: {rule}");
+        assert!(local.contains(token), "missing local rule: {token}");
+    }
+    assert!(!local.contains("--after"));
+    for token in [
+        "page.next_cursor",
+        "--after",
+        "null",
+        "100",
+        "repeat",
+        "partial",
+    ] {
+        assert!(cloud.contains(token), "missing Cloud rule: {token}");
     }
 }
 
