@@ -114,11 +114,11 @@ impl DispatchGuard {
         self.check_in(&tx, delivery)
     }
 
-    /// Yield if the scheduler would now select another transfer. Include
-    /// active rows so a competing claim can only cause an extra yield.
+    /// Yield to newer waiting work. The other slot already owns its transfer.
     pub(crate) fn still_first(
         &self,
         delivery: &Delivery,
+        other_transfer: Option<String>,
     ) -> std::result::Result<bool, TransportError> {
         self.check_owner()?;
         let mut connection = open(&self.queue).map_err(|_| TransportError::Offline)?;
@@ -126,8 +126,13 @@ impl DispatchGuard {
             .transaction()
             .map_err(|_| TransportError::Offline)?;
         self.check_in(&tx, delivery)?;
+        let active = [
+            other_transfer.unwrap_or_default(),
+            String::new(),
+            String::new(),
+        ];
         let (first, _) = super::Lane::Transfer
-            .next_id(&tx, super::now_ms(), &Default::default(), None)
+            .next_id(&tx, super::now_ms(), &active, None)
             .map_err(|_| TransportError::Offline)?;
         Ok(first.as_ref() == Some(&delivery.identity.capture_id))
     }

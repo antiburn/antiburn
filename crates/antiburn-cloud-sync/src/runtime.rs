@@ -187,6 +187,8 @@ pub struct Runtime<T> {
 
 struct Worker<T> {
     queue: Queue,
+    // Only the scheduler changes this list. Copy IDs before any queue I/O.
+    transfer_ids: tokio::sync::Mutex<Vec<String>>,
     owner: WorkerOwner,
     limits: Limits,
     providers: Providers,
@@ -247,6 +249,7 @@ impl<T: TransportFactory> Runtime<T> {
             observer: None,
             worker: Arc::new(Worker {
                 queue,
+                transfer_ids: tokio::sync::Mutex::new(Vec::with_capacity(TRANSFER_SLOTS)),
                 owner: WorkerOwner {
                     database: Arc::new(owner),
                     spool: Arc::new(spool),
@@ -271,7 +274,7 @@ impl<T: TransportFactory> Runtime<T> {
         let mut exports = JoinSet::new();
         let mut transfers = JoinSet::new();
         let mut export_id = String::new();
-        let mut transfer_ids = Vec::with_capacity(TRANSFER_SLOTS);
+        let transfer_ids = &self.worker.transfer_ids;
         let mut check_policy = true;
         let mut check_capacity = true;
         let mut full_spool = None;
@@ -316,15 +319,19 @@ impl<T: TransportFactory> Runtime<T> {
                         ..Schedule::default()
                     }
                 } else {
+                    let active = {
+                        let ids = transfer_ids.lock().await;
+                        [
+                            ids.first().cloned().unwrap_or_default(),
+                            ids.get(1).cloned().unwrap_or_default(),
+                            export_id.clone(),
+                        ]
+                    };
                     self.queue
                         .schedule(
                             exports.is_empty(),
                             full_spool.clone(),
-                            [
-                                transfer_ids.first().cloned().unwrap_or_default(),
-                                transfer_ids.get(1).cloned().unwrap_or_default(),
-                                export_id.clone(),
-                            ],
+                            active,
                             expiry_notified_through_ms,
                             self.worker.owner.clone(),
                             self.observer.clone(),
@@ -342,7 +349,10 @@ impl<T: TransportFactory> Runtime<T> {
                     if stopped(&stop) {
                         break;
                     }
-                    transfer_ids.push(work.delivery.identity.capture_id.clone());
+                    transfer_ids
+                        .lock()
+                        .await
+                        .push(work.delivery.identity.capture_id.clone());
                     self.spawn_lane(&mut transfers, work, stop.clone())?;
                 }
                 // Keep activity across immediately ready turns of the same delivery.
@@ -381,7 +391,7 @@ impl<T: TransportFactory> Runtime<T> {
                     Some(result) = transfers.join_next() => {
                         let (result, activity) = result.map_err(|_| RuntimeError::WorkerStopped)?;
                         let result = result?;
-                        transfer_ids.retain(|id| id != &result.0);
+                        transfer_ids.lock().await.retain(|id| id != &result.0);
                         check_capacity |= matches!(result.1, Outcome::Released);
                         self.checkpoint(result, activity.as_deref()).await?;
                         previous_activity = activity;
@@ -904,7 +914,13 @@ impl<T: TransportFactory> Worker<T> {
         let mut result = claim.resume_transfer_turn(&mut transport, |claim, entry| {
             // Preserve the first receipt in Settings even if the next PUT stalls.
             // Any failed check ends this turn. The next claim starts with status.
-            if stopped(stop) || !guard.still_first(delivery)? {
+            let other = self
+                .transfer_ids
+                .blocking_lock()
+                .iter()
+                .find(|id| **id != delivery.identity.capture_id)
+                .cloned();
+            if stopped(stop) || !guard.still_first(delivery, other)? {
                 return Ok(false);
             }
             tokio::runtime::Handle::current()

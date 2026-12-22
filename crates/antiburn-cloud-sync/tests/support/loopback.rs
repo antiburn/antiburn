@@ -33,6 +33,8 @@ pub struct Loopback {
 
 #[derive(Default)]
 pub struct State {
+    pub keep_alive: bool,
+    pub connections: usize,
     pub request_delay: Duration,
     pub confirmation_delay: Duration,
     pub request_count: usize,
@@ -363,9 +365,12 @@ async fn write_response(
         serde_json::to_vec(body).unwrap()
     };
     let mut headers = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n",
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\n",
         body.len()
     );
+    if !shared.lock().unwrap().keep_alive {
+        headers.push_str("Connection: close\r\n");
+    }
     if let Some((id, expiry)) = attempt {
         write!(
             headers,
@@ -383,21 +388,38 @@ async fn write_response(
 }
 
 async fn serve(stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
+    shared.lock().unwrap().connections += 1;
+    stream.set_nodelay(true).unwrap();
     let mut reader = BufReader::new(stream);
-    let mut first = String::new();
-    if reader.read_line(&mut first).await.unwrap() == 0 {
-        return;
+    loop {
+        let mut first = String::new();
+        if reader.read_line(&mut first).await.unwrap() == 0 {
+            return;
+        }
+        if !serve_request(&mut reader, &first, origin, &shared).await
+            || !shared.lock().unwrap().keep_alive
+        {
+            return;
+        }
     }
+}
+
+async fn serve_request(
+    reader: &mut BufReader<TcpStream>,
+    first: &str,
+    origin: &str,
+    shared: &Mutex<State>,
+) -> bool {
     {
         let mut state = shared.lock().unwrap();
         state.active_requests += 1;
         state.peak_requests = state.peak_requests.max(state.active_requests);
     }
-    let _active = ActiveRequest(&shared);
-    let Some(request) = request(&mut reader, &first, &shared).await else {
-        return;
+    let _active = ActiveRequest(shared);
+    let Some(request) = request(reader, first, shared).await else {
+        return false;
     };
-    let mut stream = reader.into_inner();
+    let stream = reader.get_mut();
     let delay = {
         let mut state = shared.lock().unwrap();
         state.request_count += 1;
@@ -455,12 +477,12 @@ async fn serve(stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             } else {
                 state.requests.get_mut(id).unwrap().parts.insert(key);
                 if std::mem::take(&mut state.lose_put_reply) {
-                    return;
+                    return false;
                 }
                 ("200 OK", &[][..])
             }
         };
-        write_response(&mut stream, &shared, status, &(), None, hints).await;
+        write_response(stream, shared, status, &(), None, hints).await;
     } else {
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
@@ -477,8 +499,8 @@ async fn serve(stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
                 refusal
             };
             if let Some((status, retry_after)) = refusal {
-                write_response(&mut stream, &shared, status, &(), None, &[retry_after]).await;
-                return;
+                write_response(stream, shared, status, &(), None, &[retry_after]).await;
+                return true;
             }
         }
         let (response, release, attempt) = {
@@ -515,9 +537,12 @@ async fn serve(stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
             release.acquire().await.unwrap().forget();
         }
         if let Some((status, body)) = response {
-            write_response(&mut stream, &shared, status, &body, attempt, &[]).await;
+            write_response(stream, shared, status, &body, attempt, &[]).await;
+        } else {
+            return false;
         }
     }
+    true
 }
 
 fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'static str, Value)> {

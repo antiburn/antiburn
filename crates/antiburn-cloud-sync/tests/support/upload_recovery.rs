@@ -323,6 +323,46 @@ async fn invalid_confirmation_cannot_authorize_the_second_grant() {
 }
 
 #[tokio::test]
+async fn a_busy_slot_does_not_force_another_upload_to_repeat_its_preflight() {
+    let server = Loopback::start().await;
+    {
+        let mut state = server.state.lock().unwrap();
+        state.attempt = Some(ATTEMPT);
+        state.keep_alive = true;
+    }
+    let tree = Tree::new();
+    let queue = Queue::open(tree.db_path()).await.unwrap();
+    let newer = tree.pi(&server.service, "newer", 2);
+    let smaller = tree.pi(&server.service, "smaller", 1);
+    let release = server.stall_first_put("newer");
+    queue.enqueue(vec![newer.clone()]).await.unwrap();
+    let runtime = tree
+        .open(queue.clone(), &server.service, providers(), true)
+        .await;
+    let (stop, worker) = start(runtime);
+    until_checked(&server, async || {
+        server.state.lock().unwrap().in_flight == 1
+    })
+    .await;
+    queue.enqueue(vec![smaller.clone()]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), await_receipt(&queue, &smaller))
+        .await
+        .unwrap();
+    release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(10), await_receipt(&queue, &newer))
+        .await
+        .unwrap();
+    stop.send(true).unwrap();
+    worker.await.unwrap().unwrap();
+    server.check();
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.peak_puts, 2);
+    assert_eq!(state.put_order, ["newer", "smaller", "smaller", "newer"]);
+    assert_eq!(state.status_reads.len(), 8);
+    assert!(state.connections < state.request_count);
+}
+
+#[tokio::test]
 async fn only_a_bound_confirmation_skips_the_next_preflight() {
     for (attempt, probes) in [(None, [1, 3]), (Some(ATTEMPT), [1, 2])] {
         let server = Loopback::start().await;

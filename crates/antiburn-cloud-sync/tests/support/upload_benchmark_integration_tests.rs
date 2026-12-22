@@ -3,6 +3,23 @@
 use super::*;
 use std::time::Instant;
 
+#[derive(Default)]
+struct TransferClaims(AtomicUsize);
+
+impl SyncObserver for TransferClaims {
+    fn claim(
+        &self,
+        _: &rusqlite::Transaction<'_>,
+        _: &Delivery,
+        preparing: bool,
+    ) -> Option<Box<dyn DeliveryActivity>> {
+        if !preparing {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        None
+    }
+}
+
 fn setting(name: &str, choices: &[usize]) -> usize {
     let Some(value) = std::env::var_os(name) else {
         return choices[0];
@@ -20,11 +37,14 @@ async fn synthetic_upload_backfill() {
     let confirmation = setting("ANTIBURN_BENCH_CONFIRM_MS", &[0, 100, 500]);
     let team = setting("ANTIBURN_BENCH_TEAM", &[0, 1]);
     let chunks = setting("ANTIBURN_BENCH_CHUNKS", &[2, 0, 1, 16, 32]);
+    let bound = setting("ANTIBURN_BENCH_BOUND", &[0, 1]) == 1;
     let order = |i: usize| (2 * i + 1 - team) as i64;
     let tree = Tree::new();
     let server = Loopback::start().await;
     {
         let mut state = server.state.lock().unwrap();
+        state.keep_alive = true;
+        state.attempt = bound.then_some(ATTEMPT);
         if chunks > 2 {
             // The largest fixture has 240 MiB of padding plus the header and metadata.
             state.limit = Some(256 * 1024 * 1024);
@@ -57,7 +77,8 @@ async fn synthetic_upload_backfill() {
         assert_eq!(queue.enqueue(page.to_vec()).await.unwrap(), page.len());
     }
     let admission_us = begin.elapsed().as_micros();
-    let (stop, worker) = start(runtime);
+    let claims = Arc::new(TransferClaims::default());
+    let (stop, worker) = start(runtime.with_observer(claims.clone()));
     let drain = async {
         let newest = &deliveries[0];
         await_receipt(&queue, newest).await;
@@ -112,12 +133,16 @@ async fn synthetic_upload_backfill() {
         receipts
     );
     assert_eq!(state.put_order.len(), count * chunks.min(2) + chunks);
+    assert!(state.connections < state.request_count);
+    assert!(state.peak_puts <= 2);
     println!(
         "desktop-work {}",
         serde_json::json!({
             "workload":"upload", "sessions":count, "team":team, "chunks":chunks,
             "rttMs":delay, "confirmationMs":confirmation, "receipts":receipts,
             "requests":state.request_count, "puts":state.put_order.len(),
+            "connections":state.connections, "attemptBound":bound,
+            "transferClaims":claims.0.load(Ordering::Relaxed),
             "bytes":state.put_bytes.values().sum::<u64>(), "peakPuts":state.peak_puts,
             "statusReads":state.status_reads.len(), "admissionUs":admission_us,
             "newestUs":first_us, "editUs":edit_us, "elapsedUs":elapsed_us

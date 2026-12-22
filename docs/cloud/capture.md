@@ -838,8 +838,9 @@ not establish integrity acceptance. Plan and confirmed status survive restart.
 The worker can send two parts during one claim. It saves the first receipt
 before sending the second part. Only a receipt for the same unexpired attempt
 can replace the next status check. The worker rechecks access, approval,
-priority, and shutdown before it continues. After a restart or an uncertain
-response, it checks service status again. A pending finalization releases
+priority, and shutdown before it continues. It yields to newer ready work
+unless the other transfer slot already owns that work. After a restart or an
+uncertain response, it checks service status again. A pending finalization releases
 the transfer slot and delays the first repeat poll by 250 ms.
 
 Completion intent is durable before submission. A lost completion response may
