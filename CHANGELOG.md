@@ -22,12 +22,18 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
 ### Changed
 
 - Desktop uses less CPU when checking your session history for changes.
+- Sync reuses connections when checking Team access. Settings shows when
+  Desktop is preparing, uploading, or waiting for confirmation.
 - Recent activity now reflects work that Claude Code subagents do after
   the main session goes quiet.
 
 ### Fixed
 
-- Burn Checks now pick up OpenCode tool calls they previously missed.
+- Burn checks now pick up OpenCode tool calls they previously missed.
+  You can see when checks are waiting for more evidence or showing an
+  earlier result.
+- Fixed activity dates for large Claude Code sessions. Antigravity tool
+  results now keep other pending calls separate.
 - Fixed a bug that could cause Desktop to miss edits after an interrupted
   session scan.
 - If an upload gets stuck, **Sync now** can retry checking its status or

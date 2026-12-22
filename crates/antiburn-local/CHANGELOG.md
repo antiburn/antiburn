@@ -25,6 +25,8 @@ version and refuses the release if there is none.
   If a snapshot's revision differs from `RESUME_SNAPSHOT_REVISION`, discard it
   and read the source again.
   The reader checks all consumed bytes and requires a complete record.
+- Reparse saved sources with parser 69. Compatible live delivery cursors
+  retain their progress, including receipts from parser 68.
 - `PremiumPolicy` adds `exact` for reviewed model IDs. Callers that construct
   the policy directly must supply this set.
 - Pi discovery checks saved workers under the parent session stem. It
@@ -34,6 +36,8 @@ version and refuses the release if there is none.
 
 - OpenCode V2 reads separate tool parts and includes them in source
   fingerprints. It keeps aggregate usage separate from retained requests.
+- Antigravity named results consume only the matching pending call.
+  Conflicting model records leave the model unknown.
 - Scoped reads check the selected store and session identity. Codex title
   lookups use the store that owns the rollout.
 
