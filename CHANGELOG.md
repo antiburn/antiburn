@@ -11,6 +11,11 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
 
 ## [Unreleased]
 
+### Removed
+
+- On macOS, Desktop no longer checks free disk space, shows it in the menu
+  bar, or sends low disk space warnings. Desktop still reports failed saves.
+
 ## [0.14.0] - 2026-12-15
 
 Desktop now keeps saved sessions and analysis locally for **30 days after

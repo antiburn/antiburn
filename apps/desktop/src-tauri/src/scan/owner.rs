@@ -855,6 +855,7 @@ async fn run_with_titles(
     let mut overflow = false;
     let mut completed = 0;
     let mut found = 0;
+    let mut admitted = progress::AdmittedCounts::default();
     let mut poll = tokio::time::interval(Duration::from_millis(100));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut next_probe = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1080,6 +1081,7 @@ async fn run_with_titles(
                 let Some(result) = result else { continue; };
                 let id = match &result { Ok((id, _)) => *id, Err(error) => error.id() };
                 let captured = fingerprint_keys.remove(&id).expect("each hash has an owner");
+                let changed_key = captured.key.clone();
                 match result {
                     Ok((_, (log, pending, fingerprint))) => {
                         let mut completed = false;
@@ -1172,6 +1174,9 @@ async fn run_with_titles(
                         writer.fail(anyhow::anyhow!("Source fingerprint task failed: {error}"));
                     },
                 }
+                if let Some(app) = app {
+                    crate::insights_worker::announce_hygiene(app, &changed_key);
+                }
             }
             title = titles.recv(), if !titles.is_closed() || !titles.is_empty() => {
                 match title {
@@ -1235,18 +1240,9 @@ async fn run_with_titles(
                     Some(mut batch) => {
                         batch.candidates.retain(|log| !admitted_pages.covers(log));
                         found += batch.candidates.len();
-                        if let Some(app) = app {
+                        if let Some(app) = app.filter(|_| policy.progress) {
                             let status = app.state::<ScanController>().update(|status| {
-                                status.sessions = found;
-                                if policy.progress
-                                    && let Some(entry) = status
-                                        .found_by_agent
-                                        .iter_mut()
-                                        .find(|entry| entry.agent == batch.agent.slug())
-                                {
-                                    entry.sessions += batch.candidates.len();
-                                    entry.done |= batch.complete;
-                                }
+                                status.read.total = found.max(completed);
                             });
                             let _ = app.emit(EVENT_PROGRESS, status);
                         }
@@ -1436,6 +1432,7 @@ async fn run_with_titles(
                             PreparationOutcome::Rejected(key) | PreparationOutcome::ExcludedRepository(key, _) => Some(key),
                             _ => None,
                         };
+                        let was_admitted = policy.progress && matches!(writer.outcomes.get(&key), Some(AttemptOutcome::Accepted(..)));
                         if parsed_key.is_some_and(|parsed| parsed != &key) {
                             writer.fail(anyhow::anyhow!("Session identity changed during preparation"));
                         } else {
@@ -1493,6 +1490,10 @@ async fn run_with_titles(
                             if !owners.values().any(|owner| owner.session_key.as_ref() == Some(&key)) { selected.remove(&key); }
                             writer.previous_records.remove(&key);
                         }
+                        if policy.progress {
+                            let accepted = matches!(writer.outcomes.get(&key), Some(AttemptOutcome::Accepted(..)));
+                            admitted.set(&key, was_admitted, accepted);
+                        }
                     }
                     Ok((_, PreparedTask::Identity(Ok(None), _))) => {}
                     Ok((_, PreparedTask::Identity(Err(error), _))) => writer.fail(error),
@@ -1525,6 +1526,7 @@ async fn run_with_titles(
                         let status = app.state::<ScanController>().update(|status| {
                             status.phase = ScanPhase::Reading;
                             status.read = ReadProgress { completed, total: found.max(completed) };
+                            admitted.publish(status, &gate);
                         });
                         let _ = app.emit(EVENT_PROGRESS, status);
                         last_progress = Instant::now();

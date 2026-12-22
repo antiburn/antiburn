@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { INITIAL_SESSION_HYGIENE } from "../../lib/presentation/sessionHygiene"
+import { sessionHygieneExplainers } from "../../lib/presentation/sessionHygiene"
 import type { ActiveSessionsSummary, SessionBucket } from "../../lib/types/session"
 import {
   SessionDetailPresentation,
@@ -84,8 +84,8 @@ function view(over: Partial<SessionDetailPresentationProps> = {}) {
     summary: summary(),
     loading: false,
     hygiene: {
-      badges: INITIAL_SESSION_HYGIENE.badges.map((badge) => ({
-        ...badge,
+      badges: sessionHygieneExplainers().map(({ id }) => ({
+        id,
         status: "clean" as const,
         notAssessedReason: null,
       })),

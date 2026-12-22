@@ -40,6 +40,7 @@ pub(crate) mod codex_rollout_checkpoint;
 mod evidence_queue;
 pub(crate) mod memories;
 pub(crate) mod native_tool_results;
+pub(crate) mod v2_assessment;
 pub use native_tool_results::{ToolResultBatch, ToolResultPublishOptions};
 pub(crate) mod burn_checks;
 pub(crate) mod folder_session_evidence;
@@ -130,14 +131,14 @@ use session_persistence::*;
 pub use session_persistence::{FencedTurnRowStore, HygieneSummaryRow, iso_from_epoch, now_rfc3339};
 
 pub use model::{
-    ActiveCursor, AnalysisRecord, AppSettings, DisabledAgents, DiskSpaceDisplay, EvidenceClaim,
-    EvidenceCompletion, EvidenceFailure, EvidenceRow, EvidenceStatus, HiddenMeters, Incarnation,
-    MAX_ACTIVITY_DAYS, MILESTONE_OPTIONS, MIN_ACTIVITY_DAYS, Milestones, NudgePlacement,
-    OwningSession, Presence, ProjectionRevisions, PublishedEvidence, PublishedModel, RelationKind,
-    RelationRecord, Remediation, RemediationEvidenceGuard, RemediationRecord, RemediationResult,
-    RemediationState, RepositoryRecord, Revision, SessionActivityKey, SessionBadgeMetric,
-    SessionKey, SessionRecord, SidebarUsagePatch, SourcePublishMode, SourcePublishOutcome,
-    SourceVersionState, ThemePreference, UsageEvidenceRecord, WorkingWeek,
+    ActiveCursor, AnalysisRecord, AppSettings, DisabledAgents, EvidenceClaim, EvidenceCompletion,
+    EvidenceFailure, EvidenceRow, EvidenceStatus, HiddenMeters, Incarnation, MAX_ACTIVITY_DAYS,
+    MILESTONE_OPTIONS, MIN_ACTIVITY_DAYS, Milestones, NudgePlacement, OwningSession, Presence,
+    ProjectionRevisions, PublishedEvidence, PublishedModel, RelationKind, RelationRecord,
+    Remediation, RemediationEvidenceGuard, RemediationRecord, RemediationResult, RemediationState,
+    RepositoryRecord, Revision, SessionActivityKey, SessionBadgeMetric, SessionKey, SessionRecord,
+    SidebarUsagePatch, SourcePublishMode, SourcePublishOutcome, SourceVersionState,
+    ThemePreference, UsageEvidenceRecord, WorkingWeek,
 };
 #[cfg(test)]
 pub(crate) use provider_usage_history::PROVIDER_USAGE_RETENTION_KEY;
@@ -376,6 +377,7 @@ pub fn open_read_only(data_dir: &Path, busy_timeout: Duration) -> Result<Connect
 /// without threading `Store` state through every call site as `Arc<Store>`.
 #[derive(Clone)]
 pub struct Store {
+    assessments: Arc<Mutex<v2_assessment::Assessments>>,
     pub(crate) replay_cache: Arc<crate::analysis::ReplayCache>,
     connection: Arc<Mutex<Connection>>,
     onboarding: Arc<Mutex<onboarding::Progress>>,
@@ -650,6 +652,7 @@ impl Store {
     pub fn open_reader(&self, busy_timeout: Duration) -> Result<Store> {
         let connection = open_read_only(&self.state_dir, busy_timeout)?;
         Ok(Store {
+            assessments: Arc::clone(&self.assessments),
             replay_cache: Arc::clone(&self.replay_cache),
             connection: Arc::new(Mutex::new(connection)),
             onboarding: Arc::clone(&self.onboarding),
@@ -679,6 +682,7 @@ impl Store {
         connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
         let store = Store {
+            assessments: Arc::default(),
             replay_cache: Arc::default(),
             onboarding: Arc::new(Mutex::new(onboarding::Progress::default())),
             onboarding_writable: true,
@@ -1131,6 +1135,7 @@ impl Store {
         tx.commit()?;
         if removed > 0 {
             self.destructive_write_epoch.fetch_add(1, Ordering::Release);
+            self.invalidate_hygiene_snapshots();
             let mut state = self
                 .session_write_state
                 .lock()
@@ -2627,6 +2632,7 @@ impl Store {
         reconcile_project_deferrals(&tx)?;
         tx.commit()?;
         self.destructive_write_epoch.fetch_add(1, Ordering::Release);
+        self.invalidate_hygiene_snapshots();
         self.replay_cache.clear();
         let mut state = self
             .session_write_state
@@ -2657,6 +2663,7 @@ impl Store {
         tx.commit()?;
         self.bump_session_key_fence(key);
         self.destructive_write_epoch.fetch_add(1, Ordering::Release);
+        self.invalidate_hygiene_snapshots();
         self.replay_cache.clear();
         Ok(removed.map(|incarnation| (incarnation, revision_of(&connection))))
     }
@@ -2772,6 +2779,7 @@ impl Store {
             sources,
             options,
             &config_attribution,
+            None,
         )
     }
 
@@ -2786,13 +2794,22 @@ impl Store {
         sources: &[SourcePublishOutcome],
         options: ToolResultPublishOptions<'_>,
         config_attribution: &crate::remediation::PublicationConfigAttribution,
+        attempt: Option<&v2_assessment::Attempt>,
     ) -> Result<bool> {
         let source_sets = publication::SourceSets::new(sources)?;
+        let current = attempt.is_none_or(|attempt| attempt.source_is_current(&record.key));
         let remediation_secret = (completion.status == PublishedEvidence::Ready)
             .then(|| self.provider_account_secret())
             .transpose()?;
         let mut connection = self.lock();
         let transaction = connection.transaction()?;
+        if let Some(attempt) = attempt
+            && (!current || !self.assessment_is_current(&transaction, &record.key, attempt)?)
+        {
+            self.reject_v2_publication(&transaction, &record.key, completion.claim_fence, attempt)?;
+            transaction.commit()?;
+            return Ok(false);
+        }
         // The fence every source's rows will share once this pass
         // publishes: the session's existing `published_fence` when it has
         // one (a resumed source's appended rows join the rows already
@@ -2889,6 +2906,7 @@ impl Store {
                        AND session.agent = evidence.agent
                         AND session.session_id = evidence.session_id
                         AND session.source_generation = ?5
+                        AND session.strict_fingerprint_pending = 0
                         AND session.source_fingerprint IS ?24
                 )",
             params![
@@ -2943,6 +2961,11 @@ impl Store {
             // already own the published fence, so preserve published rows.
             drop(transaction);
             let cleanup = connection.transaction()?;
+            evidence_queue::release_superseded_snapshot_in(
+                &cleanup,
+                &record.key,
+                completion.claim_fence,
+            )?;
             evidence_queue::discard_evidence_claim_rows_in(
                 &cleanup,
                 &record.key,
@@ -3120,6 +3143,7 @@ impl Store {
             &self.lock(),
             key,
             crate::retention::unix_now(),
+            false,
             false,
         )
     }

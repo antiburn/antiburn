@@ -1,0 +1,572 @@
+use super::*;
+use crate::dto::{SessionHygienePayload, SessionHygieneStatus};
+use antiburn_local::discovery::agents::opencode::{
+    db_session_admission_revision_connection_with_identity,
+    db_session_fingerprint_snapshot_with_identity,
+};
+use antiburn_local::discovery::source_version::SourceStat;
+use rusqlite::Connection;
+use std::path::{Path, PathBuf};
+
+struct Family {
+    _directory: tempfile::TempDir,
+    writer: Connection,
+    path: PathBuf,
+    identity: String,
+}
+
+impl Family {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.db");
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        writer.execute_batch(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../crates/antiburn-local/src/discovery/agents/tests/fixtures/opencode_pinned_mixed.sql"
+        ))).unwrap();
+        writer.execute_batch(
+            "INSERT INTO session_v2 (id, parent_id, project_id, slug, directory, title, version, time_created, time_updated)
+             VALUES ('ses_parent',NULL,'project','parent','/repo','Parent','2',1000,1000),
+                    ('ses_child','ses_parent','project','child','/repo','Child','2',1000,1000),
+                    ('ses_quiet',NULL,'project','quiet','/repo','Quiet','2',1000,1000);
+             INSERT INTO session_message
+                SELECT 'message_' || id,id,'user',0,1000,1000,'{\"text\":\"input\"}' FROM session_v2;
+             INSERT INTO session_message
+                SELECT 'response_' || id,id,'assistant',1,1001,1001,
+                  '{\"agent\":\"build\",\"model\":{\"id\":\"claude-opus-4-6\",\"providerID\":\"anthropic\"},\"time\":{\"created\":1001,\"completed\":1002},\"tokens\":{\"input\":10,\"output\":2,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"cost\":0.01,\"content\":[{\"type\":\"text\",\"text\":\"output\"}]}'
+                FROM session_v2;
+             UPDATE session_v2 SET tokens_input=10,tokens_output=2,cost=0.01;"
+        ).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let identity = SourceStat::opencode_database_identity(&file).unwrap();
+        Self {
+            _directory: directory,
+            writer,
+            path,
+            identity,
+        }
+    }
+
+    fn admit(&self, store: &Store, id: &str, now: i64) -> SessionKey {
+        let scope = db_session_admission_revision_connection_with_identity(
+            &self.writer,
+            id,
+            &self.identity,
+        )
+        .unwrap();
+        let mut row = record(id);
+        row.key = SessionKey::new("native", "opencode", id);
+        row.source_kind = "providerDb".into();
+        row.source_label = crate::store::selected_source::opencode_v2_source_label(id);
+        row.updated_at_epoch = Some(now);
+        row.cwd = Some("/repo".into());
+        row.activity_cursor = format!(
+            "opencode-admission-v2:{}",
+            serde_json::json!([self.path, id, self.identity, scope])
+        );
+        row.source_fingerprint = None;
+        store
+            .upsert_sessions(std::slice::from_ref(&row), &["opencode"])
+            .unwrap();
+        row.key
+    }
+
+    fn confirm(&self, store: &Store, key: &SessionKey, now: i64) {
+        let pending = store.pending_source_fingerprint(key).unwrap().unwrap();
+        let (_, (hash, rows)) = db_session_fingerprint_snapshot_with_identity(
+            &self.path,
+            key.provider_session_id(),
+            &self.identity,
+            &|| false,
+        )
+        .unwrap();
+        assert!(
+            store
+                .complete_source_fingerprint(
+                    &pending,
+                    &format!("sv1:db:{hash}:{rows}"),
+                    now,
+                    || false
+                )
+                .unwrap()
+        );
+    }
+}
+
+fn displayed(store: &Store, key: &SessionKey) -> SessionHygienePayload {
+    let (row, generation) = store
+        .hygiene_page(std::slice::from_ref(key))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut payload = crate::commands::session_hygiene_payload(row.clone(), generation);
+    store
+        .hygiene_progress(
+            key,
+            row.as_ref(),
+            generation,
+            store.check_preferences_revision().unwrap(),
+            &mut payload,
+        )
+        .unwrap();
+    payload
+}
+
+async fn run(store: &Store, now: i64, before_publish: impl FnOnce() + Send + 'static) -> bool {
+    let change = Mutex::new(Some(before_publish));
+    let runner = |row: &SessionRecord, signal: PassSignal, fence| -> PassFuture {
+        let pass = run_record_pass(row, signal, fence, store.clone());
+        let change = change.lock().unwrap().take().unwrap();
+        Box::pin(async move {
+            let result = pass.await;
+            change();
+            result
+        })
+    };
+    process_next(store, &move || now, &runner, &|_| {}, &|_, _| {}, &|| {})
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn continuous_wal_edits_do_not_postpone_assessments_or_publish_unverified_rows() {
+    let family = Family::new();
+    let state = tempfile::tempdir().unwrap();
+    let mut store = Store::open(state.path()).unwrap();
+    let parent = family.admit(&store, "ses_parent", 1);
+    let quiet = family.admit(&store, "ses_quiet", 0);
+    family.confirm(&store, &quiet, 0);
+    let mut last = None;
+    let mut observed = 0;
+    let mut longest = 0;
+    let mut waiting = 0;
+    for now in (0..43_200).step_by(5) {
+        if now == 21_600 {
+            drop(store);
+            store = Store::open(state.path()).unwrap();
+            store
+                .reconcile_evidence_revisions(&["opencode"], analysis::projection_revisions())
+                .unwrap();
+        }
+        family.writer.execute(
+            "UPDATE session_message SET data = json_object('text', CAST(?1 AS TEXT)), time_updated = ?1
+              WHERE id = CASE WHEN ?1 % 10 = 0 THEN 'message_ses_parent' ELSE 'message_ses_child' END",
+            [now],
+        ).unwrap();
+        family.admit(&store, "ses_parent", now + 1);
+        if !run(&store, now, || {}).await {
+            waiting += 1;
+            continue;
+        }
+        if now == 0 {
+            assert!(run(&store, now, || {}).await);
+            assert!(
+                store
+                    .evidence(&quiet)
+                    .unwrap()
+                    .unwrap()
+                    .published_fence
+                    .is_some()
+            );
+        }
+        let payload = displayed(&store, &parent);
+        assert_eq!(payload.evidence_state, "stale");
+        assert_eq!(payload.checked_at_epoch, Some(now));
+        assert!(
+            payload
+                .badges
+                .iter()
+                .all(|badge| badge.status != SessionHygieneStatus::Clean)
+        );
+        assert!(payload.unused_resources.is_none());
+        longest = longest.max(now - last.unwrap_or(0));
+        last = Some(now);
+        observed += 1;
+        let row = store.evidence(&parent).unwrap().unwrap();
+        assert!(row.published_fence.is_none() && row.evidence_json.is_none());
+        assert_eq!(
+            store
+                .count_turn_rows_for_session(&parent, row.claim_fence)
+                .unwrap(),
+            0
+        );
+    }
+    assert!(observed >= 360 && waiting > 0 && longest <= 120);
+    assert!(43_200 - last.unwrap() <= 120);
+    eprintln!("assessments={observed} waiting={waiting} longest_wait_seconds={longest}");
+    family.confirm(&store, &parent, 43_200);
+    assert!(run(&store, 43_200, || {}).await);
+    assert!(
+        store
+            .evidence(&parent)
+            .unwrap()
+            .unwrap()
+            .published_fence
+            .is_some()
+    );
+    assert!(!run(&store, 43_320, || {}).await);
+}
+
+#[tokio::test]
+async fn idle_pending_families_wait_for_the_hash_and_unreadable_sources_never_pass() {
+    let family = Family::new();
+    let store = store();
+    let parent = family.admit(&store, "ses_parent", 1);
+    assert!(!run(&store, 181, || {}).await);
+    assert_eq!(displayed(&store, &parent).wait_reason, Some("fingerprint"));
+    family.admit(&store, "ses_parent", 200);
+    family
+        .writer
+        .execute_batch("DROP TABLE session_message")
+        .unwrap();
+    assert!(run(&store, 200, || {}).await);
+    let row = store.evidence(&parent).unwrap().unwrap();
+    assert!(row.published_fence.is_none() && row.evidence_json.is_none());
+    assert!(matches!(
+        row.status,
+        EvidenceStatus::Failed | EvidenceStatus::Pending
+    ));
+    assert!(!run(&store, 201, || {}).await);
+    let payload = displayed(&store, &parent);
+    assert!(payload.checked_at_epoch.is_none());
+    assert!(
+        payload
+            .badges
+            .iter()
+            .all(|badge| badge.status == SessionHygieneStatus::NotAssessed)
+    );
+}
+
+#[tokio::test]
+async fn late_assessments_cannot_restore_an_invalidated_family() {
+    for change in [
+        "account",
+        "preferences",
+        "access",
+        "delete",
+        "family",
+        "source",
+        "replace",
+    ] {
+        let family = Family::new();
+        let store = store();
+        let key = family.admit(&store, "ses_parent", 1);
+        assert!(run(&store, 1, || {}).await);
+        assert_eq!(displayed(&store, &key).checked_at_epoch, Some(1));
+        let target = store.clone();
+        let session = key.clone();
+        assert!(
+            run(&store, 31, move || {
+                match change {
+                    "account" => {
+                        assert_eq!(target.invalidate_hygiene_snapshots().len(), 1);
+                    }
+                    "preferences" => {
+                        target
+                            .set_check_enabled(DetectorId::SessionsOverDepth, false)
+                            .unwrap();
+                    }
+                    "access" => target.add_scan_root("/synthetic").unwrap(),
+                    "delete" => {
+                        target.delete_session(&session).unwrap();
+                        family.admit(&target, "ses_parent", 31);
+                    }
+                    "family" => {
+                        family
+                            .writer
+                            .execute("DELETE FROM session_v2 WHERE id='ses_child'", [])
+                            .unwrap();
+                        family.admit(&target, "ses_parent", 31);
+                    }
+                    "source" => {
+                        target
+                            .lock()
+                            .execute("UPDATE session SET fingerprint_source_path = NULL", [])
+                            .unwrap();
+                    }
+                    "replace" => {
+                        replace_file(&family.path);
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(
+                    displayed(&target, &session).checked_at_epoch.is_none(),
+                    "{change}"
+                );
+            })
+            .await
+        );
+        assert!(
+            displayed(&store, &key).checked_at_epoch.is_none(),
+            "{change}"
+        );
+        assert!(
+            store
+                .evidence(&key)
+                .unwrap()
+                .unwrap()
+                .published_fence
+                .is_none()
+        );
+    }
+}
+
+fn replace_file(path: &Path) {
+    std::fs::rename(path, path.with_extension("old")).unwrap();
+    std::fs::write(path, b"replacement").unwrap();
+}
+
+#[test]
+fn wal_rewrite_during_read_cannot_mix_the_hash_and_child_records() {
+    use antiburn_local::analysis::{
+        NormalizedRecord, RecordSink, SessionSummary, SourceFormat, observe_opencode_v2,
+    };
+    struct Rewrite<'a> {
+        writer: &'a Connection,
+        child_records: usize,
+        child: bool,
+    }
+    impl RecordSink for Rewrite<'_> {
+        fn begin_source(&mut self, id: &str) {
+            self.child = id == "ses_child";
+            if !self.child {
+                self.writer
+                    .execute(
+                        "DELETE FROM session_message WHERE session_id='ses_child'",
+                        [],
+                    )
+                    .unwrap();
+            }
+        }
+        fn record(&mut self, _: NormalizedRecord) {
+            if self.child {
+                self.child_records += 1;
+            }
+        }
+        fn finish(&mut self, _: SessionSummary) {}
+    }
+    let family = Family::new();
+    let fingerprint = || {
+        db_session_fingerprint_snapshot_with_identity(
+            &family.path,
+            "ses_parent",
+            &family.identity,
+            &|| false,
+        )
+        .unwrap()
+        .1
+    };
+    let before = fingerprint();
+    let input = SessionInput {
+        agent: "opencode".into(),
+        session_id: "ses_parent".into(),
+        source: RawSource::Sqlite(family.path.clone()),
+        source_format: SourceFormat::OpenCodeSqliteV2,
+        fork_parent_session_id: None,
+    };
+    let mut sink = Rewrite {
+        writer: &family.writer,
+        child_records: 0,
+        child: false,
+    };
+    let started = Instant::now();
+    let observed = observe_opencode_v2(&input, &family.identity, &|| false, &mut sink).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(
+        observed.fingerprint,
+        format!("sv1:db:{}:{}", before.0, before.1)
+    );
+    assert_ne!(fingerprint(), before);
+    assert!(sink.child_records > 0);
+}
+
+#[tokio::test]
+async fn activity_before_publication_keeps_the_first_deadline_and_only_the_latest_generation() {
+    let family = Family::new();
+    let store = store();
+    let key = family.admit(&store, "ses_parent", 1);
+    family.confirm(&store, &key, 1);
+    let target = store.clone();
+    let path = family.path.clone();
+    let writer = Connection::open(&path).unwrap();
+    let identity = family.identity.clone();
+    assert!(
+        run(&store, 1, move || {
+            let session = SessionKey::new("native", "opencode", "ses_parent");
+            let initial = target.evidence(&session).unwrap().unwrap();
+            for now in 2..=8 {
+                writer
+                    .execute(
+                        "UPDATE session_v2 SET time_updated = ?1 WHERE id='ses_child'",
+                        [now],
+                    )
+                    .unwrap();
+                let mut row = target.session(&session).unwrap().unwrap();
+                let scope = db_session_admission_revision_connection_with_identity(
+                    &writer,
+                    "ses_parent",
+                    &identity,
+                )
+                .unwrap();
+                row.activity_cursor = format!(
+                    "opencode-admission-v2:{}",
+                    serde_json::json!([path, "ses_parent", identity, scope])
+                );
+                row.source_fingerprint = None;
+                target.upsert_sessions(&[row], &["opencode"]).unwrap();
+                let held = target.evidence(&session).unwrap().unwrap();
+                assert_eq!(held.status, EvidenceStatus::Processing);
+                assert_eq!(held.claim_fence, initial.claim_fence);
+                assert_eq!(held.lease_expires_at_epoch, initial.lease_expires_at_epoch);
+                assert_eq!(held.next_attempt_at_epoch, Some(31));
+            }
+            assert!(
+                target
+                    .claim_next_evidence_by_recency(&["opencode"], 32, LEASE_SECS)
+                    .unwrap()
+                    .is_none()
+            );
+        })
+        .await
+    );
+    let payload = displayed(&store, &key);
+    assert_eq!(payload.checked_at_epoch, Some(1));
+    assert_eq!(payload.retry_at_epoch, Some(31));
+    assert!(!run(&store, 30, || {}).await);
+    family.confirm(&store, &key, 31);
+    assert!(run(&store, 31, || {}).await);
+    let row = store.evidence(&key).unwrap().unwrap();
+    assert!(row.published_fence.is_some());
+    assert_eq!(
+        row.analyzed_generation,
+        store.source_generation_batch(&[key]).unwrap()[0]
+    );
+}
+
+#[test]
+fn a_superseded_snapshot_failure_releases_the_lease_without_failing_the_next_generation() {
+    let family = Family::new();
+    let store = store();
+    let key = family.admit(&store, "ses_parent", 1);
+    family.confirm(&store, &key, 1);
+    family.admit(&store, "ses_parent", 301);
+    let claim = store
+        .claim_next_evidence_by_recency(&["opencode"], 301, LEASE_SECS)
+        .unwrap()
+        .unwrap();
+    let pending = store
+        .claim_source_fingerprints(302, &Default::default(), 1, 302, || false)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(
+        store
+            .complete_source_fingerprint(&pending, "changed", 302, || false)
+            .unwrap()
+    );
+    assert!(
+        store
+            .renew_evidence_lease(&claim, || 308, LEASE_SECS)
+            .unwrap()
+    );
+    let held = store.evidence(&key).unwrap().unwrap();
+    assert_eq!(held.claimed_at_epoch, Some(301));
+    assert_eq!(held.lease_expires_at_epoch, Some(308 + LEASE_SECS));
+    assert_eq!(held.next_attempt_at_epoch, Some(331));
+    let fail = || {
+        store
+            .fail_evidence(
+                &claim,
+                EvidenceFailure::Failed {
+                    revisions: analysis::projection_revisions(),
+                },
+                EVIDENCE_ERROR_SOURCE_MISSING,
+            )
+            .unwrap()
+    };
+    assert!(!fail());
+    let released = store.evidence(&key).unwrap().unwrap();
+    assert_eq!(released.status, EvidenceStatus::Pending);
+    assert_eq!(released.retry_count, 0);
+    assert_eq!(released.next_attempt_at_epoch, Some(331));
+    assert!(released.lease_expires_at_epoch.is_none());
+    assert!(
+        store
+            .claim_next_evidence_by_recency(&["opencode"], 330, LEASE_SECS)
+            .unwrap()
+            .is_none()
+    );
+    let next = store
+        .claim_next_evidence_by_recency(&["opencode"], 331, LEASE_SECS)
+        .unwrap()
+        .unwrap();
+    assert!(next.source_generation > claim.source_generation);
+    assert!(!fail());
+    let after = store.evidence(&key).unwrap().unwrap();
+    assert_eq!(after.claim_fence, next.claim_fence);
+    assert_eq!(after.status, EvidenceStatus::Processing);
+}
+
+#[test]
+fn membership_change_revokes_a_snapshot_lease_even_after_more_activity() {
+    let family = Family::new();
+    let store = store();
+    let key = family.admit(&store, "ses_parent", 1);
+    let claim = store
+        .claim_next_evidence_by_recency(&["opencode"], 1, LEASE_SECS)
+        .unwrap()
+        .unwrap();
+    family
+        .writer
+        .execute(
+            "UPDATE session_v2 SET parent_id=NULL WHERE id='ses_child'",
+            [],
+        )
+        .unwrap();
+    family.admit(&store, "ses_parent", 2);
+    family
+        .writer
+        .execute(
+            "UPDATE session_v2 SET parent_id='ses_parent' WHERE id='ses_child'",
+            [],
+        )
+        .unwrap();
+    family.admit(&store, "ses_parent", 3);
+    assert!(
+        !store
+            .renew_evidence_lease(&claim, || 3, LEASE_SECS)
+            .unwrap()
+    );
+    let row = store.evidence(&key).unwrap().unwrap();
+    assert_eq!(row.status, EvidenceStatus::Pending);
+    assert!(row.lease_expires_at_epoch.is_none());
+}
+
+#[tokio::test]
+async fn strict_claim_mismatch_keeps_only_the_observed_assessment() {
+    let family = Family::new();
+    let store = store();
+    let key = family.admit(&store, "ses_parent", 1);
+    family.confirm(&store, &key, 1);
+    family.writer.execute("UPDATE session_message SET data = '{\"text\":\"rewrite\"}' WHERE id='message_ses_child'", []).unwrap();
+    assert!(run(&store, 1, || {}).await);
+    assert_eq!(displayed(&store, &key).checked_at_epoch, Some(1));
+    assert!(
+        store
+            .evidence(&key)
+            .unwrap()
+            .unwrap()
+            .published_fence
+            .is_none()
+    );
+    family
+        .writer
+        .execute(
+            "UPDATE session_message SET data = zeroblob(8388609) WHERE id='message_ses_child'",
+            [],
+        )
+        .unwrap();
+    assert!(run(&store, 31, || {}).await);
+    assert_eq!(displayed(&store, &key).evidence_state, "failed");
+}

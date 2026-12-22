@@ -182,7 +182,16 @@ pub struct PassSignal {
     cancel: Arc<AtomicBool>,
     progress: Arc<AtomicU64>,
     journal_delivery: bool,
+    pub(crate) snapshot: Option<Arc<V2Snapshot>>,
     parsers: Arc<Mutex<Vec<tokio::sync::oneshot::Receiver<()>>>>,
+}
+
+/// Only the evidence worker can request an observation independent of the
+/// last strict hash. The worker must validate the result before publication.
+pub(crate) struct V2Snapshot {
+    pub binding: OpenCodeDatabaseBinding,
+    pub observation: std::sync::OnceLock<antiburn_local::analysis::OpenCodeV2Observation>,
+    pub limited: AtomicBool,
 }
 
 impl PassSignal {
@@ -191,6 +200,7 @@ impl PassSignal {
             cancel: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(AtomicU64::new(0)),
             journal_delivery: false,
+            snapshot: None,
             parsers: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -1658,7 +1668,7 @@ fn stream_vendor_with_hooks(
         database_claim,
         None,
         turn_row_store,
-        false,
+        None,
     )
 }
 
@@ -1711,8 +1721,9 @@ fn stream_vendor_with_delivery(
     database_claim: Option<&str>,
     indexed_parent_fingerprint: Option<&str>,
     turn_row_store: Option<Arc<dyn TurnRowStore>>,
-    journal_delivery: bool,
+    signal: Option<&PassSignal>,
 ) -> StreamOutcome {
+    let journal_delivery = signal.is_some_and(|signal| signal.journal_delivery);
     let sidecars = inputs
         .iter()
         .skip(1)
@@ -1989,11 +2000,34 @@ fn stream_vendor_with_delivery(
                         kind,
                         turn_row_store.clone(),
                     );
-                    let outcome = match database_claim {
-                        Some(fingerprint) => {
-                            adapter.visit_db_claimed(input, fingerprint, cancelled, &mut grouped)
-                        }
-                        None => adapter.visit(input, &mut grouped),
+                    let outcome = if let Some(snapshot) =
+                        signal.and_then(|signal| signal.snapshot.as_ref())
+                    {
+                        antiburn_local::analysis::observe_opencode_v2(
+                            input,
+                            &snapshot.binding.file_identity,
+                            cancelled,
+                            &mut grouped,
+                        )
+                        .inspect_err(|error| {
+                            if error
+                                .downcast_ref::<antiburn_local::analysis::OpenCodeV2SnapshotError>()
+                                == Some(
+                                    &antiburn_local::analysis::OpenCodeV2SnapshotError::SourceLimit,
+                                )
+                            {
+                                snapshot.limited.store(true, Ordering::Release);
+                            }
+                        })
+                        .map(|observation| {
+                            parent_fingerprint = Some(observation.fingerprint.clone());
+                            let _ = snapshot.observation.set(observation);
+                            VisitOutcome::AcceptedFull
+                        })
+                    } else if let Some(fingerprint) = database_claim {
+                        adapter.visit_db_claimed(input, fingerprint, cancelled, &mut grouped)
+                    } else {
+                        adapter.visit(input, &mut grouped)
                     };
                     let grouped = grouped.into_parts();
                     accumulator = grouped.parent;
@@ -2021,7 +2055,7 @@ fn stream_vendor_with_delivery(
                         (_, None, _) => adapter.visit(input, &mut accumulator),
                     }
                 };
-                if database_claim.is_some() {
+                if parent_fingerprint.is_none() {
                     parent_fingerprint = database_claim.map(str::to_owned);
                 }
                 outcome
@@ -2663,7 +2697,7 @@ pub async fn analyze_located_for_evidence(
             database_claim.as_deref(),
             indexed_parent_fingerprint.as_deref(),
             turn_row_store,
-            signal_for_pass.journal_delivery,
+            Some(&signal_for_pass),
         );
         let verified_bundle = indexed_bundle.filter(|(expected, version)| *expected == version);
         if matches!(&streamed, StreamOutcome::Published { .. })
@@ -2801,10 +2835,15 @@ pub async fn analyze_located_for_evidence(
             );
         }
     };
-    if claimed
-        .fingerprint
-        .as_deref()
-        .is_some_and(|expected| parent_fingerprint.as_deref() != Some(expected))
+    let observed = signal
+        .snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.observation.get());
+    if observed.is_none()
+        && claimed
+            .fingerprint
+            .as_deref()
+            .is_some_and(|expected| parent_fingerprint.as_deref() != Some(expected))
     {
         log_source_changed("claimed_source_fingerprint", "fingerprint-mismatch");
         return EvidencePass {
@@ -2824,6 +2863,9 @@ pub async fn analyze_located_for_evidence(
         };
     }
     let analyzed_generation = attributed_generation(&claimed, parent_fingerprint.as_deref());
+    let fingerprint = observed
+        .map(|snapshot| snapshot.fingerprint.clone())
+        .unwrap_or(fingerprint);
     let by_id: HashMap<String, (SessionMetrics, Option<i64>)> = subagents
         .into_iter()
         .map(|(metrics, started_at_epoch)| {

@@ -291,6 +291,13 @@ pub struct SessionRecord {
     pub source_fingerprint: Option<String>,
 }
 
+impl SessionRecord {
+    /// Keep the previous comparison time separate from the displayed date.
+    pub(crate) const ACTIVITY_RETRY_PREFIX: &str = "retry-activity:";
+    /// Distinguish a verified empty rewrite from an incomplete window check.
+    pub(crate) const EMPTY_ACTIVITY_PREFIX: &str = "empty-activity:";
+}
+
 /// A current checkout observed when the scanner first admits a session.
 /// This record is local history and supplies no authority to reopen the checkout.
 #[derive(Debug)]
@@ -748,37 +755,6 @@ impl WorkingWeek {
     }
 }
 
-/// When the menu bar shows the free-disk-space number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub enum DiskSpaceDisplay {
-    Always,
-    /// The default: the number appears only while space is below the
-    /// threshold, so a healthy machine keeps a quiet menu bar.
-    #[default]
-    WhenLow,
-    Never,
-}
-
-impl DiskSpaceDisplay {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DiskSpaceDisplay::Always => "always",
-            DiskSpaceDisplay::WhenLow => "whenLow",
-            DiskSpaceDisplay::Never => "never",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "always" => Some(DiskSpaceDisplay::Always),
-            "whenLow" => Some(DiskSpaceDisplay::WhenLow),
-            "never" => Some(DiskSpaceDisplay::Never),
-            _ => None,
-        }
-    }
-}
-
 /// The metric shown in every session's activity badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -998,12 +974,6 @@ pub const MIN_NUDGE_AUTO_DISMISS_SECS: u32 = 3;
 pub const MAX_NUDGE_AUTO_DISMISS_SECS: u32 = 30;
 pub const DEFAULT_NUDGE_AUTO_DISMISS_SECS: u32 = 10;
 
-/// Bounds for the low-disk threshold. The pane offers presets; the wide range
-/// is for hand-edited rows, clamped rather than rejected.
-pub const MIN_DISK_THRESHOLD_GB: u32 = 5;
-pub const MAX_DISK_THRESHOLD_GB: u32 = 2000;
-pub const DEFAULT_DISK_THRESHOLD_GB: u32 = 50;
-
 fn visible_by_default() -> bool {
     true
 }
@@ -1091,12 +1061,6 @@ pub struct AppSettings {
     /// authorization prompt, so the check is an opt-in. Off means an
     /// automated nudge shows even while Focus is on.
     pub nudges_respect_dnd: bool,
-    /// When the menu bar shows the free-disk-space number.
-    pub disk_space_display: DiskSpaceDisplay,
-    /// Free space, in binary GB, below which the disk counts as low.
-    pub disk_space_threshold_gb: u32,
-    /// Notify once each time free space drops below the threshold.
-    pub notify_disk_space_low: bool,
     /// Five-hour-window usage milestones that notify. Only meaningful while
     /// the live usage source is enabled — milestones need a real limit.
     pub milestones_5h: Milestones,
@@ -1184,9 +1148,6 @@ impl Default for AppSettings {
             // Off: honoring Focus needs a macOS authorization prompt, and
             // that prompt should follow a choice the reader made.
             nudges_respect_dnd: false,
-            disk_space_display: DiskSpaceDisplay::default(),
-            disk_space_threshold_gb: DEFAULT_DISK_THRESHOLD_GB,
-            notify_disk_space_low: true,
             milestones_5h: Milestones::default(),
             milestones_weekly: Milestones::default(),
             // On by default. This is antiburn's own agent asking a provider
@@ -1258,9 +1219,6 @@ impl AppSettings {
         self.nudge_auto_dismiss_secs = self
             .nudge_auto_dismiss_secs
             .clamp(MIN_NUDGE_AUTO_DISMISS_SECS, MAX_NUDGE_AUTO_DISMISS_SECS);
-        self.disk_space_threshold_gb = self
-            .disk_space_threshold_gb
-            .clamp(MIN_DISK_THRESHOLD_GB, MAX_DISK_THRESHOLD_GB);
         self.milestones_5h = self.milestones_5h.normalized();
         self.milestones_weekly = self.milestones_weekly.normalized();
         self.live_usage_hidden_providers = self.live_usage_hidden_providers.normalized();

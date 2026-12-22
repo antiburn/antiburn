@@ -15,7 +15,7 @@ live in the `antiburn-nudge` crate's gate module
 
 antiburn's notification window is its own — not the system notification center —
 so Focus and Do Not Disturb do not apply to it automatically. Without a gate, a
-disk warning or a usage milestone can float over a presentation, a screen share,
+usage milestone can float over a presentation, a screen share,
 or a Focus session the reader set up precisely to avoid being interrupted.
 
 The obvious fix — defer suppressed notifications and release them when Focus
@@ -35,15 +35,12 @@ So the two rules the whole design serves:
 
 ## Who is gated
 
-The OS gate applies to automatic updates, low disk space, and usage milestones.
+The OS gate applies to automatic updates and usage milestones.
 The Settings test notification and debug samples bypass the gate and the master
 notification switch because they follow a direct user action.
 
 Consequences of drop semantics, per kind:
 
-- **Low disk space** — the episode is consumed. The warning returns only after
-  free space recovers past the re-arm threshold and then crosses below the
-  limit again (`disk_monitor.rs` hysteresis).
 - **Usage milestone** — the crossing stays recorded as delivered. The next
   milestone step notifies as usual.
 - **Automatic update** — the once-per-version claim stays spent. The update still
@@ -76,12 +73,9 @@ the menu bar, and its resting footprint must not grow.
 
 Reading the Focus status needs two authorizations — User Notifications, then
 Focus status — and the second prompt only means something after the first.
-antiburn requests them once per process, chained so macOS never shows two
-sheets at once, and only when setup is complete and the master notification
-preference is on. A first run never sees the prompt while its own setup is
-still showing in the Overview; `apply_settings_transition` asks again when the
-first run finishes or the master switch turns on, and the gate's once-flag
-makes repeat calls free.
+After setup, antiburn requests permission only when **Notify me** and
+**Respect Do Not Disturb** are both on. The second switch defaults to off.
+The app requests each permission once per process, one at a time.
 
 A denied prompt is a fail-open state, not an error: notifications keep
 working, they just stop yielding to Focus. The reader can change their mind in
@@ -99,17 +93,15 @@ provisioning profile. Two consequences:
   callers, so the gate detects the layout and skips the query entirely.
 - A local ad-hoc-signed `.app` may show the permission dialog, but its answers
   are not reliable evidence. **Test Focus behavior only with the signed CI
-  release artifact**, and use an automated trigger (low disk, a milestone) —
-  the test button bypasses the gate by design and proves nothing about
-  suppression.
+  release artifact**. Use a usage milestone because the test button bypasses
+  the gate.
 
 ## Manual test recipe (signed build)
 
-1. Enable notifications, complete the first run, and accept both authorization
-   prompts. Confirm the prompts appear once and never again.
-2. Turn on Do Not Disturb. Fire an automated trigger (lower the disk threshold
-   above current free space, or wait for a milestone). Nothing appears, and
-   nothing appears later when DND ends.
+1. Complete setup. Enable **Notify me** and **Respect Do Not Disturb**.
+   Accept both prompts. Check that neither prompt repeats.
+2. Turn on Do Not Disturb. Wait for usage to cross a selected milestone.
+   Confirm no notification appears then or when Do Not Disturb ends.
 3. Press the test button during DND. The test notification appears — previews
    bypass the gate.
 4. Add antiburn to the Focus's Allowed Apps. Automated notifications appear

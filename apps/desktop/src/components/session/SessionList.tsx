@@ -751,7 +751,7 @@ export function SessionRow({
       <div className="relative z-10 col-span-full">
         <SessionStatusBar
           checks={hygieneChecks}
-          evidenceState={hygiene.evidenceState}
+          evidenceState={hygiene}
           cost={showCost ? (entry.cost ?? null) : null}
           isHighCost={entry.cost?.isHighCost === true}
           limitBadge={limitBadge}

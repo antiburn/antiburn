@@ -602,6 +602,9 @@ interface SessionUnusedResources {
 export interface SessionHygienePayload {
   badges: SessionHygieneBadgePayload[]
   evidenceState: SessionHygieneEvidenceState
+  waitReason?: "fingerprint" | "retry" | "snapshot"
+  retryAtEpoch?: number
+  checkedAtEpoch?: number
   unusedResources: SessionUnusedResources | null
 }
 

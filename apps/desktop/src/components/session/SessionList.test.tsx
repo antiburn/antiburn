@@ -818,7 +818,7 @@ describe("SessionList — rows", () => {
     await waitFor(() => expect(screen.getByRole("tooltip")).toHaveTextContent("1 direct fork"))
   })
 
-  it("shows sync independently of price and Burn Checks while omitting local-only pills", () => {
+  it("shows sync independently of price and burn checks while omitting local-only pills", () => {
     const long = entry({
       sessionId: "long",
       title: "Read these guides at https://antiburn.example/guides/desktop-sessions",
@@ -978,7 +978,7 @@ describe("SessionList — rows", () => {
     expect(card).not.toHaveClass("bg-surface-card/50")
     expect(card).not.toHaveClass("gap-y-1")
     expect(titleContainer).not.toHaveClass("type-body-large", "text-label-secondary")
-    expect(screen.getByLabelText(/Burn Checks/)).toHaveClass("text-label-secondary")
+    expect(screen.getByLabelText(/Loading burn checks/)).toHaveClass("text-label-secondary")
     const watermark = screen
       .getByTestId("agent-icon")
       .closest("[data-session-vendor-watermark]")
@@ -1101,10 +1101,10 @@ describe("SessionList — rows", () => {
     expect(within(shortMetadata).getByText("2h ago")).toBeInTheDocument()
   })
 
-  it("shows evidence computation instead of a synthetic hygiene verdict", () => {
+  it("shows loading before the first session read", () => {
     list({ entries: [entry({ sessionId: "session-pending" })] })
-    const verdict = screen.getByLabelText(/Running Burn Checks/)
-    expect(verdict).toHaveTextContent("Running Burn Checks…")
+    const verdict = screen.getByLabelText("Loading burn checks…")
+    expect(verdict).toHaveTextContent("Loading burn checks…")
     expect(screen.queryByLabelText(/6 session burn checks. All passed/)).toBeNull()
   })
 
@@ -1195,7 +1195,7 @@ describe("SessionList — rows", () => {
     })
 
     expect(screen.getByLabelText(/Evidence incomplete/)).toHaveTextContent(
-      "1 failed · 5 not assessed",
+      "Burn checks out of date",
     )
     expect(screen.queryByText(/Refreshing/)).toBeNull()
   })
@@ -1528,7 +1528,7 @@ describe("SessionList — shared tooltips", () => {
     act(() => vi.advanceTimersByTime(149))
     expect(document.querySelector(".ui-tooltip")).toBeNull()
     act(() => vi.advanceTimersByTime(1))
-    expect(document.querySelector(".ui-tooltip")?.textContent).toContain("Burn Checks")
+    expect(document.querySelector(".ui-tooltip")?.textContent).toContain("Burn checks")
     expect(status.dataset.state).toBe("delayed-open")
     expect(status.getAttribute("aria-describedby")).toBe(
       document.querySelector(".ui-tooltip")?.id,
@@ -1568,7 +1568,7 @@ describe("SessionList — shared tooltips", () => {
     const { container, unmount } = list({
       entries: [entry({ hasForkParent: true, repo: "avery/widgets", wslDistro: "Ubuntu" })],
     })
-    const status = screen.getByLabelText(/Running Burn Checks/)
+    const status = screen.getByLabelText(/Loading burn checks/)
     const fork = screen.getByLabelText("Forked from another session")
     const repository = screen.getByText("avery/widgets")
     const wsl = screen.getByLabelText("Found in Ubuntu on Windows Subsystem for Linux")
@@ -1591,8 +1591,8 @@ describe("SessionList — shared tooltips", () => {
     expect(repository).not.toHaveAttribute("data-state")
 
     fireEvent.focus(status)
-    expect(document.querySelector(".ui-tooltip")?.textContent).toContain("Not assessed · 6")
-    expect(document.querySelector(".ui-tooltip")?.textContent).toContain("Session depth")
+    expect(document.querySelector(".ui-tooltip")?.textContent).toContain("Loading burn checks…")
+    expect(document.querySelector(".ui-tooltip")?.textContent).not.toContain("Not assessed")
     fireEvent.blur(status)
     expect(document.querySelector(".ui-tooltip")).toBeNull()
 

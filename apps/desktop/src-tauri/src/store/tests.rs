@@ -3089,22 +3089,18 @@ fn started_at_epoch_stays_null_through_scan_upserts() {
 #[test]
 fn internal_values_round_trip_and_stay_out_of_settings() {
     let store = store();
-    assert_eq!(store.internal_value("internal:diskSpaceLowFiredMs"), None);
+    assert_eq!(store.internal_value("internal:testTimestampMs"), None);
 
-    store.set_internal_value("internal:diskSpaceLowFiredMs", "1723600000000");
+    store.set_internal_value("internal:testTimestampMs", "1723600000000");
     assert_eq!(
-        store
-            .internal_value("internal:diskSpaceLowFiredMs")
-            .as_deref(),
+        store.internal_value("internal:testTimestampMs").as_deref(),
         Some("1723600000000")
     );
 
     // Overwrite, not append: one row per key, like every setting.
-    store.set_internal_value("internal:diskSpaceLowFiredMs", "1723600001000");
+    store.set_internal_value("internal:testTimestampMs", "1723600001000");
     assert_eq!(
-        store
-            .internal_value("internal:diskSpaceLowFiredMs")
-            .as_deref(),
+        store.internal_value("internal:testTimestampMs").as_deref(),
         Some("1723600001000")
     );
 

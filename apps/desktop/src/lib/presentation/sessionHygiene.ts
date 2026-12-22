@@ -149,12 +149,6 @@ export interface SessionHygieneDocumentation {
   guidance: readonly string[]
 }
 
-const NOT_ASSESSED: SessionHygieneBadgePayload = {
-  id: "sessionOverdepth",
-  status: "notAssessed",
-  notAssessedReason: "incompleteEvidence",
-}
-
 /** Reader copy for an `excessCacheRehydration` finding, keyed by the
  *  vendor billing mechanism the badge payload names. */
 const ACCOUNTING_DETAIL: Record<
@@ -166,10 +160,7 @@ const ACCOUNTING_DETAIL: Record<
 }
 
 export const INITIAL_SESSION_HYGIENE: SessionHygienePayload = {
-  badges: CHECKS.map((check) => ({
-    ...NOT_ASSESSED,
-    id: check.id,
-  })),
+  badges: [],
   evidenceState: "pending",
   unusedResources: null,
 }
@@ -293,8 +284,9 @@ function sessionHygieneFindingDetails(check: SessionHygieneCheck): string[] {
 export function sessionHygieneStateLabel(state: SessionHygieneEvidenceState): string | null {
   switch (state) {
     case "pending":
+      return "Waiting"
     case "processing":
-      return "Computing"
+      return "Running"
     case "activelyGrowing":
       return "Still writing"
     case "unsupported":
@@ -302,6 +294,7 @@ export function sessionHygieneStateLabel(state: SessionHygieneEvidenceState): st
     case "failed":
       return "Unavailable"
     case "stale":
+      return "Out of date"
     case "ready":
       return null
   }

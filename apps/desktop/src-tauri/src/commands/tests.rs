@@ -497,7 +497,7 @@ fn session_hygiene_preserves_queue_states_without_a_false_clean_result() {
 }
 
 #[test]
-fn session_hygiene_shows_a_failed_attempt_instead_of_running_during_retry_backoff() {
+fn session_hygiene_reports_the_retry_time_instead_of_running_during_backoff() {
     for error in [
         "source-unreadable:adapter-failed",
         "worker-pass-panicked",
@@ -507,7 +507,9 @@ fn session_hygiene_shows_a_failed_attempt_instead_of_running_during_retry_backof
         row.last_error = Some(error.into());
         row.next_attempt_at_epoch = Some(200);
         let payload = session_hygiene_payload(Some(row), SYNTHETIC_GENERATION);
-        assert_eq!(payload.evidence_state, "failed", "{error}");
+        assert_eq!(payload.evidence_state, "pending", "{error}");
+        assert_eq!(payload.retry_at_epoch, Some(200));
+        assert_eq!(payload.wait_reason, Some("retry"));
     }
 
     for error in ["source-changed", "worker-claim-lost"] {
@@ -542,14 +544,38 @@ fn session_hygiene_omits_every_result_when_no_checks_are_enabled() {
     assert!(payload.unused_resources.is_none());
 }
 
-/// Debug strings of a payload's badge statuses, in badge order — a
-/// cheap stand-in for `PartialEq` (the DTO derives `Debug` only).
+/// A stale view can retain findings. It cannot confirm an earlier pass.
 fn badge_signature(payload: &SessionHygienePayload) -> Vec<String> {
     payload
         .badges
         .iter()
-        .map(|badge| format!("{:?}", badge.status))
+        .filter(|badge| badge.status == crate::dto::SessionHygieneStatus::Finding)
+        .map(|badge| badge.id.to_owned())
         .collect()
+}
+
+#[test]
+fn dated_assessments_preserve_findings_and_require_rechecks_for_prior_passes() {
+    use crate::dto::SessionHygieneStatus;
+    use antiburn_local::insights::{BadgeId, BadgeStatus, SessionBadge};
+    let payload = SessionHygienePayload::for_evidence(
+        [
+            SessionBadge {
+                id: BadgeId::SessionOverdepth,
+                status: BadgeStatus::Finding,
+            },
+            SessionBadge {
+                id: BadgeId::ObsoleteModel,
+                status: BadgeStatus::Clean,
+            },
+        ],
+        &synthetic_evidence(),
+        &BADGE_CATALOGS,
+        "stale",
+    );
+    assert_eq!(payload.badges[0].status, SessionHygieneStatus::Finding);
+    assert_eq!(payload.badges[1].status, SessionHygieneStatus::NotAssessed);
+    assert!(payload.unused_resources.is_none());
 }
 
 #[test]
@@ -567,6 +593,13 @@ fn session_hygiene_serves_the_last_verdict_while_old_revisions_recompute() {
     let fresh_payload = session_hygiene_payload(Some(fresh_row), SYNTHETIC_GENERATION);
 
     assert_eq!(stale_payload.evidence_state, "stale");
+    assert_eq!(stale_payload.checked_at_epoch, Some(1));
+    assert!(
+        stale_payload
+            .badges
+            .iter()
+            .all(|badge| badge.status != crate::dto::SessionHygieneStatus::Clean)
+    );
     assert_eq!(
         badge_signature(&stale_payload),
         badge_signature(&fresh_payload),

@@ -673,15 +673,6 @@ fn apply_settings_transition(app: &tauri::AppHandle, previous: &AppSettings, sav
         crate::usage_alerts::republish_after_settings_change(app);
     }
 
-    // The menu-bar free-space number follows its display preference on the
-    // next poll tick; repainting here makes the toggle feel wired rather than
-    // eventually-consistent.
-    if saved.disk_space_display != previous.disk_space_display
-        || saved.disk_space_threshold_gb != previous.disk_space_threshold_gb
-    {
-        crate::disk_monitor::refresh_title(app);
-    }
-
     // On macOS, the Focus-status authorization waits for a completed setup,
     // the master notification switch, and the Do Not Disturb opt-in. The
     // function checks all three itself, and repeat calls are free (the gate
@@ -1328,8 +1319,9 @@ pub fn cancel_scan(app: tauri::AppHandle) -> ScanStatus {
 pub async fn get_scan_status(app: tauri::AppHandle) -> CommandResult<ScanStatus> {
     run_blocking(move || {
         let mut status = app.state::<ScanController>().status();
-        status.agents = app
-            .state::<Store>()
+        let store = app.state::<Store>();
+        scan::restore_indexed_counts(&mut status, &store).map_err(fail)?;
+        status.agents = store
             .scan_state()
             .unwrap_or_default()
             .into_iter()
@@ -2063,11 +2055,30 @@ pub async fn get_session_hygiene(
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_owned())?;
         let store = &app.state::<crate::UiReadStore>().0;
+        let epoch = store.hygiene_epoch();
         let rows = store.hygiene_page(&keys).map_err(fail)?;
         let (enabled_checks, check_preferences_revision) =
             store.check_preferences_snapshot().map_err(fail)?;
         let enabled_selection = DetectorSelection::from_enabled(enabled_checks.iter().copied());
-        let payloads = session_hygiene_payloads_with_selection(rows, &enabled_selection);
+        let mut payloads = Vec::with_capacity(keys.len());
+        for (key, (row, generation)) in keys.iter().zip(rows) {
+            let mut payload = hygiene_for_row(row.as_ref(), generation, &enabled_selection);
+            store
+                .hygiene_progress(
+                    key,
+                    row.as_ref(),
+                    generation,
+                    check_preferences_revision,
+                    &mut payload,
+                )
+                .map_err(fail)?;
+            payloads.push(payload);
+        }
+        if store.hygiene_epoch() != epoch {
+            for payload in &mut payloads {
+                payload.unavailable();
+            }
+        }
         if store.check_preferences_revision().map_err(fail)? != check_preferences_revision {
             return Err(fail(
                 "check preferences changed while publishing session hygiene",
@@ -2090,6 +2101,7 @@ fn session_hygiene_payloads(
     )
 }
 
+#[cfg(test)]
 fn session_hygiene_payloads_with_selection(
     rows: impl IntoIterator<Item = (Option<crate::store::EvidenceRow>, Option<i64>)>,
     selection: &DetectorSelection,
@@ -2105,16 +2117,33 @@ fn session_hygiene_payloads_with_selection(
 static BADGE_CATALOGS: std::sync::LazyLock<ReportCatalogs> =
     std::sync::LazyLock::new(ReportCatalogs::default);
 
+/// Keep only dated display facts. This payload cannot supply evidence to a fix.
+pub(crate) fn hygiene_snapshot(
+    evidence: &SessionEvidence,
+    selection: &DetectorSelection,
+    checked_at: i64,
+) -> SessionHygienePayload {
+    let mut payload = SessionHygienePayload::for_evidence_with_selection(
+        session_badges_with_selection(evidence, &BADGE_CATALOGS, selection),
+        evidence,
+        &BADGE_CATALOGS,
+        "stale",
+        selection,
+    );
+    payload.checked_at_epoch = Some(checked_at);
+    payload
+}
+
 /// Parses `evidence_json` and, when it parses, serves its badges under
 /// `evidence_state`. Returns `None` when there is no prior evidence to
 /// serve, so the caller falls back to a `not_assessed` payload.
 fn hygiene_payload_from_prior_evidence(
-    evidence_json: Option<String>,
+    evidence_json: Option<&str>,
     evidence_state: &'static str,
     selection: &DetectorSelection,
 ) -> Option<SessionHygienePayload> {
     let evidence_json = evidence_json?;
-    let evidence = serde_json::from_str::<SessionEvidence>(&evidence_json).ok()?;
+    let evidence = serde_json::from_str::<SessionEvidence>(evidence_json).ok()?;
     Some(SessionHygienePayload::for_evidence_with_selection(
         session_badges_with_selection(&evidence, &BADGE_CATALOGS, selection),
         &evidence,
@@ -2134,6 +2163,45 @@ pub(crate) fn session_hygiene_payload(
 
 pub(crate) fn session_hygiene_payload_with_selection(
     row: Option<crate::store::EvidenceRow>,
+    source_generation: Option<i64>,
+    selection: &DetectorSelection,
+) -> SessionHygienePayload {
+    hygiene_for_row(row.as_ref(), source_generation, selection)
+}
+
+fn hygiene_for_row(
+    row: Option<&crate::store::EvidenceRow>,
+    source_generation: Option<i64>,
+    selection: &DetectorSelection,
+) -> SessionHygienePayload {
+    let mut payload = hygiene_verdict(row, source_generation, selection);
+    if let Some(row) = row {
+        if payload.evidence_state == "stale" {
+            payload.checked_at_epoch = row.analyzed_at_epoch;
+        }
+        if row.status == crate::store::EvidenceStatus::Pending
+            && row.next_attempt_at_epoch.is_some()
+        {
+            payload.retry_at_epoch = row.next_attempt_at_epoch;
+            payload.wait_reason = Some(
+                if row.last_error.as_deref()
+                    == Some(crate::insights_worker::EVIDENCE_ERROR_SOURCE_CHANGED)
+                {
+                    "snapshot"
+                } else {
+                    "retry"
+                },
+            );
+            if payload.evidence_state == "failed" {
+                payload.evidence_state = "pending";
+            }
+        }
+    }
+    payload
+}
+
+fn hygiene_verdict(
+    row: Option<&crate::store::EvidenceRow>,
     source_generation: Option<i64>,
     selection: &DetectorSelection,
 ) -> SessionHygienePayload {
@@ -2163,23 +2231,27 @@ pub(crate) fn session_hygiene_payload_with_selection(
                 // `CURRENT_EVIDENCE_PREDICATE` in `insights_report.rs` is
                 // unchanged: the report cohort still excludes stale
                 // evidence.
-                return hygiene_payload_from_prior_evidence(row.evidence_json, "stale", selection)
-                    .unwrap_or_else(|| {
-                        SessionHygienePayload::not_assessed_with_selection(
-                            "stale",
-                            NotAssessedReason::IncompleteEvidence,
-                            selection,
-                        )
-                    });
+                return hygiene_payload_from_prior_evidence(
+                    row.evidence_json.as_deref(),
+                    "stale",
+                    selection,
+                )
+                .unwrap_or_else(|| {
+                    SessionHygienePayload::not_assessed_with_selection(
+                        "stale",
+                        NotAssessedReason::IncompleteEvidence,
+                        selection,
+                    )
+                });
             }
-            let Some(evidence_json) = row.evidence_json else {
+            let Some(evidence_json) = row.evidence_json.as_deref() else {
                 return SessionHygienePayload::not_assessed_with_selection(
                     "failed",
                     NotAssessedReason::IncompleteEvidence,
                     selection,
                 );
             };
-            let Ok(evidence) = serde_json::from_str::<SessionEvidence>(&evidence_json) else {
+            let Ok(evidence) = serde_json::from_str::<SessionEvidence>(evidence_json) else {
                 return SessionHygienePayload::not_assessed_with_selection(
                     "failed",
                     NotAssessedReason::IncompleteEvidence,
@@ -2225,7 +2297,7 @@ pub(crate) fn session_hygiene_payload_with_selection(
             } else {
                 row.status.as_str()
             };
-            hygiene_payload_from_prior_evidence(row.evidence_json, "stale", selection)
+            hygiene_payload_from_prior_evidence(row.evidence_json.as_deref(), "stale", selection)
                 .unwrap_or_else(|| {
                     SessionHygienePayload::not_assessed_with_selection(
                         status_label,

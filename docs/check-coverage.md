@@ -852,6 +852,11 @@ check requires a reviewed route for both the launcher and its child.
 Usage in session totals that has no matching request cannot establish a model,
 speed or reasoning effort. A model variant alone cannot prove applied effort.
 
+Antigravity can support depth and old-model findings. A named result consumes
+only the matching call. An unnamed result needs an earlier unused call.
+Conflicting model records cannot establish a model. Settings quoted in a
+message do not establish the session settings.
+
 Pi retains up to eight worker examples for display. Additional workers do
 not make the evidence incomplete unless the reader loses worker data.
 

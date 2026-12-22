@@ -13,7 +13,7 @@ function presentation(...statuses: Array<"finding" | "clean" | "notAssessed">) {
   )
 }
 
-describe("Burn Check components", () => {
+describe("Burn check components", () => {
   it("renders matching dial segments and count phrases", () => {
     const value = presentation("finding", "clean", "clean", "notAssessed")
     const { container } = render(<BurnCheckStatus presentation={value} />)

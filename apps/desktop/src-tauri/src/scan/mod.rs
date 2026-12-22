@@ -130,6 +130,7 @@ mod opencode_schedule;
 use opencode_schedule::{OpenCodeCoverage, OpenCodeResult, OpenCodeSchedule};
 pub(crate) use owner::project_access_snapshot;
 mod progress;
+pub(crate) use progress::restore_indexed_counts;
 #[cfg(test)]
 use progress::{apply_admitted_agent_counts, per_agent_totals};
 use progress::{finish_scan_status, scan_report};
@@ -3029,6 +3030,7 @@ fn read_gate_counts(gate: &GateCounts, kept: usize) -> ReadGateCounts {
     ReadGateCounts {
         kept,
         excluded: gate.ignored,
+        child_transcripts: gate.subagent,
     }
 }
 
@@ -3599,7 +3601,9 @@ async fn semantic_activity_for_log(
             state.activity_source == "event"
                 || (state.activity_source == "unknown"
                     && (state.activity_cursor.is_empty()
-                        || state.activity_cursor.starts_with(source_read::RETRY_PREFIX)))
+                        || state
+                            .activity_cursor
+                            .starts_with(SessionRecord::ACTIVITY_RETRY_PREFIX)))
         })
     {
         let Ok(recovered) = source_read::recover_family_activity(
@@ -3614,13 +3618,17 @@ async fn semantic_activity_for_log(
         .await
         else {
             let retry = source_read::recovery_epoch(previous)
-                .map(|at| format!("{}{at}", source_read::RETRY_PREFIX))
-                .unwrap_or_default();
+                .map(|at| format!("{}{at}", SessionRecord::ACTIVITY_RETRY_PREFIX))
+                .unwrap_or_else(|| SessionRecord::ACTIVITY_RETRY_PREFIX.to_owned());
             return (None, "unknown".into(), retry);
         };
         latest = latest.max(recovered);
         if latest.is_none()
-            && read.is_some()
+            // A solo Pi or Codex session skips family recovery. A partial
+            // preview cannot prove that its previous event disappeared.
+            && (preview_is_complete
+                || (preview.is_some()
+                    && (verify_claude || previous.subagent_count > 0 || !children.is_empty())))
             && !cursor.is_empty()
             && matches!(
                 log.agent_type,
@@ -3629,7 +3637,11 @@ async fn semantic_activity_for_log(
         {
             // Keep a verified empty generation distinct from an mtime-only
             // observation, which cannot invalidate a previously saved event.
-            return (None, "unknown".into(), cursor);
+            return (
+                None,
+                "unknown".into(),
+                format!("{}{cursor}", SessionRecord::EMPTY_ACTIVITY_PREFIX),
+            );
         }
     }
 

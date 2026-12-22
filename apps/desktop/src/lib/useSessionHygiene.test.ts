@@ -141,10 +141,66 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   vi.restoreAllMocks()
 })
 
+async function advanceClock(ms: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms)
+  })
+}
+
 describe("useSessionHygiene", () => {
+  it("recovers a missed event on resume and stops after resolution", async () => {
+    vi.useFakeTimers()
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false)
+    ipcMocks.invoke
+      .mockResolvedValueOnce([payload("notAssessed"), payload("clean")])
+      .mockResolvedValueOnce([payload("finding")])
+    const { result } = renderHook(() => useSessionHygiene([FIRST, SECOND]))
+    await advanceClock(0)
+    hidden.mockReturnValue(true)
+    document.dispatchEvent(new Event("visibilitychange"))
+    await advanceClock(60_000)
+    expect(ipcMocks.invoke).toHaveBeenCalledOnce()
+    hidden.mockReturnValue(false)
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"))
+    })
+    expect(ipcMocks.invoke).toHaveBeenLastCalledWith("get_session_hygiene", {
+      sessions: [FIRST],
+    })
+    expect(sessionHygieneFor(result.current, FIRST).badges[0]?.status).toBe("finding")
+    await advanceClock(60_000)
+    expect(ipcMocks.invoke).toHaveBeenCalledTimes(2)
+  })
+
+  it("rotates bounded batches of unfinished sessions and stops on pause", async () => {
+    vi.useFakeTimers()
+    const sessions = Array.from({ length: 33 }, (_, index) => ({
+      ...FIRST,
+      sessionId: `synthetic-${index}`,
+    }))
+    const waiting = { ...payload("notAssessed"), evidenceState: "pending" as const }
+    ipcMocks.invoke.mockImplementation(async (_, request) =>
+      request.sessions.map(() => waiting),
+    )
+    const { rerender } = renderHook((active) => useSessionHygiene(sessions, active), {
+      initialProps: true,
+    })
+    await advanceClock(0)
+    await advanceClock(15_000)
+    expect(ipcMocks.invoke).toHaveBeenLastCalledWith("get_session_hygiene", {
+      sessions: sessions.slice(0, 32),
+    })
+    await advanceClock(15_000)
+    expect(ipcMocks.invoke.mock.calls[2]?.[1].sessions[0]).toEqual(sessions[32])
+    rerender(false)
+    await advanceClock(60_000)
+    expect(ipcMocks.invoke).toHaveBeenCalledTimes(3)
+  })
+
   it("keeps badges during a pause and rechecks them on resume", async () => {
     ipcMocks.invoke
       .mockResolvedValueOnce([payload("clean")])

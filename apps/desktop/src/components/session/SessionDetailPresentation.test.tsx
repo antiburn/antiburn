@@ -2,7 +2,10 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { SharedTooltipOwnerContext } from "../presentation/Tooltip"
-import { INITIAL_SESSION_HYGIENE } from "../../lib/presentation/sessionHygiene"
+import {
+  INITIAL_SESSION_HYGIENE,
+  sessionHygieneExplainers,
+} from "../../lib/presentation/sessionHygiene"
 import * as SnoozedBurnChecks from "../../lib/snoozedBurnChecks"
 import {
   inclusiveCostSubject,
@@ -169,8 +172,8 @@ function presentationProps(
     summary: summary(),
     loading: false,
     hygiene: {
-      badges: INITIAL_SESSION_HYGIENE.badges.map((badge) => ({
-        ...badge,
+      badges: sessionHygieneExplainers().map(({ id }) => ({
+        id,
         status: "clean",
         notAssessedReason: null,
       })),

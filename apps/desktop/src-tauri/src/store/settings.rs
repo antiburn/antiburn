@@ -6,8 +6,8 @@ use anyhow::Result;
 use rusqlite::{Connection, params};
 
 use super::{
-    AppSettings, DisabledAgents, DiskSpaceDisplay, HiddenMeters, Milestones, NudgePlacement,
-    SessionBadgeMetric, SidebarUsagePatch, Store, ThemePreference, WorkingWeek,
+    AppSettings, DisabledAgents, HiddenMeters, Milestones, NudgePlacement, SessionBadgeMetric,
+    SidebarUsagePatch, Store, ThemePreference, WorkingWeek,
 };
 
 impl Store {
@@ -225,18 +225,6 @@ pub(super) fn read_settings(connection: &Connection) -> Result<AppSettings> {
             .get("nudgesRespectDnd")
             .map(|value| value == "true")
             .unwrap_or(defaults.nudges_respect_dnd),
-        disk_space_display: stored
-            .get("diskSpaceDisplay")
-            .and_then(|value| DiskSpaceDisplay::parse(value))
-            .unwrap_or(defaults.disk_space_display),
-        disk_space_threshold_gb: stored
-            .get("diskSpaceThresholdGb")
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(defaults.disk_space_threshold_gb),
-        notify_disk_space_low: stored
-            .get("notifyDiskSpaceLow")
-            .map(|value| value == "true")
-            .unwrap_or(defaults.notify_disk_space_low),
         milestones_5h: stored
             .get("milestonePercentages5h")
             .map(|value| Milestones::parse(value))
@@ -359,18 +347,6 @@ fn write_settings(transaction: &rusqlite::Transaction<'_>, settings: &AppSetting
     put.execute(params![
         "nudgesRespectDnd",
         bool_text(settings.nudges_respect_dnd)
-    ])?;
-    put.execute(params![
-        "diskSpaceDisplay",
-        settings.disk_space_display.as_str()
-    ])?;
-    put.execute(params![
-        "diskSpaceThresholdGb",
-        settings.disk_space_threshold_gb.to_string()
-    ])?;
-    put.execute(params![
-        "notifyDiskSpaceLow",
-        bool_text(settings.notify_disk_space_low)
     ])?;
     put.execute(params![
         "milestonePercentages5h",

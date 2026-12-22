@@ -69,9 +69,6 @@ const SETTINGS = {
   nudgeAutoDismissSecs: 10,
   notificationSound: true,
   nudgesRespectDnd: false,
-  diskSpaceDisplay: "whenLow" as const,
-  diskSpaceThresholdGb: 50,
-  notifyDiskSpaceLow: true,
   milestones5h: [10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
   milestonesWeekly: [10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
   liveUsageEnabled: false,
@@ -1487,6 +1484,7 @@ describe("SettingsView — notifications", () => {
   })
 
   it("names the events that trigger automatic notifications", async () => {
+    platform.mac = true
     mockCommands({ app_info: { ...INFO, updatesSupported: true } })
     render(<SettingsView />)
 
@@ -1496,7 +1494,7 @@ describe("SettingsView — notifications", () => {
     expect(
       screen.getByText(/before automatic updates and when usage reaches a milestone/i),
     ).toBeInTheDocument()
-    expect(screen.getByText(/on macOS.*when disk space is low/i)).toBeInTheDocument()
+    expect(screen.queryByText(/disk space/i)).not.toBeInTheDocument()
     const fiveHour = screen.getByRole("group", {
       name: "Five-hour milestone thresholds",
     })

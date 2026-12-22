@@ -152,15 +152,19 @@ pub(super) async fn worker_activity(
 /// This allows recovery past the 16 MiB preview without scanning arbitrary logs.
 const FAMILY_RECOVERY_BYTES: u64 = 32 * 1024 * 1024;
 
-// Keep the comparison time separate from the displayed date. This cursor
-// cannot match a file generation, so an unchanged old tail still needs proof.
-pub(super) const RETRY_PREFIX: &str = "retry-activity:";
+struct ParentPreview {
+    path: PathBuf,
+    stat: SourceStat,
+    complete_bytes: u64,
+    visible: Option<i64>,
+    previous: Option<i64>,
+}
 
 pub(super) fn recovery_epoch(previous: &SessionRecord) -> Option<i64> {
     previous.updated_at_epoch.or_else(|| {
         previous
             .activity_cursor
-            .strip_prefix(RETRY_PREFIX)?
+            .strip_prefix(SessionRecord::ACTIVITY_RETRY_PREFIX)?
             .parse()
             .ok()
     })
@@ -224,7 +228,21 @@ pub(super) async fn recover_family_activity(
                 .map(|(path, _)| (*path).clone()),
         );
     }
-    if let Some((path, _)) = parent {
+    let mut parent_preview = None;
+    if let Some((path, at)) = parent {
+        if let Some(read) = read
+            && let Some(stat) = &read.source.stat
+            && let Some(content) = &read.source.content
+        {
+            // Read a split event again, starting just after the last newline.
+            parent_preview = Some(ParentPreview {
+                path: path.clone(),
+                stat: stat.clone(),
+                complete_bytes: content.rfind('\n').map_or(0, |end| end as u64 + 1),
+                visible: at,
+                previous: epoch,
+            });
+        }
         if read.is_some_and(|read| read.parent_matches(previous)) {
             unchanged.push(path.clone());
         } else {
@@ -234,14 +252,18 @@ pub(super) async fn recover_family_activity(
     tokio::task::spawn_blocking(move || {
         let mut latest = visible;
         let mut remaining = FAMILY_RECOVERY_BYTES;
+        let mut recover = |path: &std::path::Path| {
+            let preview = parent_preview.as_ref().filter(|parent| parent.path == path);
+            file_activity(path, agent, &mut remaining, preview)
+        };
         for path in &changed {
-            latest = latest.max(file_activity(path, agent, &mut remaining)?);
+            latest = latest.max(recover(path)?);
         }
         for path in &unchanged {
             if epoch.is_some() && latest >= epoch {
                 break;
             }
-            latest = latest.max(file_activity(path, agent, &mut remaining)?);
+            latest = latest.max(recover(path)?);
         }
         Ok(latest)
     })
@@ -254,9 +276,10 @@ fn file_activity(
     path: &std::path::Path,
     agent: AgentKind,
     remaining: &mut u64,
+    preview: Option<&ParentPreview>,
 ) -> Result<Option<i64>, ()> {
     use antiburn_local::discovery::{ACTIVITY_TAIL_BYTES, SourceStat, source_path_access};
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
     let open = || {
         if !source_path_access(path).is_allowed() {
             return None;
@@ -268,14 +291,35 @@ fn file_activity(
         stat.changed_nanos?;
         Some((file, stat))
     };
-    let (file, stat) = open().ok_or(())?;
+    let (mut file, stat) = open().ok_or(())?;
+    if preview.is_some_and(|preview| preview.stat != stat) {
+        return Err(());
+    }
     // The tail already covers every record in a small transcript.
     if stat.size <= ACTIVITY_TAIL_BYTES {
         return Ok(None);
     }
-    *remaining = remaining.checked_sub(stat.size).ok_or(())?;
+    let mut start = preview.map_or(0, |preview| preview.complete_bytes);
+    let partial = stat.size.checked_sub(start).ok_or(())? > *remaining;
+    if partial {
+        // Check the most recent lines after housekeeping pushes an event
+        // outside the normal tail. Workers still need a complete read.
+        let parent = preview.ok_or(())?;
+        if parent.visible.is_some() && parent.visible >= parent.previous {
+            return Ok(parent.visible);
+        }
+        start = stat.size - *remaining;
+    }
+    let bytes = stat.size - start;
+    *remaining = remaining.checked_sub(bytes).ok_or(())?;
+    if start != 0 {
+        file.seek(SeekFrom::Start(start)).map_err(|_| ())?;
+    }
     let mut latest = None;
-    let mut reader = BufReader::new(file.take(stat.size));
+    let mut reader = BufReader::new(file.take(bytes));
+    if partial {
+        reader.skip_until(b'\n').map_err(|_| ())?;
+    }
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -301,6 +345,10 @@ fn file_activity(
     }
     // Growth alone cannot prove an append. A writer can also edit earlier lines.
     if open().ok_or(())?.1 != stat {
+        return Err(());
+    }
+    // A gap cannot prove that an older event replaced the saved one.
+    if partial && (latest.is_none() || latest < preview.and_then(|parent| parent.previous)) {
         return Err(());
     }
     Ok(latest)

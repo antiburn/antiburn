@@ -306,7 +306,8 @@ pub struct ScanStatus {
     /// Agents whose pass has finished, out of the total.
     pub completed_agents: usize,
     pub total_agents: usize,
-    /// Sessions the current or last pass persisted.
+    /// Admitted sessions during a full pass, then current indexed sessions.
+    /// A scoped pass reports only its own work.
     pub sessions: usize,
     /// ISO-8601 stamp of the last completed scan.
     pub finished_at: Option<String>,
@@ -331,15 +332,12 @@ pub struct ScanStatus {
     /// pass moves it forward again from [`ScanPhase::Finding`].
     pub phase: ScanPhase,
     /// One entry for each agent a full pass searches, in a fixed order.
-    /// Discovery sets each entry's count to the candidate files it found and
-    /// marks it `done` when that agent's explorer finishes; the read stage
-    /// then replaces the count with the sessions it admits for that agent,
-    /// once the whole pass reaches [`ScanPhase::Saving`].
+    /// Live counts include accepted session keys. Saving replaces them with
+    /// current index counts. Scoped passes preserve the full pass rows.
     pub found_by_agent: Vec<AgentFoundCount>,
     /// Progress through the metadata-read stage.
     pub read: ReadProgress,
-    /// The read stage's repository gate outcome. `None` until a pass has
-    /// completed that stage at least once.
+    /// Admission results so far. `None` before the first read update.
     pub gate: Option<ReadGateCounts>,
     /// The retired historical scan always reports null for older callers.
     pub history: Option<()>,
@@ -360,10 +358,7 @@ pub enum ScanPhase {
     Saving,
 }
 
-/// One agent's count for the current or most recent pass. Before the pass
-/// reaches [`ScanPhase::Saving`], `sessions` is discovery's candidate-file
-/// count; from `Saving` on, it is the number of sessions the read stage
-/// admitted for this agent.
+/// One agent's admitted sessions. Discovery work belongs in `ReadProgress`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentFoundCount {
@@ -371,8 +366,7 @@ pub struct AgentFoundCount {
     /// payload carries the fact, not the wording.
     pub agent: String,
     pub sessions: usize,
-    /// Whether this agent's explorer has finished. Stays `true` while the
-    /// read stage later replaces `sessions` with the admitted count.
+    /// False until the scan reconciles this agent with the index.
     pub done: bool,
 }
 
@@ -398,11 +392,7 @@ pub struct SessionLocation {
 
 /// Progress through the metadata-read stage.
 ///
-/// `total` starts at the file count the discovery stage found, and shrinks by
-/// one each time the read stage recognizes a sub-agent transcript — a
-/// transcript can only be told apart from a session by reading it, so this is
-/// the earliest a companion can be excluded without a second read pass over
-/// the same files. `completed` never exceeds `total`.
+/// These are work counters. They can include child transcripts and excluded logs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadProgress {
@@ -417,6 +407,8 @@ pub struct ReadGateCounts {
     pub kept: usize,
     /// The CWD or repository matches a saved exclusion.
     pub excluded: usize,
+    /// Child transcripts belong to their parent sessions.
+    pub child_transcripts: usize,
 }
 
 /* -------------------------------------------------------------------------
@@ -1790,6 +1782,12 @@ pub struct SessionHygieneBadgePayload {
 pub struct SessionHygienePayload {
     pub badges: Vec<SessionHygieneBadgePayload>,
     pub evidence_state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_at_epoch: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_at_epoch: Option<i64>,
     /// Priced idle context for this one session, present only when
     /// evidence backs it. Informational: it carries no verdict.
     pub unused_resources: Option<SessionUnusedResourcesPayload>,
@@ -2253,6 +2251,24 @@ fn session_badge_reason(
 }
 
 impl SessionHygienePayload {
+    /// Drop all prior judgments if their source can no longer be verified.
+    pub(crate) fn unavailable(&mut self) {
+        self.evidence_state = "failed";
+        self.badges.clear();
+        self.unused_resources = None;
+        self.checked_at_epoch = None;
+        self.retry_at_epoch = None;
+        self.wait_reason = None;
+    }
+
+    pub(crate) fn wait_for(&mut self, reason: &'static str) {
+        let retry = self.retry_at_epoch;
+        self.unavailable();
+        self.evidence_state = "pending";
+        self.wait_reason = Some(reason);
+        self.retry_at_epoch = retry;
+    }
+
     pub fn from_badges(
         badges: impl IntoIterator<Item = SessionBadge>,
         accounting: Option<&'static str>,
@@ -2264,6 +2280,9 @@ impl SessionHygienePayload {
                 .map(|badge| SessionHygieneBadgePayload::from_badge(badge, accounting, None))
                 .collect(),
             evidence_state,
+            wait_reason: None,
+            retry_at_epoch: None,
+            checked_at_epoch: None,
             unused_resources: None,
         }
     }
@@ -2295,7 +2314,11 @@ impl SessionHygienePayload {
         Self {
             badges: badges
                 .into_iter()
-                .map(|badge| {
+                .map(|mut badge| {
+                    if evidence_state == "stale" && matches!(badge.status, BadgeStatus::Clean) {
+                        badge.status =
+                            BadgeStatus::NotAssessed(NotAssessedReason::IncompleteEvidence);
+                    }
                     let details = if matches!(badge.status, BadgeStatus::Finding) {
                         finding_evidence(badge.id, evidence, catalogs)
                     } else {
@@ -2311,6 +2334,9 @@ impl SessionHygienePayload {
                 })
                 .collect(),
             evidence_state,
+            wait_reason: None,
+            retry_at_epoch: None,
+            checked_at_epoch: None,
             unused_resources: if evidence_state == "stale" {
                 None
             } else {

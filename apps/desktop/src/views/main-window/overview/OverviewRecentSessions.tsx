@@ -99,7 +99,7 @@ function OverviewRecentSessionRow({
     sessionHygieneChecks(hygiene),
     snoozedDetectors,
   )
-  const presentation = sessionBurnCheckPresentation(hygieneChecks, hygiene.evidenceState)
+  const presentation = sessionBurnCheckPresentation(hygieneChecks, hygiene)
   const title = primaryLine(entry)
   const modelRuns = entry.modelRuns ?? []
   const modelPairs = modelRunShortPairs(modelRuns)

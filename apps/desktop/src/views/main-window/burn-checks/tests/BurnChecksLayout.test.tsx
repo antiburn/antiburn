@@ -70,7 +70,7 @@ describe("BurnChecksView layout", { timeout: 15_000 }, () => {
       .mockReturnValue({ status: "loading", records: [] })
     const { view } = setup(target, false, aggregate, report)
 
-    expect(screen.getByRole("region", { name: "Loading Burn checks" })).toBeVisible()
+    expect(screen.getByRole("region", { name: "Loading burn checks" })).toBeVisible()
     expect(screen.queryByRole("button", { name: "Snooze" })).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: /Old model usage/ })).not.toBeInTheDocument()
 
@@ -266,11 +266,11 @@ describe("BurnChecksView layout", { timeout: 15_000 }, () => {
     const pending = deferred<ChecksReportPayload>()
     const { view } = setup(target, false, aggregate, pending.promise)
 
-    const loading = screen.getByRole("region", { name: "Loading Burn checks" })
+    const loading = screen.getByRole("region", { name: "Loading burn checks" })
     expect(loading).toHaveAttribute("aria-busy", "true")
     expect(within(loading).getAllByRole("status")).toHaveLength(1)
     expect(view.container.querySelectorAll('[aria-busy="true"]')).toHaveLength(1)
-    expect(loading).toHaveTextContent("Loading Burn checks.")
+    expect(loading).toHaveTextContent("Loading burn checks.")
   })
 
   it("uses one compact skeleton for an expanded check while its details load", async () => {

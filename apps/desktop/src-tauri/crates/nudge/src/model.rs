@@ -24,8 +24,6 @@ use serde::{Deserialize, Serialize};
 pub enum NudgeKind {
     /// An update check found a newer version.
     UpdateAvailable,
-    /// Free space on the startup volume fell below the user's threshold.
-    DiskSpaceLow,
     /// A provider quota window crossed a configured usage milestone.
     UsageMilestone,
     /// The first run just finished, and the app is about to become a glyph in
@@ -94,9 +92,7 @@ pub struct Nudge {
     pub subtitle: String,
     /// The detailed copy shown when the notification expands.
     pub description: String,
-    /// The person or agent this is about, when it is about one. `None` when it
-    /// is about nobody — a disk-space warning is about a volume, not somebody's
-    /// doing.
+    /// The person or agent this notification concerns, if any.
     ///
     /// Not drawn by the renderer: builders normally work the name into the title
     /// and this carries it separately, so the app can still act on *who* after

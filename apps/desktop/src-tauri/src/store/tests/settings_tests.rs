@@ -382,7 +382,6 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
     // The master switch and both per-kind switches default to on.
     assert!(defaults.notifications_enabled);
     assert!(defaults.notify_update_available);
-    assert!(defaults.notify_disk_space_low);
     // Off by default: the Focus-status check needs its own macOS
     // authorization prompt, so the reader opts in first.
     assert!(!defaults.nudges_respect_dnd);
@@ -406,9 +405,6 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
             nudge_auto_dismiss_secs: 25,
             notification_sound: false,
             nudges_respect_dnd: true,
-            disk_space_display: DiskSpaceDisplay::Always,
-            disk_space_threshold_gb: 100,
-            notify_disk_space_low: false,
             milestones_5h: Milestones::selected([75, 90]),
             milestones_weekly: Milestones::none(),
             live_usage_enabled: true,
@@ -437,8 +433,6 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
     );
     assert_eq!(saved.nudge_placement, NudgePlacement::TopRight);
     assert_eq!(saved.nudge_auto_dismiss_secs, 25);
-    assert_eq!(saved.disk_space_display, DiskSpaceDisplay::Always);
-    assert_eq!(saved.disk_space_threshold_gb, 100);
     // Stored and returned verbatim; this side does not validate the id.
     assert_eq!(saved.session_filter, "agent:codex");
     assert_eq!(saved.working_week, WorkingWeek::Five);
@@ -465,16 +459,48 @@ fn settings_default_before_anything_is_written_and_round_trip_after() {
     assert!(saved.discovery_paused);
     assert!(!saved.notifications_enabled);
     assert!(!saved.notify_update_available);
-    assert!(!saved.notify_disk_space_low);
+}
+
+#[test]
+fn retired_disk_preferences_do_not_affect_settings_or_tray_visibility() {
+    let store = store();
+    let defaults = store.settings().unwrap();
+    let wire = serde_json::to_value(&defaults).unwrap();
+    for (key, value) in [
+        ("diskSpaceDisplay", "always"),
+        ("diskSpaceThresholdGb", "100"),
+        ("notifyDiskSpaceLow", "true"),
+        ("internal:diskSpaceLowFiredMs", "1723600000000"),
+    ] {
+        assert!(wire.get(key).is_none());
+        store
+            .lock()
+            .execute(
+                "INSERT INTO setting (key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .unwrap();
+    }
+    assert_eq!(store.settings().unwrap(), defaults);
+    let (_, saved) = store
+        .update_settings(|settings| settings.notification_sound = false)
+        .unwrap();
+    assert_eq!(
+        saved,
+        AppSettings {
+            notification_sound: false,
+            ..defaults
+        }
+    );
+    assert_eq!(store.settings().unwrap(), saved);
 }
 
 #[test]
 fn notification_choices_survive_toggling_the_master_switch() {
     let store = store();
-    for (notify_update_available, notify_disk_space_low) in [(false, true), (true, false)] {
+    for notify_update_available in [false, true] {
         let mut expected = AppSettings {
             notify_update_available,
-            notify_disk_space_low,
             ..AppSettings::default()
         };
         assert_eq!(store.save_settings(&expected).unwrap(), expected);

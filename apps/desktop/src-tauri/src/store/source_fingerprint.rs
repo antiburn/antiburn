@@ -195,7 +195,13 @@ impl Store {
                     .is_some_and(|old| old != fingerprint)
                 || evidence_source_missing_in(&transaction, &pending.key)?)
         {
-            enroll_evidence_after_source_update_in(&transaction, &pending.key, now, true)?;
+            enroll_evidence_after_source_update_in(
+                &transaction,
+                &pending.key,
+                now,
+                true,
+                pending.source_format == SourceFormat::OpenCodeSqliteV2,
+            )?;
         }
         transaction.commit()?;
         Ok(changed)

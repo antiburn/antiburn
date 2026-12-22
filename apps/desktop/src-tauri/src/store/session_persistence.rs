@@ -391,6 +391,7 @@ struct UpsertedSession {
     previous_generation: Option<i64>,
     source_generation: i64,
     activity_cursor_changed: bool,
+    same_v2_family: bool,
     /// The row's incarnation after the write: the existing one on an update,
     /// a newly allocated one on an insert.
     incarnation: Incarnation,
@@ -428,7 +429,13 @@ pub(super) fn upsert_sessions_in(
                 || upserted.activity_cursor_changed
                 || (source_confirmed && evidence_source_missing_in(tx, &record.key)?))
         {
-            enroll_evidence_after_source_update_in(tx, &record.key, now, source_confirmed)?;
+            enroll_evidence_after_source_update_in(
+                tx,
+                &record.key,
+                now,
+                source_confirmed,
+                upserted.same_v2_family,
+            )?;
         }
         incarnations.push((record.key.clone(), upserted.incarnation));
     }
@@ -515,36 +522,65 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
         .and_then(|binding| binding.database_path.to_str());
     let previous_state = connection
         .query_row(
-            "SELECT source_generation, activity_cursor, incarnation FROM session
+            "SELECT source_generation, activity_cursor, incarnation,
+                    source_kind = 'providerDb' AND source_label = ?4 AND cwd IS ?5
+                    AND wsl_distro IS NULL AND fingerprint_source_path IS ?6
+               FROM session
               WHERE environment_key = ?1 AND agent = ?2 AND session_id = ?3",
             params![
                 record.key.environment_key,
                 record.key.agent,
-                record.key.session_id
+                record.key.session_id,
+                record.source_label,
+                record.cwd,
+                source_path,
             ],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     Incarnation(row.get::<_, u64>(2)?),
+                    row.get::<_, bool>(3)?,
                 ))
             },
         )
         .optional()?;
-    let previous_generation = previous_state
-        .as_ref()
-        .map(|(generation, _, _)| *generation);
+    let previous_generation = previous_state.as_ref().map(|(generation, ..)| *generation);
+    let native_file = record.key.environment_key == "native" && record.source_kind == "file";
+    let unknown_file_activity =
+        native_file && record.activity_source == "unknown" && record.updated_at_epoch.is_none();
+    let clear_file_activity = unknown_file_activity
+        && (record
+            .activity_cursor
+            .starts_with(SessionRecord::ACTIVITY_RETRY_PREFIX)
+            || record
+                .activity_cursor
+                .starts_with(SessionRecord::EMPTY_ACTIVITY_PREFIX));
+    // An incomplete Codex window check cannot disprove a saved event or
+    // associate it with the new file generation.
+    let activity_cursor = if unknown_file_activity && !clear_file_activity {
+        ""
+    } else {
+        record.activity_cursor.as_str()
+    };
     let activity_cursor_changed = previous_state
         .as_ref()
-        .is_some_and(|(_, cursor, _)| cursor != &record.activity_cursor);
-    // A retry must not reuse the old event with the refreshed file fingerprint.
-    let clear_file_activity = record.key.environment_key == "native"
-        && record.source_kind == "file"
-        && record.activity_source == "unknown"
-        && record.updated_at_epoch.is_none();
+        .is_some_and(|(_, cursor, ..)| cursor != activity_cursor);
+    let same_v2_family = database_binding.is_some()
+        && record.wsl_distro.is_none()
+        && previous_state
+            .as_ref()
+            .is_some_and(|(_, cursor, _, same_source)| {
+                *same_source
+                    && v2_assessment::same_family(
+                        cursor,
+                        activity_cursor,
+                        record.key.provider_session_id(),
+                    )
+            });
     // Conflict updates preserve the incarnation. Only new rows advance the counter.
     let incarnation = match previous_state {
-        Some((_, _, incarnation)) => incarnation,
+        Some((_, _, incarnation, _)) => incarnation,
         None => allocate_incarnation_in(connection)?,
     };
     let now = now_rfc3339();
@@ -599,10 +635,10 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
                  WHEN session.activity_source = 'event'
                       AND excluded.activity_source <> 'event'
                      THEN session.updated_at_epoch
+                 WHEN ?25 THEN NULL
                  WHEN excluded.activity_source = 'event'
                       AND excluded.updated_at_epoch IS NOT NULL
-                      AND excluded.environment_key = 'native'
-                      AND excluded.source_kind = 'file'
+                       AND ?24
                       AND excluded.activity_cursor <> ''
                       AND (excluded.activity_cursor <> session.activity_cursor
                            OR excluded.source_fingerprint <> session.source_fingerprint)
@@ -693,7 +729,7 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
             record.cwd,
             record.surface,
             record.updated_at_epoch,
-            record.activity_cursor,
+            activity_cursor,
             record.activity_source,
             record.subagent_count,
             now,
@@ -705,6 +741,8 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
             record.recorded_cwd,
             record.project_root,
             clear_file_activity,
+            native_file,
+            unknown_file_activity,
         ],
     )?;
 
@@ -771,6 +809,7 @@ fn upsert_session_in(connection: &Connection, record: &SessionRecord) -> Result<
         previous_generation,
         source_generation,
         activity_cursor_changed,
+        same_v2_family,
         incarnation,
     })
 }
@@ -869,6 +908,7 @@ pub(super) fn enroll_evidence_after_source_update_in(
     key: &SessionKey,
     now: i64,
     source_confirmed: bool,
+    same_v2_family: bool,
 ) -> Result<()> {
     use crate::insights_worker::{
         BACKOFF_BASE_SECS, EVIDENCE_ERROR_SOURCE_CHANGED, EVIDENCE_ERROR_SOURCE_MISSING,
@@ -886,7 +926,9 @@ pub(super) fn enroll_evidence_after_source_update_in(
              retry_count = CASE WHEN last_error = ?4 THEN retry_count ELSE 0 END,
              claimed_at_epoch = NULL,
              lease_expires_at_epoch = NULL
-         WHERE ?6 OR status <> 'failed' OR last_error IS NOT ?7",
+         WHERE (?6 OR status <> 'failed' OR last_error IS NOT ?7)
+           AND NOT (?8 AND status = 'processing' AND next_attempt_at_epoch IS NOT NULL
+                    AND next_attempt_at_epoch > claimed_at_epoch)",
         params![
             key.environment_key,
             key.agent,
@@ -895,6 +937,7 @@ pub(super) fn enroll_evidence_after_source_update_in(
             now.saturating_add(BACKOFF_BASE_SECS),
             source_confirmed,
             EVIDENCE_ERROR_SOURCE_MISSING,
+            same_v2_family,
         ],
     )?;
     Ok(())

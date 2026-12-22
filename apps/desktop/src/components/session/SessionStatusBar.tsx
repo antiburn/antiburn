@@ -1,5 +1,8 @@
-import type { SessionHygieneEvidenceState } from "../../lib/insightsIpc"
-import { sessionBurnCheckPresentation } from "../../lib/presentation/checkStatus"
+import type { SessionHygieneEvidenceState, SessionHygienePayload } from "../../lib/insightsIpc"
+import {
+  sessionBurnCheckPresentation,
+  sessionCheckDetails,
+} from "../../lib/presentation/checkStatus"
 import {
   notAssessedReasonLabel,
   type SessionHygieneCheck,
@@ -12,7 +15,8 @@ import { SessionLimitBadge, type SessionLimitBadgeInfo } from "./metrics/Session
 
 export interface SessionStatusBarProps {
   checks: SessionHygieneCheck[]
-  evidenceState?: SessionHygieneEvidenceState
+  /** Supply the payload when the backend includes wait or assessment times. */
+  evidenceState?: SessionHygieneEvidenceState | SessionHygienePayload
   /** Display values for the cost figure; omit when nothing priced the session. */
   cost?: SessionCostBadgeProps | null | undefined
   /** Shared cohort cost-outlier state, also used when the cost figure is hidden. */
@@ -54,16 +58,14 @@ function tooltipCheckTitle(check: SessionHygieneCheck): string {
     : check.title
 }
 
-function renderTooltip(
-  checks: SessionHygieneCheck[],
-  evidenceState: SessionHygieneEvidenceState,
-) {
+function renderTooltip(checks: readonly SessionHygieneCheck[], statusText: string | null) {
   const groups = (["finding", "clean", "notAssessed"] as const)
     .map((status) => checks.filter((check) => check.status === status))
     .filter((group) => group.length > 0)
   return (
     <div className="flex min-w-[200px] flex-col" data-burn-check-tooltip="">
-      <span className="type-callout font-semibold! text-label">Burn Checks</span>
+      <span className="type-callout font-semibold! text-label">Burn checks</span>
+      {statusText && <span className="type-callout text-label-secondary">{statusText}</span>}
       <div className="mt-2 flex flex-col gap-y-2.5">
         {groups.map((group) => {
           const mark = STATUS_MARK[group[0]!.status]
@@ -90,9 +92,7 @@ function renderTooltip(
                     />
                     <span className={`type-callout text-pretty ${mark.textClass}`}>
                       {tooltipCheckTitle(check)}
-                      {evidenceState === "ready" &&
-                      check.status === "notAssessed" &&
-                      check.notAssessedReason ? (
+                      {check.status === "notAssessed" && check.notAssessedReason ? (
                         <span>: {notAssessedReasonLabel(check.notAssessedReason)}</span>
                       ) : null}
                     </span>
@@ -109,18 +109,20 @@ function renderTooltip(
 
 export function SessionStatusBar({
   checks,
-  evidenceState = "ready",
+  evidenceState: evidence = "ready",
   cost,
   isHighCost: highCost,
   limitBadge,
 }: SessionStatusBarProps) {
-  const presentation = sessionBurnCheckPresentation(checks, evidenceState)
-  const details =
-    evidenceState === "stale" ? checks.filter((check) => check.status !== "clean") : checks
-  const tooltip =
-    details.length > 0
-      ? renderTooltip(details, evidenceState)
-      : presentation.accessibleDescription
+  const presentation = sessionBurnCheckPresentation(checks, evidence)
+  const details = sessionCheckDetails(
+    checks,
+    typeof evidence === "string" ? evidence : evidence.evidenceState,
+  )
+  const tooltip = renderTooltip(
+    details,
+    presentation.lifecycle === "ready" && details.length > 0 ? null : presentation.headline,
+  )
 
   return (
     <div

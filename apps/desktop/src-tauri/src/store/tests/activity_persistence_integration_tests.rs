@@ -96,11 +96,52 @@ fn a_verified_empty_rewrite_clears_the_event_and_keeps_the_new_cursor() {
     record.activity_source = "unknown".into();
     record.updated_at_epoch = None;
     record.source_fingerprint = Some("after".into());
-    record.activity_cursor = "after".into();
+    record.activity_cursor = "empty-activity:after".into();
     let saved = save_and_read(&store, &record);
     assert_eq!(saved.updated_at_epoch, None);
     assert_eq!(saved.activity_source, "unknown");
-    assert_eq!(saved.activity_cursor, "after");
+    assert_eq!(saved.activity_cursor, record.activity_cursor);
+}
+
+#[test]
+fn an_uncertain_codex_window_keeps_the_saved_event() {
+    let store = store();
+    let mut record = session("uncertain", 2_000);
+    record.key.agent = "codex".into();
+    record.activity_source = "event".into();
+    record.activity_cursor = "parent:100".into();
+    save_and_read(&store, &record);
+    record.updated_at_epoch = None;
+    record.activity_source = "unknown".into();
+    record.activity_cursor = "parent:200".into();
+    let saved = save_and_read(&store, &record);
+    assert_eq!(saved.updated_at_epoch, Some(2_000));
+    assert_eq!(saved.activity_source, "event");
+    assert!(saved.activity_cursor.is_empty());
+
+    record.key.session_id = "no-event".into();
+    for _ in 0..2 {
+        assert_eq!(save_and_read(&store, &record).updated_at_epoch, None);
+    }
+}
+
+#[test]
+fn a_non_file_retry_cannot_clear_or_rewind_the_saved_event() {
+    let store = store();
+    let mut record = session("inline", 2_000);
+    record.source_kind = "inline".into();
+    record.activity_source = "event".into();
+    save_and_read(&store, &record);
+    record.updated_at_epoch = None;
+    record.activity_source = "unknown".into();
+    record.activity_cursor = "retry-activity:2000".into();
+    let saved = save_and_read(&store, &record);
+    assert_eq!(saved.updated_at_epoch, Some(2_000));
+    assert_eq!(saved.activity_source, "event");
+    record.updated_at_epoch = Some(1_000);
+    record.activity_source = "event".into();
+    record.activity_cursor = "changed".into();
+    assert_eq!(save_and_read(&store, &record).updated_at_epoch, Some(2_000));
 }
 
 #[test]

@@ -11,6 +11,8 @@ thread_local! {
 
 #[path = "tests/opencode_schedule_integration_tests.rs"]
 mod opencode_schedule_tests;
+#[path = "tests/progress_integration_tests.rs"]
+mod progress_tests;
 
 /// A synthetic Claude store: `<home>/.claude/projects/<encoded>/<id>.jsonl`.
 /// Every value is fictional; the shapes are what the engine's scanner reads.
@@ -1793,6 +1795,70 @@ async fn wsl_parent_growth_keeps_activity_outside_the_preview_and_tail() {
 }
 
 #[tokio::test]
+async fn oversized_parent_uses_current_events_and_retries_if_the_date_disappears() {
+    let home = tempfile::tempdir().unwrap();
+    let path = write_claude_session(home.path(), "large");
+    let source = log(AgentKind::Claude, path.clone(), 1);
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let mut previous = record(
+        "claude-code",
+        "large",
+        scan_read(&source).await.unwrap().activity,
+    );
+    previous.activity_source = "event".into();
+    let saved = previous.updated_at_epoch.unwrap();
+    file.set_len(64 * 1024 * 1024).unwrap();
+    let read = scan_read(&source).await.unwrap();
+    let (at, kind, cursor) =
+        semantic_activity_for_log(&source, Some(&previous), &[], Some(&read)).await;
+    assert_eq!(at, Some(saved));
+    assert_eq!(kind, "event");
+    assert_eq!(cursor, activity_cursor(&path, 64 * 1024 * 1024, &[]));
+
+    previous.updated_at_epoch = Some(saved + 60);
+    let (at, kind, cursor) =
+        semantic_activity_for_log(&source, Some(&previous), &[], Some(&read)).await;
+    assert_eq!((at, kind.as_str()), (None, "unknown"));
+    assert_eq!(cursor, format!("retry-activity:{}", saved + 60));
+
+    previous.activity_cursor = cursor;
+    previous.activity_source = kind;
+    previous.updated_at_epoch = at;
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap(),
+        "\n{{\"type\":\"assistant\",\"timestamp\":\"2026-08-01T10:02:00Z\"}}"
+    )
+    .unwrap();
+    file.set_len(65 * 1024 * 1024).unwrap();
+    let read = scan_read(&source).await.unwrap();
+    let (at, kind, _) = semantic_activity_for_log(&source, Some(&previous), &[], Some(&read)).await;
+    assert_eq!((at, kind.as_str()), (Some(saved + 60), "event"));
+}
+
+#[tokio::test]
+async fn recovery_spends_the_budget_only_after_complete_preview_lines() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("large.jsonl");
+    let mut file = std::fs::File::create(&path).unwrap();
+    let event = r#"{"type":"assistant","timestamp":"2026-08-01T10:02:00Z"}"#;
+    let epoch = scanner::max_activity_event_epoch(event, AgentKind::Claude).unwrap();
+    file.write_all(&vec![b' '; 16 * 1024 * 1024 - 10]).unwrap();
+    writeln!(file, "\n{event}").unwrap();
+    file.set_len(33 * 1024 * 1024).unwrap();
+    drop(file);
+    let source = log(AgentKind::Claude, path, 1);
+    let mut previous = record("claude-code", "large", Some(epoch - 60));
+    previous.activity_source = "event".into();
+    let read = scan_read(&source).await.unwrap();
+    assert_eq!(read.activity, None);
+    let (at, kind, _) = semantic_activity_for_log(&source, Some(&previous), &[], Some(&read)).await;
+    assert_eq!((at, kind.as_str()), (Some(epoch), "event"));
+}
+
+#[tokio::test]
 async fn oversized_worker_recovery_leaves_activity_unknown_and_retries() {
     let home = tempfile::tempdir().unwrap();
     let parent = home.path().join("parent.jsonl");
@@ -2564,7 +2630,7 @@ fn apply_admitted_agent_counts_replaces_the_candidate_count_with_what_the_read_s
         record("claude-code", "c", Some(3_000)),
     ];
 
-    apply_admitted_agent_counts(&mut found_by_agent, &records);
+    apply_admitted_agent_counts(&mut found_by_agent, &per_agent_totals(&records));
 
     assert_eq!(found_by_agent[0].agent, "claude-code");
     assert_eq!(
@@ -3718,6 +3784,7 @@ fn read_gate_counts_maps_exclusions_and_keeps_kept_separate() {
         ReadGateCounts {
             kept: 41,
             excluded: 3,
+            child_transcripts: 5,
         },
         "subagent is a companion count, never a gate exclusion reason"
     );
@@ -3818,7 +3885,7 @@ async fn a_full_pass_corrects_found_by_agent_to_what_the_read_stage_admits() {
     )
     .await;
 
-    apply_admitted_agent_counts(&mut found_by_agent, &described.records);
+    apply_admitted_agent_counts(&mut found_by_agent, &per_agent_totals(&described.records));
 
     assert_eq!(found_by_agent[0].agent, "claude-code");
     assert_eq!(

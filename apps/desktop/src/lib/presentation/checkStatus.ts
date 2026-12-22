@@ -1,9 +1,18 @@
 import { pluralize } from "./text"
-import type { ChecksReportPayload, SessionHygieneEvidenceState } from "../insightsIpc"
-import { notAssessedReasonLabel, type SessionHygieneCheck } from "./sessionHygiene"
+import type {
+  ChecksReportPayload,
+  SessionHygieneEvidenceState,
+  SessionHygienePayload,
+} from "../insightsIpc"
+import {
+  INITIAL_SESSION_HYGIENE,
+  notAssessedReasonLabel,
+  type SessionHygieneCheck,
+} from "./sessionHygiene"
 import { checkRows, isInstalledCheck } from "./checkRows"
 
 type BurnCheckLifecycle =
+  | "loading"
   | "pending"
   | "processing"
   | "ready"
@@ -21,6 +30,9 @@ type BurnCheckState =
   | "mixed"
   | "incomplete"
   | "running"
+  | "loading"
+  | "waiting"
+  | "stale"
   | "awaitingSessionData"
   | "unsupported"
   | "unavailable"
@@ -91,21 +103,25 @@ function lifecycleState(lifecycle: BurnCheckLifecycle): {
   headline: string
 } {
   switch (lifecycle) {
+    case "loading":
+      return { state: "loading", headline: "Loading burn checks…" }
     case "pending":
+      return { state: "waiting", headline: "Waiting for burn checks" }
     case "processing":
-      return { state: "running", headline: "Running Burn Checks…" }
+      return { state: "running", headline: "Running burn checks…" }
     case "activelyGrowing":
       return {
         state: "awaitingSessionData",
-        headline: "Burn Checks awaiting session data",
+        headline: "Waiting for session data",
       }
     case "unsupported":
-      return { state: "unsupported", headline: "Burn Checks not supported" }
+      return { state: "unsupported", headline: "Burn checks not supported" }
     case "unavailable":
-      return { state: "unavailable", headline: "Burn Checks unavailable" }
+      return { state: "unavailable", headline: "Burn checks unavailable" }
     case "stale":
+      return { state: "stale", headline: "Burn checks out of date" }
     case "ready":
-      return { state: "notAssessed", headline: "Burn Checks not assessed" }
+      return { state: "notAssessed", headline: "Burn checks not assessed" }
   }
 }
 
@@ -125,9 +141,8 @@ function indicatorFor(state: BurnCheckState, counts: BurnCheckCounts): BurnCheck
 function contextPhrases(facts: PresentationFacts, hasResults: boolean): string[] {
   if (!hasResults) return []
   const phrases: string[] = []
-  if (facts.lifecycle === "pending" || facts.lifecycle === "processing") {
-    phrases.push("Running")
-  }
+  if (facts.lifecycle === "pending") phrases.push("Waiting for burn checks")
+  if (facts.lifecycle === "processing") phrases.push("Running")
   if (facts.lifecycle === "activelyGrowing") phrases.push("Session still growing")
   if (facts.scope === "reportCategories" && facts.refreshFailed) {
     phrases.push("Refresh unavailable")
@@ -145,19 +160,19 @@ function presentation(facts: PresentationFacts): BurnCheckPresentation {
 
   if (terminal && facts.counts.failed === 0) {
     state = "allPassed"
-    headline = "All Burn Checks passed"
+    headline = "All burn checks passed"
   } else if (terminal && facts.counts.passed === 0) {
     state = "allFailed"
-    headline = "All Burn Checks failed"
+    headline = "All burn checks failed"
   } else if (terminal) {
     state = "mixed"
-    headline = "Some Burn Checks failed"
+    headline = "Some burn checks failed"
   } else if (hasResults && facts.counts.failed === 0 && facts.scope === "reportCategories") {
     state = "assessedPassed"
-    headline = "All assessed Burn Checks passed"
+    headline = "All assessed burn checks passed"
   } else if (hasResults) {
     state = "incomplete"
-    headline = "Burn Checks incomplete"
+    headline = "Burn checks incomplete"
   } else {
     ;({ state, headline } = lifecycleState(facts.lifecycle))
   }
@@ -195,8 +210,26 @@ function presentation(facts: PresentationFacts): BurnCheckPresentation {
   }
 }
 
-function sessionLifecycle(state: SessionHygieneEvidenceState): BurnCheckLifecycle {
-  return state === "failed" ? "unavailable" : state
+function checkTime(epoch: number): string {
+  return new Date(epoch * 1000).toLocaleTimeString(undefined, {
+    hour: "numeric",
+    minute: "2-digit",
+  })
+}
+
+function waitLabel(payload?: SessionHygienePayload): string | undefined {
+  const retry =
+    payload?.retryAtEpoch == null ? undefined : `Retry at ${checkTime(payload.retryAtEpoch)}`
+  switch (payload?.waitReason) {
+    case "fingerprint":
+      return retry ? `Preparing session data · ${retry}` : "Preparing session data…"
+    case "snapshot":
+      return retry ? `Session changed · ${retry}` : "Waiting for a session snapshot"
+    case "retry":
+      return retry ?? "Waiting to retry burn checks"
+    default:
+      return retry
+  }
 }
 
 function sentenceCaseTitle(title: string): string {
@@ -208,6 +241,23 @@ function sentenceCaseTitle(title: string): string {
 
 type SessionCheck = Pick<SessionHygieneCheck, "status" | "title"> &
   Partial<Pick<SessionHygieneCheck, "notAssessedReason">>
+
+/** An unfinished read can supply a generic placeholder for every enabled check. */
+export function sessionCheckDetails<T extends SessionCheck>(
+  checks: readonly T[],
+  state: SessionHygieneEvidenceState,
+): readonly T[] {
+  if (state === "ready") return checks
+  const hasFindings = checks.some((check) => check.status === "finding")
+  return checks.filter((check) => {
+    if (check.status === "clean") return state !== "stale"
+    if (check.status === "finding") return true
+    return (
+      hasFindings ||
+      (check.notAssessedReason != null && check.notAssessedReason !== "incompleteEvidence")
+    )
+  })
+}
 
 function unassessedDescription(check: SessionCheck): string {
   return check.notAssessedReason
@@ -260,18 +310,50 @@ export function sessionBurnCheckCounts(
 /** Describe visible session checks. Only settled, complete evidence can show a pass mark. */
 export function sessionBurnCheckPresentation(
   checks: readonly SessionCheck[],
-  evidenceState: SessionHygieneEvidenceState,
+  evidence: SessionHygieneEvidenceState | SessionHygienePayload,
 ): BurnCheckPresentation {
+  const payload = typeof evidence === "string" ? undefined : evidence
+  const evidenceState = typeof evidence === "string" ? evidence : evidence.evidenceState
   const counts = sessionBurnCheckCounts(checks, evidenceState)
+  const lifecycle =
+    payload === INITIAL_SESSION_HYGIENE
+      ? "loading"
+      : evidenceState === "failed"
+        ? "unavailable"
+        : evidenceState
+  const waiting =
+    lifecycle === "pending" ||
+    lifecycle === "activelyGrowing" ||
+    lifecycle === "stale" ||
+    lifecycle === "unavailable"
+      ? waitLabel(payload)
+      : undefined
+  const stale =
+    lifecycle === "stale"
+      ? payload?.checkedAtEpoch == null
+        ? ["Burn checks out of date", waiting].filter(Boolean).join(" · ")
+        : `Checked at ${checkTime(payload.checkedAtEpoch)} · ${waiting ?? "Updating"}`
+      : undefined
+  const noResults = counts.failed + counts.passed === 0
   const base = presentation({
     scope: "sessionChecks",
-    counts,
+    counts:
+      noResults && lifecycle !== "ready" ? { failed: 0, passed: 0, unassessed: 0 } : counts,
     evidenceComplete: evidenceState === "ready" && counts.unassessed === 0,
-    lifecycle: sessionLifecycle(evidenceState),
+    lifecycle,
     refreshFailed: evidenceState === "failed" && counts.failed + counts.passed > 0,
   })
-  if (counts.failed + counts.passed === 0) {
-    if (evidenceState !== "ready") return base
+  if (noResults) {
+    if (evidenceState !== "ready") {
+      const headline = stale ?? waiting ?? base.headline
+      const limits = sessionCheckDetails(checks, evidenceState).map(unassessedDescription)
+      return {
+        ...base,
+        headline,
+        compactPhrase: { outcome: "status", text: headline },
+        accessibleDescription: limits.length ? `${headline}. ${limits.join(" ")}` : headline,
+      }
+    }
     const unsupported =
       checks.length > 0 &&
       checks.every(
@@ -283,7 +365,7 @@ export function sessionBurnCheckPresentation(
       checks.length === 0
         ? "No active session checks"
         : unsupported
-          ? "Burn Checks not supported"
+          ? "Burn checks not supported"
           : "Limited session data"
     return {
       ...base,
@@ -299,14 +381,22 @@ export function sessionBurnCheckPresentation(
   const coverage = counts.unassessed > 0 ? `${counts.unassessed} not assessed` : null
   return {
     ...base,
-    compactPhrase:
-      counts.failed === 0 && !base.evidenceComplete
+    headline: stale ?? base.headline,
+    compactPhrase: stale
+      ? { outcome: "status", text: stale }
+      : counts.failed === 0 && !base.evidenceComplete
         ? { outcome: "status", text: `${counts.passed} passed · ${coverage ?? context[0]}` }
         : counts.passed === 0 && coverage
           ? { outcome: "failed", text: `${counts.failed} failed · ${coverage}` }
           : base.compactPhrase,
     accessibleDescription: [
-      sessionAccessibleDescription(checks, counts, base.evidenceComplete),
+      ...(stale ? [`${stale}.`] : []),
+      ...(!stale && waiting ? [`${waiting}.`] : []),
+      sessionAccessibleDescription(
+        sessionCheckDetails(checks, evidenceState),
+        counts,
+        base.evidenceComplete,
+      ),
       ...context.map((phrase) => `${phrase}.`),
     ].join(" "),
   }
@@ -336,7 +426,7 @@ export function aggregateBurnCheckPresentation(
     scope: "reportCategories",
     counts,
     evidenceComplete,
-    lifecycle: report.evidenceSettled ? "ready" : "processing",
+    lifecycle: report.evidenceSettled ? "ready" : "pending",
     refreshFailed,
   })
 }
@@ -348,7 +438,7 @@ export function emptyBurnCheckPresentation(
     scope: "reportCategories",
     counts: { failed: 0, passed: 0, unassessed: 0 },
     evidenceComplete: false,
-    lifecycle,
+    lifecycle: lifecycle === "pending" ? "loading" : lifecycle,
     refreshFailed: false,
   })
 }

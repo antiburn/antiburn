@@ -140,7 +140,7 @@ describe("SessionStatusBar", () => {
     expect(verdict.querySelector('[data-burn-check-indicator="fail"]')).not.toBeNull()
   })
 
-  it("shows a computing state instead of claiming a clean result", () => {
+  it("shows processing without placeholder verdicts", async () => {
     const notAssessed = WITH_NOT_ASSESSED.map((check) => ({
       ...check,
       status: "notAssessed" as const,
@@ -148,15 +148,65 @@ describe("SessionStatusBar", () => {
       ink: "label-tertiary" as const,
     }))
     render(<SessionStatusBar checks={notAssessed} evidenceState="processing" />)
-    const verdict = screen.getByLabelText(/Running Burn Checks/)
-    expect(verdict).toHaveTextContent("Running Burn Checks…")
+    const verdict = screen.getByLabelText("Running burn checks…")
+    expect(verdict).toHaveTextContent("Running burn checks…")
     expect(verdict.querySelector('[data-burn-check-indicator="running"]')).not.toBeNull()
+    fireEvent.focus(verdict)
+    expect(await screen.findByText("Burn checks")).toBeVisible()
+    expect(screen.queryByText(/Not assessed ·/)).toBeNull()
+  })
+
+  it.each([
+    ["fingerprint", "Preparing session data…"],
+    ["snapshot", "Waiting for a session snapshot"],
+    ["retry", "Waiting to retry burn checks"],
+  ] as const)("explains a %s wait without a running indicator", (waitReason, label) => {
+    render(
+      <SessionStatusBar
+        checks={[]}
+        evidenceState={{
+          evidenceState: "pending",
+          waitReason,
+          badges: [],
+          unusedResources: null,
+        }}
+      />,
+    )
+    const verdict = screen.getByLabelText(label)
+    expect(verdict).toHaveTextContent(label)
+    expect(verdict.querySelector('[data-burn-check-indicator="running"]')).toBeNull()
+  })
+
+  it("dates an earlier result and shows the retry time and evidence limits", async () => {
+    const time = (epoch: number) =>
+      new Date(epoch * 1000).toLocaleTimeString(undefined, {
+        hour: "numeric",
+        minute: "2-digit",
+      })
+    render(
+      <SessionStatusBar
+        checks={WITH_NOT_ASSESSED}
+        evidenceState={{
+          evidenceState: "stale",
+          checkedAtEpoch: 3600,
+          retryAtEpoch: 7200,
+          waitReason: "retry",
+          badges: [],
+          unusedResources: null,
+        }}
+      />,
+    )
+    const verdict = screen.getByLabelText(/Checked at /)
+    expect(verdict).toHaveTextContent(`Checked at ${time(3600)} · Retry at ${time(7200)}`)
+    expect(verdict).not.toHaveAccessibleName(/passed/i)
+    fireEvent.focus(verdict)
+    expect(await screen.findByText(/the session lacks some evidence/)).toBeVisible()
   })
 
   it("keeps the ellipsis off settled evidence states", () => {
     render(<SessionStatusBar checks={[]} evidenceState="unsupported" />)
-    const verdict = screen.getByLabelText("Burn Checks not supported")
-    expect(verdict).toHaveTextContent("Burn Checks not supported")
+    const verdict = screen.getByLabelText("Burn checks not supported")
+    expect(verdict).toHaveTextContent("Burn checks not supported")
   })
 
   it("shows the verdict, not the state text, once at least one check is assessed", () => {
@@ -168,7 +218,7 @@ describe("SessionStatusBar", () => {
   it("keeps prior findings without stale passes in the verdict or tooltip", async () => {
     render(<SessionStatusBar checks={CHECKS} evidenceState="stale" />)
     const verdict = screen.getByLabelText(/Evidence incomplete/)
-    expect(verdict).toHaveTextContent("1 failed · 5 not assessed")
+    expect(verdict).toHaveTextContent("Burn checks out of date")
     expect(verdict).not.toHaveAccessibleName(/passed/i)
     fireEvent.focus(verdict)
     expect(await screen.findByText("Failed · 1")).toBeVisible()
@@ -224,7 +274,7 @@ describe("SessionStatusBar", () => {
       ink: "label-tertiary" as const,
     }))
     render(<SessionStatusBar checks={noneAssessed} evidenceState="ready" />)
-    expect(screen.getByText("Burn Checks not supported")).toBeInTheDocument()
+    expect(screen.getByText("Burn checks not supported")).toBeInTheDocument()
     expect(screen.getByLabelText(/6 not assessed/)).toBeInTheDocument()
   })
 
@@ -281,7 +331,7 @@ describe("SessionStatusBar", () => {
     render(<SessionStatusBar checks={WITH_NOT_ASSESSED} />)
     fireEvent.focus(screen.getByLabelText(/5 session burn checks/))
 
-    expect(await screen.findByText("Burn Checks")).toHaveClass(
+    expect(await screen.findByText("Burn checks")).toHaveClass(
       "type-callout",
       "font-semibold!",
       "text-label",
@@ -296,7 +346,7 @@ describe("SessionStatusBar", () => {
       "text-burn-check-failure-text",
     )
     const groups = screen
-      .getByText("Burn Checks")
+      .getByText("Burn checks")
       .closest("[data-burn-check-tooltip]")!
       .querySelectorAll("[data-burn-check-tooltip-group]")
     expect([...groups].map((group) => group.textContent)).toEqual([
@@ -307,11 +357,11 @@ describe("SessionStatusBar", () => {
     expect(screen.queryByText("Open the session for details")).toBeNull()
   })
 
-  it("uses the Burn Check status icons without repeating their labels", async () => {
+  it("uses the burn check status icons without repeating their labels", async () => {
     render(<SessionStatusBar checks={WITH_NOT_ASSESSED} />)
     fireEvent.focus(screen.getByLabelText(/5 session burn checks/))
 
-    await screen.findByText("Burn Checks")
+    await screen.findByText("Burn checks")
     const marks = document.querySelectorAll("[data-burn-check-tooltip-mark]")
     expect(marks).toHaveLength(6)
     for (const mark of marks) {

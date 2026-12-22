@@ -239,7 +239,7 @@ describe("Checks presentation", () => {
     )
     expect(checksPresentation(report([])).burnChecks).toMatchObject({
       headline: "No checks enabled",
-      accessibleDescription: "No Burn Checks enabled.",
+      accessibleDescription: "No burn checks enabled.",
     })
   })
 
@@ -261,7 +261,7 @@ describe("Checks presentation", () => {
     })
   })
 
-  it("keeps the running presentation while evidence is unsettled", () => {
+  it("shows pending evidence without claiming processing has started", () => {
     const presentation = checksPresentation({
       ...report([
         category({
@@ -277,8 +277,8 @@ describe("Checks presentation", () => {
     })
 
     expect(presentation.noActiveChecks).toBe(false)
-    expect(checksHeroPresentation(presentation).result).toBe("No checks assessed")
-    expect(presentation.burnChecks.headline).toBe("Running Burn Checks…")
+    expect(checksHeroPresentation(presentation).result).toBe("Waiting for burn checks")
+    expect(presentation.burnChecks.headline).toBe("Waiting for burn checks")
   })
 
   it("floors basis-point estimates to whole percentages", () => {

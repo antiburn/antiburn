@@ -120,6 +120,7 @@ struct InventoryBuilder<'a> {
     context: ConfigContext,
     admission: Option<InventoryAdmission<'a>>,
     skill_roots: Option<&'a ReportSkillRoots>,
+    recording: Option<GlobalSkills>,
     stale: Cell<bool>,
     agent: AgentKind,
     resources: BTreeMap<ResourceKey, AdvisoryResource>,
@@ -132,6 +133,7 @@ impl InventoryBuilder<'_> {
             context: context.clone(),
             admission: None,
             skill_roots: None,
+            recording: None,
             stale: Cell::new(false),
             agent: context.agent,
             resources: BTreeMap::new(),
@@ -178,6 +180,7 @@ impl InventoryBuilder<'_> {
         scope: ResourceScope,
         reason: InventoryIssueReason,
     ) {
+        self.recording = None;
         let issue = InventoryIssue {
             kind,
             scope,
@@ -350,8 +353,8 @@ impl ResourceInventory {
         Self::discover_with_skill_roots(context, indexed, authority, admission, None)
     }
 
-    /// Workspaces can reuse token counts for unchanged global skills. Each
-    /// context checks current files and applies its own config and precedence.
+    /// Workspaces can reuse verified global skill inventories within a report.
+    /// Each context reads its own settings and applies its own precedence.
     pub(crate) fn discover_with_skill_roots<'a>(
         context: &ConfigContext,
         indexed: impl IntoIterator<Item = IndexedResourceEvidence<'a>>,
@@ -541,14 +544,92 @@ fn object<'a>(
     }
 }
 
-/// Share only the cost of unchanged global definitions within one report.
-/// List each directory again to check read access and find changes inside
-/// categories that do not change the root directory's timestamps.
+/// One report owns these entries. Only Unix supplies the file identity and
+/// change time that we need to detect replacements and nested edits.
 #[derive(Default)]
 pub(crate) struct ReportSkillRoots {
     definitions: std::cell::RefCell<BTreeMap<PathBuf, (SkillVersion, Option<u64>)>>,
+    roots: std::cell::RefCell<BTreeMap<(AgentKind, PathBuf), GlobalSkills>>,
     #[cfg(test)]
     reads: Cell<usize>,
+    #[cfg(test)]
+    walks: Cell<usize>,
+}
+
+/// Record the walk before settings or indexed evidence change the result.
+/// Keep discovery order because duplicate names and resource caps depend on it.
+struct GlobalSkills {
+    context: ConfigContext,
+    safety_root: PathBuf,
+    directories: Vec<(PathBuf, SkillVersion)>,
+    definitions: Vec<PathBuf>,
+}
+
+impl GlobalSkills {
+    fn len(&self) -> usize {
+        self.directories.len() + self.definitions.len()
+    }
+
+    fn replay(&self, builder: &mut InventoryBuilder, cache: &ReportSkillRoots) -> bool {
+        // A change below a category does not update the root timestamp.
+        for (index, (directory, version)) in self.directories.iter().enumerate() {
+            if (index > 0 && builder.path_entry_exists(&directory.join("SKILL.md")) != Ok(false))
+                || builder.path_entry_exists(directory) != Ok(true)
+                || builder.check_admission(directory).is_err()
+                || !std::fs::symlink_metadata(directory).is_ok_and(|metadata| {
+                    metadata.is_dir() && skill_version(&metadata).as_ref() == Some(version)
+                })
+                || builder.check_admission(directory).is_err()
+                || !directory.canonicalize().is_ok_and(|canonical| {
+                    canonical.starts_with(&self.safety_root)
+                        && builder.check_admission(&canonical).is_ok()
+                })
+                || std::fs::read_dir(directory).is_err()
+            {
+                return false;
+            }
+        }
+        // Validate the entire inventory before adding any resources. If a
+        // check fails, the ordinary walk reports the current errors and caps.
+        let definitions = cache.definitions.borrow();
+        let mut verified = Vec::with_capacity(self.definitions.len());
+        for path in &self.definitions {
+            let Some((version, tokens)) = definitions.get(path) else {
+                return false;
+            };
+            if builder.check_admission(path).is_err()
+                || builder.context.check_path(path).is_err()
+                || !super::filesystem::checked_metadata_with_admission(
+                    path,
+                    &self.safety_root,
+                    &|| builder.check_current(),
+                )
+                .is_ok_and(|metadata| skill_version(&metadata).as_ref() == Some(version))
+                || can_read_version(builder, path, version) != Ok(true)
+            {
+                return false;
+            }
+            let Some(name) = path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|s| s.to_str())
+            else {
+                return false;
+            };
+            verified.push((name, *tokens));
+        }
+        for (name, tokens) in verified {
+            builder.add_with_tokens(
+                ResourceKind::Skill,
+                name,
+                EnabledState::Enabled,
+                ResourceScope::Global,
+                ResourceProvenance::StandardDirectory,
+                tokens,
+            );
+        }
+        true
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -576,6 +657,22 @@ fn skill_version(_: &std::fs::Metadata) -> Option<SkillVersion> {
     None
 }
 
+fn can_read_version(
+    builder: &InventoryBuilder,
+    path: &Path,
+    version: &SkillVersion,
+) -> Result<bool, ConfigUnavailableReason> {
+    // Metadata alone does not prove that the file is still readable.
+    builder.check_admission(path)?;
+    let opened = std::fs::File::open(path).and_then(|file| file.metadata());
+    builder.check_admission(path)?;
+    Ok(
+        opened.is_ok_and(|metadata| skill_version(&metadata).as_ref() == Some(version))
+            && std::fs::symlink_metadata(path)
+                .is_ok_and(|metadata| skill_version(&metadata).as_ref() == Some(version)),
+    )
+}
+
 fn skill_definition_tokens(
     builder: &InventoryBuilder,
     path: &Path,
@@ -595,18 +692,9 @@ fn skill_definition_tokens(
     if let Some((cache, version)) = &pending
         && let Some((previous, tokens)) = cache.definitions.borrow().get(path)
         && previous == version
+        && can_read_version(builder, path, version)?
     {
-        // Opening the file verifies read access under the current permissions.
-        check()?;
-        let opened = std::fs::File::open(path).and_then(|file| file.metadata());
-        check()?;
-        if let Ok(opened) = opened
-            && skill_version(&opened).as_ref() == Some(version)
-            && let Ok(after) = std::fs::symlink_metadata(path)
-            && skill_version(&after).as_ref() == Some(version)
-        {
-            return Ok(*tokens);
-        }
+        return Ok(*tokens);
     }
     let file = skill_definitions::read_definition(path, root, check)?;
     #[cfg(test)]
@@ -639,6 +727,29 @@ fn enumerate_skill_root(
     safety_root: &Path,
     scope: ResourceScope,
 ) {
+    let cache = builder
+        .skill_roots
+        .filter(|_| cfg!(unix) && scope == ResourceScope::Global);
+    if let Some(cache) = cache {
+        let mut context = builder.context.clone();
+        context.workspace_cwd = None;
+        context.trusted_workspace_root = None;
+        let key = (builder.agent, directory.to_owned());
+        if let Some(skills) = cache.roots.borrow().get(&key)
+            && skills.context == context
+            && skills.safety_root == safety_root
+            && skills.replay(builder, cache)
+        {
+            return;
+        }
+        cache.roots.borrow_mut().remove(&key);
+        builder.recording = Some(GlobalSkills {
+            context,
+            safety_root: safety_root.to_owned(),
+            directories: Vec::new(),
+            definitions: Vec::new(),
+        });
+    }
     let mut directories_remaining = MAX_SKILL_DIRECTORIES;
     enumerate_skill_directory(
         builder,
@@ -647,6 +758,18 @@ fn enumerate_skill_root(
         scope,
         &mut directories_remaining,
     );
+    if let Some(skills) = builder.recording.take()
+        && !skills.directories.is_empty()
+        && let Some(cache) = cache
+        && builder.check_current().is_ok()
+    {
+        let mut roots = cache.roots.borrow_mut();
+        if roots.values().map(GlobalSkills::len).sum::<usize>() + skills.len()
+            <= MAX_SKILL_DIRECTORIES
+        {
+            roots.insert((builder.agent, directory.to_owned()), skills);
+        }
+    }
 }
 
 fn enumerate_skill_directory(
@@ -675,7 +798,10 @@ fn enumerate_skill_directory(
         Err(ConfigUnavailableReason::UnsafePath)
     };
     match entry {
-        Ok(false) => return,
+        Ok(false) => {
+            builder.recording = None;
+            return;
+        }
         Ok(true) => {}
         Err(reason) => {
             builder.issue(
@@ -687,11 +813,15 @@ fn enumerate_skill_directory(
         }
     }
     if builder.check_admission(directory).is_err() {
+        builder.recording = None;
         return;
     }
     let metadata = match std::fs::symlink_metadata(directory) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            builder.recording = None;
+            return;
+        }
         Err(error) => {
             builder.issue(
                 Some(ResourceKind::Skill),
@@ -720,6 +850,7 @@ fn enumerate_skill_directory(
         return;
     }
     if builder.check_admission(directory).is_err() {
+        builder.recording = None;
         return;
     }
     let Ok(canonical) = directory.canonicalize() else {
@@ -739,7 +870,23 @@ fn enumerate_skill_directory(
         return;
     }
     if builder.check_admission(&canonical).is_err() {
+        builder.recording = None;
         return;
+    }
+    if let Some(skills) = &mut builder.recording {
+        #[cfg(test)]
+        if skills.directories.is_empty()
+            && let Some(cache) = builder.skill_roots
+        {
+            cache.walks.set(cache.walks.get() + 1);
+        }
+        if skills.len() < MAX_SKILL_DIRECTORIES
+            && let Some(version) = skill_version(&metadata)
+        {
+            skills.directories.push((directory.to_owned(), version));
+        } else {
+            builder.recording = None;
+        }
     }
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -775,6 +922,13 @@ fn enumerate_skill_directory(
         match builder.path_entry_exists(&skill) {
             Ok(true) => match skill_definition_tokens(builder, &skill, safety_root, scope) {
                 Ok(tokens) => {
+                    if let Some(skills) = &mut builder.recording {
+                        if skills.len() < MAX_SKILL_DIRECTORIES {
+                            skills.definitions.push(skill);
+                        } else {
+                            builder.recording = None;
+                        }
+                    }
                     builder.add_with_tokens(
                         ResourceKind::Skill,
                         name,
@@ -805,6 +959,8 @@ fn enumerate_skill_directory(
                         scope,
                         directories_remaining,
                     );
+                } else {
+                    builder.recording = None;
                 }
             }
             Err(reason) => builder.issue(

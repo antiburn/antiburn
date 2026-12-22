@@ -184,6 +184,7 @@ pub use vendors::opencode::journal::{
     OpenCodeToolResultPage, opencode_journal_has_new_events, read_opencode_live_tool_result_page,
     read_opencode_tool_result_page,
 };
+pub use vendors::opencode_v2_reader::{OpenCodeV2Observation, observe_opencode_v2};
 pub use vendors::opencode_v2_snapshot::{CaptureBaseline, read_capture_baseline_for_scope};
 pub(crate) use vendors::opencode_v2_tool_category;
 pub use vendors::pi::PiSessionReader;

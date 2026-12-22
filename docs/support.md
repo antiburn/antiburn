@@ -451,9 +451,9 @@ limits. It does not pause workspace sync or change analytics settings.
 ### Notifications
 
 **Notifications are local.** Antiburn shows them in its own small notification
-window. It notifies you before an automatic update, when free disk space drops
-below your threshold on macOS, and when usage reaches a milestone. You can
-send a test notification from Settings.
+window. It notifies you before an automatic update and when usage reaches a
+milestone. In **Settings > Notifications**, you can choose usage milestones
+and send a test notification.
 Milestones need live readings, so they fire only while Settings → Usage is
 set to refresh. By default, they fire at every 10% of a limit and compare
 limit used with time elapsed in that limit's window. Settings → Notifications

@@ -19,6 +19,21 @@ const FAILED_HYGIENE_READ: SessionHygienePayload = {
   evidenceState: "failed",
 }
 
+// Events carry normal updates. Limit recovery after a missed event to one small read per interval.
+const RECHECK_INTERVAL_MS = 15_000
+const RECHECK_BATCH_SIZE = 32
+
+function needsRecheck(payload: SessionHygienePayload) {
+  const state = payload.evidenceState
+  return (
+    state === "pending" ||
+    state === "processing" ||
+    state === "stale" ||
+    state === "activelyGrowing" ||
+    payload.waitReason === "retry"
+  )
+}
+
 /** Share badge reads and the latest cache with actions that outlive one render. */
 export interface SessionHygieneResource {
   snapshot: SessionHygieneSnapshot
@@ -86,6 +101,7 @@ function identityKey(session: LocalSessionIdentity): string {
 function createSessionHygieneStore() {
   let snapshot: SessionHygieneSnapshot = new Map()
   const unfinished = new Set<string>()
+  const awaitingResults = new Set<string>()
   const publishedReads = new Map<string, number>()
   let readSequence = 0
   let notifyLatest: (() => void) | undefined
@@ -106,6 +122,8 @@ function createSessionHygieneStore() {
       publishedReads.set(key, sequence)
       // Only the backend can confirm that a previous result still applies.
       const result = payload ?? FAILED_HYGIENE_READ
+      if (needsRecheck(result)) awaitingResults.add(key)
+      else awaitingResults.delete(key)
       const previous = snapshot.get(key)
       if (previous === result) return
       // Keep transport failures distinct. A later subscription retries those reads.
@@ -153,7 +171,6 @@ function createSessionHygieneStore() {
           // Paused views do not register listeners or start requests.
         }
       }
-      notifyLatest = notify
       const sessions = identitiesFromKey(requestKey)
       const identities = new Map(sessions.map((session) => [identityKey(session), session]))
       const missing = sessions.filter((session) => {
@@ -162,6 +179,7 @@ function createSessionHygieneStore() {
         return unfinished.has(key) || !cached || cached === FAILED_HYGIENE_READ
       })
       for (const key of unfinished) if (!identities.has(key)) unfinished.delete(key)
+      for (const key of awaitingResults) if (!identities.has(key)) awaitingResults.delete(key)
       for (const key of publishedReads.keys())
         if (!identities.has(key)) publishedReads.delete(key)
       const retained = new Map([...snapshot].filter(([key]) => identities.has(key)))
@@ -174,6 +192,39 @@ function createSessionHygieneStore() {
       const controller = new AbortController()
       const { signal } = controller
       let refreshing = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      function scheduleRecheck() {
+        if (signal.aborted || document.hidden || !awaitingResults.size) {
+          clearTimeout(timer)
+          timer = undefined
+        } else if (!refreshing && timer === undefined) {
+          timer = setTimeout(recheck, RECHECK_INTERVAL_MS)
+        }
+      }
+
+      function recheck() {
+        clearTimeout(timer)
+        timer = undefined
+        if (document.hidden || signal.aborted || refreshing) return
+        const batch: LocalSessionIdentity[] = []
+        for (const key of awaitingResults) {
+          const session = identities.get(key)
+          if (session) batch.push(session)
+          if (batch.length === RECHECK_BATCH_SIZE) break
+        }
+        // Rotate the batch so long-running sessions do not block later rows.
+        for (const session of batch) {
+          const key = identityKey(session)
+          awaitingResults.delete(key)
+          awaitingResults.add(key)
+        }
+        if (batch.length) void refresh(batch)
+      }
+      notifyLatest = () => {
+        scheduleRecheck()
+        notify()
+      }
+      document.addEventListener("visibilitychange", recheck)
       const queued = new Map<string, LocalSessionIdentity>()
       async function refresh(requested: readonly LocalSessionIdentity[]) {
         if (signal.aborted) return
@@ -197,6 +248,7 @@ function createSessionHygieneStore() {
           publish(batch, payloads, sequence, identities)
         }
         refreshing = false
+        scheduleRecheck()
       }
 
       const stops = [
@@ -226,6 +278,8 @@ function createSessionHygieneStore() {
       return () => {
         notifyLatest = undefined
         controller.abort()
+        clearTimeout(timer)
+        document.removeEventListener("visibilitychange", recheck)
         for (const stop of unlisten) stop()
       }
     },

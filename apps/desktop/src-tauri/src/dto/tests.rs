@@ -850,6 +850,27 @@ mod insights {
     }
 
     #[test]
+    fn session_hygiene_progress_uses_optional_epoch_seconds_and_the_private_wait_reasons() {
+        for reason in ["fingerprint", "retry", "snapshot"] {
+            let mut payload = SessionHygienePayload::from_badges([], None, "stale");
+            payload.wait_reason = Some(reason);
+            payload.retry_at_epoch = Some(1_720_000_030);
+            payload.checked_at_epoch = Some(1_720_000_000);
+            assert_eq!(
+                serde_json::to_value(payload).unwrap(),
+                serde_json::json!({
+                    "badges": [],
+                    "evidenceState": "stale",
+                    "waitReason": reason,
+                    "retryAtEpoch": 1_720_000_030,
+                    "checkedAtEpoch": 1_720_000_000,
+                    "unusedResources": null,
+                })
+            );
+        }
+    }
+
+    #[test]
     fn opencode_badges_explain_missing_facts_and_read_failures_separately() {
         use antiburn_local::analysis::{CoverageReason, EvidenceCoverage};
         let mut evidence = SessionEvidenceAccumulator::new(EvidenceSource {
@@ -1307,6 +1328,9 @@ fn burn_check_sample_payload_exposes_no_session_identity() {
         models: Vec::new(),
         model_runs: Vec::new(),
         hygiene: SessionHygienePayload {
+            wait_reason: None,
+            retry_at_epoch: None,
+            checked_at_epoch: None,
             evidence_state: "pending",
             badges: Vec::new(),
             unused_resources: None,
