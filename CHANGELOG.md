@@ -11,7 +11,7 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
 
 ## [Unreleased]
 
-## [0.15.0] - 2026-12-21
+## [0.15.0] - 2026-12-22
 
 ### Added
 
@@ -42,6 +42,10 @@ in the app's update prompt. Each `antiburn-v*` tag needs a matching section.
   session scan.
 - If an upload gets stuck, **Sync now** can retry checking its status or
   canceling it. Your sync settings stay the same.
+- A sleeping computer, a dropped connection or a temporary server error
+  during a sign-in refresh no longer makes you sign in again right away.
+  Desktop shows that it is reconnecting and retries. If you downgrade
+  before it reconnects, the older version cannot read your sign-in.
 
 ### Removed
 
