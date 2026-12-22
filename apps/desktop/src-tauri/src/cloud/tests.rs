@@ -151,6 +151,8 @@ pub(super) struct MemoryVault {
     fail_read: AtomicBool,
     fail_write: AtomicBool,
     fail_after_staging: AtomicBool,
+    /// Count down to a credential write that takes effect but reports a failure.
+    fail_after_write: AtomicU64,
     on_credential_write: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -181,6 +183,16 @@ impl Vault for Arc<MemoryVault> {
             && let Some(action) = &self.on_credential_write
         {
             action();
+        }
+        if value.is_some()
+            && self
+                .fail_after_write
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                    left.checked_sub(1)
+                })
+                == Ok(1)
+        {
+            return Err(Failure::CredentialFailed);
         }
         Ok(())
     }
@@ -217,6 +229,12 @@ pub(super) fn session() -> Session {
 struct FakeTransport {
     calls: AtomicU64,
     fail_exchange: AtomicBool,
+    /// Process one exchange, but lose its reply.
+    lose_reply: AtomicBool,
+    /// Return a successor that the request did not choose.
+    other_successor: Mutex<Option<String>>,
+    /// Each spent proof and the successor from its rotation.
+    spent: Mutex<std::collections::HashMap<String, String>>,
     exchange_failure: Mutex<Option<Failure>>,
     fail_before_send: AtomicBool,
     fail_revoke: AtomicBool,
@@ -253,7 +271,7 @@ impl Transport for Arc<FakeTransport> {
         self.seen.lock().unwrap().push(
             match request {
                 TokenRequest::AuthorizationCode { .. } => "code",
-                TokenRequest::RefreshToken { refresh_token } => refresh_token,
+                TokenRequest::RefreshToken { refresh_token, .. } => refresh_token,
             }
             .to_string(),
         );
@@ -263,9 +281,37 @@ impl Transport for Arc<FakeTransport> {
         if let Some(failure) = *self.exchange_failure.lock().unwrap() {
             return Err(failure);
         }
+        // Like the service, repeat only the exact pair and reject other spent proof.
+        let refresh_token = match request {
+            TokenRequest::AuthorizationCode { .. } => format!("synthetic-refresh-{count}"),
+            TokenRequest::RefreshToken {
+                refresh_token,
+                next_refresh_token,
+            } => {
+                let mut spent = self.spent.lock().unwrap();
+                if spent.contains_key(*next_refresh_token) {
+                    return Err(Failure::Rejected);
+                }
+                let successor = spent
+                    .entry((*refresh_token).to_owned())
+                    .or_insert_with(|| (*next_refresh_token).to_owned());
+                if successor != next_refresh_token {
+                    return Err(Failure::Rejected);
+                }
+                successor.clone()
+            }
+        };
+        if self.lose_reply.swap(false, Ordering::AcqRel) {
+            return Err(Failure::Offline);
+        }
         Ok(Tokens {
             access_token: format!("synthetic-access-{count}"),
-            refresh_token: format!("synthetic-refresh-{count}"),
+            refresh_token: self
+                .other_successor
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or(refresh_token),
             expires_in: self.token_expires_in.lock().unwrap().unwrap_or(60),
             token_type: "Bearer".into(),
             grant_id: self
@@ -508,7 +554,15 @@ fn cloud_personal_slot_rejects_a_verified_team_workspace() {
     assert_eq!(fixture.transport.revocations.load(Ordering::Acquire), 1);
 }
 
+/// Number each successor after the proof that it replaces.
+fn next_token(vault: &dyn Vault) -> Result<String, Failure> {
+    let current = vault.read()?.unwrap().refresh_token;
+    let (name, count) = current.rsplit_once('-').unwrap();
+    Ok(format!("{name}-{}", count.parse::<u64>().unwrap() + 1))
+}
+
 fn engine(directory: &Path, vault: Arc<MemoryVault>, transport: Arc<FakeTransport>) -> Engine {
+    let tokens = vault.clone();
     Engine::new(
         Some(config()),
         Box::new(vault),
@@ -516,6 +570,7 @@ fn engine(directory: &Path, vault: Arc<MemoryVault>, transport: Arc<FakeTranspor
         state::StateStore::new(directory),
     )
     .with_clock(|| 100)
+    .with_refresh_tokens(move || next_token(&tokens))
 }
 
 #[test]
@@ -1083,7 +1138,7 @@ fn cloud_refresh_resends_the_saved_proof_after_an_unknown_result_or_restart() {
             );
             assert_eq!(
                 fixture.vault.read().unwrap().unwrap().refresh_token,
-                "synthetic-refresh-2"
+                "synthetic-refresh-1"
             );
             assert!(fixture.transport.revoked.lock().unwrap().is_empty());
         }
@@ -2762,6 +2817,8 @@ impl Vault for SyntheticFileVault {
 }
 
 fn process_engine(directory: &Path, count: u64) -> (Engine, Arc<FakeTransport>) {
+    let vault = directory.join("synthetic-vault.json");
+    let tokens = SyntheticFileVault(vault.clone());
     let transport = Arc::new(FakeTransport {
         calls: AtomicU64::new(count),
         ..FakeTransport::default()
@@ -2769,11 +2826,12 @@ fn process_engine(directory: &Path, count: u64) -> (Engine, Arc<FakeTransport>) 
     (
         Engine::new(
             Some(config()),
-            Box::new(SyntheticFileVault(directory.join("synthetic-vault.json"))),
+            Box::new(SyntheticFileVault(vault)),
             Box::new(transport.clone()),
             state::StateStore::new(directory),
         )
-        .with_clock(|| 100),
+        .with_clock(|| 100)
+        .with_refresh_tokens(move || next_token(&tokens)),
         transport,
     )
 }
@@ -3423,7 +3481,7 @@ fn refresh_keeps_the_obsolete_proof_while_its_revocation_is_blocked() {
         } else {
             "candidate-proof"
         };
-        assert_eq!(rotated.refresh_token, "synthetic-refresh-2");
+        assert_eq!(rotated.refresh_token, "synthetic-refresh-1");
         assert_eq!(rotated.replacement.unwrap().refresh_token, obsolete);
         assert!(fixture.engine.session().is_some());
         release.send(()).unwrap();
