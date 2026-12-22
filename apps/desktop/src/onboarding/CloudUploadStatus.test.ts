@@ -185,7 +185,7 @@ it("states when a session count is only a lower bound", () => {
     "Sync paused · at least 1 session left",
   )
   expect(cloudUploadMessage({ ...status, paused: true, syncing: true }, false, null).text).toBe(
-    "Sync paused · 0 sessions uploaded · at least 1 left",
+    "Pausing sync… · 0 sessions uploaded · at least 1 left",
   )
 })
 

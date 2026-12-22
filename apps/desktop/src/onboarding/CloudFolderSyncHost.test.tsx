@@ -1066,7 +1066,7 @@ it("pauses during a requested check and keeps upload progress when workspace ref
   expect(folderSync.syncNow).toHaveBeenCalledOnce()
   await act(async () => acknowledge(2))
   expect(
-    await screen.findByTitle("Sync paused · 0 sessions uploaded · at least 1 left"),
+    await screen.findByTitle("Pausing sync… · 0 sessions uploaded · at least 1 left"),
   ).toBeVisible()
   expect(screen.getByRole("button", { name: "Syncing.." })).toBe(sync)
   publishStatus({ syncing: false, uploading: 0 })

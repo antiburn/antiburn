@@ -328,7 +328,10 @@ export function cloudUploadMessage(
 
   if (!status.hasApprovals && !status.hasHeldRecovery)
     return message("choose a folder to sync", "choose a folder to sync")
-  if (status.paused) return message("sync paused", "sync paused", uploaded, left)
+  if (status.paused) {
+    const phase = status.syncing ? "pausing sync…" : "sync paused"
+    return message(phase, phase, uploaded, left)
+  }
   if (!status.deviceAccess)
     return message(
       "update device access to sync",

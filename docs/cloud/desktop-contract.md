@@ -724,7 +724,7 @@ disabled. The button is also disabled until Desktop knows the activity state.
 The status stays on one line beside the button. It reports progress in
 sentence case:
 
-`42 sessions uploaded · at least 317 left · 2 uploading · at least 8 MB remaining`
+`42 sessions uploaded · at least 317 left · at least 8 MB remaining`
 
 The full text remains available on hover and keyboard focus. File-read details
 appear in the manual check result below the line. Desktop waits two seconds
