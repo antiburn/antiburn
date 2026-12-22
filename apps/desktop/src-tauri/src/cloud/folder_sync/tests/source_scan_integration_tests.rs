@@ -295,17 +295,8 @@ fn inventory_retries_only_missing_and_interrupted_stores() {
         issuer: "https://example.test".into(),
         resource: "https://example.test".into(),
     };
-    let mut inventory = Inventory {
-        roots: BTreeMap::new(),
-        codex_title_homes: BTreeMap::new(),
-        coverage: Coverage {
-            discovering: false,
-            gaps: BTreeSet::new(),
-        },
-        ignored: Arc::default(),
-        projects: BTreeSet::new(),
-        local_generation: 0,
-    };
+    let mut inventory = Inventory::new(HashSet::new(), 0);
+    inventory.coverage.discovering = false;
     let root = |id: usize| RootScope {
         path: format!("/synthetic/{id}"),
         source_scope_id: format!("store-{id}"),
