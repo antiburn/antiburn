@@ -567,17 +567,17 @@ their source-specific meaning; none proves a served tier or measured savings.
 
 ### Saved-state revisions and conversion
 
-Parser revision is 68, analyzer revision is 25, evidence schema revision is 22,
+Parser revision is 69, analyzer revision is 25, evidence schema revision is 22,
 and resume snapshot revision is 28. Native file cursor and OpenCode V1 live
-journal revisions are both 5. Compatible parser 63 through 67
+journal revisions are both 5. Compatible parser 63 through 68
 cursor/state-5 receipts retain committed progress. The named parser-62 predecessor
 uses claim-fenced conversion. Batch resume snapshots require the current parser.
 Unknown parser or cursor revisions fail closed; they do not authorize a rewind
 or resend.
 
-The regular file loader accepts parser 62 with cursor 4, or parsers 63 through 68
+The regular file loader accepts parser 62 with cursor 4, or parsers 63 through 69
 with cursor 5. V1 live journal validation accepts parser 62 with live state 4
-through its named converter, or parsers 63 through 68 with live state 5 and a
+through its named converter, or parsers 63 through 69 with live state 5 and a
 valid public baseline. Source identity, owner, sequence, and bounded source
 samples still require validation. A matching layout number alone does not admit
 another parser pair. The saved parser revision and cursor payload advance only
@@ -626,8 +626,8 @@ accepted results, cooldowns, attempts, or incurred usage. Startup selection also
 excludes pre-boundary publications; a newer selector cursor cannot make their
 older request context safe. The boundary binds the exact session incarnation,
 source, and project directory and survives restart.
-A verified cursor-5 receipt from parser 65, 66, or 67 keeps its validated
-request context when it advances to parser 68. The historical parser-65 boundary name does not
+A verified cursor-5 receipt from parsers 65 through 68 keeps its validated
+request context when it advances to parser 69. The historical parser-65 boundary name does not
 change, and the upgrade does not create another origin reset.
 Transient read errors do not revoke that request-origin proof. Current evidence
 and idle-continuity checks still apply; new attachments still require a ready source.
@@ -915,7 +915,7 @@ Request-history records include message metadata and user text parts.
 
 | Limit                        |   Value | Scope                                                           |
 | ---------------------------- | ------: | --------------------------------------------------------------- |
-| Parser revision              |      68 | Accepted source parser revision                                 |
+| Parser revision              |      69 | Accepted source parser revision                                 |
 | Resume snapshot revision     |      28 | File-reader resume state                                        |
 | Result observations          |    4096 | Retained results per strict journal page or legacy sink window  |
 | Result payload bytes         | 4194304 | Serialized result payload per strict page or legacy sink window |
@@ -1447,7 +1447,7 @@ and Pi can bind matched call and result strings to different known records.
 Codex retains both encoded argument and output string ranges; absent native IDs
 remain absent. Headers, context, comments, skipped lifecycle, and acceptance order
 survive explicit selected storage and contribute to its digest. Parser revision
-68 and resume snapshot revision 28 fence incompatible parser and scope snapshots.
+69 and resume snapshot revision 28 fence incompatible parser and scope snapshots.
 Claude Code, Codex and Pi-family file readers verify the entire consumed prefix
 before resuming. A partial final line requires a fresh read.
 
@@ -2065,7 +2065,7 @@ compactions, or incomplete history prevent clean. OpenCode uses validated
 ordered history, not `parentID` as a fabricated predecessor link.
 
 The route columns use engine turn migration 7 and desktop migration 39. Current
-revisions are parser 68, analyzer 25, evidence schema 22, coverage schema 6, and
+revisions are parser 69, analyzer 25, evidence schema 22, coverage schema 7, and
 resume snapshot 28. Existing revision gates invalidate old projections and
 snapshots; JSON and binary
 evidence round trips and full/resumed replay are covered by tests.

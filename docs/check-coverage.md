@@ -421,9 +421,9 @@ capture sequence. Unbound removals report coverage gaps; page absence never
 removes evidence. Strict historical replay still does not support whole-message
 deletion.
 
-The source parser is revision 68, analyzer is 25, evidence schema is 22, file
+The source parser is revision 69, analyzer is 25, evidence schema is 22, file
 cursor is 5, resume snapshot is 28, and V1 live journal is 5. Compatible
-cursor/state-5 receipts from parsers 63 through 67 retain committed
+cursor/state-5 receipts from parsers 63 through 68 retain committed
 progress. Named parser-62/file-V4 and V1 journal-V4 conversions retain
 old result progress, result identities, joins, and result seed semantics. They
 establish a separate future-only public baseline without replaying old results.
@@ -437,7 +437,7 @@ unknown delivery still cannot trigger a resend. Startup selection cannot seed
 old request context merely because its selector cursor is newer.
 Transient read errors do not erase proved request origin or revoke otherwise
 current frozen work. Existing source-evidence and idle-continuity gates still apply.
-Batch resume snapshots require parser 68. Parser numbers alone do not establish
+Batch resume snapshots require parser 69. Parser numbers alone do not establish
 layout compatibility: parser 64 from the producer commit below used file cursor 1
 and V1 live state 2, not the accepted cursor/state-5 layouts. Named converters
 accept only the exact parser/layout pairs from producer commit
@@ -450,7 +450,7 @@ conversion candidates, not ready sources. Readiness requires a committed
 layout-5 page and the existing origin, health, and ownership gates. Conversion
 does not rewind, reseed, reset paid attempts, or rewrite accepted history and
 usage. Malformed and unsupported pairs remain blocked.
-A verified cursor-5 receipt from parser 65, 66, or 67 keeps its request-origin boundary
+A verified cursor-5 receipt from parsers 65 through 68 keeps its request-origin boundary
 and validated context without another reset. Unknown revisions fail closed
 without rewind or automatic resend. See
 [saved-state conversion](session-coverage.md#saved-state-revisions-and-conversion).

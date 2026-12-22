@@ -485,8 +485,11 @@ struct CodexStreamState {
     #[serde(skip)]
     pending_usage: Option<Box<NormalizedEvent>>,
     started_at_ms: Option<i64>,
-    owned_usage_seen: bool,
-    effort_seen: bool,
+    // Keep the two boolean slots in existing live cursors. Per-turn rows own effort coverage.
+    #[serde(rename = "owned_usage_seen")]
+    legacy_owned_usage_seen: bool,
+    #[serde(rename = "effort_seen")]
+    legacy_effort_seen: bool,
     /// Sticky once true: an owned usage object has carried a
     /// [`CACHE_WRITE_ALIAS_KEYS`] key. See `usage_carries_cache_write`.
     cache_write_tokens_available: bool,
@@ -599,6 +602,15 @@ impl CodexStreamState {
         let record_type = value.get("type").and_then(Value::as_str);
 
         if record_type == Some("session_meta") {
+            if record_index == 0 && value["payload"]["id"] == self.session_id {
+                sink.record(NormalizedRecord::Observation(Box::new(
+                    EvidenceObservation::CodexThreadIdentity,
+                )));
+            } else {
+                sink.record(NormalizedRecord::Observation(Box::new(
+                    EvidenceObservation::CodexJoinUnavailable,
+                )));
+            }
             if self.started_at_ms.is_none() {
                 self.started_at_ms = value
                     .pointer("/payload/timestamp")
@@ -717,6 +729,9 @@ impl CodexStreamState {
         self.pending_rows.push(value);
 
         if addressed_to_child {
+            sink.record(NormalizedRecord::Observation(Box::new(
+                EvidenceObservation::CodexOwnedChild,
+            )));
             let owned_start = self
                 .pending_owned_start
                 .unwrap_or(self.pending_rows.len() - 1);
@@ -805,12 +820,37 @@ impl CodexStreamState {
                     EvidenceObservation::SubagentSpawn {
                         ts_ms: value.get("timestamp").and_then(parse_ts),
                         parent_model: self.current_model.clone(),
-                        parent_call_id: None,
+                        parent_call_id: value["payload"]["call_id"].as_str().map(str::to_owned),
                         child_model: None,
                         provenance: RelationProvenance::SpawnAgentCall,
                         config_binding: None,
                     },
                 )));
+            }
+            if record_type == Some("event_msg") && payload_type == Some("collab_agent_spawn_end") {
+                let payload = &value["payload"];
+                let link = match (
+                    payload["call_id"].as_str(),
+                    payload["new_thread_id"].as_str(),
+                ) {
+                    (Some(call), Some(thread))
+                        if payload["sender_thread_id"] == self.session_id
+                            && thread != self.session_id
+                            && [call, thread].iter().all(|id| {
+                                !id.is_empty()
+                                    && id.trim() == *id
+                                    && id.len() <= crate::analysis::evidence::EVIDENCE_STRING_CAP
+                                    && !id.chars().any(char::is_control)
+                            }) =>
+                    {
+                        EvidenceObservation::CodexSpawnEnd {
+                            call_id: call.to_owned(),
+                            thread_id: thread.to_owned(),
+                        }
+                    }
+                    _ => EvidenceObservation::CodexJoinUnavailable,
+                };
+                sink.record(NormalizedRecord::Observation(Box::new(link)));
             }
             if let Some(observation) =
                 task_complete_observation(&value, self.current_model.as_deref())
@@ -844,7 +884,6 @@ impl CodexStreamState {
                 if event.usage == Usage::default() {
                     return;
                 }
-                self.owned_usage_seen = true;
                 if is_token_count {
                     self.pending_usage = Some(Box::new(event));
                     return;
@@ -1453,9 +1492,6 @@ impl CodexStreamState {
         {
             self.current_thinking_mode = codex_control_value(next_mode);
         }
-        if usage_is_owned && self.current_thinking_mode.is_some() {
-            self.effort_seen = true;
-        }
     }
 
     fn is_duplicate_boundary(&mut self, event: &NormalizedEvent) -> bool {
@@ -1490,12 +1526,11 @@ impl CodexStreamState {
             sink.record(NormalizedRecord::MetricsEvent(event));
         }
         self.completed.finish(sink);
-        let coverage_gaps =
-            if self.fork_attribution_incomplete || (self.owned_usage_seen && !self.effort_seen) {
-                vec![PartialReason::AttributionIncomplete]
-            } else {
-                Vec::new()
-            };
+        let coverage_gaps = if self.fork_attribution_incomplete {
+            vec![PartialReason::AttributionIncomplete]
+        } else {
+            Vec::new()
+        };
         if let Some(version) = self.context.harness_version() {
             sink.record(NormalizedRecord::Observation(Box::new(
                 EvidenceObservation::HarnessVersion {
@@ -3913,7 +3948,9 @@ mod tests {
         // The guard rejects calls and usage outside those schemas.
         // Both readers defer legacy usage until they can compare response
         // evidence. This changes no eventless or inertness rules.
-        const EXPECTED_FINGERPRINT: u64 = 3_659_750_632_735_711_775;
+        // Per-turn effort coverage replaces the session-wide effort flag.
+        // The launch join reads only protocol fields on known event types.
+        const EXPECTED_FINGERPRINT: u64 = 8_481_910_062_393_521_383;
         let source = include_str!("codex.rs").replace("\r\n", "\n");
         let start = source.find("fn observe_model_and_effort").unwrap();
         let end = source.find("\n#[cfg(test)]\nmod tests").unwrap();

@@ -293,7 +293,8 @@ pub use vendors::{has_dedicated_reader, reader_for, reader_for_input};
 // Reparse Claude and Pi sessions after native delivery lineage changes.
 // Reparse Codex cycles and request history after inert-record handling changes.
 // Refresh stored OpenCode V2 checks with native response tiers.
-pub const PARSER_REVISION: i64 = 68;
+// Reparse saved Codex and Claude sessions to refresh their evidence.
+pub const PARSER_REVISION: i64 = 69;
 
 // +1 for turn row chart signals: `has_thinking`, `last_tool`, and
 // `subagent_launches` are now ingest-derived row columns
@@ -392,7 +393,8 @@ pub const EVIDENCE_SCHEMA_REVISION: i64 = 22;
 // +1 for nested resources, paired subagent models, and incomplete linkage state.
 // +1 for Codex quota and provider incidents and their bounded-collection cap flags.
 // +1 for source-specific clean-result and applicability gates.
-pub const COVERAGE_SCHEMA_REVISION: i64 = 6;
+// Record Codex spawn results and owned child identities for replay.
+pub const COVERAGE_SCHEMA_REVISION: i64 = 7;
 /// Versions [`resume::StreamSnapshot`]'s own shape. [`resume::StreamSnapshot::is_current`]
 /// rejects a persisted snapshot stamped with an older revision.
 ///

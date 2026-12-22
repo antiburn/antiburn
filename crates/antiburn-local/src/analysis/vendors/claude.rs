@@ -1405,28 +1405,27 @@ impl ClaudeStreamState {
                         .get("input")
                         .filter(|value| value.is_object())
                         .and_then(|value| serde_json::to_string(value).ok());
-                    let facts = (record["version"] == "2.1.278" && record["entrypoint"] == "cli")
-                        .then(|| {
-                            let mut requester = crate::analysis::NativeRequestAttribution::observed(
-                                None,
-                                record["message"]["model"].as_str(),
-                            );
-                            requester.fast_mode = match record
-                                .pointer("/message/usage/speed")
-                                .and_then(Value::as_str)
-                            {
-                                Some("fast") => Some(true),
-                                Some("standard") => Some(false),
-                                _ => None,
-                            };
-                            crate::analysis::NativeToolFacts::for_call(
-                                self.source_format,
-                                name,
-                                block.get("input"),
-                                record["cwd"].as_str(),
-                                requester,
-                            )
-                        });
+                    let facts = retained_root::is_characterized_cli(record).then(|| {
+                        let mut requester = crate::analysis::NativeRequestAttribution::observed(
+                            None,
+                            record["message"]["model"].as_str(),
+                        );
+                        requester.fast_mode = match record
+                            .pointer("/message/usage/speed")
+                            .and_then(Value::as_str)
+                        {
+                            Some("fast") => Some(true),
+                            Some("standard") => Some(false),
+                            _ => None,
+                        };
+                        crate::analysis::NativeToolFacts::for_call(
+                            self.source_format,
+                            name,
+                            block.get("input"),
+                            record["cwd"].as_str(),
+                            requester,
+                        )
+                    });
                     let retained_bytes = name.len()
                         + record_id.as_ref().map_or(0, String::len)
                         + arguments.as_ref().map_or(0, String::len)
@@ -1679,7 +1678,11 @@ impl ClaudeStreamState {
         // be linked into their real thread: the same kind of attribution
         // loss the cache group's unresolved-parent-link check reports.
         let mut coverage_gaps = Vec::new();
-        if self.threads.capped() || self.retained_root.has_gap() {
+        if self.threads.capped()
+            || self
+                .retained_root
+                .has_gap(&self.user_message_root, &self.session_id)
+        {
             coverage_gaps.push(PartialReason::AttributionIncomplete);
         }
         SessionSummary {

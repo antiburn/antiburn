@@ -90,6 +90,19 @@ fn native_content(agent: &str, records: &str) -> PublishedContent {
 }
 
 #[test]
+fn claude_309_does_not_grant_the_278_read_extent_contract() {
+    let (_, _, records) = native_fixture("claude");
+    let source = records.replace("2.1.278", "2.1.309");
+    let published = native_content("claude", &source);
+    let read = published
+        .parts
+        .iter()
+        .find_map(|p| p.part.metadata.read_result.as_ref())
+        .unwrap();
+    assert!(read.returned_extent.is_none());
+}
+
+#[test]
 fn native_adapters_preserve_observed_reads_and_rebind_final_references() {
     for (agent, contract, start, count, truncated) in [
         (
@@ -753,6 +766,6 @@ fn reparsing_legacy_path_only_rows_restores_ranges_without_changing_selected_ins
     assert_eq!(request.extent.offset, Some(2));
     assert_eq!(request.extent.limit, Some(2));
     assert_eq!(legacy, query(&reparsed, ignored_selection));
-    assert_eq!(PARSER_REVISION, 68);
+    assert_eq!(PARSER_REVISION, 69);
     assert_eq!(EVIDENCE_SCHEMA_REVISION, 22);
 }

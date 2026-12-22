@@ -671,6 +671,17 @@ pub enum EvidenceObservation {
         parent_call_id: String,
         model: String,
     },
+    /// A Codex launch result links a call to a thread. It cannot prove a model.
+    CodexSpawnEnd {
+        call_id: String,
+        thread_id: String,
+    },
+    /// The first rollout record names this exact input.
+    CodexThreadIdentity,
+    /// An addressed message ends the replay in this child rollout.
+    CodexOwnedChild,
+    /// Conflicting identity or incomplete launch metadata prevents a safe join.
+    CodexJoinUnavailable,
     DelegatedTurn {
         is_sidechain: bool,
         is_assistant: bool,

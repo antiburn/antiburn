@@ -1335,6 +1335,15 @@ pub struct SessionCoverageRecord {
     pub model_control_observations: Vec<ModelControlObservation>,
     pub subagent_spawn_count: u64,
     pub subagent_children: Vec<SubagentChild>,
+    /// Owned Codex spawn results as call and thread IDs, bounded by `MAX_SUBAGENT_CHILDREN`.
+    #[serde(default)]
+    pub(crate) codex_spawn_ends: Vec<(String, String)>,
+    #[serde(default)]
+    pub(crate) codex_thread_identity: bool,
+    #[serde(default)]
+    pub(crate) codex_owned_child: bool,
+    #[serde(default)]
+    pub(crate) codex_join_unavailable: bool,
     pub subagent_examples: Vec<SubagentExample>,
     pub subagents_cap_exceeded: bool,
     #[serde(default)]

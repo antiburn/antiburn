@@ -18,15 +18,9 @@
 //!   session where the only present family is `Unknown`) blocks clean
 //!   with a contract gap: the policy has not classified it, so absence
 //!   is never provable.
-//! - A finding still wins when no turn reports an effort value.
-//!   Otherwise the rule assesses only the turns that do report a
-//!   value. A turn without the signal is not negative evidence.
-//!   Claude Code writes the effort field on every main-loop turn. It
-//!   omits the effort field on most delegated turns. A full-coverage
-//!   rule never clears a session with subagent work. A missing signal
-//!   is not negative evidence because delegated turns often omit this
-//!   field. The rule skips each no-signal turn and reports the signal
-//!   as missing only when no turn carries an effort value.
+//! - A finding takes precedence over missing effort on other turns.
+//!   A pass requires an explicit tier on every eligible turn, including
+//!   delegated work, and at least one eligible turn.
 
 use crate::analysis::SessionEvidence;
 use crate::model_catalog::{
@@ -142,11 +136,6 @@ pub(crate) fn evaluate(evidence: &SessionEvidence, catalogs: &ReportCatalogs) ->
         if contract_incomplete {
             return Observation::ContractIncomplete;
         }
-        // A turn without an effort value is not negative evidence. The
-        // rule assesses only the turns that report one. The rule
-        // reports the signal as missing only when no turn reports one.
-        // This rule also covers zero eligible turns, because
-        // `present_turns` is then zero too.
         let coverage = models.effort_signal;
         if coverage.present_turns == 0 || coverage.present_turns < coverage.eligible_turns {
             return Observation::SignalMissing;

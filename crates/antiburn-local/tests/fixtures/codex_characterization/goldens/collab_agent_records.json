@@ -192,7 +192,7 @@
         "value": null
       },
       "ordering": "monotonic",
-      "parserRevision": 68,
+      "parserRevision": 69,
       "sourceAcceptance": "unvalidated",
       "sourceKind": "jsonl"
     },
@@ -220,7 +220,7 @@
             "confidence": "observed",
             "observedChildModels": [],
             "ordinal": 1,
-            "parentCallId": null,
+            "parentCallId": "call-spawn",
             "parentModel": "gpt-alpha",
             "provenance": "spawn_agent_call"
           }

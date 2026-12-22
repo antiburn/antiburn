@@ -858,6 +858,12 @@ fn native_evidence_keeps_exact_lf_and_crlf_positions_after_snapshot_resume() {
             include_str!("fixtures/native_tool_facts/claude.jsonl"),
         ),
         (
+            "claude",
+            SourceFormat::ClaudeJsonl,
+            SourceCapabilities::claude(),
+            include_str!("fixtures/native_tool_facts/claude_309.jsonl"),
+        ),
+        (
             "codex",
             SourceFormat::CodexRolloutJsonl,
             SourceCapabilities::codex(),

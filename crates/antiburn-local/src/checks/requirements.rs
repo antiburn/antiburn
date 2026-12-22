@@ -321,12 +321,46 @@ pub fn clean_facts_complete(detector: DetectorId, evidence: &SessionEvidence) ->
             && evidence.coverage == EvidenceCoverage::Partial(CoverageReason::UnallocatedUsage)
             && evidence.diagnostics.unallocated_usage))
         && source_supports_clean(detector, evidence.capabilities.source_format)
+        && transcript_facts_complete(detector, evidence)
         && (evidence.capabilities.source_format != SourceFormat::OpenCodeSqliteV2
             || v2_requests_complete(detector, evidence))
         && requirements(detector)
             .clean
             .iter()
             .all(|fact| fact.state(evidence) == FactState::Complete)
+}
+
+/// A launch alone cannot rule out fast delegated work. Codex also writes
+/// unmetered assistant messages alongside its separate request usage rows.
+fn transcript_facts_complete(detector: DetectorId, evidence: &SessionEvidence) -> bool {
+    let format = evidence.capabilities.source_format;
+    if !matches!(
+        format,
+        SourceFormat::ClaudeJsonl | SourceFormat::CodexRolloutJsonl
+    ) {
+        return true;
+    }
+    if observed(&evidence.eligibility)
+        .is_some_and(|turns| turns.turns > 0 && turns.assistant_turns == 0)
+    {
+        return false;
+    }
+    match detector {
+        DetectorId::OveruseOfFastMode => observed(&evidence.subagents).is_some_and(|agents| {
+            agents
+                .children
+                .iter()
+                .all(|child| !child.observed_child_models.is_empty())
+        }),
+        DetectorId::SessionsOverDepth | DetectorId::CacheChurn => observed(&evidence.eligibility)
+            .is_some_and(|turns| {
+                turns.assistant_turns == 0
+                    || (turns.depth_eligible_turns > 0
+                        && (format == SourceFormat::CodexRolloutJsonl
+                            || turns.depth_eligible_turns == turns.assistant_turns))
+            }),
+        _ => true,
+    }
 }
 
 /// V2 can save an assistant message before it saves token usage. A missing
