@@ -47,7 +47,16 @@ describe("check row projection", () => {
     const row = [...presentation.wins, ...presentation.unavailable][0]!
     expect(row.lifecycle).toBe(facts.lifecycle)
     expect(row.clean).toBe(0)
-    expect(checksHeroPresentation(presentation).result).toBe("No checks assessed")
+    expect(checksHeroPresentation(presentation).result).toBe("Waiting for burn checks")
+    const settled = checksPresentation({
+      ...report,
+      evidenceSettled: true,
+      categories: [],
+      installedChecks: [
+        { ...installed, finding: 0, clean: 0, unavailable: 1, ...facts, targets: [] },
+      ],
+    })
+    expect(checksHeroPresentation(settled).result).toBe("No checks assessed")
   })
 
   it.each([
